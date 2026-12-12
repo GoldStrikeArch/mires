@@ -1,6 +1,6 @@
 //! A small JavaScript AST and pretty printer.
 //!
-//! The module uses only `std` plus [`rcgjs_object::opts::EcmaTarget`]. Build an [`Expr`]/[`Stmt`]
+//! The module uses only `std` plus [`mires_object::opts::EcmaTarget`]. Build an [`Expr`]/[`Stmt`]
 //! tree with the convenience constructors in this module and render it with [`program_to_string`].
 //!
 //! The printer indents with two spaces and puts every statement on its own line, because the

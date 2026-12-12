@@ -1,8 +1,8 @@
 //! [`FuncBuilder`] construction helper and RPO [`Dominators`] analysis over JIR-R CFGs.
 
-use rcgjs_object::index_vec::{Idx, IndexVec};
-use rcgjs_object::jir::origin::OriginId;
-use rcgjs_object::jir::semantic::{ItemId, Signature, TypeId};
+use mires_object::index_vec::{Idx, IndexVec};
+use mires_object::jir::origin::OriginId;
+use mires_object::jir::semantic::{ItemId, Signature, TypeId};
 
 use super::{
     BlockTarget, Carrier, CellDef, CellId, Func, InvokeOp, Op, OpKind, RBlock, RBlockId, RTerm,

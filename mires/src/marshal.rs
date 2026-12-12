@@ -1,4 +1,4 @@
-//! Compiler-driven JS↔Rust boundary marshaling intrinsics powered by `jsc-link`'s `MarshalPool`.
+//! Compiler-driven JS↔Rust boundary marshaling intrinsics powered by `mires-link`'s `MarshalPool`.
 //!
 //! Unlike [`crate::ToJs`] / [`crate::FromJs`], these intrinsics require **zero** `#[derive(...)]`
 //! attributes or trait implementations on `T`: the compiler inspects the monomorphized type
@@ -183,7 +183,7 @@ pub fn marshal_from_json<T>(json: &str) -> Result<T, JsDecodeError> {
 #[cfg(mires)]
 #[allow(
     unsafe_code,
-    reason = "marshal marker link_section lowered by jsc-link"
+    reason = "marshal marker link_section lowered by mires-link"
 )]
 #[unsafe(link_section = "rcgjs.export.tojs.v1")]
 #[inline(never)]
@@ -195,13 +195,13 @@ fn __mires_marshal_to_js<T: ?Sized>(value: &T) -> JsValue {
 #[cfg(mires)]
 #[allow(
     unsafe_code,
-    reason = "marshal marker link_section lowered by jsc-link"
+    reason = "marshal marker link_section lowered by mires-link"
 )]
 #[unsafe(link_section = "rcgjs.export.fromjs.v1")]
 #[inline(never)]
 fn __mires_marshal_from_js<T>(value: JsValue) -> T {
     let _ = value;
-    crate::abort("mires::marshal_from_js marker is lowered by jsc-link")
+    crate::abort("mires::marshal_from_js marker is lowered by mires-link")
 }
 
 #[cfg(all(not(mires), test))]

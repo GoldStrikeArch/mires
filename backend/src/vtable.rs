@@ -1,6 +1,6 @@
 //! Vtables: the `meta` half of a `&dyn Trait` fat pointer.
 //!
-//! A vtable is lowered by `jsc-link` from its JIR-S [`Body::Vtable`] body into a module-level
+//! A vtable is lowered by `mires-link` from its JIR-S [`Body::Vtable`] body into a module-level
 //! JavaScript **array**, one element per entry of `tcx.vtable_entries`, in exactly that order:
 //!
 //! ```js
@@ -17,12 +17,12 @@
 //! Vtables are interned per `(ty, trait_ref)` through [`CguCx::intern`], so two coercions of the
 //! same type to the same trait share one item. Link-level outgoing `refs` (drop glue, methods, and
 //! supertrait vtables) are populated directly from the encoded JIR vtable's
-//! [`Body::link_dependencies`](rcgjs_object::jir::semantic::Body::link_dependencies), matching
+//! [`Body::link_dependencies`](mires_object::jir::semantic::Body::link_dependencies), matching
 //! `driver.rs::codegen_jir_fn`, with empty baseline JS (`JsItem::new_jir`).
 
 use std::collections::BTreeSet;
 
-use rcgjs_object::jir::semantic::VtableMethod;
+use mires_object::jir::semantic::VtableMethod;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Ty, VtblEntry};
 use rustc_span::DUMMY_SP;

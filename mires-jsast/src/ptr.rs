@@ -2,7 +2,7 @@
 //!
 //! The rustc-free half of the backend's `ptr.rs` — the part that only builds JavaScript. Every
 //! reader and writer that has to consult a `tcx` layout stays there; what lives here is the record
-//! shape itself, which the link-time lowerings in `jsc-link` also have to build.
+//! shape itself, which the link-time lowerings in `mires-link` also have to build.
 
 use std::fmt;
 

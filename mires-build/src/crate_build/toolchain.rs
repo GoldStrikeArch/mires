@@ -260,11 +260,11 @@ pub(super) fn cargo_mires_bin_name() -> &'static str {
     }
 }
 
-pub(super) fn jsc_link_bin_name() -> &'static str {
+pub(super) fn mires_link_bin_name() -> &'static str {
     if cfg!(target_os = "windows") {
-        "jsc-link.exe"
+        "mires-link.exe"
     } else {
-        "jsc-link"
+        "mires-link"
     }
 }
 
@@ -275,7 +275,7 @@ pub(super) fn watched_toolchain_binaries(root: &Path) -> Vec<PathBuf> {
         candidates.push(root.join("lib").join(dylib));
         candidates.push(root.join("bin").join(dylib));
     }
-    let linker = jsc_link_bin_name();
+    let linker = mires_link_bin_name();
     candidates.push(root.join("target").join("release").join(linker));
     candidates.push(root.join("bin").join(linker));
     candidates

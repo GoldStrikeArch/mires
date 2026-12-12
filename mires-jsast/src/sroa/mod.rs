@@ -34,7 +34,7 @@ use std::ops::ControlFlow;
 use crate::jsast::{
     self, try_walk_expr, try_walk_stmt, ArgOrElem, ArrowBody, AssignTarget, Expr, Stmt, TryVisit,
 };
-use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
+use mires_object::opts::{EcmaTarget, OptimizerMode};
 
 use self::alias::{
     forward_stable_aliases_in_place, rewrite_stmt_tracked, AliasPassOutcome, FreshAllocations,

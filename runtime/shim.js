@@ -6,7 +6,7 @@
 // the `extern "C"` symbol names declared by examples/mini_core.rs.
 //
 // This file is also the single source of the ES module form emitted by
-// `jsc-runtime::runtime_emit` (`jsc-link --emit-runtime --module`). Keep
+// `mires-runtime::runtime_emit` (`mires-link --emit-runtime --module`). Keep
 // installing members on `globalThis.__rt`; do not add an `export` to this file,
 // which would stop the classic-script VM tests from loading it directly.
 
@@ -184,7 +184,7 @@ globalThis.__rt.overwrite = (target, value) => {
 // Symbol property mode for `_boxes` and `_offset0_of`: `false` uses non-enumerable
 // `Object.defineProperty` (invisible to `assert.deepStrictEqual` / `{ ...obj }`);
 // `true` uses direct strict-mode `k[_sym] = v` (~28x faster when no identity-exported
-// aggregate can be boxed). Specialized by `jsc-runtime` under `BoxSymMode::FastDirect`.
+// aggregate can be boxed). Specialized by `mires-runtime` under `BoxSymMode::FastDirect`.
 globalThis.__rt._fast_sym = false;
 
 globalThis.__rt._boxes = (() => {
@@ -12808,7 +12808,7 @@ globalThis.__rt.nstr_into_nvec = (s) => {
 };
 
 // Mires v5 Phase 1B monomorphic per-TypedArray-kind constructors & grow/reserve helpers
-// (each is a top-level `__rt.<name>` assignment so `jsc-runtime` tree-shakes unused kinds).
+// (each is a top-level `__rt.<name>` assignment so `mires-runtime` tree-shakes unused kinds).
 globalThis.__rt.nv_with_cap_u8 = (cap, maxElems) => {
   if (cap === 0) return { buf: globalThis.__rt._nv_et(0), len: 0 };
   if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");

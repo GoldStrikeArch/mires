@@ -1,5 +1,5 @@
 //! Shared `#[js_export]` and `#[js_opaque]` wire formats between proc macros, `rustc_codegen_mires`,
-//! and `jsc-link`.
+//! and `mires-link`.
 
 use std::fmt;
 
@@ -61,7 +61,7 @@ pub const DEFAULT_EXPORT_PREFIX: &str = "__mires_default$";
 
 /// ECMAScript strict-mode reserved words (sorted for binary search).
 ///
-/// Shared across `js-extern-macro`, `js-macro`, and `rcgjs-object` so export validation,
+/// Shared across `js-extern-macro`, `js-macro`, and `mires-object` so export validation,
 /// inline `js!{}` lexing, and JS AST identifier sanitization always agree on reserved keywords.
 pub const JS_RESERVED_WORDS: &[&str] = &[
     "await",

@@ -4,19 +4,19 @@ Read this file first. Keep it small, high-signal, and focused on **non-obvious t
 
 ## Architecture & Hard Boundaries
 
-- **Two-executable split:** `backend/` (`rustc_codegen_mires`, `rustc_private` dylib) encodes MIR into JIR-S binary objects (`rcgjs-object/`); `jsc-link/` is a `rustc`-free whole-program linker, SSA optimizer (`mires-jir-ssa/`), structurizer (`structurizer/`), JS AST pipeline (`mires-jsast/`), and emitter.
-- **Keep `backend/` and `rcgjs-object/` slim:** Never pull link-time optimizer, JS-AST, or runtime-emitter crates into `backend/` or `rcgjs-object/`. Any change to `backend/` invalidates every cached sysroot.
+- **Two-executable split:** `backend/` (`rustc_codegen_mires`, `rustc_private` dylib) encodes MIR into JIR-S binary objects (`mires-object/`); `mires-link/` is a `rustc`-free whole-program linker, SSA optimizer (`mires-jir-ssa/`), structurizer (`structurizer/`), JS AST pipeline (`mires-jsast/`), and emitter.
+- **Keep `backend/` and `mires-object/` slim:** Never pull link-time optimizer, JS-AST, or runtime-emitter crates into `backend/` or `mires-object/`. Any change to `backend/` invalidates every cached sysroot.
 - **Three Rust build scopes:**
   - Root workspace ([`Cargo.toml`](Cargo.toml)): 15 compiler/linker/CLI/macro/user-facade crates (Rust 2021).
   - Ecosystem sub-workspace ([`ecosystem/Cargo.toml`](ecosystem/Cargo.toml)): `mires-web`, `mires-bindgen`, `mires-react`, `mires-react-macro` (Rust 2021, decoupled from core compiler internals).
   - Sysroot crates (`mires-std/`, `mires-test/`): Rust 2024 (`#[unsafe(no_mangle)]`, `unsafe extern`).
 - **Single-source contracts:** All live wire versions (`FORMAT_VERSION`, `JIR_SCHEMA`, `MANIFEST_VERSION`), IR capability tokens, lowering carriers, and runtime registries are indexed in [`CONTRACT.md`](CONTRACT.md) ("Statically Enforced Contracts"). Never hardcode version numbers or duplicate those tables in prose.
-- **Subsystem guides (read before editing that area):** [`jsc-link/AGENTS.md`](jsc-link/AGENTS.md) · [`backend/AGENTS.md`](backend/AGENTS.md) · [`runtime/AGENTS.md`](runtime/AGENTS.md).
+- **Subsystem guides (read before editing that area):** [`mires-link/AGENTS.md`](mires-link/AGENTS.md) · [`backend/AGENTS.md`](backend/AGENTS.md) · [`runtime/AGENTS.md`](runtime/AGENTS.md).
 
 ## Core Compiler Philosophy
 
 - **Generality over benchmaxxing:** Never add pattern matchers, heuristics, or special cases keyed on benchmark names, application names, third-party crate names, source paths, or symbol substrings. Every pass must follow from general Rust/MIR/SSA semantics, algebraic/dataflow/alias/escape facts, or stdlib lang/diagnostic items.
-- **Optimize at the right IR level:** Keep semantic, dataflow, loop, and representation optimizations in typed SSA IR (`mires-jir-ssa/` + `jsc-link/src/opt/`), not brittle untyped JS-AST pattern matchers. Reserve JS-AST post-passes for JS-engine-level concerns (local coalescing, giant switch outlining, LUT emission, tiny syntactic peepholes).
+- **Optimize at the right IR level:** Keep semantic, dataflow, loop, and representation optimizations in typed SSA IR (`mires-jir-ssa/` + `mires-link/src/opt/`), not brittle untyped JS-AST pattern matchers. Reserve JS-AST post-passes for JS-engine-level concerns (local coalescing, giant switch outlining, LUT emission, tiny syntactic peepholes).
 - **Fail closed, never silent wrong answers:** A change that turns a compile refusal or runtime abort into a silent wrong result is a critical regression.
 
 ## Type-Level Invariants & `mires`-Specific Rust Rules
@@ -33,7 +33,7 @@ Prefer idiomatic Rust types that make illegal states unrepresentable—**never**
 
 **Repo-specific Rust traps (each caused real CI or soundness failures):**
 - **No raw pointer-keyed maps across drops:** Never key a dedup/rewrite map on `Arc::as_ptr(&arc) as usize` while dropping the old `Arc` before the pass finishes. Linux glibc LIFO tcache immediately reuses the address (ABA bug that never reproduces on macOS). Use `InternsKey`/`TypeTableKey` or pin replaced `Arc`s until lookups complete.
-- **Deterministic emission & serialization:** Never iterate `HashMap`/`HashSet` when order can affect JIR, object bytes, `semantic_hash`, or emitted JS; use `BTreeMap`/`BTreeSet`/`IndexVec` and fixed-key `Hash128` (`DefaultHasher` is banned workspace-wide in `clippy.toml`, and `HashMap`/`HashSet` are banned via per-crate `clippy.toml` across all compiler/IR/CFG/AST/runtime/macro/build/ecosystem crates outside `jsc-link` and public `mires` interop APIs).
+- **Deterministic emission & serialization:** Never iterate `HashMap`/`HashSet` when order can affect JIR, object bytes, `semantic_hash`, or emitted JS; use `BTreeMap`/`BTreeSet`/`IndexVec` and fixed-key `Hash128` (`DefaultHasher` is banned workspace-wide in `clippy.toml`, and `HashMap`/`HashSet` are banned via per-crate `clippy.toml` across all compiler/IR/CFG/AST/runtime/macro/build/ecosystem crates outside `mires-link` and public `mires` interop APIs).
 - **Windows CLI portability:** `cargo-mires` and `mires-build` run on `windows-latest` CI. Never hardcode `/` separators in path logic or test assertions—use `Path::join` / `PathBuf::from`.
 - **Iterative walks on deep graphs:** Large real crates (`rustfft`, `sqlparser`) blow default stacks on recursive CFG/AST traversals. Use explicit `Worklist<I: Idx>` / stacks.
 - **No ambient `thread_local!` state:** Thread explicit plans/configs (`ProgramPlans`, `LoweringConfig`, `LoweringPhase`) instead of thread-locals that leak across retries or threads.

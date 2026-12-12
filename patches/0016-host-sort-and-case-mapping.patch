@@ -3,7 +3,7 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
 1. `core::slice::sort::{stable,unstable}::sort`: replace `#[inline(always)]` with
    `#[inline(never)]` + `rcgjs_slice_{stable,unstable}_sort` diagnostic items and a
    tiny insertion-sort fallback calling `rcgjs_sort_cmp` so driftsort/ipnsort and
-   the 4 KiB stack scratch buffer never reach MIR, while `jsc-link` lowers both
+   the 4 KiB stack scratch buffer never reach MIR, while `mires-link` lowers both
    entry points directly to `__rt.slice_sort` (spec-stable ES2018 index merge sort).
 2. `alloc::str::{to_lowercase,to_uppercase}`: tag with `rcgjs_str_to_{lowercase,uppercase}`
    and delegate to `__rt.host_str_to_{lowercase,uppercase}` (native String regions
@@ -316,7 +316,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
  ///
  /// [`char`]: prim@char
  /// [`chars`]: str::chars
-+/// Reads byte `i` of `s` without bounds checks. Under `js-str=bytes`, `jsc-link`
++/// Reads byte `i` of `s` without bounds checks. Under `js-str=bytes`, `mires-link`
 +/// lowers calls to this diagnostic item directly to `s.charCodeAt(i)`.
 +#[inline(never)]
 +#[rustc_diagnostic_item = "rcgjs_str_byte_at"]
@@ -326,7 +326,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +}
 +
 +/// Slices `s[start..end]` without char-boundary or bounds checks. Under `js-str=bytes`,
-+/// `jsc-link` lowers calls to this diagnostic item directly to `s.slice(start, end)`.
++/// `mires-link` lowers calls to this diagnostic item directly to `s.slice(start, end)`.
 +#[inline(never)]
 +#[rustc_diagnostic_item = "rcgjs_str_slice_unchecked"]
 +pub(crate) fn rcgjs_str_slice_unchecked(s: &str, start: usize, end: usize) -> &str {

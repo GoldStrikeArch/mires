@@ -1,7 +1,7 @@
 //! A program whose 64-bit constants sit only in functions loads on an engine without `BigInt`.
 //!
 //! `BigInt` is a runtime requirement of 64-bit code (`CONTRACT.md`), not of a program: before the
-//! ES2018 constant hoist (`jsc-link/src/lower/bigint.rs`) a program touched `BigInt` only when a
+//! ES2018 constant hoist (`mires-link/src/lower/bigint.rs`) a program touched `BigInt` only when a
 //! function that computes with a 64-bit value ran, so a program whose 32-bit paths never do loaded
 //! and ran on Safari 12.1–13.1 or Firefox 65–67. The hoisted bindings must keep that: they call
 //! `BigInt` only when the engine has it, and the first constant an activation reaches is guarded,

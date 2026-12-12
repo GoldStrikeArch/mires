@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Pass-ablation bisector for `jsc-link` (`JSC_DISABLE_PASSES`).
+ * Pass-ablation bisector for `mires-link` (`JSC_DISABLE_PASSES`).
  *
  * Given a failing Rust reproducer where `dev` passes and `release-speed` (or `release-size`)
  * fails — or an arbitrary shell test command (`--cmd`) — automatically toggles the 10
@@ -38,7 +38,7 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 function printHelp() {
   console.log(`Usage: node scripts/bisect-pass.mjs [options]
 
-Pinpoints which jsc-link optimization pass group(s) cause a failure by toggling
+Pinpoints which mires-link optimization pass group(s) cause a failure by toggling
 JSC_DISABLE_PASSES via single-pass ablation and memoized delta-debugging (ddmin).
 
 Modes (supply one of --file or --cmd):

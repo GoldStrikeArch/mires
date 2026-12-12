@@ -13,7 +13,7 @@ pub enum MiresError {
     Cli(String),
     /// Filesystem or process I/O error with human-readable operation context.
     Io { context: String, source: io::Error },
-    /// An external subprocess (`cargo`, `rustc`, `jsc-link`, `rustup`, `curl`, `node`, etc.)
+    /// An external subprocess (`cargo`, `rustc`, `mires-link`, `rustup`, `curl`, `node`, etc.)
     /// exited unsuccessfully or failed to produce expected output.
     CommandFailed { program: String, detail: String },
     /// Invalid configuration (`[package.metadata.mires]`, wrapper env JSON, target/package lookup).

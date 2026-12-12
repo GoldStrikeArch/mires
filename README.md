@@ -2,7 +2,7 @@
 
 `mires` compiles ordinary Rust crates — including `std` (`HashMap`, `Vec`, `String`, `Result`) and React 19 components — directly to native JavaScript ES modules, TypeScript `.d.mts` declarations, source maps, and npm packages with **no WebAssembly runtime and no linear memory heap**.
 
-Your project stays on **stable Rust** (`cargo check` and `cargo test` work natively), while `cargo mires` isolates the pinned nightly toolchain used to drive the `rustc_codegen_mires` backend and `jsc-link` whole-program optimizer.
+Your project stays on **stable Rust** (`cargo check` and `cargo test` work natively), while `cargo mires` isolates the pinned nightly toolchain used to drive the `rustc_codegen_mires` backend and `mires-link` whole-program optimizer.
 
 ## 60-Second Quickstart
 
@@ -209,7 +209,7 @@ cargo install --path cargo-mires --locked
 irm https://github.com/GoldStrikeArch/mires/releases/latest/download/install.ps1 | iex
 ```
 
-Download and manage the prebuilt compiler toolchain (`rustc_codegen_mires`, `jsc-link`, and prebuilt sysroots):
+Download and manage the prebuilt compiler toolchain (`rustc_codegen_mires`, `mires-link`, and prebuilt sysroots):
 
 ```sh
 cargo mires setup              # download prebuilt toolchain bundle + configure pinned nightly
@@ -245,7 +245,7 @@ Pass `--profile <name>` to `cargo-mires` (or `-Cllvm-args=js-profile=<name>` to 
 
 ## How it works
 
-Compilation splits cleanly across two executables so `rustc` handles front-end analysis, borrow checking, monomorphization, and per-crate MIR encoding, while `jsc-link` sees the entire program at once for dead-code elimination, representation planning, optimization, and JavaScript emission.
+Compilation splits cleanly across two executables so `rustc` handles front-end analysis, borrow checking, monomorphization, and per-crate MIR encoding, while `mires-link` sees the entire program at once for dead-code elimination, representation planning, optimization, and JavaScript emission.
 
 ```text
   Rust sources (std via mires-std, or #![no_std] + core + alloc + deps)
@@ -262,7 +262,7 @@ Compilation splits cleanly across two executables so `rustc` handles front-end a
                          |  + link manifest
                          v
   +-------------------------------------------------------------------+
-  | jsc-link  (whole-program linker, optimizer, and JS emitter)       |
+  | mires-link  (whole-program linker, optimizer, and JS emitter)       |
   |                                                                   |
   |   Phase A: Load objects -> verify headers/schemas -> merge        |
   |            duplicate items -> reachability walk (DCE)             |
@@ -287,9 +287,9 @@ Compilation splits cleanly across two executables so `rustc` handles front-end a
   +-------------------------------------------------------------------+
 ```
 
-### Inside `jsc-link`
+### Inside `mires-link`
 
-Because `jsc-link` has no dependency on `rustc` internals (it reads self-contained `rcgjs-object` archives), whole-program passes can inspect every caller and callee before choosing JavaScript representations:
+Because `mires-link` has no dependency on `rustc` internals (it reads self-contained `mires-object` archives), whole-program passes can inspect every caller and callee before choosing JavaScript representations:
 
 ```text
   .o / .rlib objects
@@ -352,7 +352,7 @@ Key design choices:
 
 - **Element-indexed pointer slots (`{ buf, off }`).** A pointer to an element inside an array or boxed local stores the backing JS container and an element index (`p.buf[p.off]`). Pointer arithmetic produces a new slot, and dereferencing is an ordinary assignable JS place.
 - **Typed heap blocks.** `__rt.alloc` creates a JS array block that specializes on its first `*mut u8 -> *mut T` cast. `dealloc` clears and poisons freed blocks so use-after-free casts fail loudly.
-- **Whole-program specialization.** When `js-opt=on` is active, `jsc-link` replaces baseline representations wherever escape and alias analyses prove it safe: `Vec<T>` becomes a plain JS array (`NativeVec`) or parallel arrays (`SoA`), `&str`/`String` operates directly on UTF-8 byte strings (`ByteStr`, or selective `{ $b, $o, $l }` fat slices when non-stdlib `&str` pointer/offset provenance is demanded), `Option<&T>` uses a null niche, and private functions flatten struct arguments and return values across direct calls.
+- **Whole-program specialization.** When `js-opt=on` is active, `mires-link` replaces baseline representations wherever escape and alias analyses prove it safe: `Vec<T>` becomes a plain JS array (`NativeVec`) or parallel arrays (`SoA`), `&str`/`String` operates directly on UTF-8 byte strings (`ByteStr`, or selective `{ $b, $o, $l }` fat slices when non-stdlib `&str` pointer/offset provenance is demanded), `Option<&T>` uses a null niche, and private functions flatten struct arguments and return values across direct calls.
 - **Dual panic modes (`Abort` & `Unwind`).** `cargo mires build`/`compile` and `mires-build` default to `-Cpanic=abort` (`wasm32-unknown-unknown`) for minimal bundle size with zero landing pads, while `cargo mires test` and the compiler test suites default to `-Cpanic=unwind` (`targets/mires32-unwind.json`) so Rust panics (`__rt.js_panic_error`) and host throws run live Rust destructors (`Drop`) and support `std::panic::catch_unwind`. Compiler safety aborts (`__rt.js_abort`) always bypass cleanup and rethrow uncaught.
 
 ## Building from Source
@@ -385,9 +385,9 @@ Sysroots are cached under `build/sysroots/` and keyed by backend producer hash, 
 | --- | --- |
 | [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`new`, `init`, `build`, `check`, `compile`, `link`, `test`, `watch`, `bindgen`, `doctor`, `sysroot`, `setup`, `toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
 | [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
-| [`rcgjs-object/`](rcgjs-object/) | Slim `rustc`-independent wire object format, JIR-S schemas, and shared options |
-| `mires-jir-ssa/`, `mires-jsast/`, `jsc-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.mts`, and bundled `runtime/shim.js` emitter |
-| [`jsc-link/`](jsc-link/) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
+| [`mires-object/`](mires-object/) | Slim `rustc`-independent wire object format, JIR-S schemas, and shared options |
+| `mires-jir-ssa/`, `mires-jsast/`, `mires-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.mts`, and bundled `runtime/shim.js` emitter |
+| [`mires-link/`](mires-link/) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
 | [`structurizer/`](structurizer/) | Converts control-flow graphs into structured JavaScript control flow |
 | [`mires/`](mires/) | Ergonomic host-interop crate (`#[js_export]`, `#[js_opaque]`, `JsValue`, `JsString`, `JsArray`, `JsUint8Array`, `JsFn`, `JsCallback`, `Promise`, collections, `prelude`) |
 | [`mires-macro/`](mires-macro/) | Proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `#[derive(ToJs, FromJs)]`, `js_bindings!`, and inline `js!{}` blocks |

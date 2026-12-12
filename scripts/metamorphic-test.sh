@@ -924,8 +924,8 @@ fi
 # Pre-build the shared ESM runtime shim, keyed sysroot, and mires rlib once
 # before spawning parallel fixture workers.
 if [ "$has_mires_profile" -eq 1 ]; then
-	jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-	if ! "$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_dir/shim.mjs"; then
+	mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+	if ! "$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_dir/shim.mjs"; then
 		echo "metamorphic-test.sh: failed emitting ES module runtime shim" >&2
 		exit 1
 	fi

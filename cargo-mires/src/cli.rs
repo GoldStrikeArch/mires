@@ -2001,7 +2001,7 @@ Options:
         }
         Some("link") => {
             "\
-Relink cached `.o` object files and `.rlib` archives directly via `jsc-link`
+Relink cached `.o` object files and `.rlib` archives directly via `mires-link`
 
 Usage: cargo mires link --out <PATH> [OPTIONS]
 
@@ -2114,7 +2114,7 @@ Commands:
   build      Compile a crate to JavaScript and publish artifacts
   check      Typecheck a crate against the Mires sysroot without codegen
   compile    Compile a standalone `.rs` file directly to JavaScript
-  link       Relink cached `.o` / `.rlib` artifacts directly via `jsc-link`
+  link       Relink cached `.o` / `.rlib` artifacts directly via `mires-link`
   test       Compile and run Rust `#[test]` suites in Node.js (with optional `--diff`)
   watch      Rebuild automatically whenever Rust sources or Cargo.toml change
   sysroot    Ensure or rebuild the cached Mires sysroot

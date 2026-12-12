@@ -12,7 +12,7 @@
 //! for debugging and for comparing the two. `RCGJS_TEST_NODE_TIMEOUT` (seconds, 60 by default)
 //! bounds one program in a worker. A spawned node has no bound, as before.
 //!
-//! The unit tests inside `rcgjs-object/src` still spawn their node (seven programs a run, with
+//! The unit tests inside `mires-object/src` still spawn their node (seven programs a run, with
 //! `node -e`, `node <path>` and `node --check`): every byte of that crate's source files, its
 //! `#[cfg(test)]` code included, reaches the crate hash the backend dylib records, and that
 //! dylib's SHA-256 keys every sysroot.

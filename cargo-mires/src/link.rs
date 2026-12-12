@@ -1,4 +1,4 @@
-//! Direct artifact relinking (`cargo mires link`) via `jsc-link --link`.
+//! Direct artifact relinking (`cargo mires link`) via `mires-link --link`.
 //!
 //! Relinks cached `.o` CGU objects and `.rlib` archives with new link-time options (`--format`,
 //! `--runtime`, `--opt`, `--minify`, `--profile`, `--dts`, `--source-map`, `--chunk`, `--root`,
@@ -72,7 +72,7 @@ pub struct ResolvedLinkConfig {
 }
 
 /// Move-consumed proof that every `.o` object and `.rlib` archive in a [`ResolvedLinkConfig`]
-/// exists on disk and is ready to pass to `jsc-link --link`.
+/// exists on disk and is ready to pass to `mires-link --link`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadyLinkPlan {
     config: ResolvedLinkConfig,
@@ -110,7 +110,7 @@ impl ReadyLinkPlan {
         &self.config
     }
 
-    /// Execute the validated link plan via `jsc-link --link`.
+    /// Execute the validated link plan via `mires-link --link`.
     pub fn execute(self, mires_root_override: Option<&Path>) -> Result<()> {
         let started = Instant::now();
         let cfg = &self.config;
@@ -125,39 +125,39 @@ impl ReadyLinkPlan {
             )
         })?;
 
-        let jsc_link = resolve_jsc_link_bin(mires_root_override, cfg.verbose)?;
-        let args = build_jsc_link_args(cfg);
+        let mires_link = resolve_mires_link_bin(mires_root_override, cfg.verbose)?;
+        let args = build_mires_link_args(cfg);
 
         if cfg.verbose {
             eprintln!(
                 "cargo-mires (link): {} {}",
-                jsc_link.display(),
+                mires_link.display(),
                 args.join(" ")
             );
         }
 
-        let status = Command::new(&jsc_link)
+        let status = Command::new(&mires_link)
             .args(&args)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
             .map_err(|err| {
                 io_err(
-                    format!("failed to invoke `{}` for `--link`", jsc_link.display()),
+                    format!("failed to invoke `{}` for `--link`", mires_link.display()),
                     err,
                 )
             })?;
 
         if !status.success() {
             return Err(command_failed(
-                "jsc-link --link",
+                "mires-link --link",
                 format!("exited with {status}"),
             ));
         }
 
         if !cfg.out.is_file() {
             return Err(MiresError::Build(format!(
-                "`jsc-link --link` succeeded but expected output `{}` was not created",
+                "`mires-link --link` succeeded but expected output `{}` was not created",
                 cfg.out.display()
             )));
         }
@@ -187,7 +187,7 @@ impl ReadyLinkPlan {
                         })?;
                     }
                     build::emit_external_runtime(
-                        &jsc_link,
+                        &mires_link,
                         cfg.format,
                         cfg.minify.is_enabled(),
                         manifest,
@@ -277,8 +277,8 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     })
 }
 
-/// Build the exact CLI arguments passed to `jsc-link --link ...`.
-pub fn build_jsc_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
+/// Build the exact CLI arguments passed to `mires-link --link ...`.
+pub fn build_mires_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     let mut args = vec![
         "--link".to_owned(),
         "--out".to_owned(),
@@ -337,9 +337,12 @@ pub fn build_jsc_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     args
 }
 
-/// Locate the `jsc-link` executable via `JSC_LINK_BIN` or the active Mires toolchain without
+/// Locate the `mires-link` executable via `JSC_LINK_BIN` or the active Mires toolchain without
 /// triggering a sysroot build.
-pub fn resolve_jsc_link_bin(mires_root_override: Option<&Path>, verbose: bool) -> Result<PathBuf> {
+pub fn resolve_mires_link_bin(
+    mires_root_override: Option<&Path>,
+    verbose: bool,
+) -> Result<PathBuf> {
     if let Some(env_bin) = env::var_os("JSC_LINK_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -349,18 +352,18 @@ pub fn resolve_jsc_link_bin(mires_root_override: Option<&Path>, verbose: bool) -
         }
     }
     let source = toolchain::resolve_toolchain_source(mires_root_override)?;
-    resolve_jsc_link_from_source(&source, verbose)
+    resolve_mires_link_from_source(&source, verbose)
 }
 
-fn resolve_jsc_link_from_source(source: &ToolchainSource, verbose: bool) -> Result<PathBuf> {
+fn resolve_mires_link_from_source(source: &ToolchainSource, verbose: bool) -> Result<PathBuf> {
     match source {
         ToolchainSource::InstalledBundle { root, manifest } => {
-            let candidate = manifest.jsc_link.join_onto(root);
+            let candidate = manifest.mires_link.join_onto(root);
             if !candidate.is_file() {
                 return Err(MiresError::Toolchain(format!(
                     "installed toolchain at `{}` is missing linker `{}`",
                     root.display(),
-                    manifest.jsc_link
+                    manifest.mires_link
                 )));
             }
             Ok(candidate)
@@ -368,14 +371,14 @@ fn resolve_jsc_link_from_source(source: &ToolchainSource, verbose: bool) -> Resu
         ToolchainSource::SourceCheckout(checkout_root) => {
             let release_bin = checkout_root
                 .join("target/release")
-                .join(toolchain::current_jsc_link_filename());
+                .join(toolchain::current_mires_link_filename());
             if release_bin.is_file() {
                 return Ok(release_bin);
             }
             let channel = sysroot::read_pinned_channel(checkout_root);
-            let (_dylib, jsc_link) =
+            let (_dylib, mires_link) =
                 toolchain::ensure_checkout_backend_built(checkout_root, &channel, verbose)?;
-            Ok(jsc_link)
+            Ok(mires_link)
         }
     }
 }
@@ -481,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_jsc_link_args_for_all_options() {
+    fn builds_mires_link_args_for_all_options() {
         let opts = LinkCliOptions {
             out: PathBuf::from("dist/app.mjs"),
             objects: vec![PathBuf::from("build/a.o"), PathBuf::from("build/b.o")],
@@ -503,7 +506,7 @@ mod tests {
             ..Default::default()
         };
         let cfg = resolve_link_config(&opts).unwrap();
-        let args = build_jsc_link_args(&cfg);
+        let args = build_mires_link_args(&cfg);
 
         assert_eq!(args[0], "--link");
         assert!(args.windows(2).any(|w| w == ["--out", "dist/app.mjs"]));
@@ -527,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_input_files_and_resolves_bundle_jsc_link() {
+    fn validates_input_files_and_resolves_bundle_mires_link() {
         let dir = temp_dir("inputs");
         let obj = dir.join("unit.o");
         let rlib = dir.join("libcore.rlib");
@@ -562,7 +565,7 @@ mod tests {
 
         let bin_dir = dir.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        let fake_linker = bin_dir.join("jsc-link");
+        let fake_linker = bin_dir.join("mires-link");
         fs::write(&fake_linker, b"#!/bin/sh\n").unwrap();
         let source = ToolchainSource::InstalledBundle {
             root: dir.clone(),
@@ -572,7 +575,7 @@ mod tests {
                 channel: "nightly-2026-07-27".to_owned(),
                 host: "aarch64-apple-darwin".to_owned(),
                 dylib: SafeRelPath::parse("bin/librustc_codegen_mires.dylib").unwrap(),
-                jsc_link: SafeRelPath::parse("bin/jsc-link").unwrap(),
+                mires_link: SafeRelPath::parse("bin/mires-link").unwrap(),
                 dylib_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
                 target_spec: SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
                 prebuilt_sysroots: BTreeMap::new(),
@@ -580,7 +583,7 @@ mod tests {
             },
         };
         assert_eq!(
-            resolve_jsc_link_from_source(&source, false).unwrap(),
+            resolve_mires_link_from_source(&source, false).unwrap(),
             fake_linker
         );
 

@@ -28,10 +28,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rcgjs_object::ident::fnv1a64;
+use mires_object::ident::fnv1a64;
 #[cfg(test)]
-use rcgjs_object::ident::push_json_string as push_string;
-use rcgjs_object::item::{ItemMap, LinkItem, MapSegment};
+use mires_object::ident::push_json_string as push_string;
+use mires_object::item::{ItemMap, LinkItem, MapSegment};
 
 use crate::jsast::Mapping;
 
@@ -1033,12 +1033,12 @@ mod tests {
         use std::collections::BTreeSet;
 
         let make_item = |name: &str, js: &str, map: ItemMap| LinkItem {
-            name: rcgjs_object::item::JsName::new(name.to_owned()),
-            kind: rcgjs_object::item::ItemKind::Fn,
+            name: mires_object::item::JsName::new(name.to_owned()),
+            kind: mires_object::item::ItemKind::Fn,
             js: js.to_owned(),
             refs: BTreeSet::new(),
             zombies: Vec::new(),
-            linkage: rcgjs_object::item::Linkage::internal(),
+            linkage: mires_object::item::Linkage::internal(),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
             synthesized: None,

@@ -180,21 +180,21 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 		touch_compiler=1
 		add_crate rustc_codegen_mires
 		;;
-	rcgjs-object/*)
+	mires-object/*)
 		touch_compiler=1
-		add_crate rcgjs-object
-		add_crate jsc-link
+		add_crate mires-object
+		add_crate mires-link
 		;;
-	mires-jir-ssa/* | mires-jsast/* | jsc-runtime/*)
+	mires-jir-ssa/* | mires-jsast/* | mires-runtime/*)
 		touch_compiler=1
 		add_crate "${f%%/*}"
-		add_crate jsc-link
+		add_crate mires-link
 		;;
-	jsc-link/*)
+	mires-link/*)
 		touch_compiler=1
-		add_crate jsc-link
+		add_crate mires-link
 		;;
-	rcgjs-interp/* | structurizer/*)
+	mires-interp/* | structurizer/*)
 		touch_compiler=1
 		add_crate "${f%%/*}"
 		;;
@@ -204,7 +204,7 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 	runtime/*)
 		touch_compiler=1
 		touch_runtime=1
-		add_crate jsc-runtime
+		add_crate mires-runtime
 		;;
 	cargo-mires/*)
 		touch_cli=1
@@ -280,7 +280,7 @@ if [ "$run_all" -eq 1 ]; then
 	touch_plugins=1
 	touch_react_bindgen=1
 	touch_scaffold=1
-	for c in rcgjs-object mires-jir-ssa mires-jsast jsc-runtime jsc-link cargo-mires mires-build; do
+	for c in mires-object mires-jir-ssa mires-jsast mires-runtime mires-link cargo-mires mires-build; do
 		add_crate "$c"
 	done
 fi
@@ -376,9 +376,9 @@ fi
 
 # 4. Runtime / JS harness tests if runtime/shim* or scripts/*.mjs changed.
 if [ "$touch_runtime" -eq 1 ]; then
-	if [ "$compiler_built" -eq 0 ] && [ ! -f "$root/target/release/jsc-link" ] && [ ! -f "$root/target/debug/jsc-link" ]; then
-		step "Building jsc-link for runtime shim tests"
-		cargo build --locked -p jsc-link
+	if [ "$compiler_built" -eq 0 ] && [ ! -f "$root/target/release/mires-link" ] && [ ! -f "$root/target/debug/mires-link" ]; then
+		step "Building mires-link for runtime shim tests"
+		cargo build --locked -p mires-link
 	fi
 	step "Node runtime & shim unit tests"
 	node --test \

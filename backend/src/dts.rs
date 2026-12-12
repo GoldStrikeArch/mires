@@ -1,6 +1,6 @@
 //! `.d.ts` synthesis, `TyCtxt` side: maps Rust function signatures to [`Dts`] records.
 //!
-//! The [`Dts`] wire types live in [`rcgjs_object::dts`] and the link-time `.d.ts` writer lives
+//! The [`Dts`] wire types live in [`mires_object::dts`] and the link-time `.d.ts` writer lives
 //! in `mires_jsast::dts`; the link step
 //! has no `TyCtxt` to walk Rust types with, and this half writes nothing to disk.
 //!
@@ -31,13 +31,13 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 
-use rcgjs_object::dts::{DtsParam, DtsTypeDecl};
-use rcgjs_object::jir::types::{BoundaryKind, WireEnumRepr};
+use mires_object::dts::{DtsParam, DtsTypeDecl};
+use mires_object::jir::types::{BoundaryKind, WireEnumRepr};
 
 use crate::jir::classify::classify_boundary;
 use crate::value::{jir_enum_repr, TAG};
 
-pub(crate) use rcgjs_object::dts::Dts;
+pub(crate) use mires_object::dts::Dts;
 
 /// Safety depth ceiling for non-nominal structural recursion; nominal structs and enums break
 /// cycles immediately via `DtsState::resolved_names` before checking this ceiling.
@@ -290,7 +290,7 @@ fn is_mires_js_error<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 /// Extracts raw `///` doc comment lines from an exported function item, if any.
 ///
 /// Comment-closing `*/` sequences are left unescaped here and escaped once on render in
-/// [`rcgjs_object::dts`].
+/// [`mires_object::dts`].
 fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<String> {
     let ty::InstanceKind::Item(def_id) = instance.def else {
         return Vec::new();

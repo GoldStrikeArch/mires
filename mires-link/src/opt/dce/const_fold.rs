@@ -1,0 +1,3165 @@
+//! Constant propagation and folding over JIR-R: promoted constant references, static and
+//! known-variant discriminants, constant comparisons, settled asserts, and constant switches.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mires_object::index_vec::IndexVec;
+
+use crate::jir::interns::Interns;
+use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueDef, ValueId};
+use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
+use crate::jir::types::{AdtKind, EnumRepr, FloatWidth, IntWidth, TypeKind};
+use crate::jir::TypeTable;
+
+use super::super::cfg::{mask, mask_bits};
+use super::super::witness::{CmpOp, ConstArithOp, IntBytes, ScalarBits, Witness};
+use super::{
+    is_direct_non_cloned, peeled_desc, ptr_info_fast, reset_index_vec, signed_value, CfgMutation,
+    DceScratch, OpPresence, RoundCache,
+};
+
+/// Whether `tree` is a self-contained value tree that can materialize directly as `OpKind::Const`
+/// for a direct, non-cloned type.
+fn is_direct_const_tree(tree: &ConstTree) -> bool {
+    match tree {
+        ConstTree::Unit | ConstTree::Scalar { .. } => true,
+        ConstTree::Variant { fields, .. } | ConstTree::Aggregate(fields) => {
+            fields.iter().all(is_direct_const_tree)
+        }
+        _ => false,
+    }
+}
+
+/// Projects a constant array or slice `ConstTree` at index `idx` (or `len - idx` when `from_end`).
+fn index_const_tree<'a>(
+    table: &TypeTable,
+    tree: &'a ConstTree,
+    ty: TypeId,
+    offset: u64,
+    from_end: bool,
+) -> Option<(&'a ConstTree, TypeId)> {
+    match (table.get(ty).map(|d| &d.kind), tree) {
+        (Some(TypeKind::Array { element, length }), ConstTree::Aggregate(elems)) => {
+            if elems.len() as u64 != *length {
+                return None;
+            }
+            let idx = if from_end {
+                length.checked_sub(offset)?
+            } else {
+                offset
+            };
+            if idx >= *length {
+                return None;
+            }
+            let elem_tree = elems.get(usize::try_from(idx).ok()?)?;
+            Some((elem_tree, *element))
+        }
+        (Some(TypeKind::Slice(element)), ConstTree::Slice(elems)) => {
+            let len = elems.len() as u64;
+            let idx = if from_end {
+                len.checked_sub(offset)?
+            } else {
+                offset
+            };
+            if idx >= len {
+                return None;
+            }
+            let elem_tree = elems.get(usize::try_from(idx).ok()?)?;
+            Some((elem_tree, *element))
+        }
+        _ => None,
+    }
+}
+
+/// Steps a `(ConstTree, TypeId)` through `[Downcast?, Field | ConstantIndex | Index(const)]*`
+/// projections of a `BorrowView`.
+fn project_const_tree<'a>(
+    table: &TypeTable,
+    values: &IndexVec<ValueId, ValueDef>,
+    scalar_consts: Option<&IndexVec<ValueId, Option<(u128, u8)>>>,
+    mut tree: &'a ConstTree,
+    mut ty: TypeId,
+    proj: &[Proj],
+) -> Option<(&'a ConstTree, TypeId)> {
+    let mut pending_variant: Option<u32> = None;
+    for step in proj {
+        match *step {
+            Proj::Downcast { variant } => {
+                if pending_variant.is_some() {
+                    return None;
+                }
+                pending_variant = Some(variant);
+            }
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let desc = table.field(ty, pending_variant, field)?;
+                if desc.ty != field_ty {
+                    return None;
+                }
+                // Transparent wrappers (`struct S(Result<i32, ()>)`, `ManuallyDrop<T>`, etc.)
+                // encode their `ConstTree` directly at the inner field's type rather than wrapping
+                // it in `ConstTree::Aggregate([inner])`. Projecting the transparent field keeps
+                // `tree` intact and advances `ty`; any sibling ZST field declines safely.
+                if pending_variant.is_none() {
+                    if let Some(inner) = table.transparent_field(ty) {
+                        if field == inner.field && inner.ty == field_ty {
+                            ty = field_ty;
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+                let next_tree = match tree {
+                    ConstTree::Variant { variant, fields } => {
+                        if !matches!(
+                            table.get(ty).map(|d| &d.kind),
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Enum { .. },
+                                ..
+                            })
+                        ) {
+                            return None;
+                        }
+                        if let Some(expected) = pending_variant {
+                            if *variant != expected {
+                                return None;
+                            }
+                        }
+                        fields.get(field as usize)?
+                    }
+                    ConstTree::Aggregate(fields) if pending_variant.is_none() => {
+                        fields.get(field as usize)?
+                    }
+                    _ => return None,
+                };
+                pending_variant = None;
+                tree = next_tree;
+                ty = field_ty;
+            }
+            Proj::ConstantIndex {
+                offset, from_end, ..
+            } if pending_variant.is_none() => {
+                let (next_tree, next_ty) = index_const_tree(table, tree, ty, offset, from_end)?;
+                tree = next_tree;
+                ty = next_ty;
+            }
+            Proj::Index(idx_val) if pending_variant.is_none() => {
+                let (false, bits) = table.int_info(values[idx_val].ty)? else {
+                    return None;
+                };
+                let (raw, raw_bytes) = scalar_consts?.get(idx_val).copied().flatten()?;
+                let idx = u64::try_from(mask_bits(mask(raw, raw_bytes), bits)).ok()?;
+                let (next_tree, next_ty) = index_const_tree(table, tree, ty, idx, false)?;
+                tree = next_tree;
+                ty = next_ty;
+            }
+            _ => return None,
+        }
+    }
+    if pending_variant.is_some() {
+        return None;
+    }
+    Some((tree, ty))
+}
+
+type ConstValTaintsAndScalars = (
+    Option<IndexVec<ValueId, Option<(u128, u8)>>>,
+    Option<IndexVec<ValueId, bool>>,
+);
+
+fn collect_const_val_taints_and_scalars(
+    func: &Func,
+    need_scalars: bool,
+    need_tainted: bool,
+) -> ConstValTaintsAndScalars {
+    if !need_scalars && !need_tainted {
+        return (None, None);
+    }
+    let n_values = func.values.len();
+    let mut scalar_consts: Option<IndexVec<ValueId, Option<(u128, u8)>>> =
+        need_scalars.then(|| IndexVec::from_elem(None, n_values));
+    let mut has_scalars = false;
+    let mut tainted: Option<IndexVec<ValueId, bool>> =
+        need_tainted.then(|| IndexVec::from_elem(false, n_values));
+    let mut derived_from: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut copy_moves: Vec<(ValueId, ValueId)> = Vec::new();
+    let mark_tainted = |v: ValueId, tainted: &mut Option<IndexVec<ValueId, bool>>| {
+        if let Some(slot) = tainted.as_mut().and_then(|t| t.get_mut(v)) {
+            *slot = true;
+        }
+    };
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::SetField { base, v, .. } => {
+                    mark_tainted(*base, &mut tainted);
+                    mark_tainted(*v, &mut tainted);
+                }
+                OpKind::SetDiscriminant { base, .. } => {
+                    mark_tainted(*base, &mut tainted);
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } => {
+                    mark_tainted(*v, &mut tainted);
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    glue,
+                    ..
+                } if !matches!(glue, crate::jir::semantic::DropGlue::None) => {
+                    mark_tainted(*v, &mut tainted);
+                }
+                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                    if let (Some(consts), Some(res)) = (scalar_consts.as_mut(), op.result) {
+                        consts[res] = Some((*bits, *bytes));
+                        has_scalars = true;
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    if let Some(res) = op.result {
+                        if need_tainted {
+                            derived_from.push((res, *src));
+                        }
+                        if need_scalars {
+                            copy_moves.push((res, *src));
+                        }
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    mutable: false,
+                    ..
+                } => {
+                    if need_tainted {
+                        if let Some(res) = op.result {
+                            derived_from.push((res, *src));
+                        }
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::Deref(_)
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Assert { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::SpillRead(_)
+                | OpKind::Drop { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. } => {}
+                other if need_tainted => {
+                    other.for_each_use(|u| {
+                        mark_tainted(u, &mut tainted);
+                    });
+                }
+                _ => {}
+            }
+        }
+        if need_tainted {
+            match &block.term {
+                crate::jir::repr::RTerm::Return(Some(v)) => {
+                    mark_tainted(*v, &mut tainted);
+                }
+                crate::jir::repr::RTerm::Goto(target) => {
+                    for &v in &target.args {
+                        mark_tainted(v, &mut tainted);
+                    }
+                }
+                crate::jir::repr::RTerm::Switch { cases, default, .. } => {
+                    for case in cases {
+                        for &v in &case.target.args {
+                            mark_tainted(v, &mut tainted);
+                        }
+                    }
+                    for &v in &default.args {
+                        mark_tainted(v, &mut tainted);
+                    }
+                }
+                crate::jir::repr::RTerm::Invoke { normal, unwind, .. } => {
+                    for &v in &normal.args {
+                        mark_tainted(v, &mut tainted);
+                    }
+                    for &v in &unwind.args {
+                        mark_tainted(v, &mut tainted);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(tainted_map) = tainted.as_mut() {
+        if !derived_from.is_empty() {
+            loop {
+                let mut changed = false;
+                for &(dst, src) in &derived_from {
+                    if tainted_map[dst] && !tainted_map[src] {
+                        tainted_map[src] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(consts) = scalar_consts.as_mut() {
+        if has_scalars && !copy_moves.is_empty() {
+            for _ in 0..4 {
+                let mut changed = false;
+                for &(res, src) in &copy_moves {
+                    if consts[res].is_none() {
+                        if let Some(c) = consts[src] {
+                            consts[res] = Some(c);
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+    }
+    (scalar_consts, tainted)
+}
+
+/// Whether `ty` (or any transitively inline-contained field/element) may carry interior mutability
+/// (`UnsafeCell` / `SyncUnsafeCell` / opaque transparent wrapper).
+fn contains_interior_mutability(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    root: TypeId,
+) -> bool {
+    let Some(root_desc) = table.get(root) else {
+        return false;
+    };
+    if root_desc.js.transparent.is_none()
+        && !matches!(
+            root_desc.kind,
+            TypeKind::Array { .. }
+                | TypeKind::Slice(_)
+                | TypeKind::Pattern(_)
+                | TypeKind::Tuple(_)
+                | TypeKind::Adt { .. }
+        )
+    {
+        return false;
+    }
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let Some(desc) = table.get(ty) else {
+            continue;
+        };
+        let is_cell = match interns {
+            Some(interns) => crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns),
+            None => match &desc.kind {
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } => fields.is_empty() && desc.js.transparent.is_some(),
+                TypeKind::Adt {
+                    kind: AdtKind::Opaque,
+                    ..
+                } => desc.js.transparent.is_some(),
+                _ => false,
+            },
+        };
+        if is_cell {
+            return true;
+        }
+        if let Some(inner) = desc.js.transparent {
+            stack.push(inner.ty);
+        }
+        match &desc.kind {
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    stack.extend(fields.iter().map(|f| f.ty));
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants {
+                        stack.extend(variant.fields.iter().map(|f| f.ty));
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+fn scalar_matches_pointee_size(table: &TypeTable, pointee: TypeId, bytes: u8) -> bool {
+    if let Some(sz) = table.get(pointee).and_then(|d| d.layout.size()) {
+        return sz == u64::from(bytes);
+    }
+    if let Some((_, bits)) = table.int_info(pointee) {
+        return bits / 8 == u32::from(bytes);
+    }
+    match peeled_desc(table, pointee).map(|d| &d.kind) {
+        Some(TypeKind::Bool) => bytes == 1,
+        Some(TypeKind::Char) => bytes == 4,
+        Some(TypeKind::Float(w)) => {
+            let expected = match w {
+                FloatWidth::F16 => 2,
+                FloatWidth::F32 => 4,
+                FloatWidth::F64 => 8,
+                FloatWidth::F128 => 16,
+            };
+            bytes == expected
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConstRefTarget {
+    /// Immutable pointer to a single promoted constant tree stored in `single_pool`.
+    Single(u32),
+    /// Immutable pointer to a promoted constant array/slice stored in `seq_pool`.
+    Seq { seq_idx: u32, pointee: TypeId },
+    /// Immutable pointer to element `index` of `seq_pool[seq_idx]`.
+    Elem { seq_idx: u32, index: usize },
+}
+
+fn const_ref_pointee(
+    target: ConstRefTarget,
+    single_pool: &[(ConstTree, TypeId)],
+    seq_pool: &[(Vec<ConstTree>, TypeId)],
+) -> TypeId {
+    match target {
+        ConstRefTarget::Single(idx) => single_pool[idx as usize].1,
+        ConstRefTarget::Seq { pointee, .. } => pointee,
+        ConstRefTarget::Elem { seq_idx, .. } => seq_pool[seq_idx as usize].1,
+    }
+}
+
+fn const_unsigned_index(
+    table: &TypeTable,
+    values: &IndexVec<ValueId, ValueDef>,
+    scalar_consts: Option<&IndexVec<ValueId, Option<(u128, u8)>>>,
+    idx_val: ValueId,
+    len: usize,
+) -> Option<usize> {
+    let (false, bits) = table.int_info(values[idx_val].ty)? else {
+        return None;
+    };
+    let (raw, raw_bytes) = scalar_consts?.get(idx_val).copied().flatten()?;
+    let idx = usize::try_from(mask_bits(mask(raw, raw_bytes), bits)).ok()?;
+    (idx < len).then_some(idx)
+}
+
+fn apply_const_ptr_offset(
+    table: &TypeTable,
+    values: &IndexVec<ValueId, ValueDef>,
+    scalar_consts: Option<&IndexVec<ValueId, Option<(u128, u8)>>>,
+    index: usize,
+    seq_len: usize,
+    offset_val: ValueId,
+) -> Option<usize> {
+    let (signed, bits) = table.int_info(values[offset_val].ty)?;
+    let (raw, raw_bytes) = scalar_consts?.get(offset_val).copied().flatten()?;
+    let masked = mask_bits(mask(raw, raw_bytes), bits);
+    let new_idx = if signed {
+        let delta = signed_value(masked, bits);
+        let sum = i128::try_from(index).ok()?.checked_add(delta)?;
+        usize::try_from(sum).ok()?
+    } else {
+        let sum = u128::try_from(index).ok()?.checked_add(masked)?;
+        usize::try_from(sum).ok()?
+    };
+    (new_idx <= seq_len).then_some(new_idx)
+}
+
+struct ConstRefEnv<'a> {
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    scalar_consts: Option<IndexVec<ValueId, Option<(u128, u8)>>>,
+    tainted: Option<IndexVec<ValueId, bool>>,
+    const_refs: IndexVec<ValueId, Option<ConstRefTarget>>,
+    single_pool: Vec<(ConstTree, TypeId)>,
+    seq_pool: Vec<(Vec<ConstTree>, TypeId)>,
+    const_vals: Option<IndexVec<ValueId, Option<u32>>>,
+    val_pool: Vec<(ConstTree, TypeId)>,
+    resolved: usize,
+}
+
+impl<'a> ConstRefEnv<'a> {
+    fn new(
+        func: &Func,
+        table: &'a TypeTable,
+        interns: Option<&'a Interns>,
+        need_scalars: bool,
+        has_const_val: bool,
+    ) -> Self {
+        let (scalar_consts, tainted) =
+            collect_const_val_taints_and_scalars(func, need_scalars, has_const_val);
+        let n_values = func.values.len();
+        Self {
+            table,
+            interns,
+            scalar_consts,
+            tainted,
+            const_refs: IndexVec::from_elem(None, n_values),
+            single_pool: Vec::new(),
+            seq_pool: Vec::new(),
+            const_vals: has_const_val.then(|| IndexVec::from_elem(None, n_values)),
+            val_pool: Vec::new(),
+            resolved: 0,
+        }
+    }
+
+    fn record_ref(&mut self, result: ValueId, target: ConstRefTarget) {
+        self.const_refs[result] = Some(target);
+        self.resolved += 1;
+    }
+
+    fn push_single(&mut self, result: ValueId, tree: ConstTree, ty: TypeId) {
+        let idx = self.single_pool.len() as u32;
+        self.single_pool.push((tree, ty));
+        self.record_ref(result, ConstRefTarget::Single(idx));
+    }
+
+    fn step_view(
+        &mut self,
+        values: &IndexVec<ValueId, ValueDef>,
+        result: ValueId,
+        res_ty: TypeId,
+        src: ValueId,
+        path: &[Proj],
+        is_raw_view: bool,
+    ) {
+        if let [Proj::Deref, rest @ ..] = path {
+            let Some(src_target) = self.const_refs[src] else {
+                return;
+            };
+            let Some((to_pt, false, to_is_raw)) = ptr_info_fast(self.table, res_ty) else {
+                return;
+            };
+            if to_is_raw != is_raw_view
+                || contains_interior_mutability(self.table, self.interns, to_pt)
+            {
+                return;
+            }
+            if rest.is_empty() {
+                if const_ref_pointee(src_target, &self.single_pool, &self.seq_pool) == to_pt {
+                    self.record_ref(result, src_target);
+                }
+                return;
+            }
+            match src_target {
+                ConstRefTarget::Seq { seq_idx, .. } => {
+                    let (elems, elem_ty) = &self.seq_pool[seq_idx as usize];
+                    let (first, tail) = (&rest[0], &rest[1..]);
+                    let idx_opt = match *first {
+                        Proj::ConstantIndex {
+                            offset, from_end, ..
+                        } => {
+                            let len = elems.len() as u64;
+                            let raw_idx = if from_end {
+                                len.checked_sub(offset)
+                            } else {
+                                Some(offset)
+                            };
+                            raw_idx
+                                .and_then(|i| (i < len).then(|| usize::try_from(i).ok()).flatten())
+                        }
+                        Proj::Index(idx_val) => const_unsigned_index(
+                            self.table,
+                            values,
+                            self.scalar_consts.as_ref(),
+                            idx_val,
+                            elems.len(),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(elem_idx) = idx_opt {
+                        if tail.is_empty() {
+                            if *elem_ty == to_pt {
+                                self.record_ref(
+                                    result,
+                                    ConstRefTarget::Elem {
+                                        seq_idx,
+                                        index: elem_idx,
+                                    },
+                                );
+                            }
+                        } else if let Some((sub_tree, sub_ty)) = project_const_tree(
+                            self.table,
+                            values,
+                            self.scalar_consts.as_ref(),
+                            &elems[elem_idx],
+                            *elem_ty,
+                            tail,
+                        ) {
+                            if sub_ty == to_pt {
+                                let cloned = sub_tree.clone();
+                                self.push_single(result, cloned, sub_ty);
+                            }
+                        }
+                    }
+                }
+                ConstRefTarget::Single(s_idx) => {
+                    let (base_tree, base_ty) = &self.single_pool[s_idx as usize];
+                    if let Some((sub_tree, sub_ty)) = project_const_tree(
+                        self.table,
+                        values,
+                        self.scalar_consts.as_ref(),
+                        base_tree,
+                        *base_ty,
+                        rest,
+                    ) {
+                        if sub_ty == to_pt {
+                            let cloned = sub_tree.clone();
+                            self.push_single(result, cloned, sub_ty);
+                        }
+                    }
+                }
+                ConstRefTarget::Elem { seq_idx, index } => {
+                    let (elems, elem_ty) = &self.seq_pool[seq_idx as usize];
+                    if let Some(base_tree) = elems.get(index) {
+                        if let Some((sub_tree, sub_ty)) = project_const_tree(
+                            self.table,
+                            values,
+                            self.scalar_consts.as_ref(),
+                            base_tree,
+                            *elem_ty,
+                            rest,
+                        ) {
+                            if sub_ty == to_pt {
+                                let cloned = sub_tree.clone();
+                                self.push_single(result, cloned, sub_ty);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !is_raw_view {
+            let Some(src_idx) = self.const_vals.as_ref().and_then(|vals| vals[src]) else {
+                return;
+            };
+            let Some((to_pt, false, false)) = ptr_info_fast(self.table, res_ty) else {
+                return;
+            };
+            if contains_interior_mutability(self.table, self.interns, to_pt) {
+                return;
+            }
+            {
+                let (base_tree, base_ty) = &self.val_pool[src_idx as usize];
+                if let Some((sub_tree, sub_ty)) = project_const_tree(
+                    self.table,
+                    values,
+                    self.scalar_consts.as_ref(),
+                    base_tree,
+                    *base_ty,
+                    path,
+                ) {
+                    if sub_ty == to_pt {
+                        let cloned = sub_tree.clone();
+                        self.push_single(result, cloned, sub_ty);
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_cast(
+        &mut self,
+        result: ValueId,
+        res_ty: TypeId,
+        kind: CastKind,
+        src: ValueId,
+        to: TypeId,
+    ) {
+        if res_ty != to {
+            return;
+        }
+        let Some(src_target) = self.const_refs[src] else {
+            return;
+        };
+        let Some((to_pt, false, _)) = ptr_info_fast(self.table, to) else {
+            return;
+        };
+        if contains_interior_mutability(self.table, self.interns, to_pt) {
+            return;
+        }
+        let from_pt = const_ref_pointee(src_target, &self.single_pool, &self.seq_pool);
+        if from_pt == to_pt {
+            self.record_ref(result, src_target);
+        } else if let ConstRefTarget::Seq { seq_idx, .. } = src_target {
+            let elem_ty = self.seq_pool[seq_idx as usize].1;
+            if matches!(
+                self.table.get(from_pt).map(|d| &d.kind),
+                Some(TypeKind::Array { element, .. }) if *element == elem_ty
+            ) && matches!(
+                self.table.get(to_pt).map(|d| &d.kind),
+                Some(TypeKind::Slice(to_el)) if *to_el == elem_ty
+            ) {
+                self.record_ref(
+                    result,
+                    ConstRefTarget::Seq {
+                        seq_idx,
+                        pointee: to_pt,
+                    },
+                );
+            } else if matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion)
+                && to_pt == elem_ty
+            {
+                self.record_ref(result, ConstRefTarget::Elem { seq_idx, index: 0 });
+            }
+        }
+    }
+
+    fn step_ptr_offset(
+        &mut self,
+        values: &IndexVec<ValueId, ValueDef>,
+        result: ValueId,
+        res_ty: TypeId,
+        base: ValueId,
+        delta: ValueId,
+    ) {
+        let Some(ConstRefTarget::Elem { seq_idx, index }) = self.const_refs[base] else {
+            return;
+        };
+        let (elems, elem_ty) = &self.seq_pool[seq_idx as usize];
+        if !ptr_info_fast(self.table, res_ty)
+            .is_some_and(|(pt, is_mut, _)| !is_mut && pt == *elem_ty)
+        {
+            return;
+        }
+        if let Some(new_idx) = apply_const_ptr_offset(
+            self.table,
+            values,
+            self.scalar_consts.as_ref(),
+            index,
+            elems.len(),
+            delta,
+        ) {
+            self.record_ref(
+                result,
+                ConstRefTarget::Elem {
+                    seq_idx,
+                    index: new_idx,
+                },
+            );
+        }
+    }
+
+    fn step_slice_get_unchecked(
+        &mut self,
+        values: &IndexVec<ValueId, ValueDef>,
+        result: ValueId,
+        res_ty: TypeId,
+        base: ValueId,
+        idx_val: ValueId,
+    ) {
+        let Some(ConstRefTarget::Seq { seq_idx, .. }) = self.const_refs[base] else {
+            return;
+        };
+        let (elems, elem_ty) = &self.seq_pool[seq_idx as usize];
+        if !ptr_info_fast(self.table, res_ty)
+            .is_some_and(|(pt, is_mut, _)| !is_mut && pt == *elem_ty)
+        {
+            return;
+        }
+        if let Some(elem_idx) = const_unsigned_index(
+            self.table,
+            values,
+            self.scalar_consts.as_ref(),
+            idx_val,
+            elems.len(),
+        ) {
+            self.record_ref(
+                result,
+                ConstRefTarget::Elem {
+                    seq_idx,
+                    index: elem_idx,
+                },
+            );
+        }
+    }
+
+    fn seed_and_collect_prop_ops(&mut self, func: &Func) -> Vec<(RBlockId, usize)> {
+        let mut prop_ops: Vec<(RBlockId, usize)> = Vec::new();
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            for (op_idx, op) in block.all_ops().enumerate() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                let res_def = func.values[result];
+                if res_def.carrier != Carrier::Baseline {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Const(ConstTree::Reference(inner)) => {
+                        if let Some((pointee, false, _)) = ptr_info_fast(self.table, res_def.ty) {
+                            if !contains_interior_mutability(self.table, self.interns, pointee) {
+                                match (self.table.get(pointee).map(|d| &d.kind), inner.as_ref()) {
+                                    (
+                                        Some(TypeKind::Array { element, length }),
+                                        ConstTree::Aggregate(elems),
+                                    ) if elems.len() as u64 == *length => {
+                                        let seq_idx = self.seq_pool.len() as u32;
+                                        self.seq_pool.push((elems.clone(), *element));
+                                        self.record_ref(
+                                            result,
+                                            ConstRefTarget::Seq { seq_idx, pointee },
+                                        );
+                                    }
+                                    _ => self.push_single(result, (**inner).clone(), pointee),
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Const(ConstTree::ConstSlot { index, elements }) => {
+                        if let Some((pointee, false, _)) = ptr_info_fast(self.table, res_def.ty) {
+                            let idx = *index as usize;
+                            if idx <= elements.len()
+                                && !contains_interior_mutability(self.table, self.interns, pointee)
+                            {
+                                let seq_idx = self.seq_pool.len() as u32;
+                                self.seq_pool.push((elements.clone(), pointee));
+                                self.record_ref(
+                                    result,
+                                    ConstRefTarget::Elem {
+                                        seq_idx,
+                                        index: idx,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    OpKind::Const(ConstTree::Slice(elems)) => {
+                        if let Some((pointee, false, _)) = ptr_info_fast(self.table, res_def.ty) {
+                            if let Some(TypeKind::Slice(element)) =
+                                self.table.get(pointee).map(|d| &d.kind)
+                            {
+                                if !contains_interior_mutability(self.table, self.interns, *element)
+                                {
+                                    let seq_idx = self.seq_pool.len() as u32;
+                                    self.seq_pool.push((elems.clone(), *element));
+                                    self.record_ref(
+                                        result,
+                                        ConstRefTarget::Seq { seq_idx, pointee },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Const(tree @ (ConstTree::Aggregate(_) | ConstTree::Variant { .. }))
+                        if self.tainted.as_ref().is_some_and(|t| !t[result]) =>
+                    {
+                        if let Some(vals) = self.const_vals.as_mut() {
+                            let idx = self.val_pool.len() as u32;
+                            self.val_pool.push((tree.clone(), res_def.ty));
+                            vals[result] = Some(idx);
+                            self.resolved += 1;
+                        }
+                    }
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::BorrowView {
+                        root: Root::Value(_),
+                        mutable: false,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(_),
+                        mutable: false,
+                        ..
+                    }
+                    | OpKind::Cast {
+                        kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                        ..
+                    }
+                    | OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        ..
+                    } => prop_ops.push((block_id, op_idx)),
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.len() == 2
+                            && self.interns.is_some_and(|i| {
+                                matches!(
+                                    i.str(*name),
+                                    Some("offset" | "arith_offset" | "slice_get_unchecked")
+                                )
+                            }) =>
+                    {
+                        prop_ops.push((block_id, op_idx));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        prop_ops
+    }
+
+    fn step_prop_op(&mut self, values: &IndexVec<ValueId, ValueDef>, op: &Op) {
+        let Some(result) = op.result else {
+            return;
+        };
+        if self.const_refs[result].is_some()
+            || self
+                .const_vals
+                .as_ref()
+                .is_some_and(|vals| vals[result].is_some())
+        {
+            return;
+        }
+        let res_def = values[result];
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => {
+                if let Some(target) = self.const_refs[*src] {
+                    let pointee = const_ref_pointee(target, &self.single_pool, &self.seq_pool);
+                    if ptr_info_fast(self.table, res_def.ty)
+                        .is_some_and(|(pt, is_mut, _)| !is_mut && pt == pointee)
+                    {
+                        self.record_ref(result, target);
+                    }
+                } else if self.tainted.as_ref().is_some_and(|t| !t[result]) {
+                    if let Some(vals) = self.const_vals.as_mut() {
+                        if let Some(src_idx) = vals[*src] {
+                            let ty = self.val_pool[src_idx as usize].1;
+                            if res_def.ty == ty {
+                                vals[result] = Some(src_idx);
+                                self.resolved += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } => self.step_view(values, result, res_def.ty, *src, path, false),
+            OpKind::RawView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } => self.step_view(values, result, res_def.ty, *src, path, true),
+            OpKind::Cast {
+                kind: kind @ (CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype),
+                v: src,
+                to,
+                ..
+            } => self.step_cast(result, res_def.ty, *kind, *src, *to),
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                r,
+                ..
+            } => self.step_ptr_offset(values, result, res_def.ty, *l, *r),
+            OpKind::Intrinsic { name, args, .. } if args.len() == 2 => {
+                match self.interns.and_then(|i| i.str(*name)) {
+                    Some("offset" | "arith_offset") => {
+                        self.step_ptr_offset(values, result, res_def.ty, args[0], args[1]);
+                    }
+                    Some("slice_get_unchecked") => {
+                        self.step_slice_get_unchecked(values, result, res_def.ty, args[0], args[1]);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_prop_ops(&mut self, func: &Func, prop_ops: &[(RBlockId, usize)]) {
+        if self.resolved == 0 || prop_ops.is_empty() {
+            return;
+        }
+        for _ in 0..8 {
+            let before = self.resolved;
+            for &(block_id, op_idx) in prop_ops {
+                if let Some(op) = func.blocks[block_id].op(op_idx) {
+                    self.step_prop_op(&func.values, op);
+                }
+            }
+            if self.resolved == before {
+                break;
+            }
+        }
+    }
+
+    fn fold_reads(&self, func: &mut Func, read_ops: &[(RBlockId, usize, bool)]) -> bool {
+        if self.single_pool.is_empty() && self.seq_pool.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for &(block_id, op_idx, scalar_only) in read_ops {
+            let op = &mut func.blocks[block_id].plain_ops[op_idx];
+            let ptr = match &op.kind {
+                OpKind::Deref(ptr) => *ptr,
+                OpKind::Intrinsic { args, .. } if args.len() == 1 => args[0],
+                _ => continue,
+            };
+            let Some(res) = op.result else {
+                continue;
+            };
+            let Some(target) = self.const_refs.get(ptr).copied().flatten() else {
+                continue;
+            };
+            let (tree, pointee) = match target {
+                ConstRefTarget::Single(idx) => {
+                    let (t, pt) = &self.single_pool[idx as usize];
+                    (t, *pt)
+                }
+                ConstRefTarget::Elem { seq_idx, index } => {
+                    let (elems, elem_ty) = &self.seq_pool[seq_idx as usize];
+                    let Some(t) = elems.get(index) else {
+                        continue;
+                    };
+                    (t, *elem_ty)
+                }
+                ConstRefTarget::Seq { .. } => continue,
+            };
+            let res_def = func.values[res];
+            if res_def.carrier != Carrier::Baseline
+                || res_def.ty != pointee
+                || !is_direct_non_cloned(self.table, pointee)
+                || self.table.crosses_transparent_union(pointee)
+                || contains_interior_mutability(self.table, self.interns, pointee)
+            {
+                continue;
+            }
+            let tree_ok = if scalar_only {
+                match tree {
+                    ConstTree::Scalar { bytes, .. } => {
+                        scalar_matches_pointee_size(self.table, pointee, *bytes)
+                    }
+                    ConstTree::Unit => self.table.is_zst(pointee),
+                    _ => false,
+                }
+            } else {
+                is_direct_const_tree(tree)
+            };
+            if !tree_ok {
+                continue;
+            }
+            op.kind = OpKind::Const(tree.clone());
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Folds `Deref` and promoted immutable raw-pointer scalar reads (`read_via_copy`,
+/// `volatile_load`, `unaligned_volatile_load`) of promoted constant references
+/// (`Const(ConstTree::Reference(inner))`, `Const(ConstTree::Slice(elems))`,
+/// `Const(ConstTree::ConstSlot { .. })`) through immutable `BorrowView`/`RawView`, pointer casts,
+/// and constant `Offset`/`offset`/`arith_offset`/`slice_get_unchecked` directly into
+/// `OpKind::Const(sub_tree)` for direct, non-cloned pointees.
+pub(super) fn fold_const_ref_derefs(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> bool {
+    let mut read_ops: Vec<(RBlockId, usize, bool)> = Vec::new();
+    let mut has_const_ref = false;
+    let mut has_const_val = false;
+    let mut need_scalars = false;
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        let plain_len = block.plain_ops.len();
+        for (op_idx, op) in block.all_ops().enumerate() {
+            match &op.kind {
+                OpKind::Deref(_) if op_idx < plain_len => {
+                    if let Some(res) = op.result {
+                        let res_def = func.values[res];
+                        if res_def.carrier == Carrier::Baseline
+                            && is_direct_non_cloned(table, res_def.ty)
+                        {
+                            read_ops.push((block_id, op_idx, false));
+                        }
+                    }
+                }
+                OpKind::Intrinsic { name, args, .. } => match args.len() {
+                    1 if op_idx < plain_len
+                        && interns.is_some_and(|i| {
+                            matches!(
+                                i.str(*name),
+                                Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load")
+                            )
+                        }) =>
+                    {
+                        if let Some(res) = op.result {
+                            let res_def = func.values[res];
+                            if res_def.carrier == Carrier::Baseline
+                                && is_direct_non_cloned(table, res_def.ty)
+                            {
+                                read_ops.push((block_id, op_idx, true));
+                            }
+                        }
+                    }
+                    2 if !need_scalars
+                        && interns.is_some_and(|i| {
+                            matches!(
+                                i.str(*name),
+                                Some("offset" | "arith_offset" | "slice_get_unchecked")
+                            )
+                        }) =>
+                    {
+                        need_scalars = true;
+                    }
+                    _ => {}
+                },
+                OpKind::Const(
+                    ConstTree::Reference(_) | ConstTree::ConstSlot { .. } | ConstTree::Slice(_),
+                ) => {
+                    if op
+                        .result
+                        .is_some_and(|r| func.values[r].carrier == Carrier::Baseline)
+                    {
+                        has_const_ref = true;
+                    }
+                }
+                OpKind::Const(ConstTree::Aggregate(_) | ConstTree::Variant { .. }) => {
+                    if op
+                        .result
+                        .is_some_and(|r| func.values[r].carrier == Carrier::Baseline)
+                    {
+                        has_const_val = true;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(_),
+                    path,
+                    mutable: false,
+                }
+                | OpKind::RawView {
+                    root: Root::Value(_),
+                    path,
+                    mutable: false,
+                } if !need_scalars && path.iter().any(|p| matches!(p, Proj::Index(_))) => {
+                    need_scalars = true;
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    ..
+                } => {
+                    need_scalars = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if read_ops.is_empty() || (!has_const_ref && !has_const_val) {
+        return false;
+    }
+
+    let mut env = ConstRefEnv::new(func, table, interns, need_scalars, has_const_val);
+    let prop_ops = env.seed_and_collect_prop_ops(func);
+    env.resolve_prop_ops(func, &prop_ops);
+    env.fold_reads(func, &read_ops)
+}
+
+/// Folds `OpKind::Discriminant(base)` to `OpKind::Const(ConstTree::Scalar { .. })` when `base`'s
+/// variant is statically known via `built_unpinned` (or the type has at most one inhabited
+/// variant) and the discriminant's result type is an integer.
+pub(super) fn fold_constant_discriminants(
+    func: &mut Func,
+    table: &TypeTable,
+    cache: &mut RoundCache,
+) -> bool {
+    let mut changed = false;
+    let mut pending: Vec<(RBlockId, usize, ValueId, u8)> = Vec::new();
+    let has_enum_ctor = cache.presence(func, table).has(OpPresence::ENUM_CTOR);
+    for (block_id, block) in func.blocks.iter_enumerated_mut() {
+        for (op_idx, op) in block.plain_ops.iter_mut().enumerate() {
+            let OpKind::Discriminant(base) = op.kind else {
+                continue;
+            };
+            let Some(res) = op.result else {
+                continue;
+            };
+            let res_def = func.values[res];
+            if res_def.carrier != Carrier::Baseline {
+                continue;
+            }
+            let Some((_, bits)) = table.int_info(res_def.ty) else {
+                continue;
+            };
+            let bytes = (bits / 8).max(1) as u8;
+            let base_ty = func.values[base].ty;
+            let base_desc = table.get(base_ty);
+            if base_desc.is_some_and(|d| d.js.transparent.is_some()) {
+                op.kind = OpKind::Const(ConstTree::Scalar { bits: 0, bytes });
+                changed = true;
+                continue;
+            }
+            let peeled = base_desc.map_or(base_ty, |d| d.js.peeled);
+            let static_discr = match table.enum_repr(peeled) {
+                None => Some(0),
+                Some(EnumRepr::State) => (table.variant_count(peeled) <= 1).then_some(0),
+                Some(_) => {
+                    let variants = table.variants(peeled);
+                    let mut inhabited = variants.iter().filter(|variant| {
+                        !variant
+                            .fields
+                            .iter()
+                            .any(|field| uninhabited(table, field.ty))
+                    });
+                    let first = inhabited.next();
+                    if inhabited.next().is_some() {
+                        None
+                    } else {
+                        Some(first.map_or(0, |variant| variant.logical_discr))
+                    }
+                }
+            };
+            if let Some(discr) = static_discr {
+                op.kind = OpKind::Const(ConstTree::Scalar {
+                    bits: mask(discr as u128, bytes),
+                    bytes,
+                });
+                changed = true;
+            } else if has_enum_ctor && func.values[base].carrier == Carrier::Baseline {
+                pending.push((block_id, op_idx, base, bytes));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        // Skip computing `built_unpinned` if every remaining `Discriminant` reads a block parameter
+        // (which `built_unpinned` never populates).
+        let any_non_param = pending
+            .iter()
+            .any(|&(_, _, base, _)| !func.blocks.iter().any(|b| b.params.contains(&base)));
+        if any_non_param {
+            let built = cache.built(func, table);
+            if !built.is_empty() {
+                for (block_id, op_idx, base, bytes) in pending {
+                    let Some((ty, variant)) = built.get(base) else {
+                        continue;
+                    };
+                    let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) else {
+                        continue;
+                    };
+                    func.blocks[block_id].plain_ops[op_idx].kind =
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: mask(discr as u128, bytes),
+                            bytes,
+                        });
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Result of evaluating a constant `OpKind::Binary` op.
+enum FoldedBinary {
+    Comparison {
+        value: bool,
+        witness_op: CmpOp,
+        l: ScalarBits,
+        r: ScalarBits,
+    },
+    Arith {
+        witness_op: ConstArithOp,
+        result: ScalarBits,
+        l: ScalarBits,
+        r: ScalarBits,
+    },
+}
+
+/// Evaluates pure wrapping integer binary arithmetic on masked scalar constants, guarding division
+/// by zero and signed `MIN / -1` (`MIN % -1`).
+fn eval_int_arith(
+    op: ConstArithOp,
+    signed: bool,
+    bits: u32,
+    l: (u128, IntBytes),
+    r: (u128, IntBytes),
+) -> Option<ScalarBits> {
+    let bytes = IntBytes::from_bits(bits)?;
+    let ml = mask_bits(l.0, bits);
+    let mr = mask_bits(r.0, bits);
+    let out_bits = match op {
+        ConstArithOp::Add => mask_bits(ml.wrapping_add(mr), bits),
+        ConstArithOp::Sub => mask_bits(ml.wrapping_sub(mr), bits),
+        ConstArithOp::Mul => mask_bits(ml.wrapping_mul(mr), bits),
+        ConstArithOp::BitAnd => mask_bits(ml & mr, bits),
+        ConstArithOp::BitOr => mask_bits(ml | mr, bits),
+        ConstArithOp::BitXor => mask_bits(ml ^ mr, bits),
+        ConstArithOp::Shl => {
+            let shift = (mask(r.0, r.1.as_u8()) as u32) & (bits - 1);
+            mask_bits(ml.wrapping_shl(shift), bits)
+        }
+        ConstArithOp::Shr => {
+            let shift = (mask(r.0, r.1.as_u8()) as u32) & (bits - 1);
+            if signed {
+                mask_bits((signed_value(ml, bits) >> shift) as u128, bits)
+            } else {
+                mask_bits(ml >> shift, bits)
+            }
+        }
+        ConstArithOp::Div => {
+            if signed {
+                let sl = signed_value(ml, bits);
+                let sr = signed_value(mr, bits);
+                let min = if bits == 128 {
+                    i128::MIN
+                } else {
+                    -(1i128 << (bits - 1))
+                };
+                if sr == 0 || (sl == min && sr == -1) {
+                    return None;
+                }
+                mask_bits((sl / sr) as u128, bits)
+            } else {
+                if mr == 0 {
+                    return None;
+                }
+                mask_bits(ml / mr, bits)
+            }
+        }
+        ConstArithOp::Rem => {
+            if signed {
+                let sl = signed_value(ml, bits);
+                let sr = signed_value(mr, bits);
+                let min = if bits == 128 {
+                    i128::MIN
+                } else {
+                    -(1i128 << (bits - 1))
+                };
+                if sr == 0 || (sl == min && sr == -1) {
+                    return None;
+                }
+                mask_bits((sl % sr) as u128, bits)
+            } else {
+                if mr == 0 {
+                    return None;
+                }
+                mask_bits(ml % mr, bits)
+            }
+        }
+    };
+    Some(ScalarBits {
+        bits: out_bits,
+        bytes,
+    })
+}
+
+const SLOT_UNVISITED: u32 = u32::MAX;
+const SLOT_NON_CONST: u32 = u32::MAX - 1;
+const SLOT_PENDING: u32 = u32::MAX - 2;
+const SLOT_TYPE_ID: u32 = u32::MAX - 3;
+
+struct BinaryEvalCx<'a> {
+    values: &'a IndexVec<ValueId, ValueDef>,
+    table: &'a TypeTable,
+    slots: &'a IndexVec<ValueId, u32>,
+    const_pool: &'a [(u128, u8)],
+}
+
+impl BinaryEvalCx<'_> {
+    fn eval(
+        &self,
+        result: ValueId,
+        binary: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        ty: TypeId,
+    ) -> Option<FoldedBinary> {
+        let res_def = self.values[result];
+        if res_def.carrier != Carrier::Baseline {
+            return None;
+        }
+        let l_slot = *self.slots.get(l)?;
+        if l_slot >= SLOT_TYPE_ID {
+            return None;
+        }
+        let r_slot = *self.slots.get(r)?;
+        if r_slot >= SLOT_TYPE_ID {
+            return None;
+        }
+        let l_val = self.const_pool[l_slot as usize];
+        let r_val = self.const_pool[r_slot as usize];
+
+        if let Some((signed, bits)) = self.table.int_info(ty) {
+            let l_bytes = IntBytes::from_bytes(l_val.1)?;
+            let r_bytes = IntBytes::from_bytes(r_val.1)?;
+            let ord = if signed {
+                signed_value(mask_bits(l_val.0, bits), bits)
+                    .cmp(&signed_value(mask_bits(r_val.0, bits), bits))
+            } else {
+                mask_bits(l_val.0, bits).cmp(&mask_bits(r_val.0, bits))
+            };
+            if let Some(witness_op) = CmpOp::from_binary(binary) {
+                let value = match witness_op {
+                    CmpOp::Eq => ord.is_eq(),
+                    CmpOp::Ne => ord.is_ne(),
+                    CmpOp::Lt => ord.is_lt(),
+                    CmpOp::Le => ord.is_le(),
+                    CmpOp::Gt => ord.is_gt(),
+                    CmpOp::Ge => ord.is_ge(),
+                };
+                return Some(FoldedBinary::Comparison {
+                    value,
+                    witness_op,
+                    l: ScalarBits {
+                        bits: l_val.0,
+                        bytes: l_bytes,
+                    },
+                    r: ScalarBits {
+                        bits: r_val.0,
+                        bytes: r_bytes,
+                    },
+                });
+            }
+            if res_def.ty != ty && self.table.peeled(res_def.ty) != self.table.peeled(ty) {
+                return None;
+            }
+            let witness_op = ConstArithOp::from_binary(binary)?;
+            let r_ty = self.values[r].ty;
+            let rhs_ok = match witness_op {
+                ConstArithOp::Shl | ConstArithOp::Shr => {
+                    r_ty == ty || self.table.int_info(r_ty).is_some()
+                }
+                _ => r_ty == ty || self.table.int_info(r_ty) == Some((signed, bits)),
+            };
+            if !rhs_ok {
+                return None;
+            }
+            let folded = eval_int_arith(
+                witness_op,
+                signed,
+                bits,
+                (l_val.0, l_bytes),
+                (r_val.0, r_bytes),
+            )?;
+            return Some(FoldedBinary::Arith {
+                witness_op,
+                result: folded,
+                l: ScalarBits {
+                    bits: l_val.0,
+                    bytes: l_bytes,
+                },
+                r: ScalarBits {
+                    bits: r_val.0,
+                    bytes: r_bytes,
+                },
+            });
+        }
+
+        if matches!(
+            peeled_desc(self.table, ty).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        ) {
+            let lb = mask(l_val.0, l_val.1) != 0;
+            let rb = mask(r_val.0, r_val.1) != 0;
+            let ord = lb.cmp(&rb);
+            let (value, witness_op) = match binary {
+                BinaryOp::Eq => (ord.is_eq(), CmpOp::Eq),
+                BinaryOp::Ne => (ord.is_ne(), CmpOp::Ne),
+                BinaryOp::Lt => (ord.is_lt(), CmpOp::Lt),
+                BinaryOp::Le => (ord.is_le(), CmpOp::Le),
+                BinaryOp::Gt => (ord.is_gt(), CmpOp::Gt),
+                BinaryOp::Ge => (ord.is_ge(), CmpOp::Ge),
+                // For `TypeKind::Bool`, `l ^ r` is `l != r`.
+                BinaryOp::BitXor => (ord.is_ne(), CmpOp::Ne),
+                _ => return None,
+            };
+            return Some(FoldedBinary::Comparison {
+                value,
+                witness_op,
+                l: ScalarBits {
+                    bits: u128::from(lb),
+                    bytes: IntBytes::B1,
+                },
+                r: ScalarBits {
+                    bits: u128::from(rb),
+                    bytes: IntBytes::B1,
+                },
+            });
+        }
+        None
+    }
+}
+
+fn pointer_pointee(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    table.pointee(ty)
+}
+
+fn is_slice_or_str_pointer(table: &TypeTable, ty: TypeId) -> bool {
+    pointer_pointee(table, ty).is_some_and(|pt| {
+        matches!(
+            peeled_desc(table, pt).map(|d| &d.kind),
+            Some(TypeKind::Slice(_) | TypeKind::Str)
+        )
+    })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UnsizeArrayLen {
+    Known(u64),
+    Backedge,
+    Unknown,
+}
+
+fn resolve_array_unsize_len(
+    func: &Func,
+    table: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    param_incoming: &BTreeMap<ValueId, Vec<ValueId>>,
+    start: ValueId,
+    in_stack: &mut Vec<ValueId>,
+    budget: &mut usize,
+) -> UnsizeArrayLen {
+    if *budget == 0 {
+        return UnsizeArrayLen::Unknown;
+    }
+    *budget -= 1;
+
+    let mut cur = start;
+    let stack_mark = in_stack.len();
+    let result = 'walk: loop {
+        if in_stack.contains(&cur) {
+            break 'walk UnsizeArrayLen::Backedge;
+        }
+        in_stack.push(cur);
+
+        if let Some((bi, oi)) = defs.get(cur).copied().flatten() {
+            let Some(op) = func.blocks[bi].op(oi) else {
+                break 'walk UnsizeArrayLen::Unknown;
+            };
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    cur = *src;
+                    continue;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.as_slice() == [Proj::Deref]
+                    && is_slice_or_str_pointer(table, func.values[*src].ty) =>
+                {
+                    cur = *src;
+                    continue;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    if let (Some(from_pt), Some(to_pt)) =
+                        (pointer_pointee(table, *from), pointer_pointee(table, *to))
+                    {
+                        if let (Some(TypeKind::Array { length, .. }), Some(TypeKind::Slice(_))) = (
+                            peeled_desc(table, from_pt).map(|d| &d.kind),
+                            peeled_desc(table, to_pt).map(|d| &d.kind),
+                        ) {
+                            break 'walk UnsizeArrayLen::Known(*length);
+                        }
+                    }
+                    if is_slice_or_str_pointer(table, *from) && is_slice_or_str_pointer(table, *to)
+                    {
+                        cur = *src;
+                        continue;
+                    }
+                    break 'walk UnsizeArrayLen::Unknown;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    to,
+                } if is_slice_or_str_pointer(table, *from)
+                    && is_slice_or_str_pointer(table, *to) =>
+                {
+                    cur = *src;
+                    continue;
+                }
+                _ => break 'walk UnsizeArrayLen::Unknown,
+            }
+        }
+
+        let Some(incoming) = param_incoming.get(&cur) else {
+            break 'walk UnsizeArrayLen::Unknown;
+        };
+        if incoming.is_empty() {
+            break 'walk UnsizeArrayLen::Unknown;
+        }
+        let mut combined = UnsizeArrayLen::Backedge;
+        for &arg in incoming {
+            match resolve_array_unsize_len(func, table, defs, param_incoming, arg, in_stack, budget)
+            {
+                UnsizeArrayLen::Backedge => {}
+                UnsizeArrayLen::Unknown => {
+                    combined = UnsizeArrayLen::Unknown;
+                    break;
+                }
+                UnsizeArrayLen::Known(len) => match combined {
+                    UnsizeArrayLen::Backedge => combined = UnsizeArrayLen::Known(len),
+                    UnsizeArrayLen::Known(prev) if prev == len => {}
+                    _ => {
+                        combined = UnsizeArrayLen::Unknown;
+                        break;
+                    }
+                },
+            }
+        }
+        break 'walk combined;
+    };
+    in_stack.truncate(stack_mark);
+    result
+}
+
+/// Folds `UnaryOp::PtrMetadata(v)` to `Const(Scalar { bits: N, bytes })` when `v` peels through
+/// copies, reborrows (`[Deref]`), slice-preserving casts, and loop-invariant block parameters to
+/// an array-to-slice unsizing coercion `Cast(PointerCoercion, &[T; N] -> &[T])`.
+pub(super) fn fold_array_unsize_ptr_metadata(func: &mut Func, table: &TypeTable) -> bool {
+    let mut has_ptr_meta = false;
+    let mut has_ptr_coercion = false;
+    'scan: for b in &func.blocks {
+        for op in &b.plain_ops {
+            match op.kind {
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    ..
+                } if op.result.is_some() => {
+                    has_ptr_meta = true;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    ..
+                } if op.result.is_some() => {
+                    has_ptr_coercion = true;
+                }
+                _ => {}
+            }
+            if has_ptr_meta && has_ptr_coercion {
+                break 'scan;
+            }
+        }
+    }
+    if !has_ptr_meta || !has_ptr_coercion {
+        return false;
+    }
+
+    let mut defs: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (bi, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                defs[res] = Some((bi, oi));
+            }
+        }
+    }
+
+    let mut param_incoming: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+    for block in &func.blocks {
+        for (target, args) in block.term.edges() {
+            if target == RBlockId(0) {
+                continue;
+            }
+            let target_params = &func.blocks[target].params;
+            for (pos, &arg) in args.iter().enumerate() {
+                if let Some(&param) = target_params.get(pos) {
+                    param_incoming.entry(param).or_default().push(arg);
+                }
+            }
+        }
+    }
+
+    let mut replacements: Vec<(RBlockId, usize, u128, u8)> = Vec::new();
+    let mut in_stack: Vec<ValueId> = Vec::new();
+    for (bi, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            let Some(res) = op.result else { continue };
+            let OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some((false, bits)) = table.int_info(func.values[res].ty) else {
+                continue;
+            };
+            let bytes = (bits / 8).max(1) as u8;
+            if !is_slice_or_str_pointer(table, func.values[*v].ty) {
+                continue;
+            }
+            in_stack.clear();
+            let mut budget = 64usize;
+            if let UnsizeArrayLen::Known(len) = resolve_array_unsize_len(
+                func,
+                table,
+                &defs,
+                &param_incoming,
+                *v,
+                &mut in_stack,
+                &mut budget,
+            ) {
+                let len_u128 = u128::from(len);
+                if len_u128 <= mask(u128::MAX, bytes) {
+                    replacements.push((bi, oi, len_u128, bytes));
+                }
+            }
+        }
+    }
+
+    if replacements.is_empty() {
+        return false;
+    }
+    for (bi, oi, bits, bytes) in replacements {
+        func.blocks[bi].plain_ops[oi].kind = OpKind::Const(ConstTree::Scalar { bits, bytes });
+    }
+    true
+}
+
+fn is_imm_byte_slice_ref(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if matches!(
+            peeled_desc(table, *pointee).map(|d| &d.kind),
+            Some(TypeKind::Slice(elem))
+                if matches!(
+                    peeled_desc(table, *elem).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W8,
+                    })
+                )
+        )
+    )
+}
+
+fn is_imm_str_ref(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if matches!(
+            peeled_desc(table, *pointee).map(|d| &d.kind),
+            Some(TypeKind::Str)
+        )
+    )
+}
+
+#[inline]
+pub(super) fn is_imm_byte_slice_to_str_cast(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    is_imm_str_ref(table, to) && is_imm_byte_slice_ref(table, from)
+}
+
+/// Simplifies immutable `&[u8] -> &str` round-trips in JIR-R SSA:
+/// 1. `PtrMetadata(Cast(&[u8] -> &str, src))` -> `PtrMetadata(src)` (identical byte-length metadata).
+/// 2. `Cast(&str -> &[u8], Cast(&[u8] -> &str, src))` -> `Copy(src)` when types and carriers match
+///    (safe because `u8: Freeze` and both references are shared `&`).
+///
+/// Rewriting in SSA preserves dominance, liveness, byte-view planning, and lets DCE eliminate the
+/// intermediate `&str` cast when no other uses remain.
+pub(super) fn fold_imm_byte_slice_str_roundtrips(func: &mut Func, table: &TypeTable) -> bool {
+    let mut str_src: BTreeMap<ValueId, (ValueId, TypeId)> = BTreeMap::new();
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(res) = op.result else { continue };
+            let OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Transmute,
+                v: src,
+                from,
+                to,
+            } = op.kind
+            else {
+                continue;
+            };
+            if is_imm_byte_slice_to_str_cast(table, from, to)
+                && func.values[res].carrier == Carrier::Baseline
+                && func.values[src].carrier == Carrier::Baseline
+                && func.values[src].ty == from
+            {
+                str_src.insert(res, (src, from));
+            }
+        }
+    }
+    if str_src.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for op in &mut block.plain_ops {
+            match &mut op.kind {
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ty,
+                } => {
+                    if let Some(&(src, from)) = str_src.get(v) {
+                        *v = src;
+                        *ty = from;
+                        changed = true;
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Transmute,
+                    v,
+                    from,
+                    to,
+                } => {
+                    let Some(res) = op.result else { continue };
+                    if is_imm_str_ref(table, *from) && is_imm_byte_slice_ref(table, *to) {
+                        if let Some(&(src, _)) = str_src.get(v) {
+                            let res_def = func.values[res];
+                            let src_def = func.values[src];
+                            if res_def.ty == src_def.ty && res_def.carrier == src_def.carrier {
+                                op.kind = OpKind::Copy(src);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    changed
+}
+
+fn eval_int_to_int_const(
+    raw: u128,
+    raw_bytes: u8,
+    from: TypeId,
+    to: TypeId,
+    table: &TypeTable,
+) -> Option<(u128, u8)> {
+    let (from_signed, from_bits) = table.int_info(from)?;
+    let (_, to_bits) = table.int_info(to)?;
+    let masked = mask(raw, raw_bytes);
+    let extended = if from_signed {
+        signed_value(masked, from_bits) as u128
+    } else {
+        mask_bits(masked, from_bits)
+    };
+    Some((mask_bits(extended, to_bits), (to_bits / 8).max(1) as u8))
+}
+
+impl BinaryEvalCx<'_> {
+    #[inline]
+    fn eval_const(
+        &self,
+        result: ValueId,
+        binary: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        ty: TypeId,
+    ) -> Option<(u128, u8)> {
+        match self.eval(result, binary, l, r, ty)? {
+            FoldedBinary::Comparison { value, .. } => Some((u128::from(value), 1)),
+            FoldedBinary::Arith { result: sb, .. } => Some((sb.bits, sb.bytes.as_u8())),
+        }
+    }
+}
+
+#[inline]
+fn rewrite_folded_binary(
+    kind: &mut OpKind,
+    ty: TypeId,
+    folded: FoldedBinary,
+    witnesses: &mut Vec<Witness>,
+) -> (u128, u8) {
+    match folded {
+        FoldedBinary::Comparison {
+            value,
+            witness_op,
+            l,
+            r,
+        } => {
+            witnesses.push(Witness::ConstFold {
+                op: witness_op,
+                ty,
+                l,
+                r,
+                result: value,
+            });
+            let bits = u128::from(value);
+            *kind = OpKind::Const(ConstTree::Scalar { bits, bytes: 1 });
+            (bits, 1)
+        }
+        FoldedBinary::Arith {
+            witness_op,
+            result: sb,
+            l,
+            r,
+        } => {
+            witnesses.push(Witness::ConstArithFold {
+                op: witness_op,
+                ty,
+                l,
+                r,
+                result: sb,
+            });
+            let bytes = sb.bytes.as_u8();
+            *kind = OpKind::Const(ConstTree::Scalar {
+                bits: sb.bits,
+                bytes,
+            });
+            (sb.bits, bytes)
+        }
+    }
+}
+
+fn apply_folded_binaries(
+    func: &mut Func,
+    table: &TypeTable,
+    slots: &IndexVec<ValueId, u32>,
+    const_pool: &[(u128, u8)],
+    binary_ops: &[(RBlockId, usize)],
+    witnesses: &mut Vec<Witness>,
+) -> bool {
+    let mut changed = false;
+    let Func { values, blocks, .. } = func;
+    let cx = BinaryEvalCx {
+        values,
+        table,
+        slots,
+        const_pool,
+    };
+    for &(block_id, op_idx) in binary_ops {
+        let op = &mut blocks[block_id].plain_ops[op_idx];
+        let Some(result) = op.result else {
+            continue;
+        };
+        let OpKind::Binary {
+            op: binary,
+            l,
+            r,
+            ty,
+        } = op.kind
+        else {
+            continue;
+        };
+        let Some(folded) = cx.eval(result, binary, l, r, ty) else {
+            continue;
+        };
+        let _ = rewrite_folded_binary(&mut op.kind, ty, folded, witnesses);
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(test)]
+pub(super) fn fold_constant_comparisons(
+    func: &mut Func,
+    table: &TypeTable,
+    witnesses: &mut Vec<Witness>,
+    try_unsize_ptr_meta: bool,
+) -> bool {
+    let mut changed = if try_unsize_ptr_meta {
+        fold_array_unsize_ptr_metadata(func, table)
+    } else {
+        false
+    };
+    let mut scratch = DceScratch::default();
+    changed |= fold_constant_comparisons_with(func, table, witnesses, true, &mut scratch);
+    changed
+}
+
+/// Folds constant integer/bool comparisons and pure wrapping integer binary arithmetic ops to
+/// scalar constants, propagating derived constants to a short fixpoint so multi-step expressions
+/// (such as `(1 << 4) - 1` or `size_of::<T>() * 4 < 32`) fold completely with independent witnesses.
+#[expect(
+    clippy::too_many_lines,
+    reason = "fused single-pass RPO constant induction and binary/comparison evaluation sharing DceScratch"
+)]
+pub(super) fn fold_constant_comparisons_with(
+    func: &mut Func,
+    table: &TypeTable,
+    witnesses: &mut Vec<Witness>,
+    has_type_id_const: bool,
+    scratch: &mut DceScratch,
+) -> bool {
+    let n_values = func.values.len();
+    reset_index_vec(&mut scratch.val_slots, n_values, SLOT_UNVISITED);
+    scratch.const_pool.clear();
+    scratch.prop_ops.clear();
+    scratch.deferred_bin.clear();
+
+    let slots = &mut scratch.val_slots;
+    let const_pool = &mut scratch.const_pool;
+    let prop_ops = &mut scratch.prop_ops;
+    let deferred_bin = &mut scratch.deferred_bin;
+
+    let mut const_type_ids: Option<IndexVec<ValueId, Option<u128>>> = None;
+    let mut const_type_id_count = 0usize;
+    let mut changed = false;
+    let mut any_deferred_folded = false;
+
+    for block in &func.blocks {
+        for &p in &block.params {
+            if let Some(slot) = slots.get_mut(p) {
+                *slot = SLOT_NON_CONST;
+            }
+        }
+        if let Some(res) = block.invoke_op().and_then(|op| op.result) {
+            if let Some(slot) = slots.get_mut(res) {
+                *slot = SLOT_NON_CONST;
+            }
+        }
+    }
+
+    let Func { values, blocks, .. } = func;
+    for (block_id, block) in blocks.iter_enumerated_mut() {
+        for (op_idx, op) in block.plain_ops.iter_mut().enumerate() {
+            let Some(result) = op.result else {
+                continue;
+            };
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                    let idx = const_pool.len() as u32;
+                    if idx < SLOT_TYPE_ID {
+                        const_pool.push((*bits, *bytes));
+                        slots[result] = idx;
+                    } else {
+                        slots[result] = SLOT_NON_CONST;
+                    }
+                }
+                OpKind::Const(tree) if has_type_id_const => {
+                    if let Some((_, bits)) = crate::opt::type_id_fold::extract_const_type_id(tree) {
+                        let tids = const_type_ids
+                            .get_or_insert_with(|| IndexVec::from_elem(None, n_values));
+                        if tids[result].is_none() {
+                            tids[result] = Some(bits);
+                            const_type_id_count += 1;
+                        }
+                        slots[result] = SLOT_TYPE_ID;
+                    } else {
+                        slots[result] = SLOT_NON_CONST;
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    let s = slots[*src];
+                    if s < SLOT_TYPE_ID {
+                        slots[result] = s;
+                    } else if s == SLOT_TYPE_ID {
+                        if let Some(tids) = const_type_ids.as_mut() {
+                            if let Some(bits) = tids[*src] {
+                                if tids[result].is_none() {
+                                    tids[result] = Some(bits);
+                                    const_type_id_count += 1;
+                                }
+                            }
+                        }
+                        slots[result] = SLOT_TYPE_ID;
+                    } else if s == SLOT_NON_CONST {
+                        slots[result] = SLOT_NON_CONST;
+                    } else {
+                        slots[result] = SLOT_PENDING;
+                        prop_ops.push((block_id, op_idx));
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v,
+                    to,
+                    ..
+                } if has_type_id_const => {
+                    let s = slots[*v];
+                    if s == SLOT_TYPE_ID && table.int_info(*to).is_some_and(|(_, b)| b == 128) {
+                        if let Some(bits) = const_type_ids
+                            .as_ref()
+                            .and_then(|tids| tids.get(*v).copied().flatten())
+                        {
+                            let idx = const_pool.len() as u32;
+                            if idx < SLOT_TYPE_ID {
+                                const_pool.push((bits, 16));
+                                slots[result] = idx;
+                            } else {
+                                slots[result] = SLOT_NON_CONST;
+                            }
+                        } else {
+                            slots[result] = SLOT_NON_CONST;
+                        }
+                    } else if (s == SLOT_UNVISITED || s == SLOT_PENDING)
+                        && table.int_info(*to).is_some_and(|(_, b)| b == 128)
+                    {
+                        slots[result] = SLOT_PENDING;
+                        prop_ops.push((block_id, op_idx));
+                    } else {
+                        slots[result] = SLOT_NON_CONST;
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v,
+                    from,
+                    to,
+                } => {
+                    let s = slots[*v];
+                    if s < SLOT_TYPE_ID {
+                        let (raw, rb) = const_pool[s as usize];
+                        if let Some(out) = eval_int_to_int_const(raw, rb, *from, *to, table) {
+                            let idx = const_pool.len() as u32;
+                            if idx < SLOT_TYPE_ID {
+                                const_pool.push(out);
+                                slots[result] = idx;
+                            } else {
+                                slots[result] = SLOT_NON_CONST;
+                            }
+                        } else {
+                            slots[result] = SLOT_NON_CONST;
+                        }
+                    } else if s == SLOT_UNVISITED || s == SLOT_PENDING {
+                        slots[result] = SLOT_PENDING;
+                        prop_ops.push((block_id, op_idx));
+                    } else {
+                        slots[result] = SLOT_NON_CONST;
+                    }
+                }
+                OpKind::Binary {
+                    op: binary,
+                    l,
+                    r,
+                    ty,
+                } => {
+                    let binary = *binary;
+                    let l = *l;
+                    let r = *r;
+                    let ty = *ty;
+                    let ls = slots[l];
+                    let rs = slots[r];
+                    if ls < SLOT_TYPE_ID && rs < SLOT_TYPE_ID {
+                        let cx = BinaryEvalCx {
+                            values,
+                            table,
+                            slots,
+                            const_pool,
+                        };
+                        if let Some(folded) = cx.eval(result, binary, l, r, ty) {
+                            let out = if deferred_bin.is_empty() {
+                                changed = true;
+                                rewrite_folded_binary(&mut op.kind, ty, folded, witnesses)
+                            } else {
+                                deferred_bin.push((block_id, op_idx));
+                                any_deferred_folded = true;
+                                match folded {
+                                    FoldedBinary::Comparison { value, .. } => {
+                                        (u128::from(value), 1)
+                                    }
+                                    FoldedBinary::Arith { result: sb, .. } => {
+                                        (sb.bits, sb.bytes.as_u8())
+                                    }
+                                }
+                            };
+                            let idx = const_pool.len() as u32;
+                            if idx < SLOT_TYPE_ID {
+                                const_pool.push(out);
+                                slots[result] = idx;
+                            } else {
+                                slots[result] = SLOT_NON_CONST;
+                            }
+                        } else {
+                            slots[result] = SLOT_NON_CONST;
+                        }
+                    } else if (ls < SLOT_TYPE_ID || ls == SLOT_UNVISITED || ls == SLOT_PENDING)
+                        && (rs < SLOT_TYPE_ID || rs == SLOT_UNVISITED || rs == SLOT_PENDING)
+                    {
+                        slots[result] = SLOT_PENDING;
+                        prop_ops.push((block_id, op_idx));
+                        deferred_bin.push((block_id, op_idx));
+                    } else {
+                        slots[result] = SLOT_NON_CONST;
+                    }
+                }
+                _ => {
+                    slots[result] = SLOT_NON_CONST;
+                }
+            }
+        }
+    }
+    if deferred_bin.is_empty() || (const_pool.is_empty() && const_type_id_count == 0) {
+        return changed;
+    }
+
+    let mut resolved = const_pool.len() + const_type_id_count;
+    let mut converged = false;
+    for _ in 1..8 {
+        let before = resolved;
+        for &(block_id, op_idx) in prop_ops.iter() {
+            let op = &func.blocks[block_id].plain_ops[op_idx];
+            let Some(result) = op.result else {
+                continue;
+            };
+            if slots[result] < SLOT_TYPE_ID {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    let s = slots[*src];
+                    if s < SLOT_TYPE_ID {
+                        slots[result] = s;
+                        resolved += 1;
+                    } else if s == SLOT_TYPE_ID && slots[result] != SLOT_TYPE_ID {
+                        if let Some(tids) = const_type_ids.as_mut() {
+                            if let Some(bits) = tids[*src] {
+                                tids[result] = Some(bits);
+                                slots[result] = SLOT_TYPE_ID;
+                                resolved += 1;
+                            }
+                        }
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v,
+                    ..
+                } => {
+                    if slots[*v] == SLOT_TYPE_ID {
+                        if let Some(bits) = const_type_ids
+                            .as_ref()
+                            .and_then(|tids| tids.get(*v).copied().flatten())
+                        {
+                            let idx = const_pool.len() as u32;
+                            if idx < SLOT_TYPE_ID {
+                                const_pool.push((bits, 16));
+                                slots[result] = idx;
+                                resolved += 1;
+                            }
+                        }
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v,
+                    from,
+                    to,
+                } => {
+                    let s = slots[*v];
+                    if s < SLOT_TYPE_ID {
+                        let (raw, rb) = const_pool[s as usize];
+                        if let Some(out) = eval_int_to_int_const(raw, rb, *from, *to, table) {
+                            let idx = const_pool.len() as u32;
+                            if idx < SLOT_TYPE_ID {
+                                const_pool.push(out);
+                                slots[result] = idx;
+                                resolved += 1;
+                            }
+                        }
+                    }
+                }
+                OpKind::Binary {
+                    op: binary,
+                    l,
+                    r,
+                    ty,
+                } => {
+                    let cx = BinaryEvalCx {
+                        values: &func.values,
+                        table,
+                        slots,
+                        const_pool,
+                    };
+                    if let Some(out) = cx.eval_const(result, *binary, *l, *r, *ty) {
+                        let idx = const_pool.len() as u32;
+                        if idx < SLOT_TYPE_ID {
+                            const_pool.push(out);
+                            slots[result] = idx;
+                            resolved += 1;
+                            any_deferred_folded = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if resolved == before {
+            converged = true;
+            break;
+        }
+    }
+    if const_pool.is_empty() || (!any_deferred_folded && converged) {
+        return changed;
+    }
+    changed | apply_folded_binaries(func, table, slots, const_pool, deferred_bin, witnesses)
+}
+
+/// Folds `BitAnd` when either:
+/// - both operands are scalar constants (`c1 & c2`), or
+/// - one operand is an aligned storage pointer (cast via `Transmute` / `PointerExposeProvenance`
+///   from a zero-offset `BorrowView` / `RawView` whose pointee has power-of-two alignment `A >= 2`)
+///   and the other is a constant mask whose bits all lie below `A` (e.g. `bits & 1` on
+///   `&[core::fmt::rt::Argument; N]` inside `Arguments::as_str()`), which is statically `0`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "fused scalar/aligned-pointer collection, aggregate field propagation, and BitAnd folding"
+)]
+pub(super) fn fold_bitand_and_aligned_ptrs(
+    func: &mut Func,
+    table: &TypeTable,
+    cache: &mut RoundCache,
+    has_empty_path_view: bool,
+    scratch: &mut DceScratch,
+) -> bool {
+    let n_values = func.values.len();
+    reset_index_vec(&mut scratch.val_slots, n_values, u32::MAX);
+    scratch.const_pool.clear();
+    scratch.prop_ops.clear();
+    scratch.deferred_bin.clear();
+
+    let slots = &mut scratch.val_slots;
+    let const_pool = &mut scratch.const_pool;
+    let prop_ops = &mut scratch.prop_ops;
+    let bitand_ops = &mut scratch.deferred_bin;
+
+    let mut aligned_ptrs: Option<IndexVec<ValueId, u64>> =
+        has_empty_path_view.then(|| IndexVec::from_elem(0, n_values));
+    let mut agg_ops: Vec<(ValueId, RBlockId, usize)> = Vec::new();
+    let mut has_field_prop = false;
+    let mut const_count = 0usize;
+    let mut aligned_count = 0usize;
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            if matches!(
+                op.kind,
+                OpKind::Binary {
+                    op: BinaryOp::BitAnd,
+                    ..
+                }
+            ) {
+                bitand_ops.push((block_id, op_idx));
+            }
+            let Some(result) = op.result else {
+                continue;
+            };
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                    let idx = const_pool.len() as u32;
+                    if idx != u32::MAX {
+                        const_pool.push((*bits, *bytes));
+                        slots[result] = idx;
+                        const_count += 1;
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                    if path.is_empty() =>
+                {
+                    if let Some(aligned) = aligned_ptrs.as_mut() {
+                        let pointee_ty = match *root {
+                            Root::Cell(cell) => func.cells[cell].ty,
+                            Root::Value(v) => func.values[v].ty,
+                        };
+                        if let Some(align) = table
+                            .get(pointee_ty)
+                            .and_then(|d| d.layout.align())
+                            .map(|a| a.min(4096))
+                            .filter(|&a| a >= 2 && a.is_power_of_two())
+                        {
+                            aligned[result] = align;
+                            aligned_count += 1;
+                        }
+                    }
+                }
+                OpKind::Aggregate { .. } => {
+                    agg_ops.push((result, block_id, op_idx));
+                }
+                OpKind::Field { .. } => {
+                    has_field_prop = true;
+                    prop_ops.push((block_id, op_idx));
+                }
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::Transmute
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::PointerExposeProvenance
+                        | CastKind::IntToInt,
+                    ..
+                } => {
+                    prop_ops.push((block_id, op_idx));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if const_count == 0 || bitand_ops.is_empty() {
+        return false;
+    }
+
+    let agg_def: Option<IndexVec<ValueId, Option<(RBlockId, usize)>>> =
+        if has_field_prop && !agg_ops.is_empty() {
+            let pinned = cache.pinned(func);
+            let mut defs: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+                IndexVec::from_elem(None, n_values);
+            let mut any = false;
+            for (res, b_id, oi) in agg_ops {
+                if !pinned[res] {
+                    defs[res] = Some((b_id, oi));
+                    any = true;
+                }
+            }
+            any.then_some(defs)
+        } else {
+            None
+        };
+
+    if !prop_ops.is_empty() {
+        for _ in 0..4 {
+            let before = const_count + aligned_count;
+            for &(block_id, op_idx) in prop_ops.iter() {
+                let op = &func.blocks[block_id].plain_ops[op_idx];
+                let Some(result) = op.result else {
+                    continue;
+                };
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        if slots[result] == u32::MAX && slots[*src] != u32::MAX {
+                            slots[result] = slots[*src];
+                            const_count += 1;
+                        }
+                        if let Some(aligned) = aligned_ptrs.as_mut() {
+                            if aligned[result] == 0 && aligned[*src] != 0 {
+                                aligned[result] = aligned[*src];
+                                aligned_count += 1;
+                            }
+                        }
+                    }
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } => {
+                        if let Some((ab, aoi)) = agg_def.as_ref().and_then(|d| d[*base]) {
+                            if let OpKind::Aggregate {
+                                variant: agg_var,
+                                fields,
+                                ..
+                            } = &func.blocks[ab].plain_ops[aoi].kind
+                            {
+                                if *agg_var == variant.unwrap_or(0) {
+                                    if let Some(&fv) = fields.get(*field as usize) {
+                                        if slots[result] == u32::MAX && slots[fv] != u32::MAX {
+                                            slots[result] = slots[fv];
+                                            const_count += 1;
+                                        }
+                                        if let Some(aligned) = aligned_ptrs.as_mut() {
+                                            if aligned[result] == 0 && aligned[fv] != 0 {
+                                                aligned[result] = aligned[fv];
+                                                aligned_count += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Cast {
+                        kind:
+                            CastKind::Transmute
+                            | CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::PointerExposeProvenance
+                            | CastKind::IntToInt,
+                        v,
+                        from,
+                        to,
+                    } => {
+                        let need_c = slots[result] == u32::MAX && slots[*v] != u32::MAX;
+                        let need_a = aligned_ptrs
+                            .as_ref()
+                            .is_some_and(|a| a[result] == 0 && a[*v] != 0);
+                        if need_c || need_a {
+                            let same_size = *from == *to
+                                || table
+                                    .get(*from)
+                                    .and_then(|d| d.layout.size())
+                                    .zip(table.get(*to).and_then(|d| d.layout.size()))
+                                    .is_some_and(|(a, b)| a == b);
+                            if same_size {
+                                if need_c {
+                                    slots[result] = slots[*v];
+                                    const_count += 1;
+                                }
+                                if need_a {
+                                    if let Some(aligned) = aligned_ptrs.as_mut() {
+                                        aligned[result] = aligned[*v];
+                                        aligned_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if const_count + aligned_count == before {
+                break;
+            }
+        }
+    }
+
+    let mut changed = false;
+    for &(block_id, op_idx) in bitand_ops.iter() {
+        let op = &mut func.blocks[block_id].plain_ops[op_idx];
+        let OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l,
+            r,
+            ty,
+        } = op.kind
+        else {
+            continue;
+        };
+        let lc = slots
+            .get(l)
+            .copied()
+            .filter(|&i| i != u32::MAX)
+            .map(|i| const_pool[i as usize]);
+        let rc = slots
+            .get(r)
+            .copied()
+            .filter(|&i| i != u32::MAX)
+            .map(|i| const_pool[i as usize]);
+        if lc.is_none() && rc.is_none() {
+            continue;
+        }
+        let la = aligned_ptrs
+            .as_ref()
+            .and_then(|a| a.get(l).copied())
+            .filter(|&a| a != 0);
+        let ra = aligned_ptrs
+            .as_ref()
+            .and_then(|a| a.get(r).copied())
+            .filter(|&a| a != 0);
+        if let (Some((lb, lbytes)), Some((rb, rbytes))) = (lc, rc) {
+            let Some((_, bits_width)) = table.int_info(ty) else {
+                continue;
+            };
+            let width_bytes = (bits_width / 8) as u8;
+            let folded = mask(lb, lbytes) & mask(rb, rbytes);
+            op.kind = OpKind::Const(ConstTree::Scalar {
+                bits: mask(folded, width_bytes),
+                bytes: width_bytes,
+            });
+            changed = true;
+            continue;
+        }
+        let aligned_zero = match (la, rc) {
+            (Some(align), Some((cb, cbytes))) => (mask(cb, cbytes) & !(u128::from(align) - 1)) == 0,
+            _ => match (lc, ra) {
+                (Some((cb, cbytes)), Some(align)) => {
+                    (mask(cb, cbytes) & !(u128::from(align) - 1)) == 0
+                }
+                _ => false,
+            },
+        };
+        if aligned_zero {
+            let Some((_, bits_width)) = table.int_info(ty) else {
+                continue;
+            };
+            let width_bytes = (bits_width / 8) as u8;
+            op.kind = OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                bytes: width_bytes,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// An `Assert` whose condition is a constant that equals `expected` can never fire: deleted.
+///
+/// This is the JIR spelling of the two `if (false) __rt.js_abort(..)` residues row 25 of
+/// phase-3.md counted in `as_chunks`: the divisor is a literal, the comparison folded (above or
+/// in MIR), and the assert is settled at compile time. An assert whose constant condition
+/// *disagrees* with `expected` always fires and is kept — deleting a throw would change what the
+/// function does.
+pub(super) fn remove_settled_asserts(func: &mut Func, scratch: &mut DceScratch) -> bool {
+    const UNKNOWN: u8 = 0;
+    const FALSE: u8 = 1;
+    const TRUE: u8 = 2;
+
+    reset_index_vec(&mut scratch.val_flags, func.values.len(), UNKNOWN);
+    let const_bool = &mut scratch.val_flags;
+    let mut has_consts = false;
+    let mut settled_blocks: Vec<RBlockId> = Vec::new();
+    let mut deferred_asserts: Vec<(RBlockId, ValueId, bool)> = Vec::new();
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        let mut block_settled = false;
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                    if let Some(result) = op.result {
+                        const_bool[result] = if mask(*bits, *bytes) != 0 {
+                            TRUE
+                        } else {
+                            FALSE
+                        };
+                        has_consts = true;
+                    }
+                }
+                OpKind::Assert { cond, expected, .. } => match const_bool.get(*cond).copied() {
+                    Some(TRUE) if *expected => block_settled = true,
+                    Some(FALSE) if !*expected => block_settled = true,
+                    Some(UNKNOWN) => deferred_asserts.push((block_id, *cond, *expected)),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if block_settled {
+            settled_blocks.push(block_id);
+        }
+    }
+    if !has_consts {
+        return false;
+    }
+    for (block_id, cond, expected) in deferred_asserts {
+        let settled = match const_bool.get(cond).copied() {
+            Some(TRUE) => expected,
+            Some(FALSE) => !expected,
+            _ => false,
+        };
+        if settled && !settled_blocks.contains(&block_id) {
+            settled_blocks.push(block_id);
+        }
+    }
+    if settled_blocks.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for block_id in settled_blocks {
+        let block = &mut func.blocks[block_id];
+        let before = block.plain_ops.len();
+        block.plain_ops.retain(|op| match &op.kind {
+            OpKind::Assert { cond, expected, .. } => match const_bool.get(*cond).copied() {
+                Some(TRUE) => !*expected,
+                Some(FALSE) => *expected,
+                _ => true,
+            },
+            _ => true,
+        });
+        changed |= block.plain_ops.len() != before;
+    }
+    changed
+}
+
+/// A `Switch` whose scrutinee is a constant integer takes its one live edge.
+///
+/// The scrutinee is constant three ways: a `Const` op, a `Discriminant` of a value whose layout
+/// fixes its discriminant — the `ControlFlow<Infallible, T>` every `?` produces is that case, and
+/// it is why this rule cannot wait for the printer, which folds it in the emitted text long after
+/// an item's references have been taken — and a `Discriminant` of an unpinned value built as one
+/// known variant, which is what a threaded merge leaves behind once its parameter is propagated
+/// into the single remaining predecessor's `None`.
+pub(super) fn fold_constant_switches(
+    func: &mut Func,
+    table: &TypeTable,
+    witnesses: &mut Vec<Witness>,
+    cache: &mut RoundCache,
+    scratch: &mut DceScratch,
+) -> CfgMutation {
+    let n_values = func.values.len();
+    reset_index_vec(&mut scratch.val_flags, n_values, 0);
+    scratch.switch_blocks.clear();
+
+    let is_switch_scrut = &mut scratch.val_flags;
+    let switch_blocks = &mut scratch.switch_blocks;
+    let mut remaining_scruts = 0usize;
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if let RTerm::Switch { scrut, .. } = &block.term {
+            if let Some(slot) = is_switch_scrut.get_mut(*scrut) {
+                if *slot == 0 {
+                    *slot = 1;
+                    remaining_scruts += 1;
+                }
+            }
+            switch_blocks.push(block_id);
+        }
+    }
+    if switch_blocks.is_empty() {
+        return CfgMutation::Unchanged;
+    }
+
+    // Block parameters and Invoke results can never be `Const` or `Discriminant`.
+    for block in &func.blocks {
+        for &p in &block.params {
+            if let Some(slot) = is_switch_scrut.get_mut(p) {
+                if *slot == 1 {
+                    *slot = 0;
+                    remaining_scruts -= 1;
+                }
+            }
+        }
+        if let Some(res) = block.invoke_op().and_then(|op| op.result) {
+            if let Some(slot) = is_switch_scrut.get_mut(res) {
+                if *slot == 1 {
+                    *slot = 0;
+                    remaining_scruts -= 1;
+                }
+            }
+        }
+    }
+    if remaining_scruts == 0 {
+        return CfgMutation::Unchanged;
+    }
+
+    enum ScrutVal {
+        Const(u128, u8),
+        Discr(i128),
+    }
+
+    let mut scrut_vals: Vec<(ValueId, ScrutVal)> = Vec::new();
+    let mut pending_discrs: Vec<(ValueId, ValueId)> = Vec::new();
+    'scan: for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(result) = op.result else {
+                continue;
+            };
+            if is_switch_scrut[result] == 0 {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                    scrut_vals.push((result, ScrutVal::Const(*bits, *bytes)));
+                }
+                OpKind::Discriminant(base) => {
+                    let ty = func.values[*base].ty;
+                    if let Some(discr) = static_discriminant(table, ty) {
+                        scrut_vals.push((result, ScrutVal::Discr(discr)));
+                    } else {
+                        pending_discrs.push((result, *base));
+                    }
+                }
+                _ => {}
+            }
+            remaining_scruts -= 1;
+            if remaining_scruts == 0 {
+                break 'scan;
+            }
+        }
+    }
+    if !pending_discrs.is_empty() {
+        let built = cache.built(func, table);
+        if !built.is_empty() {
+            for (result, base) in pending_discrs {
+                if let Some((ty, variant)) = built.get(base) {
+                    if let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) {
+                        scrut_vals.push((result, ScrutVal::Discr(discr)));
+                    }
+                }
+            }
+        }
+    }
+    if scrut_vals.is_empty() {
+        return CfgMutation::Unchanged;
+    }
+    reset_index_vec(&mut scratch.val_slots, n_values, u32::MAX);
+    let resolved_idx = &mut scratch.val_slots;
+    for (idx, &(val, _)) in scrut_vals.iter().enumerate() {
+        resolved_idx[val] = idx as u32;
+    }
+
+    let mut changed = false;
+    for &block_id in switch_blocks.iter() {
+        let block = &mut func.blocks[block_id];
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &block.term
+        else {
+            continue;
+        };
+        let Some(&idx) = resolved_idx.get(*scrut) else {
+            continue;
+        };
+        if idx == u32::MAX {
+            continue;
+        }
+        let width = table
+            .int_info(*scrut_ty)
+            .and_then(|(_, bits)| IntBytes::from_bits(bits))
+            .unwrap_or(IntBytes::B16);
+        let Some((bits, bytes)) = (match scrut_vals[idx as usize].1 {
+            ScrutVal::Const(b, w) => IntBytes::from_bytes(w).map(|ib| (b, ib)),
+            ScrutVal::Discr(discr) => Some((discr as u128, width)),
+        }) else {
+            continue;
+        };
+        // Both sides are the raw bits MIR carries, so both are truncated to the constant's own
+        // width before they meet: that is what makes `-1i32` and `0xffff_ffff` the same case.
+        let value = mask(bits, bytes.as_u8());
+        let taken = cases
+            .iter()
+            .find(|case| mask(case.value, bytes.as_u8()) == value)
+            .map(|case| case.target.clone())
+            .unwrap_or_else(|| default.clone());
+        witnesses.push(Witness::BranchFold {
+            scrut: bits,
+            bytes,
+            cases: cases
+                .iter()
+                .map(|case| (case.value, case.target.block))
+                .collect(),
+            default: default.block,
+            taken: taken.block,
+        });
+        block.term = RTerm::Goto(taken);
+        changed = true;
+    }
+    CfgMutation::cfg_if(changed)
+}
+
+/// The discriminant of a value of type `ty`, when the layout fixes it at compile time.
+///
+/// The same rule `lower/js/rvalue.rs::discriminant` prints by: a non-enum has one variant whose
+/// discriminant is zero, and an enum with at most one *inhabited* variant, or one whose layout
+/// stores no tag at all, has its discriminant known here. `ControlFlow<Infallible, T>` is the case
+/// that matters — `Infallible` is uninhabited, so every `?` switches on a constant.
+fn static_discriminant(table: &TypeTable, ty: TypeId) -> Option<i128> {
+    if table.transparent_field(ty).is_some() {
+        return Some(0);
+    }
+    let peeled = table.peeled(ty);
+    let Some(repr) = table.enum_repr(peeled) else {
+        return Some(0);
+    };
+    if matches!(repr, EnumRepr::State) {
+        return (table.variant_count(peeled) <= 1).then_some(0);
+    }
+    let variants = table.variants(peeled);
+    let mut first_inhabited: Option<usize> = None;
+    let mut multi_inhabited = false;
+    for (index, variant) in variants.iter().enumerate() {
+        if !variant
+            .fields
+            .iter()
+            .any(|field| uninhabited(table, field.ty))
+        {
+            if first_inhabited.is_none() {
+                first_inhabited = Some(index);
+            } else {
+                multi_inhabited = true;
+                break;
+            }
+        }
+    }
+    let untagged = match table.get(peeled).map(|descriptor| &descriptor.kind) {
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { tag_layout, .. },
+            ..
+        }) => tag_layout.is_untagged() && !matches!(repr, EnumRepr::Number { .. }),
+        _ => false,
+    };
+    if multi_inhabited && !untagged {
+        return None;
+    }
+    let index = first_inhabited.unwrap_or(0);
+    Some(
+        variants
+            .get(index)
+            .map_or(0, |variant| variant.logical_discr),
+    )
+}
+
+/// Whether a type is uninhabited (`!`, a 0-variant enum, or an aggregate containing one).
+fn uninhabited(table: &TypeTable, ty: TypeId) -> bool {
+    crate::lower::js::value::is_uninhabited(table, ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::repr::FuncBuilder;
+    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
+    use crate::jir::OriginId;
+
+    const O: OriginId = OriginId(0);
+    const U32: TypeId = TypeId(1);
+    const I8: TypeId = TypeId(2);
+    const BOOL: TypeId = TypeId(3);
+
+    fn test_table() -> TypeTable {
+        let mut table = TypeTable::new();
+        let mk_int = |id: TypeId, signed: bool, bits: u32| {
+            let width = mires_object::jir::types::IntWidth::from_bits(bits).unwrap();
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer { signed, width },
+                layout: LayoutFacts::sized(u64::from(width.bytes()), std::num::NonZeroU64::MIN),
+                js: JsFacts {
+                    int: Some(IntFacts { signed, width }),
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+        table.insert(mk_int(U32, false, 32));
+        table.insert(mk_int(I8, true, 8));
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: BOOL,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        table
+    }
+
+    fn builder(result: TypeId) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result,
+            },
+        )
+    }
+
+    #[test]
+    fn folds_multi_step_integer_arithmetic_chain_with_valid_witnesses() {
+        let table = test_table();
+        let mut b = builder(BOOL);
+        let e = FuncBuilder::ENTRY;
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let four = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+        let shl = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Shl,
+                l: one,
+                r: four,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let sub = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: shl,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let fifteen = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+            U32,
+            O,
+        );
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: sub,
+                r: fifteen,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        let mut func = b.finish();
+
+        let mut witnesses = Vec::new();
+        assert!(fold_constant_comparisons(
+            &mut func,
+            &table,
+            &mut witnesses,
+            false
+        ));
+        func.verify(&table).expect("folded func verifies");
+        crate::opt::witness::check_all(&witnesses, &func, &table)
+            .expect("all ConstArithFold and ConstFold witnesses check");
+
+        assert!(matches!(
+            func.blocks[e].plain_ops[2].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 })
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[3].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 })
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[5].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })
+        ));
+    }
+
+    #[test]
+    fn skips_trapping_div_and_rem_while_folding_safe_signed_arith() {
+        let table = test_table();
+        let mut b = builder(I8);
+        let e = FuncBuilder::ENTRY;
+        let min_i8 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0x80,
+                bytes: 1,
+            }),
+            I8,
+            O,
+        );
+        let neg_one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0xff,
+                bytes: 1,
+            }),
+            I8,
+            O,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            I8,
+            O,
+        );
+        let one_u32 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let _div_ovf = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Div,
+                l: min_i8,
+                r: neg_one,
+                ty: I8,
+            },
+            I8,
+            O,
+        );
+        let _rem_zero = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Rem,
+                l: min_i8,
+                r: zero,
+                ty: I8,
+            },
+            I8,
+            O,
+        );
+        let shr = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: min_i8,
+                r: one_u32,
+                ty: I8,
+            },
+            I8,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(shr)));
+        let mut func = b.finish();
+
+        let mut witnesses = Vec::new();
+        assert!(fold_constant_comparisons(
+            &mut func,
+            &table,
+            &mut witnesses,
+            false
+        ));
+        func.verify(&table).expect("folded func verifies");
+        crate::opt::witness::check_all(&witnesses, &func, &table).expect("witness checks");
+
+        assert!(matches!(
+            func.blocks[e].plain_ops[4].kind,
+            OpKind::Binary {
+                op: BinaryOp::Div,
+                ..
+            }
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[5].kind,
+            OpKind::Binary {
+                op: BinaryOp::Rem,
+                ..
+            }
+        ));
+        assert!(matches!(
+            func.blocks[e].plain_ops[6].kind,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0xc0,
+                bytes: 1
+            })
+        ));
+    }
+}

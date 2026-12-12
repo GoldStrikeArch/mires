@@ -1,7 +1,7 @@
 //! The `-Cllvm-args` options, as this compilation parsed them.
 //!
 //! The options themselves — the [`Opts`] struct, the enums, and the parser — live in
-//! [`rcgjs_object::opts`], because `jsc-link` runs the whole link step off the very same values and
+//! [`mires_object::opts`], because `mires-link` runs the whole link step off the very same values and
 //! must not depend on rustc to read them. What is left here is the seam to the compiler: turning a
 //! [`Session`] into a [`Diagnostics`] sink, parsing `sess.opts.cg.llvm_args` once at
 //! `CodegenBackend::init`, and storing the parsed [`Opts`] for this single-crate rustc process.
@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use rustc_session::Session;
 
-pub(crate) use rcgjs_object::opts::*;
+pub(crate) use mires_object::opts::*;
 
 static OPTS: OnceLock<Opts> = OnceLock::new();
 

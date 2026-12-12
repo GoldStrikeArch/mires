@@ -9,7 +9,7 @@ use super::ast::{
 };
 use super::visit::target_and_expr_names;
 
-pub use rcgjs_object::ident::{is_plain_ident, is_reserved, sanitize_ident};
+pub use mires_object::ident::{is_plain_ident, is_reserved, sanitize_ident};
 
 /// A number literal. Accepts anything that converts to `f64`, so `num(1)` works.
 pub fn num(value: impl Into<f64>) -> Expr {

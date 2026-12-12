@@ -1,0 +1,1797 @@
+//! Backend options, parsed out of `-Cllvm-args`.
+//!
+//! `-Cllvm-args` is the one channel a hot-plugged codegen backend gets for free: rustc collects
+//! every occurrence into `sess.opts.cg.llvm_args`, splitting each on whitespace. Every option this
+//! backend understands is spelled `js-<name>` or `js-<name>=<value>`:
+//!
+//! ```text
+//! -Cllvm-args=js-root=NAME        repeatable         an extra DCE root, by emitted JS name
+//! -Cllvm-args=js-comments=on      on|off             per item header comments
+//! -Cllvm-args=js-source-map=off   on|off             emit a source map beside the program
+//! -Cllvm-args=js-minify=off       on|locals|off      rename and print for size (minify.rs)
+//! -Cllvm-args=js-ecma-target=latest 2018|2020|latest emitted JavaScript syntax ceiling
+//! -Cllvm-args=js-modules=esm      esm                ES module output (always enabled; legacy `script` retired)
+//! -Cllvm-args=js-runtime=external external|inline|none how the runtime shim is supplied (link.rs)
+//! -Cllvm-args=js-shim-module=...  a module specifier where `__rt` is imported from
+//! -Cllvm-args=js-chunk=NAME:ENTRY repeatable         split the program per entry point (link.rs)
+//! -Cllvm-args=js-chunk-shared=... a chunk name       where two chunks' common items go
+//! -Cllvm-args=js-discover-chunks=auto auto|on|off    discover `#[js_export(chunk = ...)]` splits
+//! -Cllvm-args=js-chunk-ext=js     js|mjs             file extension for split chunks (.js/.d.ts or .mjs/.d.mts)
+//! -Cllvm-args=js-opt=off          off|on             whole-program optimizer mode
+//! -Cllvm-args=js-thin-lto=auto    auto|on|off        partitioned ThinLTO linking (link-only)
+//! -Cllvm-args=js-fast-dev=on      on|off             fast dev lowering path (link-only)
+//! -Cllvm-args=js-dev-modules=off  on|off             unbundled per-partition ESM dev output (link-only)
+//! -Cllvm-args=js-opt-passes=all   a comma list       developer-only optimizer pass mask
+//! -Cllvm-args=js-opt-report=PATH  a file path        write the deterministic optimizer & lane report
+//! -Cllvm-args=js-cache-dir=PATH   a directory        persistent linker cache directory
+//! -Cllvm-args=js-jir-flat-abi=on  on|off             plan the JIR lane's flat direct-call ABI
+//! -Cllvm-args=js-opt-weight-alloc=24 an integer      the representation cost model's bytes per allocation site
+//! -Cllvm-args=js-jir-dump-conflicts=PATH a file path where a dedup conflict autopsy is written
+//! -Cllvm-args=js-profile=dev      an alias bundle    dev|release|release-fast|release-speed|release-size
+//! ```
+//!
+//! `js-profile` is an **alias layer**, not a setting of its own: it is resolved before the
+//! individual options are read, so a profile names a starting point and any flag spelled out
+//! alongside it wins, wherever the two appear on the command line. See [`Profile`].
+//!
+//! All valid `-Cllvm-args=js-*` options are link-only and never require a sysroot rebuild.
+
+use serde::{Deserialize, Serialize};
+
+use std::path::PathBuf;
+
+pub use mires_config::{ChunkExt, DiscoverChunks, EcmaTarget, Modules, Profile, RuntimeMode};
+
+/// Whether whole-program optimizer analyses and rewrites are enabled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OptimizerMode {
+    /// Preserve the current lowering and collect no optimization metadata.
+    Off,
+    /// Apply every optimization whose safety proof succeeds.
+    On,
+}
+
+impl OptimizerMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+/// Partitioned ThinLTO linker mode (`js-thin-lto=<auto|on|off>`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ThinLtoMode {
+    /// Enable ThinLTO automatically for release profiles (`release-fast`, `release-speed`,
+    /// `release-size`), and disable it otherwise.
+    #[default]
+    Auto,
+    /// Enable ThinLTO whenever the optimizer is active (`js-opt=on`).
+    On,
+    /// Disable ThinLTO even under release profiles.
+    Off,
+}
+
+impl ThinLtoMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+pub use mires_config::MinifyMode;
+
+/// Writes `profile`'s settings into `opts`, before any explicit option is read.
+pub fn apply_profile(profile: Profile, opts: &mut RawOpts) {
+    opts.apply_profile(profile);
+}
+
+/// One independently selectable optimizer pass, in compiler execution order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum OptimizerPass {
+    Sroa,
+    AstDce,
+    NativeRepresentations,
+    LinkDedup,
+}
+
+impl OptimizerPass {
+    pub const ORDERED: [Self; 4] = [
+        Self::Sroa,
+        Self::AstDce,
+        Self::NativeRepresentations,
+        Self::LinkDedup,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sroa => "sroa",
+            Self::AstDce => "ast-dce",
+            Self::NativeRepresentations => "native-representations",
+            Self::LinkDedup => "link-dedup",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sroa" => Some(Self::Sroa),
+            "ast-dce" => Some(Self::AstDce),
+            "native-representations" => Some(Self::NativeRepresentations),
+            "link-dedup" => Some(Self::LinkDedup),
+            _ => None,
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Sroa => 1 << 0,
+            Self::AstDce => 1 << 1,
+            Self::NativeRepresentations => 1 << 2,
+            Self::LinkDedup => 1 << 3,
+        }
+    }
+}
+
+/// The optimizer passes selected for one compilation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OptimizerPassMask(u8);
+
+impl OptimizerPassMask {
+    pub const NONE: Self = Self(0);
+
+    pub const ALL: Self = Self(
+        OptimizerPass::Sroa.bit()
+            | OptimizerPass::AstDce.bit()
+            | OptimizerPass::NativeRepresentations.bit()
+            | OptimizerPass::LinkDedup.bit(),
+    );
+
+    pub const fn contains(self, pass: OptimizerPass) -> bool {
+        self.0 & pass.bit() != 0
+    }
+
+    /// Returns a copy of `self` with `pass` enabled.
+    pub const fn with(self, pass: OptimizerPass) -> Self {
+        Self(self.0 | pass.bit())
+    }
+
+    /// Returns a copy of `self` with `pass` disabled.
+    pub const fn without(self, pass: OptimizerPass) -> Self {
+        Self(self.0 & !pass.bit())
+    }
+
+    pub fn ordered(self) -> impl Iterator<Item = OptimizerPass> {
+        OptimizerPass::ORDERED
+            .into_iter()
+            .filter(move |pass| self.contains(*pass))
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "all" => return Some(Self::ALL),
+            "none" => return Some(Self::NONE),
+            "" => return None,
+            _ => {}
+        }
+
+        let mut mask = Self::NONE;
+        for name in value.split(',') {
+            let pass = OptimizerPass::parse(name)?;
+            mask.0 |= pass.bit();
+        }
+        Some(mask)
+    }
+
+    /// Applies a `js-opt-passes=` value on top of `self`.
+    ///
+    /// Accepts absolute masks (`all`, `none`, or comma-separated pass names) as well as relative
+    /// delta lists whose entries each start with `+` or `-` (for example `+link-dedup` to
+    /// re-enable `link-dedup` on top of `js-profile=release-speed`).
+    pub fn apply_spec(self, value: &str) -> Option<Self> {
+        if value.is_empty() {
+            return None;
+        }
+        if value.starts_with('+') || value.starts_with('-') {
+            let mut mask = self;
+            for token in value.split(',') {
+                if let Some(name) = token.strip_prefix('+') {
+                    mask = mask.with(OptimizerPass::parse(name)?);
+                } else {
+                    let name = token.strip_prefix('-')?;
+                    mask = mask.without(OptimizerPass::parse(name)?);
+                }
+            }
+            return Some(mask);
+        }
+        Self::parse(value)
+    }
+}
+
+impl Default for OptimizerPassMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Default allocation-site weight in minified-byte equivalents for the representation cost model.
+pub const DEFAULT_WEIGHT_ALLOC: u64 = 24;
+
+/// ES module code-splitting and chunking configuration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EsmConfig {
+    /// Explicit deployment roles for named chunks; unspecified chunks are main entries.
+    /// The chunks to split the program into, as `(name, entry)` pairs in request order.
+    ///
+    /// Empty means one file.
+    pub chunks: Vec<(String, String)>,
+    /// The name of the chunk holding what two or more chunks both reach.
+    pub shared_chunk: String,
+    /// Whether the linker auto-discovers `#[js_export(chunk = "...")]` splits.
+    #[serde(default)]
+    pub discover_chunks: DiscoverChunks,
+    /// File extension for emitted code-split chunks (`.js`/`.d.ts` vs `.mjs`/`.d.mts`).
+    #[serde(default)]
+    pub chunk_ext: ChunkExt,
+}
+
+impl Default for EsmConfig {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            shared_chunk: "shared".to_owned(),
+            discover_chunks: DiscoverChunks::Auto,
+            chunk_ext: ChunkExt::Js,
+        }
+    }
+}
+
+/// How the runtime shim (`__rt`) is supplied to the linked program.
+///
+/// Only [`RuntimeDelivery::External`] carries a module specifier (`shim_module`); inline and
+/// omitted runtimes cannot carry a dead module specifier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RuntimeDelivery {
+    /// External runtime shim; in ES module output `__rt` is imported from `shim_module`.
+    External { shim_module: String },
+    /// Minimal runtime shim inlined directly into the emitted program.
+    Inline,
+    /// No runtime shim emitted or imported.
+    None,
+}
+
+impl Default for RuntimeDelivery {
+    fn default() -> Self {
+        Self::External {
+            shim_module: "./shim.js".to_owned(),
+        }
+    }
+}
+
+impl RuntimeDelivery {
+    pub const fn mode(&self) -> RuntimeMode {
+        match self {
+            Self::External { .. } => RuntimeMode::External,
+            Self::Inline => RuntimeMode::Inline,
+            Self::None => RuntimeMode::None,
+        }
+    }
+
+    pub fn shim_module(&self) -> Option<&str> {
+        match self {
+            Self::External { shim_module } => Some(shim_module.as_str()),
+            Self::Inline | Self::None => None,
+        }
+    }
+}
+
+/// Whole-program optimizer state: either disabled (keeping only the requested pass mask for
+/// reports) or enabled with active pass mask and allocation cost weight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OptimizerConfig {
+    /// Whole-program optimizer disabled (`js-opt=off`).
+    Off {
+        /// Pass mask requested on the command line (retained for optimizer report metadata).
+        requested_passes: OptimizerPassMask,
+    },
+    /// Whole-program optimizer enabled (`js-opt=on`).
+    On {
+        /// Developer-only mask used to attribute optimizer passes independently.
+        passes: OptimizerPassMask,
+        /// What the representation planner's cost model charges per allocation site, in
+        /// minified-byte equivalents: a site inside `depth` nested loops costs
+        /// `weight_alloc · 4^min(depth, 3)`.
+        weight_alloc: u64,
+    },
+}
+
+impl Default for OptimizerConfig {
+    fn default() -> Self {
+        Self::Off {
+            requested_passes: OptimizerPassMask::default(),
+        }
+    }
+}
+
+impl OptimizerConfig {
+    /// Whole-program optimizer enabled with all passes and default allocation weight.
+    pub const fn on() -> Self {
+        Self::On {
+            passes: OptimizerPassMask::ALL,
+            weight_alloc: DEFAULT_WEIGHT_ALLOC,
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::On { .. })
+    }
+
+    pub const fn mode(self) -> OptimizerMode {
+        match self {
+            Self::Off { .. } => OptimizerMode::Off,
+            Self::On { .. } => OptimizerMode::On,
+        }
+    }
+
+    pub const fn pass_mask(self) -> OptimizerPassMask {
+        match self {
+            Self::Off { requested_passes } => requested_passes,
+            Self::On { passes, .. } => passes,
+        }
+    }
+
+    pub const fn weight_alloc(self) -> u64 {
+        match self {
+            Self::Off { .. } => DEFAULT_WEIGHT_ALLOC,
+            Self::On { weight_alloc, .. } => weight_alloc,
+        }
+    }
+
+    /// Returns an enabled [`OptimizerConfig::On`], preserving `requested_passes` if currently `Off`.
+    pub const fn enabled(self) -> Self {
+        match self {
+            Self::On { .. } => self,
+            Self::Off { requested_passes } => Self::On {
+                passes: requested_passes,
+                weight_alloc: DEFAULT_WEIGHT_ALLOC,
+            },
+        }
+    }
+
+    /// Returns a disabled [`OptimizerConfig::Off`], preserving the active pass mask.
+    pub const fn disabled(self) -> Self {
+        match self {
+            Self::Off { .. } => self,
+            Self::On { passes, .. } => Self::Off {
+                requested_passes: passes,
+            },
+        }
+    }
+
+    pub const fn applies(self, pass: OptimizerPass) -> bool {
+        match self {
+            Self::Off { .. } => false,
+            Self::On { passes, .. } => passes.contains(pass),
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Validated linker options.
+///
+/// Construct via [`Opts::default`], [`Opts::for_profile`], [`RawOpts::validate`], or
+/// [`parse_args`]. Unvalidated [`RawOpts`] values cannot be passed where `Opts` is required:
+///
+/// ```compile_fail
+/// use mires_object::opts::{Opts, RawOpts};
+/// fn take_opts(_opts: Opts) {}
+/// let raw = RawOpts::default();
+/// take_opts(raw);
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Opts {
+    /// Extra dead-code-elimination roots, named by their emitted JS name.
+    pub roots: Vec<String>,
+    /// Whether each item is preceded by a `// <def path>` comment.
+    pub comments: bool,
+    /// Whether the finished program gets a `.map` and a `sourceMappingURL` comment.
+    pub source_map: bool,
+    /// Minification level: off, locals-only, or locals + link-time item renaming. See `minify.rs`.
+    pub minify: MinifyMode,
+    /// The syntax ceiling the item printer must satisfy.
+    #[serde(default)]
+    pub ecma_target: EcmaTarget,
+    /// Validated ES module code-splitting configuration.
+    pub module: EsmConfig,
+    /// How the runtime shim is supplied to the linked program.
+    #[serde(default)]
+    pub runtime: RuntimeDelivery,
+    /// Whether the link step writes a `.d.ts` beside each output file.
+    pub dts: bool,
+    /// Whole-program optimizer configuration (`Off` or `On` with passes and allocation weight).
+    pub optimizer: OptimizerConfig,
+    /// Partitioned ThinLTO linker mode (`auto`, `on`, or `off`).
+    #[serde(default)]
+    pub thin_lto: ThinLtoMode,
+    /// Whether the fast unoptimized dev lowering path is enabled (`js-fast-dev=on|off`).
+    #[serde(default = "default_true")]
+    pub fast_dev: bool,
+    /// Whether unoptimized ESM builds emit unbundled per-partition ES modules (`js-dev-modules=on|off`).
+    #[serde(default)]
+    pub dev_modules: bool,
+    /// Where the link step writes its deterministic optimization and size report.
+    pub optimization_report: Option<String>,
+    /// Persistent linker cache directory across incremental links.
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    /// Whether the JIR lane plans the flat direct-call ABI.
+    pub flat_abi: bool,
+    /// Where the link step writes the autopsy of the items two objects defined differently.
+    pub jir_dump_conflicts: Option<String>,
+    /// Whether `#[js_export]` JS→Rust boundary wrappers emit runtime type-validation checks.
+    #[serde(default)]
+    pub boundary_checks: bool,
+    /// Dependency crate names (normalized `-` -> `_`) whose `.rlib` `#[js_export]` items should
+    /// be preserved as program exports instead of demoted.
+    #[serde(default)]
+    pub reexport_crates: Vec<String>,
+    /// The alias bundle this compilation named, if any. See [`Profile`].
+    pub profile: Option<Profile>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            comments: true,
+            source_map: false,
+            minify: MinifyMode::Off,
+            ecma_target: EcmaTarget::Latest,
+            module: EsmConfig::default(),
+            runtime: RuntimeDelivery::default(),
+            dts: false,
+            optimizer: OptimizerConfig::default(),
+            thin_lto: ThinLtoMode::Auto,
+            fast_dev: true,
+            dev_modules: false,
+            optimization_report: None,
+            cache_dir: None,
+            flat_abi: true,
+            jir_dump_conflicts: None,
+            boundary_checks: false,
+            reexport_crates: Vec::new(),
+            profile: None,
+        }
+    }
+}
+
+impl Opts {
+    /// Builds validated default options for `profile`.
+    pub fn for_profile(profile: Profile) -> Self {
+        let mut raw = RawOpts::default();
+        raw.apply_profile(profile);
+        raw.validate().expect("profile defaults are always valid")
+    }
+
+    /// Whether whole-program optimization is enabled.
+    pub const fn is_optimized(&self) -> bool {
+        self.optimizer.is_enabled()
+    }
+
+    /// Whether partitioned ThinLTO linking is active for this compilation.
+    pub const fn use_thin_lto(&self) -> bool {
+        if !self.is_optimized() {
+            return false;
+        }
+        match self.thin_lto {
+            ThinLtoMode::On => true,
+            ThinLtoMode::Off => false,
+            ThinLtoMode::Auto => matches!(
+                self.profile,
+                Some(Profile::ReleaseFast | Profile::ReleaseSpeed | Profile::ReleaseSize)
+            ),
+        }
+    }
+
+    /// Whether the fast unoptimized dev lowering path is active for this compilation.
+    pub const fn use_fast_dev(&self) -> bool {
+        !self.is_optimized() && self.fast_dev
+    }
+
+    /// Whether unbundled per-partition ES module output is active for this compilation.
+    pub const fn use_dev_modules(&self) -> bool {
+        !self.is_optimized() && self.dev_modules
+    }
+
+    /// The optimizer mode (`Off` or `On`).
+    pub const fn optimizer_mode(&self) -> OptimizerMode {
+        self.optimizer.mode()
+    }
+
+    /// The representation cost model's per-allocation weight.
+    pub const fn weight_alloc(&self) -> u64 {
+        self.optimizer.weight_alloc()
+    }
+
+    /// Explicit split chunks.
+    pub fn chunks(&self) -> &[(String, String)] {
+        self.module.chunks.as_slice()
+    }
+
+    /// File extension for emitted chunks.
+    pub const fn chunk_ext(&self) -> ChunkExt {
+        self.module.chunk_ext
+    }
+
+    /// The runtime delivery mode (`External`, `Inline`, or `None`).
+    pub const fn runtime_mode(&self) -> RuntimeMode {
+        self.runtime.mode()
+    }
+
+    /// The external shim module specifier when emitting with an external runtime.
+    pub fn esm_shim_module(&self) -> Option<&str> {
+        self.runtime.shim_module()
+    }
+
+    /// Whether module-level ESM `ItemKind::Static` `let` bindings should be rewritten to `var`.
+    ///
+    /// Active under optimized [`Profile::ReleaseSpeed`] builds to eliminate cross-function ESM
+    /// Module Environment Record TDZ checks on mutable statics while preserving `let` in `dev`,
+    /// `release-size`, and unprofiled builds.
+    pub const fn esm_var_statics(&self) -> bool {
+        self.is_optimized() && matches!(self.profile, Some(Profile::ReleaseSpeed))
+    }
+
+    /// Whether per-item compile/lane telemetry should be collected for `js-opt-report`.
+    pub const fn needs_lane_telemetry(&self) -> bool {
+        self.optimization_report.is_some()
+    }
+
+    /// Whether `pass` is enabled in this compilation.
+    pub fn applies(&self, pass: OptimizerPass) -> bool {
+        self.optimizer.applies(pass)
+    }
+
+    pub fn requested_passes(&self) -> impl Iterator<Item = OptimizerPass> {
+        self.optimizer.pass_mask().ordered()
+    }
+
+    /// Passes enabled in this compilation.
+    ///
+    /// This is not the set that actually changed a reachable item. The final linker derives that
+    /// set from emitted optimization evidence for the report.
+    pub fn enabled_passes(&self) -> impl Iterator<Item = OptimizerPass> {
+        let enabled = self.is_optimized();
+        self.optimizer
+            .pass_mask()
+            .ordered()
+            .filter(move |_| enabled)
+    }
+}
+
+/// Unvalidated options collected while parsing `-Cllvm-args` or `--link` CLI flags.
+///
+/// Cross-option invariants (such as forbidding `js-chunk` or `js-discover-chunks=on` in plain
+/// script mode, rejecting chunk name collisions, and clearing comments when minification is
+/// enabled) are checked by [`RawOpts::validate`], which consumes `RawOpts` and produces a
+/// validated [`Opts`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawOpts {
+    pub roots: Vec<String>,
+    pub comments: bool,
+    pub source_map: bool,
+    pub minify: MinifyMode,
+    pub ecma_target: EcmaTarget,
+    pub runtime: RuntimeMode,
+    pub shim_module: String,
+    pub chunks: Vec<(String, String)>,
+    pub shared_chunk: String,
+    pub discover_chunks: DiscoverChunks,
+    pub chunk_ext: ChunkExt,
+    pub dts: bool,
+    pub optimizer: OptimizerMode,
+    pub thin_lto: ThinLtoMode,
+    pub fast_dev: bool,
+    pub dev_modules: bool,
+    pub optimizer_passes: OptimizerPassMask,
+    pub optimization_report: Option<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub flat_abi: bool,
+    pub weight_alloc: u64,
+    pub jir_dump_conflicts: Option<String>,
+    pub boundary_checks: bool,
+    pub reexport_crates: Vec<String>,
+    pub profile: Option<Profile>,
+}
+
+impl Default for RawOpts {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            comments: true,
+            source_map: false,
+            minify: MinifyMode::Off,
+            ecma_target: EcmaTarget::Latest,
+            runtime: RuntimeMode::External,
+            shim_module: "./shim.js".to_owned(),
+            chunks: Vec::new(),
+            dts: false,
+            shared_chunk: "shared".to_owned(),
+            discover_chunks: DiscoverChunks::Auto,
+            chunk_ext: ChunkExt::Js,
+            optimizer: OptimizerMode::Off,
+            thin_lto: ThinLtoMode::Auto,
+            fast_dev: true,
+            dev_modules: false,
+            optimizer_passes: OptimizerPassMask::default(),
+            optimization_report: None,
+            cache_dir: None,
+            flat_abi: true,
+            weight_alloc: DEFAULT_WEIGHT_ALLOC,
+            jir_dump_conflicts: None,
+            boundary_checks: false,
+            reexport_crates: Vec::new(),
+            profile: None,
+        }
+    }
+}
+
+impl RawOpts {
+    /// Writes `profile`'s settings into `self`, before any explicit option is read.
+    pub fn apply_profile(&mut self, profile: Profile) {
+        self.profile = Some(profile);
+        self.ecma_target = EcmaTarget::default_for_profile(profile);
+        match profile {
+            Profile::Dev => {
+                self.optimizer = OptimizerMode::Off;
+                self.optimizer_passes = OptimizerPassMask::ALL;
+                self.minify = MinifyMode::Off;
+                self.comments = true;
+            }
+            Profile::ReleaseFast => {
+                self.optimizer = OptimizerMode::On;
+                self.optimizer_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+                self.minify = MinifyMode::Locals;
+                self.comments = false;
+            }
+            Profile::ReleaseSpeed => {
+                self.optimizer = OptimizerMode::On;
+                self.optimizer_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+                self.minify = MinifyMode::All;
+            }
+            Profile::ReleaseSize => {
+                self.optimizer = OptimizerMode::On;
+                self.optimizer_passes = OptimizerPassMask::ALL;
+                self.minify = MinifyMode::All;
+            }
+        }
+    }
+
+    /// Parses `-Cllvm-args` entries into an unvalidated [`RawOpts`], reporting per-flag syntax and
+    /// value errors to `dcx`. Call [`RawOpts::validate`] to enforce cross-option invariants.
+    pub fn parse_args(args: &[String], dcx: &dyn Diagnostics) -> Self {
+        let mut raw = Self::default();
+        apply_profiles(args, &mut raw, dcx);
+        for arg in args {
+            parse_flag(arg, &mut raw, dcx);
+        }
+        raw
+    }
+
+    /// Validates all cross-option invariants and consumes `self` into a validated [`Opts`].
+    ///
+    /// Returns `Err(errors)` containing every invariant violation if any check fails.
+    pub fn validate(self) -> Result<Opts, Vec<String>> {
+        let mut errors = Vec::new();
+        self.collect_validation_errors(&mut errors);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(self.into_validated_unchecked())
+    }
+
+    /// Validates `self`, reporting any cross-option errors to `dcx` and returning a structurally
+    /// valid [`Opts`] (dropping invalid chunks/discovery settings if errors were reported).
+    pub fn validate_with_diagnostics(self, dcx: &dyn Diagnostics) -> Opts {
+        let mut errors = Vec::new();
+        self.collect_validation_errors(&mut errors);
+        for err in &errors {
+            dcx.err(err);
+        }
+        self.into_validated_unchecked()
+    }
+
+    fn collect_validation_errors(&self, errors: &mut Vec<String>) {
+        if !self.chunks.is_empty() {
+            for (index, (name, _)) in self.chunks.iter().enumerate() {
+                if name == &self.shared_chunk {
+                    errors.push(format!(
+                        "the chunk `{name}` has the same name as the shared chunk; rename it or \
+                         pass `-Cllvm-args=js-chunk-shared=<other name>`"
+                    ));
+                }
+                if self.chunks[..index]
+                    .iter()
+                    .any(|(earlier, _)| earlier == name)
+                {
+                    errors.push(format!("`-Cllvm-args=js-chunk={name}:..` was given twice"));
+                }
+            }
+        }
+    }
+
+    fn into_validated_unchecked(self) -> Opts {
+        let comments = if self.minify.is_enabled() {
+            false
+        } else {
+            self.comments
+        };
+        let module = EsmConfig {
+            chunks: self.chunks,
+            shared_chunk: self.shared_chunk,
+            discover_chunks: self.discover_chunks,
+            chunk_ext: self.chunk_ext,
+        };
+        let runtime = match self.runtime {
+            RuntimeMode::External => RuntimeDelivery::External {
+                shim_module: self.shim_module,
+            },
+            RuntimeMode::Inline => RuntimeDelivery::Inline,
+            RuntimeMode::None => RuntimeDelivery::None,
+        };
+        let optimizer = match self.optimizer {
+            OptimizerMode::Off => OptimizerConfig::Off {
+                requested_passes: self.optimizer_passes,
+            },
+            OptimizerMode::On => OptimizerConfig::On {
+                passes: self.optimizer_passes,
+                weight_alloc: self.weight_alloc,
+            },
+        };
+        Opts {
+            roots: self.roots,
+            comments,
+            source_map: self.source_map,
+            minify: self.minify,
+            ecma_target: self.ecma_target,
+            module,
+            runtime,
+            dts: self.dts,
+            optimizer,
+            thin_lto: self.thin_lto,
+            fast_dev: self.fast_dev,
+            dev_modules: self.dev_modules,
+            optimization_report: self.optimization_report,
+            cache_dir: self.cache_dir,
+            flat_abi: self.flat_abi,
+            jir_dump_conflicts: self.jir_dump_conflicts,
+            boundary_checks: self.boundary_checks,
+            reexport_crates: self.reexport_crates,
+            profile: self.profile,
+        }
+    }
+}
+
+/// Where an option diagnostic goes.
+///
+/// A rustc `Session` in a real compilation, wrapped by the backend; a plain stderr sink in
+/// `mires-link`. The indirection is what makes the parser testable: a `Session` cannot be built
+/// outside a running compiler, and every rule below is a rule about the *arguments* rather than
+/// about rustc, so the tests hand it a collector instead.
+pub trait Diagnostics {
+    fn err(&self, message: &str);
+    fn warn(&self, message: &str);
+}
+
+pub fn parse_args(args: &[String], dcx: &dyn Diagnostics) -> Opts {
+    RawOpts::parse_args(args, dcx).validate_with_diagnostics(dcx)
+}
+
+fn split_arg(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((key, value)) => (key, Some(value)),
+        None => (arg, None),
+    }
+}
+
+/// Resolves the `js-profile` alias layer ahead of explicit flags.
+///
+/// Running profiles first ensures that an explicitly spelled option overrides whatever the
+/// profile asked for regardless of which side of it the option was written on.
+fn apply_profiles(args: &[String], opts: &mut RawOpts, dcx: &dyn Diagnostics) {
+    for arg in args {
+        let (key, value) = split_arg(arg);
+        if key != "js-profile" {
+            continue;
+        }
+        match value.and_then(Profile::parse) {
+            Some(profile) => opts.apply_profile(profile),
+            None => bad_value(
+                dcx,
+                key,
+                value,
+                "dev`, `release`, `release-fast`, `release-speed`, `release-size",
+            ),
+        }
+    }
+}
+
+/// Parses and applies one `-Cllvm-args` item.
+///
+/// A typo silently changes what the backend emits, so every unknown key and every unusable
+/// value gets a diagnostic rather than being ignored.
+fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
+    let (key, value) = split_arg(arg);
+    match key {
+        // Validated against the actual binary by the producer. Rustc tracks this argument;
+        // it does not select a linker policy or belong in normalized emit options.
+        "js-producer" => match value {
+            Some(value) if is_sha256_hex(value) => {}
+            other => bad_value(dcx, key, other, "a lowercase SHA-256 digest"),
+        },
+        "js-root" => match value {
+            Some(name) if !name.is_empty() => opts.roots.push(name.to_owned()),
+            other => bad_value(dcx, key, other, "a JavaScript identifier"),
+        },
+        "js-comments" => set_on_off(dcx, key, value, &mut opts.comments),
+        "js-source-map" => match on_off_flag(value) {
+            Some(on) => opts.source_map = on,
+            None => bad_value(dcx, key, value, "on`, `off"),
+        },
+        "js-minify" => match value {
+            // Everything but the link-time item rename, so that the two halves of the win can
+            // be told apart and a minified program can still be grepped for a def path.
+            Some("locals") => opts.minify = MinifyMode::Locals,
+            other => match on_off_flag(other) {
+                Some(true) => opts.minify = MinifyMode::All,
+                Some(false) => opts.minify = MinifyMode::Off,
+                None => bad_value(dcx, key, other, "on`, `locals`, `off"),
+            },
+        },
+        "js-ecma-target" => match value.and_then(EcmaTarget::parse) {
+            Some(target) => opts.ecma_target = target,
+            None => bad_value(dcx, key, value, "2018`, `2020`, `latest"),
+        },
+        "js-dts" => set_on_off(dcx, key, value, &mut opts.dts),
+        "js-modules" => match value {
+            Some("esm") => {}
+            Some("script") => dcx.err(
+                "`-Cllvm-args=js-modules=script` was retired; Mires emits ES modules universally",
+            ),
+            other => bad_value(dcx, key, other, "esm"),
+        },
+        "js-runtime" => match value.and_then(RuntimeMode::parse) {
+            Some(mode) => opts.runtime = mode,
+            None => bad_value(dcx, key, value, "external`, `inline`, `none"),
+        },
+        "js-shim-module" => match value {
+            Some(spec) if !spec.is_empty() => opts.shim_module = spec.to_owned(),
+            other => bad_value(dcx, key, other, "a module specifier"),
+        },
+        "js-chunk" => match value.and_then(|value| value.split_once(':')) {
+            Some((name, entry)) if is_chunk_name(name) && !entry.is_empty() => {
+                opts.chunks.push((name.to_owned(), entry.to_owned()));
+            }
+            _ => bad_value(dcx, key, value, "<chunk name>:<entry point>"),
+        },
+        "js-chunk-shared" => match value {
+            Some(name) if is_chunk_name(name) => opts.shared_chunk = name.to_owned(),
+            other => bad_value(dcx, key, other, "a chunk name"),
+        },
+        "js-discover-chunks" => match value.and_then(DiscoverChunks::parse) {
+            Some(mode) => opts.discover_chunks = mode,
+            None => bad_value(dcx, key, value, "auto`, `on`, `off"),
+        },
+        "js-chunk-ext" => match value.and_then(ChunkExt::parse) {
+            Some(ext) => opts.chunk_ext = ext,
+            None => bad_value(dcx, key, value, "js`, `mjs"),
+        },
+        "js-opt" => match value.and_then(OptimizerMode::parse) {
+            Some(mode) => opts.optimizer = mode,
+            None => bad_value(dcx, key, value, "off`, `on"),
+        },
+        "js-thin-lto" => match value.and_then(ThinLtoMode::parse) {
+            Some(mode) => opts.thin_lto = mode,
+            None => bad_value(dcx, key, value, "auto`, `on`, `off"),
+        },
+        "js-fast-dev" => set_on_off(dcx, key, value, &mut opts.fast_dev),
+        "js-dev-modules" => set_on_off(dcx, key, value, &mut opts.dev_modules),
+        "js-opt-passes" => match value.and_then(|spec| opts.optimizer_passes.apply_spec(spec)) {
+            Some(passes) => opts.optimizer_passes = passes,
+            None => bad_value(
+                dcx,
+                key,
+                value,
+                "all`, `none`, a comma list of `sroa`, `ast-dce`, \
+                 `native-representations`, and `link-dedup`, or `+`/`-` deltas of them",
+            ),
+        },
+        "js-opt-report" => set_file_path(dcx, key, value, &mut opts.optimization_report),
+        "js-cache-dir" => match value {
+            Some(path) if !path.is_empty() => opts.cache_dir = Some(PathBuf::from(path)),
+            other => bad_value(dcx, key, other, "a directory path"),
+        },
+        "js-jir-flat-abi" => set_on_off(dcx, key, value, &mut opts.flat_abi),
+        "js-opt-weight-alloc" => match value.and_then(|value| value.parse().ok()) {
+            Some(weight) => opts.weight_alloc = weight,
+            None => bad_value(dcx, key, value, "a non-negative integer"),
+        },
+        "js-jir-dump-conflicts" => set_file_path(dcx, key, value, &mut opts.jir_dump_conflicts),
+        "js-boundary-checks" => set_on_off(dcx, key, value, &mut opts.boundary_checks),
+        "js-reexport-crate" => match value {
+            Some(raw) if !raw.trim().is_empty() => {
+                for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let normalized = entry.replace('-', "_");
+                    if !opts.reexport_crates.contains(&normalized) {
+                        opts.reexport_crates.push(normalized);
+                    }
+                }
+            }
+            other => bad_value(dcx, key, other, "a non-empty crate name"),
+        },
+        // Already resolved ahead of this loop so that an explicit option wins.
+        "js-profile" => {}
+        _ => {
+            dcx.warn(&format!(
+                "`-Cllvm-args={arg}` is not understood by rustc_codegen_js"
+            ));
+        }
+    }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn set_on_off(dcx: &dyn Diagnostics, key: &str, value: Option<&str>, target: &mut bool) {
+    match on_off(value) {
+        Some(on) => *target = on,
+        None => bad_value(dcx, key, value, "on`, `off"),
+    }
+}
+
+fn set_file_path(
+    dcx: &dyn Diagnostics,
+    key: &str,
+    value: Option<&str>,
+    target: &mut Option<String>,
+) {
+    match value {
+        Some(path) if !path.is_empty() => *target = Some(path.to_owned()),
+        other => bad_value(dcx, key, other, "a file path"),
+    }
+}
+
+/// Whether `name` can be both a chunk's file name and part of a module specifier.
+///
+/// The same rule mires-build checks the request against before it is ever passed here, so a name that
+/// gets this far is one both sides agree on.
+pub fn is_chunk_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+}
+
+/// `on`/`off`, with no value at all meaning "not given".
+fn on_off(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("on" | "true" | "yes") => Some(true),
+        Some("off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Like [`on_off`], but a bare `js-flag` with no `=value` means `on`.
+fn on_off_flag(value: Option<&str>) -> Option<bool> {
+    match value {
+        None => Some(true),
+        other => on_off(other),
+    }
+}
+
+fn bad_value(dcx: &dyn Diagnostics, key: &str, value: Option<&str>, expected: &str) {
+    match value {
+        Some(value) => dcx.err(&format!(
+            "`{value}` is not a valid `{key}` (expected `{expected}`)"
+        )),
+        None => dcx.err(&format!(
+            "`-Cllvm-args={key}` needs a value (expected `{expected}`)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A [`Diagnostics`] that keeps what was said, so a rule can be asserted on rather than
+    /// watched for.
+    #[derive(Default)]
+    struct Collected {
+        errors: RefCell<Vec<String>>,
+        warnings: RefCell<Vec<String>>,
+    }
+
+    impl Diagnostics for Collected {
+        fn err(&self, message: &str) {
+            self.errors.borrow_mut().push(message.to_owned());
+        }
+
+        fn warn(&self, message: &str) {
+            self.warnings.borrow_mut().push(message.to_owned());
+        }
+    }
+
+    /// Parses a whitespace separated command line, as rustc splits `-Cllvm-args`.
+    fn parse_line(line: &str) -> (Opts, Collected) {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let collected = Collected::default();
+        let opts = parse_args(&args, &collected);
+        (opts, collected)
+    }
+
+    fn opts_of(line: &str) -> Opts {
+        let (opts, collected) = parse_line(line);
+        assert_eq!(collected.errors.borrow().as_slice(), [] as [String; 0]);
+        opts
+    }
+
+    #[test]
+    fn producer_identity_is_validated_without_selecting_an_emission_policy() {
+        let digest = "0123456789abcdef".repeat(4);
+        let args = vec![format!("js-producer={digest}")];
+        let diagnostics = Collected::default();
+        let opts = parse_args(&args, &diagnostics);
+        assert!(diagnostics.errors.borrow().is_empty());
+        assert!(diagnostics.warnings.borrow().is_empty());
+        assert_eq!(format!("{opts:?}"), format!("{:?}", opts_of("")));
+        assert_eq!(mires_config::normalized_emit_args(&args), "");
+        for value in ["", "00", &"A".repeat(64), &"g".repeat(64)] {
+            let (_, diagnostics) = parse_line(&format!("js-producer={value}"));
+            assert_eq!(diagnostics.errors.borrow().len(), 1, "{value}");
+        }
+    }
+
+    #[test]
+    fn default_options_match_the_cleaned_contract() {
+        let opts = opts_of("");
+
+        assert_eq!(opts.ecma_target, EcmaTarget::Latest);
+        assert_eq!(opts.optimizer_mode(), OptimizerMode::Off);
+        assert!(!opts.is_optimized());
+        assert_eq!(ThinLtoMode::default(), ThinLtoMode::Auto);
+        assert_eq!(opts.thin_lto, ThinLtoMode::Auto);
+        assert!(!opts.use_thin_lto());
+        assert!(opts.fast_dev);
+        assert!(opts.use_fast_dev());
+        assert!(!opts.dev_modules);
+        assert!(!opts.use_dev_modules());
+        assert!(!opts.needs_lane_telemetry());
+        assert_eq!(opts.jir_dump_conflicts, None);
+        assert_eq!(opts.profile, None);
+    }
+
+    #[test]
+    fn every_lane_option_is_parsed_and_validated() {
+        let opts = opts_of("js-opt-report=/out/opt.json js-jir-dump-conflicts=/out/conflicts.json");
+        assert!(opts.needs_lane_telemetry());
+        assert_eq!(
+            opts.jir_dump_conflicts.as_deref(),
+            Some("/out/conflicts.json")
+        );
+        assert!(!opts_of("").needs_lane_telemetry());
+
+        for (line, expected) in [
+            ("js-opt-report", "`-Cllvm-args=js-opt-report` needs a value"),
+            (
+                "js-jir-dump-conflicts",
+                "`-Cllvm-args=js-jir-dump-conflicts` needs a value",
+            ),
+            ("js-opt=report", "`report` is not a valid `js-opt`"),
+        ] {
+            let (_, collected) = parse_line(line);
+            let errors = collected.errors.borrow();
+            assert_eq!(errors.len(), 1, "{line}: {errors:?}");
+            assert!(errors[0].starts_with(expected), "{line}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_profile_expands_to_the_options_it_names() {
+        assert!(!Profile::Dev.is_release());
+        assert!(Profile::ReleaseFast.is_release());
+        assert!(Profile::ReleaseSpeed.is_release());
+        assert!(Profile::ReleaseSize.is_release());
+
+        let dev = opts_of("js-profile=dev");
+        assert_eq!(dev.profile, Some(Profile::Dev));
+        assert_eq!(dev.optimizer_mode(), OptimizerMode::Off);
+        assert_eq!(dev.optimizer.pass_mask(), OptimizerPassMask::ALL);
+        assert!(!dev.is_optimized());
+        assert!(!dev.esm_var_statics());
+        assert_eq!(dev.ecma_target, EcmaTarget::Latest);
+        assert_eq!(dev.minify, MinifyMode::Off);
+
+        assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
+        assert_eq!(Profile::parse("release-speed"), Some(Profile::ReleaseSpeed));
+        assert_eq!(Profile::parse("release-balanced"), None);
+        assert_eq!(Profile::parse("release-size"), Some(Profile::ReleaseSize));
+        assert_eq!(Profile::parse("report"), None);
+
+        let speed_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+        for (name, expected_profile, expected_target, expected_passes, expected_var) in [
+            (
+                "release",
+                Profile::ReleaseSpeed,
+                EcmaTarget::Es2020,
+                speed_passes,
+                true,
+            ),
+            (
+                "release-speed",
+                Profile::ReleaseSpeed,
+                EcmaTarget::Es2020,
+                speed_passes,
+                true,
+            ),
+            (
+                "release-size",
+                Profile::ReleaseSize,
+                EcmaTarget::Es2018,
+                OptimizerPassMask::ALL,
+                false,
+            ),
+        ] {
+            let opts = opts_of(&format!("js-profile={name}"));
+            assert_eq!(opts.profile, Some(expected_profile), "{name}");
+            assert_eq!(opts.ecma_target, expected_target, "{name}");
+            assert_eq!(opts.optimizer.pass_mask(), expected_passes, "{name}");
+            assert_eq!(opts.esm_var_statics(), expected_var, "{name}");
+            assert_eq!(opts.minify, MinifyMode::All, "{name}");
+            assert!(opts.minify.is_enabled(), "{name}");
+            assert!(opts.minify.renames_items(), "{name}");
+            assert_eq!(opts.optimizer_mode(), OptimizerMode::On, "{name}");
+            assert!(opts.is_optimized(), "{name}");
+            // Minification decides the header comments, and it does so after the profile.
+            assert!(!opts.comments, "{name}");
+        }
+
+        let (_, collected) = parse_line("js-profile=report");
+        assert_eq!(collected.errors.borrow().len(), 1);
+        let (_, collected) = parse_line("js-profile=bogus");
+        assert_eq!(collected.errors.borrow().len(), 1);
+        let (_, collected) = parse_line("js-profile");
+        assert_eq!(collected.errors.borrow().len(), 1);
+    }
+
+    #[test]
+    fn minification_preserves_source_maps() {
+        let (opts, collected) = parse_line("js-minify=on js-source-map=on");
+
+        assert_eq!(opts.minify, MinifyMode::All);
+        assert!(opts.source_map);
+        assert!(collected.errors.borrow().is_empty());
+        assert!(collected.warnings.borrow().is_empty());
+    }
+
+    #[test]
+    fn explicit_minify_overrides_release_profile_defaults() {
+        for line in [
+            "js-profile=release-speed js-minify=locals",
+            "js-minify=locals js-profile=release-speed",
+            "js-profile=release-size js-minify=locals",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.minify, MinifyMode::Locals, "{line}");
+            assert!(opts.minify.is_enabled(), "{line}");
+            assert!(!opts.minify.renames_items(), "{line}");
+        }
+        assert_eq!(
+            opts_of("js-profile=release-speed js-minify=off").minify,
+            MinifyMode::Off
+        );
+        assert_eq!(
+            opts_of("js-profile=release-size js-minify=off").minify,
+            MinifyMode::Off
+        );
+    }
+
+    #[test]
+    fn an_explicit_option_beats_the_profile_on_either_side_of_it() {
+        for line in [
+            "js-profile=release-size js-minify=off js-ecma-target=latest",
+            "js-minify=off js-ecma-target=latest js-profile=release-size",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.profile, Some(Profile::ReleaseSize), "{line}");
+            assert_eq!(opts.minify, MinifyMode::Off, "{line}");
+            assert_eq!(opts.ecma_target, EcmaTarget::Latest, "{line}");
+            // Nothing the profile decided and the command line did not is disturbed.
+            assert_eq!(opts.optimizer_mode(), OptimizerMode::On, "{line}");
+            assert!(opts.is_optimized(), "{line}");
+        }
+
+        for line in [
+            "js-profile=release-speed js-opt=off",
+            "js-opt=off js-profile=release-speed",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.profile, Some(Profile::ReleaseSpeed), "{line}");
+            assert_eq!(opts.optimizer_mode(), OptimizerMode::Off, "{line}");
+            assert!(!opts.is_optimized(), "{line}");
+        }
+
+        let opts = opts_of("js-opt=on js-profile=dev");
+        assert_eq!(opts.optimizer_mode(), OptimizerMode::On);
+        assert!(opts.is_optimized());
+        assert_eq!(opts.profile, Some(Profile::Dev));
+
+        // Profiles are overlaid in order: a later `dev` or `release-size` resets every field it sets.
+        let opts = opts_of("js-profile=release-speed js-profile=dev");
+        assert_eq!(opts.profile, Some(Profile::Dev));
+        assert_eq!(opts.optimizer_mode(), OptimizerMode::Off);
+        assert_eq!(opts.optimizer.pass_mask(), OptimizerPassMask::ALL);
+        assert_eq!(opts.minify, MinifyMode::Off);
+        assert_eq!(opts.ecma_target, EcmaTarget::Latest);
+
+        let opts = opts_of("js-profile=release-speed js-profile=release-size");
+        assert_eq!(opts.profile, Some(Profile::ReleaseSize));
+        assert_eq!(opts.ecma_target, EcmaTarget::Es2018);
+        assert_eq!(opts.optimizer.pass_mask(), OptimizerPassMask::ALL);
+        assert!(opts.applies(OptimizerPass::LinkDedup));
+    }
+
+    #[test]
+    fn release_speed_vs_release_size_ecma_target_and_link_dedup_overrides() {
+        // Default / unprofiled `Opts` keeps `Latest` and `LinkDedup` enabled when `js-opt=on`.
+        let unprofiled_opt = opts_of("js-opt=on");
+        assert_eq!(unprofiled_opt.profile, None);
+        assert_eq!(unprofiled_opt.ecma_target, EcmaTarget::Latest);
+        assert!(unprofiled_opt.applies(OptimizerPass::LinkDedup));
+        assert!(!unprofiled_opt.esm_var_statics());
+
+        // `ReleaseSpeed` defaults to `Es2020` and disables `LinkDedup` while keeping all other
+        // optimizer passes enabled.
+        let speed = opts_of("js-profile=release-speed");
+        assert_eq!(speed.ecma_target, EcmaTarget::Es2020);
+        assert!(!speed.applies(OptimizerPass::LinkDedup));
+        for pass in [
+            OptimizerPass::Sroa,
+            OptimizerPass::AstDce,
+            OptimizerPass::NativeRepresentations,
+        ] {
+            assert!(speed.applies(pass), "{pass:?}");
+        }
+        assert!(speed.esm_var_statics());
+
+        // `ReleaseSize` keeps `Es2018` and `LinkDedup` enabled.
+        let size = opts_of("js-profile=release-size");
+        assert_eq!(size.ecma_target, EcmaTarget::Es2018);
+        for pass in OptimizerPass::ORDERED {
+            assert!(size.applies(pass), "{pass:?}");
+        }
+        assert!(!size.esm_var_statics());
+
+        // Explicit `js-ecma-target` overrides beat profile defaults on either side.
+        for (line, expected_target, expect_dedup) in [
+            (
+                "js-profile=release-speed js-ecma-target=2018",
+                EcmaTarget::Es2018,
+                false,
+            ),
+            (
+                "js-ecma-target=2018 js-profile=release-speed",
+                EcmaTarget::Es2018,
+                false,
+            ),
+            (
+                "js-profile=release-speed js-ecma-target=latest",
+                EcmaTarget::Latest,
+                false,
+            ),
+            (
+                "js-ecma-target=latest js-profile=release-speed",
+                EcmaTarget::Latest,
+                false,
+            ),
+            (
+                "js-profile=release-size js-ecma-target=2020",
+                EcmaTarget::Es2020,
+                true,
+            ),
+            (
+                "js-ecma-target=2020 js-profile=release-size",
+                EcmaTarget::Es2020,
+                true,
+            ),
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.ecma_target, expected_target, "{line}");
+            assert_eq!(
+                opts.applies(OptimizerPass::LinkDedup),
+                expect_dedup,
+                "{line}"
+            );
+        }
+
+        // Explicit `js-opt-passes=link-dedup` selects only `LinkDedup` on either side.
+        for line in [
+            "js-profile=release-speed js-opt-passes=link-dedup",
+            "js-opt-passes=link-dedup js-profile=release-speed",
+        ] {
+            let opts = opts_of(line);
+            assert!(opts.applies(OptimizerPass::LinkDedup), "{line}");
+            assert!(!opts.applies(OptimizerPass::Sroa), "{line}");
+        }
+
+        // Relative `+link-dedup` re-enables `LinkDedup` while preserving the rest of `release-speed`.
+        for line in [
+            "js-profile=release-speed js-opt-passes=+link-dedup",
+            "js-opt-passes=+link-dedup js-profile=release-speed",
+            "js-profile=release-speed js-opt-passes=all",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.optimizer.pass_mask(), OptimizerPassMask::ALL, "{line}");
+            assert!(opts.applies(OptimizerPass::LinkDedup), "{line}");
+            assert!(opts.applies(OptimizerPass::Sroa), "{line}");
+        }
+
+        // Relative `-link-dedup` disables `LinkDedup` on top of `release-size`.
+        for line in [
+            "js-profile=release-size js-opt-passes=-link-dedup",
+            "js-opt-passes=-link-dedup js-profile=release-size",
+        ] {
+            let opts = opts_of(line);
+            assert!(!opts.applies(OptimizerPass::LinkDedup), "{line}");
+            assert!(opts.applies(OptimizerPass::Sroa), "{line}");
+        }
+
+        // Disabling the optimizer turns off `esm_var_statics` too.
+        assert!(!opts_of("js-profile=release-speed js-opt=off").esm_var_statics());
+
+        // Malformed delta specs report an error.
+        for bad in [
+            "js-opt-passes=",
+            "js-opt-passes=+",
+            "js-opt-passes=-",
+            "js-opt-passes=+bogus",
+            "js-opt-passes=+link-dedup,sroa",
+            "js-opt-passes=sroa,+link-dedup",
+        ] {
+            let (_, collected) = parse_line(bad);
+            assert_eq!(collected.errors.borrow().len(), 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_ecma_target_is_validated() {
+        assert_eq!(
+            opts_of("js-ecma-target=2018").ecma_target,
+            EcmaTarget::Es2018
+        );
+        assert_eq!(
+            opts_of("js-ecma-target=es2018").ecma_target,
+            EcmaTarget::Es2018
+        );
+        assert_eq!(
+            opts_of("js-ecma-target=2020").ecma_target,
+            EcmaTarget::Es2020
+        );
+        assert_eq!(
+            opts_of("js-ecma-target=es2020").ecma_target,
+            EcmaTarget::Es2020
+        );
+        assert_eq!(
+            opts_of("js-ecma-target=latest").ecma_target,
+            EcmaTarget::Latest
+        );
+        for line in ["js-ecma-target=2021", "js-ecma-target=", "js-ecma-target"] {
+            let (_, collected) = parse_line(line);
+            assert_eq!(collected.errors.borrow().len(), 1, "{line}");
+            assert!(
+                collected.errors.borrow()[0].contains("`2018`, `2020`, `latest`"),
+                "{line}: {:?}",
+                collected.errors.borrow()
+            );
+        }
+        assert_eq!(
+            mires_config::normalized_emit_args(&["js-ecma-target=2020".to_owned()]),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_jir_lane_runs_the_optimizer_itself() {
+        for line in [
+            "js-opt=on",
+            "js-profile=release-size js-opt=on",
+            "js-opt=on js-profile=release-size js-opt=off",
+        ] {
+            let (_, collected) = parse_line(line);
+            assert_eq!(
+                collected.errors.borrow().as_slice(),
+                [] as [String; 0],
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_flat_call_abi_is_on_by_default_and_can_be_turned_off() {
+        assert!(opts_of("").flat_abi);
+        assert!(!opts_of("js-jir-flat-abi=off").flat_abi);
+        let (_, collected) = parse_line("js-jir-flat-abi=maybe");
+        assert_eq!(collected.errors.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_alloc_weight_defaults_to_24_and_parses_an_integer() {
+        assert_eq!(opts_of("").weight_alloc(), 24);
+        assert_eq!(
+            opts_of("js-opt=on js-opt-weight-alloc=40").weight_alloc(),
+            40
+        );
+        assert_eq!(opts_of("js-opt=on js-opt-weight-alloc=0").weight_alloc(), 0);
+        let (_, collected) = parse_line("js-opt-weight-alloc=heavy");
+        assert_eq!(collected.errors.borrow().len(), 1);
+        assert_eq!(
+            mires_config::normalized_emit_args(&["js-opt-weight-alloc=40".to_owned()]),
+            ""
+        );
+    }
+
+    #[test]
+    fn jir_lane_and_chunks_work_together() {
+        let (_, collected) = parse_line("js-modules=esm js-chunk=main:rust_entry");
+        assert!(collected.errors.borrow().is_empty());
+        let (_, collected) = parse_line("js-opt-report=/out/opt.json");
+        assert_eq!(collected.warnings.borrow().as_slice(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn an_unknown_key_still_warns_rather_than_being_ignored() {
+        let (_, collected) = parse_line("js-jir-lane=on");
+        let warnings = collected.warnings.borrow();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("is not understood"), "{warnings:?}");
+    }
+
+    #[test]
+    fn optimizer_pass_masks_are_canonical_and_deduplicated() {
+        let mask =
+            OptimizerPassMask::parse("link-dedup,native-representations,ast-dce,sroa,ast-dce")
+                .unwrap();
+        let names: Vec<_> = mask.ordered().map(OptimizerPass::as_str).collect();
+
+        assert_eq!(
+            names,
+            ["sroa", "ast-dce", "native-representations", "link-dedup"]
+        );
+        assert_eq!(OptimizerPassMask::parse("all"), Some(mask));
+        assert_eq!(
+            OptimizerPassMask::parse("none"),
+            Some(OptimizerPassMask::NONE)
+        );
+        assert_eq!(OptimizerPassMask::parse("unknown"), None);
+    }
+
+    #[test]
+    fn optimizer_modes_control_pass_application() {
+        let mask = OptimizerPassMask::parse("ast-dce").unwrap();
+        let mut opts = Opts {
+            optimizer: OptimizerConfig::Off {
+                requested_passes: mask,
+            },
+            ..Opts::default()
+        };
+        assert!(!opts.is_optimized());
+        assert!(!opts.applies(OptimizerPass::AstDce));
+        assert_eq!(opts.enabled_passes().count(), 0);
+        assert_eq!(
+            opts.requested_passes().collect::<Vec<_>>(),
+            vec![OptimizerPass::AstDce]
+        );
+
+        opts.optimizer = OptimizerConfig::On {
+            passes: mask,
+            weight_alloc: DEFAULT_WEIGHT_ALLOC,
+        };
+        assert!(opts.is_optimized());
+        assert!(opts.applies(OptimizerPass::AstDce));
+        assert!(!opts.applies(OptimizerPass::Sroa));
+        assert_eq!(
+            opts.enabled_passes().collect::<Vec<_>>(),
+            vec![OptimizerPass::AstDce]
+        );
+    }
+
+    #[test]
+    fn runtime_mode_is_parsed_validated_and_link_only() {
+        assert_eq!(opts_of("").runtime_mode(), RuntimeMode::External);
+        assert_eq!(
+            opts_of("js-runtime=external").runtime_mode(),
+            RuntimeMode::External
+        );
+        assert_eq!(
+            opts_of("js-runtime=inline").runtime,
+            RuntimeDelivery::Inline
+        );
+        assert_eq!(opts_of("js-runtime=none").runtime, RuntimeDelivery::None);
+        assert_eq!(
+            opts_of("js-runtime=external").esm_shim_module(),
+            Some("./shim.js")
+        );
+        assert_eq!(
+            opts_of("js-modules=esm js-runtime=external js-shim-module=./rt.mjs").esm_shim_module(),
+            Some("./rt.mjs")
+        );
+        assert_eq!(opts_of("js-runtime=inline").esm_shim_module(), None);
+        assert_eq!(opts_of("js-runtime=none").esm_shim_module(), None);
+
+        assert_eq!(RuntimeMode::External.as_str(), "external");
+        assert_eq!(RuntimeMode::Inline.as_str(), "inline");
+        assert_eq!(RuntimeMode::None.as_str(), "none");
+        assert_eq!(RuntimeMode::parse("external"), Some(RuntimeMode::External));
+        assert_eq!(RuntimeMode::parse("inline"), Some(RuntimeMode::Inline));
+        assert_eq!(RuntimeMode::parse("none"), Some(RuntimeMode::None));
+        assert_eq!(RuntimeMode::parse("bundled"), None);
+
+        for line in ["js-runtime=bundled", "js-runtime=", "js-runtime"] {
+            let (_, collected) = parse_line(line);
+            assert_eq!(collected.errors.borrow().len(), 1, "{line}");
+        }
+
+        assert_eq!(
+            mires_config::normalized_emit_args(&["js-runtime=inline".to_owned()]),
+            ""
+        );
+    }
+
+    #[test]
+    fn discover_chunks_is_parsed_validated_and_link_only() {
+        assert_eq!(opts_of("").module.discover_chunks, DiscoverChunks::Auto);
+        assert_eq!(
+            opts_of("js-modules=esm").module.discover_chunks,
+            DiscoverChunks::Auto
+        );
+        assert_eq!(
+            opts_of("js-discover-chunks=auto").module.discover_chunks,
+            DiscoverChunks::Auto
+        );
+        assert_eq!(
+            opts_of("js-discover-chunks=off").module.discover_chunks,
+            DiscoverChunks::Off
+        );
+        assert_eq!(
+            opts_of("js-discover-chunks=on").module.discover_chunks,
+            DiscoverChunks::On
+        );
+
+        assert_eq!(DiscoverChunks::Auto.as_str(), "auto");
+        assert_eq!(DiscoverChunks::On.as_str(), "on");
+        assert_eq!(DiscoverChunks::Off.as_str(), "off");
+        assert_eq!(DiscoverChunks::parse("auto"), Some(DiscoverChunks::Auto));
+        assert_eq!(DiscoverChunks::parse("on"), Some(DiscoverChunks::On));
+        assert_eq!(DiscoverChunks::parse("off"), Some(DiscoverChunks::Off));
+        assert_eq!(DiscoverChunks::parse("always"), None);
+
+        // `js-modules=script` is retired and rejected.
+        let (_, collected) = parse_line("js-modules=script");
+        let errors = collected.errors.borrow();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("retired"), "{errors:?}");
+
+        for line in [
+            "js-discover-chunks=always",
+            "js-discover-chunks=",
+            "js-discover-chunks",
+        ] {
+            let (_, collected) = parse_line(line);
+            assert_eq!(collected.errors.borrow().len(), 1, "{line}");
+        }
+
+        assert_eq!(
+            mires_config::normalized_emit_args(&["js-discover-chunks=on".to_owned()]),
+            ""
+        );
+    }
+
+    #[test]
+    fn raw_opts_validate_rejects_chunk_collisions() {
+        let mut bad_collision = RawOpts::default();
+        bad_collision
+            .chunks
+            .push(("shared".to_owned(), "entry".to_owned()));
+        let errs = bad_collision.validate().unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(
+            errs[0].contains("same name as the shared chunk"),
+            "{errs:?}"
+        );
+
+        let mut valid_esm = RawOpts::default();
+        valid_esm
+            .chunks
+            .push(("app".to_owned(), "entry".to_owned()));
+        let opts = valid_esm.validate().expect("valid ESM chunk opts");
+        assert_eq!(opts.chunks(), &[("app".to_owned(), "entry".to_owned())]);
+    }
+
+    #[test]
+    fn cache_dir_is_parsed_validated_and_link_only() {
+        assert_eq!(opts_of("").cache_dir, None);
+        assert_eq!(
+            opts_of("js-cache-dir=/tmp/cache").cache_dir,
+            Some(PathBuf::from("/tmp/cache"))
+        );
+        for line in ["js-cache-dir=", "js-cache-dir"] {
+            let (_, collected) = parse_line(line);
+            assert_eq!(collected.errors.borrow().len(), 1, "{line}");
+        }
+        assert_eq!(
+            mires_config::normalized_emit_args(&["js-cache-dir=/tmp/cache".to_owned()]),
+            ""
+        );
+    }
+
+    #[test]
+    fn release_fast_profile_and_thin_lto_flag_are_parsed_validated_and_link_only() {
+        assert_eq!(ThinLtoMode::Auto.as_str(), "auto");
+        assert_eq!(ThinLtoMode::On.as_str(), "on");
+        assert_eq!(ThinLtoMode::Off.as_str(), "off");
+        assert_eq!(ThinLtoMode::parse("auto"), Some(ThinLtoMode::Auto));
+        assert_eq!(ThinLtoMode::parse("on"), Some(ThinLtoMode::On));
+        assert_eq!(ThinLtoMode::parse("off"), Some(ThinLtoMode::Off));
+        assert_eq!(ThinLtoMode::parse("maybe"), None);
+
+        assert_eq!(Profile::parse("release-fast"), Some(Profile::ReleaseFast));
+        assert_eq!(Profile::parse("fast-release"), None);
+
+        let expected_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+        let opts = opts_of("js-profile=release-fast");
+        assert_eq!(opts.profile, Some(Profile::ReleaseFast));
+        assert_eq!(opts.optimizer_mode(), OptimizerMode::On);
+        assert!(opts.is_optimized());
+        assert_eq!(opts.optimizer.pass_mask(), expected_passes);
+        assert!(!opts.applies(OptimizerPass::LinkDedup));
+        assert_eq!(opts.minify, MinifyMode::Locals);
+        assert!(opts.minify.is_enabled());
+        assert!(!opts.minify.renames_items());
+        assert_eq!(opts.ecma_target, EcmaTarget::Es2020);
+        assert!(!opts.comments);
+        assert!(!opts.esm_var_statics());
+        assert_eq!(opts.thin_lto, ThinLtoMode::Auto);
+        assert!(opts.use_thin_lto());
+
+        // `release-fast` explicitly disables comments even if minification is overridden off,
+        // while an explicit `js-comments=on` still wins.
+        assert!(!opts_of("js-profile=release-fast js-minify=off").comments);
+        assert!(opts_of("js-profile=release-fast js-minify=off js-comments=on").comments);
+        assert!(opts_of("js-profile=release-fast js-profile=dev").comments);
+
+        // `use_thin_lto()` requires optimization to be active and respects `auto`/`on`/`off`.
+        assert!(!opts_of("js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=dev js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=release-fast js-opt=off").use_thin_lto());
+        assert!(!opts_of("js-profile=release-fast js-opt=off js-thin-lto=on").use_thin_lto());
+
+        assert!(opts_of("js-opt=on js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-opt=on js-thin-lto=auto").use_thin_lto());
+        assert!(!opts_of("js-opt=on js-thin-lto=off").use_thin_lto());
+
+        assert!(opts_of("js-profile=release-speed").use_thin_lto());
+        assert!(opts_of("js-profile=release-speed js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=release-speed js-thin-lto=off").use_thin_lto());
+        assert!(opts_of("js-profile=release-size").use_thin_lto());
+        assert!(opts_of("js-profile=release-size js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=release-size js-thin-lto=off").use_thin_lto());
+
+        for line in [
+            "js-profile=release-fast js-thin-lto=off",
+            "js-thin-lto=off js-profile=release-fast",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.thin_lto, ThinLtoMode::Off, "{line}");
+            assert!(!opts.use_thin_lto(), "{line}");
+        }
+
+        for bad in ["js-thin-lto=maybe", "js-thin-lto=", "js-thin-lto"] {
+            let (_, collected) = parse_line(bad);
+            assert_eq!(collected.errors.borrow().len(), 1, "{bad}");
+        }
+
+        // Both `js-profile=release-fast` and `js-thin-lto=...` are strictly
+        // link-only and must never join normalized emit args or sysroot keys.
+        for mode in ["auto", "on", "off"] {
+            let args = [
+                "js-profile=release-fast".to_owned(),
+                format!("js-thin-lto={mode}"),
+            ];
+            assert_eq!(mires_config::normalized_emit_args(&args), "", "{mode}");
+        }
+    }
+
+    #[test]
+    fn fast_dev_and_dev_modules_flags_are_parsed_validated_and_link_only() {
+        // Defaults: fast_dev=on, dev_modules=off.
+        let default_opts = opts_of("");
+        assert!(default_opts.fast_dev);
+        assert!(default_opts.use_fast_dev());
+        assert!(!default_opts.dev_modules);
+        assert!(!default_opts.use_dev_modules());
+
+        // `use_fast_dev()` requires optimization to be off.
+        assert!(opts_of("js-profile=dev").use_fast_dev());
+        assert!(opts_of("js-profile=dev js-fast-dev=on").use_fast_dev());
+        assert!(!opts_of("js-profile=dev js-fast-dev=off").use_fast_dev());
+        assert!(!opts_of("js-fast-dev=off").fast_dev);
+        assert!(!opts_of("js-fast-dev=off").use_fast_dev());
+        assert!(!opts_of("js-opt=on").use_fast_dev());
+        assert!(!opts_of("js-opt=on js-fast-dev=on").use_fast_dev());
+        assert!(!opts_of("js-profile=release-fast").use_fast_dev());
+        assert!(!opts_of("js-profile=release-speed").use_fast_dev());
+        assert!(!opts_of("js-profile=release-size").use_fast_dev());
+
+        // `use_dev_modules()` requires unoptimized builds plus `js-dev-modules=on`.
+        assert!(opts_of("js-dev-modules=on").use_dev_modules());
+        assert!(opts_of("js-dev-modules=on").dev_modules);
+        assert!(!opts_of("js-dev-modules=off").use_dev_modules());
+        assert!(opts_of("js-modules=esm js-dev-modules=on").use_dev_modules());
+        assert!(opts_of("js-profile=dev js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-opt=on js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-profile=release-fast js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-profile=release-speed js-dev-modules=on").use_dev_modules());
+
+        for bad in [
+            "js-fast-dev=auto",
+            "js-fast-dev=",
+            "js-fast-dev",
+            "js-dev-modules=auto",
+            "js-dev-modules=",
+            "js-dev-modules",
+        ] {
+            let (_, collected) = parse_line(bad);
+            assert_eq!(collected.errors.borrow().len(), 1, "{bad}");
+        }
+
+        // Both flags are strictly link-only and never join normalized emit args.
+        for args in [
+            vec!["js-fast-dev=on".to_owned(), "js-dev-modules=on".to_owned()],
+            vec![
+                "js-fast-dev=off".to_owned(),
+                "js-dev-modules=off".to_owned(),
+            ],
+        ] {
+            assert_eq!(mires_config::normalized_emit_args(&args), "");
+        }
+    }
+}

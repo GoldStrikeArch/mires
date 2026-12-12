@@ -3,7 +3,7 @@
 //! A declaration reaches the backend as a `link_section` on the marker function the macro writes,
 //! which is how `codegen_fn_attrs` carries it across a crate boundary with no new machinery. This
 //! module is the ONE source of truth for the format, shared by `js-extern-macro`, the backend,
-//! and `jsc-link`. Two copies of a format is how a format drifts, and a drifted descriptor is a
+//! and `mires-link`. Two copies of a format is how a format drifts, and a drifted descriptor is a
 //! wrong emission rather than an error.
 //!
 //! # The encoding

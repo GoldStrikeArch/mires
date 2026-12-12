@@ -3,7 +3,7 @@ use super::publish::{
     validate_relative_module_path, write_rust_module,
 };
 use super::toolchain::{
-    cargo_bin_dir_from_env, cargo_mires_bin_name, jsc_link_bin_name, locate_cargo_mires_in,
+    cargo_bin_dir_from_env, cargo_mires_bin_name, locate_cargo_mires_in, mires_link_bin_name,
     resolve_toolchain_root_from, SkipEnv,
 };
 use super::*;
@@ -548,7 +548,7 @@ fn rerun_directives_watch_env_manifest_src_and_toolchain_binaries() {
     assert!(!directives.iter().any(|line| line.contains("notes.txt")));
 
     let bundle = TempDir::new("crate-rerun-bundle");
-    let linker = bundle.path().join("bin").join(jsc_link_bin_name());
+    let linker = bundle.path().join("bin").join(mires_link_bin_name());
     fs::create_dir_all(linker.parent().unwrap()).unwrap();
     fs::write(&linker, "").unwrap();
     let bundle_directives = Crate::new(dir.path()).rerun_directives(Some(bundle.path()));

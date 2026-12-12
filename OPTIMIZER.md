@@ -1,6 +1,6 @@
 # Optimizer architecture
 
-Optimization runs in `jsc-link` over the SSA representation JIR-R (`jsc-link/src/opt/`), whole-program planners (`jsc-link/src/plan/`), and JS AST post-passes (`jsc-link/src/lower/js/`), followed by link-time duplicate merging (`jsc-link/src/link_dedup.rs`).
+Optimization runs in `mires-link` over the SSA representation JIR-R (`mires-link/src/opt/`), whole-program planners (`mires-link/src/plan/`), and JS AST post-passes (`mires-link/src/lower/js/`), followed by link-time duplicate merging (`mires-link/src/link_dedup.rs`).
 
 ## Semantic guarantees
 
@@ -22,7 +22,7 @@ Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `carg
 | `release-speed` (alias `release`) | `on` | `on` (locals + items) | `2020` | Maximum runtime throughput, aggressive inlining, skips `link-dedup` |
 | `release-fast` | `on` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
 
-Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-link` in the manifest:
+Individual `-Cllvm-args` options parsed by the backend and forwarded to `mires-link` in the manifest:
 
 | Option | Effect |
 | --- | --- |
@@ -44,7 +44,7 @@ For debugging and bisecting, `RCGJS_JIR_PASSES` takes a comma-separated subset o
 
 ## Pipeline overview
 
-`jsc-link/src/link/compile/driver.rs` runs whole-program optimization in three phases:
+`mires-link/src/link/compile/driver.rs` runs whole-program optimization in three phases:
 
 1. **Phase A (SSA & whole-program analysis):** Builds JIR-R `Func`s (`lower/ssa/`) for reachable items, computes call graphs, effect/throw summaries (`analysis/effects.rs`), wide-byte-view reachability and lazy-proxy elision (`analysis/byte_views/`), typed-heap eligibility (`analysis/heap/`), selective `&str` pointer/offset provenance demand (`analysis/str_provenance/`), monotone arena proofs (`analysis/arena/`), and known-ASCII tracking (`analysis/ascii.rs`).
 2. **Phase B (interprocedural optimization & planning):**

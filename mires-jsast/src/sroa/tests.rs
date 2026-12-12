@@ -1,5 +1,5 @@
 use crate::jsast::{self, AssignTarget, BinOp, Expr, Stmt};
-use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
+use mires_object::opts::{EcmaTarget, OptimizerMode};
 
 use super::alias::{forward_stable_aliases, rewrite_expr, rewrite_stmt, FreshAllocations};
 use super::rewrite::split_locals;

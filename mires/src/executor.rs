@@ -82,7 +82,7 @@ where
     F: Future<Output = ()> + 'static,
 {
     // Retain `poll_once::<F>` and `drop_in_place::<F>` in rustc's monomorphization graph; calls to
-    // this marker are always intercepted by `jsc-link` and lowered directly to `__rt.host_spawn`.
+    // this marker are always intercepted by `mires-link` and lowered directly to `__rt.host_spawn`.
     let _ = core::hint::black_box(poll_once::<F> as fn(Pin<&mut F>, Waker) -> bool);
     drop(future);
 }
@@ -108,7 +108,7 @@ where
     F: Future<Output = Result<JsValue, JsValue>> + 'static,
 {
     // Retain `poll_result::<F>` and `drop_in_place::<F>` in rustc's monomorphization graph; calls
-    // to this marker are always intercepted by `jsc-link` and lowered directly to
+    // to this marker are always intercepted by `mires-link` and lowered directly to
     // `__rt.host_future_promise`.
     let _ = core::hint::black_box(
         poll_result::<F> as fn(Pin<&mut F>, Waker) -> Poll<Result<JsValue, JsValue>>,

@@ -20,7 +20,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 const SKIP_DIRS: [&str; 6] = ["target", "build", ".git", "node_modules", ".hg", ".svn"];
 
-/// Environment variable consumed by `jsc-link` clients to forward links to a running daemon.
+/// Environment variable consumed by `mires-link` clients to forward links to a running daemon.
 pub const ENV_DAEMON_SOCK: &str = "MIRES_DAEMON_SOCK";
 
 /// Environment variable disabling automatic daemon startup in `cargo mires watch`.
@@ -105,7 +105,7 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
     }
 }
 
-/// Computes the Unix domain socket path for a watch-managed `jsc-link --daemon`.
+/// Computes the Unix domain socket path for a watch-managed `mires-link --daemon`.
 ///
 /// Prefers `<target_directory>/mires-daemon-<pid>.sock`, falling back to a short deterministic
 /// path under the OS temp directory when the target path would exceed Unix `SUN_LEN` limits.
@@ -157,19 +157,19 @@ fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option
     if !cfg!(unix) {
         return None;
     }
-    let jsc_link = match link::resolve_jsc_link_bin(opts.mires_root.as_deref(), opts.verbose) {
+    let mires_link = match link::resolve_mires_link_bin(opts.mires_root.as_deref(), opts.verbose) {
         Ok(path) => path,
         Err(err) => {
             if opts.verbose {
                 eprintln!(
-                    "cargo-mires (watch): continuing without linker daemon (could not locate jsc-link: {err})"
+                    "cargo-mires (watch): continuing without linker daemon (could not locate mires-link: {err})"
                 );
             }
             return None;
         }
     };
     let sock_path = daemon_socket_path(target_directory, std::process::id());
-    match DaemonGuard::start(&jsc_link, sock_path, opts.verbose) {
+    match DaemonGuard::start(&mires_link, sock_path, opts.verbose) {
         Some(guard) => {
             if opts.verbose {
                 eprintln!(
@@ -190,13 +190,13 @@ fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option
     }
 }
 
-/// RAII guard owning a background `jsc-link --daemon` process and its `MIRES_DAEMON_SOCK` export.
+/// RAII guard owning a background `mires-link --daemon` process and its `MIRES_DAEMON_SOCK` export.
 ///
 /// Dropping the guard restores `MIRES_DAEMON_SOCK`, requests graceful daemon shutdown (falling
 /// back to terminating and reaping the child), and removes any leftover socket file.
 pub struct DaemonGuard {
     #[cfg(unix)]
-    jsc_link: PathBuf,
+    mires_link: PathBuf,
     #[cfg(unix)]
     child: Option<std::process::Child>,
     socket_path: PathBuf,
@@ -211,16 +211,16 @@ impl DaemonGuard {
         &self.socket_path
     }
 
-    /// Spawns `jsc-link --daemon --socket <socket_path>`, waits up to 2s for `Ping` readiness,
+    /// Spawns `mires-link --daemon --socket <socket_path>`, waits up to 2s for `Ping` readiness,
     /// and sets `MIRES_DAEMON_SOCK` for child `cargo` builds spawned in this single-threaded watch
     /// loop. Returns `None` cleanly on failure or on non-Unix platforms.
     #[cfg(unix)]
-    pub fn start(jsc_link: &Path, socket_path: PathBuf, verbose: bool) -> Option<Self> {
-        let child = spawn_and_wait_daemon(jsc_link, &socket_path, verbose)?;
+    pub fn start(mires_link: &Path, socket_path: PathBuf, verbose: bool) -> Option<Self> {
+        let child = spawn_and_wait_daemon(mires_link, &socket_path, verbose)?;
         let prev_env = env::var_os(ENV_DAEMON_SOCK);
         env::set_var(ENV_DAEMON_SOCK, &socket_path);
         Some(Self {
-            jsc_link: jsc_link.to_path_buf(),
+            mires_link: mires_link.to_path_buf(),
             child: Some(child),
             socket_path,
             prev_env,
@@ -229,7 +229,7 @@ impl DaemonGuard {
     }
 
     #[cfg(not(unix))]
-    pub fn start(_jsc_link: &Path, _socket_path: PathBuf, _verbose: bool) -> Option<Self> {
+    pub fn start(_mires_link: &Path, _socket_path: PathBuf, _verbose: bool) -> Option<Self> {
         None
     }
 
@@ -243,7 +243,7 @@ impl DaemonGuard {
         if !exited {
             return;
         }
-        self.child = spawn_and_wait_daemon(&self.jsc_link, &self.socket_path, verbose);
+        self.child = spawn_and_wait_daemon(&self.mires_link, &self.socket_path, verbose);
         if self.child.is_none() && verbose {
             eprintln!(
                 "cargo-mires (watch): linker daemon restart failed; falling back to per-build linking"
@@ -298,7 +298,7 @@ impl Drop for DaemonGuard {
 
 #[cfg(unix)]
 fn spawn_and_wait_daemon(
-    jsc_link: &Path,
+    mires_link: &Path,
     socket_path: &Path,
     verbose: bool,
 ) -> Option<std::process::Child> {
@@ -310,7 +310,7 @@ fn spawn_and_wait_daemon(
             return None;
         }
     }
-    let mut cmd = Command::new(jsc_link);
+    let mut cmd = Command::new(mires_link);
     cmd.arg("--daemon")
         .arg("--socket")
         .arg(socket_path)
@@ -324,7 +324,7 @@ fn spawn_and_wait_daemon(
             if verbose {
                 eprintln!(
                     "cargo-mires (watch): failed to spawn `{}`: {err}",
-                    jsc_link.display()
+                    mires_link.display()
                 );
             }
             return None;
@@ -669,7 +669,7 @@ mod tests {
         env::set_var(ENV_DAEMON_SOCK, &sock_path);
         {
             let guard = DaemonGuard {
-                jsc_link: PathBuf::new(),
+                mires_link: PathBuf::new(),
                 child: None,
                 socket_path: sock_path.clone(),
                 prev_env: prev_env.clone(),

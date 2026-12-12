@@ -1,0 +1,2951 @@
+//! Read-only scalar lookup table, nested scalar array, and constant slice hoisting,
+//! TypedArray wrapping, compact constant-table encoding (`hex_u8`, `hex_u8_tuples`,
+//! `hex_u64`, `av46_pairs`), and immutable small slice-backing pooling when `opts.is_optimized()`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mires_runtime::rt_helper::ShimHelper;
+
+use crate::item::{ItemKind, JsName, LinkItem};
+use crate::jir::Body;
+use crate::jsast::{
+    self, walk_expr, walk_stmt, ArgOrElem, AssignTarget, Expr, Stmt, UnOp, Visit, VisitMut,
+};
+use crate::opts::{EcmaTarget, Opts};
+
+use super::exclusions::ProgramExclusions;
+use super::{
+    build_synthesized_link_item_for, par_chunks, par_for_each_lowered_mut, LocalBindingState,
+    LoweredEntry, LoweredEntryMut, LoweredRow,
+};
+
+/// Immutable module-level `ItemKind::Const` environment for a single function body, tracking
+/// names shadowed by local bindings inside the function so shadowed locals are never treated as
+/// module-level constants.
+#[derive(Clone, Copy)]
+pub(super) struct ConstEnv<'a> {
+    pub(super) const_items: &'a BTreeSet<String>,
+    pub(super) shadowed: &'a BTreeSet<String>,
+}
+
+impl ConstEnv<'_> {
+    pub(super) fn is_const(&self, name: &str) -> bool {
+        self.const_items.contains(name) && !self.shadowed.contains(name)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReadOnlyKind {
+    ScalarTable { min_len: usize },
+    NestedArray,
+    ConstSlice,
+}
+
+impl ReadOnlyKind {
+    /// Checks whether `rhs` is a valid constant initializer for this kind.
+    /// Returns `Some(nested_elems)` on match (`true` for nested aggregate elements,
+    /// `false` for flat scalar elements).
+    fn match_init(self, rhs: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> Option<bool> {
+        match self {
+            Self::ScalarTable { min_len } => {
+                is_scalar_array_lit(rhs, min_len, allow_bigint).then_some(false)
+            }
+            Self::NestedArray => {
+                is_nested_const_array_lit(rhs, 8, allow_bigint, const_env).then_some(true)
+            }
+            Self::ConstSlice => is_pure_const_slice_lit(rhs, allow_bigint, const_env),
+        }
+    }
+}
+
+pub(super) fn is_pure_scalar_lit(expr: &Expr, allow_bigint: bool) -> bool {
+    match expr {
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Undefined | Expr::Null => true,
+        Expr::BigInt(_) => allow_bigint,
+        Expr::Unary(op, inner) => {
+            matches!(op, UnOp::Neg | UnOp::Pos | UnOp::Not | UnOp::BitNot)
+                && is_pure_scalar_lit(inner, allow_bigint)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn is_scalar_array_lit(expr: &Expr, min_len: usize, allow_bigint: bool) -> bool {
+    let Expr::Array(elems) = expr else {
+        return false;
+    };
+    elems.len() >= min_len
+        && elems.iter().all(|elem| {
+            elem.as_value()
+                .is_some_and(|e| is_pure_scalar_lit(e, allow_bigint))
+        })
+}
+
+fn is_pure_const_elem(
+    expr: &Expr,
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+    depth: u8,
+) -> bool {
+    if is_pure_scalar_lit(expr, allow_bigint) {
+        return true;
+    }
+    if let Expr::Ident(name) = expr {
+        return const_env.is_const(name);
+    }
+    if depth >= 3 {
+        return false;
+    }
+    match expr {
+        Expr::Array(elems) => {
+            !elems.is_empty()
+                && elems.len() <= 16
+                && elems.iter().all(|elem| {
+                    elem.as_value()
+                        .is_some_and(|e| is_pure_const_elem(e, allow_bigint, const_env, depth + 1))
+                })
+        }
+        Expr::Object(entries) => {
+            !entries.is_empty()
+                && entries.len() <= 16
+                && entries
+                    .iter()
+                    .all(|(_, v)| is_pure_const_elem(v, allow_bigint, const_env, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_const_aggregate(expr: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> bool {
+    matches!(expr, Expr::Array(_) | Expr::Object(_))
+        && is_pure_const_elem(expr, allow_bigint, const_env, 0)
+}
+
+fn is_nested_const_array_lit(
+    expr: &Expr,
+    min_len: usize,
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+) -> bool {
+    let Expr::Array(elems) = expr else {
+        return false;
+    };
+    elems.len() >= min_len
+        && elems.iter().all(|elem| {
+            elem.as_value()
+                .is_some_and(|e| is_pure_const_aggregate(e, allow_bigint, const_env))
+        })
+}
+
+/// Matches a constant slice literal `{ buf: [...], off: 0, len: N }` (`N >= 4`) whose backing
+/// array holds either pure scalars or pure constant tuples/objects up to depth 3 (e.g. Keccak's
+/// `IOTA` or tables referencing immutable `ItemKind::Const` items).
+fn is_pure_const_slice_lit(
+    expr: &Expr,
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+) -> Option<bool> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    if entries.len() != 3 {
+        return None;
+    }
+    let ((k0, buf), (k1, off), (k2, len)) = (&entries[0], &entries[1], &entries[2]);
+    if k0 != mires_jsast::ptr::BUF || k1 != mires_jsast::ptr::OFF || k2 != mires_jsast::ptr::LEN {
+        return None;
+    }
+    if !matches!(off, Expr::Num(_)) || !matches!(len, Expr::Num(_)) {
+        return None;
+    }
+    let Expr::Array(elems) = buf else {
+        return None;
+    };
+    if elems.len() < 4 {
+        return None;
+    }
+    if elems.iter().all(|elem| {
+        elem.as_value()
+            .is_some_and(|e| is_pure_scalar_lit(e, allow_bigint))
+    }) {
+        Some(false)
+    } else if elems.iter().all(|elem| {
+        elem.as_value()
+            .is_some_and(|e| is_pure_const_aggregate(e, allow_bigint, const_env))
+    }) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn visit_bound_idents<F: FnMut(&str)>(stmts: &[Stmt], visit_arrows: bool, on_name: &mut F) {
+    struct V<'a, F> {
+        visit_arrows: bool,
+        on_name: &'a mut F,
+    }
+    impl<F: FnMut(&str)> Visit for V<'_, F> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            match s {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => (self.on_name)(n),
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        (self.on_name)(n);
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => (self.on_name)(binding),
+                Stmt::FunctionDecl { name, params, .. } => {
+                    (self.on_name)(name);
+                    for p in params {
+                        (self.on_name)(p);
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, s);
+        }
+
+        fn visit_expr(&mut self, e: &Expr) {
+            if !self.visit_arrows {
+                return;
+            }
+            if let Expr::Arrow(params, _) = e {
+                for p in params {
+                    (self.on_name)(p);
+                }
+            }
+            walk_expr(self, e);
+        }
+    }
+    V {
+        visit_arrows,
+        on_name,
+    }
+    .visit_stmts(stmts);
+}
+
+/// Whether any declaration inside `stmts` binds an identifier listed in `targets`.
+pub(super) fn stmts_bind_any(stmts: &[Stmt], targets: &[&str]) -> bool {
+    let mut found = false;
+    visit_bound_idents(stmts, false, &mut |name| {
+        if !found && targets.contains(&name) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `stmt` (or any nested statement inside it) binds an identifier listed in `targets`.
+pub(super) fn decl_binds_any(stmt: &Stmt, targets: &[&str]) -> bool {
+    stmts_bind_any(std::slice::from_ref(stmt), targets)
+}
+
+/// Collects every identifier lexically bound anywhere inside a function (`fn_name`, parameters,
+/// `let`/`const` declarations, `catch` bindings, nested function names/params, and arrow params)
+/// so module-level `ItemKind::Const` items shadowed by local bindings are never treated as
+/// constant globals.
+pub(super) fn collect_bound_idents(
+    fn_name: &str,
+    params: &[String],
+    body: &[Stmt],
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    out.insert(fn_name.to_owned());
+    for p in params {
+        out.insert(p.clone());
+    }
+    visit_bound_idents(body, true, &mut |name| {
+        out.insert(name.to_owned());
+    });
+    out
+}
+
+/// Collects the subset of `targets` that are lexically bound anywhere inside `stmt` (including
+/// function/arrow parameters, `let`/`const`, `catch` bindings, and nested functions).
+///
+/// Allocates nothing when no bound identifier hits `targets`.
+pub(super) fn collect_bound_idents_in_set(
+    stmt: &Stmt,
+    targets: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if targets.is_empty() {
+        return out;
+    }
+    visit_bound_idents(std::slice::from_ref(stmt), true, &mut |name| {
+        if targets.contains(name) {
+            out.insert(name.to_owned());
+        }
+    });
+    out
+}
+
+fn is_potential_table_rhs(rhs: &Expr) -> bool {
+    match rhs {
+        Expr::Array(elems) => elems.len() >= 2,
+        Expr::Object(entries) => {
+            entries.len() == 3
+                && entries[0].0 == mires_jsast::ptr::BUF
+                && entries[1].0 == mires_jsast::ptr::OFF
+                && entries[2].0 == mires_jsast::ptr::LEN
+        }
+        _ => false,
+    }
+}
+
+/// Single-pass pre-filter collecting every identifier assigned or initialized to a candidate
+/// table/slice literal (`[a, b, ...]` or `{ $b, $o, $l }`) anywhere in `body`.
+///
+/// Exact superset of all locals that [`find_read_only_local_init`] can possibly accept, reducing
+/// per-function local-table discovery from `O(3 * locals * stmts)` to `O(stmts)` on functions
+/// without table initializers.
+pub(super) fn collect_potential_table_locals(body: &[Stmt]) -> BTreeSet<String> {
+    struct V {
+        out: BTreeSet<String>,
+    }
+    impl Visit for V {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            match s {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
+                    if is_potential_table_rhs(rhs) {
+                        self.out.insert(n.clone());
+                    }
+                }
+                Stmt::ExprStmt(Expr::Seq(items)) => {
+                    for item in items {
+                        if let Expr::Assign(AssignTarget::Ident(n), rhs) = item {
+                            if is_potential_table_rhs(rhs) {
+                                self.out.insert(n.clone());
+                            }
+                        }
+                    }
+                }
+                Stmt::Let(n, Some(rhs)) => {
+                    if is_potential_table_rhs(rhs) {
+                        self.out.insert(n.clone());
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            if is_potential_table_rhs(rhs) {
+                                self.out.insert(n.clone());
+                            }
+                        }
+                    }
+                }
+                _ => walk_stmt(self, s),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) {}
+    }
+    let mut v = V {
+        out: BTreeSet::new(),
+    };
+    v.visit_stmts(body);
+    v.out
+}
+
+/// Collects `let` bindings declared in `stmts` (recursing through nested control-flow statements
+/// such as loops and conditionals, without entering nested functions or arrows).
+pub(super) fn collect_declared_locals(
+    stmts: &[Stmt],
+    params: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    struct V<'a> {
+        params: &'a BTreeSet<String>,
+        out: &'a mut Vec<String>,
+    }
+    impl Visit for V<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) => {
+                    if !self.params.contains(n) {
+                        self.out.push(n.clone());
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        if !self.params.contains(n) {
+                            self.out.push(n.clone());
+                        }
+                    }
+                }
+                Stmt::FunctionDecl { .. } => {}
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) {}
+    }
+    V { params, out }.visit_stmts(stmts);
+}
+
+fn is_rt_helper_callee(
+    expr: &Expr,
+    shadowed: &BTreeSet<String>,
+    method: &str,
+    alias: &str,
+) -> bool {
+    match expr {
+        Expr::Member(ns, m) => {
+            matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt" && !shadowed.contains(id))
+                && m == method
+        }
+        Expr::Ident(id) => id == alias && !shadowed.contains(id),
+        _ => false,
+    }
+}
+
+fn is_derived_slice_expr(
+    expr: &Expr,
+    local: &str,
+    kind: ReadOnlyKind,
+    slice_aliases: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Ident(name) => slice_aliases.contains(name),
+        Expr::Object(entries) if entries.len() == 2 || entries.len() == 3 => {
+            let mut buf_count = 0usize;
+            for (k, v) in entries {
+                if k == mires_jsast::ptr::BUF {
+                    buf_count += 1;
+                    let ok = matches!(
+                        v,
+                        Expr::Member(base, prop)
+                            if prop == mires_jsast::ptr::BUF
+                                && matches!(base.as_ref(), Expr::Ident(n) if slice_aliases.contains(n))
+                    ) || (matches!(kind, ReadOnlyKind::NestedArray)
+                        && matches!(v, Expr::Ident(n) if n == local));
+                    if !ok {
+                        return false;
+                    }
+                } else if !matches!(k.as_str(), mires_jsast::ptr::OFF | mires_jsast::ptr::LEN) {
+                    return false;
+                }
+            }
+            buf_count == 1
+        }
+        _ => false,
+    }
+}
+
+/// If `expr` is a direct element read of the underlying buffer (`local[idx]` for
+/// `ScalarTable`/`NestedArray`, or `<slice_alias>.buf[idx]` for `ConstSlice`/`NestedArray`),
+/// returns `idx`.
+fn elem_read_index<'a>(
+    kind: ReadOnlyKind,
+    expr: &'a Expr,
+    local: &str,
+    slice_aliases: &BTreeSet<String>,
+) -> Option<&'a Expr> {
+    let Expr::Index(obj, idx) = expr else {
+        return None;
+    };
+    let matches_slice_buf = matches!(
+        obj.as_ref(),
+        Expr::Member(base, prop)
+            if prop == mires_jsast::ptr::BUF
+                && matches!(base.as_ref(), Expr::Ident(n) if slice_aliases.contains(n))
+    );
+    let matches_base = match kind {
+        ReadOnlyKind::ScalarTable { .. } => matches!(obj.as_ref(), Expr::Ident(o) if o == local),
+        ReadOnlyKind::NestedArray => {
+            matches!(obj.as_ref(), Expr::Ident(o) if o == local) || matches_slice_buf
+        }
+        ReadOnlyKind::ConstSlice => matches_slice_buf,
+    };
+    matches_base.then_some(idx.as_ref())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ProjStep {
+    Index(Option<usize>),
+    NonIntIndex,
+    Prop(String),
+}
+
+fn index_step(idx: &Expr) -> ProjStep {
+    if let Some(v) = exact_int_lit(idx) {
+        if let Ok(u) = usize::try_from(v) {
+            return ProjStep::Index(Some(u));
+        }
+    }
+    if matches!(idx, Expr::Str(_)) {
+        return ProjStep::NonIntIndex;
+    }
+    ProjStep::Index(None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathKind {
+    /// Every reachable value is an immutable leaf (pure scalar literal, module `ItemKind::Const`
+    /// ident, array `.length`, or out-of-bounds `undefined`).
+    Leaf,
+    /// Reached an immutable leaf BEFORE consuming all projection steps (e.g. `t[i][1].length`
+    /// or `m.$b[j]` where `m.$b` is a module `const`). Valid in non-LHS position by descending
+    /// into the prefix; rejected on LHS.
+    PastLeaf,
+    /// At least one reachable value is a freshly-allocated `Expr::Array` or `Expr::Object`
+    /// literal inside the hoisted table (and none is `Invalid` or `PastLeaf`).
+    Container,
+    /// Accesses a non-own/unsupported property (e.g. `.push` on array, missing object key,
+    /// string index on array, dynamic index on object).
+    Invalid,
+}
+
+impl PathKind {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Invalid, _)
+            | (_, Self::Invalid)
+            | (Self::Container, Self::PastLeaf)
+            | (Self::PastLeaf, Self::Container) => Self::Invalid,
+            (Self::Container, _) | (_, Self::Container) => Self::Container,
+            (Self::PastLeaf, _) | (_, Self::PastLeaf) => Self::PastLeaf,
+            (Self::Leaf, Self::Leaf) => Self::Leaf,
+        }
+    }
+}
+
+fn table_elements(kind: ReadOnlyKind, init_expr: &Expr) -> Option<&[ArgOrElem]> {
+    match kind {
+        ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray => match init_expr {
+            Expr::Array(elems) => Some(elems.as_slice()),
+            _ => None,
+        },
+        ReadOnlyKind::ConstSlice => match init_expr {
+            Expr::Object(entries) => entries.iter().find_map(|(k, v)| {
+                if k == mires_jsast::ptr::BUF {
+                    match v {
+                        Expr::Array(elems) => Some(elems.as_slice()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        },
+    }
+}
+
+fn is_leaf_value(node: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> bool {
+    is_pure_scalar_lit(node, allow_bigint)
+        || matches!(node, Expr::Ident(name) if const_env.is_const(name))
+}
+
+fn classify_node(
+    node: &Expr,
+    steps: &[ProjStep],
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+) -> PathKind {
+    if steps.is_empty() {
+        if is_leaf_value(node, allow_bigint, const_env) {
+            return PathKind::Leaf;
+        }
+        return if matches!(node, Expr::Array(_) | Expr::Object(_)) {
+            PathKind::Container
+        } else {
+            PathKind::Invalid
+        };
+    }
+    if is_leaf_value(node, allow_bigint, const_env) {
+        return PathKind::PastLeaf;
+    }
+    let (first, rest) = (&steps[0], &steps[1..]);
+    match (node, first) {
+        (Expr::Array(children), ProjStep::Index(Some(k))) => match children.get(*k) {
+            Some(ArgOrElem::Value(child)) => classify_node(child, rest, allow_bigint, const_env),
+            Some(ArgOrElem::Spread(_)) => PathKind::Invalid,
+            None => {
+                if rest.is_empty() {
+                    PathKind::Leaf
+                } else {
+                    PathKind::PastLeaf
+                }
+            }
+        },
+        (Expr::Array(children), ProjStep::Index(None)) => {
+            let mut acc: Option<PathKind> = None;
+            for child in children {
+                let Some(child) = child.as_value() else {
+                    return PathKind::Invalid;
+                };
+                let k = classify_node(child, rest, allow_bigint, const_env);
+                let combined = match acc {
+                    None => k,
+                    Some(prev) => prev.combine(k),
+                };
+                if combined == PathKind::Invalid {
+                    return PathKind::Invalid;
+                }
+                acc = Some(combined);
+            }
+            acc.unwrap_or(PathKind::Leaf)
+        }
+        (Expr::Array(_), ProjStep::Prop(prop)) if prop == "length" => {
+            if rest.is_empty() {
+                PathKind::Leaf
+            } else {
+                PathKind::PastLeaf
+            }
+        }
+        (Expr::Object(entries), ProjStep::Prop(prop)) => {
+            match entries.iter().rev().find(|(k, _)| k == prop) {
+                Some((_, val)) => classify_node(val, rest, allow_bigint, const_env),
+                None => PathKind::Invalid,
+            }
+        }
+        _ => PathKind::Invalid,
+    }
+}
+
+type ContainerAliases = BTreeMap<String, BTreeSet<Vec<ProjStep>>>;
+
+enum ProjRoot<'a> {
+    TableElem,
+    ContainerAlias(&'a str),
+}
+
+struct ProjChain<'a> {
+    root: ProjRoot<'a>,
+    steps: Vec<ProjStep>,
+    idx_exprs: Vec<&'a Expr>,
+}
+
+fn extract_proj_chain<'a>(
+    kind: ReadOnlyKind,
+    expr: &'a Expr,
+    local: &str,
+    slice_aliases: &BTreeSet<String>,
+    container_aliases: &ContainerAliases,
+) -> Option<ProjChain<'a>> {
+    let mut steps = Vec::new();
+    let mut idx_exprs = Vec::new();
+    let mut cur = expr;
+    loop {
+        if let Some(outer_idx) = elem_read_index(kind, cur, local, slice_aliases) {
+            steps.reverse();
+            idx_exprs.push(outer_idx);
+            return Some(ProjChain {
+                root: ProjRoot::TableElem,
+                steps,
+                idx_exprs,
+            });
+        }
+        if let Expr::Ident(name) = cur {
+            if container_aliases.contains_key(name) {
+                steps.reverse();
+                return Some(ProjChain {
+                    root: ProjRoot::ContainerAlias(name.as_str()),
+                    steps,
+                    idx_exprs,
+                });
+            }
+            return None;
+        }
+        match cur {
+            Expr::Member(obj, prop) => {
+                steps.push(ProjStep::Prop(prop.clone()));
+                cur = obj;
+            }
+            Expr::Index(obj, idx) => {
+                steps.push(index_step(idx));
+                idx_exprs.push(idx.as_ref());
+                cur = obj;
+            }
+            _ => return None,
+        }
+    }
+}
+
+struct PathClassifier<'a> {
+    elems: &'a [ArgOrElem],
+    allow_bigint: bool,
+    const_env: ConstEnv<'a>,
+    cache: BTreeMap<Vec<ProjStep>, PathKind>,
+}
+
+impl<'a> PathClassifier<'a> {
+    fn new(elems: &'a [ArgOrElem], allow_bigint: bool, const_env: ConstEnv<'a>) -> Self {
+        Self {
+            elems,
+            allow_bigint,
+            const_env,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    fn classify_steps(&mut self, steps: &[ProjStep]) -> PathKind {
+        if let Some(&cached) = self.cache.get(steps) {
+            return cached;
+        }
+        let mut acc: Option<PathKind> = None;
+        for elem in self.elems {
+            let Some(elem) = elem.as_value() else {
+                self.cache.insert(steps.to_vec(), PathKind::Invalid);
+                return PathKind::Invalid;
+            };
+            let k = classify_node(elem, steps, self.allow_bigint, &self.const_env);
+            let combined = match acc {
+                None => k,
+                Some(prev) => prev.combine(k),
+            };
+            if combined == PathKind::Invalid {
+                self.cache.insert(steps.to_vec(), PathKind::Invalid);
+                return PathKind::Invalid;
+            }
+            acc = Some(combined);
+        }
+        let result = acc.unwrap_or(PathKind::Leaf);
+        self.cache.insert(steps.to_vec(), result);
+        result
+    }
+
+    fn classify_chain(
+        &mut self,
+        chain: &ProjChain<'_>,
+        container_aliases: &ContainerAliases,
+    ) -> PathKind {
+        match chain.root {
+            ProjRoot::TableElem => self.classify_steps(&chain.steps),
+            ProjRoot::ContainerAlias(alias) => {
+                let Some(base_paths) = container_aliases.get(alias) else {
+                    return PathKind::Invalid;
+                };
+                let mut acc: Option<PathKind> = None;
+                for base in base_paths {
+                    let mut full = Vec::with_capacity(base.len() + chain.steps.len());
+                    full.extend(base.iter().cloned());
+                    full.extend(chain.steps.iter().cloned());
+                    let k = self.classify_steps(&full);
+                    let combined = match acc {
+                        None => k,
+                        Some(prev) => prev.combine(k),
+                    };
+                    if combined == PathKind::Invalid {
+                        return PathKind::Invalid;
+                    }
+                    acc = Some(combined);
+                }
+                acc.unwrap_or(PathKind::Invalid)
+            }
+        }
+    }
+}
+
+/// Pass A: Finds the single declaration and constant initializer of `local` for `kind`,
+/// rejecting duplicate declarations, conflicting/non-literal assignments, shadowing, or raw JS.
+struct LocalInitScan<'a> {
+    local: &'a str,
+    kind: ReadOnlyKind,
+    allow_bigint: bool,
+    const_env: &'a ConstEnv<'a>,
+    state: Option<LocalBindingState<(Expr, bool)>>,
+}
+
+impl LocalInitScan<'_> {
+    fn is_disqualified(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(LocalBindingState::is_disqualified)
+    }
+
+    fn disqualify(&mut self) {
+        self.state = Some(LocalBindingState::Disqualified);
+    }
+
+    fn check_init_rhs(&mut self, rhs: &Expr) {
+        let Some(nested) = self.kind.match_init(rhs, self.allow_bigint, self.const_env) else {
+            self.disqualify();
+            return;
+        };
+        match &mut self.state {
+            Some(state) => state.bind_consistent((rhs.clone(), nested)),
+            None => self.disqualify(),
+        }
+    }
+
+    fn record_decl(&mut self, init: &Option<Expr>) {
+        if self.state.is_some() {
+            self.disqualify();
+            return;
+        }
+        self.state = Some(LocalBindingState::Declared);
+        if let Some(rhs) = init {
+            self.check_init_rhs(rhs);
+        }
+    }
+}
+
+impl Visit for LocalInitScan<'_> {
+    fn visit_stmt(&mut self, s: &Stmt) {
+        if self.is_disqualified() {
+            return;
+        }
+        match s {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) if n == self.local => {
+                self.check_init_rhs(rhs);
+            }
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items {
+                    if let Expr::Assign(AssignTarget::Ident(n), rhs) = item {
+                        if n == self.local {
+                            self.check_init_rhs(rhs);
+                            continue;
+                        }
+                    }
+                    self.visit_expr(item);
+                }
+            }
+            Stmt::Let(n, init) if n == self.local => self.record_decl(init),
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if n == self.local {
+                        self.record_decl(init);
+                    } else if let Some(e) = init {
+                        self.visit_expr(e);
+                    }
+                }
+            }
+            Stmt::Const(n, _) if n == self.local => self.disqualify(),
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                if binding == self.local {
+                    self.disqualify();
+                    return;
+                }
+                self.visit_stmts(body);
+                self.visit_stmts(handler);
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                if name == self.local || params.iter().any(|p| p == self.local) {
+                    self.disqualify();
+                    return;
+                }
+                self.visit_stmts(body);
+            }
+            _ => walk_stmt(self, s),
+        }
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        if self.is_disqualified() {
+            return;
+        }
+        if let Expr::Arrow(params, _) = e {
+            if params.iter().any(|p| p == self.local) {
+                self.disqualify();
+                return;
+            }
+        }
+        walk_expr(self, e);
+    }
+}
+
+/// Pass B: Collects derived slice aliases (for `ConstSlice`/`NestedArray`) and nested container
+/// aliases (at any depth up to 3 inside `NestedArray` or nested `ConstSlice`).
+fn collect_read_only_aliases(
+    body: &[Stmt],
+    local: &str,
+    kind: ReadOnlyKind,
+    nested_elems: bool,
+    classifier: &mut PathClassifier<'_>,
+) -> (BTreeSet<String>, ContainerAliases) {
+    if matches!(kind, ReadOnlyKind::ScalarTable { .. }) {
+        return (BTreeSet::new(), BTreeMap::new());
+    }
+
+    struct AliasPass<'a, 'c> {
+        kind: ReadOnlyKind,
+        local: &'a str,
+        slice_aliases: &'a mut BTreeSet<String>,
+        container_aliases: &'a mut ContainerAliases,
+        nested_elems: bool,
+        classifier: &'a mut PathClassifier<'c>,
+        changed: bool,
+    }
+    impl AliasPass<'_, '_> {
+        fn record(&mut self, dst: &str, rhs: &Expr) {
+            if dst == self.local {
+                return;
+            }
+            if !self.container_aliases.contains_key(dst)
+                && is_derived_slice_expr(rhs, self.local, self.kind, self.slice_aliases)
+            {
+                self.changed |= self.slice_aliases.insert(dst.to_owned());
+                return;
+            }
+            if !self.nested_elems || self.slice_aliases.contains(dst) {
+                return;
+            }
+            let Some(chain) = extract_proj_chain(
+                self.kind,
+                rhs,
+                self.local,
+                self.slice_aliases,
+                self.container_aliases,
+            ) else {
+                return;
+            };
+            if self
+                .classifier
+                .classify_chain(&chain, self.container_aliases)
+                != PathKind::Container
+            {
+                return;
+            }
+            let new_paths: Vec<Vec<ProjStep>> = match chain.root {
+                ProjRoot::TableElem => {
+                    if chain.steps.len() <= 3 {
+                        vec![chain.steps]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                ProjRoot::ContainerAlias(src) => self
+                    .container_aliases
+                    .get(src)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|base| {
+                        let len = base.len() + chain.steps.len();
+                        if len <= 3 {
+                            let mut full = Vec::with_capacity(len);
+                            full.extend(base.iter().cloned());
+                            full.extend(chain.steps.iter().cloned());
+                            Some(full)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            };
+            if !new_paths.is_empty() {
+                let entry = self.container_aliases.entry(dst.to_owned()).or_default();
+                for path in new_paths {
+                    self.changed |= entry.insert(path);
+                }
+            }
+        }
+    }
+    impl Visit for AliasPass<'_, '_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            match s {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => {
+                    self.record(dst, rhs);
+                }
+                Stmt::ExprStmt(Expr::Seq(items)) => {
+                    for item in items {
+                        if let Expr::Assign(AssignTarget::Ident(dst), rhs) = item {
+                            self.record(dst, rhs);
+                        }
+                    }
+                }
+                Stmt::Let(dst, Some(rhs)) => self.record(dst, rhs),
+                Stmt::Lets(decls) => {
+                    for (dst, init) in decls {
+                        if let Some(rhs) = init {
+                            self.record(dst, rhs);
+                        }
+                    }
+                }
+                Stmt::FunctionDecl { .. } => {}
+                _ => walk_stmt(self, s),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) {}
+    }
+
+    let mut slice_aliases = match kind {
+        ReadOnlyKind::ConstSlice => BTreeSet::from([local.to_owned()]),
+        _ => BTreeSet::new(),
+    };
+    let mut container_aliases = BTreeMap::new();
+    loop {
+        let mut pass = AliasPass {
+            kind,
+            local,
+            slice_aliases: &mut slice_aliases,
+            container_aliases: &mut container_aliases,
+            nested_elems,
+            classifier,
+            changed: false,
+        };
+        pass.visit_stmts(body);
+        if !pass.changed {
+            break;
+        }
+    }
+    (slice_aliases, container_aliases)
+}
+
+/// Pass C: Verifies that every use of `local` and its aliases across `body` is strictly read-only.
+struct ReadOnlyUseVerifier<'a, 'c> {
+    kind: ReadOnlyKind,
+    local: &'a str,
+    slice_aliases: &'a BTreeSet<String>,
+    container_aliases: &'a ContainerAliases,
+    classifier: &'a mut PathClassifier<'c>,
+    reads: usize,
+    bad: bool,
+}
+
+impl ReadOnlyUseVerifier<'_, '_> {
+    fn is_tracked(&self, name: &str) -> bool {
+        name == self.local
+            || self.slice_aliases.contains(name)
+            || self.container_aliases.contains_key(name)
+    }
+
+    fn is_tracked_container_expr(&mut self, expr: &Expr) -> bool {
+        if let Expr::Ident(name) = expr {
+            return self.is_tracked(name);
+        }
+        if let Some(chain) = extract_proj_chain(
+            self.kind,
+            expr,
+            self.local,
+            self.slice_aliases,
+            self.container_aliases,
+        ) {
+            return matches!(
+                self.classifier
+                    .classify_chain(&chain, self.container_aliases),
+                PathKind::Container | PathKind::Invalid
+            );
+        }
+        false
+    }
+
+    fn check_derived_slice(&mut self, expr: &Expr) {
+        if let Expr::Object(entries) = expr {
+            for (k, v) in entries {
+                if k == mires_jsast::ptr::BUF {
+                    self.reads += 1;
+                } else {
+                    self.visit_expr(v);
+                }
+            }
+        } else {
+            self.reads += 1;
+        }
+    }
+
+    fn check_readonly_ptr_arg(&mut self, arg: &Expr) {
+        if let Expr::Ident(name) = arg {
+            if self.slice_aliases.contains(name) || self.container_aliases.contains_key(name) {
+                self.reads += 1;
+                return;
+            }
+        }
+        if let Some(chain) = extract_proj_chain(
+            self.kind,
+            arg,
+            self.local,
+            self.slice_aliases,
+            self.container_aliases,
+        ) {
+            if matches!(
+                self.classifier
+                    .classify_chain(&chain, self.container_aliases),
+                PathKind::Container | PathKind::Leaf
+            ) {
+                self.reads += 1;
+                for idx in chain.idx_exprs {
+                    self.visit_expr(idx);
+                }
+                return;
+            }
+        }
+        self.visit_expr(arg);
+    }
+
+    /// Handles binding/assignment to `local`, a slice alias, or a container alias.
+    /// Returns `true` if `dst` was one of them.
+    fn check_alias_write(&mut self, dst: &str, rhs: &Expr) -> bool {
+        if dst == self.local {
+            return true;
+        }
+        if matches!(
+            self.kind,
+            ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+        ) && self.slice_aliases.contains(dst)
+        {
+            if is_derived_slice_expr(rhs, self.local, self.kind, self.slice_aliases) {
+                self.check_derived_slice(rhs);
+            } else {
+                self.bad = true;
+            }
+            return true;
+        }
+        if self.container_aliases.contains_key(dst) {
+            if let Some(chain) = extract_proj_chain(
+                self.kind,
+                rhs,
+                self.local,
+                self.slice_aliases,
+                self.container_aliases,
+            ) {
+                if self
+                    .classifier
+                    .classify_chain(&chain, self.container_aliases)
+                    == PathKind::Container
+                {
+                    self.reads += 1;
+                    for idx in chain.idx_exprs {
+                        self.visit_expr(idx);
+                    }
+                    return true;
+                }
+            }
+            self.bad = true;
+            return true;
+        }
+        false
+    }
+
+    fn check_assign(&mut self, lhs: &AssignTarget, rhs: &Expr) {
+        if let AssignTarget::Ident(dst) = lhs {
+            if self.check_alias_write(dst, rhs) {
+                return;
+            }
+        }
+        self.visit_assign_target(lhs);
+        self.visit_expr(rhs);
+    }
+
+    /// Handles a projection chain rooted at `local` or an alias. Returns `true` if the expression
+    /// was fully handled (either accepted as a leaf read or rejected as invalid/mutated).
+    fn check_proj_chain(&mut self, e: &Expr) -> bool {
+        let Some(chain) = extract_proj_chain(
+            self.kind,
+            e,
+            self.local,
+            self.slice_aliases,
+            self.container_aliases,
+        ) else {
+            return false;
+        };
+        match self
+            .classifier
+            .classify_chain(&chain, self.container_aliases)
+        {
+            PathKind::Leaf => {
+                self.reads += 1;
+                for idx_expr in chain.idx_exprs {
+                    self.visit_expr(idx_expr);
+                }
+                true
+            }
+            PathKind::PastLeaf => false,
+            PathKind::Container | PathKind::Invalid => {
+                self.bad = true;
+                true
+            }
+        }
+    }
+
+    fn is_mutated_table_base(&self, obj: &Expr) -> bool {
+        if matches!(obj, Expr::Ident(n) if self.is_tracked(n)) {
+            return true;
+        }
+        if matches!(
+            obj,
+            Expr::Member(base, prop)
+                if prop == mires_jsast::ptr::BUF
+                    && matches!(base.as_ref(), Expr::Ident(n) if self.slice_aliases.contains(n))
+        ) {
+            return true;
+        }
+        extract_proj_chain(
+            self.kind,
+            obj,
+            self.local,
+            self.slice_aliases,
+            self.container_aliases,
+        )
+        .is_some()
+    }
+}
+
+impl Visit for ReadOnlyUseVerifier<'_, '_> {
+    fn visit_stmt(&mut self, s: &Stmt) {
+        if self.bad {
+            return;
+        }
+        match s {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => self.check_assign(lhs, rhs),
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items {
+                    if let Expr::Assign(lhs, rhs) = item {
+                        self.check_assign(lhs, rhs);
+                    } else {
+                        self.visit_expr(item);
+                    }
+                    if self.bad {
+                        return;
+                    }
+                }
+            }
+            Stmt::Let(n, Some(rhs)) => {
+                if !self.check_alias_write(n, rhs) {
+                    self.visit_expr(rhs);
+                }
+            }
+            Stmt::Let(_, None) => {}
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if let Some(rhs) = init {
+                        if !self.check_alias_write(n, rhs) {
+                            self.visit_expr(rhs);
+                        }
+                        if self.bad {
+                            return;
+                        }
+                    }
+                }
+            }
+            Stmt::Const(n, e) => {
+                if self.is_tracked(n) {
+                    self.bad = true;
+                    return;
+                }
+                self.visit_expr(e);
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                if self.is_tracked(binding) {
+                    self.bad = true;
+                    return;
+                }
+                self.visit_stmts(body);
+                self.visit_stmts(handler);
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                if self.is_tracked(name) || params.iter().any(|p| self.is_tracked(p)) {
+                    self.bad = true;
+                    return;
+                }
+                self.visit_stmts(body);
+            }
+            _ => walk_stmt(self, s),
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if self.bad {
+            return;
+        }
+        match target {
+            AssignTarget::Ident(name) => {
+                if self.is_tracked(name) {
+                    self.bad = true;
+                }
+            }
+            AssignTarget::Member(obj, _) => {
+                if self.is_mutated_table_base(obj) {
+                    self.bad = true;
+                    return;
+                }
+                self.visit_expr(obj);
+            }
+            AssignTarget::Index(obj, idx) => {
+                if self.is_mutated_table_base(obj) {
+                    self.bad = true;
+                    return;
+                }
+                self.visit_expr(obj);
+                self.visit_expr(idx);
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        if self.bad {
+            return;
+        }
+        match e {
+            Expr::Ident(name) => {
+                if self.is_tracked(name) {
+                    self.bad = true;
+                }
+            }
+            Expr::Index(obj, idx) => {
+                if self.check_proj_chain(e) {
+                    return;
+                }
+                self.visit_expr(obj);
+                self.visit_expr(idx);
+            }
+            Expr::Member(obj, prop) => {
+                if self.check_proj_chain(e) {
+                    return;
+                }
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if matches!(
+                        self.kind,
+                        ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray
+                    ) && prop == "length"
+                        && name == self.local
+                    {
+                        self.reads += 1;
+                        return;
+                    }
+                    if matches!(
+                        self.kind,
+                        ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                    ) && self.slice_aliases.contains(name)
+                    {
+                        if matches!(prop.as_str(), mires_jsast::ptr::OFF | mires_jsast::ptr::LEN) {
+                            self.reads += 1;
+                            return;
+                        }
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.visit_expr(obj);
+            }
+            Expr::Call(callee, args)
+                if matches!(
+                    self.kind,
+                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                ) && is_rt_helper_callee(
+                    callee,
+                    self.classifier.const_env.shadowed,
+                    "ptr_eq",
+                    "$rt_ptr_eq",
+                ) && matches!(args.as_slice(), [ArgOrElem::Value(_), ArgOrElem::Value(_)]) =>
+            {
+                for a in args {
+                    if matches!(a, ArgOrElem::Value(Expr::Ident(n)) if self.slice_aliases.contains(n))
+                    {
+                        self.reads += 1;
+                    } else {
+                        self.visit_expr(a.expr());
+                    }
+                }
+            }
+            Expr::Call(callee, args)
+                if matches!(
+                    self.kind,
+                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                ) && is_rt_helper_callee(
+                    callee,
+                    self.classifier.const_env.shadowed,
+                    "compare_bytes",
+                    "$rt_compare_bytes",
+                ) && matches!(
+                    args.as_slice(),
+                    [
+                        ArgOrElem::Value(_),
+                        ArgOrElem::Value(_),
+                        ArgOrElem::Value(_)
+                    ]
+                ) =>
+            {
+                for a in &args[..2] {
+                    self.check_readonly_ptr_arg(a.expr());
+                }
+                self.visit_expr(args[2].expr());
+            }
+            Expr::Call(callee, args) => {
+                if let Expr::Member(recv, _) | Expr::Index(recv, _) = callee.as_ref() {
+                    if self.is_tracked_container_expr(recv) {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a.expr());
+                }
+            }
+            Expr::Arrow(params, _) => {
+                if params.iter().any(|p| self.is_tracked(p)) {
+                    self.bad = true;
+                    return;
+                }
+                walk_expr(self, e);
+            }
+            Expr::Raw(_) => self.bad = true,
+            _ => walk_expr(self, e),
+        }
+    }
+}
+
+/// Checks whether `local` across `body` is declared once, initialized once to a constant literal
+/// matching `kind`, and only ever used in strictly read-only positions (never mutated, shadowed,
+/// or escaped).
+pub(super) fn find_read_only_local_init(
+    body: &[Stmt],
+    local: &str,
+    allow_bigint: bool,
+    kind: ReadOnlyKind,
+    const_env: &ConstEnv<'_>,
+) -> Option<Expr> {
+    let mut scan = LocalInitScan {
+        local,
+        kind,
+        allow_bigint,
+        const_env,
+        state: None,
+    };
+    scan.visit_stmts(body);
+    let (init_expr, nested_elems) = scan.state.and_then(LocalBindingState::into_bound)?;
+    let elems = table_elements(kind, &init_expr)?;
+    let mut classifier = PathClassifier::new(elems, allow_bigint, *const_env);
+
+    let (slice_aliases, container_aliases) =
+        collect_read_only_aliases(body, local, kind, nested_elems, &mut classifier);
+
+    let mut verify = ReadOnlyUseVerifier {
+        kind,
+        local,
+        slice_aliases: &slice_aliases,
+        container_aliases: &container_aliases,
+        classifier: &mut classifier,
+        reads: 0,
+        bad: false,
+    };
+    verify.visit_stmts(body);
+    (!verify.bad && verify.reads >= 1).then_some(init_expr)
+}
+
+pub(super) fn strip_hoisted_table_stmts(
+    stmts: &mut Vec<Stmt>,
+    hoisted: &BTreeSet<String>,
+    min_len: usize,
+    const_env: &ConstEnv<'_>,
+) {
+    struct Stripper<'a> {
+        hoisted: &'a BTreeSet<String>,
+        min_len: usize,
+        const_env: &'a ConstEnv<'a>,
+    }
+    impl Stripper<'_> {
+        fn is_hoisted_init_assign(&self, expr: &Expr) -> bool {
+            matches!(
+                expr,
+                Expr::Assign(AssignTarget::Ident(n), rhs)
+                    if self.hoisted.contains(n)
+                        && (is_scalar_array_lit(rhs, self.min_len, true)
+                            || is_nested_const_array_lit(rhs, 8, true, self.const_env)
+                            || is_pure_const_slice_lit(rhs, true, self.const_env).is_some())
+            )
+        }
+
+        fn retain_stmt(&self, stmt: &mut Stmt) -> bool {
+            match stmt {
+                Stmt::ExprStmt(e) if self.is_hoisted_init_assign(e) => false,
+                Stmt::ExprStmt(Expr::Seq(items)) => {
+                    items.retain(|item| !self.is_hoisted_init_assign(item));
+                    if items.is_empty() {
+                        return false;
+                    }
+                    if items.len() == 1 {
+                        if let Some(single) = items.pop() {
+                            *stmt = Stmt::ExprStmt(single);
+                        }
+                    }
+                    true
+                }
+                Stmt::Let(n, _) if self.hoisted.contains(n) => false,
+                Stmt::Lets(decls) => {
+                    decls.retain(|(n, _)| !self.hoisted.contains(n));
+                    !decls.is_empty()
+                }
+                _ => true,
+            }
+        }
+    }
+    impl VisitMut for Stripper<'_> {
+        fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
+            stmts.retain_mut(|stmt| self.retain_stmt(stmt));
+            jsast::walk_block_mut(self, stmts);
+        }
+
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if let Stmt::Labeled(_, inner) = stmt {
+                if !self.retain_stmt(inner) {
+                    **inner = Stmt::Block(Vec::new());
+                    return;
+                }
+            }
+            jsast::walk_stmt_mut(self, stmt);
+        }
+    }
+
+    Stripper {
+        hoisted,
+        min_len,
+        const_env,
+    }
+    .visit_block_mut(stmts);
+}
+
+pub(super) fn exact_int_lit(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Num(n)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && !(*n == 0.0 && n.is_sign_negative())
+                && *n >= f64::from(i32::MIN)
+                && *n <= f64::from(u32::MAX) =>
+        {
+            Some(*n as i64)
+        }
+        Expr::Unary(UnOp::Neg, inner) => {
+            let v = exact_int_lit(inner)?;
+            if v == 0 {
+                return None;
+            }
+            let neg = v.checked_neg()?;
+            (neg >= i64::from(i32::MIN) && neg <= i64::from(u32::MAX)).then_some(neg)
+        }
+        _ => None,
+    }
+}
+
+fn exact_f64_lit(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Num(n) if n.is_finite() => Some(*n),
+        Expr::Unary(UnOp::Neg, inner) => exact_f64_lit(inner).map(|v| -v),
+        Expr::Unary(UnOp::Pos, inner) => exact_f64_lit(inner),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScalarTypedArray {
+    Uint8,
+    Uint16,
+    Int32,
+    Uint32,
+    Float64,
+}
+
+impl ScalarTypedArray {
+    const fn js_ctor(self) -> &'static str {
+        match self {
+            Self::Uint8 => "Uint8Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float64 => "Float64Array",
+        }
+    }
+}
+
+fn classify_typed_num_array(elems: &[ArgOrElem], min_len: usize) -> Option<ScalarTypedArray> {
+    if elems.len() < min_len {
+        return None;
+    }
+    let mut min_v = i64::MAX;
+    let mut max_v = i64::MIN;
+    let mut all_int = true;
+    for e in elems {
+        let e = e.as_value()?;
+        if let Some(v) = exact_int_lit(e) {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        } else {
+            all_int = false;
+            break;
+        }
+    }
+    if all_int {
+        if min_v >= 0 && max_v <= 255 {
+            return Some(ScalarTypedArray::Uint8);
+        } else if min_v >= 0 && max_v <= 65535 {
+            return Some(ScalarTypedArray::Uint16);
+        } else if min_v >= i64::from(i32::MIN) && max_v <= i64::from(i32::MAX) {
+            return Some(ScalarTypedArray::Int32);
+        } else if min_v >= 0 && max_v <= i64::from(u32::MAX) {
+            return Some(ScalarTypedArray::Uint32);
+        }
+    }
+    if elems
+        .iter()
+        .all(|e| e.as_value().is_some_and(|e| exact_f64_lit(e).is_some()))
+    {
+        Some(ScalarTypedArray::Float64)
+    } else {
+        None
+    }
+}
+
+pub(super) fn wrap_typed_num_array(expr: Expr, min_len: usize) -> Expr {
+    if let Expr::Array(ref elems) = expr {
+        if let Some(kind) = classify_typed_num_array(elems, min_len) {
+            return jsast::new(jsast::id(kind.js_ctor()), vec![expr]);
+        }
+    }
+    expr
+}
+
+/// Removes any candidate identifier referenced by a non-lowered live item (e.g. baseline fallback
+/// JS) from `retain_fn`.
+pub(super) fn disqualify_non_lowered_refs(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &[LoweredRow],
+    live: &BTreeSet<JsName>,
+    mut retain: impl FnMut(&mut dyn FnMut(&str) -> bool),
+) {
+    let lowered_ok: BTreeSet<&JsName> = lowered
+        .iter()
+        .map(LoweredEntry::from_row)
+        .filter_map(|entry| entry.item().map(|_| entry.name))
+        .collect();
+    for item in table.values() {
+        if !live.contains(&item.name) || lowered_ok.contains(&item.name) {
+            continue;
+        }
+        retain(&mut |c| !item.refs.iter().any(|r| r.as_str() == c) && !item.js.contains(c));
+    }
+}
+
+/// Per-function collector of verified read-only local alias bindings (`alias = T`) for candidate
+/// top-level array tables.
+pub(super) type FnTableAliasCollector =
+    fn(&[String], &[Stmt], &BTreeSet<String>) -> BTreeMap<String, String>;
+
+/// Whole-program read-only verification for top-level static array items: removes any candidate in
+/// `cands` whose uses across other lowered items are not strictly read-only `T[idx]` / `T.length`
+/// (plus optional verified read-only local alias assignments `alias = T` when `aliases_for_fn` is
+/// supplied).
+pub(super) fn filter_readonly_array_items(
+    lowered: &[LoweredRow],
+    cands: &mut BTreeSet<String>,
+    aliases_for_fn: Option<FnTableAliasCollector>,
+) {
+    if cands.is_empty() {
+        return;
+    }
+
+    struct UseChecker<'a> {
+        cands: &'a BTreeSet<String>,
+        aliases: &'a BTreeMap<String, String>,
+        disqualified: &'a mut BTreeSet<String>,
+    }
+    impl UseChecker<'_> {
+        fn disqualify(&mut self, id: &str) {
+            if self.cands.contains(id) {
+                self.disqualified.insert(id.to_owned());
+            }
+        }
+    }
+    impl Visit for UseChecker<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if self.disqualified.len() == self.cands.len() {
+                return;
+            }
+            match s {
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if !self.aliases.is_empty() => {
+                    if let (AssignTarget::Ident(dst), Expr::Ident(src)) = (lhs, rhs.as_ref()) {
+                        if self.aliases.get(dst).is_some_and(|t| t == src) {
+                            return;
+                        }
+                    }
+                    self.visit_assign_target(lhs);
+                    self.visit_expr(rhs);
+                    return;
+                }
+                Stmt::Const(n, _) | Stmt::Let(n, _) => {
+                    self.disqualify(n);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.disqualify(n);
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.disqualify(binding);
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.disqualify(name);
+                    for p in params {
+                        self.disqualify(p);
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, s);
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.disqualified.len() == self.cands.len() {
+                return;
+            }
+            match target {
+                AssignTarget::Ident(id) => self.disqualify(id),
+                AssignTarget::Member(obj, _) => self.visit_expr(obj),
+                AssignTarget::Index(obj, idx) => {
+                    self.visit_expr(obj);
+                    self.visit_expr(idx);
+                }
+            }
+        }
+        fn visit_expr(&mut self, e: &Expr) {
+            if self.disqualified.len() == self.cands.len() {
+                return;
+            }
+            match e {
+                Expr::Ident(id) => {
+                    self.disqualify(id);
+                }
+                Expr::Index(obj, idx) => {
+                    if let Expr::Ident(id) = obj.as_ref() {
+                        if self.cands.contains(id) {
+                            self.visit_expr(idx);
+                            return;
+                        }
+                    }
+                    self.visit_expr(obj);
+                    self.visit_expr(idx);
+                }
+                Expr::Member(obj, prop) => {
+                    if prop == "length" {
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            if self.cands.contains(id) {
+                                return;
+                            }
+                        }
+                    }
+                    self.visit_expr(obj);
+                }
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.disqualify(p);
+                    }
+                    walk_expr(self, e);
+                }
+                _ => walk_expr(self, e),
+            }
+        }
+    }
+
+    let cand_snapshot = &*cands;
+    let chunks = par_chunks(lowered.len());
+    let disqualified_chunks: Vec<BTreeSet<String>> = crate::par::map(&chunks, |range| {
+        let mut disqualified = BTreeSet::new();
+        let empty_aliases = BTreeMap::new();
+        for row in &lowered[range.clone()] {
+            if disqualified.len() == cand_snapshot.len() {
+                break;
+            }
+            let entry = LoweredEntry::from_row(row);
+            let item_name = entry.name;
+            let Some(item) = entry.item() else { continue };
+            if cand_snapshot.contains(item_name.as_str()) {
+                // Skip scanning the candidate's own top-level declaration.
+                continue;
+            }
+            if let (Some(collect_aliases), Stmt::FunctionDecl { name, params, body }) =
+                (aliases_for_fn, &item.decl)
+            {
+                if cand_snapshot.contains(name) {
+                    disqualified.insert(name.clone());
+                }
+                for p in params {
+                    if cand_snapshot.contains(p) {
+                        disqualified.insert(p.clone());
+                    }
+                }
+                let aliases = collect_aliases(params, body, cand_snapshot);
+                let mut checker = UseChecker {
+                    cands: cand_snapshot,
+                    aliases: &aliases,
+                    disqualified: &mut disqualified,
+                };
+                checker.visit_stmts(body);
+            } else {
+                let mut checker = UseChecker {
+                    cands: cand_snapshot,
+                    aliases: &empty_aliases,
+                    disqualified: &mut disqualified,
+                };
+                checker.visit_stmt(&item.decl);
+            }
+        }
+        disqualified
+    });
+    for part in disqualified_chunks {
+        for bad in part {
+            cands.remove(&bad);
+        }
+    }
+}
+
+/// Upgrades internal read-only top-level integer static array items (`let T = [int, ...]` with
+/// `len >= 4` whose only uses across all live items are read-only `T[idx]` / `T.length`) to
+/// `const T = new <TypedArray>([...])` when `opts.is_optimized()`.
+pub(super) fn upgrade_readonly_static_int_arrays(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    live: &BTreeSet<JsName>,
+    exclusions: &ProgramExclusions,
+) {
+    let mut cands: BTreeSet<String> = BTreeSet::new();
+    for row in lowered.iter() {
+        let entry = LoweredEntry::from_row(row);
+        let item_name = entry.name;
+        let Some(item) = entry.item() else { continue };
+        if !live.contains(item_name) {
+            continue;
+        }
+        if table
+            .get(item_name)
+            .is_some_and(|t| t.linkage.is_exported() || t.kind == ItemKind::Import)
+        {
+            continue;
+        }
+        let arr_opt = match &item.decl {
+            Stmt::Let(n, Some(Expr::Array(elems))) | Stmt::Const(n, Expr::Array(elems))
+                if n == item_name.as_str() =>
+            {
+                Some(elems)
+            }
+            _ => None,
+        };
+        let Some(elems) = arr_opt else { continue };
+        if classify_typed_num_array(elems, 4).is_some()
+            && !exclusions.raw_tokens.contains(item_name.as_str())
+        {
+            cands.insert(item_name.as_str().to_owned());
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+
+    disqualify_non_lowered_refs(table, lowered, live, |keep| cands.retain(|c| keep(c)));
+    filter_readonly_array_items(lowered, &mut cands, None);
+    if cands.is_empty() {
+        return;
+    }
+
+    for row in lowered.iter_mut() {
+        let mut entry = LoweredEntryMut::from_row(row);
+        let item_name = entry.name;
+        if !cands.contains(item_name.as_str()) {
+            continue;
+        }
+        let Some(item) = entry.item_mut() else {
+            continue;
+        };
+        let decl = std::mem::replace(&mut item.decl, Stmt::Comment(String::new()));
+        let upgraded = match decl {
+            Stmt::Let(n, Some(arr)) | Stmt::Const(n, arr) => {
+                Stmt::Const(n, wrap_typed_num_array(arr, 4))
+            }
+            other => other,
+        };
+        item.decl = upgraded;
+        item.refs = super::super::compile::refs_of(&item.decl, item_name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Constant-Table Encoding (`hex_u8`, `hex_u8_tuples`, `hex_u64`, `av46_pairs`)
+// ---------------------------------------------------------------------------
+
+const COMPACT_HEX_U8_MIN_LEN: usize = 32;
+/// Minimum net compact byte savings required before rewriting `new Uint8Array([...])` (or a
+/// proven read-only `u8` slice backing array) to `__rt.hex_u8("...")`. Prevents rewriting
+/// single-digit `0`/`1` LUTs where `[0,1,...]` and `"0001..."` both cost 2 bytes/element.
+const COMPACT_HEX_U8_MIN_SAVINGS: usize = 16;
+const COMPACT_HEX_U8_TUPLES_MIN_LEN: usize = 16;
+const COMPACT_HEX_U8_TUPLES_MIN_K: usize = 2;
+const COMPACT_HEX_U8_TUPLES_MAX_K: usize = 8;
+const COMPACT_HEX_U64_MIN_LEN: usize = 12;
+const COMPACT_AV46_PAIRS_MIN_LEN: usize = 16;
+
+const SLICE_POOL_MAX_ELEMS: usize = 64;
+const SLICE_POOL_MIN_BINDINGS: usize = 16;
+
+const fn decimal_u64_len(mut v: u64) -> usize {
+    if v == 0 {
+        return 1;
+    }
+    let mut len = 0usize;
+    while v > 0 {
+        len += 1;
+        v /= 10;
+    }
+    len
+}
+
+const fn decimal_i64_len(v: i64) -> usize {
+    if v < 0 {
+        1 + decimal_u64_len(v.unsigned_abs())
+    } else {
+        decimal_u64_len(v as u64)
+    }
+}
+
+const fn decimal_u8_len(b: u8) -> usize {
+    if b < 10 {
+        1
+    } else if b < 100 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Encodes `bytes` into an even-length lowercase hexadecimal string matching `__rt.hex_u8` and
+/// `__rt.hex_u8_tuples` in `runtime/shim.js`.
+pub(super) fn encode_hex_u8(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Encodes `vals` into concatenated 16-char lowercase big-endian hexadecimal chunks matching
+/// `__rt.hex_u64` in `runtime/shim.js`.
+pub(super) fn encode_hex_u64(vals: &[u64]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(vals.len() * 16);
+    for &v in vals {
+        for shift in (0..16).rev() {
+            let nib = ((v >> (shift * 4)) & 0x0f) as usize;
+            out.push(HEX[nib] as char);
+        }
+    }
+    out
+}
+
+/// Maps a base-92 digit `0..=91` to the printable ASCII alphabet `0x21..=0x7E \ {'"', '\\'}`
+/// matching `__rt.av46_pairs` in `runtime/shim.js`.
+const fn av46_digit_to_byte(d: u8) -> u8 {
+    debug_assert!(d < 92);
+    let mut c = d + 33;
+    if c >= b'"' {
+        c += 1;
+    }
+    if c >= b'\\' {
+        c += 1;
+    }
+    c
+}
+
+const fn zigzag_i64(delta: i64) -> u64 {
+    if delta >= 0 {
+        (delta as u64) * 2
+    } else {
+        delta.unsigned_abs() * 2 - 1
+    }
+}
+
+fn encode_av46_varint(mut v: u64, out: &mut String) {
+    // 46^10 > 2^55, well above the max zigzag value for safe integer deltas (< 2^34).
+    let mut digits = [0u8; 12];
+    let mut len = 0usize;
+    digits[len] = (v % 46) as u8;
+    len += 1;
+    v /= 46;
+    while v > 0 {
+        digits[len] = 46 + (v % 46) as u8;
+        len += 1;
+        v /= 46;
+    }
+    for &d in digits[..len].iter().rev() {
+        out.push(av46_digit_to_byte(d) as char);
+    }
+}
+
+/// Encodes `(lo, hi)` integer pairs using 1-byte-aligned MSB-first base-46 varints with zigzag
+/// sequential delta coding (`lo = cur += d_lo; hi = cur += d_hi`), matching `__rt.av46_pairs`
+/// in `runtime/shim.js`.
+pub(super) fn encode_av46_pairs(pairs: &[(i64, i64)]) -> String {
+    let mut out = String::with_capacity(pairs.len() * 3);
+    let mut cur: i64 = 0;
+    for &(lo, hi) in pairs {
+        let d_lo = lo - cur;
+        cur = lo;
+        let d_hi = hi - cur;
+        cur = hi;
+        encode_av46_varint(zigzag_i64(d_lo), &mut out);
+        encode_av46_varint(zigzag_i64(d_hi), &mut out);
+    }
+    out
+}
+
+fn parse_u64_str(s: &str) -> Option<u64> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    }
+}
+
+/// Parses a non-negative `u64` BigInt literal (`Expr::BigInt` or `BigInt("..." | num)`),
+/// returning `(value, compact_printed_len)` for `ecma_target`.
+fn exact_u64_bigint_lit(expr: &Expr, ecma_target: EcmaTarget) -> Option<(u64, usize)> {
+    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
+    match expr {
+        Expr::BigInt(digits) => {
+            let val = parse_u64_str(digits)?;
+            let printed_len = if ecma_target.supports_bigint_literals() {
+                // `<digits>n` -> 1 + digits.len()
+                1 + digits.len()
+            } else {
+                // `BigInt("<digits>")` -> 10 + digits.len()
+                10 + digits.len()
+            };
+            Some((val, printed_len))
+        }
+        Expr::Call(callee, args) if matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt") => {
+            match args.as_slice() {
+                [ArgOrElem::Value(Expr::Str(s))] => {
+                    let val = parse_u64_str(s)?;
+                    Some((val, 10 + s.len()))
+                }
+                [ArgOrElem::Value(Expr::Num(n))]
+                    if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE_INT_F64 =>
+                {
+                    let val = *n as u64;
+                    Some((val, 8 + decimal_u64_len(val)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compact runtime call overhead (excluding string payload) for `__rt.<helper>("<payload>")`.
+const fn rt_unary_str_call_overhead(helper: ShimHelper) -> usize {
+    // `__rt.` (5) + helper + `("")` (4)
+    5 + helper.js_name().len() + 4
+}
+
+/// Compact runtime call overhead (excluding string payload) for `__rt.hex_u8_tuples("<payload>",k)`.
+const fn rt_hex_u8_tuples_call_overhead() -> usize {
+    // `__rt.` (5) + `hex_u8_tuples` (13) + `("",k)` (6, k in 2..=8 is always 1 digit)
+    5 + ShimHelper::HexU8Tuples.js_name().len() + 6
+}
+
+fn plain_u8_array_elems_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let digits: usize = bytes.iter().map(|&b| decimal_u8_len(b)).sum();
+    digits + (bytes.len() - 1)
+}
+
+fn plain_u8_typed_array_len(bytes: &[u8]) -> usize {
+    // `new Uint8Array([` (16) + elems + `])` (2)
+    18 + plain_u8_array_elems_len(bytes)
+}
+
+fn parse_u8_array_elems(elems: &[ArgOrElem]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(elems.len());
+    for elem in elems {
+        let v = elem.as_value().and_then(exact_int_lit)?;
+        let b = u8::try_from(v).ok()?;
+        bytes.push(b);
+    }
+    Some(bytes)
+}
+
+/// Validated compact encoding plan for a single immutable constant array/TypedArray expression.
+enum CompactTablePlan {
+    HexU8(Vec<u8>),
+    HexU8Tuples { k: u8, bytes: Vec<u8> },
+    HexU64(Vec<u64>),
+    Av46Pairs(String),
+}
+
+impl CompactTablePlan {
+    fn into_expr(self) -> Expr {
+        match self {
+            Self::HexU8(bytes) => jsast::rt_call(
+                ShimHelper::HexU8.js_name(),
+                vec![jsast::string(encode_hex_u8(&bytes))],
+            ),
+            Self::HexU8Tuples { k, bytes } => jsast::rt_call(
+                ShimHelper::HexU8Tuples.js_name(),
+                vec![
+                    jsast::string(encode_hex_u8(&bytes)),
+                    Expr::Num(f64::from(k)),
+                ],
+            ),
+            Self::HexU64(vals) => jsast::rt_call(
+                ShimHelper::HexU64.js_name(),
+                vec![jsast::string(encode_hex_u64(&vals))],
+            ),
+            Self::Av46Pairs(encoded) => jsast::rt_call(
+                ShimHelper::Av46Pairs.js_name(),
+                vec![jsast::string(encoded)],
+            ),
+        }
+    }
+}
+
+fn plan_compact_u8_typed_array(expr: &Expr) -> Option<CompactTablePlan> {
+    let Expr::New(ctor, args) = expr else {
+        return None;
+    };
+    if !matches!(ctor.as_ref(), Expr::Ident(id) if id == "Uint8Array") {
+        return None;
+    }
+    let [ArgOrElem::Value(Expr::Array(elems))] = args.as_slice() else {
+        return None;
+    };
+    if elems.len() < COMPACT_HEX_U8_MIN_LEN {
+        return None;
+    }
+    let bytes = parse_u8_array_elems(elems)?;
+    let plain_len = plain_u8_typed_array_len(&bytes);
+    let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + bytes.len() * 2;
+    (encoded_len + COMPACT_HEX_U8_MIN_SAVINGS <= plain_len)
+        .then_some(CompactTablePlan::HexU8(bytes))
+}
+
+fn plan_compact_u64_array(
+    elems: &[ArgOrElem],
+    ecma_target: EcmaTarget,
+) -> Option<CompactTablePlan> {
+    if elems.len() < COMPACT_HEX_U64_MIN_LEN {
+        return None;
+    }
+    // Fast reject before allocating when the first element is not a u64 BigInt literal.
+    exact_u64_bigint_lit(elems[0].as_value()?, ecma_target)?;
+    let mut vals = Vec::with_capacity(elems.len());
+    let mut plain_len = 2 + (elems.len() - 1);
+    for elem in elems {
+        let (v, printed_len) = exact_u64_bigint_lit(elem.as_value()?, ecma_target)?;
+        vals.push(v);
+        plain_len += printed_len;
+    }
+    let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU64) + vals.len() * 16;
+    (encoded_len < plain_len).then_some(CompactTablePlan::HexU64(vals))
+}
+
+fn plan_compact_nested_int_tuples(elems: &[ArgOrElem]) -> Option<CompactTablePlan> {
+    let n = elems.len();
+    if n < COMPACT_HEX_U8_TUPLES_MIN_LEN {
+        return None;
+    }
+    let Expr::Array(first_row) = elems[0].as_value()? else {
+        return None;
+    };
+    let k = first_row.len();
+    if !(COMPACT_HEX_U8_TUPLES_MIN_K..=COMPACT_HEX_U8_TUPLES_MAX_K).contains(&k) {
+        return None;
+    }
+
+    let mut plain_len = 2 + (n - 1);
+    if k == 2 {
+        let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(n);
+        let mut all_u8 = true;
+        for elem in elems {
+            let Expr::Array(row) = elem.as_value()? else {
+                return None;
+            };
+            if row.len() != 2 {
+                return None;
+            }
+            let lo = exact_int_lit(row[0].as_value()?)?;
+            let hi = exact_int_lit(row[1].as_value()?)?;
+            if !(0..=255).contains(&lo) || !(0..=255).contains(&hi) {
+                all_u8 = false;
+            }
+            // `[lo,hi]` -> 3 + len(lo) + len(hi)
+            plain_len += 3 + decimal_i64_len(lo) + decimal_i64_len(hi);
+            pairs.push((lo, hi));
+        }
+
+        let is_sorted_ranges =
+            pairs.iter().all(|&(lo, hi)| lo <= hi) && pairs.windows(2).all(|w| w[0].1 <= w[1].0);
+        let av46_cand = (n >= COMPACT_AV46_PAIRS_MIN_LEN).then(|| {
+            let encoded = encode_av46_pairs(&pairs);
+            let len = rt_unary_str_call_overhead(ShimHelper::Av46Pairs) + encoded.len();
+            (len, encoded)
+        });
+        let hex_len = all_u8.then(|| rt_hex_u8_tuples_call_overhead() + n * 4);
+
+        match (av46_cand, hex_len) {
+            (Some((a_len, encoded)), Some(h_len)) => {
+                // Prefer `av46_pairs` over `hex_u8_tuples(..., 2)` only for sorted range pairs
+                // where sequential delta varint coding stays compact; unsorted `[[u8; 2]; N]`
+                // byte tables stay on byte-aligned 16-symbol hex for stronger Brotli compression.
+                if is_sorted_ranges && encoded.len() < n * 4 && a_len < plain_len {
+                    Some(CompactTablePlan::Av46Pairs(encoded))
+                } else if h_len < plain_len {
+                    let mut bytes = Vec::with_capacity(n * 2);
+                    for (lo, hi) in pairs {
+                        bytes.push(lo as u8);
+                        bytes.push(hi as u8);
+                    }
+                    Some(CompactTablePlan::HexU8Tuples { k: 2, bytes })
+                } else if a_len < plain_len {
+                    Some(CompactTablePlan::Av46Pairs(encoded))
+                } else {
+                    None
+                }
+            }
+            (Some((a_len, encoded)), None) => {
+                (a_len < plain_len).then_some(CompactTablePlan::Av46Pairs(encoded))
+            }
+            (None, Some(h_len)) if h_len < plain_len => {
+                let mut bytes = Vec::with_capacity(n * 2);
+                for (lo, hi) in pairs {
+                    bytes.push(lo as u8);
+                    bytes.push(hi as u8);
+                }
+                Some(CompactTablePlan::HexU8Tuples { k: 2, bytes })
+            }
+            _ => None,
+        }
+    } else {
+        let mut bytes: Vec<u8> = Vec::with_capacity(n * k);
+        for elem in elems {
+            let Expr::Array(row) = elem.as_value()? else {
+                return None;
+            };
+            if row.len() != k {
+                return None;
+            }
+            plain_len += 2 + (k - 1);
+            for cell in row {
+                let v = exact_int_lit(cell.as_value()?)?;
+                let b = u8::try_from(v).ok()?;
+                plain_len += decimal_u8_len(b);
+                bytes.push(b);
+            }
+        }
+        let encoded_len = rt_hex_u8_tuples_call_overhead() + bytes.len() * 2;
+        (encoded_len < plain_len).then_some(CompactTablePlan::HexU8Tuples { k: k as u8, bytes })
+    }
+}
+
+fn plan_compact_expr(
+    expr: &Expr,
+    ecma_target: EcmaTarget,
+    allow_hex_u8: bool,
+) -> Option<CompactTablePlan> {
+    match expr {
+        Expr::New(..) if allow_hex_u8 => plan_compact_u8_typed_array(expr),
+        Expr::Array(elems) => plan_compact_u64_array(elems, ecma_target)
+            .or_else(|| plan_compact_nested_int_tuples(elems)),
+        _ => None,
+    }
+}
+
+/// Recursively compacts eligible immutable constant array/TypedArray literals inside pure
+/// structural constant initializers (arrays, objects, and ES2018 `BigInt` guard conditionals).
+///
+/// Preserves exact JS runtime types (`Uint8Array` stays `Uint8Array`, plain `Array` stays plain
+/// `Array`). Never recurses into functions, arrows, or arbitrary calls.
+pub(super) fn compact_const_expr(
+    expr: &mut Expr,
+    ecma_target: EcmaTarget,
+    allow_hex_u8: bool,
+) -> bool {
+    if let Some(plan) = plan_compact_expr(expr, ecma_target, allow_hex_u8) {
+        *expr = plan.into_expr();
+        return true;
+    }
+    let mut changed = false;
+    match expr {
+        Expr::Object(entries) => {
+            for (_, val) in entries {
+                changed |= compact_const_expr(val, ecma_target, allow_hex_u8);
+            }
+        }
+        Expr::Array(elems) => {
+            for elem in elems {
+                if let ArgOrElem::Value(val) = elem {
+                    changed |= compact_const_expr(val, ecma_target, allow_hex_u8);
+                }
+            }
+        }
+        Expr::Cond(_, then_e, else_e) => {
+            changed |= compact_const_expr(then_e, ecma_target, allow_hex_u8);
+            changed |= compact_const_expr(else_e, ecma_target, allow_hex_u8);
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Compacts eligible constant tables inside a module-level `Stmt::Const` or `Stmt::Let`.
+pub(super) fn compact_const_stmt(
+    stmt: &mut Stmt,
+    ecma_target: EcmaTarget,
+    allow_hex_u8: bool,
+) -> bool {
+    match stmt {
+        Stmt::Const(_, init) | Stmt::Let(_, Some(init)) => {
+            compact_const_expr(init, ecma_target, allow_hex_u8)
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Slice-Only Constant Backing Use Verification
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SliceUseState {
+    Active {
+        first_order: Option<usize>,
+        uses: usize,
+    },
+    Disqualified,
+}
+
+impl SliceUseState {
+    const fn new() -> Self {
+        Self::Active {
+            first_order: None,
+            uses: 0,
+        }
+    }
+
+    fn record_use(&mut self, order: usize) {
+        if let Self::Active { first_order, uses } = self {
+            if first_order.is_none() {
+                *first_order = Some(order);
+            }
+            *uses += 1;
+        }
+    }
+
+    fn disqualify(&mut self) {
+        *self = Self::Disqualified;
+    }
+}
+
+/// Matches a read-only slice literal `{ $b: <cand>, $o: 0, $l: <len> }` where `<len>` equals the
+/// candidate's exact backing array length.
+fn match_slice_const_ref<'a>(
+    expr: &'a Expr,
+    cand_lens: &BTreeMap<String, usize>,
+) -> Option<&'a str> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    if entries.len() != 3 {
+        return None;
+    }
+    let ((k0, buf), (k1, off), (k2, len)) = (&entries[0], &entries[1], &entries[2]);
+    if k0 != mires_jsast::ptr::BUF || k1 != mires_jsast::ptr::OFF || k2 != mires_jsast::ptr::LEN {
+        return None;
+    }
+    let Expr::Ident(name) = buf else {
+        return None;
+    };
+    let &expected_len = cand_lens.get(name.as_str())?;
+    (exact_int_lit(off) == Some(0) && exact_int_lit(len) == Some(expected_len as i64))
+        .then_some(name.as_str())
+}
+
+/// Verifies across all live lowered items that each candidate in `cand_lens` is referenced
+/// strictly inside `{ $b: <cand>, $o: 0, $l: <len> }` read-only slice literals (never bare, never
+/// shadowed, never mutated, never with `$o != 0` or mismatched `$l`), recording deterministic
+/// first-encounter use order for pool packing.
+fn verify_slice_only_const_uses(
+    lowered: &[LoweredRow],
+    live: &BTreeSet<JsName>,
+    cand_lens: &BTreeMap<String, usize>,
+) -> BTreeMap<String, SliceUseState> {
+    let mut states: BTreeMap<String, SliceUseState> = cand_lens
+        .keys()
+        .map(|k| (k.clone(), SliceUseState::new()))
+        .collect();
+    if states.is_empty() {
+        return states;
+    }
+
+    struct Scanner<'a> {
+        cand_lens: &'a BTreeMap<String, usize>,
+        states: &'a mut BTreeMap<String, SliceUseState>,
+        next_order: usize,
+        in_assign_target: bool,
+    }
+
+    impl Scanner<'_> {
+        fn disqualify(&mut self, id: &str) {
+            if let Some(state) = self.states.get_mut(id) {
+                state.disqualify();
+            }
+        }
+    }
+
+    impl Visit for Scanner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => self.disqualify(n),
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.disqualify(n);
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => self.disqualify(binding),
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.disqualify(name);
+                    for p in params {
+                        self.disqualify(p);
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            let prev = self.in_assign_target;
+            self.in_assign_target = true;
+            if let AssignTarget::Ident(id) = target {
+                self.disqualify(id);
+            }
+            jsast::walk_assign_target(self, target);
+            self.in_assign_target = prev;
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if !self.in_assign_target {
+                if let Some(name) = match_slice_const_ref(expr, self.cand_lens) {
+                    if let Some(state) = self.states.get_mut(name) {
+                        let order = self.next_order;
+                        self.next_order += 1;
+                        state.record_use(order);
+                    }
+                    return;
+                }
+            }
+            match expr {
+                Expr::Ident(id) => self.disqualify(id),
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.disqualify(p);
+                    }
+                    walk_expr(self, expr);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        cand_lens,
+        states: &mut states,
+        next_order: 0,
+        in_assign_target: false,
+    };
+    for row in lowered {
+        let entry = LoweredEntry::from_row(row);
+        if !live.contains(entry.name) || cand_lens.contains_key(entry.name.as_str()) {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        // Visit every live non-candidate item (not only those whose free `refs` mention a
+        // candidate) so lexical shadowing of a candidate name inside any item disqualifies it
+        // cleanly and prevents `SlicePoolRewriter` from ever rewriting a shadowed local binding.
+        scanner.visit_stmt(&item.decl);
+    }
+
+    states
+}
+
+/// Pass 4: Compacts eligible immutable constant tables across `lowered` (`hex_u8`,
+/// `hex_u8_tuples`, `hex_u64`, `av46_pairs`), plus large unpooled proven-`u8` slice-only
+/// `$msb$h*` backing arrays (`len >= 32`).
+///
+/// Returns `true` if any `__rt.*` compact decoder call was introduced.
+pub(super) fn compact_const_tables(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    defined: &BTreeSet<JsName>,
+    live: &BTreeSet<JsName>,
+    exclusions: &ProgramExclusions,
+    mutated_idents: &BTreeSet<String>,
+    opts: &Opts,
+) -> bool {
+    let ecma_target = opts.ecma_target;
+    let uint8_shadowed = defined.contains("Uint8Array");
+
+    // 1. Identify large unpooled proven-`u8` (`$msb$h*`) slice-only backing arrays (`len >= 32`)
+    //    whose every occurrence across the program is strictly `{ $b: <ident>, $o: 0, $l: <len> }`.
+    let mut slice_u8_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for row in lowered.iter() {
+        let entry = LoweredEntry::from_row(row);
+        let name = entry.name;
+        if !live.contains(name)
+            || !name
+                .as_str()
+                .starts_with(crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX)
+        {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        let Some(t_item) = table.get(name) else {
+            continue;
+        };
+        if t_item.kind != ItemKind::Const
+            || t_item.linkage.is_exported()
+            || t_item.linkage.fixed_name().is_some()
+            || !t_item.refs.is_empty()
+            || exclusions.raw_tokens.contains(name.as_str())
+            || mutated_idents.contains(name.as_str())
+        {
+            continue;
+        }
+        let Stmt::Const(decl_name, Expr::Array(elems)) = &item.decl else {
+            continue;
+        };
+        if decl_name != name.as_str() || elems.len() < COMPACT_HEX_U8_MIN_LEN {
+            continue;
+        }
+        let Some(bytes) = parse_u8_array_elems(elems) else {
+            continue;
+        };
+        let plain_len = 2 + plain_u8_array_elems_len(&bytes);
+        let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + bytes.len() * 2;
+        if encoded_len + COMPACT_HEX_U8_MIN_SAVINGS <= plain_len {
+            slice_u8_cands.insert(name.as_str().to_owned(), bytes);
+        }
+    }
+    if !slice_u8_cands.is_empty() {
+        disqualify_non_lowered_refs(table, lowered, live, |keep| {
+            slice_u8_cands.retain(|k, _| keep(k));
+        });
+        let cand_lens: BTreeMap<String, usize> = slice_u8_cands
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        let states = verify_slice_only_const_uses(lowered, live, &cand_lens);
+        slice_u8_cands.retain(|k, _| {
+            matches!(
+                states.get(k),
+                Some(SliceUseState::Active { uses, .. }) if *uses >= 1
+            )
+        });
+    }
+
+    // 2. Compact every eligible immutable `Stmt::Const` / `Stmt::Let` in `lowered`.
+    let mut used_rt = false;
+    for row in lowered.iter_mut() {
+        let mut entry = LoweredEntryMut::from_row(row);
+        let name = entry.name;
+        if !live.contains(name) {
+            continue;
+        }
+        let Some(item) = entry.item_mut() else {
+            continue;
+        };
+        if let Some(bytes) = slice_u8_cands.remove(name.as_str()) {
+            let init = CompactTablePlan::HexU8(bytes).into_expr();
+            item.decl = Stmt::Const(name.as_str().to_owned(), init);
+            item.refs = super::super::compile::refs_of(&item.decl, name);
+            used_rt = true;
+            continue;
+        }
+        let is_top_const_or_let = match &item.decl {
+            Stmt::Const(n, _) | Stmt::Let(n, Some(_)) => n == name.as_str(),
+            _ => false,
+        };
+        if !is_top_const_or_let {
+            continue;
+        }
+        if table.get(name).is_some_and(|t| {
+            t.linkage.is_exported()
+                || t.kind == ItemKind::Import
+                || t.jir
+                    .body()
+                    .and_then(Body::as_static)
+                    .is_some_and(|s| s.mutable)
+        }) {
+            continue;
+        }
+        if exclusions.raw_tokens.contains(name.as_str()) || mutated_idents.contains(name.as_str()) {
+            continue;
+        }
+        if compact_const_stmt(&mut item.decl, ecma_target, !uint8_shadowed) {
+            item.refs = super::super::compile::refs_of(&item.decl, name);
+            used_rt = true;
+        }
+    }
+    used_rt
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Small Slice-Backing Pool (`$sp_b` / `$sp_i`)
+// ---------------------------------------------------------------------------
+
+enum SliceCandidateElems {
+    Bytes(Vec<u8>),
+    Ints(Vec<i64>),
+}
+
+impl SliceCandidateElems {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(v) => v.len(),
+            Self::Ints(v) => v.len(),
+        }
+    }
+}
+
+pub(super) struct SlicePoolOutcome {
+    pub(super) added_any: bool,
+    pub(super) used_rt_helper: bool,
+}
+
+fn pick_fresh_pool_name(
+    base: &str,
+    table: &BTreeMap<JsName, LinkItem>,
+    defined: &BTreeSet<JsName>,
+    lowered: &[LoweredRow],
+    using_items: &[usize],
+) -> JsName {
+    for suffix in 0usize.. {
+        let candidate = if suffix == 0 {
+            JsName::new(base.to_owned())
+        } else {
+            JsName::new(format!("{base}_{suffix}"))
+        };
+        if table.contains_key(&candidate) || defined.contains(&candidate) {
+            continue;
+        }
+        let target = BTreeSet::from([candidate.as_str().to_owned()]);
+        let shadowed = using_items.iter().any(|&idx| {
+            LoweredEntry::from_row(&lowered[idx])
+                .item()
+                .is_some_and(|item| !collect_bound_idents_in_set(&item.decl, &target).is_empty())
+        });
+        if !shadowed {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded pool suffix search always finds a fresh name")
+}
+
+fn rewrite_pooled_slice_refs(
+    lowered: &mut [LoweredRow],
+    rewrites: &BTreeMap<String, (JsName, usize)>,
+) {
+    struct SlicePoolRewriter<'a> {
+        rewrites: &'a BTreeMap<String, (JsName, usize)>,
+        changed: bool,
+    }
+    impl VisitMut for SlicePoolRewriter<'_> {
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if let Expr::Object(entries) = expr {
+                if entries.len() == 3
+                    && entries[0].0 == mires_jsast::ptr::BUF
+                    && entries[1].0 == mires_jsast::ptr::OFF
+                    && entries[2].0 == mires_jsast::ptr::LEN
+                {
+                    if let Expr::Ident(id) = &entries[0].1 {
+                        if let Some((pool_name, offset)) = self.rewrites.get(id.as_str()) {
+                            entries[0].1 = Expr::Ident(pool_name.as_str().to_owned());
+                            entries[1].1 = Expr::Num(*offset as f64);
+                            self.changed = true;
+                            return;
+                        }
+                    }
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+
+    par_for_each_lowered_mut(lowered, |item_name, lowered_item| {
+        if rewrites.contains_key(item_name.as_str()) {
+            return;
+        }
+        if !lowered_item
+            .refs
+            .iter()
+            .any(|r| rewrites.contains_key(r.as_str()))
+        {
+            return;
+        }
+        let mut rw = SlicePoolRewriter {
+            rewrites,
+            changed: false,
+        };
+        rw.visit_stmt_mut(&mut lowered_item.decl);
+        if rw.changed {
+            lowered_item.refs = super::super::compile::refs_of(&lowered_item.decl, item_name);
+        }
+    });
+}
+
+/// Pools small (`1..=64` elements) immutable slice-backing `ItemKind::Const` arrays whose EVERY
+/// use across the entire program is strictly `{ $b: <ident>, $o: 0, $l: <len> }`:
+///
+/// - Proven Rust `u8` backing arrays (`$msb$h*`, `>= 16` bindings) pack into one shared
+///   `Uint8Array` pool (`const $sp_b = __rt.hex_u8("...")` or `new Uint8Array([...])`).
+/// - All other small integer backing arrays (`>= 16` bindings) pack into one shared plain JS
+///   `Array` pool (`const $sp_i = [...]`) in first-encounter use-order with sequence deduplication,
+///   preserving exact `Array.isArray` and element semantics.
+///
+/// Disabled on chunked builds so chunk-specific constants are never pulled into the shared chunk.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-program slice pooling reads/updates table, lowered items, live/defined/const sets, exclusions, and opts"
+)]
+pub(super) fn pool_small_slice_consts(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    const_items: &mut BTreeSet<String>,
+    exclusions: &ProgramExclusions,
+    mutated_idents: &BTreeSet<String>,
+    opts: &Opts,
+) -> SlicePoolOutcome {
+    if super::super::is_chunked(opts, table) {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    let mut cands: BTreeMap<String, SliceCandidateElems> = BTreeMap::new();
+    for row in lowered.iter() {
+        let entry = LoweredEntry::from_row(row);
+        let name = entry.name;
+        if !live.contains(name) || !defined.contains(name) {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        let Some(t_item) = table.get(name) else {
+            continue;
+        };
+        if t_item.kind != ItemKind::Const
+            || t_item.linkage.is_exported()
+            || t_item.linkage.fixed_name().is_some()
+            || !t_item.refs.is_empty()
+            || exclusions.raw_tokens.contains(name.as_str())
+            || mutated_idents.contains(name.as_str())
+        {
+            continue;
+        }
+        let Stmt::Const(decl_name, Expr::Array(elems)) = &item.decl else {
+            continue;
+        };
+        if decl_name != name.as_str() || elems.is_empty() || elems.len() > SLICE_POOL_MAX_ELEMS {
+            continue;
+        }
+        let is_proven_u8 = name
+            .as_str()
+            .starts_with(crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX);
+        if is_proven_u8 {
+            if let Some(bytes) = parse_u8_array_elems(elems) {
+                cands.insert(name.as_str().to_owned(), SliceCandidateElems::Bytes(bytes));
+            }
+        } else {
+            let mut ints = Vec::with_capacity(elems.len());
+            let mut all_int = true;
+            for elem in elems {
+                if let Some(v) = elem.as_value().and_then(exact_int_lit) {
+                    ints.push(v);
+                } else {
+                    all_int = false;
+                    break;
+                }
+            }
+            if all_int {
+                cands.insert(name.as_str().to_owned(), SliceCandidateElems::Ints(ints));
+            }
+        }
+    }
+    if cands.len() < SLICE_POOL_MIN_BINDINGS {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    disqualify_non_lowered_refs(table, lowered, live, |keep| {
+        cands.retain(|k, _| keep(k));
+    });
+    if cands.len() < SLICE_POOL_MIN_BINDINGS {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    let cand_lens: BTreeMap<String, usize> =
+        cands.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+    let states = verify_slice_only_const_uses(lowered, live, &cand_lens);
+
+    let mut byte_eligible: Vec<(usize, String, Vec<u8>)> = Vec::new();
+    let mut int_eligible: Vec<(usize, String, Vec<i64>)> = Vec::new();
+    for (name, elems) in cands {
+        let Some(SliceUseState::Active {
+            first_order: Some(order),
+            uses,
+        }) = states.get(&name)
+        else {
+            continue;
+        };
+        if *uses == 0 {
+            continue;
+        }
+        match elems {
+            SliceCandidateElems::Bytes(bytes) => byte_eligible.push((*order, name, bytes)),
+            SliceCandidateElems::Ints(ints) => int_eligible.push((*order, name, ints)),
+        }
+    }
+
+    let do_bytes = byte_eligible.len() >= SLICE_POOL_MIN_BINDINGS;
+    let do_ints = int_eligible.len() >= SLICE_POOL_MIN_BINDINGS;
+    if !do_bytes && !do_ints {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    let mut pooled_names: BTreeSet<String> = BTreeSet::new();
+    if do_bytes {
+        for (_, name, _) in &byte_eligible {
+            pooled_names.insert(name.clone());
+        }
+    }
+    if do_ints {
+        for (_, name, _) in &int_eligible {
+            pooled_names.insert(name.clone());
+        }
+    }
+    let using_items: Vec<usize> = lowered
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            let entry = LoweredEntry::from_row(row);
+            if !live.contains(entry.name) || pooled_names.contains(entry.name.as_str()) {
+                return None;
+            }
+            let item = entry.item()?;
+            item.refs
+                .iter()
+                .any(|r| pooled_names.contains(r.as_str()))
+                .then_some(idx)
+        })
+        .collect();
+
+    let mut rewrites: BTreeMap<String, (JsName, usize)> = BTreeMap::new();
+    let mut synthesized_pools: Vec<LinkItem> = Vec::new();
+    let mut used_rt_helper = false;
+
+    if do_bytes {
+        byte_eligible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let pool_name = pick_fresh_pool_name("$sp_b", table, defined, lowered, &using_items);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut dedup: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        for (_, name, bytes) in byte_eligible {
+            let off = if let Some(&existing_off) = dedup.get(&bytes) {
+                existing_off
+            } else {
+                let start = buf.len();
+                buf.extend_from_slice(&bytes);
+                dedup.insert(bytes, start);
+                start
+            };
+            rewrites.insert(name, (pool_name.clone(), off));
+        }
+        let plain_ta_len = plain_u8_typed_array_len(&buf);
+        let hex_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + buf.len() * 2;
+        let init_expr = if hex_len < plain_ta_len || defined.contains("Uint8Array") {
+            used_rt_helper = true;
+            CompactTablePlan::HexU8(buf).into_expr()
+        } else {
+            jsast::new(
+                jsast::id("Uint8Array"),
+                vec![jsast::array(
+                    buf.into_iter().map(|b| Expr::Num(f64::from(b))).collect(),
+                )],
+            )
+        };
+        let decl = jsast::const_(pool_name.as_str(), init_expr);
+        let item = build_synthesized_link_item_for(
+            pool_name.clone(),
+            ItemKind::Const,
+            decl,
+            "pooled immutable byte slice backing array",
+            opts,
+        );
+        defined.insert(pool_name.clone());
+        live.insert(pool_name.clone());
+        const_items.insert(pool_name.as_str().to_owned());
+        synthesized_pools.push(item);
+    }
+
+    if do_ints {
+        int_eligible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let pool_name = pick_fresh_pool_name("$sp_i", table, defined, lowered, &using_items);
+        let mut buf: Vec<i64> = Vec::new();
+        let mut dedup: BTreeMap<Vec<i64>, usize> = BTreeMap::new();
+        for (_, name, ints) in int_eligible {
+            let off = if let Some(&existing_off) = dedup.get(&ints) {
+                existing_off
+            } else {
+                let start = buf.len();
+                buf.extend_from_slice(&ints);
+                dedup.insert(ints, start);
+                start
+            };
+            rewrites.insert(name, (pool_name.clone(), off));
+        }
+        let init_expr = jsast::array(buf.into_iter().map(|v| Expr::Num(v as f64)).collect());
+        let decl = jsast::const_(pool_name.as_str(), init_expr);
+        let item = build_synthesized_link_item_for(
+            pool_name.clone(),
+            ItemKind::Const,
+            decl,
+            "pooled immutable integer slice backing array",
+            opts,
+        );
+        defined.insert(pool_name.clone());
+        live.insert(pool_name.clone());
+        const_items.insert(pool_name.as_str().to_owned());
+        synthesized_pools.push(item);
+    }
+
+    // Rewrite every `{ $b: <cand>, $o: 0, $l: <len> }` -> `{ $b: <pool>, $o: <offset>, $l: <len> }`.
+    rewrite_pooled_slice_refs(lowered, &rewrites);
+
+    for pool_item in synthesized_pools {
+        table.insert(pool_item.name.clone(), pool_item);
+    }
+    for dead_name in rewrites.keys() {
+        let js_name = JsName::new(dead_name.clone());
+        table.remove(&js_name);
+        defined.remove(&js_name);
+        live.remove(&js_name);
+        const_items.remove(dead_name);
+    }
+
+    SlicePoolOutcome {
+        added_any: true,
+        used_rt_helper,
+    }
+}

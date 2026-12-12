@@ -1,6 +1,6 @@
 # Compiler Interface Contract
 
-This document specifies the **JavaScript runtime ABI, value/pointer semantics, module/chunk formats, and host FFI boundaries** across `rustc_codegen_mires`, `jsc-link`, `jsc-runtime`, `rcgjs-object`, `mires-jsast`, `runtime/shim/`, `mires`, and the test harnesses.
+This document specifies the **JavaScript runtime ABI, value/pointer semantics, module/chunk formats, and host FFI boundaries** across `rustc_codegen_mires`, `mires-link`, `mires-runtime`, `mires-object`, `mires-jsast`, `runtime/shim/`, `mires`, and the test harnesses.
 
 Compiler-internal pipeline ordering, IR well-formedness, wire schemas, and helper/tag registries are enforced statically in Rust types and `compile_fail` doctests (see [Statically Enforced Contracts](#statically-enforced-contracts) below) rather than duplicated here in prose.
 
@@ -12,11 +12,11 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 | Contract Domain | Canonical Source | Key Types / Constants / Checks |
 | --- | --- | --- |
-| Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 38`, `JIR_SCHEMA = 34`, `MANIFEST_VERSION = 15`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `Zombie` |
+| Wire & object schemas | `mires-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 38`, `JIR_SCHEMA = 34`, `MANIFEST_VERSION = 15`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `Zombie` |
 | SSA IR & CFG invariants | `mires-jir-ssa/src/repr/`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
-| Linker phase pipeline & proofs | `jsc-link/src/link/compile/driver.rs`, `jsc-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
-| JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `jsc-link/src/lower/bstr/mod.rs`, `jsc-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
-| Runtime shim registry & elision | `runtime/shim/manifest.json`, `jsc-runtime/src/{rt_helper.rs, runtime_shim.rs, runtime_emit/mod.rs}` | `ShimHelper`, `SHIM_PARTS`, `ELIDABLE_TABLES`, `TableKeepRule`, 1:1 lockstep tests against `runtime/shim/*.js` & `runtime/shim.js` |
+| Linker phase pipeline & proofs | `mires-link/src/link/compile/driver.rs`, `mires-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
+| JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `mires-link/src/lower/bstr/mod.rs`, `mires-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
+| Runtime shim registry & elision | `runtime/shim/manifest.json`, `mires-runtime/src/{rt_helper.rs, runtime_shim.rs, runtime_emit/mod.rs}` | `ShimHelper`, `SHIM_PARTS`, `ELIDABLE_TABLES`, `TableKeepRule`, 1:1 lockstep tests against `runtime/shim/*.js` & `runtime/shim.js` |
 | Host operations & macros | `mires-jsast/src/host.rs`, `mires-marker-abi/src/{descriptor.rs, block.rs}` | `HostOperation`, `rcgjs.ext.3` & `rcgjs.js.1` shared codecs |
 | Public JS & ecosystem APIs | `mires/src/{promise.rs, typed_array.rs}`, `mires-config/src/sha256.rs`, `ecosystem/` | Affine handles (`Response`, `TimerHandle`, `Root`), `SsrHtml`, `Sha256Hex`, sealed `MapKey`, `compile_fail` doctests |
 
@@ -29,7 +29,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
   - **Unwind mode (`PanicMode::Unwind`):** `targets/mires32-unwind.json` with `-Cpanic=unwind`. Default for `cargo mires test` and compiler test scripts (`scripts/test.sh`, `oracle/`).
   - **Abort mode (`PanicMode::Abort`):** `wasm32-unknown-unknown` with `-Cpanic=abort`. Default for `cargo mires build`/`compile` and `mires-build` (smaller bundles, zero landing-pad overhead; pass `--panic unwind` or `.panic_mode(PanicMode::Unwind)` to opt into unwind).
 - **Reproducible paths & backend identity:** Builds pass `--remap-path-prefix "$root/="` (so `#[track_caller]` locations and source maps are repository-relative) and `-Cllvm-args=js-producer=<sha256>` (covering the backend dylib so rustc incremental caches invalidate cleanly when the backend changes; missing, stale, or duplicate digests are rejected before queries run).
-- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires sysroot`) into pure-binary `RCGJS\0` JIR-S objects (`FORMAT_VERSION = 38`, contiguous sections `S1..=S5`), then link whole-program via `jsc-link` (`JSC_LINK_BIN` overrides its path).
+- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires sysroot`) into pure-binary `RCGJS\0` JIR-S objects (`FORMAT_VERSION = 38`, contiguous sections `S1..=S5`), then link whole-program via `mires-link` (`JSC_LINK_BIN` overrides its path).
 
 ### Panic & Unwind Model
 
@@ -67,7 +67,7 @@ js-profile=NAME              dev, release, release-fast, release-speed, or relea
 
 ### Core Verification Scripts
 
-- `scripts/build.sh` — builds release backend dylib, `jsc-link`, and `cargo-mires`.
+- `scripts/build.sh` — builds release backend dylib, `mires-link`, and `cargo-mires`.
 - `scripts/build-shim.mjs` — deterministically assembles `runtime/shim.js` from `runtime/shim/manifest.json` (`--check` verifies byte-for-byte sync).
 - `cargo-mires sysroot`, `scripts/compile_core.sh` — sysroot & crate compilation drivers.
 - `scripts/test.sh` — runs the `#![no_std]` (`examples/core-tests/`) suite against `.expected` / `.absent` / `.expect_fail` / `.expect_abort` / `.no_bigint` / `.late_bigint` companions.
@@ -80,10 +80,10 @@ js-profile=NAME              dev, release, release-fast, release-speed, or relea
 | Rust Type | Baseline JavaScript Value | Notes |
 | --- | --- | --- |
 | `i8`..`i32`, `u8`..`u32`, `isize`, `usize` | JS `Number` | 32-bit masked (`\| 0` signed, `>>> 0` unsigned, `Math.imul` for 32-bit mul, shift sign-ext for 8/16-bit) |
-| `i64`, `u64`, `i128`, `u128` | JS `BigInt` (`BigInt.asIntN`/`asUintN`) | Optimized JIR lane scalarizes non-escaping 64-bit values & fixed arrays into 32-bit `(lo, hi)` Smi pairs (`jsc-link/src/lower/js/i64_pair/`) |
+| `i64`, `u64`, `i128`, `u128` | JS `BigInt` (`BigInt.asIntN`/`asUintN`) | Optimized JIR lane scalarizes non-escaping 64-bit values & fixed arrays into 32-bit `(lo, hi)` Smi pairs (`mires-link/src/lower/js/i64_pair/`) |
 | `f32`, `f64` | JS `Number` | `f32` ops apply `Math.fround` where required |
 | `bool`, `char` | JS `boolean`, JS `Number` (Unicode scalar) | |
-| Unit / ZST (`()`, `[T; 0]`, ZST structs) | `undefined` | Non-exported internal structs omit ZST fields where safe (`jsc-link/src/lower/js/value.rs`) |
+| Unit / ZST (`()`, `[T; 0]`, ZST structs) | `undefined` | Non-exported internal structs omit ZST fields where safe (`mires-link/src/lower/js/value.rs`) |
 | Structs | `{ field_name: v, ... }` | Real field names; `__proto__` is written via `__rt._set_prop` |
 | Tuples, fixed arrays, closure envs | JS `Array` (`[e0, e1, ...]`) or TypedArray | Closures store captures in MIR field order; copy of an aggregate is a shallow/recursive value clone, move is an alias |
 | Transparent wrappers | Underlying non-ZST field directly | Covers `#[repr(transparent)]` (`NonNull`, `ManuallyDrop`, `NonZero`), single-field unions (`MaybeUninit<T>` — direct so `uninit()` is `undefined`), layout-identical `#[repr(packed)]` (`core::ptr::Unaligned<T>`), and global `Box<T>` (the pointer itself) |
@@ -102,24 +102,24 @@ An enum's baseline JS shape is determined solely by its declaration (`EnumRepr`)
 | Any variant carries a payload | `{ TAG: "<Variant>", ... }` object (`_0`, `_1` for tuple variants; `TAG_` if a field is literally named `TAG`) | Indirect (aliased by identity; whole overwrites use `__rt.overwrite`) | `Some(3)` → `{ TAG: "Some", _0: 3 }`, `None` → `{ TAG: "None" }` |
 
 - **Total baseline encoding:** Mixed enums keep `{ TAG: "None" }` rather than `undefined`, separating `Option<Option<&T>>` from uninitialized storage (`undefined`) and giving `&mut Option<T>` an object identity to overwrite.
-- **Link-time specializations (`jsc-link/src/plan/enum_repr/`):** For internal non-host-escaping enums, `EnumReprPlan` may specialize eligible enums (e.g., `IntTag`, `NullNiche`, `SentinelNiche`, and 64-bit `Option<NonZero<u64|i64>>` null-niche pairs) in place before Phase A JIR-R build.
+- **Link-time specializations (`mires-link/src/plan/enum_repr/`):** For internal non-host-escaping enums, `EnumReprPlan` may specialize eligible enums (e.g., `IntTag`, `NullNiche`, `SentinelNiche`, and 64-bit `Option<NonZero<u64|i64>>` null-niche pairs) in place before Phase A JIR-R build.
 - **Discriminants & switches:** Discriminant reads used solely by `SwitchInt` switch directly on the tag (`x` or `x.TAG`); all other reads compute the numeric discriminant. Contiguous range tests on string tags lower to `===` / `!==` chains.
 - **Enum ↔ integer transmutes:** Fieldless `#[repr(int)]` enums transmute as identity (re-masked if signedness differs), including to thin pointers (`mem::Alignment` → `NonNull::dangling()`) and `[AsciiChar]` → `str`. Fieldless enums without `#[repr(int)]` have no integer discriminant and produce a zombie if transmuted. Single-payload niche enums (`NonZero`, `Option<&T>`, `Option<char>`, `ControlFlow<bool>`, multi-variant wrapping niches across `i8`/`u8`..`i128`/`u128`) encode and decode their niche values matching rustc's layout.
 
 ### Aggregates Assembled in Place
 
-MIR (notably tuple/closure/async-closure clone shims) may initialize an aggregate field-by-field before any whole assignment. `jsc-link/src/lower/assembly.rs` promotes such locals to cells with `CellAlloc` at every restart point (entry, `StorageLive`, post-move), emitting `{}` / `[]` (`value::fresh_container`) only when an in-place write can precede a whole store (`fuse::fresh_cell_allocs`).
+MIR (notably tuple/closure/async-closure clone shims) may initialize an aggregate field-by-field before any whole assignment. `mires-link/src/lower/assembly.rs` promotes such locals to cells with `CellAlloc` at every restart point (entry, `StorageLive`, post-move), emitting `{}` / `[]` (`value::fresh_container`) only when an in-place write can precede a whole store (`fuse::fresh_cell_allocs`).
 
 ### Statics & Mutual Cycles
 
-A `static` emits as a module-level `let NAME = <literal>;` ordered in dependency post-order (`jsc-link/src/link/statics.rs`). Mutual cycles of object/array-literal statics initialize in two phases: declare empty `{}` / `[]` bindings first, then evaluate each literal and populate via `Object.assign`, preserving object identity (`ptr::eq`) and avoiding temporal-dead-zone `ReferenceError`s. Non-object/array cycles and `__proto__` keys in cycle literals are link errors.
+A `static` emits as a module-level `let NAME = <literal>;` ordered in dependency post-order (`mires-link/src/link/statics.rs`). Mutual cycles of object/array-literal statics initialize in two phases: declare empty `{}` / `[]` bindings first, then evaluate each literal and populate via `Object.assign`, preserving object identity (`ptr::eq`) and avoiding temporal-dead-zone `ReferenceError`s. Non-object/array cycles and `__proto__` keys in cycle literals are link errors.
 
 ### Names, Source Maps, Minification & Hoisted Constants
 
 - **Names (`backend/src/naming.rs`):** Internal items use `<sanitized_def_path>$h<16-hex-stable-hash>` (crate-independent across `core`/`alloc`); `#[no_mangle]`/`#[export_name]` keep exact names. Compiler-generated identifiers reserve the `$` prefix (`$t0`, `$s0`, `$r0`, `$v0`, `$hc_N`, `$fn_N`); item/local names never collide with `__rt`, `_$`, or JS builtins.
 - **Source maps (`js-source-map=on`, `mires-jsast/src/sourcemap.rs`):** Writes v3 `<out>.js.map` plus trailing `//# sourceMappingURL=<basename>.js.map` without changing JS semantics (`Stmt::Loc` markers are transparent to peepholes). Every line is mapped; compiler glue maps to `<rustc_codegen_js generated>` in `ignoreList`. Object section `S5` carries compressed `sourcesContent` independently of JIR bodies.
 - **Minification (`js-minify=on|locals`, `mires-jsast/src/minify.rs`):** Local renaming (`a`, `b`, ...; skipped in functions containing raw `js!{}` `Expr::Raw`) and whole-program item renaming (`$a`, `$b`, ...; preserving exports and imports) occupy disjoint namespaces by construction. Compact printing (`Style::Compact`) drops whitespace, uses `!0`/`!1`/`void 0`, canonically sorts uninitialized `let` groups, and preserves token-boundary spaces (`need_space`).
-- **Hoisted constants (`jsc-link/src/link/hoist_consts/`):** Repeated `#[track_caller]` locations (sharing `$fn_N` filename bindings), strings, immutable slice/array tables, and ES2018 `BigInt` constants are hoisted and deduplicated into `ItemKind::Const`. Dense numeric constant tables use compact runtime decoders (`hex_u8`, `hex_u8_tuples`, `hex_u64`, `av46_pairs`) and small immutable `[u8]`/`[u32]` slice pools (`$sp_b`/`$sp_i`) where smaller.
+- **Hoisted constants (`mires-link/src/link/hoist_consts/`):** Repeated `#[track_caller]` locations (sharing `$fn_N` filename bindings), strings, immutable slice/array tables, and ES2018 `BigInt` constants are hoisted and deduplicated into `ItemKind::Const`. Dense numeric constant tables use compact runtime decoders (`hex_u8`, `hex_u8_tuples`, `hex_u64`, `av46_pairs`) and small immutable `[u8]`/`[u32]` slice pools (`$sp_b`/`$sp_i`) where smaller.
 
 ---
 
@@ -127,7 +127,7 @@ A `static` emits as a module-level `let NAME = <literal>;` ordered in dependency
 
 A pointer is a **slot** `{ $b, $o }` (container + numeric index or string key, where `$o` counts **units of the pointee type**, never bytes), an aggregate object (for `&T`/`&mut T` of indirect aggregates), a fat pointer, a JS string, or a provenance-free address number. Every slot record is **immutable**: offsetting constructs a fresh record so `Copy` of a pointer stays an alias.
 
-All `$`-prefixed record property keys are defined in one canonical registry: `PtrProp` in `mires-jsast/src/ptr.rs` (verified 1:1 against `runtime/shim/*.js` by `jsc-runtime/src/runtime_shim.rs`).
+All `$`-prefixed record property keys are defined in one canonical registry: `PtrProp` in `mires-jsast/src/ptr.rs` (verified 1:1 against `runtime/shim/*.js` by `mires-runtime/src/runtime_shim.rs`).
 
 ### Forms
 
@@ -160,7 +160,7 @@ Heap-allocated unsized `Rc`/`Arc` blocks (`__rt.retype_rc`) store `[header, t0, 
 
 ### Casts & Aliasing Byte/Scalar Views
 
-`jsc-link/src/lower/js/ptr/{cast.rs, cast_aggregate.rs}` owns the full pointer-cast matrix (`PtrToPtr`, `FnPtrToPtr`, `ArrayToPointer`, `MutToConstPointer`, pointer transmutes):
+`mires-link/src/lower/js/ptr/{cast.rs, cast_aggregate.rs}` owns the full pointer-cast matrix (`PtrToPtr`, `FnPtrToPtr`, `ArrayToPointer`, `MutToConstPointer`, pointer transmutes):
 
 - **Same size & indirectness:** identity (including layout-identical `#[repr(packed)]` newtypes).
 - **ZST erasure (`*T` ↔ `*()`):** converts between raw slot and reference form, recording `$es` via `__rt.erase` so `addr` and `__rt.thin` recover original element stride.
@@ -206,7 +206,7 @@ Rust `&str` is represented as a **byte string**: a JS string whose UTF-16 code u
 - `str::len` is `.length`, byte reads are `.charCodeAt(...)`, and `is_char_boundary`, slicing, `strip_*`, `trim*`, `is_ascii`, `PartialOrd`, and closed read-only `as_bytes`/`as_ptr` clusters operate directly on the byte string without array encoding. Escaping byte views materialize via `__rt.bstr_bytes` / `__rt.bstr_bytes_const` / `__rt.bstr_of` (memoized per synchronous turn via `_bstr_memo`/`_bstr_src`, cleared via microtask and bounded at 4 MiB plus up to two `> 1 MiB` strings; identity across separate turns is not guaranteed).
 - **Mutable & raw `str` pointers** (`&mut str`, `*const str`, `*mut str`, `NonNull<str>`, `Unique<str>`, `Box<str>`) are live `{ $b, $o, $l }` UTF-8 byte slices aliasing their backing storage. Casting immutable `str` views to mutable targets passes through `__rt.detach_str_memo` so writes never corrupt memoized buffers.
 - **Native `String` (`{ s, cap }`):** Stores a byte string in `.s` and capacity in `.cap`, tracking exact UTF-8 byte `len` via `.s.length` in O(1).
-- **Selective `fat_str` provenance (`jsc-link/src/analysis/str_provenance/`):** When non-stdlib code observes `&str` pointer/offset provenance (`as_ptr() as usize`, `offset_from`, `ptr::eq` across subslices; overridable via `JSC_STR_PROVENANCE=auto|fat|off`), `jsc-link` promotes `&str` to `{ $b, $o, $l }` fat slices and converts at host boundaries via `__rt.bstr_utf8_bytes` / `__rt.fstr_out` (`StrHostMode::{Bytes, FatSlice}`).
+- **Selective `fat_str` provenance (`mires-link/src/analysis/str_provenance/`):** When non-stdlib code observes `&str` pointer/offset provenance (`as_ptr() as usize`, `offset_from`, `ptr::eq` across subslices; overridable via `JSC_STR_PROVENANCE=auto|fat|off`), `mires-link` promotes `&str` to `{ $b, $o, $l }` fat slices and converts at host boundaries via `__rt.bstr_utf8_bytes` / `__rt.fstr_out` (`StrHostMode::{Bytes, FatSlice}`).
 - Interprocedural `KnownAscii` provenance elides `__rt.bstr_out` at proven-ASCII host crossings. All other `str`-reaching host/export crossings convert via deduplicated `$bstr$out`/`$bstr$in` helpers (normalizing host lone surrogates to `U+FFFD` via `__rt.bstr_in`); reference/container crossings use schema-keyed `WeakMap`-cached `Proxy` views (`__rt.bstr_ref` / `__rt.bstr_ref_in`) preserving identity, cycles, live mutations, and Proxy invariants.
 - Link-time refusals at `str` host boundaries: untagged multi-field unions, bare raw pointers outside smart-pointer/buffer forms, raw coroutines in `js!{}`, `FatDyn` reaching `str`, or nesting depth > 64.
 
@@ -221,7 +221,7 @@ Rust `&str` is represented as a **byte string**: a JS string whose UTF-16 code u
   - **Uninitialized stack storage (`__rt.unscale_uninit`):** Aligned stack `[MaybeUninit<u8>; N]` scratch buffers (e.g., stable sort) track retype-once state in a separate `WeakMap` without acquiring allocator ownership.
   - **Same-type in-place collect (`patches/0014-same-type-in-place-collect.patch`):** `vec::IntoIter` reuses its allocation only when source and destination element types match; distinct element types collect into a fresh allocation.
   - **Freeing & resizing:** `dealloc` unregisters, releases synthetic address granules, and poisons the block (emptying the array and marking it freed); `realloc` resizes the same array in place (releasing small address granules if capacity outgrows them).
-- **Tier A typed managed heap & native containers:** When whole-program analysis (`jsc-link/src/analysis/heap/`) proves global `Box`/`Vec`/`RawVec` allocations have no raw byte-view or conflicting provenance hazards, allocations use zero-WeakMap typed-array/direct backing (`t_box_*`, `t_alloc_*`, `nv_*`, `nstr_*`, `NativeBox`).
+- **Tier A typed managed heap & native containers:** When whole-program analysis (`mires-link/src/analysis/heap/`) proves global `Box`/`Vec`/`RawVec` allocations have no raw byte-view or conflicting provenance hazards, allocations use zero-WeakMap typed-array/direct backing (`t_box_*`, `t_alloc_*`, `nv_*`, `nstr_*`, `NativeBox`).
 - **Allocator shim (`backend/src/alloc_support.rs`):** Synthesizes `__rust_alloc` / `alloc_zeroed` / `realloc` / `dealloc` / `alloc_error_handler` directly against `__rt` (`patches/0002-alloc-default-lib-allocator.patch` sets `#![default_lib_allocator]`). Not a DCE root, so non-allocating programs omit it.
 - **`#[panic_handler]` & sysroot patches:** `#![no_std]` panic handlers may read `PanicInfo::location()` but must not format `PanicInfo::message()`. `patches/0001..0014` replace formatted `core` panic paths with constant messages, select scalar forward `memchr`, and specialize `CharSearcher`/`Lines` without dragging `core::fmt` into small binaries.
 
@@ -241,8 +241,8 @@ Rust `&str` is represented as a **byte string**: a JS string whose UTF-16 code u
 The runtime shim is authored as ordered plain-JS modules under `runtime/shim/` (`00_core.js` through `12_table_decoders.js`) listed in `runtime/shim/manifest.json`:
 
 - `scripts/build-shim.mjs` deterministically concatenates those modules into `runtime/shim.js` (and `--check` enforces byte-for-byte equality).
-- `jsc-runtime/src/runtime_shim.rs` embeds `runtime/shim/*.js` directly via `define_shim_parts!` (`SHIM_PARTS` + `concat!(include_str!(...))`), and verifies byte-for-byte identity against `runtime/shim.js` and `runtime/shim/manifest.json`.
-- `jsc-runtime/src/runtime_emit/` tree-shakes the exact transitive `__rt` helper closure, prunes unreachable dead-feature tables (`ELIDABLE_TABLES` — `_bv`, `_live_addrs`, `_blocks`, `_pod_byte_views`, etc.), minifies locals/IIFEs, and emits Script (for VM unit tests), ESM, or inline-prelude forms from one source (`jsc-link --emit-runtime` exposes standalone shim emission).
+- `mires-runtime/src/runtime_shim.rs` embeds `runtime/shim/*.js` directly via `define_shim_parts!` (`SHIM_PARTS` + `concat!(include_str!(...))`), and verifies byte-for-byte identity against `runtime/shim.js` and `runtime/shim/manifest.json`.
+- `mires-runtime/src/runtime_emit/` tree-shakes the exact transitive `__rt` helper closure, prunes unreachable dead-feature tables (`ELIDABLE_TABLES` — `_bv`, `_live_addrs`, `_blocks`, `_pod_byte_views`, etc.), minifies locals/IIFEs, and emits Script (for VM unit tests), ESM, or inline-prelude forms from one source (`mires-link --emit-runtime` exposes standalone shim emission).
 
 ### ES Modules
 
@@ -258,13 +258,13 @@ Writes `<name>.js` (plus `.map`) per entry and a `<shared>.js` chunk when shared
 2. **Import-cycle safety:** Module-level value/static bindings cannot form cross-chunk initialization cycles (refused at link time; function declarations are hoisted and cycle-safe). Static cycles stay owned by a single chunk and cannot be split.
 3. **Specifiers & minification:** Cross-chunk imports use relative `./<chunk>.js` specifiers. Item minification runs once globally across all chunks so shared symbols match across boundaries. Zombies report the first chunk that reaches them.
 
-### Key `jsc-link` Optimization & Verification Invariants
+### Key `mires-link` Optimization & Verification Invariants
 
 - **Flat direct-call ABI (`js-jir-flat-abi`, default on):** Flattens eligible private direct-call parameters and narrow product returns (lane 0 returned directly, extra lanes via collision-safe `$rN` spill bindings), with transactional rollback on unsupported boundaries.
 - **Finished-AST SROA (`mires-jsast/src/sroa/`):** Forwards dominating non-reassigned local/fresh-field aliases and scalarizes non-escaping POD slots; declines on reassigned sources, shadowed names, or `Expr::Raw`.
 - **Slice-iterator cursor pass (`slice-iter`):** Matches `Enumerate<{Take,Skip}<SliceIter<u8>>>` via compiler diagnostic items (`patches/0013-iterator-diagnostic-items.patch`), verified by `SliceIteratorCursor` witnesses.
 - **Slot-view purity:** Effectful expressions returning a slot are materialized before deref/store/borrow to preserve Rust's single-evaluation rule.
-- **Effect-summary & differential corpus (`rcgjs-interp`):** Evaluates JIR-R callees in an explicit 128-frame interpreter stack with a single op budget, recording results/traps, ordered call/drop traces, final mutable pointees, and monotonic heap write history (so restored writes still falsify negative write claims).
+- **Effect-summary & differential corpus (`mires-interp`):** Evaluates JIR-R callees in an explicit 128-frame interpreter stack with a single op budget, recording results/traps, ordered call/drop traces, final mutable pointees, and monotonic heap write history (so restored writes still falsify negative write claims).
 
 ---
 
@@ -309,7 +309,7 @@ Shared by `mires-marker-abi/src/descriptor.rs`, `mires-macro`, and the compiler.
   - `from_slice` (`rcgjs.host.u8arrayfrombytes` → `__rt.u8array_from_bytes`), `len` (`u8arraylength` → `__rt.u8array_length`), and `copy_to_slice` / `to_vec` (`u8arrayintobytes` → `__rt.u8array_into_bytes`) transfer bulk bytes by copy, never aliasing.
   - Lengths are read through captured `%TypedArray%.prototype` internal-slot getters (immune to shadowed own `length` properties); detached views report length `0`.
   - `u8array_from_bytes` raises only registered compiler aborts (`HostOperation::may_throw == false`); mistyped `JsUint8Array` views in `len`/`into_bytes` throw `TypeError` (running destructors), and mismatched slice lengths panic/abort fail-closed.
-- **`#[js_export]` FFI marshaling (`jsc-link/src/lower/js/export_boundary/`):** Marshals structs, enums, sized global `Box<T>` (supporting recursive ADTs via deduplicated `$m_in_N`/`$m_out_N` helpers with no recursion depth cap), `Vec<T>`, `HashSet`/`BTreeSet` ↔ `Set<T>`, and `HashMap`/`BTreeMap` ↔ `Map`/`Object`.
+- **`#[js_export]` FFI marshaling (`mires-link/src/lower/js/export_boundary/`):** Marshals structs, enums, sized global `Box<T>` (supporting recursive ADTs via deduplicated `$m_in_N`/`$m_out_N` helpers with no recursion depth cap), `Vec<T>`, `HashSet`/`BTreeSet` ↔ `Set<T>`, and `HashMap`/`BTreeMap` ↔ `Map`/`Object`.
 
 ### Written JavaScript Expressions (`js!{}`)
 

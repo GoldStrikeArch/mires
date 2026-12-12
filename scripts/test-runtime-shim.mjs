@@ -1,5 +1,5 @@
-// Thin Node test helper delegating runtime shim extraction to `jsc-link --emit-runtime`
-// (`jsc-runtime::runtime_emit`), replacing the retired JS reimplementation (`minimal-shim.mjs`).
+// Thin Node test helper delegating runtime shim extraction to `mires-link --emit-runtime`
+// (`mires-runtime::runtime_emit`), replacing the retired JS reimplementation (`minimal-shim.mjs`).
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -11,14 +11,14 @@ const DEFAULT_SHIM_PATH = path.join(REPO_ROOT, "runtime", "shim.js");
 function resolveJscLink() {
   const candidates = [
     process.env.JSC_LINK_BIN,
-    path.join(REPO_ROOT, "target", "release", "jsc-link"),
-    path.join(REPO_ROOT, "target", "debug", "jsc-link"),
+    path.join(REPO_ROOT, "target", "release", "mires-link"),
+    path.join(REPO_ROOT, "target", "debug", "mires-link"),
   ].filter(Boolean);
   for (const bin of candidates) {
     if (existsSync(bin)) return bin;
   }
   throw new Error(
-    "test-runtime-shim.mjs: jsc-link binary not found; run `bash scripts/build.sh --locked` or `cargo build -p jsc-link`",
+    "test-runtime-shim.mjs: mires-link binary not found; run `bash scripts/build.sh --locked` or `cargo build -p mires-link`",
   );
 }
 
@@ -49,7 +49,7 @@ export function minimalShim(programs, _shimSource, options = {}) {
   });
   if (res.status !== 0) {
     throw new Error(
-      `jsc-link --emit-runtime failed (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`,
+      `mires-link --emit-runtime failed (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`,
     );
   }
   return JSON.parse(res.stdout);

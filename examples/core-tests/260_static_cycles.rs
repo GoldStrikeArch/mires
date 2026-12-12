@@ -5,7 +5,7 @@
 //! two nodes, a ring of three, a static that names itself — and no order of plain `let`s
 //! initializes those: the program used to throw a `ReferenceError` (temporal dead zone) before
 //! `rust_entry` ran. The link step now declares every member of such a cycle first and fills each
-//! one in afterwards (`jsc-link/src/link/statics.rs`).
+//! one in afterwards (`mires-link/src/link/statics.rs`).
 //!
 //! What is pinned: walks around every cycle; `ptr::eq` between a member reached through the cycle
 //! and the member named directly; statics outside a cycle that point into it (`INTO`, `CHAIN`);
@@ -49,7 +49,9 @@ static CHAIN: [&Node; 3] = [&A, &X, INTO];
 struct Leaf {
     tag: &'static str,
 }
-static LEAF: Leaf = Leaf { tag: "a-leaf-with-a-long-name-so-the-string-is-hoisted-out" };
+static LEAF: Leaf = Leaf {
+    tag: "a-leaf-with-a-long-name-so-the-string-is-hoisted-out",
+};
 struct Rich {
     id: u32,
     leaf: &'static Leaf,
@@ -62,7 +64,12 @@ static R1: Rich = Rich {
     label: "rich-one-with-a-long-label-so-it-is-hoisted",
     peer: &R2,
 };
-static R2: Rich = Rich { id: 6, leaf: &LEAF, label: "short", peer: &R1 };
+static R2: Rich = Rich {
+    id: 6,
+    leaf: &LEAF,
+    label: "short",
+    peer: &R1,
+};
 
 /// A static slice of references naming statics that name it back.
 static LIST: &[&Item] = &[&I1, &I2];
@@ -81,8 +88,16 @@ struct Ring {
 }
 static PEERS: [&Ring; 2] = [&R0, &RR];
 static FIRST: &Ring = &R0;
-static R0: Ring = Ring { id: 40, peers: &PEERS, first: &FIRST };
-static RR: Ring = Ring { id: 41, peers: &PEERS, first: &FIRST };
+static R0: Ring = Ring {
+    id: 40,
+    peers: &PEERS,
+    first: &FIRST,
+};
+static RR: Ring = Ring {
+    id: 41,
+    peers: &PEERS,
+    first: &FIRST,
+};
 
 struct Spoke {
     id: u32,
@@ -93,7 +108,10 @@ struct Hub {
     all: &'static [&'static Spoke],
 }
 const ALL: &[&Spoke] = &[&SP1, &SP2, &SP3];
-static HUB: Hub = Hub { id: 9, all: &[&SP1, &SP2, &SP3] };
+static HUB: Hub = Hub {
+    id: 9,
+    all: &[&SP1, &SP2, &SP3],
+};
 static SP1: Spoke = Spoke { id: 1, hub: &HUB };
 static SP2: Spoke = Spoke { id: 2, hub: &HUB };
 static SP3: Spoke = Spoke { id: 3, hub: &HUB };

@@ -41,7 +41,7 @@
 //! * an identifier directly after a `.` is a property, and properties are a different namespace —
 //!   the same structural argument `jsast::visit_idents` already relies on.
 //!
-//! The scanner is [`rcgjs_object::jslex::Lexer`], which handles the full ES2018+ lexical grammar —
+//! The scanner is [`mires_object::jslex::Lexer`], which handles the full ES2018+ lexical grammar —
 //! single- and double-quoted strings, template literals (descending into `${...}` expressions),
 //! line and block comments, regular expression literals, and numeric/BigInt literals — so verbatim
 //! JavaScript in `js!{}` blocks is lexed with the same accuracy as printer output.
@@ -75,9 +75,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::item::{ItemMap, LinkItem};
-use rcgjs_object::jslex;
-use rcgjs_object::opts::{EcmaTarget, MinifyMode};
+use mires_object::item::{ItemMap, LinkItem};
+use mires_object::jslex;
+use mires_object::opts::{EcmaTarget, MinifyMode};
 
 use crate::jsast::{self, AssignTarget, CompoundOp, Expr, Stmt};
 
@@ -126,7 +126,7 @@ const GLOBALS: &[&str] = &[
 /// is the DOM runtime's ABI and not this backend's business.
 const IMPORT_PREFIX: &str = "_$";
 
-/// The prefix `jsc-link`'s minified inline runtime prelude claims for its module-scope helpers
+/// The prefix `mires-link`'s minified inline runtime prelude claims for its module-scope helpers
 /// (`$_a`, `$_b`, ...). Reserving it keeps large programs (>4,000 minified items) from colliding
 /// with inline runtime declarations prepended after item minification.
 const RUNTIME_INLINE_PREFIX: &str = "$_";
@@ -2866,16 +2866,16 @@ mod tests {
     #[test]
     fn item_names_skip_link_generated_dollar_locals() {
         let item = |name: &str, js: &str| LinkItem {
-            name: rcgjs_object::item::JsName::new(name.to_owned()),
-            kind: rcgjs_object::item::ItemKind::Fn,
+            name: mires_object::item::JsName::new(name.to_owned()),
+            kind: mires_object::item::ItemKind::Fn,
             js: js.to_owned(),
             refs: BTreeSet::new(),
             zombies: Vec::new(),
-            linkage: rcgjs_object::item::Linkage::internal(),
+            linkage: mires_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
             synthesized: None,
-            map: rcgjs_object::item::ItemMap::default(),
+            map: mires_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
@@ -2953,16 +2953,16 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
         // Renaming the item would rewrite the field with it, and every read would answer
         // `undefined` — so the item keeps its name and only the other one shortens.
         let item = |name: &str, js: &str| LinkItem {
-            name: rcgjs_object::item::JsName::new(name.to_owned()),
-            kind: rcgjs_object::item::ItemKind::Fn,
+            name: mires_object::item::JsName::new(name.to_owned()),
+            kind: mires_object::item::ItemKind::Fn,
             js: js.to_owned(),
             refs: BTreeSet::new(),
             zombies: Vec::new(),
-            linkage: rcgjs_object::item::Linkage::internal(),
+            linkage: mires_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
             synthesized: None,
-            map: rcgjs_object::item::ItemMap::default(),
+            map: mires_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
@@ -2993,16 +2993,16 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
     #[test]
     fn one_map_spells_a_shared_name_the_same_way_in_every_file() {
         let item = |name: &str, js: &str| LinkItem {
-            name: rcgjs_object::item::JsName::new(name.to_owned()),
-            kind: rcgjs_object::item::ItemKind::Fn,
+            name: mires_object::item::JsName::new(name.to_owned()),
+            kind: mires_object::item::ItemKind::Fn,
             js: js.to_owned(),
             refs: BTreeSet::new(),
             zombies: Vec::new(),
-            linkage: rcgjs_object::item::Linkage::internal(),
+            linkage: mires_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
             synthesized: None,
-            map: rcgjs_object::item::ItemMap::default(),
+            map: mires_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
@@ -3056,16 +3056,16 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
     #[test]
     fn a_variant_tag_string_is_never_renamed() {
         let item = |name: &str, js: &str| LinkItem {
-            name: rcgjs_object::item::JsName::new(name.to_owned()),
-            kind: rcgjs_object::item::ItemKind::Fn,
+            name: mires_object::item::JsName::new(name.to_owned()),
+            kind: mires_object::item::ItemKind::Fn,
             js: js.to_owned(),
             refs: BTreeSet::new(),
             zombies: Vec::new(),
-            linkage: rcgjs_object::item::Linkage::internal(),
+            linkage: mires_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
             synthesized: None,
-            map: rcgjs_object::item::ItemMap::default(),
+            map: mires_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
@@ -3143,7 +3143,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             sources: vec!["source.rs".to_owned()],
             names: vec!["crate::long".to_owned()],
             segments: vec![
-                rcgjs_object::item::MapSegment {
+                mires_object::item::MapSegment {
                     line: 0,
                     col: second_start,
                     source: 0,
@@ -3151,7 +3151,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                     src_col: 0,
                     name: Some(0),
                 },
-                rcgjs_object::item::MapSegment {
+                mires_object::item::MapSegment {
                     line: 0,
                     col: second_end,
                     source: 0,
@@ -3640,22 +3640,22 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
         }
 
         let mk_item = |name: &str, js: &str, fixed: bool| LinkItem {
-            name: rcgjs_object::item::JsName::new(name.to_owned()),
-            kind: rcgjs_object::item::ItemKind::Fn,
+            name: mires_object::item::JsName::new(name.to_owned()),
+            kind: mires_object::item::ItemKind::Fn,
             js: js.to_owned(),
             refs: BTreeSet::new(),
             zombies: Vec::new(),
             linkage: if fixed {
-                rcgjs_object::item::Linkage::exported(rcgjs_object::item::JsName::new(
+                mires_object::item::Linkage::exported(mires_object::item::JsName::new(
                     name.to_owned(),
                 ))
             } else {
-                rcgjs_object::item::Linkage::internal()
+                mires_object::item::Linkage::internal()
             },
             debug_path: String::new(),
             crate_name: "test".to_owned(),
             synthesized: None,
-            map: rcgjs_object::item::ItemMap::default(),
+            map: mires_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
@@ -3740,7 +3740,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
         let col_alpha = line2.find("alpha$h0").unwrap() as u32;
         let col_beta = line2.find("beta$h1").unwrap() as u32;
         let col_prop = line2.find("obj.alpha$h0").unwrap() as u32;
-        let seg = |line, col| rcgjs_object::item::MapSegment {
+        let seg = |line, col| mires_object::item::MapSegment {
             line,
             col,
             source: 0,

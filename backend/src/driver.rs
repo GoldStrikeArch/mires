@@ -2,7 +2,7 @@
 //! files.
 //!
 //! Modeled on cg_clif's `src/driver/aot.rs`. Each CGU is encoded into a pure binary object file
-//! (`rcgjs_object::object`) that `jsc-link` reads directly or out of `.rlib` archives.
+//! (`mires_object::object`) that `mires-link` reads directly or out of `.rlib` archives.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -151,10 +151,10 @@ fn collect_jir_outcome<'tcx>(
     cx: &CguCx<'tcx>,
     name: &JsName,
     def_id: rustc_hir::def_id::DefId,
-    encoded: Result<crate::jir::encode::EncodedJir, rcgjs_object::jir::decline::EncodeDecline>,
+    encoded: Result<crate::jir::encode::EncodedJir, mires_object::jir::decline::EncodeDecline>,
     on_decline: impl FnOnce(
-        &rcgjs_object::jir::decline::EncodeDecline,
-    ) -> (Option<rcgjs_object::jir::semantic::ItemId>, String),
+        &mires_object::jir::decline::EncodeDecline,
+    ) -> (Option<mires_object::jir::semantic::ItemId>, String),
 ) -> (JsItemPayload, BTreeSet<JsName>, Vec<Zombie>) {
     match encoded {
         Ok(encoded) => {
@@ -213,7 +213,7 @@ fn codegen_jir_fn<'tcx>(
             let message = if requires_cleanup_lowering(cx, instance) {
                 format!(
                     "{} (encoding: {decline})",
-                    rcgjs_object::item::CLEANUP_LOWERING_REQUIRED
+                    mires_object::item::CLEANUP_LOWERING_REQUIRED
                 )
             } else {
                 format!("JIR encoding declined: {decline}")

@@ -142,7 +142,7 @@ fi
 # The consumer half of the compiler. The dylib finds it as its own sibling, which
 # is where scripts/build.sh puts it; exporting the path says so outright, so a
 # stale or relocated build tree fails here with a name rather than inside rustc.
-: "${JSC_LINK_BIN:=$root/target/release/jsc-link}"
+: "${JSC_LINK_BIN:=$root/target/release/mires-link}"
 export JSC_LINK_BIN
 
 if [ ! -f "$JSC_LINK_BIN" ]; then

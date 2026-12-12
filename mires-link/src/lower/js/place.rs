@@ -1,0 +1,3091 @@
+//! Places: the JavaScript that reads and writes the storage named by a [`Root`] and a [`Proj`]
+//! path.
+//!
+//! `Deref` picks the pointer form from the type table, `Field` asks `TypeTable::field`,
+//! `Index`/`ConstantIndex`/`Subslice` spell element and window reads, and `Downcast` is a no-op;
+//! the walk produces a `JsPlace`, builds references and raw pointers by running backwards
+//! (`borrow_view`/`raw_view`), and applies the write-through rules.
+
+use crate::jir::decline::OpClass;
+use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
+use mires_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
+use mires_runtime::rt_helper::ShimHelper;
+
+use super::ptr::cast_aggregate::FieldRawViewMode;
+use super::ptr::WindowSlotExpr;
+use super::value::{self, field_expr, is_slot, is_slot_pointee};
+use super::{decline, shim_call, JsCx, Res};
+
+/// Element access mode for a [`JsPlace::Slot`] dereference.
+///
+/// Replaces the `(indirect: bool, byte_access: SlotByteAccess)` product so the illegal
+/// `(indirect: true, byte_access: Unsigned | Signed)` state is unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotAccess {
+    /// Regular direct scalar element access (`pointer.$b[pointer.$o]`).
+    DirectScalar,
+    /// Aliasing 1-byte read/write (`__rt.read_byte(p[, true])` / `__rt.write_byte(p, v)`).
+    DirectByte { signed: bool },
+    /// Indirect aggregate element stored at `pointer.$b[pointer.$o]` (writes go through
+    /// `write_indirect`).
+    IndirectAggregate,
+}
+
+/// How a `str` place was reached by dereferencing its pointer or projecting a custom DST tail.
+///
+/// Eliminates the invalid `(fat: false, from_mut: true)` combination: an immutable `&str` is a
+/// JavaScript string (`Thin`), while `&mut str` / `*mut str` / `*const str` / `NonNull<str>` /
+/// `Unique<str>` / `Box<str>` / DST `str` tails (`Fat`) are live `{ $b, $o, $l }` UTF-8 byte
+/// slices.
+#[derive(Clone, Debug)]
+pub enum StrPlace {
+    /// Immutable thin `&str` (JS string) with its pointer/reference identity expression.
+    Thin { identity: Expr },
+    /// Live fat `{ $b, $o, $l }` `str` buffer dereferenced from `*const str` (`mutable: false`,
+    /// must detach memoized byte views before mutating) or `&mut str` / `*mut str` / DST `str`
+    /// tail (`mutable: true`).
+    Fat {
+        mutable: bool,
+        identity: Option<Expr>,
+    },
+}
+
+/// Field-projection metadata carried on [`PlaceMeta::Field`].
+#[derive(Clone, Debug)]
+pub struct FieldPlaceMeta {
+    /// Whether the final projection landed on a `heap.smi_u32_fields` struct field stored as
+    /// signed `Int32`.
+    pub smi_u32: bool,
+    /// Whether the last storage-selecting step was a non-transparent `Proj::Field` (as opposed to
+    /// an array/slice element or union aggregate step) so `&raw const s.agg` emits an owned field
+    /// slot `{ $b, $o, $f: 1 }` when `walk.ty` is indirect.
+    pub owned_slot: bool,
+    /// When the last non-transparent step projected a non-ZST, non-zero-offset field out of a
+    /// slot-pointed container (`&raw const (*ptr).data`), records `(parent_slot, key, offset)` so
+    /// [`JsCx::raw_view`] emits `__rt.field_ptr` and keeps the container recoverable across
+    /// `byte_sub(offset)` (`Arc::from_raw`, `Rc::from_raw`, `container_of`).
+    pub parent_slot: Option<(Expr, FieldKey, u64)>,
+}
+
+/// Exhaustive algebraic metadata describing how a walked place was reached.
+///
+/// Replaces the 6-field `(identity, object, str_kind, smi_u32, field_slot, field_parent_slot)`
+/// matrix so mutually exclusive states (e.g. `ObjectValue` + `FatIdentity`, `Str` + `Field`,
+/// `FatIdentity` + `Field`) are unrepresentable at compile time.
+#[derive(Clone, Debug, Default)]
+pub enum PlaceMeta {
+    /// Ordinary storage place (array/slice element, local cell, slot scalar, unit, SoA non-smi).
+    #[default]
+    Plain,
+    /// Aggregate held as an object *value* rather than as storage: the pointee of a reference to
+    /// an aggregate, or an SSA value root of one, before any step reaches into storage. Its raw
+    /// pointer is the object's `__rt.box` ([`JsCx::raw_view`]), never the slot of that expression.
+    ObjectValue,
+    /// Pointee of a non-`str` fat pointer (`dyn Trait`, `[T]`, or custom DST struct): carries the
+    /// pointer identity expression that `&*p` / `&raw *p` returns.
+    FatIdentity(Expr),
+    /// Dereferenced `str` place or custom DST `str` tail.
+    Str(StrPlace),
+    /// Non-object-slot `heap.smi_u32_fields` field (e.g. an SoA `u32` column).
+    SmiU32Field,
+    /// Place reached by a non-transparent `Proj::Field` step.
+    Field(FieldPlaceMeta),
+}
+
+impl PlaceMeta {
+    /// Returns `true` when this place is held as an aggregate value (`PlaceMeta::ObjectValue`).
+    #[must_use]
+    pub const fn is_object_value(&self) -> bool {
+        matches!(self, Self::ObjectValue)
+    }
+
+    /// Returns `true` when the final projection landed on a `heap.smi_u32_fields` `u32` field.
+    #[must_use]
+    pub const fn is_smi_u32(&self) -> bool {
+        matches!(
+            self,
+            Self::SmiU32Field | Self::Field(FieldPlaceMeta { smi_u32: true, .. })
+        )
+    }
+}
+
+/// Metadata carried from a `Proj::Deref` across transparent `Proj::Field` and `Proj::Downcast`
+/// steps to the projection that consumes it. Keeping all carried variants in one enum ensures
+/// transparent and downcast steps restore every piece of metadata atomically.
+enum DerefCarry {
+    None,
+    UnsizedTail { meta: Expr, raw: Option<Expr> },
+    RawByteSlice { signed: bool },
+}
+
+/// A place, lowered to the JavaScript that reads and writes it (`place.rs::JsPlace`).
+#[derive(Clone, Debug)]
+pub enum JsPlace {
+    /// A JS assignment target: a local, a property, an element, or the `p.buf[p.off]` a pointer
+    /// names.
+    Var(Expr),
+    /// The pointee of a reference to an aggregate: reading is the value itself, writing overwrites
+    /// in place.
+    Deref(Expr),
+    /// The pointee of a slot pointer (`{ buf, off }`, optionally carrying `.sc`/`.w`/`.es` or a
+    /// null/dangling address). Kept as the pointer expression until a read, write, or non-transparent
+    /// projection actually dereferences it, so `&*p` / `&raw *p` / `addr_of!((*p).0)` return `p`
+    /// intact without allocating a temp or stripping metadata, while actual reads/writes hoist
+    /// non-duplicable `pointer` expressions once via `reread`.
+    Slot { pointer: Expr, access: SlotAccess },
+    /// One byte element indexed out of a raw `*const [u8]` / `*mut [u8]` / `*const [i8]` /
+    /// `*mut [i8]` slice when whole-program analysis sees potential wide-to-byte aliasing.
+    ByteAt { buf: Expr, off: Expr, signed: bool },
+    /// An element (or nested flattened sub-aggregate at `sub_path`) of a Structure-of-Arrays
+    /// (SoA) `Vec<T>` / `&[T]` / `&T`: `buf` is the `{ f0: TA0, f1: TA1, ... }` columns object
+    /// and `off` is the element index.
+    SoaElem {
+        buf: Expr,
+        off: Expr,
+        elem_ty: TypeId,
+        sub_path: Vec<u32>,
+    },
+    /// A `bool` field stored as `0`/`1` inside an SoA `Uint8Array` column.
+    SoaBool { buf: Expr, col: String, off: Expr },
+    /// The `N` elements a pointer to `[E; N]` or a `PodFlat` aggregate names, reached through
+    /// `__rt.read_array` (or inlined by [`JsCx::try_inline_read_array`]) and `__rt.write_array`.
+    Array {
+        pointer: Expr,
+        element: TypeId,
+        length: u64,
+        pod_flat: Option<crate::plan::pod_flat::PodFlatElem>,
+    },
+    /// A byte-slice sub-aggregate (nested `PodFlat` struct/tuple or `[u8; M]`/`[i8; M]` field)
+    /// projected inside a `PodFlat` flat byte buffer, collapsing chained `Proj::Field` /
+    /// `Proj::Index` / `Proj::ConstantIndex` / `Proj::Subslice` offsets with zero intermediate
+    /// allocations.
+    FlatSub {
+        buf: Expr,
+        off: Expr,
+        width: u64,
+        ty: TypeId,
+    },
+    /// One `u64` / `i64` element indexed out of a whole-program `FlatI64ArrayPlan`
+    /// interleaved `Int32Array(2 * N)` buffer (`[lo0, hi0, lo1, hi1, ...]`), used whenever
+    /// an element read/write falls outside `i64_pair`.
+    FlatI64Elem {
+        buf: Expr,
+        index: Expr,
+        signed: bool,
+    },
+    /// A place with no storage (`place.rs::JsPlace::Unit`): a zero-sized element of an array or
+    /// slice, or anything projected out of a zero-sized array. Reading it is `undefined` and a
+    /// write to it stores nothing. The expression is the pointer every reference or raw pointer to
+    /// it is: the data pointer of the slice (its `buf`), or the reference form of the array.
+    Unit(Expr),
+}
+
+/// The result of walking a place.
+pub struct Walk {
+    pub place: JsPlace,
+    pub ty: TypeId,
+    /// Algebraic origin/representation metadata for this walked place.
+    pub meta: PlaceMeta,
+}
+
+impl Walk {
+    /// Returns `true` when the final projection landed on a `heap.smi_u32_fields` `u32` field.
+    #[must_use]
+    pub const fn is_smi_u32(&self) -> bool {
+        self.meta.is_smi_u32()
+    }
+}
+
+/// Mutable walk cursor threaded across projection steps in [`JsCx::walk_place`].
+struct WalkState {
+    current: JsPlace,
+    ty: TypeId,
+    variant: Option<u32>,
+    carry: DerefCarry,
+    meta: PlaceMeta,
+}
+
+impl<'a> JsCx<'a> {
+    /// The place a root names, before any projection: an SSA value's storage or a cell.
+    pub fn root_place(&mut self, root: &Root) -> Res<(JsPlace, TypeId)> {
+        match root {
+            Root::Value(v) => {
+                let expr = self.expr_of(*v)?;
+                Ok((JsPlace::Var(expr), self.ty_of(*v)?))
+            }
+            Root::Cell(cell) => Ok((JsPlace::Var(self.cell_expr(*cell)?), self.cell_ty(*cell)?)),
+        }
+    }
+
+    /// Whether `v` is an inlined `BorrowView`/`RawView` whose place walk lands inside an SoA
+    /// element (`JsPlace::SoaElem`). Used to unfold chained `&mut vec[i].sub` -> `&mut s.field`
+    /// views in `walk_place` without materializing a forbidden sub-aggregate reference.
+    fn is_inline_soa_view(&self, mut v: ValueId) -> bool {
+        if self.soa.is_none_or(crate::plan::soa_vec::SoaPlan::is_empty) {
+            return false;
+        }
+        for _ in 0..8 {
+            if !self.is_inline(v) {
+                return false;
+            }
+            let Some(Op {
+                kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+                ..
+            }) = self.def_of(v)
+            else {
+                return false;
+            };
+            if let Root::Value(inner_v) = root {
+                if self.state.has_soa_elem_or_sub(*inner_v) {
+                    return true;
+                }
+            }
+            if let Some(mut cur_ty) = self.func.root_ty(*root) {
+                for step in path {
+                    let peeled = self.table.peeled(cur_ty);
+                    match step {
+                        Proj::Deref => {
+                            if let Some(pointee) = value::pointee_of(self.table, cur_ty) {
+                                if self.soa_layout(pointee).is_some() {
+                                    return true;
+                                }
+                                cur_ty = pointee;
+                            } else {
+                                break;
+                            }
+                        }
+                        Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                            if let Some(
+                                TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. },
+                            ) = self.table.get(peeled).map(|d| &d.kind)
+                            {
+                                if self.soa_layout(*elem).is_some() {
+                                    return true;
+                                }
+                                cur_ty = *elem;
+                            } else {
+                                break;
+                            }
+                        }
+                        Proj::Field { ty, .. } => {
+                            if self.soa_layout(*ty).is_some() {
+                                return true;
+                            }
+                            cur_ty = *ty;
+                        }
+                        Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                    }
+                }
+            }
+            match (root, path.first()) {
+                (Root::Value(inner_v), Some(Proj::Deref)) => v = *inner_v,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The place walk (`place.rs::walk_place`).
+    pub fn walk_place(&mut self, root: &Root, path: &[Proj]) -> Res<Walk> {
+        // `js-str=bytes`: one byte of a byte view held as its string (or `{ buf, off, len }`
+        // byte-string subslice) is that string's code unit.
+        if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
+            return Ok(walk);
+        }
+        let (current, ty, meta, start_step) = match (root, path.first()) {
+            (Root::Value(v), Some(Proj::Deref)) if self.state.has_soa_elem_or_sub(*v) => {
+                let pointee = value::pointee_of(self.table, self.ty_of(*v)?)
+                    .ok_or_else(|| decline(OpClass::Place, "SoA view without pointee"))?;
+                let place = match self.state.soa_binding(*v).cloned() {
+                    Some(super::SoaBinding::SubField(r)) => JsPlace::SoaElem {
+                        buf: r.buf,
+                        off: r.off,
+                        elem_ty: r.elem_ty,
+                        sub_path: r.sub_path,
+                    },
+                    Some(super::SoaBinding::Elem(r)) => JsPlace::SoaElem {
+                        buf: r.buf,
+                        off: r.off,
+                        elem_ty: pointee,
+                        sub_path: Vec::new(),
+                    },
+                    _ => unreachable!("checked has_soa_elem_or_sub"),
+                };
+                (place, pointee, PlaceMeta::Plain, 1usize)
+            }
+            (Root::Value(v), Some(Proj::Deref)) if self.is_inline_soa_view(*v) => {
+                let Some(Op {
+                    kind:
+                        OpKind::BorrowView {
+                            root: inner_root,
+                            path: inner_path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: inner_root,
+                            path: inner_path,
+                            ..
+                        },
+                    ..
+                }) = self.def_of(*v)
+                else {
+                    unreachable!("checked by is_inline_soa_view")
+                };
+                let inner = self.walk_place(inner_root, inner_path)?;
+                let meta = if inner.meta.is_object_value() {
+                    PlaceMeta::ObjectValue
+                } else {
+                    PlaceMeta::Plain
+                };
+                (inner.place, inner.ty, meta, 1usize)
+            }
+            (Root::Value(v), Some(_))
+                if !self.byte_views.raw_byte_derefs()
+                    && self.is_inline(*v)
+                    && self.is_pod_flat_alias_field(*v) =>
+            {
+                if let Some((root_base, total_off, width, sub_ty)) =
+                    self.peel_inline_pod_flat_sub_value(*v)
+                {
+                    let buf = self.expr_of(root_base)?;
+                    (
+                        JsPlace::FlatSub {
+                            buf,
+                            off: jsast::num(total_off as f64),
+                            width,
+                            ty: sub_ty,
+                        },
+                        sub_ty,
+                        PlaceMeta::Plain,
+                        0usize,
+                    )
+                } else {
+                    let (current, ty) = self.root_place(root)?;
+                    let meta = if matches!(root, Root::Value(_)) && is_object(self.table, ty) {
+                        PlaceMeta::ObjectValue
+                    } else {
+                        PlaceMeta::Plain
+                    };
+                    (current, ty, meta, 0usize)
+                }
+            }
+            _ => {
+                let (current, ty) = self.root_place(root)?;
+                // An SSA value has no storage of its own: an aggregate one is held as the object.
+                let meta = if matches!(root, Root::Value(_)) && is_object(self.table, ty) {
+                    PlaceMeta::ObjectValue
+                } else {
+                    PlaceMeta::Plain
+                };
+                (current, ty, meta, 0usize)
+            }
+        };
+        let mut state = WalkState {
+            current,
+            ty,
+            variant: None,
+            carry: DerefCarry::None,
+            meta,
+        };
+
+        for (step, proj) in path.iter().enumerate().skip(start_step) {
+            let prev_meta = std::mem::take(&mut state.meta);
+            let carried = std::mem::replace(&mut state.carry, DerefCarry::None);
+
+            match proj {
+                Proj::Deref => self.step_deref(root, step, &mut state)?,
+                Proj::Field {
+                    field,
+                    ty: field_ty,
+                } => self.step_field(
+                    *field,
+                    *field_ty,
+                    carried,
+                    prev_meta,
+                    step + 1 < path.len(),
+                    &mut state,
+                )?,
+                Proj::Index(index) => self.step_index(root, step, *index, carried, &mut state)?,
+                Proj::ConstantIndex {
+                    offset: idx_offset,
+                    from_end,
+                    ..
+                } => self.step_constant_index(
+                    root,
+                    step,
+                    *idx_offset,
+                    *from_end,
+                    carried,
+                    &mut state,
+                )?,
+                Proj::Subslice { from, to, from_end } => {
+                    self.step_subslice(*from, *to, *from_end, &mut state)?;
+                }
+                Proj::Downcast { variant: index } => {
+                    Self::step_downcast(*index, carried, prev_meta, &mut state);
+                }
+            }
+        }
+        Ok(Walk {
+            place: state.current,
+            ty: state.ty,
+            meta: state.meta,
+        })
+    }
+
+    /// Fast path for indexing a `js-str=bytes` byte view (`FullSlice`, `VarSlice`, or array
+    /// `ThinPtr`) directly via `base.charCodeAt(total)`.
+    fn try_walk_byte_view_place(&mut self, root: &Root, path: &[Proj]) -> Res<Option<Walk>> {
+        let (
+            Root::Value(view),
+            [Proj::Deref, step @ (Proj::Index(_) | Proj::ConstantIndex { .. })],
+        ) = (root, path)
+        else {
+            return Ok(None);
+        };
+        let Some(bv) = self.byte_view(*view) else {
+            return Ok(None);
+        };
+        let table = self.table;
+        let (base, off, index) = match bv {
+            super::ByteView::FullSlice { .. } => {
+                let string = self.expr_of(*view)?;
+                let index = match step {
+                    Proj::Index(index) => self.expr_of(*index)?,
+                    Proj::ConstantIndex {
+                        offset,
+                        from_end: false,
+                        ..
+                    } => jsast::num(*offset as f64),
+                    Proj::ConstantIndex { offset, .. } => jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(string.clone(), "length"),
+                        jsast::num(*offset as f64),
+                    ),
+                    _ => unreachable!("matched above"),
+                };
+                (string, None, index)
+            }
+            super::ByteView::VarSlice { .. } => {
+                let base = self.byte_view_base_expr(bv, *view)?;
+                let off = self.byte_view_off_expr(*view)?;
+                let index = match step {
+                    Proj::Index(index) => self.expr_of(*index)?,
+                    Proj::ConstantIndex {
+                        offset,
+                        from_end: false,
+                        ..
+                    } => jsast::num(*offset as f64),
+                    Proj::ConstantIndex { offset, .. } => {
+                        let len = self.byte_view_len_expr(*view)?;
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Sub, len, jsast::num(*offset as f64)),
+                            jsast::num(0),
+                        )
+                    }
+                    _ => unreachable!("matched above"),
+                };
+                (base, Some(off), index)
+            }
+            super::ByteView::ThinPtr { .. } => {
+                let Some(arr_len) = super::byte_view_analysis::is_immutable_byte_array_ptr(
+                    table,
+                    self.ty_of(*view)?,
+                ) else {
+                    return Ok(None);
+                };
+                let base = self.byte_view_base_expr(bv, *view)?;
+                let off = self.byte_view_off_expr(*view)?;
+                let index = match step {
+                    Proj::Index(index) => self.expr_of(*index)?,
+                    Proj::ConstantIndex {
+                        offset,
+                        from_end: false,
+                        ..
+                    } => jsast::num(*offset as f64),
+                    Proj::ConstantIndex { offset, .. } => {
+                        jsast::num(arr_len.saturating_sub(*offset) as f64)
+                    }
+                    _ => unreachable!("matched above"),
+                };
+                (base, Some(off), index)
+            }
+        };
+        let total = match off {
+            None => index,
+            Some(Expr::Num(0.0)) => index,
+            Some(off) if matches!(index, Expr::Num(n) if n == 0.0) => off,
+            Some(off) => jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Add, off, index),
+                jsast::num(0),
+            ),
+        };
+        let pointee = value::pointee_of(table, self.ty_of(*view)?)
+            .ok_or_else(|| decline(OpClass::Place, "a byte view that is not a pointer"))?;
+        let element = self.element_ty(pointee)?;
+        Ok(Some(Walk {
+            place: JsPlace::Var(jsast::method_call(base, "charCodeAt", vec![total])),
+            ty: element,
+            meta: PlaceMeta::Plain,
+        }))
+    }
+
+    fn step_deref(&mut self, root: &Root, step: usize, state: &mut WalkState) -> Res<()> {
+        let table = self.table;
+        let Some(pointee) = value::pointee_of(table, state.ty) else {
+            return Err(decline(
+                OpClass::Place,
+                format!(
+                    "deref of non-pointer {:?} at projection {step} from {root:?}",
+                    state.ty
+                ),
+            ));
+        };
+        // Nothing inside a place with no storage has storage either, and a pointer read out of no
+        // storage is `undefined`.
+        if matches!(state.current, JsPlace::Unit(_)) {
+            state.current = JsPlace::Unit(jsast::undefined());
+            state.ty = pointee;
+            state.variant = None;
+            return Ok(());
+        }
+        if self.soa_layout(pointee).is_some() {
+            let cached = (step == 0)
+                .then(|| match root {
+                    Root::Value(v) => self
+                        .state
+                        .soa_ref(*v)
+                        .map(|r| (r.buf.clone(), r.off.clone())),
+                    Root::Cell(_) => None,
+                })
+                .flatten();
+            let (buf, off) = match cached {
+                Some(pair) => pair,
+                None => {
+                    let value = self.read_place(&state.current);
+                    self.soa_unpack_slot_expr_for_place(value)
+                }
+            };
+            state.current = JsPlace::SoaElem {
+                buf,
+                off,
+                elem_ty: pointee,
+                sub_path: Vec::new(),
+            };
+            state.meta = PlaceMeta::Plain;
+            state.ty = pointee;
+            state.variant = None;
+            return Ok(());
+        }
+        let value = self.read_place(&state.current);
+        let shape = table.peeled(pointee);
+        state.current = match value::kind(table, shape) {
+            Some(TypeKind::Dynamic { .. }) => {
+                state.meta = PlaceMeta::FatIdentity(value.clone());
+                JsPlace::Deref(jsast::member(value, PTR))
+            }
+            Some(TypeKind::Slice(element)) => {
+                if self.byte_views.raw_byte_derefs() && value::is_raw(table, state.ty) {
+                    if let Some(TypeKind::Integer {
+                        width: mires_object::jir::types::IntWidth::W8,
+                        signed,
+                    }) = value::kind(table, *element)
+                    {
+                        state.carry = DerefCarry::RawByteSlice { signed: *signed };
+                    }
+                }
+                state.meta = PlaceMeta::FatIdentity(value.clone());
+                JsPlace::Deref(value)
+            }
+            Some(TypeKind::Str) => {
+                state.meta = PlaceMeta::Str(if value::is_mutable_ptr(table, state.ty) {
+                    StrPlace::Fat {
+                        mutable: true,
+                        identity: Some(value.clone()),
+                    }
+                } else if self.is_fat_str_ptr(state.ty) {
+                    StrPlace::Fat {
+                        mutable: false,
+                        identity: Some(value.clone()),
+                    }
+                } else {
+                    StrPlace::Thin {
+                        identity: value.clone(),
+                    }
+                });
+                JsPlace::Deref(value)
+            }
+            _ if table.unsized_tail(shape).is_some() => {
+                let is_raw_tail = value::is_raw(table, state.ty);
+                let (raw, value) = if is_raw_tail {
+                    (Some(value.clone()), self.raw_to_ref(pointee, value))
+                } else {
+                    (None, value)
+                };
+                state.meta = PlaceMeta::FatIdentity(value.clone());
+                state.carry = DerefCarry::UnsizedTail {
+                    meta: jsast::member(value.clone(), META),
+                    raw,
+                };
+                JsPlace::Deref(jsast::member(value, PTR))
+            }
+            _ if is_slot(table, state.ty) && self.flat_i64_array_info(shape).is_some() => {
+                return Err(decline(
+                    OpClass::Place,
+                    "slot pointer dereference of committed FlatI64Array",
+                ));
+            }
+            _ if is_slot(table, state.ty) && self.flat_array_shape(shape).is_some() => {
+                let (element, length) = self.flat_array_shape(shape).expect("checked");
+                let pod_flat = self.pod_flat_layout(shape).map(|l| l.elem);
+                JsPlace::Array {
+                    pointer: value,
+                    element,
+                    length,
+                    pod_flat,
+                }
+            }
+            // Dereferencing a pointer to a zero-sized pointee (e.g. `*const ()`,
+            // `&mut MaybeUninit<()>`, `Box<MaybeUninit<()>>`) has no storage; its address is
+            // the pointer value itself, reading it is `undefined`, and writing it is a no-op.
+            _ if table.is_zst(pointee) => JsPlace::Unit(value),
+            _ if is_slot(table, state.ty) => {
+                let indirect = table.is_indirect(pointee)
+                    || (table.crosses_transparent_union(pointee)
+                        && table.is_indirect(table.peeled(pointee)));
+                let access = if self.byte_views.raw_byte_derefs() {
+                    match value::kind(table, shape) {
+                        Some(TypeKind::Integer {
+                            width: mires_object::jir::types::IntWidth::W8,
+                            signed,
+                        }) => SlotAccess::DirectByte { signed: *signed },
+                        _ if indirect => SlotAccess::IndirectAggregate,
+                        _ => SlotAccess::DirectScalar,
+                    }
+                } else if indirect {
+                    SlotAccess::IndirectAggregate
+                } else {
+                    SlotAccess::DirectScalar
+                };
+                JsPlace::Slot {
+                    pointer: value,
+                    access,
+                }
+            }
+            // A reference to an aggregate: the pointee is the reference value.
+            _ => {
+                state.meta = if is_object(table, pointee) {
+                    PlaceMeta::ObjectValue
+                } else {
+                    PlaceMeta::Plain
+                };
+                JsPlace::Deref(value)
+            }
+        };
+        state.ty = pointee;
+        state.variant = None;
+        Ok(())
+    }
+
+    fn step_field(
+        &mut self,
+        field: u32,
+        field_ty: TypeId,
+        carried: DerefCarry,
+        prev_meta: PlaceMeta,
+        has_more: bool,
+        state: &mut WalkState,
+    ) -> Res<()> {
+        let table = self.table;
+        let (key, field_offset) = match table.field(state.ty, state.variant, field) {
+            Some(descriptor) => (descriptor.key, descriptor.offset),
+            None => {
+                return Err(decline(
+                    OpClass::Place,
+                    format!("field {field} of a type with no such field"),
+                ))
+            }
+        };
+        // `TypeTable::field` short-circuits transparent wrappers to `FieldKey::Transparent` with
+        // `offset: 0`, which is exact for the lone non-ZST field but loses the real byte offset of
+        // a trailing ZST field (e.g. `struct S { head: u32, tail: () }` where `tail` is at +4).
+        let field_offset = if matches!(key, FieldKey::Transparent) && table.is_zst(field_ty) {
+            table
+                .get(state.ty)
+                .and_then(|d| match &d.kind {
+                    TypeKind::Adt { kind, .. } => match kind {
+                        mires_object::jir::types::AdtKind::Struct { fields, .. }
+                        | mires_object::jir::types::AdtKind::Union { fields, .. } => {
+                            fields.get(field as usize).map(|f| f.offset)
+                        }
+                        mires_object::jir::types::AdtKind::Enum { variants, .. } => variants
+                            .get(state.variant.unwrap_or(0) as usize)?
+                            .fields
+                            .get(field as usize)
+                            .map(|f| f.offset),
+                        mires_object::jir::types::AdtKind::Opaque => None,
+                    },
+                    _ => d.js.fields.get(field as usize).map(|f| f.offset),
+                })
+                .unwrap_or(field_offset)
+        } else {
+            field_offset
+        };
+        let is_smi = state.variant.is_none() && self.is_smi_u32_field(state.ty, field);
+        let was_transparent_object =
+            matches!(key, FieldKey::Transparent) && prev_meta.is_object_value();
+        if matches!(state.current, JsPlace::SoaElem { .. }) {
+            return self.step_soa_field(field, field_ty, field_offset, is_smi, state);
+        }
+        if matches!(state.current, JsPlace::Unit(_)) {
+            // Still no storage, and still the same address.
+            state.meta = if is_smi {
+                PlaceMeta::SmiU32Field
+            } else {
+                PlaceMeta::Plain
+            };
+        } else if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
+            state.carry = carried;
+            state.meta = match prev_meta {
+                PlaceMeta::Field(mut f) => {
+                    f.smi_u32 = is_smi;
+                    PlaceMeta::Field(f)
+                }
+                PlaceMeta::Plain | PlaceMeta::SmiU32Field if is_smi => PlaceMeta::SmiU32Field,
+                PlaceMeta::SmiU32Field => PlaceMeta::Plain,
+                other => other,
+            };
+        } else if !table.get(field_ty).is_some_and(|d| d.layout.is_sized()) {
+            let (tail, raw_tail) = match carried {
+                DerefCarry::UnsizedTail { meta, raw } => (Some(meta), raw),
+                _ => (None, None),
+            };
+            let base = self.read_place(&state.current);
+            let (place, tail_carry, tail_meta) =
+                self.tail_place(base, key, field_ty, tail, raw_tail, has_more)?;
+            state.current = place;
+            state.carry = tail_carry;
+            state.meta = tail_meta;
+        } else if table.is_zst(field_ty) {
+            // A zero-sized field inside a non-ZST container (such as `ArcInner<Zst>::data` at
+            // byte offset 8, or `slab::Entry::<()>::Occupied(())` inside `Vec<Entry<()>>`) has
+            // no storage of its own. When whole-program heap analysis proves this ZST type's
+            // address may be observed (e.g. `Arc::from_raw`, `ptr::byte_sub`, `Slab::key_of`),
+            // preserve the enclosing container's byte-offset address (boxing bare indirect
+            // containers via `__rt.box`). Otherwise, skip `__rt.box` so hot zero-sized fields
+            // like `&self.alloc` (`Global`) and `HashSet`'s `()` pay zero WeakMap/slot overhead.
+            let preserve_zst_addr = self
+                .heap
+                .is_none_or(|h| h.zst_field_needs_addr(table, field_ty));
+            if let JsPlace::FlatSub { buf, off, .. } = &state.current {
+                let addr = if preserve_zst_addr {
+                    let (pre, buf_tail) = super::ptr::peel_seq(buf.clone());
+                    super::ptr::sequenced_vec(
+                        pre,
+                        ptr::slot(buf_tail, flat_offset_const(off.clone(), field_offset)),
+                    )
+                } else {
+                    jsast::undefined()
+                };
+                state.current = JsPlace::Unit(addr);
+                state.meta = PlaceMeta::Plain;
+                state.ty = field_ty;
+                state.variant = None;
+                return Ok(());
+            }
+            let parent_ty = table.peeled(state.ty);
+            let parent_size = table
+                .get(parent_ty)
+                .and_then(|d| d.layout.size())
+                .unwrap_or(0);
+            let parent_slot = if parent_size > 0 {
+                match &state.current {
+                    JsPlace::Slot { pointer, .. } => Some(pointer.clone()),
+                    JsPlace::Array { pointer, .. } if preserve_zst_addr => Some(pointer.clone()),
+                    JsPlace::SoaElem { buf, off, .. } if preserve_zst_addr => {
+                        Some(ptr::slot(buf.clone(), off.clone()))
+                    }
+                    JsPlace::Deref(value) if preserve_zst_addr && table.is_indirect(parent_ty) => {
+                        Some(shim_call(ShimHelper::Box, vec![value.clone()]))
+                    }
+                    JsPlace::Var(value)
+                        if preserve_zst_addr
+                            && was_transparent_object
+                            && table.is_indirect(parent_ty) =>
+                    {
+                        Some(shim_call(ShimHelper::Box, vec![value.clone()]))
+                    }
+                    JsPlace::Var(Expr::Index(base, idx)) if preserve_zst_addr => {
+                        Some(reborrowed(base, idx).cloned().unwrap_or_else(|| {
+                            ptr::slot(base.as_ref().clone(), idx.as_ref().clone())
+                        }))
+                    }
+                    JsPlace::Var(Expr::Member(base, name)) if preserve_zst_addr => Some(ptr::slot(
+                        base.as_ref().clone(),
+                        jsast::string(name.clone()),
+                    )),
+                    JsPlace::Var(value) if preserve_zst_addr && table.is_indirect(parent_ty) => {
+                        Some(shim_call(ShimHelper::Box, vec![value.clone()]))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(slot) = parent_slot {
+                let addr = self.zst_field_addr(slot, parent_size, field_offset);
+                state.current = JsPlace::Unit(addr);
+                state.meta = PlaceMeta::Plain;
+            } else if !preserve_zst_addr
+                || matches!(
+                    table.enum_repr(parent_ty),
+                    Some(
+                        mires_object::jir::types::EnumRepr::IntTag { fieldless: true }
+                            | mires_object::jir::types::EnumRepr::NullNiche { .. }
+                            | mires_object::jir::types::EnumRepr::SentinelNiche { .. }
+                    )
+                )
+            {
+                state.current = JsPlace::Unit(jsast::undefined());
+                state.meta = PlaceMeta::Plain;
+            } else {
+                let base = self.read_place(&state.current);
+                state.current = JsPlace::Var(field_expr(self.interns, base, key));
+                state.meta = PlaceMeta::Field(FieldPlaceMeta {
+                    smi_u32: false,
+                    owned_slot: true,
+                    parent_slot: None,
+                });
+            }
+        } else if state.variant.is_none()
+            && !matches!(key, FieldKey::Transparent)
+            && self.pod_flat_layout(state.ty).is_some()
+        {
+            self.step_pod_flat_field(field, field_ty, state)?;
+            return Ok(());
+        } else {
+            let parent_slot = match &state.current {
+                JsPlace::Slot { pointer, .. } if field_offset > 0 => {
+                    Some((pointer.clone(), key, field_offset))
+                }
+                _ => None,
+            };
+            let base = self.read_place(&state.current);
+            let is_union_agg_step = has_more
+                && table.is_indirect(field_ty)
+                && matches!(
+                    value::kind(table, table.peeled(state.ty)),
+                    Some(TypeKind::Adt {
+                        kind: mires_object::jir::types::AdtKind::Union { .. },
+                        ..
+                    })
+                );
+            state.current = if is_union_agg_step {
+                let is_arr = self.flat_array_shape(field_ty).is_some();
+                let key_expr = match key {
+                    FieldKey::Name(id) => {
+                        jsast::string(self.interns.str(id).unwrap_or("").to_owned())
+                    }
+                    FieldKey::Index(i) => jsast::string(format!("_{i}")),
+                    FieldKey::Transparent => jsast::string(String::new()),
+                };
+                JsPlace::Var(shim_call(
+                    ShimHelper::UnionField,
+                    vec![base, key_expr, Expr::Bool(is_arr)],
+                ))
+            } else {
+                JsPlace::Var(field_expr(self.interns, base, key))
+            };
+            let owned_slot = !is_union_agg_step;
+            state.meta = if owned_slot || is_smi || parent_slot.is_some() {
+                PlaceMeta::Field(FieldPlaceMeta {
+                    smi_u32: is_smi,
+                    owned_slot,
+                    parent_slot,
+                })
+            } else {
+                PlaceMeta::Plain
+            };
+        }
+        state.ty = field_ty;
+        state.variant = None;
+        Ok(())
+    }
+
+    fn step_soa_field(
+        &mut self,
+        field: u32,
+        field_ty: TypeId,
+        field_offset: u64,
+        is_smi: bool,
+        state: &mut WalkState,
+    ) -> Res<()> {
+        let JsPlace::SoaElem {
+            buf,
+            off,
+            elem_ty,
+            sub_path,
+        } = &state.current
+        else {
+            unreachable!("step_soa_field called on non-SoaElem place");
+        };
+        let (buf, off, elem_ty, sub_path) = (buf.clone(), off.clone(), *elem_ty, sub_path.clone());
+        let table = self.table;
+        if table.is_zst(field_ty) {
+            let preserve_zst_addr = self
+                .heap
+                .is_none_or(|h| h.zst_field_needs_addr(table, field_ty));
+            let parent_size = table
+                .get(table.peeled(elem_ty))
+                .and_then(|d| d.layout.size())
+                .unwrap_or(0);
+            let mut total_offset = field_offset;
+            let mut cur_t = elem_ty;
+            for &fi in &sub_path {
+                if let Some(fd) = table.field(cur_t, None, fi) {
+                    total_offset = total_offset.saturating_add(fd.offset);
+                    cur_t = fd.ty;
+                }
+            }
+            let addr = if preserve_zst_addr && parent_size > 0 {
+                self.zst_field_addr(ptr::slot(buf, off), parent_size, total_offset)
+            } else {
+                jsast::undefined()
+            };
+            state.current = JsPlace::Unit(addr);
+        } else if let Some(layout) = self.soa_layout(elem_ty) {
+            let Some(child) = layout.aggregate_at(&sub_path).and_then(|a| a.child(field)) else {
+                return Err(decline(
+                    OpClass::Place,
+                    format!("SoA field {field} missing from layout"),
+                ));
+            };
+            match child.kind {
+                crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                    let col = &layout.fields[col_idx];
+                    if col.scalar.is_bool() {
+                        state.current = JsPlace::SoaBool {
+                            buf,
+                            col: col.col_name.clone(),
+                            off,
+                        };
+                    } else {
+                        state.current = JsPlace::Var(jsast::index(
+                            jsast::member(buf, col.col_name.clone()),
+                            off,
+                        ));
+                    }
+                }
+                crate::plan::soa_vec::SoaChildKind::Nested(_) => {
+                    let mut next_path = sub_path;
+                    next_path.push(field);
+                    state.current = JsPlace::SoaElem {
+                        buf,
+                        off,
+                        elem_ty,
+                        sub_path: next_path,
+                    };
+                }
+            }
+        } else {
+            return Err(decline(
+                OpClass::Place,
+                format!("SoA layout missing for field {field}"),
+            ));
+        }
+        state.ty = field_ty;
+        state.variant = None;
+        state.meta = if is_smi {
+            PlaceMeta::SmiU32Field
+        } else {
+            PlaceMeta::Plain
+        };
+        Ok(())
+    }
+
+    fn step_pod_flat_field(
+        &mut self,
+        field: u32,
+        field_ty: TypeId,
+        state: &mut WalkState,
+    ) -> Res<()> {
+        let Some(layout) = self.pod_flat_layout(state.ty) else {
+            return Err(decline(
+                OpClass::Place,
+                format!("PodFlat layout missing for field {field}"),
+            ));
+        };
+        let Some(field_kind) = layout.fields.get(field as usize).cloned() else {
+            return Err(decline(
+                OpClass::Place,
+                format!("PodFlat field {field} out of bounds"),
+            ));
+        };
+        let parent_len = layout.len;
+        let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+        let (buf, base_off) = match current {
+            JsPlace::FlatSub { buf, off, .. } => (buf, off),
+            JsPlace::Array {
+                pointer, length, ..
+            } => {
+                let unwindowed = self
+                    .lower_unwindow_cx(super::ptr::WindowSlotExpr::from_expr(pointer), length)
+                    .into_expr();
+                let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
+                (
+                    super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
+                    ptr::slot_off(slot),
+                )
+            }
+            JsPlace::Slot { pointer, .. } => {
+                let unwindowed = self
+                    .lower_unwindow_cx(super::ptr::WindowSlotExpr::from_expr(pointer), parent_len)
+                    .into_expr();
+                let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
+                (
+                    super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
+                    ptr::slot_off(slot),
+                )
+            }
+            JsPlace::Deref(expr) | JsPlace::Var(expr) => (expr, jsast::num(0)),
+            other => (self.read_place(&other), jsast::num(0)),
+        };
+        match field_kind {
+            crate::plan::pod_flat::PodFlatFieldKind::Zst => {
+                state.current = JsPlace::Unit(jsast::undefined());
+            }
+            crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset: byte_off } => {
+                let total_off = flat_offset_const(base_off, byte_off);
+                state.current = JsPlace::Var(jsast::index(buf, total_off));
+            }
+            crate::plan::pod_flat::PodFlatFieldKind::SubBytes {
+                offset: byte_off,
+                len,
+                ty: sub_ty,
+            } => {
+                let total_off = flat_offset_const(base_off, byte_off);
+                state.current = JsPlace::FlatSub {
+                    buf,
+                    off: total_off,
+                    width: len,
+                    ty: sub_ty,
+                };
+            }
+        }
+        state.ty = field_ty;
+        state.variant = None;
+        state.meta = PlaceMeta::Plain;
+        Ok(())
+    }
+
+    /// Byte-offset address of a zero-sized field inside a `parent_size`-byte container slot.
+    fn zst_field_addr(&mut self, pointer: Expr, parent_size: u64, field_offset: u64) -> Expr {
+        let scaled = shim_call(
+            ShimHelper::Scale,
+            vec![pointer, jsast::num(parent_size as f64)],
+        );
+        if field_offset == 0 {
+            return scaled;
+        }
+        let (setup, slot) = self.reread(scaled, &[BUF, OFF, ptr::SCALE]);
+        let num_branch = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Add, slot.clone(), jsast::num(field_offset as f64)),
+            jsast::num(0),
+        );
+        let slot_branch = Expr::Object(vec![
+            (BUF.to_owned(), ptr::slot_buf(slot.clone())),
+            (
+                OFF.to_owned(),
+                jsast::binary(
+                    BinOp::Add,
+                    ptr::slot_off(slot.clone()),
+                    jsast::num(field_offset as f64),
+                ),
+            ),
+            (
+                ptr::SCALE.to_owned(),
+                jsast::member(slot.clone(), ptr::SCALE),
+            ),
+        ]);
+        let shifted = jsast::cond(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::type_of(slot),
+                jsast::string("number"),
+            ),
+            num_branch,
+            slot_branch,
+        );
+        super::ptr::sequenced(setup, shifted)
+    }
+
+    fn step_index(
+        &mut self,
+        root: &Root,
+        step: usize,
+        index: mires_jir_ssa::repr::ValueId,
+        carried: DerefCarry,
+        state: &mut WalkState,
+    ) -> Res<()> {
+        let element = self.element_ty(state.ty)?;
+        if let Some(address) = self.unit_element(&state.current, state.ty, element) {
+            // The index is not spelled, so `fuse` never makes it an inline value
+            // ([`reaches_unit`]): it was evaluated where it was defined.
+            state.current = JsPlace::Unit(address);
+        } else {
+            let index = self.expr_of(index)?;
+            let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+            state.current = match current {
+                JsPlace::Array {
+                    pointer, length, ..
+                } => JsPlace::Var(self.unwindow_element(pointer, length, index)),
+                JsPlace::FlatSub { buf, off, .. } => {
+                    JsPlace::Var(jsast::index(buf, flat_offset_expr(off, index)))
+                }
+                other => {
+                    let base = self.read_place(&other);
+                    if let DerefCarry::RawByteSlice { signed } = carried {
+                        let (setup, slot) = self.reread(base, &[BUF, OFF]);
+                        JsPlace::ByteAt {
+                            buf: super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
+                            off: offset(ptr::slot_off(slot), index),
+                            signed,
+                        }
+                    } else if self.soa_slice_layout(state.ty).is_some() {
+                        let (buf, base_off) = self.soa_unpack_slot_expr_for_place(base);
+                        let total_off = if self.is_zero_slice_off(root, step, &base_off) {
+                            index
+                        } else {
+                            offset(base_off, index)
+                        };
+                        JsPlace::SoaElem {
+                            buf,
+                            off: total_off,
+                            elem_ty: element,
+                            sub_path: Vec::new(),
+                        }
+                    } else if let Some(info) = self.flat_i64_array_info(state.ty) {
+                        JsPlace::FlatI64Elem {
+                            buf: base,
+                            index,
+                            signed: info.signed,
+                        }
+                    } else {
+                        JsPlace::Var(self.element_expr(state.ty, base, index))
+                    }
+                }
+            };
+        }
+        state.ty = element;
+        state.variant = None;
+        Ok(())
+    }
+
+    fn step_constant_index(
+        &mut self,
+        root: &Root,
+        step: usize,
+        idx_offset: u64,
+        from_end: bool,
+        carried: DerefCarry,
+        state: &mut WalkState,
+    ) -> Res<()> {
+        let element = self.element_ty(state.ty)?;
+        if let Some(address) = self.unit_element(&state.current, state.ty, element) {
+            state.current = JsPlace::Unit(address);
+        } else {
+            let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+            state.current = match current {
+                JsPlace::Array {
+                    pointer, length, ..
+                } => {
+                    let index = if from_end {
+                        length.saturating_sub(idx_offset)
+                    } else {
+                        idx_offset
+                    };
+                    JsPlace::Var(self.unwindow_element(pointer, length, jsast::num(index as f64)))
+                }
+                JsPlace::FlatSub {
+                    buf, off, width, ..
+                } => {
+                    let index = if from_end {
+                        width.saturating_sub(idx_offset)
+                    } else {
+                        idx_offset
+                    };
+                    JsPlace::Var(jsast::index(buf, flat_offset_const(off, index)))
+                }
+                other => {
+                    let base = self.read_place(&other);
+                    if let Some(info) = self.flat_i64_array_info(state.ty) {
+                        let idx = if from_end {
+                            (info.len as u64).saturating_sub(idx_offset)
+                        } else {
+                            idx_offset
+                        };
+                        JsPlace::FlatI64Elem {
+                            buf: base,
+                            index: jsast::num(idx as f64),
+                            signed: info.signed,
+                        }
+                    } else if self.soa_slice_layout(state.ty).is_some() {
+                        let (buf, base_off, index) = if from_end {
+                            let (setup, slot) = self.reread(base, &[BUF, OFF, ptr::LEN]);
+                            let buf = super::ptr::sequenced(setup, ptr::slot_buf(slot.clone()));
+                            let base_off = ptr::slot_off(slot.clone());
+                            let index = jsast::binary(
+                                BinOp::Sub,
+                                ptr::slot_len(slot),
+                                jsast::num(idx_offset as f64),
+                            );
+                            (buf, base_off, index)
+                        } else {
+                            let (buf, base_off) = self.soa_unpack_slot_expr_for_place(base);
+                            (buf, base_off, jsast::num(idx_offset as f64))
+                        };
+                        let total_off = if self.is_zero_slice_off(root, step, &base_off) {
+                            index
+                        } else {
+                            offset(base_off, index)
+                        };
+                        JsPlace::SoaElem {
+                            buf,
+                            off: total_off,
+                            elem_ty: element,
+                            sub_path: Vec::new(),
+                        }
+                    } else if from_end
+                        && matches!(value::kind(self.table, state.ty), Some(TypeKind::Slice(_)))
+                    {
+                        let (setup, slot) = self.reread(base, &[BUF, OFF, ptr::LEN]);
+                        let index = self.constant_index(state.ty, slot.clone(), idx_offset, true);
+                        let buf = super::ptr::sequenced(setup, ptr::slot_buf(slot.clone()));
+                        let off = offset(ptr::slot_off(slot), index);
+                        if let DerefCarry::RawByteSlice { signed } = carried {
+                            JsPlace::ByteAt { buf, off, signed }
+                        } else {
+                            JsPlace::Var(jsast::index(buf, off))
+                        }
+                    } else {
+                        let index =
+                            self.constant_index(state.ty, base.clone(), idx_offset, from_end);
+                        if let DerefCarry::RawByteSlice { signed } = carried {
+                            let (setup, slot) = self.reread(base, &[BUF, OFF]);
+                            JsPlace::ByteAt {
+                                buf: super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
+                                off: offset(ptr::slot_off(slot), index),
+                                signed,
+                            }
+                        } else {
+                            JsPlace::Var(self.element_expr(state.ty, base, index))
+                        }
+                    }
+                }
+            };
+        }
+        state.ty = element;
+        state.variant = None;
+        Ok(())
+    }
+
+    fn step_subslice(
+        &mut self,
+        from: u64,
+        to: u64,
+        from_end: bool,
+        state: &mut WalkState,
+    ) -> Res<()> {
+        // A run of a zero-sized array is a zero-sized array at the same address. A run of a slice
+        // stays a fat slice whatever its element is, because its `len` is the element count.
+        if matches!(state.current, JsPlace::Unit(_)) || self.table.is_zst(state.ty) {
+            if !matches!(state.current, JsPlace::Unit(_)) {
+                state.current = JsPlace::Unit(self.read_place(&state.current));
+            }
+            state.variant = None;
+            return Ok(());
+        }
+        if self.flat_i64_array_info(state.ty).is_some() {
+            return Err(decline(
+                OpClass::Place,
+                "subslice of committed FlatI64Array",
+            ));
+        }
+        let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+        if let JsPlace::FlatSub {
+            buf,
+            off,
+            width,
+            ty,
+        } = current
+        {
+            let end = if from_end {
+                width.saturating_sub(to)
+            } else {
+                to
+            };
+            let sub_len = end.saturating_sub(from);
+            state.current = JsPlace::FlatSub {
+                buf,
+                off: flat_offset_const(off, from),
+                width: sub_len,
+                ty,
+            };
+            state.variant = None;
+            return Ok(());
+        }
+        let array_source = match current {
+            JsPlace::Array {
+                pointer,
+                element,
+                length,
+                ..
+            } => Ok((pointer, element, length)),
+            other => match value::kind(self.table, state.ty) {
+                Some(TypeKind::Array { element, length }) => {
+                    Ok((self.read_place(&other), *element, *length))
+                }
+                _ => Err(other),
+            },
+        };
+        match array_source {
+            Ok((source, element, length)) => {
+                let end = if from_end {
+                    length.saturating_sub(to)
+                } else {
+                    to
+                };
+                let sub_len = end.saturating_sub(from);
+                let width = if self.opts.is_optimized() { length } else { 0 };
+                let unwindowed = self
+                    .lower_unwindow_cx(WindowSlotExpr::from_expr(source), width)
+                    .into_expr();
+                let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
+                let window = ptr::window_slot(
+                    ptr::slot_buf(slot.clone()),
+                    offset(ptr::slot_off(slot), jsast::num(from as f64)),
+                    sub_len,
+                );
+                state.current = JsPlace::Array {
+                    pointer: super::ptr::sequenced(setup, window),
+                    element,
+                    length: sub_len,
+                    pod_flat: None,
+                };
+                state.variant = None;
+            }
+            Err(other) => {
+                let base = self.read_place(&other);
+                let (value, subslice_ty) = self.subslice(state.ty, base, from, to, from_end)?;
+                state.current = JsPlace::Deref(value);
+                state.ty = subslice_ty;
+                state.variant = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn step_downcast(
+        variant: u32,
+        carried: DerefCarry,
+        prev_meta: PlaceMeta,
+        state: &mut WalkState,
+    ) {
+        state.variant = Some(variant);
+        state.carry = carried;
+        state.meta = match prev_meta {
+            PlaceMeta::ObjectValue => PlaceMeta::ObjectValue,
+            PlaceMeta::Field(mut f) => {
+                f.smi_u32 = false;
+                PlaceMeta::Field(f)
+            }
+            PlaceMeta::Plain
+            | PlaceMeta::FatIdentity(_)
+            | PlaceMeta::Str(_)
+            | PlaceMeta::SmiU32Field => PlaceMeta::Plain,
+        };
+    }
+
+    /// Projects the `dyn Trait` unsized tail of a custom DST struct into its `{ $p, $m }` fat
+    /// pointer representation, preserving either an indirect object field or a direct field slot.
+    fn tail_place_dynamic(
+        &self,
+        record: Expr,
+        key: FieldKey,
+        tail: Expr,
+        raw_tail: Option<Expr>,
+    ) -> (JsPlace, DerefCarry, PlaceMeta) {
+        let is_js_obj = |expr: &Expr| {
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, expr.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, expr.clone()),
+                    jsast::string("object"),
+                ),
+            )
+        };
+        let key_name = value::key_name(self.interns, key).expect("tail field key");
+        let v_id = jsast::id("$v");
+        let r_id = jsast::id("$r");
+        let m_id = jsast::id("$m");
+        let is_direct = jsast::binary(
+            BinOp::Or,
+            jsast::binary(
+                BinOp::Or,
+                jsast::binary(BinOp::StrictEq, v_id.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::unary(jsast::UnOp::TypeOf, v_id.clone()),
+                    jsast::string("object"),
+                ),
+            ),
+            jsast::binary(
+                BinOp::Or,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(v_id.clone(), BUF),
+                        jsast::undefined(),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(v_id.clone(), OFF),
+                        jsast::undefined(),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(v_id.clone(), PTR),
+                        jsast::undefined(),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(v_id.clone(), META),
+                        jsast::undefined(),
+                    ),
+                ),
+            ),
+        );
+        let data_ptr = jsast::cond(
+            is_direct,
+            ptr::slot(r_id.clone(), jsast::string(key_name.clone())),
+            v_id,
+        );
+        let dyn_expr = if let Some(raw_ptr) = raw_tail {
+            let rp_id = jsast::id("$rp");
+            let s_id = jsast::id("$s");
+            let rec = jsast::cond(
+                is_js_obj(&s_id),
+                jsast::index(ptr::slot_buf(s_id.clone()), ptr::slot_off(s_id.clone())),
+                s_id.clone(),
+            );
+            jsast::call(
+                jsast::arrow_block(
+                    vec!["$rp".to_owned()],
+                    vec![
+                        jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
+                        jsast::const_("$r", rec),
+                        jsast::if_(
+                            jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
+                            vec![jsast::ret(ptr::fat_dyn(
+                                r_id.clone(),
+                                jsast::member(rp_id.clone(), META),
+                            ))],
+                        ),
+                        jsast::const_("$v", jsast::member(r_id, key_name)),
+                        jsast::ret(ptr::fat_dyn(data_ptr, jsast::member(rp_id, META))),
+                    ],
+                ),
+                vec![raw_ptr],
+            )
+        } else {
+            jsast::call(
+                jsast::arrow_block(
+                    vec!["$r".to_owned(), "$m".to_owned()],
+                    vec![
+                        jsast::if_(
+                            jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
+                            vec![jsast::ret(ptr::fat_dyn(r_id.clone(), m_id.clone()))],
+                        ),
+                        jsast::const_("$v", jsast::member(r_id, key_name)),
+                        jsast::ret(ptr::fat_dyn(data_ptr, m_id)),
+                    ],
+                ),
+                vec![record, tail],
+            )
+        };
+        (JsPlace::Deref(dyn_expr), DerefCarry::None, PlaceMeta::Plain)
+    }
+
+    /// The place a struct's unsized tail is (`place.rs::tail_place`), along with any `DerefCarry`
+    /// and [`PlaceMeta`] the tail's JS representation needs (such as `PlaceMeta::Str(StrPlace::Fat)`
+    /// for a live `str` byte-buffer tail, or propagating `DerefCarry::UnsizedTail` across
+    /// arbitrarily nested custom DST structs).
+    fn tail_place(
+        &mut self,
+        record: Expr,
+        key: FieldKey,
+        tail_ty: TypeId,
+        tail: Option<Expr>,
+        raw_tail: Option<Expr>,
+        has_more: bool,
+    ) -> Res<(JsPlace, DerefCarry, PlaceMeta)> {
+        let Some(tail) = tail else {
+            return Err(decline(
+                OpClass::Place,
+                "the unsized tail of a struct projected out of a place that is not behind a { ptr, meta } pointer",
+            ));
+        };
+        let is_js_obj = |expr: &Expr| {
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, expr.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, expr.clone()),
+                    jsast::string("object"),
+                ),
+            )
+        };
+        let tail_peeled = self.table.peeled(tail_ty);
+        let tail_kind = value::kind(self.table, tail_peeled);
+        if matches!(tail_kind, Some(TypeKind::Dynamic { .. })) {
+            return Ok(self.tail_place_dynamic(record, key, tail, raw_tail));
+        }
+        // Nested custom DST struct (e.g. `RcInner<RefCell<[isize]>>`, `Outer<Inner<dyn Trait>>`,
+        // `P<P<[u8]>>`): peel one struct layer while carrying `{ ptr, meta }` forward to deeper
+        // projections or returning the inner `{ $p, $m }` fat pointer at the end of the path.
+        if self.table.unsized_tail(tail_peeled).is_some() {
+            let key_name = value::key_name(self.interns, key).expect("tail field key");
+            let r_id = jsast::id("$r");
+            let read_inner_field = jsast::cond(
+                is_js_obj(&r_id),
+                value::field_expr(self.interns, r_id.clone(), key),
+                r_id.clone(),
+            );
+            if has_more {
+                let inner_record = jsast::call(
+                    jsast::arrow(vec!["$r".to_owned()], read_inner_field),
+                    vec![record],
+                );
+                let inner_raw = raw_tail.map(|raw_ptr| {
+                    let rp_id = jsast::id("$rp");
+                    let s_id = jsast::id("$s");
+                    jsast::call(
+                        jsast::arrow_block(
+                            vec!["$rp".to_owned()],
+                            vec![
+                                jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
+                                jsast::if_(
+                                    jsast::unary(jsast::UnOp::Not, is_js_obj(&s_id)),
+                                    vec![jsast::ret(rp_id.clone())],
+                                ),
+                                jsast::const_(
+                                    "$r",
+                                    jsast::index(ptr::slot_buf(s_id.clone()), ptr::slot_off(s_id)),
+                                ),
+                                jsast::if_(
+                                    jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
+                                    vec![jsast::ret(ptr::fat_dyn(
+                                        r_id.clone(),
+                                        jsast::member(rp_id.clone(), META),
+                                    ))],
+                                ),
+                                jsast::ret(ptr::fat_dyn(
+                                    ptr::slot(r_id, jsast::string(key_name)),
+                                    jsast::member(rp_id, META),
+                                )),
+                            ],
+                        ),
+                        vec![raw_ptr],
+                    )
+                });
+                return Ok((
+                    JsPlace::Deref(inner_record),
+                    DerefCarry::UnsizedTail {
+                        meta: tail,
+                        raw: inner_raw,
+                    },
+                    PlaceMeta::Plain,
+                ));
+            }
+            let inner_fat = if let Some(raw_ptr) = raw_tail {
+                let rp_id = jsast::id("$rp");
+                let s_id = jsast::id("$s");
+                let rec = jsast::cond(
+                    is_js_obj(&s_id),
+                    jsast::index(ptr::slot_buf(s_id.clone()), ptr::slot_off(s_id.clone())),
+                    s_id.clone(),
+                );
+                jsast::call(
+                    jsast::arrow_block(
+                        vec!["$rp".to_owned()],
+                        vec![
+                            jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
+                            jsast::const_("$r", rec),
+                            jsast::ret(ptr::fat_dyn(read_inner_field, jsast::member(rp_id, META))),
+                        ],
+                    ),
+                    vec![raw_ptr],
+                )
+            } else {
+                let m_id = jsast::id("$m");
+                jsast::call(
+                    jsast::arrow(
+                        vec!["$r".to_owned(), "$m".to_owned()],
+                        ptr::fat_dyn(read_inner_field, m_id),
+                    ),
+                    vec![record, tail],
+                )
+            };
+            return Ok((
+                JsPlace::Deref(inner_fat.clone()),
+                DerefCarry::None,
+                PlaceMeta::FatIdentity(inner_fat),
+            ));
+        }
+        // A slice tail of ZST elements (e.g. `struct Fat<T: ?Sized> { ptr: T }` with `T = [Bar]`)
+        // carries no element storage; a sized `Fat<[Bar; N]>` may itself be a ZST (`undefined` or
+        // a dangling address), so build the fat slice directly without indexing `record[key]`.
+        if let Some(TypeKind::Slice(element)) = tail_kind {
+            if self.table.is_zst(*element) {
+                let zst_slice = if let Some(raw_ptr) = raw_tail {
+                    let rp_id = jsast::id("$rp");
+                    jsast::call(
+                        jsast::arrow(
+                            vec!["$rp".to_owned()],
+                            ptr::fat_slice(
+                                jsast::member(rp_id.clone(), PTR),
+                                jsast::num(0),
+                                jsast::member(rp_id, META),
+                            ),
+                        ),
+                        vec![raw_ptr],
+                    )
+                } else {
+                    ptr::fat_slice(record, jsast::num(0), tail)
+                };
+                return Ok((
+                    JsPlace::Deref(zst_slice),
+                    DerefCarry::None,
+                    PlaceMeta::Plain,
+                ));
+            }
+        }
+        let is_str_tail = matches!(tail_kind, Some(TypeKind::Str));
+        if !is_str_tail && !matches!(tail_kind, Some(TypeKind::Slice(_))) {
+            return Ok((
+                JsPlace::Var(self.zombie(format!(
+                    "a struct with a `{}` tail is not supported by rustc_codegen_js; only a slice, \
+                     `str`, or `dyn` tail is supported",
+                    self.type_display(tail_ty),
+                ))),
+                DerefCarry::None,
+                PlaceMeta::Plain,
+            ));
+        }
+        let tail_meta = if is_str_tail {
+            PlaceMeta::Str(StrPlace::Fat {
+                mutable: true,
+                identity: None,
+            })
+        } else {
+            PlaceMeta::Plain
+        };
+        let key_name = value::key_name(self.interns, key).expect("tail field key");
+        let heap = self.heap();
+        if heap.is_unregistered_typed_heap() && !heap.raw_alloc_reachable {
+            let r_id = jsast::id("$r");
+            let read_tail_buf = jsast::cond(
+                is_js_obj(&r_id),
+                value::field_expr(self.interns, r_id.clone(), key),
+                r_id.clone(),
+            );
+            if let Some(raw_ptr) = raw_tail {
+                let rp_id = jsast::id("$rp");
+                let s_id = jsast::id("$s");
+                let rec = jsast::cond(
+                    is_js_obj(&s_id),
+                    jsast::index(ptr::slot_buf(s_id.clone()), ptr::slot_off(s_id.clone())),
+                    s_id.clone(),
+                );
+                let slice = jsast::call(
+                    jsast::arrow_block(
+                        vec!["$rp".to_owned()],
+                        vec![
+                            jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
+                            jsast::const_("$r", rec),
+                            jsast::ret(ptr::fat_slice(
+                                read_tail_buf,
+                                jsast::num(0),
+                                jsast::member(rp_id, META),
+                            )),
+                        ],
+                    ),
+                    vec![raw_ptr],
+                );
+                return Ok((JsPlace::Deref(slice), DerefCarry::None, tail_meta));
+            }
+            let m_id = jsast::id("$m");
+            let slice = jsast::call(
+                jsast::arrow(
+                    vec!["$r".to_owned(), "$m".to_owned()],
+                    ptr::fat_slice(read_tail_buf, jsast::num(0), m_id),
+                ),
+                vec![record, tail],
+            );
+            return Ok((JsPlace::Deref(slice), DerefCarry::None, tail_meta));
+        }
+        let key_str = jsast::string(key_name);
+        if let Some(raw_ptr) = raw_tail {
+            return Ok((
+                JsPlace::Deref(shim_call(ShimHelper::TailSliceRaw, vec![raw_ptr, key_str])),
+                DerefCarry::None,
+                tail_meta,
+            ));
+        }
+        Ok((
+            JsPlace::Deref(shim_call(
+                ShimHelper::TailSlice,
+                vec![record, key_str, tail],
+            )),
+            DerefCarry::None,
+            tail_meta,
+        ))
+    }
+
+    /// The address of an element of `base` (of type `base_ty`) when the element has no storage
+    /// ([`element_is_unit`]), and `None` when it has. Every element of such a run is at one
+    /// address: the one the base already had, the data pointer of a slice (its `buf`, which is
+    /// what `as_ptr` answers), or the reference form of a zero-sized array. None of the three
+    /// reads an element.
+    fn unit_element(&mut self, base: &JsPlace, base_ty: TypeId, element: TypeId) -> Option<Expr> {
+        if let JsPlace::Unit(address) = base {
+            return Some(address.clone());
+        }
+        if !element_is_unit(self.table, base_ty, element) {
+            return None;
+        }
+        let base = self.read_place(base);
+        Some(match value::kind(self.table, base_ty) {
+            Some(TypeKind::Slice(_)) => ptr::slot_buf(base),
+            _ => base,
+        })
+    }
+
+    /// `pointer.buf[pointer.off]`, hoisting non-duplicable `pointer` expressions once via `reread`.
+    fn slot_element(&mut self, pointer: Expr) -> Expr {
+        super::ptr::slot_element_unwrapped(self, pointer)
+    }
+
+    /// One element of a slot-pointed `[E; N]` (plain slot or window slot), normalized once
+    /// through `lower_unwindow_cx` into a hoisted temporary so `buf` and `off` come from the same
+    /// record without double evaluation.
+    fn unwindow_element(&mut self, pointer: Expr, length: u64, index: Expr) -> Expr {
+        let width = if self.opts.is_optimized() { length } else { 0 };
+        let unwindowed = self
+            .lower_unwindow_cx(WindowSlotExpr::from_expr(pointer), width)
+            .into_expr();
+        let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
+        jsast::index(
+            super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
+            offset(ptr::slot_off(slot), index),
+        )
+    }
+
+    /// One element of an array or a slice: `base[i]` or `base.buf[base.off + i]`.
+    pub fn element_expr(&mut self, base_ty: TypeId, base: Expr, index: Expr) -> Expr {
+        match value::kind(self.table, base_ty) {
+            Some(TypeKind::Slice(_)) => {
+                let (setup, base) = self.reread(base, &[BUF, OFF]);
+                jsast::index(
+                    super::ptr::sequenced(setup, ptr::slot_buf(base.clone())),
+                    offset(ptr::slot_off(base), index),
+                )
+            }
+            _ => jsast::index(base, index),
+        }
+    }
+
+    /// The index a `ConstantIndex` projection reads.
+    fn constant_index(&self, base_ty: TypeId, base: Expr, offset: u64, from_end: bool) -> Expr {
+        if !from_end {
+            return jsast::num(offset as f64);
+        }
+        let length = match value::kind(self.table, base_ty) {
+            Some(TypeKind::Slice(_)) => ptr::slot_len(base),
+            _ => jsast::member(base, "length"),
+        };
+        jsast::binary(BinOp::Sub, length, jsast::num(offset as f64))
+    }
+
+    /// A `Subslice` projection (`place.rs::subslice`).
+    fn subslice(
+        &self,
+        base_ty: TypeId,
+        base: Expr,
+        from: u64,
+        to: u64,
+        from_end: bool,
+    ) -> Res<(Expr, TypeId)> {
+        match value::kind(self.table, base_ty) {
+            Some(TypeKind::Slice(_)) => {
+                let len = ptr::slot_len(base.clone());
+                let len = if from_end {
+                    let trimmed = from + to;
+                    if trimmed == 0 {
+                        len
+                    } else {
+                        jsast::binary(BinOp::Sub, len, jsast::num(trimmed as f64))
+                    }
+                } else {
+                    jsast::num(to.saturating_sub(from) as f64)
+                };
+                let value = ptr::fat_slice(
+                    ptr::slot_buf(base.clone()),
+                    offset(ptr::slot_off(base), jsast::num(from as f64)),
+                    len,
+                );
+                Ok((value, base_ty))
+            }
+            Some(TypeKind::Array { length, .. }) => {
+                let size = *length;
+                let end = if from_end {
+                    size.saturating_sub(to)
+                } else {
+                    to
+                };
+                let value = jsast::method_call(
+                    base,
+                    "slice",
+                    vec![jsast::num(from as f64), jsast::num(end as f64)],
+                );
+                // The subslice of a fixed size array is another fixed size array; its type is not
+                // in the table unless the body mentions it, and nothing after a `Subslice` asks
+                // for it but a further projection, which reads the same element type.
+                Ok((value, base_ty))
+            }
+            _ => Err(decline(OpClass::Place, "subslice of a non-array place")),
+        }
+    }
+
+    /// The element type of an array or slice.
+    pub fn element_ty(&self, ty: TypeId) -> Res<TypeId> {
+        match value::kind(self.table, ty) {
+            Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => Ok(*element),
+            _ => Err(decline(OpClass::Place, "index of a non-array place")),
+        }
+    }
+
+    /// The expression that reads a place.
+    pub fn read_place(&mut self, place: &JsPlace) -> Expr {
+        match place {
+            JsPlace::Var(expr) | JsPlace::Deref(expr) => expr.clone(),
+            JsPlace::Slot {
+                pointer,
+                access: SlotAccess::DirectByte { signed },
+            } => self.emit_read_byte(pointer.clone(), *signed),
+            JsPlace::Slot {
+                pointer,
+                access: SlotAccess::DirectScalar | SlotAccess::IndirectAggregate,
+            } => self.slot_element_read_scalar(pointer.clone()),
+            JsPlace::ByteAt { buf, off, signed } => {
+                let mut args = vec![buf.clone(), off.clone()];
+                if *signed {
+                    args.push(Expr::Bool(true));
+                }
+                shim_call(ShimHelper::ReadByteAt, args)
+            }
+            JsPlace::SoaElem {
+                buf,
+                off,
+                elem_ty,
+                sub_path,
+            } => {
+                if let Some((layout, agg)) = self
+                    .soa_layout(*elem_ty)
+                    .and_then(|l| l.aggregate_at(sub_path).map(|a| (l, a)))
+                {
+                    self.soa_read_agg(layout, agg, buf.clone(), off.clone())
+                } else {
+                    jsast::undefined()
+                }
+            }
+            JsPlace::SoaBool { buf, col, off } => super::soa::decode_bool(jsast::index(
+                jsast::member(buf.clone(), col.clone()),
+                off.clone(),
+            )),
+            JsPlace::Array {
+                pointer,
+                element,
+                length,
+                pod_flat,
+            } => {
+                if let Some(inlined) =
+                    self.try_inline_read_array(*element, *length, *pod_flat, pointer)
+                {
+                    inlined
+                } else {
+                    let raw_read = shim_call(
+                        ShimHelper::ReadArray,
+                        vec![pointer.clone(), jsast::num(*length as f64)],
+                    );
+                    if let Some(pf_elem) = pod_flat {
+                        self.coerce_pod_flat_typed_array(raw_read, *pf_elem)
+                    } else {
+                        raw_read
+                    }
+                }
+            }
+            JsPlace::FlatSub {
+                buf,
+                off,
+                width,
+                ty,
+            } => self.read_flat_sub(buf.clone(), off.clone(), *width, *ty),
+            JsPlace::FlatI64Elem { buf, index, signed } => {
+                self.read_flat_i64_elem(buf.clone(), index.clone(), *signed)
+            }
+            JsPlace::Unit(_) => jsast::undefined(),
+        }
+    }
+
+    fn read_flat_i64_elem(&mut self, buf: Expr, index: Expr, signed: bool) -> Expr {
+        let mut seq = Vec::new();
+        let buf_ref = if matches!(buf, Expr::Ident(_)) {
+            buf
+        } else {
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), buf));
+            jsast::id(name)
+        };
+        let const_lane = match &index {
+            Expr::Num(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64 => {
+                Some(*n * 2.0)
+            }
+            _ => None,
+        };
+        let (lo, hi) = if let Some(base_lane) = const_lane {
+            (
+                jsast::index(buf_ref.clone(), jsast::num(base_lane)),
+                jsast::index(buf_ref, jsast::num(base_lane + 1.0)),
+            )
+        } else {
+            let name = self.alloc_temp();
+            let lane = jsast::binary(BinOp::Shl, index, jsast::num(1.0));
+            seq.push(jsast::assign(
+                jsast::AssignTarget::ident(name.clone()),
+                lane,
+            ));
+            let lane_id = jsast::id(name);
+            (
+                jsast::index(buf_ref.clone(), lane_id.clone()),
+                jsast::index(
+                    buf_ref,
+                    jsast::binary(BinOp::BitOr, lane_id, jsast::num(1.0)),
+                ),
+            )
+        };
+        let packed = super::i64_pair::pack_bigint(signed, lo, hi);
+        super::ptr::sequenced_vec(seq, packed)
+    }
+
+    /// The statements that write `value` to a place of type `ty` (`place.rs::write_place`).
+    pub fn write_place(&mut self, place: JsPlace, ty: TypeId, value: Expr) -> Res<Vec<Stmt>> {
+        match place {
+            JsPlace::Var(Expr::Member(obj, key)) if key == "__proto__" => {
+                Ok(vec![jsast::expr_stmt(value::define_proto_prop(
+                    *obj, value,
+                ))])
+            }
+            JsPlace::Var(target) => {
+                let Ok(target) = jsast::AssignTarget::try_from_expr(target) else {
+                    return Err(decline(
+                        OpClass::Place,
+                        "a write to a place whose expression is not assignable (an inlined value used as storage)",
+                    ));
+                };
+                Ok(vec![jsast::assign_stmt(target, value)])
+            }
+            JsPlace::Deref(target) => {
+                if self.flat_i64_array_info(ty).is_some() {
+                    return Ok(vec![jsast::expr_stmt(jsast::method_call(
+                        target,
+                        "set",
+                        vec![value],
+                    ))]);
+                }
+                match target {
+                    Expr::Index(..) => self.overwrite_indirect(ty, target, value),
+                    _ => self.write_indirect(ty, target, value),
+                }
+            }
+            JsPlace::Slot {
+                pointer,
+                access: SlotAccess::DirectByte { .. },
+            } => Ok(vec![jsast::expr_stmt(shim_call(
+                ShimHelper::WriteByte,
+                vec![pointer, value],
+            ))]),
+            JsPlace::Slot { pointer, access } => {
+                let indirect = matches!(access, SlotAccess::IndirectAggregate);
+                if !indirect && self.opts.is_optimized() {
+                    if let Some(stmts) = self.try_inline_unscale_scalar_write(ty, &pointer, &value)
+                    {
+                        return Ok(stmts);
+                    }
+                }
+                let mut target = self.slot_element(pointer);
+                let mut stmts = Vec::new();
+                loop {
+                    match target {
+                        Expr::Seq(mut items) => {
+                            if let Some(tail) = items.pop() {
+                                for setup in items {
+                                    stmts.push(jsast::expr_stmt(setup));
+                                }
+                                target = tail;
+                            } else {
+                                target = Expr::Seq(items);
+                                break;
+                            }
+                        }
+                        other => {
+                            target = other;
+                            break;
+                        }
+                    }
+                }
+                if indirect {
+                    stmts.extend(self.write_indirect(ty, target, value)?);
+                    Ok(stmts)
+                } else if let Expr::Member(obj, key) = target {
+                    if key == "__proto__" {
+                        stmts.push(jsast::expr_stmt(value::define_proto_prop(*obj, value)));
+                        Ok(stmts)
+                    } else {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::Member(obj, key),
+                            value,
+                        ));
+                        Ok(stmts)
+                    }
+                } else {
+                    let Ok(target) = jsast::AssignTarget::try_from_expr(target) else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "a write to a place whose expression is not assignable (an inlined value used as storage)",
+                        ));
+                    };
+                    stmts.push(jsast::assign_stmt(target, value));
+                    Ok(stmts)
+                }
+            }
+            JsPlace::ByteAt { buf, off, .. } => Ok(vec![jsast::expr_stmt(shim_call(
+                ShimHelper::WriteByteAt,
+                vec![buf, off, value],
+            ))]),
+            JsPlace::SoaElem {
+                buf,
+                off,
+                elem_ty,
+                sub_path,
+            } => {
+                let Some((layout, agg)) = self
+                    .soa_layout(elem_ty)
+                    .and_then(|l| l.aggregate_at(&sub_path).map(|a| (l, a)))
+                else {
+                    return Err(decline(OpClass::Place, "SoA layout missing on write"));
+                };
+                self.soa_write_agg(layout, agg, buf, off, value)
+            }
+            JsPlace::SoaBool { buf, col, off } => Ok(vec![jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::member(buf, col), off),
+                super::soa::encode_bool(value),
+            )]),
+            JsPlace::Array { pointer, .. } => {
+                let mut args = vec![pointer, value];
+                if let Some((element, _)) = self.flat_array_shape(ty) {
+                    if self.table.is_indirect(element) {
+                        args.push(Expr::Bool(true));
+                        if self.can_direct_plain_store(element) {
+                            args.push(Expr::Bool(true));
+                        }
+                    }
+                }
+                Ok(vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::WriteArray,
+                    args,
+                ))])
+            }
+            JsPlace::FlatSub {
+                buf, off, width, ..
+            } => Ok(self.write_flat_sub_stmts(buf, off, width, value)),
+            JsPlace::FlatI64Elem { buf, index, .. } => {
+                let mut stmts = Vec::new();
+                let val_ref = super::i64_pair::materialize(self, &mut stmts, value);
+                let pair = super::i64_pair::unpack_bigint_exprs(val_ref);
+                let const_idx = match &index {
+                    Expr::Num(n)
+                        if n.fract() == 0.0 && *n >= 0.0 && *n <= (usize::MAX / 2) as f64 =>
+                    {
+                        Some(*n as usize)
+                    }
+                    _ => None,
+                };
+                let dyn_idx = if const_idx.is_some() {
+                    None
+                } else {
+                    Some(index)
+                };
+                super::i64_pair::emit_assign_interleaved_pair(
+                    self, &mut stmts, buf, const_idx, dyn_idx, pair,
+                );
+                Ok(stmts)
+            }
+            // Nothing to store. A value with effects of its own is still evaluated.
+            JsPlace::Unit(_) => Ok(match value {
+                Expr::Undefined => Vec::new(),
+                value => vec![jsast::expr_stmt(value)],
+            }),
+        }
+    }
+
+    /// `&place` / `&mut place` (`place.rs::codegen_ref`).
+    pub fn borrow_view(&mut self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
+        if !mutable {
+            if let Root::Cell(cell) = root {
+                if path.is_empty() && self.is_unboxed_map_key_cell(*cell) {
+                    return self.cell_expr(*cell);
+                }
+            } else if let Root::Value(v) = root {
+                if path == [Proj::Deref] && self.unboxed_map_key_cell(*v).is_some() {
+                    return self.expr_of(*v);
+                }
+            }
+        }
+        let walk = self.walk_place(root, path)?;
+        if value::is_str(self.table, walk.ty) {
+            return Ok(match (walk.meta, mutable) {
+                (
+                    PlaceMeta::Str(StrPlace::Fat {
+                        mutable: true,
+                        identity,
+                    }),
+                    true,
+                ) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
+                    if self.needs_byte_slice_ref() {
+                        shim_call(ShimHelper::ByteSliceRef, vec![value])
+                    } else {
+                        value
+                    }
+                }
+                (
+                    PlaceMeta::Str(StrPlace::Fat {
+                        mutable: false,
+                        identity,
+                    }),
+                    true,
+                ) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
+                    let live = shim_call(ShimHelper::DetachStrMemo, vec![value]);
+                    if self.needs_byte_slice_ref() {
+                        shim_call(ShimHelper::ByteSliceRef, vec![live])
+                    } else {
+                        live
+                    }
+                }
+                (PlaceMeta::Str(StrPlace::Fat { identity, .. }), false) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
+                    if self.is_fat_str() {
+                        if self.needs_byte_slice_ref() {
+                            shim_call(ShimHelper::ByteSliceRef, vec![value])
+                        } else {
+                            value
+                        }
+                    } else {
+                        self.bytes_to_str(value)
+                    }
+                }
+                (PlaceMeta::Str(StrPlace::Thin { identity }), false) => identity,
+                (PlaceMeta::Str(StrPlace::Thin { identity }), true) => {
+                    self.str_to_bytes_mut(identity)
+                }
+                (PlaceMeta::FatIdentity(identity), false) => identity,
+                (PlaceMeta::FatIdentity(identity), true) => self.str_to_bytes_mut(identity),
+                (_, false) => self.read_place(&walk.place),
+                (_, true) => {
+                    let value = self.read_place(&walk.place);
+                    self.str_to_bytes_mut(value)
+                }
+            });
+        }
+        if let PlaceMeta::FatIdentity(identity) = walk.meta {
+            if self.needs_byte_slice_ref() {
+                if let Some(TypeKind::Slice(element)) = value::kind(self.table, walk.ty) {
+                    if let Some(TypeKind::Integer {
+                        width: mires_object::jir::types::IntWidth::W8,
+                        signed,
+                    }) = value::kind(self.table, *element)
+                    {
+                        let mut args = vec![identity];
+                        if *signed {
+                            args.push(Expr::Bool(true));
+                        }
+                        return Ok(shim_call(ShimHelper::ByteSliceRef, args));
+                    }
+                }
+            }
+            return Ok(identity);
+        }
+        if let JsPlace::Array {
+            pointer,
+            length: width,
+            ..
+        } = &walk.place
+        {
+            if self.table.is_indirect(walk.ty) {
+                if let Some((element, _)) = self.flat_array_shape(walk.ty) {
+                    let seeds = self.matching_borrow_array_ref_seeds(walk.ty, root, path, mutable);
+                    return Ok(self.raw_array_to_ref_for(
+                        walk.ty,
+                        element,
+                        *width,
+                        pointer.clone(),
+                        seeds.as_deref(),
+                    ));
+                }
+                return Ok(shim_call(
+                    ShimHelper::ArrayRef,
+                    vec![pointer.clone(), jsast::num(*width as f64)],
+                ));
+            }
+            return Ok(pointer.clone());
+        }
+        if let JsPlace::FlatSub {
+            buf, off, width, ..
+        } = walk.place
+        {
+            let (pre, buf_tail) = super::ptr::peel_seq(buf);
+            let window = super::ptr::sequenced_vec(pre, ptr::window_slot(buf_tail, off, width));
+            if let Some((element, _)) = self.flat_array_shape(walk.ty) {
+                let seeds = self.matching_borrow_array_ref_seeds(walk.ty, root, path, mutable);
+                return Ok(self.raw_array_to_ref_for(
+                    walk.ty,
+                    element,
+                    width,
+                    window,
+                    seeds.as_deref(),
+                ));
+            }
+            return Ok(shim_call(
+                ShimHelper::ArrayRef,
+                vec![window, jsast::num(width as f64), jsast::num(1.0)],
+            ));
+        }
+        if let JsPlace::Unit(address) = walk.place {
+            return Ok(address);
+        }
+        if let JsPlace::SoaElem {
+            buf, off, sub_path, ..
+        } = walk.place
+        {
+            if sub_path.is_empty() {
+                return Ok(ptr::slot(buf, off));
+            }
+            return Err(decline(
+                OpClass::Place,
+                "escaping borrow of SoA nested sub-aggregate",
+            ));
+        }
+        if matches!(walk.place, JsPlace::SoaBool { .. }) {
+            return Err(decline(OpClass::Place, "escaping borrow of SoA bool field"));
+        }
+        if matches!(walk.place, JsPlace::FlatI64Elem { .. }) {
+            return Err(decline(
+                OpClass::Place,
+                "escaping borrow of FlatI64Array element",
+            ));
+        }
+        if self.table.is_indirect(walk.ty) {
+            let value = self.read_place(&walk.place);
+            if self.needs_byte_slice_ref() {
+                if let Some(TypeKind::Slice(element)) =
+                    value::kind(self.table, self.table.peeled(walk.ty))
+                {
+                    if let Some(TypeKind::Integer {
+                        width: mires_object::jir::types::IntWidth::W8,
+                        signed,
+                    }) = value::kind(self.table, self.table.peeled(*element))
+                    {
+                        let mut args = vec![value];
+                        if *signed {
+                            args.push(Expr::Bool(true));
+                        }
+                        return Ok(shim_call(ShimHelper::ByteSliceRef, args));
+                    }
+                }
+            }
+            return Ok(value);
+        }
+        self.slot_of(walk.place, walk.ty)
+    }
+
+    /// Detects `&raw const agg.field` / `&agg.field as *const Leaf` where `agg` is a zero-padding
+    /// homogeneous POD aggregate over `Leaf` (`count >= 2`, e.g. `&points[idx].x as *const f32` in
+    /// `lyon_path::interpolated_attributes`) and lowers it to `__rt.pod_elem_view(agg_slot, count,
+    /// dag[, elem_off])` so downstream `slice::from_raw_parts` and pointer arithmetic can walk across
+    /// sibling fields and adjacent elements in the enclosing buffer.
+    fn try_pod_elem_field_raw_view(
+        &mut self,
+        result: Option<ValueId>,
+        root: &Root,
+        path: &[Proj],
+    ) -> Res<Option<Expr>> {
+        // Unfold single-use inlined `BorrowView`/`RawView` chains (e.g. `RawView([Deref])` over
+        // `BorrowView([Deref, Index(idx), Field(0)])`), bounded to 8 hops.
+        let mut cur_root = *root;
+        let mut cur_path: Vec<Proj> = path.to_vec();
+        for _ in 0..8 {
+            if let (Root::Value(v), Some(Proj::Deref)) = (cur_root, cur_path.first()) {
+                if self.is_inline(v) {
+                    if let Some(Op {
+                        kind:
+                            OpKind::BorrowView {
+                                root: inner_root,
+                                path: inner_path,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: inner_root,
+                                path: inner_path,
+                                ..
+                            },
+                        ..
+                    }) = self.def_of(v)
+                    {
+                        cur_root = *inner_root;
+                        let mut combined = inner_path.clone();
+                        combined.extend_from_slice(&cur_path[1..]);
+                        cur_path = combined;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if cur_path.is_empty() {
+            return Ok(None);
+        }
+        // Bail before emitting any AST if the place lands inside an SoA container.
+        if let Root::Value(v) = cur_root {
+            if self.state.has_soa_elem_or_sub(v) || self.is_inline_soa_view(v) {
+                return Ok(None);
+            }
+        }
+        // Symbolically walk types along `cur_path` to find the trailing pure-`Proj::Field` suffix.
+        let Some(mut ty) = self.func.root_ty(cur_root) else {
+            return Ok(None);
+        };
+        // `step_tys[i]` is the type *before* applying `cur_path[i]`; `step_tys[len]` is the leaf type.
+        let mut step_tys: Vec<TypeId> = Vec::with_capacity(cur_path.len() + 1);
+        let mut field_offsets: Vec<Option<u64>> = Vec::with_capacity(cur_path.len());
+        let mut variant: Option<u32> = None;
+        for proj in &cur_path {
+            step_tys.push(ty);
+            match proj {
+                Proj::Downcast { variant: v } => {
+                    variant = Some(*v);
+                    field_offsets.push(None);
+                }
+                Proj::Deref => {
+                    let Some(pt) = value::pointee_of(self.table, ty) else {
+                        return Ok(None);
+                    };
+                    if self.soa_layout(pt).is_some() {
+                        return Ok(None);
+                    }
+                    ty = pt;
+                    variant = None;
+                    field_offsets.push(None);
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let peeled = self.table.peeled(ty);
+                    let elem = match self.table.get(peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            *element
+                        }
+                        _ => return Ok(None),
+                    };
+                    if self.soa_layout(elem).is_some() {
+                        return Ok(None);
+                    }
+                    ty = elem;
+                    variant = None;
+                    field_offsets.push(None);
+                }
+                Proj::Subslice { .. } => {
+                    variant = None;
+                    field_offsets.push(None);
+                }
+                Proj::Field {
+                    field,
+                    ty: field_ty,
+                } => {
+                    if variant.is_some() {
+                        field_offsets.push(None);
+                    } else {
+                        let off = self.table.field(ty, None, *field).map(|d| d.offset);
+                        field_offsets.push(off);
+                    }
+                    if self.soa_layout(*field_ty).is_some() {
+                        return Ok(None);
+                    }
+                    ty = *field_ty;
+                    variant = None;
+                }
+            }
+        }
+        let leaf_ty = ty;
+        if self.table.is_zst(leaf_ty) || !is_slot_pointee(self.table, leaf_ty) {
+            return Ok(None);
+        }
+        let Some(elem_size) = value::size_of(self.table, leaf_ty).filter(|&s| s > 0) else {
+            return Ok(None);
+        };
+        // Find the start of the contiguous trailing pure-`Proj::Field` suffix.
+        let mut suffix_start = cur_path.len();
+        while suffix_start > 0
+            && matches!(cur_path[suffix_start - 1], Proj::Field { .. })
+            && field_offsets[suffix_start - 1].is_some()
+        {
+            suffix_start -= 1;
+        }
+        if suffix_start == cur_path.len() {
+            return Ok(None);
+        }
+        // Choose the outermost boundary `k` in `suffix_start..cur_path.len()` whose aggregate type
+        // is a zero-padding homogeneous POD aggregate of `>= 2` elements of `leaf_ty`.
+        let mut matched: Option<(usize, TypeId, u64, Expr, u64)> = None;
+        for k in suffix_start..cur_path.len() {
+            let agg_ty = step_tys[k];
+            if !self.table.is_indirect(agg_ty)
+                || self.soa_layout(agg_ty).is_some()
+                || self.pod_flat_layout(agg_ty).is_some()
+            {
+                continue;
+            }
+            let suffix_byte_offset: u64 = field_offsets[k..].iter().flatten().sum();
+            if !suffix_byte_offset.is_multiple_of(elem_size) {
+                continue;
+            }
+            // Preserve `field_ptr` (`Arc::as_ptr` / `Rc::as_ptr` / `container_of`) when projecting
+            // a non-zero-offset field out of a `Slot` pointer deref (e.g. `ArcInner<usize>::data`).
+            if suffix_byte_offset > 0
+                && k > 0
+                && matches!(cur_path[k - 1], Proj::Deref)
+                && value::is_slot(self.table, step_tys[k - 1])
+            {
+                continue;
+            }
+            if let Some((count, dag)) = self.classify_pod_elem_dag(agg_ty, leaf_ty, true) {
+                if count >= 2 {
+                    matched = Some((k, agg_ty, count, dag, suffix_byte_offset / elem_size));
+                    break;
+                }
+            }
+        }
+        let Some((k, agg_ty, count, dag, elem_off)) = matched else {
+            return Ok(None);
+        };
+        if self.opts.is_optimized()
+            && result.is_some_and(|r| {
+                matches!(
+                    self.field_raw_view_mode(r),
+                    FieldRawViewMode::SingleElementOnly { .. }
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let walk_prefix = self.walk_place(&cur_root, &cur_path[..k])?;
+        if matches!(
+            walk_prefix.place,
+            JsPlace::SoaElem { .. }
+                | JsPlace::SoaBool { .. }
+                | JsPlace::Unit(_)
+                | JsPlace::ByteAt { .. }
+                | JsPlace::FlatSub { .. }
+        ) {
+            return Ok(None);
+        }
+        let parent_slot = match walk_prefix.meta {
+            PlaceMeta::FatIdentity(identity)
+            | PlaceMeta::Str(
+                StrPlace::Thin { identity }
+                | StrPlace::Fat {
+                    identity: Some(identity),
+                    ..
+                },
+            ) => self.ref_to_raw(agg_ty, identity),
+            PlaceMeta::ObjectValue => {
+                let obj = self.read_place(&walk_prefix.place);
+                self.ref_to_raw(agg_ty, obj)
+            }
+            _ => self.slot_of(walk_prefix.place, agg_ty)?,
+        };
+        let mut args = vec![parent_slot, jsast::num(count as f64), dag];
+        if elem_off > 0 {
+            args.push(jsast::num(elem_off as f64));
+        }
+        Ok(Some(shim_call(ShimHelper::PodElemView, args)))
+    }
+
+    /// `&raw const place` / `&raw mut place` (`place.rs::codegen_raw_ptr`).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "conservative raw_view entrypoint preserved for unit tests and direct callers"
+        )
+    )]
+    pub fn raw_view(&mut self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
+        self.raw_view_for(None, root, path, mutable)
+    }
+
+    /// Like [`Self::raw_view`], carrying the defining SSA [`ValueId`] when available so local
+    /// single-element use analysis can skip `pod_elem_view` and safe same-block `field_ptr` calls.
+    pub(in crate::lower::js) fn raw_view_for(
+        &mut self,
+        result: Option<ValueId>,
+        root: &Root,
+        path: &[Proj],
+        mutable: bool,
+    ) -> Res<Expr> {
+        if let Some(view) = self.try_pod_elem_field_raw_view(result, root, path)? {
+            return Ok(view);
+        }
+        let walk = self.walk_place(root, path)?;
+        if value::is_str(self.table, walk.ty) {
+            return Ok(match (walk.meta, mutable) {
+                (
+                    PlaceMeta::Str(StrPlace::Fat {
+                        mutable: false,
+                        identity,
+                    }),
+                    true,
+                ) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
+                    shim_call(ShimHelper::DetachStrMemo, vec![value])
+                }
+                (PlaceMeta::Str(StrPlace::Fat { identity, .. }), _) => {
+                    identity.unwrap_or_else(|| self.read_place(&walk.place))
+                }
+                (PlaceMeta::Str(StrPlace::Thin { identity }), true) => {
+                    self.str_to_bytes_mut(identity)
+                }
+                (PlaceMeta::Str(StrPlace::Thin { identity }), false) => self.str_to_bytes(identity),
+                (PlaceMeta::FatIdentity(identity), true) => self.str_to_bytes_mut(identity),
+                (PlaceMeta::FatIdentity(identity), false) => self.str_to_bytes(identity),
+                (_, true) => {
+                    let value = self.read_place(&walk.place);
+                    self.str_to_bytes_mut(value)
+                }
+                (_, false) => {
+                    let value = self.read_place(&walk.place);
+                    self.str_to_bytes(value)
+                }
+            });
+        }
+        if let PlaceMeta::FatIdentity(identity) = walk.meta {
+            return Ok(self.ref_to_raw(walk.ty, identity));
+        }
+        if let JsPlace::Unit(address) = walk.place {
+            return Ok(address);
+        }
+        if let JsPlace::SoaElem {
+            buf, off, sub_path, ..
+        } = walk.place
+        {
+            if sub_path.is_empty() {
+                return Ok(ptr::slot(buf, off));
+            }
+            return Err(decline(
+                OpClass::Place,
+                "escaping raw pointer to SoA nested sub-aggregate",
+            ));
+        }
+        if matches!(walk.place, JsPlace::SoaBool { .. }) {
+            return Err(decline(
+                OpClass::Place,
+                "escaping raw pointer to SoA bool field",
+            ));
+        }
+        if let JsPlace::FlatSub {
+            buf, off, width, ..
+        } = walk.place
+        {
+            let (pre, buf_tail) = super::ptr::peel_seq(buf);
+            return Ok(super::ptr::sequenced_vec(
+                pre,
+                ptr::window_slot(buf_tail, off, width),
+            ));
+        }
+        if let JsPlace::Array {
+            pointer, length: 0, ..
+        } = walk.place
+        {
+            let mut args = vec![pointer, jsast::num(0)];
+            if let Some((element, _)) = self.flat_array_shape(walk.ty) {
+                if let Some(elem_size) = self
+                    .table
+                    .get(element)
+                    .and_then(|d| d.layout.size())
+                    .filter(|&s| s > 0)
+                {
+                    args.push(jsast::num(elem_size as f64));
+                }
+            }
+            return Ok(shim_call(ShimHelper::ArrayRef, args));
+        }
+        if !is_slot_pointee(self.table, walk.ty) {
+            return Ok(self.read_place(&walk.place));
+        }
+        match walk.meta {
+            // An aggregate held as a value: its box, whatever expression the value was read with.
+            PlaceMeta::ObjectValue => {
+                return Ok(shim_call(
+                    ShimHelper::Box,
+                    vec![self.read_place(&walk.place)],
+                ));
+            }
+            PlaceMeta::Field(FieldPlaceMeta {
+                parent_slot: Some((parent_slot, key, offset)),
+                ..
+            }) => {
+                let elide_field_ptr = self.opts.is_optimized()
+                    && !self.table.is_indirect(walk.ty)
+                    && (value::size_of(self.table, walk.ty) != Some(1)
+                        || !self.byte_views.raw_byte_derefs())
+                    && result.is_some_and(|r| {
+                        self.field_raw_view_mode(r)
+                            == FieldRawViewMode::SingleElementOnly {
+                                elide_field_ptr: true,
+                            }
+                    });
+                if !elide_field_ptr {
+                    let key_expr = match key {
+                        FieldKey::Name(name) => jsast::string(self.interns.str(name).unwrap_or("")),
+                        FieldKey::Index(index) => jsast::num(f64::from(index)),
+                        FieldKey::Transparent => jsast::undefined(),
+                    };
+                    let indirect = self.table.is_indirect(walk.ty);
+                    let mode = if indirect {
+                        1.0
+                    } else if value::size_of(self.table, walk.ty) == Some(1) {
+                        2.0
+                    } else {
+                        0.0
+                    };
+                    return Ok(shim_call(
+                        ShimHelper::FieldPtr,
+                        vec![
+                            parent_slot,
+                            key_expr,
+                            jsast::num(mode),
+                            jsast::num(offset as f64),
+                        ],
+                    ));
+                }
+            }
+            PlaceMeta::Field(FieldPlaceMeta {
+                owned_slot: true, ..
+            }) if self.table.is_indirect(walk.ty) => match walk.place {
+                JsPlace::Var(Expr::Member(base, name)) => {
+                    return Ok(ptr::owned_field_slot(*base, jsast::string(name)));
+                }
+                JsPlace::Var(Expr::Index(base, key)) => {
+                    return Ok(ptr::owned_field_slot(*base, *key));
+                }
+                place => return self.slot_of(place, walk.ty),
+            },
+            _ => {}
+        }
+        self.slot_of(walk.place, walk.ty)
+    }
+
+    /// The slot naming a place: the place walk, run backwards (`place.rs::slot_of`).
+    fn slot_of(&self, place: JsPlace, ty: TypeId) -> Res<Expr> {
+        match place {
+            JsPlace::Var(Expr::Index(base, key)) if reborrowed(&base, &key).is_some() => {
+                Ok(reborrowed(&base, &key)
+                    .cloned()
+                    .unwrap_or_else(jsast::undefined))
+            }
+            JsPlace::Var(Expr::Index(base, key)) => Ok(ptr::slot(*base, *key)),
+            JsPlace::Var(Expr::Member(base, name)) => Ok(ptr::slot(*base, jsast::string(name))),
+            JsPlace::Slot { pointer, .. } | JsPlace::Array { pointer, .. } => Ok(pointer),
+            JsPlace::FlatSub {
+                buf, off, width, ..
+            } => {
+                let (pre, buf_tail) = super::ptr::peel_seq(buf);
+                Ok(super::ptr::sequenced_vec(
+                    pre,
+                    ptr::window_slot(buf_tail, off, width),
+                ))
+            }
+            JsPlace::ByteAt { buf, off, .. } => Ok(ptr::slot(buf, off)),
+            JsPlace::SoaElem {
+                buf, off, sub_path, ..
+            } => {
+                if sub_path.is_empty() {
+                    Ok(ptr::slot(buf, off))
+                } else {
+                    Err(decline(
+                        OpClass::Place,
+                        "escaping slot pointer to SoA nested sub-aggregate",
+                    ))
+                }
+            }
+            JsPlace::SoaBool { .. } => Err(decline(
+                OpClass::Place,
+                "escaping slot pointer to SoA bool field",
+            )),
+            JsPlace::FlatI64Elem { .. } => Err(decline(
+                OpClass::Place,
+                "escaping slot pointer to FlatI64Array element",
+            )),
+            // No storage, so no slot either: the pointer is the address the run shares.
+            JsPlace::Unit(address) => Ok(address),
+            JsPlace::Deref(value) if self.table.is_zst(ty) => Ok(value),
+            JsPlace::Deref(value) | JsPlace::Var(value) => {
+                if self.table.is_indirect(ty) {
+                    Ok(self.ref_to_raw(ty, value))
+                } else {
+                    Err(decline(
+                        OpClass::Place,
+                        "the address of a direct value that is not in a cell (the place has no container to be the buf of)",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Whether `base_off` for an SoA slice indexing step is provably always `0`, allowing
+    /// `0 + index` to fold directly to `index`.
+    fn is_zero_slice_off(&self, root: &Root, step: usize, base_off: &Expr) -> bool {
+        if super::ast_util::is_zero_num(base_off) {
+            return true;
+        }
+        if step != 1 {
+            return false;
+        }
+        let Root::Value(slice_v) = root else {
+            return false;
+        };
+        if !self.plan.physical_slices.contains(slice_v) {
+            return false;
+        }
+        let Some(def) = self.def_of(*slice_v) else {
+            return false;
+        };
+        let is_vec_as_slice = matches!(
+            &def.kind,
+            mires_jir_ssa::repr::OpKind::Call {
+                semantic: mires_object::jir::semantic::CallSemantic::Standard(
+                    mires_object::jir::semantic::StandardOperation::VecAsSlice
+                        | mires_object::jir::semantic::StandardOperation::NativeVecAsSlice
+                        | mires_object::jir::semantic::StandardOperation::NativeVecAsMutSlice,
+                ),
+                ..
+            }
+        );
+        if !is_vec_as_slice {
+            return false;
+        }
+        let Some(slice_name) = self.plan.names.get(slice_v) else {
+            return false;
+        };
+        // Ensure no other SSA value was coalesced onto `slice_name` and no edge copy overwrites it.
+        if self
+            .plan
+            .names
+            .iter()
+            .any(|(v, n)| v != slice_v && n == slice_name)
+        {
+            return false;
+        }
+        for copies in self.plan.copies.values() {
+            for copy in copies {
+                if let crate::lower::plan::CopyOperand::Value(dst) = copy.dst {
+                    if dst == *slice_v || self.plan.names.get(&dst).is_some_and(|n| n == slice_name)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The metadata half of a fat pointer (`place.rs::ptr_metadata`).
+    pub fn ptr_metadata(&self, pointer_ty: TypeId, value: Expr) -> Res<Expr> {
+        let table = self.table;
+        let Some(pointee) = value::pointee_of(table, pointer_ty) else {
+            return Err(decline(OpClass::Rvalue, "PtrMetadata of a non-pointer"));
+        };
+        match value::kind(table, pointee) {
+            Some(TypeKind::Slice(_)) => Ok(self.slice_len(value)),
+            Some(TypeKind::Dynamic { .. }) => Ok(jsast::member(value, META)),
+            Some(TypeKind::Str) => Ok(if self.is_fat_str_ptr(pointer_ty) {
+                self.slice_len(value)
+            } else {
+                self.str_len(value)
+            }),
+            _ if table.get(pointee).is_some_and(|d| d.layout.is_sized()) => Ok(jsast::undefined()),
+            _ if table.unsized_tail(pointee).is_some() => Ok(jsast::member(value, META)),
+            _ => Err(decline(
+                OpClass::Rvalue,
+                "PtrMetadata of a pointee whose metadata has no JavaScript form",
+            )),
+        }
+    }
+
+    pub(super) fn read_flat_sub(&mut self, buf: Expr, off: Expr, width: u64, ty: TypeId) -> Expr {
+        let (mut pre, buf_tail) = super::ptr::peel_seq(buf);
+        if self.byte_views.raw_byte_derefs() {
+            let raw_read = shim_call(
+                ShimHelper::ReadArray,
+                vec![
+                    ptr::window_slot(buf_tail, off, width),
+                    jsast::num(width as f64),
+                ],
+            );
+            let read_expr = if let Some(layout) = self.pod_flat_layout(ty) {
+                self.coerce_pod_flat_typed_array(raw_read, layout.elem)
+            } else {
+                raw_read
+            };
+            return super::ptr::sequenced_vec(pre, read_expr);
+        }
+        let pod_elem = self.pod_flat_layout(ty).map(|l| l.elem);
+        let b = if pod_elem.is_some() {
+            let (buf_setup, b) = self.reread(buf_tail, &[]);
+            if let Some(s) = buf_setup {
+                pre.push(s);
+            }
+            b
+        } else {
+            buf_tail
+        };
+        let o = if matches!(off, Expr::Num(_) | Expr::Ident(_)) {
+            off
+        } else {
+            let (off_setup, o) = self.reread(off, &[]);
+            if let Some(s) = off_setup {
+                pre.push(s);
+            }
+            o
+        };
+        let end = flat_offset_const(o.clone(), width);
+        let slice_call = jsast::method_call(b.clone(), "slice", vec![o, end]);
+        let expr = if let Some(elem) = pod_elem {
+            let is_view = jsast::call(jsast::member(jsast::id("ArrayBuffer"), "isView"), vec![b]);
+            let coerced = jsast::new(jsast::id(elem.ta_ctor()), vec![slice_call.clone()]);
+            jsast::cond(is_view, slice_call, coerced)
+        } else {
+            slice_call
+        };
+        super::ptr::sequenced_vec(pre, expr)
+    }
+
+    pub(super) fn write_flat_sub_stmts(
+        &mut self,
+        buf: Expr,
+        off: Expr,
+        width: u64,
+        value: Expr,
+    ) -> Vec<Stmt> {
+        let (pre, buf_tail) = super::ptr::peel_seq(buf);
+        let mut stmts: Vec<Stmt> = pre.into_iter().map(jsast::expr_stmt).collect();
+        if width == 0 {
+            if !jsast::is_droppable(&buf_tail) {
+                stmts.push(jsast::expr_stmt(buf_tail));
+            }
+            if !jsast::is_droppable(&off) {
+                stmts.push(jsast::expr_stmt(off));
+            }
+            if !jsast::is_droppable(&value) {
+                stmts.push(jsast::expr_stmt(value));
+            }
+            return stmts;
+        }
+        if self.byte_views.raw_byte_derefs() {
+            stmts.push(jsast::expr_stmt(shim_call(
+                ShimHelper::WriteArray,
+                vec![ptr::window_slot(buf_tail, off, width), value],
+            )));
+            return stmts;
+        }
+        let b = if matches!(buf_tail, Expr::Ident(_))
+            && !super::ast_util::expr_has_side_effect(&off)
+            && !super::ast_util::expr_has_side_effect(&value)
+        {
+            buf_tail
+        } else {
+            let (bind, id) = self.temp(buf_tail);
+            stmts.push(bind);
+            id
+        };
+        let o = if matches!(off, Expr::Num(_) | Expr::Ident(_))
+            && !super::ast_util::expr_has_side_effect(&value)
+        {
+            off
+        } else {
+            let (bind, id) = self.temp(off);
+            stmts.push(bind);
+            id
+        };
+        let v = if matches!(value, Expr::Ident(_)) {
+            value
+        } else {
+            let (bind, id) = self.temp(value);
+            stmts.push(bind);
+            id
+        };
+        let is_view = jsast::call(
+            jsast::member(jsast::id("ArrayBuffer"), "isView"),
+            vec![b.clone()],
+        );
+        let fast = vec![jsast::expr_stmt(jsast::method_call(
+            b.clone(),
+            "set",
+            vec![v.clone(), o.clone()],
+        ))];
+        let slow = vec![jsast::expr_stmt(shim_call(
+            ShimHelper::WriteArray,
+            vec![ptr::window_slot(b, o, width), v],
+        ))];
+        stmts.push(jsast::if_else(is_view, fast, slow));
+        stmts
+    }
+
+    pub(super) fn coerce_pod_flat_typed_array(
+        &mut self,
+        expr: Expr,
+        elem: crate::plan::pod_flat::PodFlatElem,
+    ) -> Expr {
+        let (setup, r) = self.reread(expr, &[]);
+        let is_view = jsast::call(
+            jsast::member(jsast::id("ArrayBuffer"), "isView"),
+            vec![r.clone()],
+        );
+        let coerced = jsast::new(jsast::id(elem.ta_ctor()), vec![r.clone()]);
+        super::ptr::sequenced(setup, jsast::cond(is_view, r, coerced))
+    }
+}
+
+fn flat_offset_const(base: Expr, delta: u64) -> Expr {
+    const SAFE_OFFSET_LIMIT: f64 = 4_503_599_627_370_495.0;
+    if delta == 0 {
+        return base;
+    }
+    if let Expr::Num(n) = base {
+        if n.is_finite() && n.fract() == 0.0 && n.abs() <= SAFE_OFFSET_LIMIT {
+            return jsast::num(n + delta as f64);
+        }
+    }
+    if let Expr::Binary(BinOp::Add, lhs, rhs) = &base {
+        if let Expr::Num(k) = rhs.as_ref() {
+            if k.is_finite() && k.fract() == 0.0 && k.abs() <= SAFE_OFFSET_LIMIT {
+                return jsast::binary(BinOp::Add, (**lhs).clone(), jsast::num(k + delta as f64));
+            }
+        }
+    }
+    jsast::binary(BinOp::Add, base, jsast::num(delta as f64))
+}
+
+fn flat_offset_expr(base: Expr, index: Expr) -> Expr {
+    if base == jsast::num(0) {
+        return index;
+    }
+    if index == jsast::num(0) {
+        return base;
+    }
+    jsast::binary(BinOp::Add, base, index)
+}
+
+/// Whether a raw pointer to a place of type `ty` held as a value is the object's `__rt.box`
+/// (`ptr.rs::ref_to_raw`): a sized, non-zero-sized aggregate whose reference is the object itself.
+pub(super) fn is_object(table: &TypeTable, ty: TypeId) -> bool {
+    table.is_indirect(ty) && is_slot_pointee(table, ty) && table.unsized_tail(ty).is_none()
+}
+
+/// Whether an element of an array or slice of type `base_ty` has no storage to name
+/// ([`JsPlace::Unit`], `place.rs::element_is_unit`): the base is a zero-sized array, which is
+/// `undefined` like every zero-sized value, or the element is zero-sized, which a slice holds
+/// nowhere at all: its `buf` is only the data pointer it was built from (`undefined` when it was
+/// unsized from such an array, a dangling address under a collection that never allocated).
+pub fn element_is_unit(table: &TypeTable, base_ty: TypeId, element: TypeId) -> bool {
+    table.is_zst(base_ty) || table.is_zst(element)
+}
+
+/// Whether the walk of `path` from a root of type `root_ty` reaches a place with no storage. Such
+/// a place does not spell the index that selected it, and is not spelled at all where it is only
+/// read or written, so the plan keeps every operand of the view (its root value and its indices)
+/// out of the inline set: an inline value is evaluated where it is spelled or not at all. A step
+/// whose type the table cannot answer counts as reaching one, which costs a name, never an
+/// evaluation.
+pub fn reaches_unit(table: &TypeTable, root_ty: TypeId, path: &[Proj]) -> bool {
+    let mut ty = Some(root_ty);
+    for proj in path {
+        match proj {
+            Proj::Deref => ty = ty.and_then(|ty| value::pointee_of(table, ty)),
+            Proj::Field { ty: field, .. } => ty = Some(*field),
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let element = ty.and_then(|ty| match value::kind(table, ty) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                        Some(*element)
+                    }
+                    _ => None,
+                });
+                match (ty, element) {
+                    (Some(base), Some(element)) if !element_is_unit(table, base, element) => {
+                        ty = Some(element);
+                    }
+                    _ => return true,
+                }
+            }
+            Proj::Subslice { .. } if ty.is_none_or(|ty| table.is_zst(ty)) => return true,
+            Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+        }
+    }
+    false
+}
+
+/// The pointer `p` of a `p.buf[p.off]` place.
+fn reborrowed<'e>(base: &'e Expr, key: &'e Expr) -> Option<&'e Expr> {
+    let (Expr::Member(buffer, buf), Expr::Member(offset, off)) = (base, key) else {
+        return None;
+    };
+    (buf == BUF && off == OFF && buffer == offset).then_some(&**buffer)
+}
+
+/// `base + index`, with the `+ 0` of an unshifted slice folded away.
+pub fn offset(base: Expr, index: Expr) -> Expr {
+    if index == jsast::num(0) {
+        return base;
+    }
+    jsast::binary(BinOp::Add, base, index)
+}

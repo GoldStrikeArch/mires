@@ -4,7 +4,7 @@
 //   node scripts/build-shim.mjs --check  # verify runtime/shim.js matches byte-for-byte
 //
 // `runtime/shim/*.js` are plain-JS fragments concatenated in manifest order with no
-// separator bytes inserted. `jsc-runtime/src/runtime_shim.rs` embeds the exact same
+// separator bytes inserted. `mires-runtime/src/runtime_shim.rs` embeds the exact same
 // ordered fragments via `concat!(include_str!(...), ...)` and tests verify lockstep
 // between `runtime/shim/manifest.json`, `SHIM_PARTS`, and `runtime/shim.js`.
 

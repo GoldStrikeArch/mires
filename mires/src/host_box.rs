@@ -508,7 +508,7 @@ pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// `mires` target markers lowered by `jsc-link/src/lower/js/host_box.rs`
+// `mires` target markers lowered by `mires-link/src/lower/js/host_box.rs`
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(mires)]

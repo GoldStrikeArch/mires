@@ -19,7 +19,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "assertion `left == right` failed (64-bit byte-slice integer/float reads return 0 or truncated values in release profiles; pass 100% in dev)",
-      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation/borrow/Move-alias soundness check in jsc-link/src/lower/js/rvalue.rs::extract_byte_splat_source). Removed all 73 releaseSkippedTests on bytes@1.12.2 (verified 1,076/1,075/1,075 passing across dev/release-size/release-speed) and all 6 releaseSkippedTests on rmp-serde@1.3.1 (121/121/121 passing, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation/borrow/Move-alias soundness check in mires-link/src/lower/js/rvalue.rs::extract_byte_splat_source). Removed all 73 releaseSkippedTests on bytes@1.12.2 (verified 1,076/1,075/1,075 passing across dev/release-size/release-speed) and all 6 releaseSkippedTests on rmp-serde@1.3.1 (121/121/121 passing, 0 skips, RCGJS_WITNESS_CHECK=1).",
       "fixedOnCommit": "eca3e163"
     },
     {
@@ -34,7 +34,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "assertion failed: had_errors (6 multibyte decode_to_cow tests fail in release profiles; pass 100% in dev)",
-      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: added missing WAW check written_between.contains(dst) in jsc-link/src/lower/js/loop_opt/hoist.rs::sink_in_loop_block). Removed all 6 releaseSkippedTests on encoding_rs@0.8.44 (verified 151/150/150 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: added missing WAW check written_between.contains(dst) in mires-link/src/lower/js/loop_opt/hoist.rs::sink_in_loop_block). Removed all 6 releaseSkippedTests on encoding_rs@0.8.44 (verified 151/150/150 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
       "fixedOnCommit": "e08a9cd9"
     },
     {
@@ -48,7 +48,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "HIR character-class intersection and symmetric-difference tests panic in release-speed (pass 100% in dev)",
-      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: changed alias_edges in jsc-link/src/lower/js/loop_opt/guards.rs::fold_fresh_array_const_reads to Vec<(String, String)> + Stmt::Labeled invalidation). Removed all 5 releaseSkippedTests on regex-syntax@0.8.12 (verified 147/147/147 passing across dev/release-size/release-speed, RCGJS_WITNESS_CHECK=1).",
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: changed alias_edges in mires-link/src/lower/js/loop_opt/guards.rs::fold_fresh_array_const_reads to Vec<(String, String)> + Stmt::Labeled invalidation). Removed all 5 releaseSkippedTests on regex-syntax@0.8.12 (verified 147/147/147 passing across dev/release-size/release-speed, RCGJS_WITNESS_CHECK=1).",
       "fixedOnCommit": "e08a9cd9"
     },
     {
@@ -72,7 +72,7 @@
       ],
       "kind": "runtime_crash",
       "error": "TypeError: Invalid value used as weak map key in WeakMap.set inside __rt.box via zerocopy::FromBytes::read_from_bytes -> Unalign::into_inner -> zerocopy::util::transmute_unchecked -> ManuallyDrop::into_inner",
-      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: union field punning lowering in jsc-link/src/lower/js/{emit,unsize}.rs::try_emit_union_field_pun for zerocopy::util::transmute_unchecked). Un-ignored oracle/crates/tests/{rand.rs,zerocopy.rs} (verified 3/3 and 2/2 passing) and removed all MIRES-ECO-004 skips across rand@0.9.5 (89/89 across all 3 profiles), litemap@0.8.3 (27/27, 0 skips), and base64@0.22.1 (13/13 in release-size/release-speed; roundtrip_random_ dev-only V8 4 GiB heap limit kept as devSkippedTests).",
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: union field punning lowering in mires-link/src/lower/js/{emit,unsize}.rs::try_emit_union_field_pun for zerocopy::util::transmute_unchecked). Un-ignored oracle/crates/tests/{rand.rs,zerocopy.rs} (verified 3/3 and 2/2 passing) and removed all MIRES-ECO-004 skips across rand@0.9.5 (89/89 across all 3 profiles), litemap@0.8.3 (27/27, 0 skips), and base64@0.22.1 (13/13 in release-size/release-speed; roundtrip_random_ dev-only V8 4 GiB heap limit kept as devSkippedTests).",
       "fixedOnCommit": "e08a9cd9"
     },
     {
@@ -89,7 +89,7 @@
       ],
       "kind": "compile_refusal",
       "error": "core/src/ptr/const_ptr.rs:49:9: rustc_codegen_js cannot cast a pointer to time::num_fmt::truncated_subsecond_from_nanos::Digits into a pointer to [std::mem::MaybeUninit<u8>; 9]",
-      "mitigation": "Fixed in jsc-link/src/lower/js/ptr.rs (allow unequal-size HomogeneousBytes -> [u8/i8; N] via pod_window_slot(pod_byte_view(...), N)) and jsc-link/src/analysis/byte_views.rs (classify pod_byte_to_byte_array). Enabled Time::to_string()/Rfc3339 formatting in oracle/crates/tests/time.rs (2/2 x 3) and tests/helper_macro.rs in handlebars@6.4.4 (47/47 x 3, 0 skips)."
+      "mitigation": "Fixed in mires-link/src/lower/js/ptr.rs (allow unequal-size HomogeneousBytes -> [u8/i8; N] via pod_window_slot(pod_byte_view(...), N)) and mires-link/src/analysis/byte_views.rs (classify pod_byte_to_byte_array). Enabled Time::to_string()/Rfc3339 formatting in oracle/crates/tests/time.rs (2/2 x 3) and tests/helper_macro.rs in handlebars@6.4.4 (47/47 x 3, 0 skips)."
     },
     {
       "id": "MIRES-ECO-006",
@@ -125,8 +125,8 @@
         "release-speed"
       ],
       "kind": "compiler_crash",
-      "error": "jsc-link host stack overflow (fatal runtime error: stack overflow, aborting) during release optimization of rustfft butterfly kernels",
-      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: iterative straight-line Goto lowering in structurizer/src/emit.rs::compile_block_no_loop + 8 MiB worker thread stacks in jsc-link/src/par.rs). Un-gated oracle/crates/tests/rustfft.rs and verified 2/2 passing across dev, release-size, and release-speed with RCGJS_WITNESS_CHECK=1.",
+      "error": "mires-link host stack overflow (fatal runtime error: stack overflow, aborting) during release optimization of rustfft butterfly kernels",
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: iterative straight-line Goto lowering in structurizer/src/emit.rs::compile_block_no_loop + 8 MiB worker thread stacks in mires-link/src/par.rs). Un-gated oracle/crates/tests/rustfft.rs and verified 2/2 passing across dev, release-size, and release-speed with RCGJS_WITNESS_CHECK=1.",
       "fixedOnCommit": "e08a9cd9"
     },
     {
@@ -175,7 +175,7 @@
       ],
       "kind": "runtime_crash",
       "error": "fat_str = true release miscompilation: &str literals print empty in mires-std test harness and throw TypeError [ERR_INVALID_ARG_TYPE] in __rt.bstr_bytes (fat-slice object passed to Buffer.from)",
-      "mitigation": "Fixed across Wave 3A (c34e53ed transitive !R closure) and Wave 3C-2 (9bf1ef83, merged in e08a9cd9: transitive static-initializer closure in jsc-link/src/analysis/str_provenance.rs). Un-gated oracle/crates/tests/kdl.rs and verified 2/2 passing across dev, release-size, and release-speed with RCGJS_WITNESS_CHECK=1.",
+      "mitigation": "Fixed across Wave 3A (c34e53ed transitive !R closure) and Wave 3C-2 (9bf1ef83, merged in e08a9cd9: transitive static-initializer closure in mires-link/src/analysis/str_provenance.rs). Un-gated oracle/crates/tests/kdl.rs and verified 2/2 passing across dev, release-size, and release-speed with RCGJS_WITNESS_CHECK=1.",
       "fixedOnCommit": "e08a9cd9"
     },
     {
@@ -190,7 +190,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "Bezier extrema and bounding_box return wrong floating-point coordinates in release profiles (e.g., Box2D((0.0,0.0),(2.0,0.5)) vs Box2D((0.0,0.0),(2.0,0.0)); passes 100% in dev)",
-      "mitigation": "Fixed in jsc-link/src/lower/js/post_opt/guards.rs::build_folded_range_check (guard integer bound tightening on is_exact_int32_or_u32 || NonNegI31OrNan so arbitrary float checks like `t > 0 && t < 1` never fold to false). Un-ignored lyon_geom_quad_bounding_box in oracle/crates/tests/lyon.rs (3/3 x 3) and removed all 9 releaseSkippedTests on lyon_geom@1.0.20 (90/90 x 3, 0 skips)."
+      "mitigation": "Fixed in mires-link/src/lower/js/post_opt/guards.rs::build_folded_range_check (guard integer bound tightening on is_exact_int32_or_u32 || NonNegI31OrNan so arbitrary float checks like `t > 0 && t < 1` never fold to false). Un-ignored lyon_geom_quad_bounding_box in oracle/crates/tests/lyon.rs (3/3 x 3) and removed all 9 releaseSkippedTests on lyon_geom@1.0.20 (90/90 x 3, 0 skips)."
     },
     {
       "id": "MIRES-ECO-012",
@@ -218,7 +218,7 @@
       ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: this pointer does not name a valid offset field of the target aggregate (passes 100% in release-size & release-speed)",
-      "mitigation": "Fixed in jsc-link/src/lower/js/ptr.rs (emit unproject_field_or with unwindow -> byte-ptr cast fallback for byte-array -> struct casts when the target struct also has a matching non-zero-offset byte-array field) and runtime/shim.js::unwindow (numeric-$b guard). Removed #![cfg(not(debug_assertions))] from oracle/crates/tests/zerocopy.rs (verified 2/2 x 3 profiles)."
+      "mitigation": "Fixed in mires-link/src/lower/js/ptr.rs (emit unproject_field_or with unwindow -> byte-ptr cast fallback for byte-array -> struct casts when the target struct also has a matching non-zero-offset byte-array field) and runtime/shim.js::unwindow (numeric-$b guard). Removed #![cfg(not(debug_assertions))] from oracle/crates/tests/zerocopy.rs (verified 2/2 x 3 profiles)."
     },
     {
       "id": "MIRES-ECO-014",
@@ -233,7 +233,7 @@
       ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: cannot view 12-byte non-scalar elements as a byte slice",
-      "mitigation": "Fixed via PodByteKind::PodScalars in jsc-link/src/lower/js/{pod_codec,ptr}.rs, byte_views.rs (byte_to_pod_scalars outside stdlib alloc wrappers), and wide-scalar string leaves in runtime/shim.js::_dag_*. Added Vertex/MixedPod bytes_of/from_bytes/cast_slice tests to oracle/crates/tests/bytemuck.rs (verified 3/3 x 3 profiles)."
+      "mitigation": "Fixed via PodByteKind::PodScalars in mires-link/src/lower/js/{pod_codec,ptr}.rs, byte_views.rs (byte_to_pod_scalars outside stdlib alloc wrappers), and wide-scalar string leaves in runtime/shim.js::_dag_*. Added Vertex/MixedPod bytes_of/from_bytes/cast_slice tests to oracle/crates/tests/bytemuck.rs (verified 3/3 x 3 profiles)."
     },
     {
       "id": "MIRES-ECO-015",
@@ -248,7 +248,7 @@
       ],
       "kind": "compile_refusal",
       "error": "rustc_codegen_js cannot cast MaybeUninit<f64> -> [[f64; N]; M] (default_allocator.rs:58) and type_id-guarded Matrix<Dyn,Dyn> -> Matrix<Const<2>,Const<2>> / SVD pointer casts (linalg/svd.rs:132-140)",
-      "mitigation": "Fixed via same_array_repr & try_cast_nested_array_reshape in jsc-link/src/lower/js/{ptr,pod_codec}.rs and always-on Stage A TypeId::of constant-folding & dead-branch pruning in jsc-link/src/opt/{type_id_fold,dce}.rs + driver.rs. Added oracle/crates/tests/nalgebra.rs wired into oracle/run-oracle.mjs (verified 3/3 x 3 profiles with --diff and RCGJS_WITNESS_CHECK=1)."
+      "mitigation": "Fixed via same_array_repr & try_cast_nested_array_reshape in mires-link/src/lower/js/{ptr,pod_codec}.rs and always-on Stage A TypeId::of constant-folding & dead-branch pruning in mires-link/src/opt/{type_id_fold,dce}.rs + driver.rs. Added oracle/crates/tests/nalgebra.rs wired into oracle/run-oracle.mjs (verified 3/3 x 3 profiles with --diff and RCGJS_WITNESS_CHECK=1)."
     },
     {
       "id": "MIRES-ECO-016",
@@ -317,7 +317,7 @@
       ],
       "kind": "compile_refusal",
       "error": "rand_chacha-0.3.1/src/chacha.rs:92:27: rustc_codegen_js cannot cast a pointer to u32 into a pointer to [u8; 256]",
-      "mitigation": "Fixed in jsc-link/src/lower/js/ptr.rs::cast_pointer_to_array (wide scalar -> byte-integer array via pod_window_slot(scale_scalar(...), N)), jsc-link/src/analysis/byte_views.rs (scale_scalar_to_byte_array), and runtime/shim.js::pod_window_slot. Enabled tests/canonical.rs on ciborium@0.2.2 (5/5 x 3) and tests/crlf.rs on ropey@1.6.1 (372/370/370 x 3, 0 skips)."
+      "mitigation": "Fixed in mires-link/src/lower/js/ptr.rs::cast_pointer_to_array (wide scalar -> byte-integer array via pod_window_slot(scale_scalar(...), N)), mires-link/src/analysis/byte_views.rs (scale_scalar_to_byte_array), and runtime/shim.js::pod_window_slot. Enabled tests/canonical.rs on ciborium@0.2.2 (5/5 x 3) and tests/crlf.rs on ropey@1.6.1 (372/370/370 x 3, 0 skips)."
     },
     {
       "id": "MIRES-ECO-020",
@@ -348,7 +348,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "Affine2/Affine3 serde roundtrip tests panic under Mires (all 48 other glam serde/math tests pass across dev and release)",
-      "mitigation": "Fixed via classify_common_pod_elem_dags in jsc-link/src/lower/js/pod_codec.rs and ptr.rs (supporting mixed-field and indirect-leaf common-element POD views such as Affine2->Cols3<Vec2> and Affine3A->Cols4<Vec3A>). Removed all 4 skippedTests on glam@0.30.10 (verified 52/52 passing across dev, release-size, and release-speed, 0 skips)."
+      "mitigation": "Fixed via classify_common_pod_elem_dags in mires-link/src/lower/js/pod_codec.rs and ptr.rs (supporting mixed-field and indirect-leaf common-element POD views such as Affine2->Cols3<Vec2> and Affine3A->Cols4<Vec3A>). Removed all 4 skippedTests on glam@0.30.10 (verified 52/52 passing across dev, release-size, and release-speed, 0 skips)."
     },
     {
       "id": "MIRES-ECO-022",
@@ -363,7 +363,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "assertion failed: !p0.half_width.is_nan() / !attributes.position().x.is_nan() (184/191 tests pass across dev and release)",
-      "mitigation": "Fixed via string-key _field_view wrapping in runtime/shim.js::{slice_from_parts,sfp}, optional elemOff in runtime/shim.js::pod_elem_view, and try_pod_elem_field_raw_view in jsc-link/src/lower/js/place.rs::raw_view. Removed all 7 skippedTests on lyon_tessellation@1.0.23 (verified 191/191 passing across dev, release-size, and release-speed, 0 skips)."
+      "mitigation": "Fixed via string-key _field_view wrapping in runtime/shim.js::{slice_from_parts,sfp}, optional elemOff in runtime/shim.js::pod_elem_view, and try_pod_elem_field_raw_view in mires-link/src/lower/js/place.rs::raw_view. Removed all 7 skippedTests on lyon_tessellation@1.0.23 (verified 191/191 passing across dev, release-size, and release-speed, 0 skips)."
     },
     {
       "id": "MIRES-ECO-023",
@@ -378,7 +378,7 @@
       ],
       "kind": "runtime_crash",
       "error": "runtime error: rustc_codegen_js: cannot view 8-byte non-scalar elements as a byte slice",
-      "mitigation": "Fixed via PodByteKind::PodScalars byte views and excluding PodScalars from uninit_cast in jsc-link/src/lower/js/ptr.rs so zeroize writes directly into MaybeUninit<PanicOnNonZeroDrop(u64)> spare capacity. Removed both skippedTests on zeroize@1.9.2 (verified 36/36 x 3 profiles, 0 skips)."
+      "mitigation": "Fixed via PodByteKind::PodScalars byte views and excluding PodScalars from uninit_cast in mires-link/src/lower/js/ptr.rs so zeroize writes directly into MaybeUninit<PanicOnNonZeroDrop(u64)> spare capacity. Removed both skippedTests on zeroize@1.9.2 (verified 36/36 x 3 profiles, 0 skips)."
     },
     {
       "id": "MIRES-ECO-024",
@@ -407,7 +407,7 @@
       ],
       "kind": "infinite_loop",
       "error": "Generated slab-*.wasm.mjs enters an infinite loop (99% CPU) in both release-size and release-speed even without serde (reproduces on --lib --test slab on 93d86477 and 4a733212; passes in dev)",
-      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: escaped Round-1 hoisted field aliases & non-fresh locals in jsc-link/src/lower/js/loop_opt/hoist.rs + demand-driven field-slot container boxing in jsc-link/src/analysis/heap.rs). Removed skipProfiles and key_of_zst skip on slab@0.4.12 (verified 45/45 in dev and 42/42 in release-size & release-speed; only the 3 nv_reserve_arr js_abort capacity_overflow #[should_panic] tests remain in releaseSkippedTests).",
+      "mitigation": "Fixed in Wave 3C-2 (9bf1ef83, merged in e08a9cd9: escaped Round-1 hoisted field aliases & non-fresh locals in mires-link/src/lower/js/loop_opt/hoist.rs + demand-driven field-slot container boxing in mires-link/src/analysis/heap.rs). Removed skipProfiles and key_of_zst skip on slab@0.4.12 (verified 45/45 in dev and 42/42 in release-size & release-speed; only the 3 nv_reserve_arr js_abort capacity_overflow #[should_panic] tests remain in releaseSkippedTests).",
       "fixedOnCommit": "e08a9cd9"
     },
     {
@@ -450,7 +450,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "Rope slice and iterator indexing across chunk boundaries returns wrong char/line/byte offsets in release profiles (320/368 pass in release-size; 370/370 pass in dev)",
-      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: invalidated non-local spill/module globals across calls in jsc-link/src/lower/js/i64_pair.rs::BigIntElideEnv). Removed all 48 releaseSkippedTests on ropey@1.6.1 (verified 370/368/368 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: invalidated non-local spill/module globals across calls in mires-link/src/lower/js/i64_pair.rs::BigIntElideEnv). Removed all 48 releaseSkippedTests on ropey@1.6.1 (verified 370/368/368 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
       "fixedOnCommit": "eca3e163"
     },
     {
@@ -465,7 +465,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "TinyAsciiStr packed byte/integer operations return empty strings or inverted ASCII predicates in release profiles (10/24 pass in release-size; 24/24 pass in dev)",
-      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation soundness in jsc-link/src/lower/js/rvalue.rs). Removed all 14 releaseSkippedTests on tinystr@0.8.5 (verified 24/24/24 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation soundness in mires-link/src/lower/js/rvalue.rs). Removed all 14 releaseSkippedTests on tinystr@0.8.5 (verified 24/24/24 passing across dev/release-size/release-speed, 0 skips, RCGJS_WITNESS_CHECK=1).",
       "fixedOnCommit": "eca3e163"
     },
     {
@@ -480,7 +480,7 @@
       ],
       "kind": "differential_mismatch",
       "error": "Streaming PNG deflate/inflate returns CorruptFlateStream { err: BadZlibHeader | InvalidUncompressedBlockLength | InsufficientInput } in release-size (64/73 pass in release-size; 73/73 pass in dev)",
-      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation soundness in jsc-link/src/lower/js/rvalue.rs). Removed all 9 releaseSkippedTests on png@0.18.1 (verified 73/73/73 passing across dev/release-size/release-speed, 0 release skips, RCGJS_WITNESS_CHECK=1).",
+      "mitigation": "Fixed in Wave 3C-1 (e3b7e9b0, merged in eca3e163: byte-splat mutation soundness in mires-link/src/lower/js/rvalue.rs). Removed all 9 releaseSkippedTests on png@0.18.1 (verified 73/73/73 passing across dev/release-size/release-speed, 0 release skips, RCGJS_WITNESS_CHECK=1).",
       "fixedOnCommit": "eca3e163"
     },
     {

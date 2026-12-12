@@ -2,7 +2,7 @@
 //!
 //! Every operation here is a marker function: an ordinary Rust `fn` with an unreachable body,
 //! recognized by its `rcgjs.map.*` `link_section` and lowered directly to JavaScript `Map`
-//! operations by `jsc-link/src/lower/js/host.rs`.
+//! operations by `mires-link/src/lower/js/host.rs`.
 //!
 //! # Storage model
 //!

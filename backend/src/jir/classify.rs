@@ -8,8 +8,8 @@ use rustc_hir::{LangItem, Mutability};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{sym, Symbol};
 
-use rcgjs_object::jir::semantic::{DropGlueLoop, StandardOperation};
-use rcgjs_object::jir::types::{
+use mires_object::jir::semantic::{DropGlueLoop, StandardOperation};
+use mires_object::jir::types::{
     AdtMeta, AllocatorIdentity, BoundaryKind, IteratorIdentity, NominalAbi, PinnedBoundary,
     RepresentationCandidate,
 };
@@ -866,7 +866,7 @@ fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standar
 }
 
 /// The `str` call-site identity of a resolved method instance (`StandardOperation::is_str`), for
-/// the link step's `js-str=bytes` lowering (`jsc-link/src/lower/bstr.rs`).
+/// the link step's `js-str=bytes` lowering (`mires-link/src/lower/bstr.rs`).
 ///
 /// Identity is the rustc definition, never a name alone: an inherent method of `impl str`, or
 /// the `Index`/`PartialEq`/`Ord` impl whose self type is `str`, with the exact argument types the

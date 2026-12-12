@@ -3,7 +3,7 @@ use test_node::Node;
 
 use mires_jsast::jsast::{self as js, ArrowBody, AssignTarget, Expr, Loc, Stmt, Style};
 use mires_jsast::{minify, optimizer, sroa};
-use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
+use mires_object::opts::{EcmaTarget, OptimizerMode};
 
 fn catching(body: Vec<Stmt>, binding: &str, handler: Vec<Stmt>) -> Stmt {
     Stmt::TryCatch {

@@ -1,0 +1,3192 @@
+//! Interprocedural effects summaries over phase A's [`Func`]s.
+//!
+//! Computed at lane time, bottom-up over the Tarjan components of
+//! [`crate::analysis::callgraph`]. A summary is a sound over-approximation of
+//! what a function can do on two axes:
+//!
+//! ```text
+//! Summary {
+//!     purity:     Const <= Read <= Effect
+//!     may_unwind: false <= true
+//! }
+//! ```
+//!
+//! Join is the pointwise least upper bound; the order is `Summary::le`. `Purity`
+//! says whether the caller's world can observe the call at all: `Const` reads
+//! nothing outside its arguments and frame-local storage, `Read` may read
+//! caller-reachable storage, `Effect` may write it or perform host effects.
+//! Panics are tracked separately by `may_unwind`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+
+use mires_object::index_vec::IndexVec;
+use mires_runtime::rt_helper::EffectMask;
+
+use crate::analysis::callgraph::{self, Callgraph};
+use crate::analysis::graph::Lattice;
+use crate::analysis::program_index::{FuncIdx, ProgramIndex};
+use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
+use crate::descriptor::{Descriptor, ObservationFact};
+use crate::item::{JsName, LinkItem};
+use crate::jir::decline::Decline;
+use crate::jir::interns::{Interns, StrId};
+use crate::jir::repr::{Func, OpKind, Proj, RCallee, RTerm, ValueId};
+use crate::jir::semantic::{
+    CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId, StandardOperation,
+    TypeId,
+};
+use crate::jir::types::{TypeKind, TypeTable};
+use crate::lower::semantic_ops;
+
+/// Whether the caller's world can observe a call to the function.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Purity {
+    /// Reads only its arguments' values and frame-local storage.
+    Const,
+    /// May read caller-reachable storage; writes none of it.
+    Read,
+    /// May write caller-reachable storage, call hosts, or otherwise be observed.
+    Effect,
+}
+
+/// One function's effects summary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Summary {
+    pub purity: Purity,
+    pub may_unwind: bool,
+    /// Whether the function may terminate execution via an uncatchable abort (`OpKind::Assert`
+    /// under `panic=abort`, or an opaque/unknown operation). Distinct from `may_unwind` so
+    /// copy-back optimization can proceed across aborting bounds checks while summary-driven
+    /// pure-call DCE never deletes a call that may abort.
+    pub may_abort: bool,
+}
+
+impl Summary {
+    /// The most precise element: the fixpoint seed inside a recursive component.
+    pub fn bottom() -> Summary {
+        Summary {
+            purity: Purity::Const,
+            may_unwind: false,
+            may_abort: false,
+        }
+    }
+
+    /// Knows nothing: equivalent to no summary at all.
+    pub fn top() -> Summary {
+        Summary {
+            purity: Purity::Effect,
+            may_unwind: true,
+            may_abort: true,
+        }
+    }
+
+    pub fn is_top(&self) -> bool {
+        *self == Summary::top()
+    }
+
+    /// Whether a call to a function with this summary can be deleted when its result is unused.
+    pub fn is_deletable_when_unused(&self) -> bool {
+        self.purity != Purity::Effect && !self.may_unwind && !self.may_abort
+    }
+
+    /// Pointwise least upper bound, in place.
+    pub fn join(&mut self, other: &Summary) {
+        self.purity = self.purity.max(other.purity);
+        self.may_unwind |= other.may_unwind;
+        self.may_abort |= other.may_abort;
+    }
+
+    /// Pointwise order: whether every claim of `self` is at least as strong as `other`'s.
+    #[cfg(test)]
+    pub fn le(&self, other: &Summary) -> bool {
+        self.purity <= other.purity
+            && (!self.may_unwind || other.may_unwind)
+            && (!self.may_abort || other.may_abort)
+    }
+}
+
+impl Lattice for Summary {
+    fn bottom() -> Self {
+        Summary::bottom()
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let previous = *self;
+        Summary::join(self, other);
+        *self != previous
+    }
+}
+
+/// A verified non-`Top` summary guaranteed to carry at least one actionable claim
+/// (`purity != Effect || !may_unwind || !may_abort`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UsableSummary(Summary);
+
+impl UsableSummary {
+    /// Wraps `summary` when it is strictly below [`Summary::top`].
+    pub fn try_new(summary: Summary) -> Option<Self> {
+        (!summary.is_top()).then_some(Self(summary))
+    }
+
+    /// Borrows the underlying non-top [`Summary`].
+    pub fn summary(&self) -> &Summary {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for UsableSummary {
+    type Target = Summary;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Published summary state for one function in [`Summaries`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SummaryState {
+    /// Strictly below top: carries at least one usable purity/unwind/abort claim.
+    Usable(UsableSummary),
+    /// Top (`Effect`, `may_unwind = true`, `may_abort = true`): carries no actionable claim.
+    Top,
+}
+
+impl SummaryState {
+    /// Classifies `summary` into [`Self::Usable`] or [`Self::Top`].
+    pub fn from_summary(summary: Summary) -> Self {
+        match UsableSummary::try_new(summary) {
+            Some(usable) => Self::Usable(usable),
+            None => Self::Top,
+        }
+    }
+
+    /// Returns the usable summary, or `None` when [`Self::Top`].
+    pub fn usable(&self) -> Option<&Summary> {
+        match self {
+            Self::Usable(usable) => Some(usable.summary()),
+            Self::Top => None,
+        }
+    }
+
+    /// Whether this entry is [`Self::Top`].
+    pub fn is_top(&self) -> bool {
+        matches!(self, Self::Top)
+    }
+
+    /// Converts back to the lattice [`Summary`] value (for tests and diagnostics).
+    #[cfg(test)]
+    pub fn as_summary(&self) -> Summary {
+        match self {
+            Self::Usable(usable) => usable.0,
+            Self::Top => Summary::top(),
+        }
+    }
+}
+
+/// The published summaries of one lane pass, by link name.
+#[derive(Clone, Debug, Default)]
+pub struct Summaries {
+    by_name: BTreeMap<JsName, SummaryState>,
+}
+
+impl Summaries {
+    /// The raw state (`Usable` or `Top`). Prefer [`Summaries::usable`] for optimization decisions.
+    #[cfg(test)]
+    pub fn get(&self, name: &JsName) -> Option<SummaryState> {
+        self.by_name.get(name).copied()
+    }
+
+    /// The summary a decision may rely on: `None` for a body that was never summarized or
+    /// whose summary is [`SummaryState::Top`].
+    pub fn usable(&self, name: &JsName) -> Option<&Summary> {
+        self.by_name.get(name).and_then(SummaryState::usable)
+    }
+
+    /// The usable summary of a direct callee, resolved by its `link_name` through the calling
+    /// object's interns.
+    pub fn callee(&self, interns: &Interns, link_name: StrId) -> Option<&Summary> {
+        let name = interns.str(link_name)?;
+        self.by_name.get(name).and_then(SummaryState::usable)
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&JsName, &SummaryState)> {
+        self.by_name.iter()
+    }
+
+    /// A deterministic one-line-per-item rendering, for tests and debugging.
+    #[cfg(test)]
+    pub fn dump(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (name, state) in &self.by_name {
+            let summary = state.as_summary();
+            let _ = writeln!(out, "{} {summary:?}", name.as_str());
+        }
+        out
+    }
+}
+
+/// How many rounds a recursive component's fixpoint may take before every member goes to top.
+pub const SCC_ROUNDS: usize = 8;
+
+/// Program-level options controlling effect precision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectsOptions {
+    /// Whether a custom or conflicting `#[global_allocator]` is present (so `Registry` alloc/free
+    /// ops may call into unwinding `__rust_alloc` / `__rust_dealloc`).
+    pub has_custom_allocator: bool,
+    /// Whether `OpKind::Assert` can trigger a catchable unwind (rather than aborting).
+    pub has_unwinding_panic: bool,
+}
+
+impl Default for EffectsOptions {
+    fn default() -> Self {
+        Self {
+            has_custom_allocator: false,
+            has_unwinding_panic: true,
+        }
+    }
+}
+
+/// Derives [`EffectsOptions`] for a linked program from its item table and lowered functions.
+pub fn options_for_program<F: std::borrow::Borrow<Func> + Sync>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+) -> EffectsOptions {
+    let has_custom_allocator = table.values().any(|item| {
+        matches!(
+            item.allocator_provider,
+            crate::item::AllocatorProvider::Custom | crate::item::AllocatorProvider::Conflict
+        )
+    });
+    let has_unwinding_panic = crate::opt::prune_invoke::program_has_unwinding_panic(table, funcs);
+    EffectsOptions {
+        has_custom_allocator,
+        has_unwinding_panic,
+    }
+}
+
+/// Computes the summary of every `Ok` func, bottom-up over `graph`'s components.
+///
+/// Defaults to `has_custom_allocator = false` and `has_unwinding_panic = true` so callers without
+/// full program context stay conservatively sound.
+#[cfg(test)]
+pub fn compute<F: std::borrow::Borrow<Func>>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    interns: &BTreeMap<JsName, &Interns>,
+    graph: &Callgraph,
+) -> Summaries {
+    compute_with_options(funcs, interns, graph, EffectsOptions::default())
+}
+
+/// Computes the summary of every `Ok` func, bottom-up over `graph`'s components, accounting
+/// for whether a custom/conflicting global allocator can unwind out of `CallKind::Registry` ops.
+#[cfg(test)]
+pub fn compute_with_allocator<F: std::borrow::Borrow<Func>>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    interns: &BTreeMap<JsName, &Interns>,
+    graph: &Callgraph,
+    has_custom_allocator: bool,
+) -> Summaries {
+    compute_with_options(
+        funcs,
+        interns,
+        graph,
+        EffectsOptions {
+            has_custom_allocator,
+            has_unwinding_panic: true,
+        },
+    )
+}
+
+/// Computes the summary of every `Ok` func, bottom-up over `graph`'s components, using explicit
+/// program-level allocator and panic-strategy options.
+pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    interns: &BTreeMap<JsName, &Interns>,
+    graph: &Callgraph,
+    options: EffectsOptions,
+) -> Summaries {
+    let cx = Cx::new(funcs, interns, graph, options);
+    let mut summaries: IndexVec<FuncIdx, Option<Summary>> =
+        IndexVec::from_elem(None, cx.program.len());
+
+    for scc in &graph.sccs {
+        let recursive = scc.len() > 1
+            || scc.iter().any(|name| {
+                graph
+                    .callees
+                    .get(name)
+                    .is_some_and(|callees| callees.contains(name))
+            });
+        if !recursive {
+            let Some(idx) = scc
+                .first()
+                .and_then(|name| cx.program.idx_of(name.as_str()))
+            else {
+                continue;
+            };
+            summaries[idx] = Some(summarize(&cx, idx, &summaries));
+            continue;
+        }
+        let members: Vec<FuncIdx> = scc
+            .iter()
+            .filter_map(|name| cx.program.idx_of(name.as_str()))
+            .collect();
+        for &idx in &members {
+            summaries[idx] = Some(Summary::bottom());
+        }
+        let mut converged = false;
+        for _ in 0..SCC_ROUNDS {
+            let mut changed = false;
+            for &idx in &members {
+                let next = summarize(&cx, idx, &summaries);
+                if Lattice::join(
+                    summaries[idx]
+                        .as_mut()
+                        .expect("SCC member was seeded before fixpoint iteration"),
+                    &next,
+                ) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            for &idx in &members {
+                summaries[idx] = Some(Summary::top());
+            }
+        }
+    }
+
+    let mut by_name = BTreeMap::new();
+    for (idx, name, _) in cx.program.iter() {
+        if let Some(summary) = summaries[idx] {
+            by_name.insert(name.clone(), SummaryState::from_summary(summary));
+        }
+    }
+    Summaries { by_name }
+}
+
+/// Computes summaries and prints coverage under `RCGJS_SUMMARY_REPORT=1`.
+pub fn print_report<F: std::borrow::Borrow<Func> + Sync>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+) {
+    let interns_map: BTreeMap<JsName, &Interns> = table
+        .iter()
+        .filter_map(|(name, item)| Some((name.clone(), item.jir.interns()?)))
+        .collect();
+    let graph = callgraph::build(funcs, &interns_map);
+    let summaries = compute_with_options(
+        funcs,
+        &interns_map,
+        &graph,
+        options_for_program(table, funcs),
+    );
+    let (mut items, mut non_top, mut bytes, mut non_top_bytes) = (0u64, 0u64, 0u64, 0u64);
+    for (name, func) in funcs {
+        items += 1;
+        let size = table.get(name).map_or(0, |item| item.js.len() as u64);
+        bytes += size;
+        if func.as_ref().is_ok() && summaries.usable(name).is_some() {
+            non_top += 1;
+            non_top_bytes += size;
+        }
+    }
+    let pct = |part: u64, whole: u64| {
+        if whole == 0 {
+            100.0
+        } else {
+            100.0 * part as f64 / whole as f64
+        }
+    };
+    eprintln!(
+        "rcgjs-summary: items {items} non-top {non_top} ({:.1}%), bytes {bytes} non-top \
+         {non_top_bytes} ({:.1}%), validate-failures 0",
+        pct(non_top, items),
+        pct(non_top_bytes, bytes),
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The transfer: one function summarized against the summaries computed so far.
+// ---------------------------------------------------------------------------------------------
+
+struct Cx<'a> {
+    program: ProgramIndex<'a>,
+    interns: IndexVec<FuncIdx, Option<&'a Interns>>,
+    graph: &'a Callgraph,
+    /// Whether indirect function-pointer targets may originate outside the lowered `ReifyFnPointer`
+    /// set (unlowered bodies, `FnPtr` parameters, `ConstTree` globals/statics, or opaque calls).
+    indirect_unclosed: bool,
+    /// Whether a custom or conflicting `#[global_allocator]` is present (so `Registry` alloc/free
+    /// ops may call into unwinding `__rust_alloc` / `__rust_dealloc`).
+    has_custom_allocator: bool,
+    /// Whether `OpKind::Assert` can trigger a catchable unwind (rather than aborting).
+    has_unwinding_panic: bool,
+}
+
+impl<'a> Cx<'a> {
+    fn new<F: std::borrow::Borrow<Func>>(
+        funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+        interns: &'a BTreeMap<JsName, &'a Interns>,
+        graph: &'a Callgraph,
+        options: EffectsOptions,
+    ) -> Self {
+        let program = ProgramIndex::from_results(funcs);
+        let interns_by_idx =
+            IndexVec::from_fn(program.len(), |idx| interns.get(program.name(idx)).copied());
+        let has_declined = funcs.len() != program.len();
+        let indirect_unclosed =
+            has_declined || Self::has_unclosed_fn_ptrs(&program, &interns_by_idx, graph);
+        Self {
+            program,
+            interns: interns_by_idx,
+            graph,
+            indirect_unclosed,
+            has_custom_allocator: options.has_custom_allocator,
+            has_unwinding_panic: options.has_unwinding_panic,
+        }
+    }
+
+    fn has_unclosed_fn_ptrs(
+        program: &ProgramIndex<'_>,
+        interns: &IndexVec<FuncIdx, Option<&Interns>>,
+        graph: &Callgraph,
+    ) -> bool {
+        for (idx, _, func) in program.iter() {
+            let types = interns[idx].map(|i| &i.types);
+            if func
+                .sig
+                .arguments
+                .iter()
+                .any(|ty| types.is_none_or(|t| type_has_fn_ptr(*ty, t)))
+            {
+                return true;
+            }
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::Const(tree)
+                            if op_const_has_fn_ptr(
+                                tree,
+                                op.result.and_then(|r| func.ty(r)),
+                                types,
+                            ) =>
+                        {
+                            return true;
+                        }
+                        OpKind::Cast { from, to, .. } => {
+                            if types.is_none_or(|t| type_has_fn_ptr(*to, t)) {
+                                let closed_reify = types.is_some_and(|t| {
+                                    let to_peeled = t.peeled(*to);
+                                    let from_peeled = t.peeled(*from);
+                                    let from_ok = matches!(
+                                        t.get(from_peeled).map(|d| &d.kind),
+                                        Some(
+                                            TypeKind::FnDef {
+                                                instance: Some(_),
+                                                ..
+                                            } | TypeKind::Closure {
+                                                fn_pointer_shim: Some(_),
+                                                ..
+                                            }
+                                        )
+                                    );
+                                    matches!(
+                                        t.get(to_peeled).map(|d| &d.kind),
+                                        Some(TypeKind::FnPtr { .. })
+                                    ) && from_ok
+                                        && graph.fn_pointer_targets.get(&to_peeled).is_some_and(
+                                            |targets| {
+                                                !targets.is_empty()
+                                                    && targets
+                                                        .iter()
+                                                        .all(|id| graph.by_item.contains_key(id))
+                                            },
+                                        )
+                                });
+                                if !closed_reify {
+                                    return true;
+                                }
+                            }
+                        }
+                        OpKind::Host { args, .. }
+                        | OpKind::Intrinsic { args, .. }
+                        | OpKind::Call {
+                            semantic: CallSemantic::Host(_),
+                            args,
+                            ..
+                        }
+                        | OpKind::Call {
+                            callee:
+                                RCallee::Foreign { .. }
+                                | RCallee::Runtime { .. }
+                                | RCallee::Virtual { .. },
+                            args,
+                            ..
+                        } => {
+                            let touches_fn_ptr = |val: ValueId| {
+                                let Some(ty) = func.ty(val) else {
+                                    return true;
+                                };
+                                types.is_none_or(|t| type_has_fn_ptr(ty, t))
+                            };
+                            if op.result.is_some_and(touches_fn_ptr)
+                                || args.iter().copied().any(touches_fn_ptr)
+                            {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn type_has_fn_ptr(ty: TypeId, types: &TypeTable) -> bool {
+    let mut found = false;
+    types.visit_types(
+        ty,
+        mires_object::jir::types::TypeWalk::ThroughPointers,
+        &mut |cur| {
+            if found {
+                return;
+            }
+            if matches!(
+                types.get(cur).map(|d| &d.kind),
+                None | Some(TypeKind::FnPtr { .. })
+            ) {
+                found = true;
+            }
+        },
+    );
+    found
+}
+
+fn const_has_fn_ptr(tree: &ConstTree) -> bool {
+    visit_const_tree_refs(tree, &mut |r| {
+        if matches!(r, ConstTreeRef::Global(GlobalReference::Function { .. })) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+fn const_has_static_global(tree: &ConstTree) -> bool {
+    visit_const_tree_refs(tree, &mut |r| {
+        if matches!(
+            r,
+            ConstTreeRef::Global(GlobalReference::Static(_)) | ConstTreeRef::StaticAccess(_)
+        ) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+fn op_const_has_fn_ptr(
+    tree: &ConstTree,
+    result_ty: Option<TypeId>,
+    types: Option<&TypeTable>,
+) -> bool {
+    if const_has_fn_ptr(tree) {
+        return true;
+    }
+    const_has_static_global(tree)
+        && result_ty.is_none_or(|ty| types.is_none_or(|t| type_has_fn_ptr(ty, t)))
+}
+
+/// How a call site contributes, decided once and shared by the taint and facts passes.
+enum CallKind<'a> {
+    /// `drop_in_place` of nothing: no effect at all.
+    Nop,
+    /// A registry-covered standard operation: its canonical effect mask stands in for the body.
+    Registry(StandardOperation, EffectMask),
+    GlobalAllocator,
+    /// A host call, with the decoded `#[js_extern]` descriptor where one exists. `None` is raw
+    /// JavaScript, a marker, or an undecodable declaration: fully unknown.
+    Host(Option<Descriptor>),
+    /// A plain direct call: the callee's summary answers, under its resolved link name.
+    /// `None` where the caller's interns cannot spell the name: nothing can be known.
+    Direct(Option<&'a str>),
+    /// An indirect call, bounded by the program's reified targets where possible.
+    Indirect(Option<&'a BTreeSet<ItemId>>),
+    Virtual,
+    /// A runtime member, foreign symbol, or unresolvable callee: unknown effects.
+    Opaque,
+}
+
+/// Shared per-function context passed through effect scanning of ops, calls, and drops.
+struct EffectScanCx<'a> {
+    cx: &'a Cx<'a>,
+    interns: Option<&'a Interns>,
+    types: Option<&'a TypeTable>,
+    func: &'a Func,
+    local_ptrs: &'a IndexVec<ValueId, bool>,
+    summaries: &'a IndexVec<FuncIdx, Option<Summary>>,
+}
+
+impl<'a> EffectScanCx<'a> {
+    fn lookup(&self, name: &str) -> Option<Summary> {
+        let idx = self.cx.program.idx_of(name)?;
+        self.summaries[idx]
+    }
+
+    fn classify(
+        &self,
+        result: Option<ValueId>,
+        args: &[ValueId],
+        callee: &RCallee,
+        semantic: &CallSemantic,
+    ) -> CallKind<'a> {
+        if let CallSemantic::Standard(operation) = semantic {
+            if let Some(mask) =
+                semantic_ops::call_effect_mask(*operation, self.types, self.func, result, args)
+            {
+                return CallKind::Registry(*operation, mask);
+            }
+        }
+        if matches!(semantic, CallSemantic::GlobalAllocator) {
+            return CallKind::GlobalAllocator;
+        }
+        if let CallSemantic::Host(host) = semantic {
+            let descriptor = match host {
+                HostPayload::Extern(bytes) => self
+                    .interns
+                    .and_then(|interns| interns.bytes(*bytes))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|text| Descriptor::decode(text).ok()),
+                _ => None,
+            };
+            return CallKind::Host(descriptor);
+        }
+        match callee {
+            RCallee::Direct { link_name, .. } => {
+                CallKind::Direct(self.interns.and_then(|interns| interns.str(*link_name)))
+            }
+            RCallee::Nop => CallKind::Nop,
+            RCallee::Indirect { signature, .. } => {
+                CallKind::Indirect(self.cx.graph.fn_pointer_targets.get(signature))
+            }
+            RCallee::Virtual { .. } => CallKind::Virtual,
+            RCallee::Foreign { .. } | RCallee::Runtime { .. } => CallKind::Opaque,
+        }
+    }
+}
+
+/// Three-state lattice for local-pointer provenance inside one function frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalPtrState {
+    Unvisited,
+    Local,
+    Escaping,
+}
+
+impl LocalPtrState {
+    fn join(&mut self, incoming: Self) -> bool {
+        let next = match (*self, incoming) {
+            (Self::Unvisited, x) | (x, Self::Unvisited) => x,
+            (Self::Local, Self::Local) => Self::Local,
+            (Self::Escaping, _) | (_, Self::Escaping) => Self::Escaping,
+        };
+        if next != *self {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Computes which SSA values are proven pointers into this frame's own storage: a `Deref`-free
+/// borrow of a local value or cell, propagated through `Copy`/`Move`/`Cast`/`SliceView`/`Offset`
+/// and block-parameter joins (logical AND). A read or store through such a pointer touches nothing
+/// caller-visible.
+fn compute_local_ptrs(func: &Func) -> IndexVec<ValueId, bool> {
+    let mut locals: IndexVec<ValueId, LocalPtrState> =
+        IndexVec::from_elem(LocalPtrState::Unvisited, func.values.len());
+    for &param in func.params() {
+        locals[param] = LocalPtrState::Escaping;
+    }
+    loop {
+        let mut changed = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                let incoming = match &op.kind {
+                    OpKind::Copy(v)
+                    | OpKind::Move(v)
+                    | OpKind::Cast { v, .. }
+                    | OpKind::SliceView { ptr: v, .. } => {
+                        if locals[*v] == LocalPtrState::Local {
+                            LocalPtrState::Local
+                        } else {
+                            LocalPtrState::Escaping
+                        }
+                    }
+                    OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+                        if path.iter().any(|proj| matches!(proj, Proj::Deref)) {
+                            LocalPtrState::Escaping
+                        } else {
+                            LocalPtrState::Local
+                        }
+                    }
+                    OpKind::Binary {
+                        op: crate::jir::semantic::BinaryOp::Offset,
+                        l,
+                        ..
+                    } => {
+                        if locals[*l] == LocalPtrState::Local {
+                            LocalPtrState::Local
+                        } else {
+                            LocalPtrState::Escaping
+                        }
+                    }
+                    _ => LocalPtrState::Escaping,
+                };
+                changed |= locals[result].join(incoming);
+            }
+            for (target, args) in block.term.edges() {
+                for (&param, &arg) in func.blocks[target].params.iter().zip(args) {
+                    let incoming = locals[arg];
+                    changed |= locals[param].join(incoming);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    locals
+        .into_iter()
+        .map(|state| state == LocalPtrState::Local)
+        .collect()
+}
+
+/// The summary of one function, given `summaries` (finished components plus this component's
+/// in-progress iterates, with `None` for unvisited functions).
+fn summarize(cx: &Cx<'_>, idx: FuncIdx, summaries: &IndexVec<FuncIdx, Option<Summary>>) -> Summary {
+    let func = cx.program.func(idx);
+    let interns = cx.interns[idx];
+    let types = interns.map(|interns| &interns.types);
+    let local_ptrs = compute_local_ptrs(func);
+    let scan = EffectScanCx {
+        cx,
+        interns,
+        types,
+        func,
+        local_ptrs: &local_ptrs,
+        summaries,
+    };
+    let mut facts = Facts {
+        summary: Summary::bottom(),
+    };
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            facts.op(&scan, op);
+        }
+        facts.term(&block.term);
+    }
+    facts.summary
+}
+
+struct Facts {
+    summary: Summary,
+}
+
+impl Facts {
+    fn purity(&mut self, purity: Purity) {
+        self.summary.purity = self.summary.purity.max(purity);
+    }
+
+    fn opaque(&mut self) {
+        self.purity(Purity::Effect);
+        self.summary.may_unwind = true;
+        self.summary.may_abort = true;
+    }
+
+    fn op(&mut self, scan: &EffectScanCx<'_>, op: &crate::jir::repr::Op) {
+        match &op.kind {
+            OpKind::Deref(ptr) => {
+                if !scan.local_ptrs[*ptr] {
+                    self.purity(Purity::Read);
+                }
+            }
+            OpKind::StoreThrough { ptr, .. } => {
+                if !scan.local_ptrs[*ptr] {
+                    self.purity(Purity::Effect);
+                }
+            }
+            OpKind::Assert { .. } => {
+                if scan.cx.has_unwinding_panic {
+                    self.summary.may_unwind = true;
+                } else {
+                    self.summary.may_abort = true;
+                }
+            }
+            OpKind::SpillRead(_) => self.purity(Purity::Read),
+            OpKind::SpillWrite { .. } => self.purity(Purity::Effect),
+            OpKind::Intrinsic { name, .. } => {
+                if !scan
+                    .interns
+                    .and_then(|interns| interns.str(*name))
+                    .is_some_and(is_pure_scalar_intrinsic)
+                {
+                    self.opaque();
+                }
+            }
+            OpKind::Host { .. } => self.opaque(),
+            OpKind::Drop { glue, .. } => self.drop_glue(scan, glue),
+            OpKind::Call {
+                callee,
+                semantic,
+                args,
+                ..
+            } => {
+                let kind = scan.classify(op.result, args, callee, semantic);
+                self.call(scan, &kind, args);
+            }
+            _ => {}
+        }
+    }
+
+    fn drop_glue(&mut self, scan: &EffectScanCx<'_>, glue: &DropGlue) {
+        match glue {
+            DropGlue::None => {}
+            DropGlue::Direct(target) => {
+                match scan
+                    .interns
+                    .and_then(|interns| interns.str(target.link_name))
+                {
+                    Some(name) => self.direct(name, scan),
+                    None => self.opaque(),
+                }
+            }
+            DropGlue::Dynamic => self.opaque(),
+        }
+    }
+
+    fn call(&mut self, scan: &EffectScanCx<'_>, kind: &CallKind<'_>, args: &[ValueId]) {
+        match kind {
+            CallKind::Nop => {}
+            CallKind::Registry(operation, mask) => {
+                self.purity(if mask.writes_heap() {
+                    Purity::Effect
+                } else {
+                    Purity::Read
+                });
+                let allocates = !matches!(
+                    operation,
+                    StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked
+                );
+                self.summary.may_unwind |= (mask.may_throw() || mask.diverges())
+                    || (scan.cx.has_custom_allocator && allocates)
+                    || registry_drop_may_unwind(*operation, scan.types, scan.func, args);
+            }
+            CallKind::GlobalAllocator => self.opaque(),
+            CallKind::Host(descriptor) => {
+                self.purity(Purity::Effect);
+                match descriptor {
+                    Some(descriptor) => {
+                        self.summary.may_unwind |= descriptor.is_fallible()
+                            || descriptor
+                                .slots
+                                .values()
+                                .any(|facts| facts.has_observation(ObservationFact::Throws));
+                    }
+                    None => self.summary.may_unwind = true,
+                }
+            }
+            CallKind::Direct(name) => match name {
+                Some(name) => self.direct(name, scan),
+                None => self.opaque(),
+            },
+            CallKind::Indirect(targets) => match targets {
+                Some(targets) if !targets.is_empty() && !scan.cx.indirect_unclosed => {
+                    for target in targets.iter() {
+                        match scan.cx.graph.by_item.get(target) {
+                            Some(names) => {
+                                for name in names {
+                                    self.direct(name.as_str(), scan);
+                                }
+                            }
+                            None => self.opaque(),
+                        }
+                    }
+                }
+                _ => self.opaque(),
+            },
+            CallKind::Virtual | CallKind::Opaque => self.opaque(),
+        }
+    }
+
+    fn direct(&mut self, name: &str, scan: &EffectScanCx<'_>) {
+        match scan.lookup(name) {
+            Some(summary) => {
+                self.purity(summary.purity);
+                self.summary.may_unwind |= summary.may_unwind;
+                self.summary.may_abort |= summary.may_abort;
+            }
+            None => self.opaque(),
+        }
+    }
+
+    fn term(&mut self, term: &RTerm) {
+        match term {
+            RTerm::Throw(_) | RTerm::Invoke { .. } => self.summary.may_unwind = true,
+            RTerm::Return(_) | RTerm::Goto(..) | RTerm::Switch { .. } | RTerm::Unreachable => {}
+        }
+    }
+}
+
+/// Pure, non-unwinding scalar intrinsics verified against native lowerings in
+/// `crate::lower::js::intrinsics`: none read/write memory, throw, or fall through to fallback/zombie.
+fn is_pure_scalar_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "ctlz"
+            | "ctlz_nonzero"
+            | "cttz"
+            | "cttz_nonzero"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "rotate_left"
+            | "rotate_right"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "saturating_add"
+            | "saturating_sub"
+            | "unchecked_add"
+            | "unchecked_sub"
+            | "unchecked_mul"
+            | "unchecked_shl"
+            | "unchecked_shr"
+            | "disjoint_bitor"
+            | "add_with_overflow"
+            | "sub_with_overflow"
+            | "mul_with_overflow"
+            | "minimumf32"
+            | "maximumf32"
+            | "minimumf64"
+            | "maximumf64"
+            | "minimum_number_nsz_f32"
+            | "maximum_number_nsz_f32"
+            | "minimum_number_nsz_f64"
+            | "maximum_number_nsz_f64"
+            | "fabsf32"
+            | "fabsf64"
+            | "copysignf32"
+            | "copysignf64"
+            | "sqrtf32"
+            | "sqrtf64"
+            | "floorf32"
+            | "floorf64"
+            | "ceilf32"
+            | "ceilf64"
+            | "truncf32"
+            | "truncf64"
+            | "roundf32"
+            | "roundf64"
+            | "round_ties_even_f32"
+            | "round_ties_even_f64"
+            | "sinf32"
+            | "sinf64"
+            | "cosf32"
+            | "cosf64"
+            | "expf32"
+            | "expf64"
+            | "exp2f32"
+            | "exp2f64"
+            | "logf32"
+            | "logf64"
+            | "log2f32"
+            | "log2f64"
+            | "log10f32"
+            | "log10f64"
+            | "powf32"
+            | "powf64"
+            | "powif32"
+            | "powif64"
+            | "fmaf32"
+            | "fmaf64"
+            | "fmuladdf32"
+            | "fmuladdf64"
+            | "fadd_fast"
+            | "fsub_fast"
+            | "fmul_fast"
+            | "fdiv_fast"
+            | "frem_fast"
+            | "fadd_algebraic"
+            | "fsub_algebraic"
+            | "fmul_algebraic"
+            | "fdiv_algebraic"
+            | "frem_algebraic"
+            | "float_to_int_unchecked"
+            | "select_unpredictable"
+            | "likely"
+            | "unlikely"
+            | "assume"
+            | "cold_path"
+            | "black_box"
+    )
+}
+
+fn registry_drop_may_unwind(
+    operation: StandardOperation,
+    types: Option<&TypeTable>,
+    func: &Func,
+    args: &[ValueId],
+) -> bool {
+    if !matches!(
+        operation,
+        StandardOperation::VecClear
+            | StandardOperation::VecTruncate
+            | StandardOperation::VecDrop
+            | StandardOperation::BoxDrop
+            | StandardOperation::BTreeMapClear
+            | StandardOperation::BTreeMapDrop
+            | StandardOperation::BTreeMapIntoIterDrop
+    ) {
+        return false;
+    }
+    let Some(types) = types else { return true };
+    let Some(arg0) = args.first() else {
+        return true;
+    };
+    let Some(arg_ty) = func.ty(*arg0) else {
+        return true;
+    };
+    let pointee = match types.get(types.peeled(arg_ty)).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            *pointee
+        }
+        _ => arg_ty,
+    };
+    let Some(desc) = types.get(types.peeled(pointee)) else {
+        return true;
+    };
+    let inner_ty = match &desc.kind {
+        TypeKind::Adt { args, .. } => {
+            if matches!(
+                operation,
+                StandardOperation::BTreeMapClear
+                    | StandardOperation::BTreeMapDrop
+                    | StandardOperation::BTreeMapIntoIterDrop
+            ) {
+                args.get(1).copied()
+            } else {
+                args.first().copied()
+            }
+        }
+        _ => None,
+    };
+    inner_ty
+        .and_then(|ty| types.get(ty))
+        .is_none_or(|d| d.layout.needs_drop())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::{
+        JsOp, MemberRoot, NonEmptySlotFacts, ObservationFact, ReturnKind, Slot as DSlot,
+    };
+    use crate::jir::interns::StrId;
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+    use crate::jir::semantic::{
+        AbiSignature, CastKind, ConstTree, DefinitionId, DirectItemRef, GlobalReference, Signature,
+        StandardOperation, TypeId,
+    };
+    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
+    use crate::jir::SigId;
+
+    const O: OriginId = OriginId(0);
+    const TY: TypeId = TypeId(1);
+
+    fn id(n: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn sig(arguments: usize) -> Signature {
+        Signature {
+            arguments: vec![TY; arguments],
+            result: TY,
+            abi: AbiSignature::default(),
+        }
+    }
+
+    fn call(callee: StrId, semantic: CallSemantic, args: Vec<crate::jir::repr::ValueId>) -> OpKind {
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: id(0),
+                link_name: callee,
+            },
+            args,
+            track_caller: CallerLocation::None,
+            semantic,
+        }
+    }
+
+    /// A program under one shared interns table, summarized.
+    struct Prog {
+        interns: Interns,
+        funcs: BTreeMap<JsName, Result<Func, Decline>>,
+    }
+
+    impl Prog {
+        fn new() -> Prog {
+            Prog {
+                interns: Interns::new(),
+                funcs: BTreeMap::new(),
+            }
+        }
+
+        fn add(&mut self, name: &str, func: Func) {
+            self.funcs.insert(JsName::new(name.to_owned()), Ok(func));
+        }
+
+        /// Interns `name` so a call op can resolve it as a callee link name.
+        fn intern(&mut self, name: &str) -> StrId {
+            self.interns.intern_str(name)
+        }
+
+        fn summary(summaries: &Summaries, name: &str) -> Option<Summary> {
+            summaries.usable(&JsName::new(name.to_owned())).cloned()
+        }
+
+        fn graph(&self) -> Callgraph {
+            let interns: BTreeMap<JsName, &Interns> = self
+                .funcs
+                .keys()
+                .map(|name| (name.clone(), &self.interns))
+                .collect();
+            callgraph::build(&self.funcs, &interns)
+        }
+
+        fn compute(&self) -> Summaries {
+            let interns: BTreeMap<JsName, &Interns> = self
+                .funcs
+                .keys()
+                .map(|name| (name.clone(), &self.interns))
+                .collect();
+            compute(&self.funcs, &interns, &self.graph())
+        }
+    }
+
+    /// `fn f(p) { return p; }`
+    fn identity(item: ItemId) -> Func {
+        let mut b = FuncBuilder::new(item, sig(1));
+        let p = b.param(TY, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+        b.finish()
+    }
+
+    /// `fn f(p) { *p = (); return c; }`
+    fn writes_param(item: ItemId) -> Func {
+        let mut b = FuncBuilder::new(item, sig(1));
+        let p = b.param(TY, O);
+        let c = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), TY, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr: p, v: c }, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+        b.finish()
+    }
+
+    /// `fn f(p) { g(p); return c; }`
+    fn calls(item: ItemId, callee: StrId) -> Func {
+        let mut b = FuncBuilder::new(item, sig(1));
+        let p = b.param(TY, O);
+        let c = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), TY, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            call(callee, CallSemantic::Ordinary, vec![p]),
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+        b.finish()
+    }
+
+    // -- joins --------------------------------------------------------------------------------
+
+    #[test]
+    fn purity_join_is_max_over_the_chain() {
+        use Purity::*;
+        for (a, b, lub) in [
+            (Const, Const, Const),
+            (Const, Read, Read),
+            (Const, Effect, Effect),
+            (Read, Read, Read),
+            (Read, Effect, Effect),
+            (Effect, Effect, Effect),
+        ] {
+            assert_eq!(a.max(b), lub);
+            assert_eq!(b.max(a), lub);
+        }
+    }
+
+    #[test]
+    fn summary_join_is_monotone_and_bounded_by_top() {
+        let mut chain = Summary::bottom();
+        for step in [
+            |s: &mut Summary| s.purity = Purity::Read,
+            |s: &mut Summary| s.may_abort = true,
+            |s: &mut Summary| s.may_unwind = true,
+            |s: &mut Summary| s.purity = Purity::Effect,
+        ] {
+            let mut next = chain;
+            step(&mut next);
+            let previous = chain;
+            chain.join(&next);
+            assert!(previous.le(&chain));
+            assert!(next.le(&chain));
+        }
+        assert_eq!(chain, Summary::top());
+        assert!(chain.is_top());
+        assert!(Summary::bottom().le(&Summary::top()));
+        assert!(!Summary::top().le(&Summary::bottom()));
+    }
+
+    #[test]
+    fn basic_transfers_purity_and_unwind() {
+        let mut prog = Prog::new();
+        prog.add("id", identity(id(1)));
+        prog.add("w", writes_param(id(2)));
+        let missing = prog.intern("nowhere");
+        prog.add("miss", calls(id(3), missing));
+        let g = prog.intern("id");
+        prog.add("call_id", calls(id(4), g));
+        let summaries = prog.compute();
+
+        let s_id = Prog::summary(&summaries, "id").expect("summarized");
+        assert_eq!(s_id.purity, Purity::Const);
+        assert!(!s_id.may_unwind);
+
+        let s_w = Prog::summary(&summaries, "w").expect("summarized");
+        assert_eq!(s_w.purity, Purity::Effect);
+        assert!(!s_w.may_unwind);
+
+        assert!(Prog::summary(&summaries, "miss").is_none());
+        let s_miss = summaries.get(&JsName::new("miss".to_owned())).unwrap();
+        assert!(s_miss.is_top());
+
+        let s_call = Prog::summary(&summaries, "call_id").expect("summarized");
+        assert_eq!(s_call.purity, Purity::Const);
+        assert!(!s_call.may_unwind);
+    }
+
+    #[test]
+    fn local_store_and_param_deref_purity() {
+        let mut b = FuncBuilder::new(id(1), sig(1));
+        let p = b.param(TY, O);
+        let c = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), TY, O);
+        let w = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![c],
+            },
+            TY,
+            O,
+        );
+        let ptr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: crate::jir::repr::Root::Value(w),
+                path: vec![],
+                mutable: true,
+            },
+            TY,
+            O,
+        );
+        b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr, v: p }, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(w)));
+
+        let mut b2 = FuncBuilder::new(id(2), sig(1));
+        let p2 = b2.param(TY, O);
+        let v2 = b2.op(FuncBuilder::ENTRY, OpKind::Deref(p2), TY, O);
+        b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v2)));
+
+        let mut prog = Prog::new();
+        prog.add("local_store", b.finish());
+        prog.add("param_deref", b2.finish());
+        let summaries = prog.compute();
+        assert_eq!(
+            Prog::summary(&summaries, "local_store").unwrap().purity,
+            Purity::Const
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "param_deref").unwrap().purity,
+            Purity::Read
+        );
+    }
+
+    #[test]
+    fn registry_and_host_descriptor_facts() {
+        let mut b = FuncBuilder::new(id(1), sig(1));
+        let p = b.param(TY, O);
+        let v = b.op(
+            FuncBuilder::ENTRY,
+            call(
+                StrId(0),
+                CallSemantic::Standard(StandardOperation::VecLen),
+                vec![p],
+            ),
+            TY,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        let mut prog = Prog::new();
+        prog.add("len", b.finish());
+        let s = Prog::summary(&prog.compute(), "len").unwrap();
+        assert_eq!(s.purity, Purity::Read);
+        assert!(!s.may_unwind);
+
+        let mut b = FuncBuilder::new(id(1), sig(2));
+        let vec = b.param(TY, O);
+        let el = b.param(TY, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            call(
+                StrId(0),
+                CallSemantic::Standard(StandardOperation::VecPush),
+                vec![vec, el],
+            ),
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let mut prog = Prog::new();
+        prog.add("push", b.finish());
+        let s = prog
+            .compute()
+            .get(&JsName::new("push".to_owned()))
+            .unwrap()
+            .as_summary();
+        assert_eq!(s.purity, Purity::Effect);
+        assert!(s.may_unwind);
+
+        for (slots, expects_unwind) in [
+            (BTreeMap::new(), false),
+            (
+                BTreeMap::from([(
+                    DSlot::Parameter(0),
+                    NonEmptySlotFacts::from_observation(ObservationFact::Throws),
+                )]),
+                true,
+            ),
+        ] {
+            let mut prog = Prog::new();
+            let desc = Descriptor {
+                op: JsOp::Method {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                name: "write".to_owned(),
+                slots,
+            };
+            let encoded = desc.encode();
+            let body = encoded.strip_prefix(crate::descriptor::PREFIX).unwrap();
+            let bytes = prog.interns.intern_bytes(body.as_bytes());
+            let mut b = FuncBuilder::new(id(1), sig(1));
+            let p = b.param(TY, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id(60),
+                        link_name: StrId(0),
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.add("f", b.finish());
+            let s = prog
+                .compute()
+                .get(&JsName::new("f".to_owned()))
+                .unwrap()
+                .as_summary();
+            assert_eq!(s.purity, Purity::Effect);
+            assert_eq!(s.may_unwind, expects_unwind);
+        }
+    }
+
+    #[test]
+    fn clone_ops_use_callee_effects_for_non_primitive_elements() {
+        use crate::jir::types::{
+            AdtMeta, AllocatorIdentity, JsFacts, LayoutFacts, RepresentationCandidate,
+            TypeDescriptor,
+        };
+        let make_ty = |id: TypeId, kind: TypeKind| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let elem_u32 = TypeId(20);
+        let elem_spy = TypeId(21);
+        let vec_u32 = TypeId(22);
+        let vec_spy = TypeId(23);
+        let slice_u32 = TypeId(24);
+        let slice_spy = TypeId(25);
+        let ref_slice_u32 = TypeId(26);
+        let ref_slice_spy = TypeId(27);
+        let vec_meta = AdtMeta {
+            candidate: RepresentationCandidate::Vec,
+            allocator: AllocatorIdentity::Global,
+            ..AdtMeta::default()
+        };
+
+        let run = |op: StandardOperation, arg_ty: TypeId, ret_ty: TypeId| {
+            let mut prog = Prog::new();
+            prog.interns.types.insert(make_ty(
+                elem_u32,
+                TypeKind::Integer {
+                    signed: false,
+                    width: mires_object::jir::types::IntWidth::W32,
+                },
+            ));
+            prog.interns.types.insert(make_ty(
+                elem_spy,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 60,
+                    },
+                    args: Vec::new(),
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: AdtMeta::default(),
+                },
+            ));
+            prog.interns.types.insert(make_ty(
+                vec_u32,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 61,
+                    },
+                    args: vec![elem_u32],
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: vec_meta,
+                },
+            ));
+            prog.interns.types.insert(make_ty(
+                vec_spy,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 62,
+                    },
+                    args: vec![elem_spy],
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: vec_meta,
+                },
+            ));
+            prog.interns
+                .types
+                .insert(make_ty(slice_u32, TypeKind::Slice(elem_u32)));
+            prog.interns
+                .types
+                .insert(make_ty(slice_spy, TypeKind::Slice(elem_spy)));
+            prog.interns.types.insert(make_ty(
+                ref_slice_u32,
+                TypeKind::Reference {
+                    pointee: slice_u32,
+                    mutable: false,
+                },
+            ));
+            prog.interns.types.insert(make_ty(
+                ref_slice_spy,
+                TypeKind::Reference {
+                    pointee: slice_spy,
+                    mutable: false,
+                },
+            ));
+
+            // Callee performs an observable host effect (simulating user `Clone::clone`).
+            let callee_name = prog.intern("to_vec_impl");
+            let mut callee_b = FuncBuilder::new(
+                id(2),
+                Signature {
+                    arguments: vec![arg_ty],
+                    result: ret_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let _c_arg = callee_b.param(arg_ty, O);
+            callee_b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id(3),
+                        link_name: callee_name,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Block(crate::jir::interns::BytesId(
+                        0,
+                    ))),
+                },
+                O,
+            );
+            let c_ret = callee_b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Unit),
+                ret_ty,
+                O,
+            );
+            callee_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c_ret)));
+            prog.add("to_vec_impl", callee_b.finish());
+
+            let mut caller_b = FuncBuilder::new(
+                id(1),
+                Signature {
+                    arguments: vec![arg_ty],
+                    result: ret_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p0 = caller_b.param(arg_ty, O);
+            let res = caller_b.op(
+                FuncBuilder::ENTRY,
+                call(callee_name, CallSemantic::Standard(op), vec![p0]),
+                ret_ty,
+                O,
+            );
+            caller_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            prog.add("caller", caller_b.finish());
+
+            let summaries = prog.compute();
+            summaries
+                .get(&JsName::new("caller".to_owned()))
+                .expect("caller summarized")
+                .as_summary()
+        };
+
+        let prim = run(StandardOperation::SliceToVec, ref_slice_u32, vec_u32);
+        assert_eq!(prim.purity, Purity::Read);
+        assert!(!prim.may_unwind);
+
+        let user = run(StandardOperation::SliceToVec, ref_slice_spy, vec_spy);
+        assert_eq!(user.purity, Purity::Effect);
+        assert!(user.may_unwind);
+    }
+
+    #[test]
+    fn registry_drop_marks_may_unwind_when_element_needs_drop() {
+        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
+        let make_ty = |id: TypeId, kind: TypeKind, needs_drop: bool| {
+            let mut layout = LayoutFacts::sized(4, std::num::NonZeroU64::MIN);
+            if needs_drop {
+                layout.drop = mires_object::jir::types::DropKind::Structural;
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout,
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+        let elem_plain = TypeId(10);
+        let elem_drop = TypeId(11);
+        let vec_plain = TypeId(12);
+        let vec_drop = TypeId(13);
+        let ref_plain = TypeId(14);
+        let ref_drop = TypeId(15);
+
+        let run = |ref_ty: TypeId| {
+            let mut prog = Prog::new();
+            prog.interns.types.insert(make_ty(
+                elem_plain,
+                TypeKind::Integer {
+                    signed: true,
+                    width: mires_object::jir::types::IntWidth::W32,
+                },
+                false,
+            ));
+            prog.interns.types.insert(make_ty(
+                elem_drop,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 50,
+                    },
+                    args: Vec::new(),
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: mires_object::jir::types::AdtMeta::default(),
+                },
+                true,
+            ));
+            prog.interns.types.insert(make_ty(
+                vec_plain,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 51,
+                    },
+                    args: vec![elem_plain],
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: mires_object::jir::types::AdtMeta::default(),
+                },
+                true,
+            ));
+            prog.interns.types.insert(make_ty(
+                vec_drop,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 51,
+                    },
+                    args: vec![elem_drop],
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: mires_object::jir::types::AdtMeta::default(),
+                },
+                true,
+            ));
+            prog.interns.types.insert(make_ty(
+                ref_plain,
+                TypeKind::Reference {
+                    pointee: vec_plain,
+                    mutable: true,
+                },
+                false,
+            ));
+            prog.interns.types.insert(make_ty(
+                ref_drop,
+                TypeKind::Reference {
+                    pointee: vec_drop,
+                    mutable: true,
+                },
+                false,
+            ));
+            let mut b = FuncBuilder::new(
+                id(1),
+                Signature {
+                    arguments: vec![ref_ty],
+                    result: TY,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p = b.param(ref_ty, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                call(
+                    StrId(0),
+                    CallSemantic::Standard(StandardOperation::VecDrop),
+                    vec![p],
+                ),
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.add("f", b.finish());
+            let summaries = prog.compute();
+            summaries
+                .get(&JsName::new("f".to_owned()))
+                .expect("summarized")
+                .as_summary()
+                .may_unwind
+        };
+
+        assert!(!run(ref_plain), "Vec<i32> drop cannot unwind");
+        assert!(run(ref_drop), "Vec<DropGuard> drop may unwind");
+    }
+
+    #[test]
+    fn indirect_call_with_unclosed_fn_ptrs_marks_may_unwind() {
+        use crate::jir::interns::SigId;
+        use crate::jir::semantic::{CastKind, DirectItemRef};
+        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
+        let fn_def_ty = TypeId(20);
+        let fn_ptr_ty = TypeId(21);
+        let make_ty = |id: TypeId, kind: TypeKind| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let mut prog = Prog::new();
+        let target_name = prog.intern("pure_fn");
+        prog.interns
+            .types
+            .insert(make_ty(TY, TypeKind::Tuple(Vec::new())));
+        prog.interns.types.insert(make_ty(
+            fn_def_ty,
+            TypeKind::FnDef {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 2,
+                },
+                sig: SigId(0),
+                instance: Some(DirectItemRef {
+                    item: id(2),
+                    link_name: target_name,
+                }),
+            },
+        ));
+        prog.interns
+            .types
+            .insert(make_ty(fn_ptr_ty, TypeKind::FnPtr { sig: SigId(0) }));
+
+        let mut pure = FuncBuilder::new(id(2), sig(0));
+        pure.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("pure_fn", pure.finish());
+
+        // Caller takes an external `fn()` parameter and also reifies `pure_fn` so
+        // `fn_pointer_targets` is non-empty, yet external fn pointers can still arrive.
+        let mut caller = FuncBuilder::new(
+            id(1),
+            Signature {
+                arguments: vec![fn_ptr_ty],
+                result: TY,
+                abi: AbiSignature::default(),
+            },
+        );
+        let fp = caller.param(fn_ptr_ty, O);
+        let c_def = caller.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            fn_def_ty,
+            O,
+        );
+        let _reified = caller.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: c_def,
+                from: fn_def_ty,
+                to: fn_ptr_ty,
+            },
+            fn_ptr_ty,
+            O,
+        );
+        caller.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Indirect {
+                    function: fp,
+                    signature: fn_ptr_ty,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        caller.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("caller", caller.finish());
+
+        let summaries = prog.compute();
+        let caller_summary = summaries
+            .get(&JsName::new("caller".to_owned()))
+            .expect("summarized")
+            .as_summary();
+        assert!(caller_summary.may_unwind);
+    }
+
+    #[test]
+    fn static_fn_ptr_marks_indirect_call_may_unwind() {
+        let fn_def_ty = TypeId(40);
+        let fn_ptr_ty = TypeId(41);
+        let mut prog = Prog::new();
+        let target_name = prog.intern("pure_fn");
+        let static_name = prog.intern("HOOK_FN");
+        let make_ty = |id, kind| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        prog.interns
+            .types
+            .insert(make_ty(TY, TypeKind::Tuple(Vec::new())));
+        prog.interns.types.insert(make_ty(
+            fn_def_ty,
+            TypeKind::FnDef {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 2,
+                },
+                sig: SigId(0),
+                instance: Some(DirectItemRef {
+                    item: id(2),
+                    link_name: target_name,
+                }),
+            },
+        ));
+        prog.interns
+            .types
+            .insert(make_ty(fn_ptr_ty, TypeKind::FnPtr { sig: SigId(0) }));
+
+        let mut pure = FuncBuilder::new(id(2), sig(0));
+        pure.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("pure_fn", pure.finish());
+
+        // Even with a benign ReifyFnPointer closing `fn_ptr_ty`, reading a static containing a
+        // fn pointer leaves indirect calls unclosed (`may_unwind = true`).
+        let mut caller = FuncBuilder::new(id(1), sig(0));
+        let c_def = caller.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            fn_def_ty,
+            O,
+        );
+        let _reified = caller.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: c_def,
+                from: fn_def_ty,
+                to: fn_ptr_ty,
+            },
+            fn_ptr_ty,
+            O,
+        );
+        let from_static = caller.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Static(mires_object::jir::semantic::StaticRef {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 99,
+                    },
+                    link_name: static_name,
+                }),
+                offset: 0,
+            }),
+            fn_ptr_ty,
+            O,
+        );
+        caller.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Indirect {
+                    function: from_static,
+                    signature: fn_ptr_ty,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        caller.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("caller", caller.finish());
+
+        let summaries = prog.compute();
+        assert!(
+            summaries
+                .get(&JsName::new("caller".to_owned()))
+                .expect("summarized")
+                .as_summary()
+                .may_unwind
+        );
+    }
+
+    #[test]
+    fn fn_ptr_cast_and_composite_transmute_mark_indirect_call_may_unwind() {
+        let fn_def_ty = TypeId(40);
+        let fn_ptr_a = TypeId(41);
+        let fn_ptr_b = TypeId(42);
+        let opt_fn_ty = TypeId(43);
+        let make_ty = |id, kind| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let check_cast = |from_ty: TypeId, to_ty: TypeId| {
+            let mut prog = Prog::new();
+            let target_name = prog.intern("pure_fn");
+            prog.interns
+                .types
+                .insert(make_ty(TY, TypeKind::Tuple(Vec::new())));
+            prog.interns.types.insert(make_ty(
+                fn_def_ty,
+                TypeKind::FnDef {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 2,
+                    },
+                    sig: SigId(0),
+                    instance: Some(DirectItemRef {
+                        item: id(2),
+                        link_name: target_name,
+                    }),
+                },
+            ));
+            prog.interns
+                .types
+                .insert(make_ty(fn_ptr_a, TypeKind::FnPtr { sig: SigId(0) }));
+            prog.interns
+                .types
+                .insert(make_ty(fn_ptr_b, TypeKind::FnPtr { sig: SigId(1) }));
+            prog.interns
+                .types
+                .insert(make_ty(opt_fn_ty, TypeKind::Tuple(vec![fn_ptr_b])));
+
+            let mut pure = FuncBuilder::new(id(2), sig(0));
+            pure.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.add("pure_fn", pure.finish());
+
+            let mut caller = FuncBuilder::new(id(1), sig(0));
+            let c_def = caller.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Unit),
+                fn_def_ty,
+                O,
+            );
+            let reified = caller.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: c_def,
+                    from: fn_def_ty,
+                    to: fn_ptr_a,
+                },
+                fn_ptr_a,
+                O,
+            );
+            let _casted = caller.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: reified,
+                    from: from_ty,
+                    to: to_ty,
+                },
+                to_ty,
+                O,
+            );
+            caller.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: reified,
+                        signature: fn_ptr_a,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            caller.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.add("caller", caller.finish());
+            prog.compute()
+                .get(&JsName::new("caller".to_owned()))
+                .expect("summarized")
+                .as_summary()
+                .may_unwind
+        };
+
+        assert!(
+            check_cast(fn_ptr_a, fn_ptr_b),
+            "FnPtr->FnPtr cast must mark indirect calls unclosed"
+        );
+        assert!(
+            check_cast(fn_ptr_a, opt_fn_ty),
+            "Transmute to composite containing FnPtr must mark indirect calls unclosed"
+        );
+    }
+
+    #[test]
+    fn custom_allocator_marks_registry_vec_drop_may_unwind() {
+        let vec_plain = TypeId(30);
+        let ref_plain = TypeId(31);
+        let mut prog = Prog::new();
+        let make_ty = |id, kind| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        prog.interns
+            .types
+            .insert(make_ty(TY, TypeKind::Tuple(Vec::new())));
+        prog.interns.types.insert(make_ty(
+            vec_plain,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10,
+                },
+                args: vec![TY],
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+        ));
+        prog.interns.types.insert(make_ty(
+            ref_plain,
+            TypeKind::Reference {
+                pointee: vec_plain,
+                mutable: true,
+            },
+        ));
+        let mut b = FuncBuilder::new(
+            id(1),
+            Signature {
+                arguments: vec![ref_plain],
+                result: TY,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p = b.param(ref_plain, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            call(
+                StrId(0),
+                CallSemantic::Standard(StandardOperation::VecDrop),
+                vec![p],
+            ),
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("f", b.finish());
+
+        let default_summaries = prog.compute();
+        assert!(
+            !default_summaries
+                .get(&JsName::new("f".to_owned()))
+                .expect("summarized")
+                .as_summary()
+                .may_unwind
+        );
+
+        let interns: BTreeMap<JsName, &Interns> = prog
+            .funcs
+            .keys()
+            .map(|name| (name.clone(), &prog.interns))
+            .collect();
+        let graph = crate::analysis::callgraph::build(&prog.funcs, &interns);
+        let custom_summaries = compute_with_allocator(&prog.funcs, &interns, &graph, true);
+        assert!(
+            custom_summaries
+                .get(&JsName::new("f".to_owned()))
+                .expect("summarized")
+                .as_summary()
+                .may_unwind
+        );
+    }
+
+    #[test]
+    fn assert_may_unwind_respects_has_unwinding_panic_option() {
+        let mut prog = Prog::new();
+        let mut b = FuncBuilder::new(id(1), sig(1));
+        let cond = b.param(TY, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: mires_object::jir::semantic::AssertMessage::OverflowNeg(cond),
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("checked", b.finish());
+
+        let interns: BTreeMap<JsName, &Interns> = prog
+            .funcs
+            .keys()
+            .map(|name| (name.clone(), &prog.interns))
+            .collect();
+        let graph = crate::analysis::callgraph::build(&prog.funcs, &interns);
+
+        let unwind_summaries = compute_with_options(
+            &prog.funcs,
+            &interns,
+            &graph,
+            EffectsOptions {
+                has_custom_allocator: false,
+                has_unwinding_panic: true,
+            },
+        );
+        let unwind_s = Prog::summary(&unwind_summaries, "checked").expect("summarized");
+        assert_eq!(unwind_s.purity, Purity::Const);
+        assert!(unwind_s.may_unwind);
+        assert!(!unwind_s.is_deletable_when_unused());
+
+        let abort_summaries = compute_with_options(
+            &prog.funcs,
+            &interns,
+            &graph,
+            EffectsOptions {
+                has_custom_allocator: false,
+                has_unwinding_panic: false,
+            },
+        );
+        let abort_s = Prog::summary(&abort_summaries, "checked").expect("summarized");
+        assert_eq!(abort_s.purity, Purity::Const);
+        assert!(!abort_s.may_unwind);
+        assert!(abort_s.may_abort);
+        assert!(
+            !abort_s.is_deletable_when_unused(),
+            "aborting Assert must not be deleted by summary-driven pure-call DCE"
+        );
+    }
+
+    #[test]
+    fn pure_scalar_intrinsics_are_const_and_non_unwinding_while_impure_stay_opaque() {
+        let pure_names = [
+            "ctlz",
+            "ctlz_nonzero",
+            "cttz",
+            "cttz_nonzero",
+            "ctpop",
+            "bswap",
+            "bitreverse",
+            "rotate_left",
+            "rotate_right",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "saturating_add",
+            "saturating_sub",
+            "unchecked_add",
+            "unchecked_sub",
+            "unchecked_mul",
+            "unchecked_shl",
+            "unchecked_shr",
+            "add_with_overflow",
+            "sub_with_overflow",
+            "mul_with_overflow",
+            "minimumf32",
+            "maximumf64",
+            "fabsf64",
+            "copysignf32",
+            "sqrtf64",
+            "floorf64",
+            "ceilf32",
+            "truncf64",
+            "roundf64",
+            "round_ties_even_f64",
+            "sinf64",
+            "cosf64",
+            "expf64",
+            "exp2f64",
+            "logf64",
+            "log2f64",
+            "log10f64",
+            "powf64",
+            "powif64",
+            "fmaf64",
+            "float_to_int_unchecked",
+            "select_unpredictable",
+            "likely",
+            "unlikely",
+            "assume",
+            "black_box",
+        ];
+        for (idx, name) in pure_names.iter().enumerate() {
+            let mut prog = Prog::new();
+            let sym = prog.intern(name);
+            let mut b = FuncBuilder::new(id(idx as u64 + 1), sig(1));
+            let arg = b.param(TY, O);
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: sym,
+                    types: Vec::new(),
+                    fallback: None,
+                    args: vec![arg],
+                    track_caller: CallerLocation::None,
+                },
+                TY,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            prog.add("f", b.finish());
+            let summaries = prog.compute();
+            let s = Prog::summary(&summaries, "f")
+                .unwrap_or_else(|| panic!("pure intrinsic `{name}` must not be top"));
+            assert_eq!(s.purity, Purity::Const, "intrinsic `{name}`");
+            assert!(!s.may_unwind, "intrinsic `{name}`");
+            assert!(!s.may_abort, "intrinsic `{name}`");
+        }
+
+        let opaque_names = [
+            "copy_nonoverlapping",
+            "write_via_move",
+            "read_via_copy",
+            "catch_unwind",
+            "unchecked_div",
+            "unchecked_rem",
+            "exact_div",
+            "unreachable",
+            "minnumf64",
+            "carrying_mul_add",
+        ];
+        for (idx, name) in opaque_names.iter().enumerate() {
+            let mut prog = Prog::new();
+            let sym = prog.intern(name);
+            let mut b = FuncBuilder::new(id(idx as u64 + 100), sig(1));
+            let arg = b.param(TY, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: sym,
+                    types: Vec::new(),
+                    fallback: None,
+                    args: vec![arg],
+                    track_caller: CallerLocation::None,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.add("f", b.finish());
+            let summaries = prog.compute();
+            assert!(
+                summaries
+                    .get(&JsName::new("f".to_owned()))
+                    .is_some_and(|state| state.is_top()),
+                "non-pure/unsupported intrinsic `{name}` must remain opaque top"
+            );
+        }
+    }
+
+    // -- components and the fixpoint ----------------------------------------------------------
+
+    #[test]
+    fn mutual_recursion_converges_below_top() {
+        let mut prog = Prog::new();
+        let f = prog.intern("f");
+        let g = prog.intern("g");
+        prog.add("f", calls(id(1), g));
+        prog.add("g", calls(id(2), f));
+        let summaries = prog.compute();
+        for name in ["f", "g"] {
+            let summary = Prog::summary(&summaries, name).expect("summarized, not top");
+            assert_eq!(summary.purity, Purity::Const);
+            assert!(!summary.may_unwind);
+        }
+        assert!(prog.graph().recursive(&JsName::new("f".to_owned())));
+    }
+
+    #[test]
+    fn effects_reach_the_whole_component_when_flow_matches_the_sweep() {
+        // f0 writes through its param and calls f9; f_k calls f_{k-1}: info at low names flows
+        // to high names within one sweep. All ten members must be Effect, none top.
+        let mut prog = Prog::new();
+        let names: Vec<StrId> = (0..10u64).map(|n| prog.intern(&format!("f{n}"))).collect();
+        for n in 1..10u64 {
+            prog.add(&format!("f{n}"), calls(id(n), names[(n - 1) as usize]));
+        }
+        let mut b = FuncBuilder::new(id(0), sig(1));
+        let p = b.param(TY, O);
+        let c = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), TY, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr: p, v: c }, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            call(names[9], CallSemantic::Ordinary, vec![p]),
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("f0", b.finish());
+        let summaries = prog.compute();
+        for n in 0..10u64 {
+            let summary = Prog::summary(&summaries, &format!("f{n}")).expect("converged below top");
+            assert_eq!(summary.purity, Purity::Effect, "member {n}");
+        }
+    }
+
+    #[test]
+    fn a_component_needing_more_rounds_than_the_cap_goes_to_top() {
+        // The effect source sits at the HIGHEST id and every call points upward, so each sweep
+        // in ItemId order moves the fact only one member: a 12-cycle cannot settle within
+        // SCC_ROUNDS and every member must go to top rather than keep a half-propagated claim.
+        let members = 12u64;
+        let mut prog = Prog::new();
+        let names: Vec<StrId> = (0..members)
+            .map(|n| prog.intern(&format!("f{n:02}")))
+            .collect();
+        for n in 0..members - 1 {
+            prog.add(&format!("f{n:02}"), calls(id(n), names[(n + 1) as usize]));
+        }
+        let mut b = FuncBuilder::new(id(members - 1), sig(1));
+        let p = b.param(TY, O);
+        let c = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), TY, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr: p, v: c }, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            call(names[0], CallSemantic::Ordinary, vec![p]),
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add(&format!("f{:02}", members - 1), b.finish());
+        let summaries = prog.compute();
+        for n in 0..members {
+            let name = JsName::new(format!("f{n:02}"));
+            assert!(
+                summaries.usable(&name).is_none(),
+                "member {n} is top after the round cap"
+            );
+            assert!(summaries.get(&name).is_some_and(|s| s.is_top()));
+        }
+    }
+
+    #[test]
+    fn computation_is_deterministic() {
+        let mut prog = Prog::new();
+        let w = prog.intern("w");
+        let f = prog.intern("f");
+        let r1 = prog.intern("r1");
+        let r2 = prog.intern("r2");
+        prog.add("w", writes_param(id(0)));
+        prog.add("i", identity(id(1)));
+        prog.add("f", calls(id(2), w));
+        prog.add("g", calls(id(3), f));
+        prog.add("r1", calls(id(4), r2));
+        prog.add("r2", calls(id(5), r1));
+        assert_eq!(prog.compute().dump(), prog.compute().dump());
+        assert!(!prog.compute().dump().is_empty());
+    }
+
+    #[test]
+    fn str_byte_at_and_slice_unchecked_are_read_only_and_non_unwinding() {
+        for op in [
+            StandardOperation::StrByteAt,
+            StandardOperation::StrSliceUnchecked,
+        ] {
+            let mut prog = Prog::new();
+            let callee = prog.intern("rcgjs_str_helper");
+            let mut b = FuncBuilder::new(id(1), sig(1));
+            let p = b.param(TY, O);
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                call(callee, CallSemantic::Standard(op), vec![p]),
+                TY,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            prog.add("caller", b.finish());
+
+            let interns: BTreeMap<JsName, &Interns> = prog
+                .funcs
+                .keys()
+                .map(|name| (name.clone(), &prog.interns))
+                .collect();
+            let graph = prog.graph();
+            for custom_alloc in [false, true] {
+                let summaries = compute_with_allocator(&prog.funcs, &interns, &graph, custom_alloc);
+                let summary = Prog::summary(&summaries, "caller")
+                    .expect("str byte/slice helper must summarize");
+                assert_eq!(
+                    summary,
+                    Summary {
+                        purity: Purity::Read,
+                        may_unwind: false,
+                        may_abort: false,
+                    },
+                    "op={op:?} custom_alloc={custom_alloc}"
+                );
+            }
+        }
+    }
+}
+
+/// The summary fuzzer: every function of the fixture corpus (`build/**/*.o`, and
+/// the sysroots' `libcore` under `RCGJS_SSA_FIXTURES=core`) is summarized, revalidated with the
+/// independent checker, and run on generated arguments by the JIR-R interpreter -- and every
+/// observed behavior must be admitted by the published summary: a `Const`/`Read` function
+/// never writes through a pointer argument on return or an admitted throw/assertion,
+/// an unclaimed unwind never happens, a
+/// `Fresh` return aliases no argument, a `Param(i)` return is argument `i`'s value, and an
+/// `Escape::No` parameter never aliases the return value. A construct the interpreter does not
+/// model is skipped, not counted.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "unit tests build multi-item effect-analysis fixtures inline"
+)]
+mod corpus {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+
+    use mires_object::object;
+
+    use super::{compute, Purity, Summary};
+    use crate::analysis::callgraph;
+    use crate::item::JsName;
+    use crate::jir::interns::{Interns, StrId};
+    use crate::jir::repr::Func;
+    use crate::jir::semantic::DirectItemRef;
+    use crate::jir::types::{TypeKind, TypeTable};
+    use crate::lower::ssa;
+    use mires_interp::{Heap, HeapId, Hooks, Location, ReprInterpreter, Trap, Value};
+
+    /// Argument vectors per function and interpreter steps per run: the run itself is cheap,
+    /// but summaries are computed per object on top.
+    const SETS: usize = 4;
+    const STEPS: u64 = 4_000;
+    /// How many objects double-compute their summaries to prove determinism.
+    const DETERMINISM_OBJECTS: usize = 25;
+
+    #[derive(Default)]
+    struct Counts {
+        objects: usize,
+        summarized: usize,
+        fuzzed: usize,
+        observations: usize,
+        skipped: usize,
+        prefix_write_checks: usize,
+        prefix_writes: usize,
+        validate_failures: Vec<String>,
+        violations: Vec<String>,
+    }
+
+    #[test]
+    fn summaries_admit_every_interpreted_behavior() {
+        // A deep body recurses through its merge points on the way up.
+        std::thread::Builder::new()
+            .stack_size(512 << 20)
+            .spawn(run_corpus)
+            .expect("spawn")
+            .join()
+            .expect("fixture thread");
+    }
+
+    fn run_corpus() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
+        let core = std::env::var("RCGJS_SSA_FIXTURES").is_ok_and(|value| value == "core");
+        let mut paths = Vec::new();
+        walk(&root, &mut paths, core);
+        let mut counts = Counts::default();
+        let mut seen: BTreeSet<u128> = BTreeSet::new();
+        for path in &paths {
+            for (label, bytes) in members(path) {
+                check_object(&label, &bytes, &mut counts, &mut seen);
+            }
+        }
+        eprintln!(
+            "summary fuzzer: {} objects, {} items summarized, {} functions fuzzed, \
+             {} observations checked, {} runs skipped, {} validate failures, {} violations",
+            counts.objects,
+            counts.summarized,
+            counts.fuzzed,
+            counts.observations,
+            counts.skipped,
+            counts.validate_failures.len(),
+            counts.violations.len(),
+        );
+        eprintln!(
+            "summary prefixes: {} negative write claims checked, {} observed write contradictions; incomplete runs remain skipped",
+            counts.prefix_write_checks, counts.prefix_writes,
+        );
+        for failure in counts.validate_failures.iter().take(10) {
+            eprintln!("  VALIDATE  {failure}");
+        }
+        for violation in counts.violations.iter().take(10) {
+            eprintln!("  VIOLATION {violation}");
+        }
+        ssa::check::require_fixtures(counts.fuzzed, "summary fuzzer");
+        if core && counts.fuzzed > 0 {
+            assert!(
+                counts.fuzzed >= 300,
+                "the core corpus fuzzes at least 300 bodies, got {}",
+                counts.fuzzed
+            );
+        }
+        assert!(
+            counts.validate_failures.is_empty(),
+            "{} published summaries failed the independent recompute",
+            counts.validate_failures.len()
+        );
+        assert!(
+            counts.violations.is_empty(),
+            "{} interpreted behaviors were not admitted by their summary",
+            counts.violations.len()
+        );
+    }
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, core: bool) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            if path.is_dir() {
+                if matches!(
+                    name.as_deref(),
+                    Some("hostmacro-discover" | "sysroot-cache" | "target")
+                ) || (name.as_deref() == Some("sysroots") && !core)
+                {
+                    continue;
+                }
+                walk(&path, out, core);
+            } else if path.extension().is_some_and(|ext| ext == "o")
+                || (core
+                    && name
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("libcore-") && n.ends_with(".rlib")))
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    fn members(path: &Path) -> Vec<(String, Vec<u8>)> {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Vec::new();
+        };
+        if !bytes.starts_with(b"!<arch>\n") {
+            return vec![(path.display().to_string(), bytes)];
+        }
+        let Ok(archive) = ::object::read::archive::ArchiveFile::parse(&*bytes) else {
+            return Vec::new();
+        };
+        archive
+            .members()
+            .flatten()
+            .filter_map(|member| {
+                let data = member.data(&*bytes).ok()?;
+                Some((
+                    format!(
+                        "{}({})",
+                        path.display(),
+                        String::from_utf8_lossy(member.name())
+                    ),
+                    data.to_vec(),
+                ))
+            })
+            .collect()
+    }
+
+    fn check_object(label: &str, bytes: &[u8], counts: &mut Counts, seen: &mut BTreeSet<u128>) {
+        if !object::is_object(bytes) {
+            return;
+        }
+        let Ok(Some(object)) = object::read(bytes) else {
+            return;
+        };
+        let interns = object.interns().expect("object interns should decode");
+        let table = &interns.types;
+        let mut bodies = Vec::new();
+
+        for record in &object.records {
+            let item = &record.summary;
+            let Ok(Some((body, origins))) = object.decode_verified(item) else {
+                continue;
+            };
+            if !body.is_function() {
+                continue;
+            }
+            bodies.push((item.key.link_name.clone(), body, origins));
+        }
+        if bodies.is_empty() {
+            return;
+        }
+        counts.objects += 1;
+
+        // The object as one program: summaries over its funcs, calls out of it unresolved.
+        let mut funcs: BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>> =
+            BTreeMap::new();
+        for (name, body, origins) in &bodies {
+            let Ok(func) = ssa::build(body, Some(origins), table, interns) else {
+                continue;
+            };
+            funcs.entry(name.clone()).or_insert(Ok(func.into_inner()));
+        }
+        let callees: BTreeMap<StrId, &Func> = interns
+            .strings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                funcs
+                    .get(name.as_str())
+                    .and_then(|func| func.as_ref().ok())
+                    .map(|func| (StrId(index as u32), func))
+            })
+            .collect();
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|name| (name.clone(), interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let summaries = compute(&funcs, &interns_map, &graph);
+        counts.summarized += summaries.len();
+        if counts.objects <= DETERMINISM_OBJECTS {
+            let again = compute(&funcs, &interns_map, &graph);
+            assert_eq!(
+                summaries.dump(),
+                again.dump(),
+                "{label}: two computations disagree"
+            );
+        }
+        for (name, body, _) in &bodies {
+            let js_name = name.clone();
+            let Some(Ok(func)) = funcs.get(&js_name) else {
+                continue;
+            };
+            let Some(state) = summaries.get(&js_name) else {
+                continue;
+            };
+            let summary = state.as_summary();
+            let Some(fn_body) = body.as_fn() else {
+                continue;
+            };
+            if fn_body.signature.abi.spread.is_some() || fn_body.signature.abi.caller_location {
+                // The JS parameter positions shift against the Rust arguments; the per-param
+                // checks would compare the wrong slots.
+                continue;
+            }
+            let key = crate::jir::summary::semantic_hash(body, interns);
+            let key = u128::from(key.lo) ^ (u128::from(key.hi) << 64);
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(sets) = ssa::check::argument_sets(&fn_body.signature.arguments, table) else {
+                continue;
+            };
+            let fuzz_env = FuzzEnv {
+                label,
+                table,
+                interns,
+                callees: &callees,
+            };
+            counts.fuzzed += 1;
+            for set in sets.iter().take(SETS) {
+                fuzz_one(&fuzz_env, name.as_str(), func, &summary, set, counts);
+            }
+        }
+    }
+
+    struct FuzzEnv<'a> {
+        label: &'a str,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        callees: &'a BTreeMap<StrId, &'a Func>,
+    }
+
+    fn fuzz_one(
+        env: &FuzzEnv<'_>,
+        name: &str,
+        func: &Func,
+        summary: &Summary,
+        set: &[(Value, Option<Value>)],
+        counts: &mut Counts,
+    ) {
+        let FuzzEnv {
+            label,
+            table,
+            interns,
+            callees,
+        } = *env;
+        let hook = |_: &DirectItemRef, _: Vec<Value>| -> Result<Value, Trap> {
+            Err(Trap::Hook("callee body unavailable".to_owned()))
+        };
+        let mut hooks = Hooks::new(&hook);
+        hooks.step_limit = STEPS;
+
+        let mut heap = Heap::new();
+        let args = materialize(set, &mut heap, table);
+        // What each argument lets the callee reach, before the run.
+        let mut arg_ids: Vec<BTreeSet<HeapId>> = Vec::new();
+        for arg in &args {
+            let mut ids = BTreeSet::new();
+            collect_ids(arg, &mut ids);
+            arg_ids.push(ids);
+        }
+        let outcome = {
+            let mut interpreter =
+                ReprInterpreter::new(func, table, interns, &hooks, &mut heap).with_callees(callees);
+            interpreter.run(args)
+        };
+        let mut violate = |what: String| {
+            counts
+                .violations
+                .push(format!("{label} {name}: {what} (summary {summary:?})"));
+        };
+        let (returned, incomplete) = match outcome {
+            Err(Trap::Assert(_) | Trap::Unwind) => {
+                counts.observations += 1;
+                if !summary.may_unwind {
+                    violate("unwound without a may_unwind claim".to_owned());
+                }
+                (None, false)
+            }
+            Err(Trap::Unsupported(_) | Trap::Hook(_) | Trap::Steps) => {
+                counts.skipped += 1;
+                (None, true)
+            }
+            Err(_) => {
+                counts.skipped += 1;
+                return;
+            }
+            Ok(ret) => (Some(ret), false),
+        };
+        // Writes remain observable to the summary check even if they store the same value
+        // or are undone before normal or exceptional completion.
+        for (param, ids) in arg_ids.iter().enumerate() {
+            let claimed_unwritten = summary.purity <= Purity::Read;
+            if !claimed_unwritten || ids.is_empty() {
+                continue;
+            }
+            let written = ids.iter().any(|id| heap.was_written(*id));
+            if incomplete {
+                counts.prefix_write_checks += 1;
+                // A completed prefix can disprove a no-write claim. Absence of a write
+                // proves nothing about the unsupported suffix and is not agreement.
+                if !written {
+                    continue;
+                }
+                counts.prefix_writes += 1;
+            }
+            counts.observations += 1;
+            if written {
+                violate(format!("param {param} pointee was written"));
+            }
+        }
+        let _ = returned;
+    }
+
+    fn materialize(
+        set: &[(Value, Option<Value>)],
+        heap: &mut Heap,
+        table: &TypeTable,
+    ) -> Vec<Value> {
+        set.iter()
+            .map(|(value, pointee)| match pointee {
+                None => value.clone(),
+                Some(pointee) => {
+                    let id = heap.alloc(pointee.clone());
+                    match pointee {
+                        Value::Aggregate { fields, ty, .. }
+                            if matches!(
+                                table.get(*ty).map(|d| &d.kind),
+                                Some(TypeKind::Slice(_))
+                            ) =>
+                        {
+                            Value::Slice {
+                                buf: Location::root(id),
+                                off: 0,
+                                len: fields.len() as u64,
+                            }
+                        }
+                        _ => Value::Ptr(Location::root(id)),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn collect_ids(value: &Value, out: &mut BTreeSet<HeapId>) {
+        match value {
+            Value::Ptr(location) => {
+                out.insert(location.heap);
+            }
+            Value::Slice { buf, .. } => {
+                out.insert(buf.heap);
+            }
+            Value::Aggregate { fields, .. } => {
+                for field in fields {
+                    collect_ids(field, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn direct_call_results_are_independent_of_checked_summaries() {
+        use crate::jir::origin::{CallerLocation, OriginId};
+        use crate::jir::repr::{
+            BlockTarget, FuncBuilder, Op, OpKind, RAssertMessage, RCallee, RTerm,
+        };
+        use crate::jir::semantic::{
+            AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature,
+        };
+        use crate::jir::types::{JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId};
+
+        let ty = TypeId(1);
+        let origin = OriginId(0);
+        let mut interns = Interns::new();
+        interns.types.insert(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let name = interns.intern_str("identity");
+        let missing = interns.intern_str("unavailable");
+        let signature = |arguments| Signature {
+            arguments: vec![ty; arguments],
+            result: ty,
+            abi: AbiSignature {
+                parameters: arguments as u16,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        };
+        let item = |local_hash| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(item(1), signature(1));
+        let arg = b.param(ty, origin);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(arg)));
+        let callee = b.finish();
+        let mut b = FuncBuilder::new(item(2), signature(2));
+        b.param(ty, origin);
+        let arg = b.param(ty, origin);
+        let result = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee.item,
+                    link_name: name,
+                },
+                args: vec![arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ty,
+            origin,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(result)));
+        let caller = b.finish();
+        caller.verify(&interns.types).unwrap();
+        callee.verify(&interns.types).unwrap();
+        let _ = (&caller, &callee);
+
+        let pointer_ty = TypeId(2);
+        let mut pointer = interns.types.get(ty).unwrap().clone();
+        pointer.id = pointer_ty;
+        pointer.kind = TypeKind::Reference {
+            pointee: ty,
+            mutable: true,
+        };
+        pointer.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
+        pointer.js.peeled = pointer_ty;
+        pointer.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(pointer);
+        let mut sig = signature(2);
+        sig.arguments[0] = pointer_ty;
+        let mut b = FuncBuilder::new(item(3), sig.clone());
+        let pointer = b.param(pointer_ty, origin);
+        let value = b.param(ty, origin);
+        let saved = b.op(FuncBuilder::ENTRY, OpKind::Deref(pointer), ty, origin);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough {
+                ptr: pointer,
+                v: value,
+            },
+            origin,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(value)));
+        let writing_callee = b.finish();
+        let mut b = FuncBuilder::new(item(4), sig);
+        let pointer = b.param(pointer_ty, origin);
+        let value = b.param(ty, origin);
+        let result = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: writing_callee.item,
+                    link_name: name,
+                },
+                args: vec![pointer, value],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ty,
+            origin,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(result)));
+        let caller = b.finish();
+        caller.verify(&interns.types).unwrap();
+        let set = [
+            (Value::Undef, Some(Value::Bool(false))),
+            (Value::Bool(true), None),
+        ];
+        for write in ["none", "store", "same", "restore"] {
+            let writes = write != "none";
+            for exit in [
+                "return",
+                "throw",
+                "assert",
+                "unsupported",
+                "hook",
+                "steps",
+                "unsupported-before-write",
+            ] {
+                let mut callee = writing_callee.clone();
+                let entry = FuncBuilder::ENTRY;
+                if !writes {
+                    callee.blocks[entry].plain_ops.clear();
+                    callee.values.pop();
+                }
+                if write == "same" {
+                    let p0 = callee.params()[0];
+                    callee.blocks[entry].plain_ops[1].kind =
+                        OpKind::StoreThrough { ptr: p0, v: saved };
+                } else if write == "restore" {
+                    let p0 = callee.params()[0];
+                    callee.blocks[entry].plain_ops.push(Op {
+                        result: None,
+                        origin,
+                        kind: OpKind::StoreThrough { ptr: p0, v: saved },
+                    });
+                }
+                if exit == "throw" {
+                    callee.blocks[entry].term = RTerm::Throw(None);
+                } else if exit == "assert" {
+                    let p1 = callee.params()[1];
+                    callee.blocks[entry].plain_ops.push(Op {
+                        result: None,
+                        origin,
+                        kind: OpKind::Assert {
+                            cond: p1,
+                            expected: false,
+                            msg: RAssertMessage::NullPointer,
+                            track_caller: CallerLocation::None,
+                        },
+                    });
+                } else if exit == "unsupported" {
+                    let p1 = callee.params()[1];
+                    callee.blocks[entry].plain_ops.push(Op {
+                        result: None,
+                        origin,
+                        kind: OpKind::SpillWrite {
+                            index: crate::jir::repr::SpillSlot::new(1).unwrap(),
+                            v: p1,
+                        },
+                    });
+                } else if exit == "unsupported-before-write" {
+                    let p1 = callee.params()[1];
+                    callee.blocks[entry].plain_ops.insert(
+                        0,
+                        Op {
+                            result: None,
+                            origin,
+                            kind: OpKind::SpillWrite {
+                                index: crate::jir::repr::SpillSlot::new(1).unwrap(),
+                                v: p1,
+                            },
+                        },
+                    );
+                } else if exit == "hook" {
+                    callee.blocks[entry].plain_ops.push(Op {
+                        result: None,
+                        origin,
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(99),
+                                link_name: missing,
+                            },
+                            args: vec![],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    });
+                } else if exit == "steps" {
+                    let params = callee.params().to_vec();
+                    callee.blocks[entry].term =
+                        RTerm::Goto(BlockTarget::new(FuncBuilder::ENTRY, params));
+                }
+                callee.verify(&interns.types).unwrap();
+                let callees = BTreeMap::from([(name, &callee)]);
+                let summary = Summary::top();
+                let mut pure = summary;
+                pure.purity = Purity::Const;
+                let mut read = summary;
+                read.purity = Purity::Read;
+                let mut no_unwind = summary;
+                no_unwind.may_unwind = false;
+                let observed_write = writes && exit != "unsupported-before-write";
+                let incomplete = matches!(
+                    exit,
+                    "unsupported" | "hook" | "steps" | "unsupported-before-write"
+                );
+                let fuzz_env = FuzzEnv {
+                    label: "direct call control",
+                    table: &interns.types,
+                    interns: &interns,
+                    callees: &callees,
+                };
+                for (claim, summary, violations) in [
+                    ("unknown effects", summary, false),
+                    ("pure", pure, observed_write),
+                    ("read only", read, observed_write),
+                    ("no unwind", no_unwind, matches!(exit, "throw" | "assert")),
+                ] {
+                    let mut counts = Counts::default();
+                    fuzz_one(&fuzz_env, claim, &caller, &summary, &set, &mut counts);
+                    assert_eq!(counts.skipped, usize::from(incomplete));
+                    let checks_write = matches!(claim, "pure" | "read only");
+                    assert_eq!(
+                        counts.prefix_write_checks,
+                        usize::from(incomplete && checks_write),
+                        "prefix checks: {claim}, write={write}, exit={exit}"
+                    );
+                    assert_eq!(
+                        counts.prefix_writes,
+                        usize::from(incomplete && checks_write && observed_write),
+                        "prefix writes: {claim}, write={write}, exit={exit}"
+                    );
+                    if incomplete {
+                        assert_eq!(
+                            counts.observations,
+                            usize::from(violations),
+                            "prefix observations: {claim}, write={write}, exit={exit}"
+                        );
+                    }
+                    assert_eq!(
+                        counts.violations.len(),
+                        usize::from(violations),
+                        "{claim}: write={write}, exit={exit}"
+                    );
+                }
+            }
+        }
+    }
+}

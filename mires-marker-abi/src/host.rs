@@ -1,7 +1,7 @@
 //! Canonical typed vocabulary for `rcgjs.host.*` and `rcgjs.map.*` marker `link_section`s.
 //!
 //! This module is the single source of truth for the marker section names shared across
-//! `mires-js`, the rustc backend (`backend`), `rcgjs-object`, and `jsc-link`. Defining every
+//! `mires-js`, the rustc backend (`backend`), `mires-object`, and `mires-link`. Defining every
 //! recognized host and collection intrinsic in one zero-dependency enum eliminates scattered
 //! stringly-typed `strip_prefix("rcgjs.host.")` / `strip_prefix("rcgjs.map.")` dispatch tables
 //! and lets downstream compiler passes match exhaustively.

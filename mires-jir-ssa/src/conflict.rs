@@ -1,12 +1,12 @@
 //! The duplicate autopsy: what two bodies that claim one item actually disagree about.
 //!
-//! [`rcgjs_object::jir::summary::merge_duplicates`] and
-//! [`rcgjs_object::jir::summary::merge_aliases`] answer *which* body
+//! [`mires_object::jir::summary::merge_duplicates`] and
+//! [`mires_object::jir::summary::merge_aliases`] answer *which* body
 //! survives. This module answers *why they differed*, which is what a person needs when the answer
 //! is surprising. It is deliberately separate from the rule: the rule runs on every link and must
 //! be cheap, and this runs only for the pairs the rule had to choose between.
 //!
-//! Both consumers share it. `jsc-link` records a [`ConflictRecord`] per choice and writes them out
+//! Both consumers share it. `mires-link` records a [`ConflictRecord`] per choice and writes them out
 //! under `-Cllvm-args=js-jir-dump-conflicts=<path>`; `examples/jir-conflicts.rs` does the same
 //! walk over objects read straight off disk, which is how the numbers in `JIR.md` were produced.
 //!
@@ -19,13 +19,13 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use rcgjs_object::jir::hash::Hash128;
-use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::OriginTable;
-use rcgjs_object::jir::semantic::{BasicBlock, Statement, Terminator};
-use rcgjs_object::jir::summary::NormalizedBody;
+use mires_object::jir::hash::Hash128;
+use mires_object::jir::interns::StrId;
+use mires_object::jir::origin::OriginTable;
+use mires_object::jir::semantic::{BasicBlock, Statement, Terminator};
+use mires_object::jir::summary::NormalizedBody;
 
-use rcgjs_object::ident::push_json_string as push_string;
+use mires_object::ident::push_json_string as push_string;
 
 /// The schema of the document [`write()`] produces.
 pub const CONFLICT_REPORT_SCHEMA: u32 = 1;

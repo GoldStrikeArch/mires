@@ -159,7 +159,7 @@ run_js_bundle() {
 }
 
 # Maps a named profile label to its JS_EXTRA_ARGS string.
-# Profile comes first, followed by base_args and override_args (last option wins in jsc-link).
+# Profile comes first, followed by base_args and override_args (last option wins in mires-link).
 profile_extra_args() {
 	local prof=$1 base=${2:-} override=${3:-}
 	local out=""
@@ -292,7 +292,7 @@ compile_and_run_js() {
 
 	if [ ! -f "$esm_shim" ]; then
 		mkdir -p "$root/build/fuzz"
-		"${JSC_LINK_BIN:-$root/target/release/jsc-link}" --emit-runtime --module --full --source "$root/runtime/shim.js" "$esm_shim" || return 2
+		"${JSC_LINK_BIN:-$root/target/release/mires-link}" --emit-runtime --module --full --source "$root/runtime/shim.js" "$esm_shim" || return 2
 	fi
 
 	local final_extra="${extra_args:+$extra_args }js-shim-module=./shim.mjs"
@@ -1085,8 +1085,8 @@ if [ ! -f "$dylib" ]; then
 	exit 1
 fi
 
-jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-if ! "$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_root/shim.mjs"; then
+mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+if ! "$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_root/shim.mjs"; then
 	echo "run.sh: failed emitting ES module runtime shim" >&2
 	exit 1
 fi

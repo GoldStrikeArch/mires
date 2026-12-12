@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use super::*;
-use rcgjs_object::opts::EcmaTarget;
+use mires_object::opts::EcmaTarget;
 
 fn p(expr: Expr) -> String {
     expr_to_string(&expr)
@@ -1168,7 +1168,7 @@ fn generated_columns_are_counted_in_utf16_units() {
         names,
         None,
         Style::Readable,
-        rcgjs_object::opts::EcmaTarget::Latest,
+        mires_object::opts::EcmaTarget::Latest,
     );
     assert_eq!(text, "let a = \"caf\u{03b1}\u{1f600}\", b;\n");
 
@@ -1828,7 +1828,7 @@ fn object_literal_proto_key_uses_computed_property_syntax() {
 
 #[test]
 fn print_options_from_opts_matches_profile_defaults() {
-    use rcgjs_object::opts::{parse_args, Diagnostics};
+    use mires_object::opts::{parse_args, Diagnostics};
 
     struct Ignore;
     impl Diagnostics for Ignore {

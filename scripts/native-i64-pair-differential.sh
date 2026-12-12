@@ -255,8 +255,8 @@ RUST
 rustc "+$channel" --edition=2024 -O --cfg oracle "$oracle_src" -o "$work/oracle"
 "$work/oracle" >"$work/cases.tsv"
 
-jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+"$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 "$root/target/release/cargo-mires" sysroot \
 	--profile dev \
 	--panic "${JSC_PANIC:-unwind}" \

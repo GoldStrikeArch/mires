@@ -9,7 +9,7 @@ use crate::jsast::{
     try_walk_assign_target, try_walk_expr, try_walk_stmt, walk_expr_mut, ArrowBody, AssignTarget,
     BinOp, Expr, Stmt, SwitchCase, TryVisit, UnOp, VisitMut,
 };
-use rcgjs_object::opts::OptimizerMode;
+use mires_object::opts::OptimizerMode;
 
 struct SimplifyCtx {
     structural_changed: bool,

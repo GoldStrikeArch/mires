@@ -93,7 +93,7 @@ jobs:
         run: |
           paths=(
             target/release/librustc_codegen_mires.so
-            target/release/jsc-link
+            target/release/mires-link
             target/release/cargo-mires
             build/sysroots
             build/corpus

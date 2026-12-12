@@ -11,11 +11,11 @@ use rustc_span::{Span, Symbol};
 
 use mires_marker_abi::block::PREFIX as BLOCK_PREFIX;
 use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX, MAP_PREFIX};
-use rcgjs_object::ident::{is_plain_ident, sanitize_ident};
-use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::{CallerLocation, OriginKind, SourceFact, SourceFactId};
-use rcgjs_object::jir::semantic::{
+use mires_object::ident::{is_plain_ident, sanitize_ident};
+use mires_object::jir::decline::EncodeDecline;
+use mires_object::jir::interns::StrId;
+use mires_object::jir::origin::{CallerLocation, OriginKind, SourceFact, SourceFactId};
+use mires_object::jir::semantic::{
     BasicBlock, BlockId, Call, CallSemantic, Callee, ConstTree, Constant, DirectItemRef, DropGlue,
     HostPayload, Operand, OperandKind, StandardOperation, Terminator, Unwind,
 };

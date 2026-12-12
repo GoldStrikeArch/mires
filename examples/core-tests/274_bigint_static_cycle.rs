@@ -1,9 +1,9 @@
 //! BigInt constants in statics that name each other, beside a function that uses the same values.
 //!
 //! On `js-ecma-target=2018` the JIR lane names each distinct BigInt constant of a function by one
-//! module-level binding (`jsc-link/src/lower/bigint.rs`); a static's initializer runs once and
+//! module-level binding (`mires-link/src/lower/bigint.rs`); a static's initializer runs once and
 //! keeps its inline constants. A cycle of statics is printed as every member declared empty and
-//! then filled in (`jsc-link/src/link/statics.rs`): `A` and `B` name each other and hold 64-bit
+//! then filled in (`mires-link/src/link/statics.rs`): `A` and `B` name each other and hold 64-bit
 //! keys, `S` names itself and holds `i64::MIN`, and `INTO`, outside the cycle, points into it and
 //! repeats one of its keys. `walk` reads the keys around the cycle in a loop, with a constant
 //! rotate amount and a seed that are bindings, and the values must agree whichever spelling
@@ -23,14 +23,23 @@ struct Node {
     key: u64,
     next: &'static Node,
 }
-static A: Node = Node { key: 0x0123_4567_89AB_CDEF, next: &B };
-static B: Node = Node { key: u64::MAX - 5, next: &A };
+static A: Node = Node {
+    key: 0x0123_4567_89AB_CDEF,
+    next: &B,
+};
+static B: Node = Node {
+    key: u64::MAX - 5,
+    next: &A,
+};
 
 struct Me {
     key: i64,
     me: &'static Me,
 }
-static S: Me = Me { key: i64::MIN, me: &S };
+static S: Me = Me {
+    key: i64::MIN,
+    me: &S,
+};
 
 static INTO: (&Node, u64) = (&B, 0x0123_4567_89AB_CDEF);
 

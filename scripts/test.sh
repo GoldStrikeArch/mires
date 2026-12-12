@@ -136,13 +136,13 @@ check_without_bigint() {
 	if [ -n "$late" ]; then
 		what="without BigInt at load, BigInt = Number after"
 		local esm_dir="$root/build/esm"
-		local jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+		local mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
 		mkdir -p "$esm_dir"
 		if [ ! -f "$esm_dir/package.json" ]; then
 			printf '{ "type": "module" }\n' >"$esm_dir/package.json"
 		fi
-		if [ ! -f "$esm_dir/shim.js" ] || [ "$shim" -nt "$esm_dir/shim.js" ] || [ "$jsc_link" -nt "$esm_dir/shim.js" ]; then
-			"$jsc_link" --emit-runtime --module --full --source "$shim" "$esm_dir/shim.js" || return 1
+		if [ ! -f "$esm_dir/shim.js" ] || [ "$shim" -nt "$esm_dir/shim.js" ] || [ "$mires_link" -nt "$esm_dir/shim.js" ]; then
+			"$mires_link" --emit-runtime --module --full --source "$shim" "$esm_dir/shim.js" || return 1
 		fi
 		cp "$1" "$esm_dir/$2-late-bigint.js"
 		cat >"$esm_dir/$2-late-bigint.main.js" <<EOF

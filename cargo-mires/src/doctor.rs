@@ -11,7 +11,7 @@ use crate::cli::DoctorCliOptions;
 use crate::error::{MiresError, Result};
 use crate::sysroot::{read_pinned_channel, scrub_cargo_env};
 use crate::toolchain::{
-    self, current_dylib_filename, current_host_triple, current_jsc_link_filename,
+    self, current_dylib_filename, current_host_triple, current_mires_link_filename,
     resolve_toolchain_source, ToolchainSource, DEFAULT_PINNED_CHANNEL,
 };
 
@@ -143,7 +143,7 @@ fn check_toolchain_and_binaries(
         }
     };
 
-    let (channel, dylib_path, jsc_link_path, is_checkout) = match &source {
+    let (channel, dylib_path, mires_link_path, is_checkout) = match &source {
         ToolchainSource::SourceCheckout(root) => {
             let channel = read_pinned_channel(root);
             checks.push(DoctorCheck {
@@ -158,7 +158,7 @@ fn check_toolchain_and_binaries(
             (
                 channel,
                 release_dir.join(current_dylib_filename()),
-                release_dir.join(current_jsc_link_filename()),
+                release_dir.join(current_mires_link_filename()),
                 true,
             )
         }
@@ -183,24 +183,24 @@ fn check_toolchain_and_binaries(
             (
                 manifest.channel.clone(),
                 manifest.dylib.join_onto(root),
-                manifest.jsc_link.join_onto(root),
+                manifest.mires_link.join_onto(root),
                 false,
             )
         }
     };
 
     let dylib_ok = dylib_path.is_file();
-    let link_ok = jsc_link_path.is_file();
+    let link_ok = mires_link_path.is_file();
     if dylib_ok && link_ok {
         checks.push(DoctorCheck {
             id: "compiler_binaries",
             category: "toolchain",
             status: CheckStatus::Ok,
-            summary: "Backend dylib and jsc-link binaries are present".to_owned(),
+            summary: "Backend dylib and mires-link binaries are present".to_owned(),
             detail: Some(format!(
                 "backend: {}, linker: {}",
                 dylib_path.display(),
-                jsc_link_path.display()
+                mires_link_path.display()
             )),
             fix: None,
         });
@@ -210,7 +210,7 @@ fn check_toolchain_and_binaries(
             missing.push(format!("backend dylib ({})", dylib_path.display()));
         }
         if !link_ok {
-            missing.push(format!("jsc-link ({})", jsc_link_path.display()));
+            missing.push(format!("mires-link ({})", mires_link_path.display()));
         }
         let fix = if is_checkout {
             "unset CARGO_INCREMENTAL && bash scripts/build.sh --locked".to_owned()

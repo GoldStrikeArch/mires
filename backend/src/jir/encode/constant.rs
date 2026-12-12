@@ -10,8 +10,8 @@ use rustc_middle::mir::interpret::{
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 
-use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::semantic::{ConstTree, Constant, GlobalReference, NonEmpty, StaticRef};
+use mires_object::jir::decline::EncodeDecline;
+use mires_object::jir::semantic::{ConstTree, Constant, GlobalReference, NonEmpty, StaticRef};
 
 use super::{EncodeCore, FnEncoder};
 use crate::const_raw::{PointerMeta, PtrWord, ReadPointer};

@@ -14,7 +14,7 @@ and `pulldown-cmark`.
 
 1. **MIR Extraction** (`rustc_codegen_mires`): serializes monomorphized MIR into
    compact `.o` JIR objects with `postcard` + `zstd`/`deflate` framing.
-2. **Whole-Program JIR Optimizer** (`jsc-link`):
+2. **Whole-Program JIR Optimizer** (`mires-link`):
    - [x] Selective `&str` provenance analysis (`fat_str`)
    - [x] Zero-copy POD `slice::as_chunks` & TypedArray views
    - [x] Escape-analyzed `Box<T>` / `Vec<T>` / `String` native carriers

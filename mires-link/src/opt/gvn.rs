@@ -1,0 +1,4153 @@
+//! Dominator-tree Global Value Numbering (GVN), pure-load CSE, and dominated-guard propagation
+//! over JIR-R SSA.
+//!
+//! Performs a single iterative pre-order walk over the dominator tree with scoped undo-log tables:
+//!
+//! 1. **Pure SSA Expression GVN**: deduplicates purely functional, non-trapping ops (`Binary`,
+//!    `Unary`, numeric/subtype `Cast`, direct non-cloned `Copy`, and `PtrMetadata` of `SliceView`),
+//!    canonicalizing commutative symmetric ops (`Add`, `Mul`, `BitAnd`, `BitOr`, `BitXor`, `Eq`,
+//!    `Ne`) and normalizing scalar constant operands without un-inlining `Const` literals.
+//! 2. **Pure Memory/Field Load CSE**: deduplicates `Deref` (resolving `BorrowView` chains into
+//!    canonical place paths without sharing view values themselves), `Field`, `Discriminant`,
+//!    `CellLoad`, and read-only standard container accessors (`Vec::len`, `Vec::as_slice`,
+//!    `String::len`, etc.). Conservatively clears the load table on multi-predecessor blocks
+//!    (merges / loop headers), `Invoke` unwind edges, and any operation that may mutate memory
+//!    (consulting [`crate::lower::semantic_ops`] and optional interprocedural
+//!    [`EffectsSummaries`]).
+//! 3. **Dominated-Guard Propagation**: tracks exact values established by single-predecessor
+//!    `RTerm::Switch` edges and `plain_ops` `OpKind::Assert` guards (plus boolean `UnaryOp::Not`
+//!    and integer complementary comparisons) to fold dominated redundant `RTerm::Switch`
+//!    terminators into `RTerm::Goto` with [`Witness::BranchFold`] evidence.
+//!
+//! Replaced ops are left for `opt::dce` to sweep and compact, preserving value numbering until
+//! cleanup. No moved or in-place-mutated value is ever recorded or substituted, guaranteeing
+//! `Func::verify` preservation.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
+
+use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
+use crate::jir::interns::Interns;
+use crate::jir::repr::{
+    BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef,
+    ValueId,
+};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
+};
+use crate::jir::types::{AdtKind, TypeDescriptor, TypeKind};
+use crate::jir::TypeTable;
+use crate::lower::semantic_ops;
+use mires_object::index_vec::IndexVec;
+
+use super::cfg::{mask, mask_bits, Cfg};
+use super::witness::{IntBytes, Witness};
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Clone, Copy, Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+const FLAG_EXCLUDED: u8 = 1 << 0;
+const FLAG_MUTATED: u8 = 1 << 1;
+const FLAG_WRITTEN: u8 = 1 << 2;
+
+#[inline]
+fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
+    let desc = table.get(ty)?;
+    if desc.js.peeled == ty {
+        Some(desc)
+    } else {
+        table.get(desc.js.peeled)
+    }
+}
+
+/// Fast O(Ops), zero-allocation pre-check: returns `false` when `func` cannot possibly trigger
+/// any GVN expression deduplication, pure-load CSE, direct identity substitution, or dominated
+/// switch fold.
+fn has_gvn_work(func: &Func) -> bool {
+    let entry_params = func.params();
+    let mut bin_ops = 0u8;
+    let mut un_ops = 0u8;
+    let mut cast_ops = 0u8;
+    let mut place_loads = 0u8;
+    let mut discr_ops = 0u8;
+    let mut std_reads = 0u8;
+    let mut has_slice_view = false;
+    let mut has_ptr_metadata = false;
+    let mut switches = 0u8;
+    let mut asserts = 0u8;
+
+    for block in &func.blocks {
+        if matches!(block.term, RTerm::Switch { .. }) {
+            switches = switches.saturating_add(1);
+            if switches >= 2 || asserts >= 1 {
+                return true;
+            }
+        }
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Assert { .. } => {
+                    asserts = 1;
+                    if switches >= 1 {
+                        return true;
+                    }
+                }
+                OpKind::SliceView { .. } => {
+                    has_slice_view = true;
+                    if has_ptr_metadata {
+                        return true;
+                    }
+                }
+                OpKind::Copy(src) if op.result.is_some() && !entry_params.contains(src) => {
+                    return true;
+                }
+                OpKind::Binary { op: bin, .. }
+                    if op.result.is_some() && PureBinOp::from_binary(*bin).is_some() =>
+                {
+                    bin_ops += 1;
+                    if bin_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Unary { op: un, .. } if op.result.is_some() => {
+                    if *un == UnaryOp::PtrMetadata {
+                        has_ptr_metadata = true;
+                        if has_slice_view {
+                            return true;
+                        }
+                    }
+                    un_ops += 1;
+                    if un_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Cast { kind, from, to, .. }
+                    if op.result.is_some() && PureCastKind::from_cast(*kind).is_some() =>
+                {
+                    if matches!(kind, CastKind::IntToInt | CastKind::Subtype) && from == to {
+                        return true;
+                    }
+                    cast_ops += 1;
+                    if cast_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Deref(_) | OpKind::Field { .. } | OpKind::CellLoad(_)
+                    if op.result.is_some() =>
+                {
+                    place_loads += 1;
+                    if place_loads >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Discriminant(_) if op.result.is_some() => {
+                    discr_ops += 1;
+                    if discr_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(std_op),
+                    args,
+                    ..
+                } if op.result.is_some()
+                    && args.len() == 1
+                    && StdReadOp::from_standard(*std_op).is_some() =>
+                {
+                    std_reads += 1;
+                    if std_reads >= 2 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Runs GVN, pure-load CSE, and dominated-guard propagation without interned names or witness
+/// output. Production callers use [`run_with_interns_and_effects`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "default-interns GVN wrapper used by unit tests")
+)]
+pub fn run(func: &mut Func, table: &TypeTable, effects: Option<&EffectsSummaries>) -> bool {
+    run_with_interns_and_effects(func, table, None, effects, &mut Vec::new())
+}
+
+/// Runs GVN, pure-load CSE, and dominated-guard propagation over `func` in place, consulting
+/// `interns` and interprocedural `effects` for read-only calls/intrinsics and recording
+/// [`Witness::BranchFold`] for any folded dominated `Switch`.
+pub fn run_with_interns_and_effects(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut Vec<Witness>,
+) -> bool {
+    if func.blocks.is_empty() || !has_gvn_work(func) {
+        return false;
+    }
+
+    let multi_block = func.blocks.len() > 1;
+    let (defs, val_flags) = scan_defs_and_flags(func);
+    let n_values = func.values.len();
+
+    let mut state = GvnState {
+        table,
+        interns,
+        effects,
+        defs,
+        val_flags,
+        exprs: ScopedMap::new(multi_block),
+        loads: ScopedMap::new(multi_block),
+        deref_alias: ScopedMap::new(multi_block),
+        known_val: ScopedDenseMap::new(n_values, multi_block),
+        subst: ScopedDenseMap::new(n_values, multi_block),
+        changed: false,
+    };
+
+    if !multi_block {
+        state.process_block(func, RBlockId(0), witnesses);
+        return state.changed;
+    }
+
+    let cfg = Cfg::of(func);
+    let mut dom_children: IndexVec<RBlockId, Vec<RBlockId>> =
+        IndexVec::from_elem(Vec::new(), func.blocks.len());
+    for &bb in &cfg.doms.rpo {
+        if let Some(idom) = cfg.doms.idom[bb] {
+            dom_children[idom].push(bb);
+        }
+    }
+
+    enum Frame {
+        Enter {
+            bb: RBlockId,
+            edge_fact: Option<(ValueId, u128, IntBytes)>,
+            clear_loads: bool,
+        },
+        Exit(GvnScopeMark),
+    }
+
+    let mut stack = Vec::with_capacity(cfg.doms.rpo.len().min(64) * 2);
+    stack.push(Frame::Enter {
+        bb: RBlockId(0),
+        edge_fact: None,
+        clear_loads: true,
+    });
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Exit(mark) => state.rollback(mark),
+            Frame::Enter {
+                bb,
+                edge_fact,
+                clear_loads,
+            } => {
+                stack.push(Frame::Exit(state.mark()));
+
+                if clear_loads {
+                    state.clear_loads();
+                }
+                if let Some((scrut_key, bits, bytes)) = edge_fact {
+                    state.record_known_value(func, scrut_key, bits, bytes);
+                }
+
+                state.process_block(func, bb, witnesses);
+
+                for &child in dom_children[bb].iter().rev() {
+                    let is_single_pred = {
+                        let mut preds = cfg.reachable_preds(child);
+                        matches!(
+                            (preds.next(), preds.next()),
+                            (Some(pred), None) if pred == bb
+                        )
+                    };
+                    let is_invoke_unwind = matches!(
+                        &func.blocks[bb].term,
+                        RTerm::Invoke { normal, .. } if normal.block != child
+                    );
+                    let child_edge_fact = if is_single_pred {
+                        state.switch_edge_fact(func, bb, child)
+                    } else {
+                        None
+                    };
+                    stack.push(Frame::Enter {
+                        bb: child,
+                        edge_fact: child_edge_fact,
+                        clear_loads: !is_single_pred || is_invoke_unwind,
+                    });
+                }
+            }
+        }
+    }
+
+    state.changed
+}
+
+/// Undo-logged scoped hash map with O(1) `clear` and exact LIFO rollback.
+struct ScopedMap<K, V> {
+    map: FastMap<K, V>,
+    undo: Vec<Undo<K, V>>,
+    record_undo: bool,
+}
+
+enum Undo<K, V> {
+    Insert(K),
+    Replace(K, V),
+    Remove(K, V),
+    Clear(FastMap<K, V>),
+}
+
+impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
+    fn new(record_undo: bool) -> Self {
+        Self {
+            map: FastMap::with_hasher(FastBuildHasher),
+            undo: Vec::new(),
+            record_undo,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn mark(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if !self.record_undo {
+            self.map.insert(key, value);
+            return;
+        }
+        match self.map.insert(key.clone(), value) {
+            None => self.undo.push(Undo::Insert(key)),
+            Some(prev) => self.undo.push(Undo::Replace(key, prev)),
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        if self.map.is_empty() {
+            return;
+        }
+        if !self.record_undo {
+            self.map.retain(|k, v| keep(k, v));
+            return;
+        }
+        let to_remove: Vec<K> = self
+            .map
+            .iter()
+            .filter(|&(k, v)| !keep(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in to_remove {
+            if let Some(prev) = self.map.remove(&key) {
+                self.undo.push(Undo::Remove(key, prev));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.map.is_empty() {
+            if !self.record_undo {
+                self.map.clear();
+                return;
+            }
+            let saved = std::mem::replace(&mut self.map, FastMap::with_hasher(FastBuildHasher));
+            self.undo.push(Undo::Clear(saved));
+        }
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            match self.undo.pop().expect("undo len > mark") {
+                Undo::Insert(key) => {
+                    self.map.remove(&key);
+                }
+                Undo::Replace(key, prev) | Undo::Remove(key, prev) => {
+                    self.map.insert(key, prev);
+                }
+                Undo::Clear(saved) => {
+                    self.map = saved;
+                }
+            }
+        }
+    }
+}
+
+/// Lazily allocated dense `ValueId`-indexed scoped map with O(1) lookup, O(1) empty check, and
+/// LIFO rollback. Avoids hashing on every operand in `resolve_subst` and `known_val`.
+struct ScopedDenseMap<V: Copy> {
+    len: usize,
+    slots: Vec<Option<V>>,
+    undo: Vec<(ValueId, Option<V>)>,
+    active: usize,
+    record_undo: bool,
+}
+
+impl<V: Copy> ScopedDenseMap<V> {
+    fn new(len: usize, record_undo: bool) -> Self {
+        Self {
+            len,
+            slots: Vec::new(),
+            undo: Vec::new(),
+            active: 0,
+            record_undo,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.active == 0
+    }
+
+    #[inline]
+    fn mark(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[inline]
+    fn get(&self, key: ValueId) -> Option<V> {
+        if self.active == 0 {
+            return None;
+        }
+        self.slots.get(key.0 as usize).copied().flatten()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: ValueId, value: V) {
+        if self.slots.is_empty() {
+            self.slots.resize(self.len, None);
+        }
+        let slot = &mut self.slots[key.0 as usize];
+        let prev = *slot;
+        if prev.is_none() {
+            self.active += 1;
+        }
+        *slot = Some(value);
+        if self.record_undo {
+            self.undo.push((key, prev));
+        }
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let (key, prev) = self.undo.pop().expect("undo len > mark");
+            let slot = &mut self.slots[key.0 as usize];
+            if slot.is_some() && prev.is_none() {
+                self.active -= 1;
+            } else if slot.is_none() && prev.is_some() {
+                self.active += 1;
+            }
+            *slot = prev;
+        }
+    }
+}
+
+/// Canonical operand key used inside expression and projection keys so duplicate scalar literals
+/// match without un-inlining `OpKind::Const`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum OperandKey {
+    Val(ValueId),
+    Const { bits: u128, ty: TypeId },
+}
+
+/// Pure, non-trapping subset of [`BinaryOp`] eligible for SSA expression GVN.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PureBinOp {
+    Add,
+    AddUnchecked,
+    Sub,
+    SubUnchecked,
+    Mul,
+    MulUnchecked,
+    BitXor,
+    BitAnd,
+    BitOr,
+    Shl,
+    ShlUnchecked,
+    Shr,
+    ShrUnchecked,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Cmp,
+    Offset,
+}
+
+impl PureBinOp {
+    fn from_binary(op: BinaryOp) -> Option<Self> {
+        Some(match op {
+            BinaryOp::Add => Self::Add,
+            BinaryOp::AddUnchecked => Self::AddUnchecked,
+            BinaryOp::Sub => Self::Sub,
+            BinaryOp::SubUnchecked => Self::SubUnchecked,
+            BinaryOp::Mul => Self::Mul,
+            BinaryOp::MulUnchecked => Self::MulUnchecked,
+            BinaryOp::BitXor => Self::BitXor,
+            BinaryOp::BitAnd => Self::BitAnd,
+            BinaryOp::BitOr => Self::BitOr,
+            BinaryOp::Shl => Self::Shl,
+            BinaryOp::ShlUnchecked => Self::ShlUnchecked,
+            BinaryOp::Shr => Self::Shr,
+            BinaryOp::ShrUnchecked => Self::ShrUnchecked,
+            BinaryOp::Eq => Self::Eq,
+            BinaryOp::Ne => Self::Ne,
+            BinaryOp::Lt => Self::Lt,
+            BinaryOp::Le => Self::Le,
+            BinaryOp::Gt => Self::Gt,
+            BinaryOp::Ge => Self::Ge,
+            BinaryOp::Cmp => Self::Cmp,
+            BinaryOp::Offset => Self::Offset,
+            BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::AddWithOverflow
+            | BinaryOp::SubWithOverflow
+            | BinaryOp::MulWithOverflow => return None,
+        })
+    }
+
+    fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::Add
+                | Self::AddUnchecked
+                | Self::Mul
+                | Self::MulUnchecked
+                | Self::BitXor
+                | Self::BitAnd
+                | Self::BitOr
+                | Self::Eq
+                | Self::Ne
+        )
+    }
+
+    /// Logical negation of an integer comparison (sound only for total orders, never floats).
+    fn negated_int_cmp(self) -> Option<Self> {
+        Some(match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Ge => Self::Lt,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PureUnaryOp {
+    Not,
+    Neg,
+    PtrMetadata,
+}
+
+impl From<UnaryOp> for PureUnaryOp {
+    fn from(op: UnaryOp) -> Self {
+        match op {
+            UnaryOp::Not => Self::Not,
+            UnaryOp::Neg => Self::Neg,
+            UnaryOp::PtrMetadata => Self::PtrMetadata,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PureCastKind {
+    IntToInt,
+    FloatToInt,
+    FloatToFloat,
+    IntToFloat,
+    Subtype,
+}
+
+impl PureCastKind {
+    fn from_cast(kind: CastKind) -> Option<Self> {
+        Some(match kind {
+            CastKind::IntToInt => Self::IntToInt,
+            CastKind::FloatToInt => Self::FloatToInt,
+            CastKind::FloatToFloat => Self::FloatToFloat,
+            CastKind::IntToFloat => Self::IntToFloat,
+            CastKind::Subtype => Self::Subtype,
+            CastKind::PointerExposeProvenance
+            | CastKind::PointerWithExposedProvenance
+            | CastKind::PointerCoercion
+            | CastKind::PtrToPtr
+            | CastKind::FnPtrToPtr
+            | CastKind::Transmute
+            | CastKind::DynUpcast { .. } => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ExprKey {
+    Binary {
+        op: PureBinOp,
+        l: OperandKey,
+        r: OperandKey,
+        op_ty: TypeId,
+        res_ty: TypeId,
+    },
+    Unary {
+        op: PureUnaryOp,
+        v: OperandKey,
+        op_ty: TypeId,
+        res_ty: TypeId,
+    },
+    Cast {
+        kind: PureCastKind,
+        v: OperandKey,
+        from: TypeId,
+        to: TypeId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PlaceRoot {
+    Value(ValueId),
+    Cell(CellId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ProjKey {
+    Deref,
+    Field {
+        field: u32,
+        ty: TypeId,
+    },
+    Index(OperandKey),
+    /// Constant array/slice element index, unifying `Proj::ConstantIndex` and unsigned constant
+    /// `Proj::Index(Const)` into one canonical projection step.
+    ConstIndex {
+        offset: u64,
+        from_end: bool,
+    },
+    Subslice {
+        from: u64,
+        to: u64,
+        from_end: bool,
+    },
+    Downcast {
+        variant: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum StdReadOp {
+    VecLen,
+    VecCapacity,
+    VecIsEmpty,
+    VecAsSlice,
+    StringLen,
+    StringCapacity,
+    StringAsStr,
+    StrLen,
+    BTreeMapLen,
+    BTreeMapIsEmpty,
+}
+
+impl StdReadOp {
+    fn from_standard(op: StandardOperation) -> Option<Self> {
+        Some(match op {
+            StandardOperation::VecLen => Self::VecLen,
+            StandardOperation::VecCapacity => Self::VecCapacity,
+            StandardOperation::VecIsEmpty => Self::VecIsEmpty,
+            StandardOperation::VecAsSlice => Self::VecAsSlice,
+            StandardOperation::StringLen => Self::StringLen,
+            StandardOperation::StringCapacity => Self::StringCapacity,
+            StandardOperation::StringAsStr => Self::StringAsStr,
+            StandardOperation::StrLen => Self::StrLen,
+            StandardOperation::BTreeMapLen => Self::BTreeMapLen,
+            StandardOperation::BTreeMapIsEmpty => Self::BTreeMapIsEmpty,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum RecvKey {
+    Place { root: PlaceRoot, path: Vec<ProjKey> },
+    Val(ValueId),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum LoadKey {
+    Place {
+        root: PlaceRoot,
+        path: Vec<ProjKey>,
+        ty: TypeId,
+    },
+    RawPlace {
+        root: PlaceRoot,
+        path: Vec<ProjKey>,
+        ptr_ty: TypeId,
+        ty: TypeId,
+    },
+    Discriminant {
+        base: ValueId,
+        ty: TypeId,
+    },
+    StdRead {
+        op: StdReadOp,
+        recv: RecvKey,
+        ty: TypeId,
+    },
+}
+
+/// Atomic rollback checkpoint bundling all scoped tables in [`GvnState`] so individual
+/// undo marks cannot be transposed or partially rolled back.
+#[must_use]
+struct GvnScopeMark {
+    exprs: usize,
+    loads: usize,
+    deref_alias: usize,
+    known_val: usize,
+    subst: usize,
+}
+
+struct GvnState<'a> {
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    effects: Option<&'a EffectsSummaries>,
+    defs: IndexVec<ValueId, Option<(RBlockId, u32)>>,
+    /// Packed `FLAG_EXCLUDED` / `FLAG_MUTATED` / `FLAG_WRITTEN` bits per value.
+    val_flags: IndexVec<ValueId, u8>,
+    exprs: ScopedMap<ExprKey, ValueId>,
+    loads: ScopedMap<LoadKey, ValueId>,
+    /// Live snapshot aliases `val -> (root, path)` for unmutated `val = Deref(ptr)` / `CellLoad(c)`
+    /// aggregates while `(root, path)` has not been mutated since the snapshot.
+    deref_alias: ScopedMap<ValueId, (PlaceRoot, Vec<ProjKey>)>,
+    known_val: ScopedDenseMap<(u128, IntBytes)>,
+    subst: ScopedDenseMap<ValueId>,
+    changed: bool,
+}
+
+impl GvnState<'_> {
+    #[inline]
+    fn is_excluded(&self, v: ValueId) -> bool {
+        (self.val_flags[v] & FLAG_EXCLUDED) != 0
+    }
+
+    #[inline]
+    fn is_mutated(&self, v: ValueId) -> bool {
+        (self.val_flags[v] & FLAG_MUTATED) != 0
+    }
+
+    #[inline]
+    fn is_written(&self, v: ValueId) -> bool {
+        (self.val_flags[v] & FLAG_WRITTEN) != 0
+    }
+
+    fn mark(&self) -> GvnScopeMark {
+        GvnScopeMark {
+            exprs: self.exprs.mark(),
+            loads: self.loads.mark(),
+            deref_alias: self.deref_alias.mark(),
+            known_val: self.known_val.mark(),
+            subst: self.subst.mark(),
+        }
+    }
+
+    fn rollback(&mut self, mark: GvnScopeMark) {
+        self.exprs.rollback(mark.exprs);
+        self.loads.rollback(mark.loads);
+        self.deref_alias.rollback(mark.deref_alias);
+        self.known_val.rollback(mark.known_val);
+        self.subst.rollback(mark.subst);
+    }
+
+    fn clear_loads(&mut self) {
+        self.loads.clear();
+        self.deref_alias.clear();
+    }
+
+    #[inline]
+    fn def_kind<'f>(&self, func: &'f Func, v: ValueId) -> Option<&'f OpKind> {
+        let (block, idx) = self.defs.get(v).copied().flatten()?;
+        func.blocks.get(block)?.op(idx as usize).map(|op| &op.kind)
+    }
+
+    #[inline]
+    fn resolve_subst(&self, mut v: ValueId) -> ValueId {
+        if self.subst.is_empty() {
+            return v;
+        }
+        for _ in 0..16 {
+            let Some(next) = self.subst.get(v) else {
+                break;
+            };
+            if next == v {
+                break;
+            }
+            v = next;
+        }
+        v
+    }
+
+    /// Key-only canonical value: chases `subst` and peels direct non-cloned `Copy`/`Move` chains
+    /// without ever emitting a moved value into IR.
+    fn key_val(&self, func: &Func, v: ValueId) -> ValueId {
+        let mut cur = self.resolve_subst(v);
+        for _ in 0..16 {
+            let Some(OpKind::Copy(src) | OpKind::Move(src)) = self.def_kind(func, cur) else {
+                break;
+            };
+            let cur_def = func.values[cur];
+            let src_def = func.values[*src];
+            if cur_def.carrier != Carrier::Baseline
+                || src_def.carrier != Carrier::Baseline
+                || cur_def.ty != src_def.ty
+                || !is_cse_result_ty(self.table, cur_def)
+                || self.is_mutated(cur)
+                || self.is_mutated(*src)
+            {
+                break;
+            }
+            let next = self.resolve_subst(*src);
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        cur
+    }
+
+    fn operand_key(&self, func: &Func, v: ValueId) -> OperandKey {
+        let k = self.key_val(func, v);
+        let def = func.values[k];
+        if is_cse_result_ty(self.table, def) {
+            if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) = self.def_kind(func, k) {
+                return OperandKey::Const {
+                    bits: canonical_scalar_bits(self.table, def.ty, *bits, *bytes),
+                    ty: def.ty,
+                };
+            }
+        }
+        OperandKey::Val(k)
+    }
+
+    fn proj_key(&self, func: &Func, proj: Proj) -> ProjKey {
+        match proj {
+            Proj::Deref => ProjKey::Deref,
+            Proj::Field { field, ty } => ProjKey::Field { field, ty },
+            Proj::Index(idx) => {
+                let op_key = self.operand_key(func, idx);
+                if let OperandKey::Const { bits, ty } = op_key {
+                    if matches!(self.table.int_info(ty), Some((false, _))) {
+                        if let Ok(offset) = u64::try_from(bits) {
+                            return ProjKey::ConstIndex {
+                                offset,
+                                from_end: false,
+                            };
+                        }
+                    }
+                }
+                ProjKey::Index(op_key)
+            }
+            Proj::ConstantIndex {
+                offset, from_end, ..
+            } => ProjKey::ConstIndex { offset, from_end },
+            Proj::Subslice { from, to, from_end } => ProjKey::Subslice { from, to, from_end },
+            Proj::Downcast { variant } => ProjKey::Downcast { variant },
+        }
+    }
+
+    fn root_key(&self, func: &Func, root: Root) -> PlaceRoot {
+        match root {
+            Root::Value(v) => PlaceRoot::Value(self.key_val(func, v)),
+            Root::Cell(c) => PlaceRoot::Cell(c),
+        }
+    }
+
+    /// Resolves a `BorrowView` chain by collapsing `BorrowView` + leading `Proj::Deref` steps
+    /// (`*(&place) == place`). Returns `None` if `ptr` is not a `BorrowView`.
+    fn resolve_borrow_place(&self, func: &Func, ptr: ValueId) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+        let p = self.key_val(func, ptr);
+        let OpKind::BorrowView { root, path, .. } = self.def_kind(func, p)? else {
+            return None;
+        };
+        let mut cur_root = self.root_key(func, *root);
+        let mut cur_path: Vec<ProjKey> =
+            path.iter().map(|&step| self.proj_key(func, step)).collect();
+        for _ in 0..16 {
+            let PlaceRoot::Value(inner) = cur_root else {
+                break;
+            };
+            if cur_path.first() != Some(&ProjKey::Deref) {
+                break;
+            }
+            let inner_k = self.key_val(func, inner);
+            let Some(OpKind::BorrowView {
+                root: ir, path: ip, ..
+            }) = self.def_kind(func, inner_k)
+            else {
+                break;
+            };
+            let mut merged = Vec::with_capacity(ip.len() + cur_path.len() - 1);
+            merged.extend(ip.iter().map(|&step| self.proj_key(func, step)));
+            merged.extend_from_slice(&cur_path[1..]);
+            cur_root = self.root_key(func, *ir);
+            cur_path = merged;
+        }
+        normalize_place_path(func, self.table, cur_root, &mut cur_path);
+        Some((cur_root, cur_path))
+    }
+
+    /// Resolves `ptr` to a safe non-raw-pointer place `(root, path)` suitable for whole-aggregate
+    /// snapshot aliasing on `OpKind::Deref(ptr)`.
+    fn resolve_safe_deref_place(
+        &self,
+        func: &Func,
+        ptr: ValueId,
+    ) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+        if let Some((root, path)) = self.resolve_borrow_place(func, ptr) {
+            return is_safe_ref_place(func, self.table, root, &path).then_some((root, path));
+        }
+        let p = self.key_val(func, ptr);
+        if matches!(self.def_kind(func, p), Some(OpKind::RawView { .. })) {
+            return None;
+        }
+        let ptr_ty = func.values[p].ty;
+        if self.table.crosses_transparent_union(ptr_ty) {
+            return None;
+        }
+        if matches!(
+            peeled_desc(self.table, ptr_ty).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, .. })
+                if !self.table.crosses_transparent_union(*pointee)
+        ) {
+            Some((PlaceRoot::Value(p), vec![ProjKey::Deref]))
+        } else {
+            None
+        }
+    }
+
+    fn deref_load_key(&self, func: &Func, ptr: ValueId, res_ty: TypeId) -> LoadKey {
+        if let Some((root, path)) = self.resolve_borrow_place(func, ptr) {
+            return LoadKey::Place {
+                root,
+                path,
+                ty: res_ty,
+            };
+        }
+        let p = self.key_val(func, ptr);
+        if let Some(OpKind::RawView { root, path, .. }) = self.def_kind(func, p) {
+            return LoadKey::RawPlace {
+                root: self.root_key(func, *root),
+                path: path.iter().map(|&step| self.proj_key(func, step)).collect(),
+                ptr_ty: func.values[p].ty,
+                ty: res_ty,
+            };
+        }
+        LoadKey::Place {
+            root: PlaceRoot::Value(p),
+            path: vec![ProjKey::Deref],
+            ty: res_ty,
+        }
+    }
+
+    /// Expands a direct element/field load on an unmutated snapshot value (`arr = Deref(state)`)
+    /// into its equivalent live place key under `state` while `state` has not been mutated.
+    fn alias_place_load_key(&self, func: &Func, key: &LoadKey) -> Option<LoadKey> {
+        if self.deref_alias.is_empty() {
+            return None;
+        }
+        let LoadKey::Place {
+            root: PlaceRoot::Value(base),
+            path,
+            ty,
+        } = key
+        else {
+            return None;
+        };
+        if path.is_empty() || path.contains(&ProjKey::Deref) {
+            return None;
+        }
+        let (alias_root, alias_prefix) = self.deref_alias.get(base)?;
+        let mut full_path = Vec::with_capacity(alias_prefix.len() + path.len());
+        full_path.extend_from_slice(alias_prefix);
+        full_path.extend_from_slice(path);
+        normalize_place_path(func, self.table, *alias_root, &mut full_path);
+        Some(LoadKey::Place {
+            root: *alias_root,
+            path: full_path,
+            ty: *ty,
+        })
+    }
+
+    fn record_or_subst_load_with_alias(
+        &mut self,
+        key: LoadKey,
+        alias_key: Option<LoadKey>,
+        res: ValueId,
+    ) {
+        if let Some(&existing) = self.loads.get(&key) {
+            self.subst.insert(res, existing);
+            return;
+        }
+        if let Some(existing) = alias_key
+            .as_ref()
+            .and_then(|ak| self.loads.get(ak).copied())
+        {
+            self.subst.insert(res, existing);
+            return;
+        }
+        self.loads.insert(key, res);
+        if let Some(ak) = alias_key {
+            self.loads.insert(ak, res);
+        }
+    }
+
+    /// Invalidates cached loads and snapshot aliases on `OpKind::StoreThrough { ptr, .. }`,
+    /// preserving only cached `LoadKey::Place` entries provably disjoint from the written
+    /// field or constant index on the exact same base place.
+    fn invalidate_store_through(&mut self, func: &Func, ptr: ValueId) {
+        let Some((store_root, store_path)) = self.resolve_borrow_place(func, ptr) else {
+            self.clear_loads();
+            return;
+        };
+        let has_disjoint_step = store_path
+            .iter()
+            .any(|step| matches!(step, ProjKey::Field { .. } | ProjKey::ConstIndex { .. }));
+        if !has_disjoint_step || !is_safe_ref_place(func, self.table, store_root, &store_path) {
+            self.clear_loads();
+            return;
+        }
+        let table = self.table;
+        self.loads.retain(|load_key, _| match load_key {
+            LoadKey::Place { root, path, .. } => {
+                places_provably_disjoint(func, table, store_root, &store_path, *root, path)
+            }
+            LoadKey::RawPlace { .. } | LoadKey::Discriminant { .. } | LoadKey::StdRead { .. } => {
+                false
+            }
+        });
+        self.deref_alias.retain(|_, (alias_root, alias_path)| {
+            places_provably_disjoint(
+                func,
+                table,
+                store_root,
+                &store_path,
+                *alias_root,
+                alias_path,
+            )
+        });
+    }
+
+    fn record_known_value(&mut self, func: &Func, key: ValueId, bits: u128, bytes: IntBytes) {
+        self.known_val.insert(key, (bits, bytes));
+        if bytes == IntBytes::B1 {
+            if let Some(OpKind::Unary {
+                op: UnaryOp::Not,
+                v,
+                ty,
+            }) = self.def_kind(func, key)
+            {
+                if is_bool_ty(self.table, *ty) {
+                    let inner = self.key_val(func, *v);
+                    self.known_val
+                        .insert(inner, (u128::from(bits == 0), IntBytes::B1));
+                }
+            }
+        }
+    }
+
+    fn record_or_subst_expr(&mut self, key: ExprKey, res: ValueId) -> bool {
+        if let Some(&existing) = self.exprs.get(&key) {
+            self.subst.insert(res, existing);
+            true
+        } else {
+            self.exprs.insert(key, res);
+            false
+        }
+    }
+
+    fn record_or_subst_load(&mut self, key: LoadKey, res: ValueId) {
+        if let Some(&existing) = self.loads.get(&key) {
+            self.subst.insert(res, existing);
+        } else {
+            self.loads.insert(key, res);
+        }
+    }
+
+    fn process_block(&mut self, func: &mut Func, bb: RBlockId, witnesses: &mut Vec<Witness>) {
+        let plain_len = func.blocks[bb].plain_ops.len();
+        for idx in 0..plain_len {
+            if !self.subst.is_empty() {
+                let mut op_changed = false;
+                func.blocks[bb].plain_ops[idx].kind.visit_values_mut(|v| {
+                    let r = self.resolve_subst(*v);
+                    if r != *v {
+                        *v = r;
+                        op_changed = true;
+                    }
+                });
+                self.changed |= op_changed;
+            }
+            self.analyze_plain_op(func, bb, idx);
+        }
+
+        if !self.subst.is_empty() {
+            if let Some(invoke_op) = func.blocks[bb].invoke_op_mut() {
+                let mut op_changed = false;
+                invoke_op.visit_values_mut(|v| {
+                    let r = self.resolve_subst(*v);
+                    if r != *v {
+                        *v = r;
+                        op_changed = true;
+                    }
+                });
+                self.changed |= op_changed;
+            }
+        }
+        if let Some(invoke_op) = func.blocks[bb].invoke_op() {
+            if (!self.loads.is_empty() || !self.deref_alias.is_empty())
+                && may_mutate_memory(invoke_op, func, self.table, self.interns, self.effects)
+            {
+                self.clear_loads();
+            }
+        }
+
+        if !self.subst.is_empty() {
+            let mut term_changed = false;
+            func.blocks[bb].term.visit_values_mut(|v| {
+                let r = self.resolve_subst(*v);
+                if r != *v {
+                    *v = r;
+                    term_changed = true;
+                }
+            });
+            self.changed |= term_changed;
+        }
+
+        if !self.known_val.is_empty() {
+            if let Some((target, args, witness)) = self.try_fold_switch(func, bb) {
+                witnesses.push(witness);
+                func.blocks[bb].term = RTerm::Goto(BlockTarget::new(target, args));
+                self.changed = true;
+            }
+        }
+    }
+
+    fn analyze_plain_op(&mut self, func: &Func, bb: RBlockId, idx: usize) {
+        let op = &func.blocks[bb].plain_ops[idx];
+
+        // Record dominating facts from plain `Assert` guards without mutating the `Assert` so
+        // `opt::range` still removes `BoundsCheck` asserts with valid witnesses.
+        if let OpKind::Assert { cond, expected, .. } = &op.kind {
+            if is_bool_ty(self.table, func.values[*cond].ty) {
+                let k = self.key_val(func, *cond);
+                self.record_known_value(func, k, u128::from(*expected), IntBytes::B1);
+            }
+            return;
+        }
+
+        if let OpKind::StoreThrough { ptr, .. } = &op.kind {
+            if !self.loads.is_empty() || !self.deref_alias.is_empty() {
+                self.invalidate_store_through(func, *ptr);
+            }
+            return;
+        }
+
+        let has_cached_loads = !self.loads.is_empty() || !self.deref_alias.is_empty();
+        if has_cached_loads && may_mutate_memory(op, func, self.table, self.interns, self.effects) {
+            self.clear_loads();
+            return;
+        }
+
+        let Some(res) = op.result else {
+            return;
+        };
+        let res_def = func.values[res];
+        // Record whole-aggregate snapshot aliases before `is_cse_result_ty` skips indirect types
+        // (such as `[u64; 8]` or structs) so entry `arr = Deref(state); arr[k]` shares the load
+        // cache key `(state, [Deref, ConstIndex(k)])` until `state` is mutated.
+        if res_def.carrier == Carrier::Baseline && !self.is_written(res) {
+            match &op.kind {
+                OpKind::Deref(ptr) => {
+                    if let Some(place) = self.resolve_safe_deref_place(func, *ptr) {
+                        self.deref_alias.insert(res, place);
+                    }
+                }
+                OpKind::CellLoad(cell) => {
+                    self.deref_alias
+                        .insert(res, (PlaceRoot::Cell(*cell), Vec::new()));
+                }
+                OpKind::Copy(src) | OpKind::Move(src)
+                    if !self.deref_alias.is_empty() && func.values[*src].ty == res_def.ty =>
+                {
+                    let src_k = self.resolve_subst(*src);
+                    if let Some(place) = self
+                        .deref_alias
+                        .get(&src_k)
+                        .or_else(|| self.deref_alias.get(src))
+                        .cloned()
+                    {
+                        self.deref_alias.insert(res, place);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Fast filter: skip `is_cse_result_ty` (`TypeTable::get` SipHash lookup) for op kinds
+        // that GVN/CSE never records (`Const`, `Move`, `Aggregate`, `BorrowView`, ordinary calls).
+        let is_cse_op = match &op.kind {
+            OpKind::Copy(_)
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Deref(_)
+            | OpKind::Field { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::CellLoad(_) => true,
+            OpKind::Call {
+                semantic: CallSemantic::Standard(std_op),
+                args,
+                ..
+            } if args.len() == 1 && StdReadOp::from_standard(*std_op).is_some() => {
+                // If `has_cached_loads` was false above, verify this standard read does not mutate.
+                has_cached_loads
+                    || !may_mutate_memory(op, func, self.table, self.interns, self.effects)
+            }
+            _ => false,
+        };
+        if !is_cse_op || self.is_excluded(res) || !is_cse_result_ty(self.table, res_def) {
+            return;
+        }
+
+        match &op.kind {
+            // Direct non-cloned `Copy(src)` is an exact SSA identity when neither side is moved or
+            // mutated. Preserve `Copy(param)` sentinels inserted by `partial_escape` to prevent
+            // `fuse.rs`/`emit.rs` from treating mutated unboxed parameter cells as read-only
+            // `param_cells` (`key_val` still peels them for GVN/CSE matching).
+            OpKind::Copy(src) => {
+                if !self.is_excluded(*src)
+                    && !func.params().contains(src)
+                    && func.values[*src].ty == res_def.ty
+                {
+                    let target = self.resolve_subst(*src);
+                    if target != res {
+                        self.subst.insert(res, target);
+                    }
+                }
+            }
+            OpKind::Binary { .. } => self.gvn_binary(func, res, res_def.ty, &op.kind),
+            OpKind::Unary { op: un, v, ty } => {
+                self.gvn_unary(func, res, res_def, *un, *v, *ty);
+            }
+            OpKind::Cast { .. } => self.gvn_cast(func, res, res_def, &op.kind),
+            OpKind::Deref(ptr) => {
+                let key = self.deref_load_key(func, *ptr, res_def.ty);
+                let alias_key = self.alias_place_load_key(func, &key);
+                self.record_or_subst_load_with_alias(key, alias_key, res);
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                let mut path = Vec::with_capacity(if variant.is_some() { 2 } else { 1 });
+                if let Some(v) = *variant {
+                    path.push(ProjKey::Downcast { variant: v });
+                }
+                path.push(ProjKey::Field {
+                    field: *field,
+                    ty: res_def.ty,
+                });
+                let key = LoadKey::Place {
+                    root: PlaceRoot::Value(self.key_val(func, *base)),
+                    path,
+                    ty: res_def.ty,
+                };
+                let alias_key = self.alias_place_load_key(func, &key);
+                self.record_or_subst_load_with_alias(key, alias_key, res);
+            }
+            OpKind::Discriminant(base) => {
+                let key = LoadKey::Discriminant {
+                    base: self.key_val(func, *base),
+                    ty: res_def.ty,
+                };
+                self.record_or_subst_load(key, res);
+            }
+            OpKind::CellLoad(cell) => {
+                let key = LoadKey::Place {
+                    root: PlaceRoot::Cell(*cell),
+                    path: Vec::new(),
+                    ty: res_def.ty,
+                };
+                self.record_or_subst_load(key, res);
+            }
+            OpKind::Call {
+                semantic: CallSemantic::Standard(std_op),
+                args,
+                ..
+            } if args.len() == 1 => {
+                if let Some(read_op) = StdReadOp::from_standard(*std_op) {
+                    let recv = match self.resolve_borrow_place(func, args[0]) {
+                        Some((root, path)) => RecvKey::Place { root, path },
+                        None => RecvKey::Val(self.key_val(func, args[0])),
+                    };
+                    let key = LoadKey::StdRead {
+                        op: read_op,
+                        recv,
+                        ty: res_def.ty,
+                    };
+                    self.record_or_subst_load(key, res);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn gvn_binary(&mut self, func: &Func, res: ValueId, res_ty: TypeId, kind: &OpKind) {
+        let &OpKind::Binary {
+            op: bin,
+            l,
+            r,
+            ty: op_ty,
+        } = kind
+        else {
+            return;
+        };
+        let Some(pure_op) = PureBinOp::from_binary(bin) else {
+            return;
+        };
+        let same_operand_ty = func.values[l].ty == func.values[r].ty;
+        let (raw_lk, raw_rk) = (self.operand_key(func, l), self.operand_key(func, r));
+        let canonical_pair = |op: PureBinOp| {
+            if op.is_commutative() && same_operand_ty && raw_lk > raw_rk {
+                (raw_rk, raw_lk)
+            } else {
+                (raw_lk, raw_rk)
+            }
+        };
+        let (lk, rk) = canonical_pair(pure_op);
+        let key = ExprKey::Binary {
+            op: pure_op,
+            l: lk,
+            r: rk,
+            op_ty,
+            res_ty,
+        };
+        if self.record_or_subst_expr(key, res) {
+            return;
+        }
+        // Complementary integer comparison propagation: if `!(a < b)` is already known in Table 3
+        // via `a >= b` (or vice versa), propagate the negated boolean value.
+        if !self.known_val.is_empty()
+            && is_bool_ty(self.table, res_ty)
+            && self.table.int_info(op_ty).is_some()
+        {
+            if let Some(neg_op) = pure_op.negated_int_cmp() {
+                let (nlk, nrk) = canonical_pair(neg_op);
+                let neg_key = ExprKey::Binary {
+                    op: neg_op,
+                    l: nlk,
+                    r: nrk,
+                    op_ty,
+                    res_ty,
+                };
+                if let Some(&other) = self.exprs.get(&neg_key) {
+                    let other_k = self.key_val(func, other);
+                    if let Some((bits, IntBytes::B1)) = self.known_val.get(other_k) {
+                        self.known_val
+                            .insert(res, (u128::from(bits == 0), IntBytes::B1));
+                    }
+                }
+            }
+        }
+    }
+
+    fn gvn_unary(
+        &mut self,
+        func: &Func,
+        res: ValueId,
+        res_def: ValueDef,
+        un: UnaryOp,
+        v: ValueId,
+        op_ty: TypeId,
+    ) {
+        if un == UnaryOp::PtrMetadata {
+            let vk = self.key_val(func, v);
+            if let Some(OpKind::SliceView { len, .. }) = self.def_kind(func, vk) {
+                let len_def = func.values[*len];
+                if !self.is_excluded(*len)
+                    && len_def.ty == res_def.ty
+                    && len_def.carrier == res_def.carrier
+                {
+                    let target = self.resolve_subst(*len);
+                    if target != res {
+                        self.subst.insert(res, target);
+                        return;
+                    }
+                }
+            }
+        }
+        let key = ExprKey::Unary {
+            op: PureUnaryOp::from(un),
+            v: self.operand_key(func, v),
+            op_ty,
+            res_ty: res_def.ty,
+        };
+        if self.record_or_subst_expr(key, res) {
+            return;
+        }
+        if un == UnaryOp::Not && !self.known_val.is_empty() && is_bool_ty(self.table, op_ty) {
+            let vk = self.key_val(func, v);
+            if let Some((bits, IntBytes::B1)) = self.known_val.get(vk) {
+                self.known_val
+                    .insert(res, (u128::from(bits == 0), IntBytes::B1));
+            }
+        }
+    }
+
+    fn gvn_cast(&mut self, func: &Func, res: ValueId, res_def: ValueDef, op_kind: &OpKind) {
+        let &OpKind::Cast { kind, v, from, to } = op_kind else {
+            return;
+        };
+        let Some(pure_kind) = PureCastKind::from_cast(kind) else {
+            return;
+        };
+        if matches!(pure_kind, PureCastKind::IntToInt | PureCastKind::Subtype)
+            && from == to
+            && !self.is_excluded(v)
+            && func.values[v].ty == res_def.ty
+            && func.values[v].carrier == res_def.carrier
+        {
+            let target = self.resolve_subst(v);
+            if target != res {
+                self.subst.insert(res, target);
+                return;
+            }
+        }
+        let key = ExprKey::Cast {
+            kind: pure_kind,
+            v: self.operand_key(func, v),
+            from,
+            to,
+        };
+        self.record_or_subst_expr(key, res);
+    }
+
+    fn try_fold_switch(
+        &self,
+        func: &Func,
+        bb: RBlockId,
+    ) -> Option<(RBlockId, Vec<ValueId>, Witness)> {
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &func.blocks[bb].term
+        else {
+            return None;
+        };
+        let expected_bytes = scrut_byte_width(self.table, *scrut_ty)?;
+        let scrut_key = self.key_val(func, *scrut);
+        let (bits, bytes) = self.known_val.get(scrut_key)?;
+        if bytes != expected_bytes {
+            return None;
+        }
+        let value = mask(bits, bytes.as_u8());
+        let (target, args) = cases
+            .iter()
+            .find(|case| mask(case.value, bytes.as_u8()) == value)
+            .map(|case| (case.target.block, case.target.args.clone()))
+            .unwrap_or_else(|| (default.block, default.args.clone()));
+        let witness = Witness::BranchFold {
+            scrut: bits,
+            bytes,
+            cases: cases
+                .iter()
+                .map(|case| (case.value, case.target.block))
+                .collect(),
+            default: default.block,
+            taken: target,
+        };
+        Some((target, args, witness))
+    }
+
+    fn switch_edge_fact(
+        &self,
+        func: &Func,
+        bb: RBlockId,
+        child: RBlockId,
+    ) -> Option<(ValueId, u128, IntBytes)> {
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &func.blocks[bb].term
+        else {
+            return None;
+        };
+        let bytes = scrut_byte_width(self.table, *scrut_ty)?;
+        let scrut_key = self.key_val(func, *scrut);
+        let default_matches = default.block == child;
+
+        let mut matched_case: Option<u128> = None;
+        let mut multiple_cases = false;
+        for case in cases {
+            if case.target.block != child {
+                continue;
+            }
+            let masked = mask(case.value, bytes.as_u8());
+            match matched_case {
+                None => matched_case = Some(masked),
+                Some(prev) if prev == masked => {}
+                Some(_) => {
+                    multiple_cases = true;
+                    break;
+                }
+            }
+        }
+
+        if !default_matches {
+            return (!multiple_cases)
+                .then_some(matched_case)
+                .flatten()
+                .map(|val| (scrut_key, val, bytes));
+        }
+        if matched_case.is_some() {
+            return None;
+        }
+        // Unique `default` entry for a `bool` switch determines the exact opposite truth value
+        // when the explicit cases cover exactly one of `{0, 1}`.
+        if is_bool_ty(self.table, *scrut_ty) {
+            let handles_false = cases.iter().any(|case| mask(case.value, 1) == 0);
+            let handles_true = cases.iter().any(|case| mask(case.value, 1) == 1);
+            if handles_false && !handles_true {
+                return Some((scrut_key, 1, IntBytes::B1));
+            }
+            if handles_true && !handles_false {
+                return Some((scrut_key, 0, IntBytes::B1));
+            }
+        }
+        None
+    }
+}
+
+type DefsTable = IndexVec<ValueId, Option<(RBlockId, u32)>>;
+
+/// Pre-scans `func` in a single pass to index op definitions and pack moved/mutated/written
+/// flags per value (avoiding `DefUse::of`'s full use-count walk and 3 separate bool tables).
+fn scan_defs_and_flags(func: &Func) -> (DefsTable, IndexVec<ValueId, u8>) {
+    let n = func.values.len();
+    let mut defs: IndexVec<ValueId, Option<(RBlockId, u32)>> = IndexVec::from_elem(None, n);
+    let mut flags: IndexVec<ValueId, u8> = IndexVec::from_elem(0, n);
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                if let Some(slot) = defs.get_mut(res) {
+                    *slot = Some((block_id, oi as u32));
+                }
+            }
+            if let Some(m) = op.kind.moved() {
+                flags[m] |= FLAG_EXCLUDED;
+            }
+            match &op.kind {
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    flags[*base] |= FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    mutable,
+                } if !matches!(path.first(), Some(Proj::Deref)) => {
+                    flags[*v] |= FLAG_EXCLUDED | FLAG_MUTATED;
+                    if *mutable {
+                        flags[*v] |= FLAG_WRITTEN;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    path,
+                    ..
+                } if !matches!(path.first(), Some(Proj::Deref)) => {
+                    flags[*v] |= FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN;
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    flags[*v] |= FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN;
+                }
+                _ => {}
+            }
+        }
+    }
+    (defs, flags)
+}
+
+fn place_root_ty(func: &Func, root: PlaceRoot) -> TypeId {
+    match root {
+        PlaceRoot::Value(v) => func.values[v].ty,
+        PlaceRoot::Cell(c) => func.cells[c].ty,
+    }
+}
+
+/// Steps `(cur_ty, pending_variant)` across one projection step, rejecting raw-pointer derefs,
+/// unions (including transparent wrappers over unions), subslices, and ill-typed steps.
+fn step_safe_place_ty(
+    table: &TypeTable,
+    cur_ty: TypeId,
+    pending_variant: Option<u32>,
+    step: ProjKey,
+) -> Option<(TypeId, Option<u32>)> {
+    if table.crosses_transparent_union(cur_ty) {
+        return None;
+    }
+    match step {
+        ProjKey::Deref => {
+            if pending_variant.is_some() {
+                return None;
+            }
+            match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Reference { pointee, .. }) => Some((*pointee, None)),
+                _ => None,
+            }
+        }
+        ProjKey::Downcast { variant } => {
+            if pending_variant.is_some() {
+                return None;
+            }
+            match table.get(cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Enum { .. },
+                    ..
+                }) => Some((cur_ty, Some(variant))),
+                _ => None,
+            }
+        }
+        ProjKey::Field { field, ty } => {
+            let valid_container = match table.get(cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Tuple(_))
+                | Some(TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }) => pending_variant.is_none(),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Enum { .. },
+                    ..
+                }) => pending_variant.is_some(),
+                _ => false,
+            };
+            if !valid_container {
+                return None;
+            }
+            let desc = table.field(cur_ty, pending_variant, field)?;
+            if desc.ty != ty {
+                return None;
+            }
+            Some((ty, None))
+        }
+        ProjKey::Index(_) | ProjKey::ConstIndex { .. } => {
+            if pending_variant.is_some() {
+                return None;
+            }
+            match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                    Some((*element, None))
+                }
+                _ => None,
+            }
+        }
+        ProjKey::Subslice { .. } => None,
+    }
+}
+
+/// Normalizes `ProjKey::ConstIndex { offset, from_end: true }` steps on fixed-size arrays
+/// `[T; N]` into `from_end: false` (`N - offset`) so front- and back-indexed array places share
+/// one canonical key and alias accurately.
+fn normalize_place_path(func: &Func, table: &TypeTable, root: PlaceRoot, path: &mut [ProjKey]) {
+    let mut cur_ty = place_root_ty(func, root);
+    let mut pending_variant: Option<u32> = None;
+    for step in path.iter_mut() {
+        if let ProjKey::ConstIndex {
+            offset,
+            from_end: true,
+        } = *step
+        {
+            if pending_variant.is_none() && !table.crosses_transparent_union(cur_ty) {
+                if let Some(TypeKind::Array { length, .. }) =
+                    peeled_desc(table, cur_ty).map(|d| &d.kind)
+                {
+                    if offset >= 1 && offset <= *length {
+                        *step = ProjKey::ConstIndex {
+                            offset: *length - offset,
+                            from_end: false,
+                        };
+                    }
+                }
+            }
+        }
+        let Some((next_ty, next_var)) = step_safe_place_ty(table, cur_ty, pending_variant, *step)
+        else {
+            break;
+        };
+        cur_ty = next_ty;
+        pending_variant = next_var;
+    }
+}
+
+/// Returns `true` iff every step of `(root, path)` traverses only safe references and non-union
+/// aggregates.
+fn is_safe_ref_place(func: &Func, table: &TypeTable, root: PlaceRoot, path: &[ProjKey]) -> bool {
+    let mut cur_ty = place_root_ty(func, root);
+    let mut pending_variant: Option<u32> = None;
+    for &step in path {
+        let Some((next_ty, next_var)) = step_safe_place_ty(table, cur_ty, pending_variant, step)
+        else {
+            return false;
+        };
+        cur_ty = next_ty;
+        pending_variant = next_var;
+    }
+    !table.crosses_transparent_union(cur_ty)
+}
+
+/// Returns `true` ONLY when `place_a` and `place_b` are mathematically guaranteed to refer to
+/// disjoint memory locations:
+/// 1. Identical `PlaceRoot`.
+/// 2. Identical safe non-union, non-raw-pointer prefix `0..k`.
+/// 3. Distinct non-union struct/tuple/same-downcast-enum `Field` OR distinct `ConstIndex`
+///    (same `from_end` polarity, different `offset`) on an `Array`/`Slice` at step `k`.
+/// 4. No `ProjKey::Deref` in either remaining suffix `k + 1..` (preventing aliasing through
+///    disjoint pointer fields that point to the same target memory).
+fn places_provably_disjoint(
+    func: &Func,
+    table: &TypeTable,
+    root_a: PlaceRoot,
+    path_a: &[ProjKey],
+    root_b: PlaceRoot,
+    path_b: &[ProjKey],
+) -> bool {
+    if root_a != root_b {
+        return false;
+    }
+    let mut cur_ty = place_root_ty(func, root_a);
+    let mut pending_variant: Option<u32> = None;
+    let common_len = path_a.len().min(path_b.len());
+    for k in 0..common_len {
+        let step_a = path_a[k];
+        let step_b = path_b[k];
+        if step_a == step_b {
+            let Some((next_ty, next_var)) =
+                step_safe_place_ty(table, cur_ty, pending_variant, step_a)
+            else {
+                return false;
+            };
+            cur_ty = next_ty;
+            pending_variant = next_var;
+            continue;
+        }
+        // Divergence at step `k`: reject any trailing pointer dereference in either suffix.
+        if path_a[k + 1..].contains(&ProjKey::Deref) || path_b[k + 1..].contains(&ProjKey::Deref) {
+            return false;
+        }
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        return match (step_a, step_b) {
+            (ProjKey::Field { field: fa, .. }, ProjKey::Field { field: fb, .. }) if fa != fb => {
+                match table.get(cur_ty).map(|d| &d.kind) {
+                    Some(TypeKind::Tuple(_))
+                    | Some(TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    }) => pending_variant.is_none(),
+                    Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { .. },
+                        ..
+                    }) => pending_variant.is_some(),
+                    _ => false,
+                }
+            }
+            (
+                ProjKey::ConstIndex {
+                    offset: oa,
+                    from_end: fa,
+                },
+                ProjKey::ConstIndex {
+                    offset: ob,
+                    from_end: fb,
+                },
+            ) if fa == fb && oa != ob => {
+                pending_variant.is_none()
+                    && matches!(
+                        peeled_desc(table, cur_ty).map(|d| &d.kind),
+                        Some(TypeKind::Array { .. } | TypeKind::Slice(_))
+                    )
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Whether a value of `def` is a direct, non-cloned, non-ZST `Baseline` value safe to share across
+/// dominated uses without introducing JS object-identity aliasing.
+#[inline]
+fn is_cse_result_ty(table: &TypeTable, def: ValueDef) -> bool {
+    def.carrier == Carrier::Baseline
+        && table
+            .get(def.ty)
+            .is_none_or(|d| !d.js.is_indirect && !d.js.needs_clone && !d.layout.is_zst())
+}
+
+#[inline]
+fn is_bool_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Bool)
+    )
+}
+
+#[inline]
+fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<IntBytes> {
+    match peeled_desc(table, ty).map(|d| &d.kind)? {
+        TypeKind::Bool => Some(IntBytes::B1),
+        TypeKind::Char => Some(IntBytes::B4),
+        TypeKind::Integer { width, .. } => IntBytes::from_bits(width.bits()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn canonical_scalar_bits(table: &TypeTable, ty: TypeId, bits: u128, bytes: u8) -> u128 {
+    let masked = mask(bits, bytes);
+    let Some(desc) = peeled_desc(table, ty) else {
+        return masked;
+    };
+    if let Some(int) = desc.js.int {
+        mask_bits(masked, int.bits())
+    } else if matches!(desc.kind, TypeKind::Bool) {
+        u128::from(masked != 0)
+    } else {
+        masked
+    }
+}
+
+/// Exhaustive soundness check: returns `true` if `op` may mutate memory or observe a barrier that
+/// invalidates cached loads in Table 2.
+fn may_mutate_memory(
+    op: &Op,
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+) -> bool {
+    let is_read_only_callee = |link_name| {
+        interns
+            .zip(effects)
+            .and_then(|(i, e)| e.callee(i, link_name))
+            .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+    };
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::CellLoad(_)
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_) => false,
+
+        OpKind::SetField { .. }
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellStore { .. }
+        | OpKind::StoreThrough { .. }
+        | OpKind::Host { .. }
+        | OpKind::SpillWrite { .. } => true,
+
+        OpKind::Drop { glue, .. } => match glue {
+            DropGlue::None => false,
+            DropGlue::Direct(target) => !is_read_only_callee(target.link_name),
+            DropGlue::Dynamic => true,
+        },
+
+        OpKind::Intrinsic { name, .. } => !interns
+            .and_then(|i| i.str(*name))
+            .is_some_and(is_readonly_intrinsic),
+
+        OpKind::Call {
+            callee,
+            semantic,
+            args,
+            ..
+        } => match semantic {
+            CallSemantic::Host(_) | CallSemantic::GlobalAllocator => true,
+            CallSemantic::Standard(std_op) => {
+                if matches!(std_op, StandardOperation::StrLen) || std_op.is_type_id_cmp() {
+                    return false;
+                }
+                !semantic_ops::call_effect_mask(*std_op, Some(table), func, op.result, args)
+                    .is_some_and(|mask| !mask.writes_heap())
+            }
+            CallSemantic::Ordinary | CallSemantic::RawParts => match callee {
+                RCallee::Nop => false,
+                RCallee::Direct { link_name, .. } => !is_read_only_callee(*link_name),
+                RCallee::Indirect { .. }
+                | RCallee::Virtual { .. }
+                | RCallee::Foreign { .. }
+                | RCallee::Runtime { .. } => true,
+            },
+        },
+    }
+}
+
+/// Strictly non-mutating, non-volatile, non-atomic compiler intrinsics.
+fn is_readonly_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "ctlz"
+            | "ctlz_nonzero"
+            | "cttz"
+            | "cttz_nonzero"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "rotate_left"
+            | "rotate_right"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "saturating_add"
+            | "saturating_sub"
+            | "unchecked_add"
+            | "unchecked_sub"
+            | "unchecked_mul"
+            | "unchecked_shl"
+            | "unchecked_shr"
+            | "disjoint_bitor"
+            | "add_with_overflow"
+            | "sub_with_overflow"
+            | "mul_with_overflow"
+            | "exact_div"
+            | "offset"
+            | "arith_offset"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
+            | "ptr_metadata"
+            | "aggregate_raw_ptr"
+            | "size_of"
+            | "min_align_of"
+            | "align_of"
+            | "likely"
+            | "unlikely"
+            | "assume"
+            | "transmute"
+            | "transmute_unchecked"
+            | "slice_get_unchecked"
+            | "read_via_copy"
+            | "fabsf32"
+            | "fabsf64"
+            | "sqrtf32"
+            | "sqrtf64"
+            | "floorf32"
+            | "floorf64"
+            | "ceilf32"
+            | "ceilf64"
+            | "truncf32"
+            | "truncf64"
+            | "roundf32"
+            | "roundf64"
+            | "round_ties_even_f32"
+            | "round_ties_even_f64"
+            | "copysignf32"
+            | "copysignf64"
+            | "minimumf32"
+            | "maximumf32"
+            | "minimumf64"
+            | "maximumf64"
+            | "fmaf32"
+            | "fmaf64"
+            | "fmuladdf32"
+            | "fmuladdf64"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::analysis::{callgraph, effects};
+    use crate::item::JsName;
+    use crate::jir::interns::StrId;
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, RAssertMessage, SwitchCase};
+    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+    };
+    use crate::opt::{dce, range, witness};
+
+    const O: OriginId = OriginId(0);
+    const U32: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const SLICE_U32: TypeId = TypeId(3);
+    const REF_SLICE_U32: TypeId = TypeId(4);
+    const REF_REF_SLICE_U32: TypeId = TypeId(5);
+    const HOLDER: TypeId = TypeId(6);
+    const REF_HOLDER: TypeId = TypeId(7);
+    const REF_U32: TypeId = TypeId(8);
+    const MUT_REF_U32: TypeId = TypeId(9);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn make_table() -> TypeTable {
+        let mut table = TypeTable::new();
+        let mut u32_js = base_js(U32);
+        u32_js.int = Some(IntFacts {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        });
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: u32_js,
+        });
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: base_js(BOOL),
+        });
+        table.insert(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::default(),
+            js: base_js(SLICE_U32),
+        });
+        for (id, pointee, form, mutable) in [
+            (REF_SLICE_U32, SLICE_U32, PointerForm::FatSlice, false),
+            (REF_REF_SLICE_U32, REF_SLICE_U32, PointerForm::Slot, false),
+            (REF_HOLDER, HOLDER, PointerForm::Thin, false),
+            (REF_U32, U32, PointerForm::Slot, false),
+            (MUT_REF_U32, U32, PointerForm::Slot, true),
+        ] {
+            let mut js = base_js(id);
+            js.pointer_form = Some(form);
+            table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(
+                    if form == PointerForm::FatSlice { 8 } else { 4 },
+                    std::num::NonZeroU64::new(4).unwrap(),
+                ),
+                js,
+            });
+        }
+        let holder_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(StrId(0)),
+            ty: REF_SLICE_U32,
+            offset: 0,
+        }];
+        let mut holder_js = base_js(HOLDER);
+        holder_js.is_indirect = true;
+        holder_js.needs_clone = true;
+        holder_js.fields = holder_fields.clone();
+        table.insert(TypeDescriptor {
+            id: HOLDER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: StrId(1),
+                    fields: holder_fields,
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: holder_js,
+        });
+        table
+    }
+
+    fn builder(args: Vec<TypeId>, result: TypeId) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: args.clone(),
+                result,
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+        )
+    }
+
+    fn build_reloaded_slice_bounds_func() -> Func {
+        let mut b = builder(vec![REF_HOLDER, U32, BOOL], U32);
+        let entry = FuncBuilder::ENTRY;
+        let then_bb = b.block();
+        let else_bb = b.block();
+
+        let holder = b.param(REF_HOLDER, O);
+        let idx = b.param(U32, O);
+        let cond = b.param(BOOL, O);
+
+        let load_and_assert = |b: &mut FuncBuilder, bb: RBlockId| {
+            let bv = b.op(
+                bb,
+                OpKind::BorrowView {
+                    root: Root::Value(holder),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: REF_SLICE_U32,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_REF_SLICE_U32,
+                O,
+            );
+            let slice = b.op(bb, OpKind::Deref(bv), REF_SLICE_U32, O);
+            let len = b.op(
+                bb,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: slice,
+                    ty: REF_SLICE_U32,
+                },
+                U32,
+                O,
+            );
+            let cmp = b.op(
+                bb,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: idx,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                bb,
+                OpKind::Assert {
+                    cond: cmp,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        length: len,
+                        index: idx,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            slice
+        };
+
+        let _ak = load_and_assert(&mut b, entry);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, else_bb)],
+                default: BlockTarget::bare(then_bb),
+            },
+        );
+
+        let al = load_and_assert(&mut b, then_bb);
+        let elem_ptr = b.op(
+            then_bb,
+            OpKind::BorrowView {
+                root: Root::Value(al),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: false,
+            },
+            REF_U32,
+            O,
+        );
+        let elem = b.op(then_bb, OpKind::Deref(elem_ptr), U32, O);
+        b.terminate(then_bb, RTerm::Return(Some(elem)));
+
+        let zero = b.op(
+            else_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(else_bb, RTerm::Return(Some(zero)));
+        b.finish()
+    }
+
+    #[test]
+    fn pure_expr_gvn_across_dom_tree_with_commutativity() {
+        let table = make_table();
+        let mut b = builder(vec![U32, U32, BOOL], U32);
+        let entry = FuncBuilder::ENTRY;
+        let then_bb = b.block();
+        let else_bb = b.block();
+
+        let x = b.param(U32, O);
+        let y = b.param(U32, O);
+        let cond = b.param(BOOL, O);
+
+        let sum1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: y,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, else_bb)],
+                default: BlockTarget::bare(then_bb),
+            },
+        );
+
+        let sum2 = b.op(
+            then_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: y,
+                r: x,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let res = b.op(
+            then_bb,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: sum2,
+                r: sum1,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(then_bb, RTerm::Return(Some(res)));
+
+        let diff = b.op(
+            else_bb,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: x,
+                r: y,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(else_bb, RTerm::Return(Some(diff)));
+
+        let mut func = b.finish();
+        assert!(run(&mut func, &table, None));
+        func.verify(&table).expect("post-GVN func verifies");
+        assert!(
+            matches!(
+                func.blocks[then_bb].plain_ops[1].kind,
+                OpKind::Binary {
+                    op: BinaryOp::Mul,
+                    l,
+                    r,
+                    ..
+                } if l == sum1 && r == sum1
+            ),
+            "expected commuted y + x to be replaced by sum1"
+        );
+    }
+
+    #[test]
+    fn duplicate_load_across_assert_and_branch_enables_range_bounds_elision() {
+        let table = make_table();
+        let mut func = build_reloaded_slice_bounds_func();
+        func.verify(&table).expect("initial func verifies");
+
+        let mut witnesses = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            &table,
+            None,
+            None,
+            &mut witnesses
+        ));
+        func.verify(&table).expect("post-GVN func verifies");
+        assert!(dce::run_with(
+            &mut func,
+            &table,
+            &dce::Options::default(),
+            &mut witnesses
+        ));
+        func.verify(&table).expect("post-DCE func verifies");
+
+        let range_stats = range::run(&mut func, &table, &mut witnesses);
+        assert_eq!(range_stats.asserts_removed, 1);
+        func.verify(&table).expect("post-range func verifies");
+        witness::check_all(&witnesses, &func, &table).expect("all witnesses check");
+    }
+
+    #[test]
+    fn pipeline_optimize_unifies_reloaded_slice_and_elides_bounds_check_with_witness() {
+        let mut interns = Interns::new();
+        for desc in make_table().iter() {
+            interns.intern_type(desc.clone());
+        }
+        let table = &interns.types;
+        let mut func = build_reloaded_slice_bounds_func();
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::Opts::default()
+        };
+        let mut stats = crate::opt::OptStats::default();
+        crate::opt::optimize(&mut func, table, &interns, &opts, &mut stats)
+            .expect("full pipeline with witness check succeeds");
+        assert_eq!(stats.asserts_removed, 1);
+        assert_eq!(stats.witnesses_failed, 0);
+        func.verify(table).expect("final optimized func verifies");
+    }
+
+    #[test]
+    fn store_mutating_call_loop_header_and_sibling_do_not_reuse_loads() {
+        let table = make_table();
+
+        // 1. `StoreThrough` invalidates cached loads.
+        {
+            let mut b = builder(vec![MUT_REF_U32, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(MUT_REF_U32, O);
+            let v = b.param(U32, O);
+            let a = b.op(e, OpKind::Deref(p), U32, O);
+            b.effect(e, OpKind::StoreThrough { ptr: p, v }, O);
+            let c = b.op(e, OpKind::Deref(p), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            assert!(!run(&mut func, &table, None));
+            func.verify(&table).expect("verifies");
+        }
+
+        // 2. Opaque / mutating `Call` invalidates cached loads.
+        {
+            let mut b = builder(vec![REF_U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(REF_U32, O);
+            let a = b.op(e, OpKind::Deref(p), U32, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 9,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(10),
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            let c = b.op(e, OpKind::Deref(p), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            assert!(!run(&mut func, &table, None));
+            func.verify(&table).expect("verifies");
+        }
+
+        // 3. Multi-predecessor loop header invalidates cached loads from preheader.
+        {
+            let mut b = builder(vec![MUT_REF_U32, BOOL], U32);
+            let e = FuncBuilder::ENTRY;
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let p = b.param(MUT_REF_U32, O);
+            let cond = b.param(BOOL, O);
+
+            let pre_load = b.op(e, OpKind::Deref(p), U32, O);
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(header)));
+
+            let hdr_load = b.op(header, OpKind::Deref(p), U32, O);
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: hdr_load,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.effect(body, OpKind::StoreThrough { ptr: p, v: next }, O);
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(header)));
+
+            let out = b.op(
+                exit,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: pre_load,
+                    r: hdr_load,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(exit, RTerm::Return(Some(out)));
+
+            let mut func = b.finish();
+            assert!(!run(&mut func, &table, None));
+            func.verify(&table).expect("verifies");
+        }
+
+        // 4. Non-dominating sibling branch facts and loads never leak across siblings.
+        {
+            let mut b = builder(vec![REF_U32, BOOL], U32);
+            let e = FuncBuilder::ENTRY;
+            let left = b.block();
+            let right = b.block();
+            let p = b.param(REF_U32, O);
+            let cond = b.param(BOOL, O);
+
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, right)],
+                    default: BlockTarget::bare(left),
+                },
+            );
+            let l_val = b.op(left, OpKind::Deref(p), U32, O);
+            b.terminate(left, RTerm::Return(Some(l_val)));
+
+            let r_val = b.op(right, OpKind::Deref(p), U32, O);
+            b.terminate(right, RTerm::Return(Some(r_val)));
+
+            let mut func = b.finish();
+            assert!(!run(&mut func, &table, None));
+            func.verify(&table).expect("verifies");
+        }
+    }
+
+    #[test]
+    fn dominated_switch_and_negated_cmp_fold_with_valid_witnesses() {
+        let table = make_table();
+
+        for (inner_op, expect_default) in [(BinaryOp::Gt, true), (BinaryOp::Le, false)] {
+            let mut b = builder(vec![U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let outer_then = b.block();
+            let inner_then = b.block();
+            let inner_else = b.block();
+            let outer_else = b.block();
+
+            let e = b.param(U32, O);
+            let z1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let gt1 = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l: e,
+                    r: z1,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: gt1,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, outer_else)],
+                    default: BlockTarget::bare(outer_then),
+                },
+            );
+
+            let z2 = b.op(
+                outer_then,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let inner_cmp = b.op(
+                outer_then,
+                OpKind::Binary {
+                    op: inner_op,
+                    l: e,
+                    r: z2,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                outer_then,
+                RTerm::Switch {
+                    scrut: inner_cmp,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, inner_else)],
+                    default: BlockTarget::bare(inner_then),
+                },
+            );
+
+            for (blk, val) in [(inner_then, 1), (inner_else, 2), (outer_else, 3)] {
+                let k = b.op(
+                    blk,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: val,
+                        bytes: 4,
+                    }),
+                    U32,
+                    O,
+                );
+                b.terminate(blk, RTerm::Return(Some(k)));
+            }
+
+            let mut func = b.finish();
+            let mut witnesses = Vec::new();
+            assert!(run_with_interns_and_effects(
+                &mut func,
+                &table,
+                None,
+                None,
+                &mut witnesses
+            ));
+            let expected_target = if expect_default {
+                inner_then
+            } else {
+                inner_else
+            };
+            assert_eq!(
+                func.blocks[outer_then].term,
+                RTerm::Goto(BlockTarget::bare(expected_target))
+            );
+            assert_eq!(witnesses.len(), 1);
+            func.verify(&table).expect("folded func verifies");
+            witness::check_all(&witnesses, &func, &table).expect("BranchFold witness checks");
+        }
+    }
+
+    #[test]
+    fn moved_value_is_never_reused_after_move() {
+        let table = make_table();
+        let mut b = builder(vec![U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        let y = b.param(U32, O);
+        let s1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: y,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let moved_s1 = b.op(entry, OpKind::Move(s1), U32, O);
+        let s2 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: y,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let out = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: moved_s1,
+                r: s2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(out)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("initial verifies");
+        assert!(!run(&mut func, &table, None));
+        func.verify(&table)
+            .expect("post-GVN still verifies without UseAfterMove");
+    }
+
+    #[test]
+    fn readonly_effects_callee_preserves_loads_while_mutating_callee_invalidates() {
+        let mut interns = Interns::new();
+        for desc in make_table().iter() {
+            interns.intern_type(desc.clone());
+        }
+        let ro_name = interns.intern_str("readonly_helper");
+        let rw_name = interns.intern_str("mutating_helper");
+
+        let mk_item = |hash| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        };
+        let (ro_item, rw_item) = (mk_item(20), mk_item(21));
+
+        let ro_fn = {
+            let mut b = FuncBuilder::new(
+                ro_item,
+                Signature {
+                    arguments: vec![REF_U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p = b.param(REF_U32, O);
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), U32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+            b.finish()
+        };
+
+        let rw_fn = {
+            let mut b = FuncBuilder::new(
+                rw_item,
+                Signature {
+                    arguments: vec![MUT_REF_U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p = b.param(MUT_REF_U32, O);
+            let seven = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                U32,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::StoreThrough { ptr: p, v: seven },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(seven)));
+            b.finish()
+        };
+
+        let build_caller = |callee_item: ItemId, link_name: StrId, ptr_ty: TypeId| {
+            let mut b = builder(vec![ptr_ty], U32);
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(ptr_ty, O);
+            let a = b.op(e, OpKind::Deref(p), U32, O);
+            let _call_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_item,
+                        link_name,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            let c = b.op(e, OpKind::Deref(p), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            (b.finish(), a)
+        };
+
+        let (mut caller_ro, a_ro) = build_caller(ro_item, ro_name, REF_U32);
+        let (mut caller_rw, _a_rw) = build_caller(rw_item, rw_name, MUT_REF_U32);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("readonly_helper".to_owned()), Ok(ro_fn));
+        funcs.insert(JsName::new("mutating_helper".to_owned()), Ok(rw_fn));
+        funcs.insert(JsName::new("caller_ro".to_owned()), Ok(caller_ro.clone()));
+        funcs.insert(JsName::new("caller_rw".to_owned()), Ok(caller_rw.clone()));
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|k| (k.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let summaries = effects::compute(&funcs, &interns_map, &graph);
+
+        let mut w = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut caller_ro,
+            &interns.types,
+            Some(&interns),
+            Some(&summaries),
+            &mut w
+        ));
+        assert!(matches!(
+            caller_ro.blocks[FuncBuilder::ENTRY].plain_ops[3].kind,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l,
+                r,
+                ..
+            } if l == a_ro && r == a_ro
+        ));
+        caller_ro
+            .verify(&interns.types)
+            .expect("caller_ro verifies");
+
+        assert!(!run_with_interns_and_effects(
+            &mut caller_rw,
+            &interns.types,
+            Some(&interns),
+            Some(&summaries),
+            &mut w
+        ));
+        caller_rw
+            .verify(&interns.types)
+            .expect("caller_rw verifies");
+    }
+
+    #[test]
+    fn div_rem_and_float_negated_cmp_are_never_unsoundly_merged() {
+        const F64: TypeId = TypeId(20);
+        let mut table = make_table();
+        table.insert(TypeDescriptor {
+            id: F64,
+            name: None,
+            kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: base_js(F64),
+        });
+
+        // Div and Rem must not be GVN'd.
+        {
+            let mut b = builder(vec![U32, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(U32, O);
+            let y = b.param(U32, O);
+            let d1 = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Div,
+                    l: x,
+                    r: y,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let d2 = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Div,
+                    l: x,
+                    r: y,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: d1,
+                    r: d2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            assert!(!run(&mut func, &table, None));
+            func.verify(&table).expect("verifies");
+        }
+
+        // Float `!(a < b)` must NOT imply `a >= b` (NaN violates trichotomy).
+        {
+            let mut b = builder(vec![F64, F64], U32);
+            let entry = FuncBuilder::ENTRY;
+            let not_lt_bb = b.block();
+            let lt_bb = b.block();
+            let ge_bb = b.block();
+            let nan_bb = b.block();
+            let a = b.param(F64, O);
+            let c = b.param(F64, O);
+            let lt = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: a,
+                    r: c,
+                    ty: F64,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: lt,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, not_lt_bb)],
+                    default: BlockTarget::bare(lt_bb),
+                },
+            );
+            let ge = b.op(
+                not_lt_bb,
+                OpKind::Binary {
+                    op: BinaryOp::Ge,
+                    l: a,
+                    r: c,
+                    ty: F64,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                not_lt_bb,
+                RTerm::Switch {
+                    scrut: ge,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, nan_bb)],
+                    default: BlockTarget::bare(ge_bb),
+                },
+            );
+            for (blk, val) in [(lt_bb, 1), (ge_bb, 2), (nan_bb, 3)] {
+                let k = b.op(
+                    blk,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: val,
+                        bytes: 4,
+                    }),
+                    U32,
+                    O,
+                );
+                b.terminate(blk, RTerm::Return(Some(k)));
+            }
+            let mut func = b.finish();
+            let mut w = Vec::new();
+            assert!(!run_with_interns_and_effects(
+                &mut func, &table, None, None, &mut w
+            ));
+            assert!(matches!(func.blocks[not_lt_bb].term, RTerm::Switch { .. }));
+            func.verify(&table).expect("verifies");
+        }
+    }
+
+    fn make_disjoint_table() -> (
+        Interns,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+    ) {
+        const ARR4_U32: TypeId = TypeId(30);
+        const MUT_REF_ARR4: TypeId = TypeId(31);
+        const RAW_MUT_ARR4: TypeId = TypeId(32);
+        const PAIR_TY: TypeId = TypeId(33);
+        const MUT_REF_PAIR: TypeId = TypeId(34);
+        const UNION_TY: TypeId = TypeId(35);
+        const MUT_REF_UNION: TypeId = TypeId(36);
+        const TWO_PTRS_TY: TypeId = TypeId(37);
+        const MUT_REF_TWO_PTRS: TypeId = TypeId(38);
+
+        let mut interns = Interns::new();
+        for desc in make_table().iter() {
+            interns.intern_type(desc.clone());
+        }
+        let mut arr_js = base_js(ARR4_U32);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: ARR4_U32,
+            name: None,
+            kind: TypeKind::Array {
+                element: U32,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+            js: arr_js,
+        });
+        let mut ref_arr_js = base_js(MUT_REF_ARR4);
+        ref_arr_js.pointer_form = Some(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: MUT_REF_ARR4,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ARR4_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: ref_arr_js,
+        });
+        let mut raw_arr_js = base_js(RAW_MUT_ARR4);
+        raw_arr_js.pointer_form = Some(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: RAW_MUT_ARR4,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: ARR4_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: raw_arr_js,
+        });
+
+        let pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("a")),
+                ty: U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("b")),
+                ty: U32,
+                offset: 4,
+            },
+        ];
+        let mut pair_js = base_js(PAIR_TY);
+        pair_js.is_indirect = true;
+        pair_js.needs_clone = true;
+        pair_js.fields = pair_fields.clone();
+        let pair_name = interns.intern_str("Pair");
+        interns.intern_type(TypeDescriptor {
+            id: PAIR_TY,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 33,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: pair_name,
+                    fields: pair_fields,
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: pair_js,
+        });
+        let mut ref_pair_js = base_js(MUT_REF_PAIR);
+        ref_pair_js.pointer_form = Some(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: MUT_REF_PAIR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: PAIR_TY,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: ref_pair_js,
+        });
+
+        let union_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("ua")),
+                ty: U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("ub")),
+                ty: U32,
+                offset: 0,
+            },
+        ];
+        let mut union_js = base_js(UNION_TY);
+        union_js.is_indirect = true;
+        union_js.needs_clone = true;
+        union_js.fields = union_fields.clone();
+        let union_name = interns.intern_str("U");
+        interns.intern_type(TypeDescriptor {
+            id: UNION_TY,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 35,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Union {
+                    name: union_name,
+                    fields: union_fields,
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: union_js,
+        });
+        let mut ref_union_js = base_js(MUT_REF_UNION);
+        ref_union_js.pointer_form = Some(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: MUT_REF_UNION,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: UNION_TY,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: ref_union_js,
+        });
+
+        let two_ptrs_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("p")),
+                ty: MUT_REF_U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("q")),
+                ty: MUT_REF_U32,
+                offset: 4,
+            },
+        ];
+        let mut two_ptrs_js = base_js(TWO_PTRS_TY);
+        two_ptrs_js.is_indirect = true;
+        two_ptrs_js.needs_clone = true;
+        two_ptrs_js.fields = two_ptrs_fields.clone();
+        let two_ptrs_name = interns.intern_str("TwoPtrs");
+        interns.intern_type(TypeDescriptor {
+            id: TWO_PTRS_TY,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 37,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: two_ptrs_name,
+                    fields: two_ptrs_fields,
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: two_ptrs_js,
+        });
+        let mut ref_two_ptrs_js = base_js(MUT_REF_TWO_PTRS);
+        ref_two_ptrs_js.pointer_form = Some(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: MUT_REF_TWO_PTRS,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: TWO_PTRS_TY,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: ref_two_ptrs_js,
+        });
+
+        (
+            interns,
+            ARR4_U32,
+            MUT_REF_ARR4,
+            RAW_MUT_ARR4,
+            PAIR_TY,
+            MUT_REF_PAIR,
+            UNION_TY,
+            MUT_REF_UNION,
+            TWO_PTRS_TY,
+            MUT_REF_TWO_PTRS,
+        )
+    }
+
+    #[test]
+    fn disjoint_constant_index_stores_preserve_other_elements_and_match_entry_deref() {
+        let (interns, arr4, mut_ref_arr4, ..) = make_disjoint_table();
+        let table = &interns.types;
+
+        let mut b = builder(vec![mut_ref_arr4], U32);
+        let e = FuncBuilder::ENTRY;
+        let state = b.param(mut_ref_arr4, O);
+
+        // Entry whole-array `Deref(state)` followed by `ConstantIndex(0..4)` reads.
+        let snap = b.op(e, OpKind::Deref(state), arr4, O);
+        let mut entry_vals = Vec::new();
+        for k in 0..4u64 {
+            let p = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(snap),
+                    path: vec![Proj::ConstantIndex {
+                        offset: k,
+                        min_length: 4,
+                        from_end: false,
+                    }],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            entry_vals.push(b.op(e, OpKind::Deref(p), U32, O));
+        }
+
+        // Exit updates `state[0..4]` sequentially; each store invalidates ONLY its own slot
+        // while preserving remaining disjoint slots (including `Index(Const)` and `from_end`).
+        let mut reload_vals = Vec::new();
+        for (k, delta) in [(0u64, 10u128), (1, 20), (2, 30), (3, 40)] {
+            let read_proj = match k {
+                0 | 2 => {
+                    let idx_c = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(k),
+                            bytes: 4,
+                        }),
+                        U32,
+                        O,
+                    );
+                    Proj::Index(idx_c)
+                }
+                1 => Proj::ConstantIndex {
+                    offset: 1,
+                    min_length: 4,
+                    from_end: false,
+                },
+                _ => Proj::ConstantIndex {
+                    offset: 1,
+                    min_length: 4,
+                    from_end: true,
+                },
+            };
+            let rp = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![Proj::Deref, read_proj],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let loaded = b.op(e, OpKind::Deref(rp), U32, O);
+            reload_vals.push(loaded);
+            let dc = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: delta,
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: loaded,
+                    r: dc,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let wp = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: k,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: wp, v: sum }, O);
+        }
+
+        // Reload `state[0]` AFTER storing to it (must NOT reuse stale `entry_vals[0]`) and read
+        // `snap[0]` (must still observe the pre-store snapshot value, not the updated `state[0]`).
+        let rp0_after = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(state),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 4,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U32,
+            O,
+        );
+        let state0_after = b.op(e, OpKind::Deref(rp0_after), U32, O);
+        let sp0_after = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(snap),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 4,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U32,
+            O,
+        );
+        let snap0_after = b.op(e, OpKind::Deref(sp0_after), U32, O);
+        let ret = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: state0_after,
+                r: snap0_after,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(ret)));
+
+        let before = b.finish();
+        before.verify(table).expect("pre verify");
+        let mut after = before.clone();
+        assert!(run(&mut after, table, None));
+        after.verify(table).expect("post verify");
+
+        // All 4 exit `Add` ops must reuse `entry_vals[0..4]` directly (eliminating the 4 reloads).
+        let add_lhs: Vec<ValueId> = after.blocks[e]
+            .plain_ops
+            .iter()
+            .filter_map(|op| match op.kind {
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l,
+                    ..
+                } => Some(l),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(&add_lhs[..4], &entry_vals[..]);
+        // The final `Add(state0_after, snap0_after)` must NOT substitute `state0_after` with
+        // stale `entry_vals[0]`.
+        assert_eq!(add_lhs[4], state0_after);
+
+        // Differential check via `mires-interp` (verifies return value AND mutated heap state).
+        let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
+            Err(mires_interp::Trap::Hook("unexpected".to_owned()))
+        };
+        let hooks = mires_interp::Hooks::new(&hook);
+        let cases: Vec<mires_interp::InputCase> = vec![
+            Box::new(move |heap| {
+                let id = heap.alloc(mires_interp::Value::Aggregate {
+                    ty: arr4,
+                    variant: 0,
+                    fields: [1u128, 2, 3, 4]
+                        .into_iter()
+                        .map(|n| {
+                            mires_interp::Value::from_int(n, mires_interp::IntWidth::W32, false)
+                        })
+                        .collect(),
+                });
+                vec![mires_interp::Value::Ptr(mires_interp::Location::root(id))]
+            }),
+            Box::new(move |heap| {
+                let id = heap.alloc(mires_interp::Value::Aggregate {
+                    ty: arr4,
+                    variant: 0,
+                    fields: [100u128, 200, 300, 400]
+                        .into_iter()
+                        .map(|n| {
+                            mires_interp::Value::from_int(n, mires_interp::IntWidth::W32, false)
+                        })
+                        .collect(),
+                });
+                vec![mires_interp::Value::Ptr(mires_interp::Location::root(id))]
+            }),
+        ];
+        mires_interp::compare_funcs(&before, &after, table, &interns, &hooks, &cases)
+            .expect("disjoint ConstantIndex invalidation must preserve observable semantics");
+    }
+
+    #[test]
+    fn disjoint_struct_fields_preserved_while_union_and_whole_struct_invalidate() {
+        let (interns, _, _, _, pair_ty, mut_ref_pair, _, mut_ref_union, ..) = make_disjoint_table();
+        let table = &interns.types;
+
+        // 1. Struct: writing `(*p).a` preserves `(*p).b`, while writing whole `*p` invalidates `(*p).b`.
+        {
+            let mut b = builder(vec![mut_ref_pair, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(mut_ref_pair, O);
+            let v = b.param(U32, O);
+
+            let pb1 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let b1 = b.op(e, OpKind::Deref(pb1), U32, O);
+
+            let pa = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: pa, v }, O);
+
+            // Disjoint reload of `(*p).b` -> MUST CSE to `b1`!
+            let pb2 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let b2 = b.op(e, OpKind::Deref(pb2), U32, O);
+
+            // Overwrite whole `*p` -> MUST invalidate `(*p).b`!
+            let new_pair = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: pair_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![v, v],
+                },
+                pair_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: p,
+                    v: new_pair,
+                },
+                O,
+            );
+            let pb3 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let b3 = b.op(e, OpKind::Deref(pb3), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: b2,
+                    r: b3,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+
+            let before = b.finish();
+            let mut after = before.clone();
+            assert!(run(&mut after, table, None));
+            after.verify(table).expect("post verify");
+            let final_add = after.blocks[e]
+                .plain_ops
+                .iter()
+                .rev()
+                .find(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Binary {
+                            op: BinaryOp::Add,
+                            ..
+                        }
+                    )
+                })
+                .expect("final add");
+            assert!(
+                matches!(final_add.kind, OpKind::Binary { l, r, .. } if l == b1 && r == b3),
+                "b2 must CSE to b1 while post-whole-store b3 must stay fresh"
+            );
+
+            let hook = |_: &mires_object::jir::semantic::DirectItemRef,
+                        _: Vec<mires_interp::Value>| {
+                Err(mires_interp::Trap::Hook("unexpected".to_owned()))
+            };
+            let hooks = mires_interp::Hooks::new(&hook);
+            let cases: Vec<mires_interp::InputCase> = vec![Box::new(move |heap| {
+                let id = heap.alloc(mires_interp::Value::Aggregate {
+                    ty: pair_ty,
+                    variant: 0,
+                    fields: vec![
+                        mires_interp::Value::from_int(5, mires_interp::IntWidth::W32, false),
+                        mires_interp::Value::from_int(9, mires_interp::IntWidth::W32, false),
+                    ],
+                });
+                vec![
+                    mires_interp::Value::Ptr(mires_interp::Location::root(id)),
+                    mires_interp::Value::from_int(42, mires_interp::IntWidth::W32, false),
+                ]
+            })];
+            mires_interp::compare_funcs(&before, &after, table, &interns, &hooks, &cases)
+                .expect("struct field vs whole-struct invalidation preserves semantics");
+        }
+
+        // 2. Union: writing `(*u).0` MUST invalidate `(*u).1` (fields overlap in memory!).
+        {
+            let mut b = builder(vec![mut_ref_union, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let u = b.param(mut_ref_union, O);
+            let v = b.param(U32, O);
+
+            let ub1_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(u),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let ub1 = b.op(e, OpKind::Deref(ub1_ptr), U32, O);
+
+            let ua_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(u),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: ua_ptr, v }, O);
+
+            let ub2_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(u),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let ub2 = b.op(e, OpKind::Deref(ub2_ptr), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: ub1,
+                    r: ub2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+
+            let mut func = b.finish();
+            assert!(
+                !run(&mut func, table, None),
+                "union field write must invalidate sibling field"
+            );
+            func.verify(table).expect("verifies");
+        }
+    }
+
+    #[test]
+    fn different_bases_and_dynamic_index_always_invalidate() {
+        let (interns, _, mut_ref_arr4, _, _, _, _, _, _, _) = make_disjoint_table();
+        let table = &interns.types;
+
+        // 1. Different base pointers may alias: storing `p2[0]` MUST invalidate `p1[1]`.
+        {
+            let mut b = builder(vec![mut_ref_arr4, mut_ref_arr4, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let p1 = b.param(mut_ref_arr4, O);
+            let p2 = b.param(mut_ref_arr4, O);
+            let v = b.param(U32, O);
+            let r1_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p1),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 1,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let a = b.op(e, OpKind::Deref(r1_ptr), U32, O);
+            let w2_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p2),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: w2_ptr, v }, O);
+            let r2_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p1),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 1,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let c = b.op(e, OpKind::Deref(r2_ptr), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            assert!(
+                !run(&mut func, table, None),
+                "different bases must invalidate"
+            );
+            func.verify(table).expect("verifies");
+        }
+
+        // 2. Dynamic `Proj::Index(i)` store MUST invalidate constant-indexed load on same base.
+        {
+            let mut b = builder(vec![mut_ref_arr4, U32, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(mut_ref_arr4, O);
+            let idx = b.param(U32, O);
+            let v = b.param(U32, O);
+            let r1_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 1,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let a = b.op(e, OpKind::Deref(r1_ptr), U32, O);
+            let w_dyn = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: w_dyn, v }, O);
+            let r2_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 1,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let c = b.op(e, OpKind::Deref(r2_ptr), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            assert!(
+                !run(&mut func, table, None),
+                "dynamic index store must invalidate"
+            );
+            func.verify(table).expect("verifies");
+        }
+    }
+
+    #[test]
+    fn raw_ptr_and_trailing_deref_always_invalidate() {
+        let (interns, _, _, raw_mut_arr4, _, _, _, _, _, mut_ref_two_ptrs) = make_disjoint_table();
+        let table = &interns.types;
+
+        // 1. Raw pointer base (`*mut [u32; 4]`) MUST conservatively invalidate.
+        {
+            let mut b = builder(vec![raw_mut_arr4, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let raw = b.param(raw_mut_arr4, O);
+            let v = b.param(U32, O);
+            let r1_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 1,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let a = b.op(e, OpKind::Deref(r1_ptr), U32, O);
+            let w_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: w_ptr, v }, O);
+            let r2_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 1,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let c = b.op(e, OpKind::Deref(r2_ptr), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            assert!(
+                !run(&mut func, table, None),
+                "raw pointer base must invalidate"
+            );
+            func.verify(table).expect("verifies");
+        }
+
+        // 4. Trailing `Deref` after disjoint pointer fields (`*((*s).p)` vs `*((*s).q)`) MUST
+        // invalidate because `s.p` and `s.q` can point to the same address.
+        {
+            let mut b = builder(vec![mut_ref_two_ptrs, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(mut_ref_two_ptrs, O);
+            let v = b.param(U32, O);
+            let q1_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: MUT_REF_U32,
+                        },
+                        Proj::Deref,
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let a = b.op(e, OpKind::Deref(q1_ptr), U32, O);
+            let p_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: MUT_REF_U32,
+                        },
+                        Proj::Deref,
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: p_ptr, v }, O);
+            let q2_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: MUT_REF_U32,
+                        },
+                        Proj::Deref,
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let c = b.op(e, OpKind::Deref(q2_ptr), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            assert!(
+                !run(&mut func, table, None),
+                "deref through disjoint pointer fields must invalidate"
+            );
+            func.verify(table).expect("verifies");
+        }
+    }
+
+    #[test]
+    fn selective_retain_rollback_across_dominator_siblings() {
+        let (interns, arr4, mut_ref_arr4, _, _, _, _, _, _, _) = make_disjoint_table();
+        let table = &interns.types;
+
+        // Storing `state[0]` in `then` must NOT invalidate `state[0]` in sibling `else`.
+        {
+            let mut b = builder(vec![mut_ref_arr4, BOOL, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let then_bb = b.block();
+            let else_bb = b.block();
+            let state = b.param(mut_ref_arr4, O);
+            let cond = b.param(BOOL, O);
+            let v = b.param(U32, O);
+
+            let p0 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let e0 = b.op(e, OpKind::Deref(p0), U32, O);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, else_bb)],
+                    default: BlockTarget::bare(then_bb),
+                },
+            );
+
+            let wp0 = b.op(
+                then_bb,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(then_bb, OpKind::StoreThrough { ptr: wp0, v }, O);
+            let rp0_then = b.op(
+                then_bb,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let then_val = b.op(then_bb, OpKind::Deref(rp0_then), U32, O);
+            b.terminate(then_bb, RTerm::Return(Some(then_val)));
+
+            let rp0_else = b.op(
+                else_bb,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 4,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let else_val = b.op(else_bb, OpKind::Deref(rp0_else), U32, O);
+            b.terminate(else_bb, RTerm::Return(Some(else_val)));
+
+            let before = b.finish();
+            let mut after = before.clone();
+            assert!(run(&mut after, table, None));
+            after.verify(table).expect("post verify");
+            assert_eq!(after.blocks[then_bb].term, RTerm::Return(Some(then_val)));
+            assert_eq!(after.blocks[else_bb].term, RTerm::Return(Some(e0)));
+
+            let hook = |_: &mires_object::jir::semantic::DirectItemRef,
+                        _: Vec<mires_interp::Value>| {
+                Err(mires_interp::Trap::Hook("unexpected".to_owned()))
+            };
+            let hooks = mires_interp::Hooks::new(&hook);
+            let cases: Vec<mires_interp::InputCase> = [true, false]
+                .into_iter()
+                .map(|flag| -> mires_interp::InputCase {
+                    Box::new(move |heap| {
+                        let id = heap.alloc(mires_interp::Value::Aggregate {
+                            ty: arr4,
+                            variant: 0,
+                            fields: [7u128, 8, 9, 10]
+                                .into_iter()
+                                .map(|n| {
+                                    mires_interp::Value::from_int(
+                                        n,
+                                        mires_interp::IntWidth::W32,
+                                        false,
+                                    )
+                                })
+                                .collect(),
+                        });
+                        vec![
+                            mires_interp::Value::Ptr(mires_interp::Location::root(id)),
+                            mires_interp::Value::Bool(flag),
+                            mires_interp::Value::from_int(99, mires_interp::IntWidth::W32, false),
+                        ]
+                    })
+                })
+                .collect();
+            mires_interp::compare_funcs(&before, &after, table, &interns, &hooks, &cases)
+                .expect("selective retain rollback across siblings preserves semantics");
+        }
+    }
+}

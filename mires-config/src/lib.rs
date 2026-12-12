@@ -1,6 +1,6 @@
 //! Shared configuration enums, validated paths, IPC wire schemas, and toolchain helpers for Mires crates.
 //!
-//! Kept free of heavy default dependencies so `rcgjs-object`, `cargo-mires`, and `mires-build`
+//! Kept free of heavy default dependencies so `mires-object`, `cargo-mires`, and `mires-build`
 //! share a single source of truth for compiler profiles, module formats, minification modes,
 //! panic formatting, emit-affecting options, `cfg` validation, safe relative paths, environment
 //! scrubbing, (under `feature = "serde"`) JSON IPC schemas, and (under `feature = "sysroot"`)

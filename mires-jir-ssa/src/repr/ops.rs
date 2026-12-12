@@ -2,9 +2,9 @@
 
 use std::ops::Deref;
 
-use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-use rcgjs_object::jir::semantic::{
+use mires_object::jir::interns::StrId;
+use mires_object::jir::origin::{CallerLocation, OriginId};
+use mires_object::jir::semantic::{
     AssertMessage, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DirectItemRef,
     DropGlue, HostPayload, ItemId, TypeId, UnaryOp,
 };
@@ -13,7 +13,7 @@ use super::{CellId, SpillSlot, ValueId};
 
 /// The call target of a JIR-R [`OpKind::Call`] (or [`ThrowingOpKind::Call`]).
 ///
-/// Unlike JIR-S [`rcgjs_object::jir::semantic::Callee`]:
+/// Unlike JIR-S [`mires_object::jir::semantic::Callee`]:
 /// - Compiler intrinsics are unrepresentable here (they are always [`OpKind::Intrinsic`]).
 /// - The callee function pointer operand (`ValueId`) lives directly inside [`Self::Indirect`],
 ///   so indirect calls cannot omit their function value and non-indirect calls cannot attach one.
@@ -24,7 +24,7 @@ use super::{CellId, SpillSlot, ValueId};
 ///
 /// ```compile_fail,E0599
 /// use mires_jir_ssa::repr::RCallee;
-/// use rcgjs_object::jir::interns::StrId;
+/// use mires_object::jir::interns::StrId;
 ///
 /// let _ = RCallee::Intrinsic {
 ///     name: StrId(0),
@@ -37,8 +37,8 @@ use super::{CellId, SpillSlot, ValueId};
 ///
 /// ```compile_fail,E0559
 /// use mires_jir_ssa::repr::{RCallee, ValueId};
-/// use rcgjs_object::jir::interns::StrId;
-/// use rcgjs_object::jir::semantic::{DefinitionId, ItemId};
+/// use mires_object::jir::interns::StrId;
+/// use mires_object::jir::semantic::{DefinitionId, ItemId};
 ///
 /// let item = ItemId {
 ///     definition: DefinitionId { crate_id: 0, local_hash: 0 },
@@ -55,8 +55,8 @@ use super::{CellId, SpillSlot, ValueId};
 ///
 /// ```compile_fail,E0559
 /// use mires_jir_ssa::repr::{OpKind, RCallee, ValueId};
-/// use rcgjs_object::jir::origin::CallerLocation;
-/// use rcgjs_object::jir::semantic::CallSemantic;
+/// use mires_object::jir::origin::CallerLocation;
+/// use mires_object::jir::semantic::CallSemantic;
 ///
 /// let _ = OpKind::Call {
 ///     callee: RCallee::Nop,
@@ -69,8 +69,8 @@ use super::{CellId, SpillSlot, ValueId};
 ///
 /// ```compile_fail,E0559
 /// use mires_jir_ssa::repr::{OpKind, RCallee};
-/// use rcgjs_object::jir::origin::CallerLocation;
-/// use rcgjs_object::jir::semantic::CallSemantic;
+/// use mires_object::jir::origin::CallerLocation;
+/// use mires_object::jir::semantic::CallSemantic;
 ///
 /// let _ = OpKind::Call {
 ///     callee: RCallee::Nop,
@@ -436,8 +436,8 @@ pub enum ThrowingOpMut<'a> {
 ///
 /// ```compile_fail,E0308
 /// use mires_jir_ssa::repr::{BlockTarget, Op, OpKind, RBlockId, RTerm, ValueId};
-/// use rcgjs_object::jir::origin::OriginId;
-/// use rcgjs_object::jir::semantic::ConstTree;
+/// use mires_object::jir::origin::OriginId;
+/// use mires_object::jir::semantic::ConstTree;
 ///
 /// let non_throwing = Op::value(ValueId(0), OriginId(0), OpKind::Const(ConstTree::Unit));
 /// let _ = RTerm::Invoke {
@@ -451,7 +451,7 @@ pub enum ThrowingOpMut<'a> {
 ///
 /// ```compile_fail,E0599
 /// use mires_jir_ssa::repr::{InvokeOp, ThrowingOpKind, ValueId};
-/// use rcgjs_object::jir::origin::OriginId;
+/// use mires_object::jir::origin::OriginId;
 ///
 /// let _ = InvokeOp::new(Some(ValueId(1)), OriginId(0), ThrowingOpKind::Copy(ValueId(0)));
 /// ```
@@ -460,8 +460,8 @@ pub enum ThrowingOpMut<'a> {
 ///
 /// ```compile_fail,E0451
 /// use mires_jir_ssa::repr::{InvokeOp, Op, OpKind, ValueId};
-/// use rcgjs_object::jir::origin::OriginId;
-/// use rcgjs_object::jir::semantic::ConstTree;
+/// use mires_object::jir::origin::OriginId;
+/// use mires_object::jir::semantic::ConstTree;
 ///
 /// let op = Op::value(ValueId(0), OriginId(0), OpKind::Const(ConstTree::Unit));
 /// let _ = InvokeOp { op };
@@ -755,7 +755,7 @@ pub enum OpKind {
     /// Overwrites the cell's whole value.
     CellStore { cell: CellId, v: ValueId },
     /// A reference to the place `root` then `path`. Result type is the reference type; the
-    /// baseline lowering picks the [`rcgjs_object::jir::types::PointerForm`] from it.
+    /// baseline lowering picks the [`mires_object::jir::types::PointerForm`] from it.
     BorrowView {
         root: Root,
         path: Vec<Proj>,
@@ -834,7 +834,7 @@ pub enum OpKind {
         track_caller: CallerLocation,
     },
     /// Reads spill register `slot` (preferred name `$r{slot}`, allocated unique by the plan):
-    /// the extra out-parameter of a flat direct call (`jsc_link::plan::abi_flat`). Registers
+    /// the extra out-parameter of a flat direct call (`mires_link::plan::abi_flat`). Registers
     /// are one-based ([`SpillSlot`]) and module-scope `let`s, so a read is only meaningful between
     /// the call that wrote it and the next call that may write it — which is what the `Read` purity
     /// in `lower::fuse::op_purity` says.
@@ -1166,7 +1166,7 @@ pub enum Root {
     Cell(CellId),
 }
 
-/// One step of a place path. Mirrors [`rcgjs_object::jir::semantic::Projection`] with the index operand an
+/// One step of a place path. Mirrors [`mires_object::jir::semantic::Projection`] with the index operand an
 /// SSA value and the binder casts (which change no storage) left out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Proj {
@@ -1193,5 +1193,5 @@ pub enum Proj {
     },
 }
 
-/// [`rcgjs_object::jir::semantic::AssertMessage`] specialized to SSA [`ValueId`] operands.
+/// [`mires_object::jir::semantic::AssertMessage`] specialized to SSA [`ValueId`] operands.
 pub type RAssertMessage = AssertMessage<ValueId>;

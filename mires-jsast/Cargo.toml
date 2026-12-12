@@ -11,7 +11,7 @@ crate-type = ["rlib"]
 [dependencies]
 mires-config = { path = "../mires-config", features = ["serde", "sha2"] }
 mires-marker-abi = { path = "../mires-marker-abi" }
-rcgjs-object = { path = "../rcgjs-object" }
+mires-object = { path = "../mires-object" }
 serde.workspace = true
 serde_json.workspace = true
 

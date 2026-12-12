@@ -1,9 +1,9 @@
 //! `TypeDescriptor::of(tcx, ty)`: every tcx-derived fact the JavaScript lowering asks of a type,
 //! evaluated once per type per codegen unit and stored in the unit's crate-scope
-//! [`TypeTable`](rcgjs_object::jir::types::TypeTable).
+//! [`TypeTable`](mires_object::jir::types::TypeTable).
 //!
 //! The answers come from [`crate::value`], [`crate::naming`], `coroutine_layout`, and `fn_sig`,
-//! evaluated once per type so link-time lowering in `jsc-link` never needs a `TyCtxt`.
+//! evaluated once per type so link-time lowering in `mires-link` never needs a `TyCtxt`.
 //!
 //! A descriptor is inserted as a [`TypeKind::Opaque`] placeholder before its components are
 //! walked, so a recursive nominal type (`struct Node { next: Option<Box<Node>> }`) terminates, and
@@ -19,11 +19,11 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 
-use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::interns::{Interns, SigId, StrId};
-use rcgjs_object::jir::semantic::{DefinitionId, DirectItemRef};
-use rcgjs_object::jir::types::{
+use mires_object::index_vec::IndexVec;
+use mires_object::jir::decline::EncodeDecline;
+use mires_object::jir::interns::{Interns, SigId, StrId};
+use mires_object::jir::semantic::{DefinitionId, DirectItemRef};
+use mires_object::jir::types::{
     AdtKind, BoundaryKind, CoroutineDesc, DropKind, EnumTagLayout, ExportFieldDefault,
     ExportFieldPolicy, ExportSchema, FieldDescriptor, FieldKey, FloatWidth, IntFacts, IntWidth,
     JsFacts, LayoutFacts, LayoutShape, Niche, PointerForm, SavedLocal, SavedLocalId, SigAbi,

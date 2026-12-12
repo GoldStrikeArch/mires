@@ -137,7 +137,7 @@ fn default_hook(info: &PanicHookInfo<'_>) {
 
 /// Returns whether a custom panic hook has been registered via `std::panic::set_hook`.
 ///
-/// Kept `#[inline(never)]` so `jsc-link` can fold calls to `false` (and DCE
+/// Kept `#[inline(never)]` so `mires-link` can fold calls to `false` (and DCE
 /// `invoke_custom_hook`, `PANIC_HOOK_CUSTOM`, `PanicHookInfo`, and `<&str as Any>`)
 /// whenever `std::panicking::set_hook` is unreachable in the whole-program call graph.
 #[inline(never)]
@@ -373,7 +373,7 @@ fn finish_static_str_panic(msg: &'static str, can_unwind: bool) -> ! {
 /// Under `cfg(mires_panic_fmt_minimal)`, preserves static literal messages
 /// (`panic!("day must be non-zero")`, `assert!(cond, "msg")`) via `args.as_str()`
 /// while falling back to `"panicked"` for dynamic format strings (`panic!("{x}")`).
-/// `jsc-link`'s aligned-pointer `BitAnd` fold evaluates `args.as_str()` to `None`
+/// `mires-link`'s aligned-pointer `BitAnd` fold evaluates `args.as_str()` to `None`
 /// at compile time for runtime `Arguments::new(...)`, so `<T as Display>::fmt` and
 /// `core::fmt::Formatter` are completely eliminated by DCE.
 #[cfg(mires_panic_fmt_minimal)]

@@ -30,8 +30,8 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 	"$script_dir/build.sh" >/dev/null
 fi
 
-jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+"$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 cat >"$work/test-shim.mjs" <<'EOF'
 export * from "./shim.mjs";
 export function js_log_str(text) {

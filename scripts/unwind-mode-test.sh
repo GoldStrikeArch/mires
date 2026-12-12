@@ -218,8 +218,8 @@ dependency() {
 
 mkdir -p "$root/build"
 work=$(mktemp -d "$root/build/unwind-mode.XXXXXX")
-jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+"$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 cat >"$work/test-shim.mjs" <<'EOF'
 export * from './shim.mjs'
 export function host_note(v) { return globalThis.__test_host_note(v) }

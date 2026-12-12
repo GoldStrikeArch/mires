@@ -99,6 +99,6 @@ When `--family` is omitted in template mode, the family is chosen deterministica
 
 ## Prerequisites
 
-- `scripts/build.sh` — builds the backend library and `jsc-link`.
+- `scripts/build.sh` — builds the backend library and `mires-link`.
 - The `wasm32-unknown-unknown` target for the pinned nightly (`run.sh` installs it automatically when needed).
 - Keyed sysroots for the selected profiles (`run.sh` builds and caches any missing sysroot automatically).

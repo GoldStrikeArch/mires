@@ -15,7 +15,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use rcgjs_object::index_vec::Idx;
+use mires_object::index_vec::Idx;
 
 /// A dense `u64`-word bitset whose elements are strongly typed indices `I: Idx`.
 pub struct BitSet<I: Idx> {
