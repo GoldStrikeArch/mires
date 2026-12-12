@@ -2,7 +2,7 @@
 // Deterministic Bundle-Size, Region `fat_str`, Zero-Witness & Runtime Hygiene Gate for Mires.
 //
 // Runs `oracle/run-bench.mjs` over a representative subset of real-world crates in
-// `release-size` and `release-speed` (with `RCGJS_WITNESS_CHECK=1`,
+// `release-size` and `release-speed` (with `MIRES_WITNESS_CHECK=1`,
 // `--assert-zero-witness-failures`, and bit-exact native checksum parity), then enforces:
 //   1. Zero optimizer witness failures and 100% native-vs-Mires checksum parity.
 //   2. Region-scoped `fat_str` discipline (`fat_str=false` on non-provenance crates,

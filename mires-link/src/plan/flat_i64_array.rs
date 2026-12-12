@@ -48,7 +48,7 @@ pub(crate) const MAX_FLAT_I64_ARRAY_LEN: usize = 256;
 
 fn flat_i64_array_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("RCGJS_FLAT_I64_ARRAY_DEBUG").is_some())
+    *DEBUG.get_or_init(|| std::env::var_os("MIRES_FLAT_I64_ARRAY_DEBUG").is_some())
 }
 
 /// Layout metadata for one committed `[u64; N]` or `[i64; N]` [`TypeId`].

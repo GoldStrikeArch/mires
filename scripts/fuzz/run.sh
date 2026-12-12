@@ -34,8 +34,8 @@ script_dir=$(cd -- "$fuzz_dir/.." && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
 
 # Always enable optimizer witness verification by default during fuzzing.
-: "${RCGJS_WITNESS_CHECK:=1}"
-export RCGJS_WITNESS_CHECK
+: "${MIRES_WITNESS_CHECK:=1}"
+export MIRES_WITNESS_CHECK
 
 SHRINK_BUDGET=${SHRINK_BUDGET:-150}
 MIRES_RUN_TIMEOUT=${MIRES_RUN_TIMEOUT:-30}
@@ -55,8 +55,8 @@ Options:
   --profile <name>                   Profile: dev | release-size | release-speed
   --profiles <p1,p2,...>             Comma-separated profile list
   --all-profiles                     Compare oracle vs dev, release-size, release-speed
-  --mir-inline                       Also compare release-speed with JSC_RUST_MIR_INLINE=on
-  --rust-opt-level <0|1|2|3|s|z>     Pass JSC_RUST_OPT_LEVEL to compile_core.sh
+  --mir-inline                       Also compare release-speed with MIRES_RUST_MIR_INLINE=on
+  --rust-opt-level <0|1|2|3|s|z>     Pass MIRES_RUST_OPT_LEVEL to compile_core.sh
   --engine <node|bun|deno>           JS engine for executing compiled Mires output (default: node)
   --timeout <secs>                   Per-execution timeout in seconds (default: 30, 0 disables)
   --ci-smoke                         Preset: 30 seeds (3/family) across dev, release-size, release-speed
@@ -189,7 +189,7 @@ profile_extra_args() {
 profile_mir_inline() {
 	case "$1" in
 	release-speed-mir-inline) printf '%s' 'on' ;;
-	*) printf '%s' "${JSC_RUST_MIR_INLINE:-off}" ;;
+	*) printf '%s' "${MIRES_RUST_MIR_INLINE:-off}" ;;
 	esac
 }
 
@@ -200,7 +200,7 @@ flag_matrix_preset() {
 	local gen_mode=$1 seed=$2
 	local slot=$((seed % 5))
 	if [ "$gen_mode" = "std-ast" ]; then
-		# `catch_unwind` requires unwind mode; omit JSC_PANIC=abort in std-ast.
+		# `catch_unwind` requires unwind mode; omit MIRES_PANIC=abort in std-ast.
 		case "$slot" in
 		0) printf 'latest||unwind|auto|js-ecma-target=latest' ;;
 		1) printf 'es2018||unwind|auto|js-ecma-target=2018' ;;
@@ -292,29 +292,29 @@ compile_and_run_js() {
 
 	if [ ! -f "$esm_shim" ]; then
 		mkdir -p "$root/build/fuzz"
-		"${JSC_LINK_BIN:-$root/target/release/mires-link}" --emit-runtime --module --full --source "$root/runtime/shim.js" "$esm_shim" || return 2
+		"${MIRES_LINK_BIN:-$root/target/release/mires-link}" --emit-runtime --module --full --source "$root/runtime/shim.js" "$esm_shim" || return 2
 	fi
 
 	local final_extra="${extra_args:+$extra_args }js-shim-module=./shim.mjs"
 	local env_cmd=(
 		env
 		"JS_EXTRA_ARGS=$final_extra"
-		"JSC_RUST_MIR_INLINE=$mir_inline"
-		"JSC_RUST_OPT_LEVEL=$rust_opt"
-		"JSC_PANIC=$panic_mode"
-		"JSC_STR_PROVENANCE=$str_prov"
+		"MIRES_RUST_MIR_INLINE=$mir_inline"
+		"MIRES_RUST_OPT_LEVEL=$rust_opt"
+		"MIRES_PANIC=$panic_mode"
+		"MIRES_STR_PROVENANCE=$str_prov"
 	)
 	if [ "$emit_pass_logs" -eq 1 ]; then
 		final_extra="${final_extra:+$final_extra }js-opt-report=$pdir/prog.report.json"
 		env_cmd=(
 			env
 			"JS_EXTRA_ARGS=$final_extra"
-			"JSC_RUST_MIR_INLINE=$mir_inline"
-			"JSC_RUST_OPT_LEVEL=$rust_opt"
-			"JSC_PANIC=$panic_mode"
-			"JSC_STR_PROVENANCE=$str_prov"
-			"RCGJS_SOA_DEBUG=1"
-			"RCGJS_STR_PROV_DEBUG=1"
+			"MIRES_RUST_MIR_INLINE=$mir_inline"
+			"MIRES_RUST_OPT_LEVEL=$rust_opt"
+			"MIRES_PANIC=$panic_mode"
+			"MIRES_STR_PROVENANCE=$str_prov"
+			"MIRES_SOA_DEBUG=1"
+			"MIRES_STR_PROV_DEBUG=1"
 		)
 	fi
 
@@ -572,9 +572,9 @@ run_seed_worker() {
 
 	# 2. Resolve per-seed flag-matrix settings (or inherited env)
 	local preset_label=""
-	local seed_rust_opt="${JSC_RUST_OPT_LEVEL:-}"
-	local seed_panic="${JSC_PANIC:-unwind}"
-	local seed_str_prov="${JSC_STR_PROVENANCE:-auto}"
+	local seed_rust_opt="${MIRES_RUST_OPT_LEVEL:-}"
+	local seed_panic="${MIRES_PANIC:-unwind}"
+	local seed_str_prov="${MIRES_STR_PROVENANCE:-auto}"
 	local seed_override_args=""
 	if [ "$flag_matrix" -eq 1 ]; then
 		IFS='|' read -r preset_label seed_rust_opt seed_panic seed_str_prov seed_override_args <<<"$(flag_matrix_preset "$gen_mode" "$seed")"
@@ -874,7 +874,7 @@ while [ "$#" -gt 0 ]; do
 			echo "run.sh: --rust-opt-level requires a value (0|1|2|3|s|z)" >&2
 			exit 2
 		fi
-		JSC_RUST_OPT_LEVEL=$2
+		MIRES_RUST_OPT_LEVEL=$2
 		shift 2
 		;;
 	--engine)
@@ -980,14 +980,14 @@ if ! [ "$jobs" -ge 1 ] 2>/dev/null; then
 	exit 2
 fi
 
-case "${JSC_RUST_OPT_LEVEL:-}" in
+case "${MIRES_RUST_OPT_LEVEL:-}" in
 "" | 0 | 1 | 2 | 3 | s | z) ;;
 *)
-	echo "run.sh: invalid JSC_RUST_OPT_LEVEL / --rust-opt-level: ${JSC_RUST_OPT_LEVEL}" >&2
+	echo "run.sh: invalid MIRES_RUST_OPT_LEVEL / --rust-opt-level: ${MIRES_RUST_OPT_LEVEL}" >&2
 	exit 2
 	;;
 esac
-export JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}"
+export MIRES_RUST_OPT_LEVEL="${MIRES_RUST_OPT_LEVEL:-}"
 
 if ! [ "$MIRES_RUN_TIMEOUT" -ge 0 ] 2>/dev/null; then
 	echo "run.sh: --timeout / MIRES_RUN_TIMEOUT must be a non-negative integer, got: $MIRES_RUN_TIMEOUT" >&2
@@ -1085,7 +1085,7 @@ if [ ! -f "$dylib" ]; then
 	exit 1
 fi
 
-mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
 if ! "$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_root/shim.mjs"; then
 	echo "run.sh: failed emitting ES module runtime shim" >&2
 	exit 1
@@ -1106,15 +1106,15 @@ if [ "$flag_matrix" -eq 1 ]; then
 		seed=$((seed + 1))
 	done
 else
-	sysroot_combos+=("${JSC_PANIC:-unwind}|${JSC_RUST_OPT_LEVEL:-}")
+	sysroot_combos+=("${MIRES_PANIC:-unwind}|${MIRES_RUST_OPT_LEVEL:-}")
 fi
 
 for combo in "${sysroot_combos[@]}"; do
 	IFS='|' read -r c_panic c_opt <<<"$combo"
-	if ! sysroot=$(JSC_RUST_OPT_LEVEL="$c_opt" "$root/target/release/cargo-mires" sysroot \
+	if ! sysroot=$(MIRES_RUST_OPT_LEVEL="$c_opt" "$root/target/release/cargo-mires" sysroot \
 		--profile dev \
 		--panic "$c_panic" \
-		--panic-fmt "${JSC_PANIC_FMT:-full}" \
+		--panic-fmt "${MIRES_PANIC_FMT:-full}" \
 		--mires-root "$root" \
 		2>"$work_root/build_sysroot.${c_panic}.${c_opt:-default}.log"); then
 		echo "run.sh: could not build sysroot (panic=$c_panic opt=${c_opt:-default})" >&2
@@ -1140,7 +1140,7 @@ fi
 
 oracle_label="llvm-wasm32"
 [ "$gen_mode" = "std-ast" ] && oracle_label="native-rustc"
-echo "==> fuzzing seeds $first_seed..$last ($count seeds), mode=$gen_mode, oracle=$oracle_label, profiles=[$profiles_csv], engine=$MIRES_JS_ENGINE, timeout=${MIRES_RUN_TIMEOUT}s, verify_passes=$verify_passes, flag_matrix=$flag_matrix, jobs=$jobs, witness=$RCGJS_WITNESS_CHECK, shrink_cap=$shrink_cap"
+echo "==> fuzzing seeds $first_seed..$last ($count seeds), mode=$gen_mode, oracle=$oracle_label, profiles=[$profiles_csv], engine=$MIRES_JS_ENGINE, timeout=${MIRES_RUN_TIMEOUT}s, verify_passes=$verify_passes, flag_matrix=$flag_matrix, jobs=$jobs, witness=$MIRES_WITNESS_CHECK, shrink_cap=$shrink_cap"
 
 # ---------------------------------------------------------------------------
 # Run seeds (sequential or parallel via xargs -P)

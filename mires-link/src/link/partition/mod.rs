@@ -292,10 +292,10 @@ fn disk_cache_bypassed(opts: &Opts) -> bool {
     if opts.needs_lane_telemetry() {
         return true;
     }
-    std::env::var_os("JSC_JIR_ABI_FAULT").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("RCGJS_OPT_DEBUG_FUNC").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("JSC_JIR_SELFCHECK").is_some_and(|v| v == "1")
-        || std::env::var_os("RCGJS_SUMMARY_REPORT").is_some_and(|v| v == "1")
+    std::env::var_os("MIRES_JIR_ABI_FAULT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("MIRES_OPT_DEBUG_FUNC").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|v| v == "1")
+        || std::env::var_os("MIRES_SUMMARY_REPORT").is_some_and(|v| v == "1")
         || crate::opt::witness::strict_zero_failures()
         || crate::opt::witness::env_witness_fault().is_some()
 }
@@ -313,8 +313,8 @@ fn configured_cache_dir(opts: &Opts) -> Option<PathBuf> {
 /// Whether the partitioned baseline (`dev`) cache path is eligible for `opts` and `cache_dir`.
 ///
 /// Automatically bypassed for optimized builds, detailed lane telemetry reports, bisection/debug
-/// hooks (`lane_only`, `JSC_JIR_ABI_FAULT`, `RCGJS_OPT_DEBUG_FUNC`, `JSC_JIR_SELFCHECK=1`,
-/// `RCGJS_SUMMARY_REPORT=1`), strict witness assertions, or when caching is disabled/unconfigured.
+/// hooks (`lane_only`, `MIRES_JIR_ABI_FAULT`, `MIRES_OPT_DEBUG_FUNC`, `MIRES_JIR_SELFCHECK=1`,
+/// `MIRES_SUMMARY_REPORT=1`), strict witness assertions, or when caching is disabled/unconfigured.
 pub(crate) fn is_enabled(opts: &Opts, cache_dir: Option<&Path>) -> bool {
     cache_dir.is_some() && !opts.is_optimized() && !disk_cache_bypassed(opts)
 }
@@ -1865,7 +1865,7 @@ fn scan_stage1_thin_summaries(
     log_debug: bool,
 ) -> Stage1ThinScan {
     let str_prov_debug = log_debug
-        && std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+        && std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
     let mut str_prov_debug_shown = 0usize;
     let mut all_valid_thin = true;
     let mut all_have_abi = true;

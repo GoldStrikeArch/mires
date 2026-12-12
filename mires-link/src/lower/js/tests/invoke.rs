@@ -350,7 +350,7 @@ fn check_emission(
                     }
                     let source =
                         jsast::stmt_to_string_styled_for_target(&decl, style, EcmaTarget::Es2018);
-                    if let Some(dir) = std::env::var_os("RCGJS_INVOKE_CAPTURE") {
+                    if let Some(dir) = std::env::var_os("MIRES_INVOKE_CAPTURE") {
                         let dir = std::path::PathBuf::from(dir);
                         std::fs::create_dir_all(&dir).unwrap();
                         let path =

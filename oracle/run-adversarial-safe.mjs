@@ -2,7 +2,7 @@
 // Adversarial Safe-Rust Stress Suite & Multi-Engine Differential Runner for Mires.
 //
 // Compiles `oracle/adversarial-safe` (100% `#![forbid(unsafe_code)]`) across
-// Mires profiles (`dev`, `release-size`, `release-speed`, with `RCGJS_WITNESS_CHECK=1`),
+// Mires profiles (`dev`, `release-size`, `release-speed`, with `MIRES_WITNESS_CHECK=1`),
 // compares every individual test outcome against native `rustc`, and executes
 // the compiled ESM test binaries across:
 //   - JavaScript engines: Node (V8), Bun (JSC), Deno (V8)
@@ -52,7 +52,7 @@ function parseArgs(argv) {
   let skiplistPath = DEFAULT_SKIPLIST_PATH;
   let useSkiplist = true;
   let only = null;
-  let witness = process.env.RCGJS_WITNESS_CHECK ?? "1";
+  let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let miresRoot = MIRES_ROOT;
   let cargoMires = null;
@@ -121,7 +121,7 @@ Options:
   --skiplist <path>          Path to skiplist JSON (default: oracle/adversarial-safe/skiplist.json)
   --no-skiplist              Ignore skiplist.json (run every test)
   --only <t1,t2,...>         Run only specific integration test target(s)
-  --witness <0|1>            Set RCGJS_WITNESS_CHECK (default: 1)
+  --witness <0|1>            Set MIRES_WITNESS_CHECK (default: 1)
   --out-dir <path>           Output directory (default: build/oracle)
   --mires-root <path>        Mires root directory (default: $MIRES_ROOT or repo root)
   --cargo-mires <path>       Path to cargo-mires binary
@@ -523,7 +523,7 @@ function compileMiresProfile(opts, profile, targets) {
   const env = {
     ...process.env,
     MIRES_ROOT: opts.miresRoot,
-    RCGJS_WITNESS_CHECK: opts.witness,
+    MIRES_WITNESS_CHECK: opts.witness,
   };
 
   const res = spawnSync(opts.cargoMires, args, {
@@ -804,7 +804,7 @@ function renderScorecard(receipt) {
   lines.push(`- **Git SHA**: \`${receipt.gitSha}\``);
   lines.push(`- **Rustc**: \`${receipt.rustcVersion}\``);
   lines.push(`- **\`#![forbid(unsafe_code)]\` Verified**: ${receipt.forbidUnsafeFiles.length}/${receipt.forbidUnsafeFiles.length} files`);
-  lines.push(`- **Witness Replay (\`RCGJS_WITNESS_CHECK\`)**: \`${receipt.witnessCheck}\``);
+  lines.push(`- **Witness Replay (\`MIRES_WITNESS_CHECK\`)**: \`${receipt.witnessCheck}\``);
   lines.push(`- **Native Baseline**: ${receipt.native.dev ? `dev=${receipt.native.dev.passed} passed` : ""}${receipt.native.dev && receipt.native.release ? ", " : ""}${receipt.native.release ? `release=${receipt.native.release.passed} passed` : ""}`);
   lines.push(`- **Overall Status**: **${receipt.ok ? "PASS" : "FAIL"}**`);
   lines.push("");
@@ -890,7 +890,7 @@ function main() {
 
   console.log(`==> Mires Adversarial Safe-Rust Stress Suite (${forbidUnsafeFiles.length} #![forbid(unsafe_code)] files verified)`);
   console.log(`    Targets:  ${targets.join(", ")}`);
-  console.log(`    Profiles: ${opts.profiles.join(", ")} (RCGJS_WITNESS_CHECK=${opts.witness})`);
+  console.log(`    Profiles: ${opts.profiles.join(", ")} (MIRES_WITNESS_CHECK=${opts.witness})`);
   console.log(
     `    Engines:  ${activeEngines.map((e) => `${e.name} (${e.version})`).join(", ")}${skippedEngines.length ? ` [skipped: ${skippedEngines.map((e) => e.name).join(", ")}]` : ""}`,
   );

@@ -1396,7 +1396,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &emit_args,
             &link_args,
             &[],
-            &[("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())],
+            &[("MIRES_STR_PROVENANCE".to_owned(), "fat".to_owned())],
             16,
         );
         let with_witness = compute_test_build_fp(
@@ -1405,7 +1405,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &emit_args,
             &link_args,
             &[],
-            &[("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())],
+            &[("MIRES_WITNESS_CHECK".to_owned(), "1".to_owned())],
             16,
         );
         let with_disable_passes = compute_test_build_fp(
@@ -1414,7 +1414,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &emit_args,
             &link_args,
             &[],
-            &[("JSC_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())],
+            &[("MIRES_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())],
             16,
         );
 

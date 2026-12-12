@@ -255,12 +255,12 @@ RUST
 rustc "+$channel" --edition=2024 -O --cfg oracle "$oracle_src" -o "$work/oracle"
 "$work/oracle" >"$work/cases.tsv"
 
-mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
 "$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 "$root/target/release/cargo-mires" sysroot \
 	--profile dev \
-	--panic "${JSC_PANIC:-unwind}" \
-	--panic-fmt "${JSC_PANIC_FMT:-full}" \
+	--panic "${MIRES_PANIC:-unwind}" \
+	--panic-fmt "${MIRES_PANIC_FMT:-full}" \
 	--mires-root "$root" >/dev/null
 
 for mode in off on; do

@@ -1989,7 +1989,7 @@ function runCargoMiresDiff({
 
   const env = { ...process.env };
   delete env.CARGO_INCREMENTAL;
-  env.RCGJS_WITNESS_CHECK = env.RCGJS_WITNESS_CHECK ?? "1";
+  env.MIRES_WITNESS_CHECK = env.MIRES_WITNESS_CHECK ?? "1";
   env.OVERRIDE_SEED = env.OVERRIDE_SEED ?? "42";
 
   const started = Date.now();
@@ -2098,7 +2098,7 @@ function main() {
   const runs = [];
   const overallStart = Date.now();
 
-  const witnessEnv = process.env.RCGJS_WITNESS_CHECK ?? "1";
+  const witnessEnv = process.env.MIRES_WITNESS_CHECK ?? "1";
   console.log(
     `==> Mires Differential Oracle (tier=${opts.tier}, suites=${opts.suites.join(",")}, profiles=${opts.profiles.join(",")}, witness=${witnessEnv})`,
   );

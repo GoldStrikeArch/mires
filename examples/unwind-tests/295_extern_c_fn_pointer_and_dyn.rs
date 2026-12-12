@@ -2,7 +2,7 @@
 //! `dyn` method declared `extern "C"`.
 //!
 //! Neither callee is known where the call is compiled, and both ABIs cannot unwind, so under
-//! `-Cpanic=unwind` (`JSC_PANIC=unwind`) both calls lose their cleanup edge. The backend refuses
+//! `-Cpanic=unwind` (`MIRES_PANIC=unwind`) both calls lose their cleanup edge. The backend refuses
 //! each call and names the fix: an `extern "C-unwind"` pointer type, and a method declared
 //! `extern "C-unwind"`. Under the default `-Cpanic=abort` the program compiles, and
 //! `js-cleanup=on` keeps both drops on a host throw. `scripts/unwind-mode-test.sh` runs both.

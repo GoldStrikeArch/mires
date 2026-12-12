@@ -3,7 +3,7 @@
 //
 // Compiles and executes real, 100% unmodified upstream crates.io unit and
 // integration test suites via `cargo mires test --diff` (with optimizer proof
-// witness replay `RCGJS_WITNESS_CHECK=1` enabled by default).
+// witness replay `MIRES_WITNESS_CHECK=1` enabled by default).
 //
 // Zero vendoring: resolves exact pinned crate versions from `oracle/crates/Cargo.lock`
 // in `${CARGO_HOME:-$HOME/.cargo}/registry/src/` (automatically running `cargo fetch`
@@ -61,7 +61,7 @@ function parseArgs(argv) {
   let tier = "fast";
   let only = null;
   let profiles = null;
-  let witness = process.env.RCGJS_WITNESS_CHECK ?? "1";
+  let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
   let jobs = Math.max(1, Math.min(4, os.cpus().length));
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = path.join(
@@ -112,7 +112,7 @@ Options:
   --only <c1,c2,...>         Run only specific crate names from manifest.json
   --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")}
                              (default: dev for fast, dev,release-size,release-speed for full)
-  --witness <0|1>            Set RCGJS_WITNESS_CHECK (default: 1)
+  --witness <0|1>            Set MIRES_WITNESS_CHECK (default: 1)
   --jobs <N>                 Max concurrent crate workers per profile (default: ${jobs})
   --out-dir <path>           Output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
@@ -562,7 +562,7 @@ function runCrateProfile({
 
     const env = { ...process.env };
     delete env.CARGO_INCREMENTAL;
-    env.RCGJS_WITNESS_CHECK = witness;
+    env.MIRES_WITNESS_CHECK = witness;
     env.CARGO_NET_OFFLINE = "true";
 
     const started = Date.now();

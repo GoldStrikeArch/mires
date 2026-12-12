@@ -487,11 +487,11 @@ pub(super) fn is_repr_unlocking_sole_leaf(callee_func: &Func, table: &TypeTable)
 
 pub(super) type Measurement = (u64, BTreeSet<JsName>);
 
-/// Cached `RCGJS_O_DEBUG_FUNC` filter, read once per process.
+/// Cached `MIRES_O_DEBUG_FUNC` filter, read once per process.
 pub(super) fn debug_func_filter() -> Option<&'static str> {
     static FILTER: OnceLock<Option<String>> = OnceLock::new();
     FILTER
-        .get_or_init(|| std::env::var("RCGJS_O_DEBUG_FUNC").ok())
+        .get_or_init(|| std::env::var("MIRES_O_DEBUG_FUNC").ok())
         .as_deref()
 }
 

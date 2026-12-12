@@ -31,14 +31,14 @@
 #
 # The options are $JS_EXTRA_ARGS plus `js-modules=esm` and the chunk pairs; neither of those is an
 # emit-affecting option, so the split builds link against the sysroot the unsplit suite uses, and
-# JSC_RUST_OPT_LEVEL / JSC_RUST_MIR_INLINE select it exactly as they do for scripts/test.sh.
+# MIRES_RUST_OPT_LEVEL / MIRES_RUST_MIR_INLINE select it exactly as they do for scripts/test.sh.
 
 set -uo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-jsc_panic_mode=${JSC_PANIC:-unwind}
-jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+jsc_panic_mode=${MIRES_PANIC:-unwind}
+jsc_panic_fmt=${MIRES_PANIC_FMT:-full}
 
 core_dir="$root/examples/core-tests"
 build_dir="$root/build/chunks"

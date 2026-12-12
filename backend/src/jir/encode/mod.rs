@@ -59,7 +59,7 @@ struct FinishedEncoded<'tcx> {
 /// Whether the debug-only self checks (postcard round trip of every body) run.
 fn self_check() -> bool {
     cfg!(debug_assertions)
-        || std::env::var_os("JSC_JIR_SELFCHECK").is_some_and(|value| value == "1")
+        || std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1")
 }
 
 fn flush_finished<'tcx>(cgu: &mut CguCx<'tcx>, finished: FinishedEncoded<'tcx>) -> EncodedJir {

@@ -5,7 +5,7 @@
 //! has more than one entry, and the structurizer expresses it as a nested dispatch,
 //! `for (;;) { switch ($s0) { case ...: } break; }`, whose cases fall through into each other.
 //! The backend prints a `default: throw new Error("rustc_codegen_js: bad block " + $s0)` guard
-//! after the last case. Under `JSC_RUST_OPT_LEVEL=z` that last case is the epilogue building
+//! after the last case. Under `MIRES_RUST_OPT_LEVEL=z` that last case is the epilogue building
 //! `Some(Node::Block { .. })`, and it fell off its end into the guard, so every non-empty call
 //! threw `bad block`. It now ends in `break`, onto the `break` after the switch.
 //!
@@ -39,7 +39,11 @@ enum Node {
 
 #[inline(never)]
 fn match_prefix(s: &str) -> Option<usize> {
-    if s.is_empty() { None } else { Some(s.len()) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.len())
+    }
 }
 
 /// The repro of MIRES-017, verbatim from `mires-bugs/MIRES-017-switch-last-case-missing-break`.

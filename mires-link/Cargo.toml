@@ -35,7 +35,7 @@ structurizer = { path = "../structurizer" }
 mires-interp = { path = "../mires-interp" }
 serde_json.workspace = true
 sha2.workspace = true
-# The JavaScript the tests check runs in reused node workers (RCGJS_TEST_NODE=spawn: one node each).
+# The JavaScript the tests check runs in reused node workers (MIRES_TEST_NODE=spawn: one node each).
 test-node = { path = "../test-node" }
 
 [lints]

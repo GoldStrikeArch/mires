@@ -3,7 +3,7 @@
 //
 // Verifies the entire Mires JS/TS boundary contract end-to-end across:
 //   - Native Rust oracle (`oracle/js-ffi/native-oracle`)
-//   - Mires optimization profiles: `dev`, `release-size`, `release-speed` (RCGJS_WITNESS_CHECK=1)
+//   - Mires optimization profiles: `dev`, `release-size`, `release-speed` (MIRES_WITNESS_CHECK=1)
 //   - JavaScript engines: Node (V8), Bun (JavaScriptCore), Deno (V8)
 //   - Strict TypeScript `.d.mts` verification (positive + `@ts-expect-error` negative tests)
 //
@@ -98,7 +98,7 @@ Options:
   --engines <auto|e1,e2,...> Engines: auto (default) or subset of ${VALID_ENGINES.join(",")}
   --require-engines <csv>    Fail if any listed engine is not installed
   --require-tsc              Fail if TypeScript compiler (tsc) is not found
-  --witness <0|1>            RCGJS_WITNESS_CHECK value (default: 1)
+  --witness <0|1>            MIRES_WITNESS_CHECK value (default: 1)
   --out-dir <path>           Receipt & scorecard output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
   -v, --verbose              Stream verbose build and harness output
@@ -339,7 +339,7 @@ function buildMiresCrate({ cargoMires, pkg, profile, outDir, extraArgs, witness,
   ];
   const env = { ...process.env };
   delete env.CARGO_INCREMENTAL;
-  env.RCGJS_WITNESS_CHECK = witness;
+  env.MIRES_WITNESS_CHECK = witness;
 
   const started = Date.now();
   const res = spawnSync(cargoMires, args, {
@@ -552,7 +552,7 @@ function renderScorecard(receipt) {
   lines.push("# Mires JS ↔ Rust FFI & Multi-Engine Differential Scorecard");
   lines.push("");
   lines.push(
-    `- **Tier**: \`${receipt.tier}\` | **Witness**: \`RCGJS_WITNESS_CHECK=${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Commit**: \`${receipt.gitSha}\``,
+    `- **Tier**: \`${receipt.tier}\` | **Witness**: \`MIRES_WITNESS_CHECK=${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Commit**: \`${receipt.gitSha}\``,
   );
   lines.push(
     `- **Engines**: ${receipt.engines.active.map((e) => `\`${e.name}\` (${e.version})`).join(", ")}${

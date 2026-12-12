@@ -1099,7 +1099,7 @@ fn check_backtick_paths(
         "docs/",
         "examples/",
     ];
-    const JSC_LINK_SRC_PREFIXES: &[&str] = &["analysis/", "link/", "lower/", "opt/", "plan/"];
+    const MIRES_LINK_SRC_PREFIXES: &[&str] = &["analysis/", "link/", "lower/", "opt/", "plan/"];
 
     for span in line.split('`').skip(1).step_by(2) {
         let token = span.trim();
@@ -1113,7 +1113,7 @@ fn check_backtick_paths(
         let base_root = if REPO_PREFIXES.iter().any(|p| token.starts_with(p)) {
             Some(repo_root.to_path_buf())
         } else if allow_mires_link_relative
-            && JSC_LINK_SRC_PREFIXES.iter().any(|p| token.starts_with(p))
+            && MIRES_LINK_SRC_PREFIXES.iter().any(|p| token.starts_with(p))
         {
             Some(repo_root.join("mires-link/src"))
         } else {

@@ -88,7 +88,7 @@ use isolation::{
 
 pub(super) fn debug_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("RCGJS_HEAP_DEBUG").is_some())
+    *FLAG.get_or_init(|| std::env::var_os("MIRES_HEAP_DEBUG").is_some())
 }
 
 /// Shallow, lifetime-independent structural key for elements of non-ADT indirect aggregates

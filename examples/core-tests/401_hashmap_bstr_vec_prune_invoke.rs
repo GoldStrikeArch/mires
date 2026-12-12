@@ -1,6 +1,6 @@
 //! `mires::collections::HashMap` + `&str` (`js-str=bytes` & utf16) + `Vec<u32>` inside a
 //! function holding a live `Drop` guard must prune ALL unnecessary `try/catch` blocks under
-//! `RCGJS_WITNESS_CHECK=1` and preserve exact runtime semantics.
+//! `MIRES_WITNESS_CHECK=1` and preserve exact runtime semantics.
 
 #![no_std]
 #![no_main]

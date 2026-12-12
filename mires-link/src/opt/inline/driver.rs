@@ -32,7 +32,7 @@ use super::{
 };
 
 /// Stack size for DAG worker threads (8 MiB, matching `crate::par` and typical main-thread limits
-/// so multi-threaded inlining never has less stack headroom than `RCGJS_THREADS=1`).
+/// so multi-threaded inlining never has less stack headroom than `MIRES_THREADS=1`).
 const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Program budget threshold below which bounded topological wave commits are used instead of
@@ -40,7 +40,7 @@ const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 const SIZE_WAVE_BUDGET_THRESHOLD: u64 = 8_192;
 
 /// Fixed deterministic chunk size for large topological levels in wave-commit mode (independent of
-/// worker thread count so `RCGJS_THREADS=1` and `RCGJS_THREADS=N` produce bit-for-bit identical IR).
+/// worker thread count so `MIRES_THREADS=1` and `MIRES_THREADS=N` produce bit-for-bit identical IR).
 const SIZE_WAVE_CHUNK: usize = 256;
 
 /// Per-caller overlay holding only modified hard-dependency callees visible to one DAG worker.

@@ -1,5 +1,5 @@
 //! Unified typed pass-control configuration (`PassConfig`) consolidating `Opts` pass flags,
-//! `RCGJS_JIR_PASSES` (`JirPassMask`), and `JSC_DISABLE_PASSES` (`PassGroupMask`).
+//! `MIRES_JIR_PASSES` (`JirPassMask`), and `MIRES_DISABLE_PASSES` (`PassGroupMask`).
 //!
 //! Every optimizer, representation planner, ABI planner, and JS-AST pass queries [`PassConfig`]
 //! instead of reading scattered environment variables or conflated Gen-1 pass flags directly.
@@ -11,7 +11,7 @@ use mires_object::jir::hash::Hasher128;
 
 use crate::opts::{OptimizerPass, OptimizerPassMask, Opts};
 
-/// Canonical JIR optimizer pass identifier unifying `RCGJS_JIR_PASSES` selection, interprocedural
+/// Canonical JIR optimizer pass identifier unifying `MIRES_JIR_PASSES` selection, interprocedural
 /// Phase O toggles, and step verification diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -30,7 +30,7 @@ pub enum JirPass {
 }
 
 impl JirPass {
-    /// Passes selectable by `RCGJS_JIR_PASSES`.
+    /// Passes selectable by `MIRES_JIR_PASSES`.
     pub const ENV_SELECTABLE: [Self; 8] = [
         Self::Constprop,
         Self::Pea,
@@ -77,7 +77,7 @@ impl JirPass {
     }
 }
 
-/// Bitset of [`JirPass`] toggles parsed once from `RCGJS_JIR_PASSES`.
+/// Bitset of [`JirPass`] toggles parsed once from `MIRES_JIR_PASSES`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JirPassMask(u16);
 
@@ -110,10 +110,10 @@ impl JirPassMask {
         Self(bits)
     }
 
-    /// Reads `RCGJS_JIR_PASSES` once per process.
+    /// Reads `MIRES_JIR_PASSES` once per process.
     pub fn from_env() -> Self {
         static MASK: OnceLock<JirPassMask> = OnceLock::new();
-        *MASK.get_or_init(|| match std::env::var("RCGJS_JIR_PASSES") {
+        *MASK.get_or_init(|| match std::env::var("MIRES_JIR_PASSES") {
             Err(_) => Self::ALL,
             Ok(names) => Self::parse(&names),
         })
@@ -126,7 +126,7 @@ impl JirPassMask {
 }
 
 /// The eleven link-time JS-AST / representation optimization groups toggleable via
-/// `JSC_DISABLE_PASSES` (comma/whitespace-separated).
+/// `MIRES_DISABLE_PASSES` (comma/whitespace-separated).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum PassGroup {
@@ -170,7 +170,7 @@ impl PassGroup {
         1u16 << (self as u8)
     }
 
-    /// Canonical snake_case identifier accepted by `JSC_DISABLE_PASSES`.
+    /// Canonical snake_case identifier accepted by `MIRES_DISABLE_PASSES`.
     #[cfg_attr(
         not(test),
         expect(
@@ -195,7 +195,7 @@ impl PassGroup {
         }
     }
 
-    /// Parses one raw or normalized `JSC_DISABLE_PASSES` token (case-insensitive, `-` or `_`).
+    /// Parses one raw or normalized `MIRES_DISABLE_PASSES` token (case-insensitive, `-` or `_`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
@@ -215,7 +215,7 @@ impl PassGroup {
         })
     }
 
-    /// Parses a comma/whitespace-separated `JSC_DISABLE_PASSES` string into typed [`PassGroup`]s.
+    /// Parses a comma/whitespace-separated `MIRES_DISABLE_PASSES` string into typed [`PassGroup`]s.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "set helper exercised by PassGroup parser tests")
@@ -228,7 +228,7 @@ impl PassGroup {
     }
 }
 
-/// Bitset of disabled [`PassGroup`]s parsed once from `JSC_DISABLE_PASSES`.
+/// Bitset of disabled [`PassGroup`]s parsed once from `MIRES_DISABLE_PASSES`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PassGroupMask(u16);
 
@@ -251,10 +251,10 @@ impl PassGroupMask {
         Self(bits)
     }
 
-    /// Reads `JSC_DISABLE_PASSES` once per process.
+    /// Reads `MIRES_DISABLE_PASSES` once per process.
     pub fn disabled_from_env() -> Self {
         static DISABLED: OnceLock<PassGroupMask> = OnceLock::new();
-        *DISABLED.get_or_init(|| match std::env::var("JSC_DISABLE_PASSES") {
+        *DISABLED.get_or_init(|| match std::env::var("MIRES_DISABLE_PASSES") {
             Ok(raw) => Self::parse(&raw),
             Err(_) => Self::EMPTY,
         })
@@ -267,7 +267,7 @@ impl PassGroupMask {
 }
 
 /// Unified typed pass configuration for one link, combining [`Opts`] flags with process-level
-/// `RCGJS_JIR_PASSES` and `JSC_DISABLE_PASSES` masks.
+/// `MIRES_JIR_PASSES` and `MIRES_DISABLE_PASSES` masks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PassConfig {
     optimized: bool,
@@ -319,14 +319,14 @@ impl PassConfig {
         self.optimized && self.optimizer_passes.contains(pass)
     }
 
-    /// Whether `pass` is selected in the JIR pass mask (`RCGJS_JIR_PASSES`).
+    /// Whether `pass` is selected in the JIR pass mask (`MIRES_JIR_PASSES`).
     #[inline]
     #[must_use]
     pub const fn jir_pass(self, pass: JirPass) -> bool {
         self.jir_passes.contains(pass)
     }
 
-    /// Whether `group` is enabled (not disabled via `JSC_DISABLE_PASSES`).
+    /// Whether `group` is enabled (not disabled via `MIRES_DISABLE_PASSES`).
     #[inline]
     #[must_use]
     pub const fn group_enabled(self, group: PassGroup) -> bool {

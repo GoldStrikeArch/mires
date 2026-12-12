@@ -1,7 +1,7 @@
 //! The JIR-R optimizer: the SSA passes `js-opt=on` runs before JavaScript emission.
 //!
-//! All pass-control surfaces (`js-opt-passes`, `js-jir-flat-abi`, `RCGJS_JIR_PASSES`, and
-//! `JSC_DISABLE_PASSES`) converge in [`pass_config::PassConfig`].
+//! All pass-control surfaces (`js-opt-passes`, `js-jir-flat-abi`, `MIRES_JIR_PASSES`, and
+//! `MIRES_DISABLE_PASSES`) converge in [`pass_config::PassConfig`].
 //!
 //! * `sroa` ⇒ [`partial_escape`], partial escape analysis and scalar replacement (including
 //!   copy-of-literal and literal-into-`bytes_to_int` folding).

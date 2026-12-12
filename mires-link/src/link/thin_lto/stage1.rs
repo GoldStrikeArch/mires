@@ -620,7 +620,7 @@ fn solve_stage1_full_with_mode(
         allocator_provider,
     );
     if !exact_strprov_ran
-        && std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0")
+        && std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0")
     {
         eprintln!(
             "[str-prov] result: fat_str={} string_prov={} triggers=0/0",
@@ -777,7 +777,7 @@ fn solve_stage1_full_with_mode(
             globals.heap = heap_res.analysis.plan;
             globals.plain_box_only = heap_res.analysis.plain_box_only;
             globals.has_int_to_ptr = heap_res.analysis.has_int_to_ptr;
-            if std::env::var_os("RCGJS_HEAP_DEBUG").is_some() {
+            if std::env::var_os("MIRES_HEAP_DEBUG").is_some() {
                 eprintln!(
                     "[thin-lto.heap] hits={heap_hit_count} misses={heap_miss_count} iso={heap_iso_override:?} mode={:?} nvec={} nstr={} boxed_defs={} packed_arr={} plain_box_only={} int_to_ptr={}",
                     globals.heap.typed_heap_mode(),
@@ -1826,7 +1826,7 @@ fn scan_summaries_dense(
     has_missing_table_item: bool,
 ) -> SummaryScan {
     let str_prov_debug =
-        std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+        std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
     if str_prov_debug {
         eprintln!(
             "[thin-str-prov] stage1 core_and_alloc_ids={core_and_alloc_ids:?} reachable={}",

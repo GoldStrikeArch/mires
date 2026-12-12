@@ -93,7 +93,7 @@ pub fn run(manifest: &Manifest) -> u32 {
 fn should_skip_cli_exit_cleanup(dcx: &Sink) -> bool {
     dcx.errors() == 0
         && crate::daemon::active_caches().is_none()
-        && std::env::var_os("JSC_LINK_ONESHOT_EXIT").is_some_and(|v| v == "1")
+        && std::env::var_os("MIRES_LINK_ONESHOT_EXIT").is_some_and(|v| v == "1")
 }
 
 /// Runs one link step with an optional resolved test harness `main` symbol.
@@ -1072,7 +1072,7 @@ impl<'a> DecodedProgram<'a> {
             if lane_run.witnesses_failed() > 0 {
                 dcx.err(format!(
                     "witness verification failed: {} witness failure(s) out of {} recorded \
-                     (--assert-zero-witness-failures / RCGJS_WITNESS_STRICT=1)",
+                     (--assert-zero-witness-failures / MIRES_WITNESS_STRICT=1)",
                     lane_run.witnesses_failed(),
                     lane_run.witnesses_recorded(),
                 ));
@@ -2012,13 +2012,13 @@ fn resolve(
     )
 }
 
-/// Whether partitioned ThinLTO linking is active for `opts`, honoring `RCGJS_THIN_LTO=on|off`
+/// Whether partitioned ThinLTO linking is active for `opts`, honoring `MIRES_THIN_LTO=on|off`
 /// for opt-in/opt-out testing without rebuilding sysroots.
 pub(crate) fn thin_lto_enabled(opts: &Opts) -> bool {
     if !opts.is_optimized() {
         return false;
     }
-    if let Ok(raw) = std::env::var("RCGJS_THIN_LTO") {
+    if let Ok(raw) = std::env::var("MIRES_THIN_LTO") {
         match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "true" => return true,
             "0" | "off" | "false" => return false,
@@ -2147,7 +2147,7 @@ struct DecodedWaveEntry {
 /// Each verified body can reveal items absent from its baseline declaration, including cleanup
 /// glue. Those items and their baseline support graphs are prepared before lowering. Final
 /// emitted references decide which prepared items survive. Unrelated bodies remain lazy.
-/// An invalid body is a rebuild error, never a silent fallback. `JSC_JIR_SELFCHECK=1` reports
+/// An invalid body is a rebuild error, never a silent fallback. `MIRES_JIR_SELFCHECK=1` reports
 /// the number of prepared items and decoded bodies.
 fn decode_reachable_bodies(
     dcx: &Sink,
@@ -2256,7 +2256,7 @@ fn decode_reachable_bodies(
             "an unreachable body was decoded"
         );
     }
-    if std::env::var_os("JSC_JIR_SELFCHECK").is_some_and(|value| value == "1") {
+    if std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1") {
         eprintln!(
             "rcgjs jir selfcheck: reachable items {}, with JIR body {with_body}, decoded {decoded}",
             reachable.len()

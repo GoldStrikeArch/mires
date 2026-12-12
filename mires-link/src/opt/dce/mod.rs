@@ -53,13 +53,13 @@ const ROUNDS: usize = 4;
 /// Rules 1 and 3 — the constant folds, the settled asserts, and unreachable-block removal — run
 /// unconditionally: they are the lane's reference-parity floor with the producer-baked baseline
 /// text, which folded the same comparisons before its references were taken; a lane item that
-/// kept them would reference panics the program no longer prepares. `RCGJS_JIR_PASSES` maps
+/// kept them would reference panics the program no longer prepares. `MIRES_JIR_PASSES` maps
 /// `dce` to the deletions and the threading, and `constprop` to rule 5's constant-value merge.
 #[derive(Clone, Copy, Default)]
 pub struct Options<'a> {
-    /// Disables rule 5's constant-value merge (leaving `constprop` out of `RCGJS_JIR_PASSES`).
+    /// Disables rule 5's constant-value merge (leaving `constprop` out of `MIRES_JIR_PASSES`).
     pub no_constant_params: bool,
-    /// Disables the threading and the deletions (leaving `dce` out of `RCGJS_JIR_PASSES`).
+    /// Disables the threading and the deletions (leaving `dce` out of `MIRES_JIR_PASSES`).
     pub no_deletions: bool,
     /// Whether an unused-result `Call` may be deleted: the oracle says its callee never writes
     /// or observes anything (`Const`/`Read` purity from the effects summaries). `None` deletes

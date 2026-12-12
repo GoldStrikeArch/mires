@@ -29,8 +29,8 @@ if ! find build/corpus -type f -name '*.o' -print -quit 2>/dev/null | grep -q .;
 			"build/corpus/$fixture.js" >/dev/null
 	done
 fi
-export RCGJS_SSA_FIXTURES_REQUIRED=1
-export RCGJS_WITNESS_CHECK=1
+export MIRES_SSA_FIXTURES_REQUIRED=1
+export MIRES_WITNESS_CHECK=1
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings

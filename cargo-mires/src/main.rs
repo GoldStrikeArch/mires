@@ -27,7 +27,7 @@ use cli::Command;
 
 fn main() -> ExitCode {
     // Dual/triple role binary:
-    // 1. Link wrapper (`JSC_LINK_BIN`) for `cargo mires test` binaries to root & export `main()`.
+    // 1. Link wrapper (`MIRES_LINK_BIN`) for `cargo mires test` binaries to root & export `main()`.
     if env::var_os(wrapper::ENV_LINK_WRAPPER).as_deref() == Some(std::ffi::OsStr::new("1")) {
         return wrapper::run_link_wrapper();
     }

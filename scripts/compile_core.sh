@@ -27,7 +27,7 @@
 #   * `--remap-path-prefix` makes the `#[track_caller]` locations `core` builds —
 #     which a `#[panic_handler]` can print — repository relative, so a test's
 #     expected output does not depend on where the checkout lives;
-#   * `JSC_REMAP_ROOT`, when set, gives an additional source tree stable relative
+#   * `MIRES_REMAP_ROOT`, when set, gives an additional source tree stable relative
 #     paths. Package builders use it for sources outside this compiler checkout.
 #
 # Everything reachable from a `#[no_mangle]` item in this crate is emitted;
@@ -35,7 +35,7 @@
 #
 # $JS_EXTRA_ARGS is passed on to the backend as `-Cllvm-args`.
 #
-# $JSC_RUST_MIR_INLINE=on adds `-Zinline-mir` to this crate. The sysroot is
+# $MIRES_RUST_MIR_INLINE=on adds `-Zinline-mir` to this crate. The sysroot is
 # always built with it, so this only adds the app-crate half: a `core` body
 # small enough for rustc's cost model lands inside the caller instead of behind
 # a call, which is what lets the backend's own passes see one body. It does not
@@ -44,8 +44,8 @@
 # in every optimizer mode, so it is a build setting rather than an optimizer
 # pass.
 #
-# $JSC_PANIC=unwind (the default) compiles for targets/mires32-unwind.json with
-# `-Cpanic=unwind`; $JSC_PANIC=abort selects wasm32-unknown-unknown with
+# $MIRES_PANIC=unwind (the default) compiles for targets/mires32-unwind.json with
+# `-Cpanic=unwind`; $MIRES_PANIC=abort selects wasm32-unknown-unknown with
 # `-Cpanic=abort`. Both resolve their matching cached sysroot via `cargo-mires sysroot`.
 
 set -euo pipefail
@@ -142,11 +142,11 @@ fi
 # The consumer half of the compiler. The dylib finds it as its own sibling, which
 # is where scripts/build.sh puts it; exporting the path says so outright, so a
 # stale or relocated build tree fails here with a name rather than inside rustc.
-: "${JSC_LINK_BIN:=$root/target/release/mires-link}"
-export JSC_LINK_BIN
+: "${MIRES_LINK_BIN:=$root/target/release/mires-link}"
+export MIRES_LINK_BIN
 
-if [ ! -f "$JSC_LINK_BIN" ]; then
-	echo "compile_core.sh: linker not built: $JSC_LINK_BIN" >&2
+if [ ! -f "$MIRES_LINK_BIN" ]; then
+	echo "compile_core.sh: linker not built: $MIRES_LINK_BIN" >&2
 	echo "compile_core.sh: run scripts/build.sh first" >&2
 	exit 1
 fi
@@ -158,23 +158,23 @@ if [ ! -f "$cargo_mires" ]; then
 	exit 1
 fi
 
-case "${JSC_RUST_OPT_LEVEL:-}" in
+case "${MIRES_RUST_OPT_LEVEL:-}" in
 "" | 0 | 1 | 2 | 3 | s | z) ;;
 *)
-	echo "compile_core.sh: invalid JSC_RUST_OPT_LEVEL: $JSC_RUST_OPT_LEVEL" >&2
+	echo "compile_core.sh: invalid MIRES_RUST_OPT_LEVEL: $MIRES_RUST_OPT_LEVEL" >&2
 	exit 2
 	;;
 esac
 
-case "${JSC_RUST_MIR_INLINE:-off}" in
+case "${MIRES_RUST_MIR_INLINE:-off}" in
 off | on) ;;
 *)
-	echo "compile_core.sh: invalid JSC_RUST_MIR_INLINE: $JSC_RUST_MIR_INLINE" >&2
+	echo "compile_core.sh: invalid MIRES_RUST_MIR_INLINE: $MIRES_RUST_MIR_INLINE" >&2
 	exit 2
 	;;
 esac
 
-jsc_panic_mode=${JSC_PANIC:-unwind}
+jsc_panic_mode=${MIRES_PANIC:-unwind}
 case "$jsc_panic_mode" in
 unwind)
 	jsc_target_name=mires32-unwind
@@ -189,16 +189,16 @@ abort)
 	jsc_unstable_args=()
 	;;
 *)
-	echo "compile_core.sh: invalid JSC_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
+	echo "compile_core.sh: invalid MIRES_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
 	exit 2
 	;;
 esac
 
-jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+jsc_panic_fmt=${MIRES_PANIC_FMT:-full}
 case "$jsc_panic_fmt" in
 full | minimal) ;;
 *)
-	echo "compile_core.sh: invalid JSC_PANIC_FMT: $jsc_panic_fmt (expected full or minimal)" >&2
+	echo "compile_core.sh: invalid MIRES_PANIC_FMT: $jsc_panic_fmt (expected full or minimal)" >&2
 	exit 2
 	;;
 esac
@@ -239,12 +239,12 @@ if [ -n "${JS_EXTRA_ARGS:-}" ]; then
 fi
 
 rust_opt_args=()
-if [ -n "${JSC_RUST_OPT_LEVEL:-}" ]; then
-	rust_opt_args=(-Copt-level="$JSC_RUST_OPT_LEVEL")
+if [ -n "${MIRES_RUST_OPT_LEVEL:-}" ]; then
+	rust_opt_args=(-Copt-level="$MIRES_RUST_OPT_LEVEL")
 fi
 
 mir_inline_args=()
-if [ "${JSC_RUST_MIR_INLINE:-off}" = on ]; then
+if [ "${MIRES_RUST_MIR_INLINE:-off}" = on ]; then
 	mir_inline_args=(-Zinline-mir)
 fi
 
@@ -254,12 +254,12 @@ if [ -n "$crate_name" ]; then
 fi
 
 remap_args=(--remap-path-prefix "$root/=")
-if [ -n "${JSC_REMAP_ROOT:-}" ]; then
-	if [ ! -d "$JSC_REMAP_ROOT" ]; then
-		echo "compile_core.sh: no such JSC_REMAP_ROOT: $JSC_REMAP_ROOT" >&2
+if [ -n "${MIRES_REMAP_ROOT:-}" ]; then
+	if [ ! -d "$MIRES_REMAP_ROOT" ]; then
+		echo "compile_core.sh: no such MIRES_REMAP_ROOT: $MIRES_REMAP_ROOT" >&2
 		exit 2
 	fi
-	remap_root=$(cd -- "$JSC_REMAP_ROOT" && pwd)
+	remap_root=$(cd -- "$MIRES_REMAP_ROOT" && pwd)
 	remap_args+=(--remap-path-prefix "$remap_root/=")
 fi
 

@@ -57,38 +57,38 @@ const MAX_STRPROV_HINT_ENTRIES: usize = 1024;
 const DYNAMIC_ENV_VARS: &[&str] = &[
     "MIRES_CACHE_DIR",
     "MIRES_CACHE_DISABLE",
-    "JSC_STR_PROVENANCE",
-    "JSC_FAT_STR_REGION",
-    "JSC_JIR_SELFCHECK",
-    "JSC_JIR_ABI_FAULT",
-    "RCGJS_SUMMARY_REPORT",
-    "RCGJS_TYPEID_DEBUG",
-    "RCGJS_STR_PROV_DEBUG",
-    "RCGJS_O_DEBUG_FUNC",
+    "MIRES_STR_PROVENANCE",
+    "MIRES_FAT_STR_REGION",
+    "MIRES_JIR_SELFCHECK",
+    "MIRES_JIR_ABI_FAULT",
+    "MIRES_SUMMARY_REPORT",
+    "MIRES_TYPEID_DEBUG",
+    "MIRES_STR_PROV_DEBUG",
+    "MIRES_O_DEBUG_FUNC",
 ];
 
 /// Process-sticky env vars cached in `OnceLock` inside `mires-link`.
 /// Any mismatch between the client's values and the daemon's startup environment fails closed with
 /// [`DaemonResponse::FallbackRequired`] so the client runs locally with exact semantics.
 const STICKY_ENV_VARS: &[&str] = &[
-    "RCGJS_COST_PROFILE",
-    "RCGJS_THREADS",
-    "RCGJS_WITNESS_CHECK",
-    "RCGJS_WITNESS_FAULT",
-    "RCGJS_JIR_PASSES",
-    "JSC_DISABLE_PASSES",
-    "RCGJS_OPT_DEBUG_FUNC",
-    "RCGJS_REPR_DEBUG_SOLVE",
-    "RCGJS_REPR_DEBUG",
-    "RCGJS_HEAP_DEBUG",
-    "RCGJS_BV_DEBUG",
-    "RCGJS_POD_FLAT_DEBUG",
-    "RCGJS_SOA_DEBUG",
+    "MIRES_COST_PROFILE",
+    "MIRES_THREADS",
+    "MIRES_WITNESS_CHECK",
+    "MIRES_WITNESS_FAULT",
+    "MIRES_JIR_PASSES",
+    "MIRES_DISABLE_PASSES",
+    "MIRES_OPT_DEBUG_FUNC",
+    "MIRES_REPR_DEBUG_SOLVE",
+    "MIRES_REPR_DEBUG",
+    "MIRES_HEAP_DEBUG",
+    "MIRES_BV_DEBUG",
+    "MIRES_POD_FLAT_DEBUG",
+    "MIRES_SOA_DEBUG",
 ];
 
 /// Strict-witness env vars overridable per link via [`crate::StrictZeroFailuresGuard`].
 const STRICT_WITNESS_ENV_VARS: &[&str] =
-    &["RCGJS_WITNESS_STRICT", "RCGJS_ASSERT_ZERO_WITNESS_FAILURES"];
+    &["MIRES_WITNESS_STRICT", "MIRES_ASSERT_ZERO_WITNESS_FAILURES"];
 
 // -------------------------------------------------------------------------------------------
 // Protocol types & wire encoding (pure postcard tuples, zero direct `serde` dependency)
@@ -1400,8 +1400,8 @@ impl DaemonProcessor {
 
         let effective_strict = assert_zero_witness_failures.or_else(|| {
             let val = env
-                .get("RCGJS_WITNESS_STRICT")
-                .or_else(|| env.get("RCGJS_ASSERT_ZERO_WITNESS_FAILURES"));
+                .get("MIRES_WITNESS_STRICT")
+                .or_else(|| env.get("MIRES_ASSERT_ZERO_WITNESS_FAILURES"));
             Some(val.is_some_and(|raw| parse_env_truthy(raw)))
         });
 
@@ -1817,7 +1817,7 @@ mod tests {
 
         let mut env = BTreeMap::new();
         env.insert("MIRES_CACHE_DIR".to_owned(), "/tmp/cache".to_owned());
-        env.insert("RCGJS_THREADS".to_owned(), "4".to_owned());
+        env.insert("MIRES_THREADS".to_owned(), "4".to_owned());
         let requests = [
             DaemonRequest::Ping,
             DaemonRequest::Shutdown,
@@ -2290,7 +2290,7 @@ mod tests {
         // 5. Sticky env mismatch triggers FallbackRequired cleanly.
         let mut mismatched_env = collect_forwarded_env();
         mismatched_env.insert(
-            "RCGJS_JIR_PASSES".to_owned(),
+            "MIRES_JIR_PASSES".to_owned(),
             "__daemon_test_mismatch__".to_owned(),
         );
         let resp = transport::send_link_request(

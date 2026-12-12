@@ -22,7 +22,7 @@
 #                                         (legacy alias: release-balanced -> release-speed)
 #   --engine <node|bun|deno>       JS engine for executing Mires bundles (default: node)
 #   --timeout <secs>               Per-execution timeout in seconds (default: 30, 0 disables)
-#   --rust-opt-level <0|1|2|3|s|z> Pass JSC_RUST_OPT_LEVEL to compile_core.sh
+#   --rust-opt-level <0|1|2|3|s|z> Pass MIRES_RUST_OPT_LEVEL to compile_core.sh
 #   -j, --jobs <N>                 Run up to N fixture workers in parallel (default: 1)
 #   --skip-build                   Reuse existing target/release compiler binaries
 #   --keep                         Keep compiled .js/.wasm artifacts even for passing fixtures
@@ -35,8 +35,8 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
 
 # Always replay optimizer proof witnesses during metamorphic checks.
-: "${RCGJS_WITNESS_CHECK:=1}"
-export RCGJS_WITNESS_CHECK
+: "${MIRES_WITNESS_CHECK:=1}"
+export MIRES_WITNESS_CHECK
 MIRES_RUN_TIMEOUT=${MIRES_RUN_TIMEOUT:-30}
 MIRES_JS_ENGINE=${MIRES_JS_ENGINE:-node}
 
@@ -157,7 +157,7 @@ LLVM_WASM32_RUNTIME_GUARD_SKIP=(
 	guard_zeroed_retype
 )
 
-# Explicit, documented skip list for genuine pre-existing `JSC_RUST_MIR_INLINE=on`
+# Explicit, documented skip list for genuine pre-existing `MIRES_RUST_MIR_INLINE=on`
 # failures, kept empty unless verified and documented with exact failure reasons.
 KNOWN_MIR_INLINE_SKIP=()
 
@@ -489,8 +489,8 @@ run_fixture_worker() {
 		fi
 
 		if [ -f "$expect_fail" ]; then
-			if JS_EXTRA_ARGS="$extra_args js-shim-module=./shim.mjs" JSC_RUST_MIR_INLINE="$mir_inline" \
-				JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
+			if JS_EXTRA_ARGS="$extra_args js-shim-module=./shim.mjs" MIRES_RUST_MIR_INLINE="$mir_inline" \
+				MIRES_RUST_OPT_LEVEL="${MIRES_RUST_OPT_LEVEL:-}" \
 				"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.mjs" \
 				${extern_args[@]+"${extern_args[@]}"} \
 				>"$prof_dir/compile.log" 2>&1; then
@@ -521,8 +521,8 @@ run_fixture_worker() {
 			continue
 		fi
 
-		if ! JS_EXTRA_ARGS="$extra_args js-shim-module=./shim.mjs" JSC_RUST_MIR_INLINE="$mir_inline" \
-			JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
+		if ! JS_EXTRA_ARGS="$extra_args js-shim-module=./shim.mjs" MIRES_RUST_MIR_INLINE="$mir_inline" \
+			MIRES_RUST_OPT_LEVEL="${MIRES_RUST_OPT_LEVEL:-}" \
 			"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.mjs" \
 			${extern_args[@]+"${extern_args[@]}"} \
 			>"$prof_dir/compile.log" 2>&1; then
@@ -685,7 +685,7 @@ while [ "$#" -gt 0 ]; do
 			echo "metamorphic-test.sh: --rust-opt-level requires a value (0|1|2|3|s|z)" >&2
 			exit 2
 		fi
-		JSC_RUST_OPT_LEVEL=$2
+		MIRES_RUST_OPT_LEVEL=$2
 		shift 2
 		;;
 	-j | --jobs)
@@ -729,14 +729,14 @@ if ! [ "$jobs" -ge 1 ] 2>/dev/null; then
 	exit 2
 fi
 
-case "${JSC_RUST_OPT_LEVEL:-}" in
+case "${MIRES_RUST_OPT_LEVEL:-}" in
 "" | 0 | 1 | 2 | 3 | s | z) ;;
 *)
-	echo "metamorphic-test.sh: invalid JSC_RUST_OPT_LEVEL / --rust-opt-level: ${JSC_RUST_OPT_LEVEL}" >&2
+	echo "metamorphic-test.sh: invalid MIRES_RUST_OPT_LEVEL / --rust-opt-level: ${MIRES_RUST_OPT_LEVEL}" >&2
 	exit 2
 	;;
 esac
-export JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}"
+export MIRES_RUST_OPT_LEVEL="${MIRES_RUST_OPT_LEVEL:-}"
 
 if ! [ "$MIRES_RUN_TIMEOUT" -ge 0 ] 2>/dev/null; then
 	echo "metamorphic-test.sh: --timeout / MIRES_RUN_TIMEOUT must be a non-negative integer, got: $MIRES_RUN_TIMEOUT" >&2
@@ -829,15 +829,15 @@ fi
 # Setup: lock, compiler build, sequential sysroots, mires-js rlibs, wasm target
 # ---------------------------------------------------------------------------
 
-jsc_panic_mode=${JSC_PANIC:-unwind}
+jsc_panic_mode=${MIRES_PANIC:-unwind}
 case "$jsc_panic_mode" in
 unwind | abort) ;;
 *)
-	echo "metamorphic-test.sh: invalid JSC_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
+	echo "metamorphic-test.sh: invalid MIRES_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
 	exit 2
 	;;
 esac
-jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+jsc_panic_fmt=${MIRES_PANIC_FMT:-full}
 
 work_dir="$root/build/metamorphic"
 rm -rf "$work_dir"
@@ -924,7 +924,7 @@ fi
 # Pre-build the shared ESM runtime shim, keyed sysroot, and mires rlib once
 # before spawning parallel fixture workers.
 if [ "$has_mires_profile" -eq 1 ]; then
-	mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+	mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
 	if ! "$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_dir/shim.mjs"; then
 		echo "metamorphic-test.sh: failed emitting ES module runtime shim" >&2
 		exit 1
@@ -960,7 +960,7 @@ if [ "$has_mires_profile" -eq 1 ]; then
 	fi
 fi
 
-echo "==> metamorphic oracle: ${#fixtures[@]} fixture(s), profiles=[$normalized_profiles_csv], engine=$MIRES_JS_ENGINE, timeout=${MIRES_RUN_TIMEOUT}s, rust_opt=${JSC_RUST_OPT_LEVEL:-default}, jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK"
+echo "==> metamorphic oracle: ${#fixtures[@]} fixture(s), profiles=[$normalized_profiles_csv], engine=$MIRES_JS_ENGINE, timeout=${MIRES_RUN_TIMEOUT}s, rust_opt=${MIRES_RUST_OPT_LEVEL:-default}, jobs=$jobs, panic=$jsc_panic_mode, witness=$MIRES_WITNESS_CHECK"
 
 # ---------------------------------------------------------------------------
 # Execute fixtures (sequential or parallel via xargs -P)

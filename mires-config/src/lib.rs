@@ -313,7 +313,7 @@ impl PanicMode {
         }
     }
 
-    /// Value to set on `JSC_PANIC` for child processes (`None` removes an inherited variable).
+    /// Value to set on `MIRES_PANIC` for child processes (`None` removes an inherited variable).
     #[must_use]
     pub const fn env_value(self) -> Option<&'static str> {
         match self {
@@ -332,7 +332,7 @@ impl PanicMode {
         }
     }
 
-    /// Parse an optional `JSC_PANIC` environment variable value (`None` or `""` defaults to
+    /// Parse an optional `MIRES_PANIC` environment variable value (`None` or `""` defaults to
     /// [`PanicMode::Unwind`]).
     #[must_use]
     pub fn parse_env(value: Option<&str>) -> Option<Self> {
@@ -1272,7 +1272,7 @@ mod tests {
         ] {
             assert!(should_scrub_env_key(var), "expected `{var}` to be scrubbed");
         }
-        for var in ["PATH", "HOME", "MIRES_ROOT", "MIRES_HOME", "JSC_PANIC"] {
+        for var in ["PATH", "HOME", "MIRES_ROOT", "MIRES_HOME", "MIRES_PANIC"] {
             assert!(
                 !should_scrub_env_key(var),
                 "expected `{var}` NOT to be scrubbed"

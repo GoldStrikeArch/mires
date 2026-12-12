@@ -108,7 +108,7 @@ fn func_sig_may_carry_str(af: &ActiveFunc<'_>) -> bool {
 }
 
 fn region_disabled_by_env() -> bool {
-    std::env::var("JSC_FAT_STR_REGION").ok().is_some_and(|v| {
+    std::env::var("MIRES_FAT_STR_REGION").ok().is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "off" | "false"
@@ -277,7 +277,7 @@ fn any_const_or_static_str_in_demands(
 /// Computes a sound region-scoped `fat_str` partition over the post-Phase-O reachable call graph.
 ///
 /// Fails closed (`FatStrRegion::default()`, `enabled = false`) whenever:
-/// - `JSC_STR_PROVENANCE=fat` or `JSC_FAT_STR_REGION=off` is set;
+/// - `MIRES_STR_PROVENANCE=fat` or `MIRES_FAT_STR_REGION=off` is set;
 /// - any exported or root item is pulled into `R`;
 /// - any non-entry function in `R_up` is address-taken or lacks callers;
 /// - any `&str`-carrying non-vtable function pointer or `static` is shared across `R` and `!R`;

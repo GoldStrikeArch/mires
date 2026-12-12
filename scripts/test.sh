@@ -32,7 +32,7 @@
 #                   A clean exit is a failure.
 #   NN.unwind_only  marks a test that requires `-Cpanic=unwind` (e.g. Drop guards
 #                   running across core panics via patches/unwind/*). Skipped when
-#                   `JSC_PANIC=abort`.
+#                   `MIRES_PANIC=abort`.
 #   NN.no_bigint    the program runs a second time on an engine without `BigInt`:
 #                   the global is deleted before anything loads. Its stdout must be
 #                   this file's lines up to an optional last line `-- throws [<text>]`;
@@ -50,21 +50,21 @@ set -uo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
 
-jsc_panic_mode=${JSC_PANIC:-unwind}
+jsc_panic_mode=${MIRES_PANIC:-unwind}
 case "$jsc_panic_mode" in
 unwind) jsc_target_name=mires32-unwind ;;
 abort) jsc_target_name=wasm32-unknown-unknown ;;
 *)
-	echo "test.sh: invalid JSC_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
+	echo "test.sh: invalid MIRES_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
 	exit 2
 	;;
 esac
 
-jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+jsc_panic_fmt=${MIRES_PANIC_FMT:-full}
 case "$jsc_panic_fmt" in
 full | minimal) ;;
 *)
-	echo "test.sh: invalid JSC_PANIC_FMT: $jsc_panic_fmt (expected full or minimal)" >&2
+	echo "test.sh: invalid MIRES_PANIC_FMT: $jsc_panic_fmt (expected full or minimal)" >&2
 	exit 2
 	;;
 esac
@@ -84,8 +84,8 @@ esac
 
 # The integration suite exercises the release linker, where debug assertions do not enable proof
 # replay. CI must check the optimizer's witnesses there too.
-: "${RCGJS_WITNESS_CHECK:=1}"
-export RCGJS_WITNESS_CHECK
+: "${MIRES_WITNESS_CHECK:=1}"
+export MIRES_WITNESS_CHECK
 
 core_dir="$root/examples/core-tests"
 build_dir="$root/build"
@@ -136,7 +136,7 @@ check_without_bigint() {
 	if [ -n "$late" ]; then
 		what="without BigInt at load, BigInt = Number after"
 		local esm_dir="$root/build/esm"
-		local mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+		local mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
 		mkdir -p "$esm_dir"
 		if [ ! -f "$esm_dir/package.json" ]; then
 			printf '{ "type": "module" }\n' >"$esm_dir/package.json"
@@ -187,7 +187,7 @@ case " ${JS_EXTRA_ARGS:-} " in
 esac
 if [ "$jsc_panic_mode" = unwind ]; then
 	enforce_budgets=0
-	echo "note: byte budgets are baselined against JSC_PANIC=abort; skipping budget checks under unwind"
+	echo "note: byte budgets are baselined against MIRES_PANIC=abort; skipping budget checks under unwind"
 elif [ "$enforce_budgets" -eq 0 ]; then
 	echo "note: byte budgets are not enforced under JS_EXTRA_ARGS='${JS_EXTRA_ARGS:-}'"
 fi
@@ -363,7 +363,7 @@ for src in $core_sources; do
 
 	if [ "$jsc_panic_mode" = abort ] && [ -f "$unwind_only" ]; then
 		echo "==> $name (core)"
-		echo "    SKIP (JSC_PANIC=abort: test requires -Cpanic=unwind)"
+		echo "    SKIP (MIRES_PANIC=abort: test requires -Cpanic=unwind)"
 		record "core/$name" SKIP unwind-only
 		skipped=$((skipped + 1))
 		continue

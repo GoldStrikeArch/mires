@@ -343,8 +343,8 @@ if [ "${#touch_crates[@]}" -gt 0 ]; then
 	for c in "${touch_crates[@]}"; do
 		test_args+=(-p "$c")
 	done
-	step "cargo ${test_args[*]} (RCGJS_WITNESS_CHECK=1)"
-	RCGJS_WITNESS_CHECK=1 cargo "${test_args[@]}"
+	step "cargo ${test_args[*]} (MIRES_WITNESS_CHECK=1)"
+	MIRES_WITNESS_CHECK=1 cargo "${test_args[@]}"
 fi
 
 if [ "$touch_ecosystem" -eq 1 ]; then
@@ -363,7 +363,7 @@ if [ "$touch_compiler" -eq 1 ]; then
 	target/release/cargo-mires sysroot \
 		--profile dev --panic unwind --panic-fmt full --rust-opt-level z \
 		--mires-root "$root" >/dev/null
-	SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
+	SKIP_BUILD=1 MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
 		bash scripts/test.sh --require-core \
 		517_round2_array_rest_write 518_round2_large_enum_copy \
 		519_round2_static_projection_cycle 520_round2_static_proto_field

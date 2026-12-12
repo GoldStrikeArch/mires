@@ -2311,7 +2311,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         .expect("range elimination with ProgramBoundsFacts must preserve observable semantics");
 }
 
-/// Regression test (`lyon_tessellation` under `RCGJS_WITNESS_STRICT=1`): when MIR GVN reuses a
+/// Regression test (`lyon_tessellation` under `MIRES_WITNESS_STRICT=1`): when MIR GVN reuses a
 /// dominating `cond = (0 < cell_load_1)` boolean across blocks while the second `Assert`'s
 /// diagnostic `BoundsCheck { length: cell_load_2, index: 0 }` payload holds a fresh `CellLoad`,
 /// the removed-assert witness must record `cond`'s actual proven operands `(0, cell_load_1)`

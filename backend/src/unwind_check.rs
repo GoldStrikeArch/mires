@@ -1,4 +1,4 @@
-//! Static unwind-safety checker for `-Cpanic=unwind` (`JSC_PANIC=unwind`).
+//! Static unwind-safety checker for `-Cpanic=unwind` (`MIRES_PANIC=unwind`).
 //!
 //! Verifies that no function holding live droppable values makes a non-unwinding call (or
 //! executes an inlined non-unwinding callee) that could allow a JavaScript host exception to
@@ -109,7 +109,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
     let mut held = HeldDrops::new(tcx, instance, body);
     let fix = "Declare it `extern \"C-unwind\"`.";
     let consequence =
-        "under -Cpanic=unwind (JSC_PANIC=unwind) rustc gives the call no cleanup, so \
+        "under -Cpanic=unwind (MIRES_PANIC=unwind) rustc gives the call no cleanup, so \
                        a host exception thrown behind it would skip this function's destructors";
     // rustc deduplicates an identical diagnostic, so each instance of a generic reports once.
     for (block, data) in body.basic_blocks.iter_enumerated() {
@@ -172,7 +172,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
                     span,
                     format!(
                         "rustc_codegen_js: `{path}` is a foreign import with the \"{abi}\" ABI, \
-                         which cannot unwind: under -Cpanic=unwind (JSC_PANIC=unwind) a host \
+                         which cannot unwind: under -Cpanic=unwind (MIRES_PANIC=unwind) a host \
                          exception thrown through it would skip its callers' cleanup. {fix}"
                     ),
                 )

@@ -5,7 +5,7 @@
 //! `prune_drops`, `prune_invoke`, `devirtualize`, `inline`, `projection`) strictly against its own
 //! items, Stage 1 `inline_imports`, `relevant_cha`, and `local_only_callees` without observing
 //! mutations from any sibling partition. This guarantees 100% bit-identical JS across cold vs.
-//! warm incremental builds and across `RCGJS_THREADS=1` vs. `N`.
+//! warm incremental builds and across `MIRES_THREADS=1` vs. `N`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -442,7 +442,7 @@ pub(crate) fn run_thin_lto_with_cgu(
         ..ThinLtoAccumulatedStats::default()
     };
 
-    if std::env::var_os("RCGJS_THIN_LTO_DEBUG").is_some_and(|v| !v.is_empty() && v != "0") {
+    if std::env::var_os("MIRES_THIN_LTO_DEBUG").is_some_and(|v| !v.is_empty() && v != "0") {
         let mut misses: Vec<(usize, &str, u32, usize)> = spliced
             .miss_indices
             .iter()

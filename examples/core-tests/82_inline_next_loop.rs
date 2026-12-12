@@ -1,7 +1,7 @@
 //! An iterator's `next()` in a loop, inlined by the link-time inliner (Phase 5, D6).
 //!
 //! `Counter::next` is `#[inline(never)]`, so rustc's MIR inliner leaves the call whichever way
-//! `JSC_RUST_MIR_INLINE` points — reaching in-loop 0 here is the *link-time* inliner's job. The
+//! `MIRES_RUST_MIR_INLINE` points — reaching in-loop 0 here is the *link-time* inliner's job. The
 //! call sits in a loop and returns an `Option<u32>` (a virtualizable shape), so the O group
 //! splices the body into `sum`; the discriminant jump-threading then splits the `Some`/`None`
 //! merge per variant and the escape analysis scalarizes the `Some` — the Murmur mechanism. The

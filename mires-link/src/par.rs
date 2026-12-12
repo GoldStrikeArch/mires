@@ -1,6 +1,6 @@
 //! Zero-dependency deterministic scoped work-stealing parallelism for `mires-link`.
 //!
-//! Respects `RCGJS_THREADS=<n>` (`1` stays sequential without spawning any worker threads).
+//! Respects `MIRES_THREADS=<n>` (`1` stays sequential without spawning any worker threads).
 //! Reuses a single persistent worker pool (`num_threads() - 1` background threads plus the calling
 //! thread as worker 0) so parallel passes pay zero per-call thread spawn/join overhead, falls back
 //! sequentially on nested/reentrant or concurrent calls so parallelism can never deadlock, and
@@ -11,12 +11,12 @@ use std::sync::{Mutex, OnceLock};
 
 /// Effective worker thread count for `mires-link` parallel passes.
 ///
-/// Honors `RCGJS_THREADS=<n>` when set to a positive integer; otherwise defaults to
+/// Honors `MIRES_THREADS=<n>` when set to a positive integer; otherwise defaults to
 /// [`std::thread::available_parallelism`] (falling back to `1`).
 pub(crate) fn num_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
-        if let Ok(raw) = std::env::var("RCGJS_THREADS") {
+        if let Ok(raw) = std::env::var("MIRES_THREADS") {
             if let Ok(parsed) = raw.trim().parse::<usize>() {
                 if parsed >= 1 {
                     return parsed;
@@ -28,7 +28,7 @@ pub(crate) fn num_threads() -> usize {
 }
 
 /// Stack size for parallel worker threads (8 MiB, matching the typical main-thread stack limit on
-/// macOS/Linux so multi-threaded linking never has less stack headroom than `RCGJS_THREADS=1`).
+/// macOS/Linux so multi-threaded linking never has less stack headroom than `MIRES_THREADS=1`).
 const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 #[expect(
@@ -433,7 +433,7 @@ pub(crate) fn map_owned<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sy
 }
 
 /// Applies `f` in-place to every element of `items` in parallel using scoped work-stealing over
-/// disjoint mutable chunks (respecting `RCGJS_THREADS`).
+/// disjoint mutable chunks (respecting `MIRES_THREADS`).
 pub(crate) fn for_each_mut<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
     let n = items.len();
     let workers = num_threads().min(n);

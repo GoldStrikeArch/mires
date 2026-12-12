@@ -1,7 +1,7 @@
 //! 293 across crates: the `extern "C" fn` is a dependency's (`deps/299_dep.rs`, passed as
 //! `--extern unwind_dep`), and its body is compiled in that crate, not here.
 //!
-//! Under `-Cpanic=unwind` (`JSC_PANIC=unwind`) the call to `unwind_dep::middle` loses its cleanup
+//! Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) the call to `unwind_dep::middle` loses its cleanup
 //! edge as 293's does, and here the callee's body is not even available to show that no host
 //! exception leaves it, so the backend refuses the call and names `extern "C-unwind"`. Under the
 //! default `-Cpanic=abort` the program compiles and `js-cleanup=on` keeps the drop on a host throw.

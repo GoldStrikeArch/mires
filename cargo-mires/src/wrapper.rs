@@ -137,9 +137,9 @@ pub struct ProgramOutputPaths {
 /// Linker invocation mode for codegen actions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LinkMode {
-    /// Invoke `mires-link` directly via `JSC_LINK_BIN`.
+    /// Invoke `mires-link` directly via `MIRES_LINK_BIN`.
     Direct { mires_link: PathBuf },
-    /// Route `JSC_LINK_BIN` through `cargo-mires`'s link-wrapper to append `--test-main`.
+    /// Route `MIRES_LINK_BIN` through `cargo-mires`'s link-wrapper to append `--test-main`.
     TestWrapper {
         real_mires_link: PathBuf,
         crate_name: Option<String>,
@@ -149,7 +149,7 @@ pub enum LinkMode {
 /// Result of rewriting Cargo's `rustc` argument list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RewrittenAction {
-    /// Pass through without backend codegen or `JSC_LINK_BIN` (host crates, probes, `check`).
+    /// Pass through without backend codegen or `MIRES_LINK_BIN` (host crates, probes, `check`).
     Passthrough {
         kind: InvocationKind,
         args: Vec<String>,
@@ -217,14 +217,14 @@ pub fn run() -> ExitCode {
     if let RewrittenAction::Codegen { link, .. } = &rewritten {
         match link {
             LinkMode::Direct { mires_link } => {
-                cmd.env("JSC_LINK_BIN", mires_link);
+                cmd.env("MIRES_LINK_BIN", mires_link);
             }
             LinkMode::TestWrapper {
                 real_mires_link,
                 crate_name,
             } => match env::current_exe() {
                 Ok(self_exe) => {
-                    cmd.env("JSC_LINK_BIN", &self_exe)
+                    cmd.env("MIRES_LINK_BIN", &self_exe)
                         .env(ENV_LINK_WRAPPER, "1")
                         .env(ENV_REAL_JSC_LINK, real_mires_link);
                     if let Some(crate_name) = crate_name {
@@ -556,7 +556,7 @@ fn extract_crate_name(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Entry point when `rustc_codegen_mires` invokes us as `JSC_LINK_BIN` for a test binary.
+/// Entry point when `rustc_codegen_mires` invokes us as `MIRES_LINK_BIN` for a test binary.
 ///
 /// Forwards all linker arguments directly to the real `mires-link` and appends
 /// `--test-main <crate_name>` when `MIRES_TEST_CRATE_NAME` is set so `mires-link` natively

@@ -10,7 +10,7 @@ const DEFAULT_SHIM_PATH = path.join(REPO_ROOT, "runtime", "shim.js");
 
 function resolveJscLink() {
   const candidates = [
-    process.env.JSC_LINK_BIN,
+    process.env.MIRES_LINK_BIN,
     path.join(REPO_ROOT, "target", "release", "mires-link"),
     path.join(REPO_ROOT, "target", "debug", "mires-link"),
   ].filter(Boolean);

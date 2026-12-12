@@ -89,7 +89,7 @@ pub fn rust_entry() {
     check_f32_nan(F32_NEG_QNAN1, F32_NEG_QNAN1_BITS, true);
     check_f32_nan(F32_NEG_QNAN_ALL1, F32_NEG_QNAN_ALL1_BITS, true);
 
-    // Runtime-written from_bits (folds to a constant under JSC_RUST_MIR_INLINE=on).
+    // Runtime-written from_bits (folds to a constant under MIRES_RUST_MIR_INLINE=on).
     check_f32_nan(f32::from_bits(F32_QNAN1_BITS), F32_QNAN1_BITS, false);
     check_f32_nan(f32::from_bits(F32_NEG_QNAN1_BITS), F32_NEG_QNAN1_BITS, true);
 
@@ -102,7 +102,7 @@ pub fn rust_entry() {
     check_f64_nan(F64_NEG_QNAN1, F64_NEG_QNAN1_BITS, true);
     check_f64_nan(F64_NEG_QNAN_ALL1, F64_NEG_QNAN_ALL1_BITS, true);
 
-    // Runtime-written from_bits (folds to a constant under JSC_RUST_MIR_INLINE=on).
+    // Runtime-written from_bits (folds to a constant under MIRES_RUST_MIR_INLINE=on).
     check_f64_nan(f64::from_bits(F64_QNAN1_BITS), F64_QNAN1_BITS, false);
     check_f64_nan(f64::from_bits(F64_NEG_QNAN1_BITS), F64_NEG_QNAN1_BITS, true);
 

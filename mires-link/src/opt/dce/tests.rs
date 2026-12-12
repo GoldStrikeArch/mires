@@ -3726,7 +3726,7 @@ fn cfg_cache_reuses_and_invalidates_on_cfg_change() {
 /// `ValueDef` behind is what `Func::verify` rejects with "value vN is never defined", and it
 /// declines the item rather than failing the build, so nothing else would notice. The corpus is
 /// whatever `build/` holds; on a checkout that has not run the suites the test finds nothing and
-/// passes, and says so — unless `RCGJS_SSA_FIXTURES_REQUIRED=1` says the corpus must be there.
+/// passes, and says so — unless `MIRES_SSA_FIXTURES_REQUIRED=1` says the corpus must be there.
 mod corpus {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};

@@ -26,7 +26,7 @@ scripts/fuzz/run.sh 15 --ast --flag-matrix --all-profiles -j 4         # orthogo
 
 ## Pass-trigger verification (`--verify-passes`)
 
-Passing `--verify-passes` compiles the highest-optimization profile (`release-speed`) with `-Cllvm-args=js-opt-report=<out>/prog.report.json`, `RCGJS_SOA_DEBUG=1`, and `RCGJS_STR_PROV_DEBUG=1`, collects per-seed firing telemetry, prints a batch summary table, and **fails the run** if required passes did not actually trigger on at least one seed in the batch:
+Passing `--verify-passes` compiles the highest-optimization profile (`release-speed`) with `-Cllvm-args=js-opt-report=<out>/prog.report.json`, `MIRES_SOA_DEBUG=1`, and `MIRES_STR_PROV_DEBUG=1`, collects per-seed firing telemetry, prints a batch summary table, and **fails the run** if required passes did not actually trigger on at least one seed in the batch:
 
 - Core required passes (`--ast` and `--family j`): `soa_vec`, `enum_repr`, `abi_flat`, `loop_opt`, `post_opt` (plus zero optimizer witness failures).
 - Family `j` additionally asserts `fat_str`, `abi_registers` (`$rN` spill registers), `copyWithin`, `indexOf` (`memchr`), `ascii_lut`, `switch_stmt`, and `math_minmax`.
@@ -36,11 +36,11 @@ This prevents silent pass disqualifications (such as boxing a `Vec<T>` element t
 ## Orthogonal flag-fuzzing (`--flag-matrix`)
 
 `--flag-matrix` deterministically cycles seeds across orthogonal compiler & link-time flag presets:
-- `latest`: default opt-level, `JSC_PANIC=unwind`, `js-ecma-target=latest`
-- `es2018`: default opt-level, `JSC_PANIC=unwind`, `js-ecma-target=2018`
-- `fat-opt2`: `JSC_RUST_OPT_LEVEL=2`, `JSC_PANIC=unwind`, `JSC_STR_PROVENANCE=fat`, `js-ecma-target=latest`
-- `abort-es2018` (`opt2-es2018` in `--std-ast`): `JSC_PANIC=abort`, `js-ecma-target=2018`
-- `fat-abort` (`fat-es2018` in `--std-ast`): `JSC_PANIC=abort`, `JSC_STR_PROVENANCE=fat`, `js-ecma-target=latest`
+- `latest`: default opt-level, `MIRES_PANIC=unwind`, `js-ecma-target=latest`
+- `es2018`: default opt-level, `MIRES_PANIC=unwind`, `js-ecma-target=2018`
+- `fat-opt2`: `MIRES_RUST_OPT_LEVEL=2`, `MIRES_PANIC=unwind`, `MIRES_STR_PROVENANCE=fat`, `js-ecma-target=latest`
+- `abort-es2018` (`opt2-es2018` in `--std-ast`): `MIRES_PANIC=abort`, `js-ecma-target=2018`
+- `fat-abort` (`fat-es2018` in `--std-ast`): `MIRES_PANIC=abort`, `MIRES_STR_PROVENANCE=fat`, `js-ecma-target=latest`
 
 All required keyed sysroots are pre-built sequentially before spawning parallel workers.
 
@@ -64,11 +64,11 @@ node scripts/fuzz/shrink.mjs input.rs shrunk.rs --fast-cmd "./fast.sh {file}" --
 
 - `--profile <dev|release-size|release-speed>` runs each seed against one mires profile (`js-profile=<name>`).
 - `--all-profiles` compares the oracle against `dev`, `release-size`, and `release-speed` on every seed, compiling and running the oracle once per seed.
-- `--mir-inline` adds `release-speed` with `JSC_RUST_MIR_INLINE=on` (`-Zinline-mir`).
+- `--mir-inline` adds `release-speed` with `MIRES_RUST_MIR_INLINE=on` (`-Zinline-mir`).
 - `--ci-smoke` runs 30 seeds (3 per family across all 10 families `a..j`) against `dev`, `release-size`, and `release-speed`.
 - `--fast-smoke` runs 10 seeds (1 per family) against `dev` and `release-speed` with `--no-shrink`.
 - `-j <N>` / `--jobs <N>` runs up to `N` seeds concurrently after sequentially pre-building every required keyed sysroot under the repository integration lock.
-- `RCGJS_WITNESS_CHECK=1` is enabled by default so optimizer witness checks run on every fuzzed build.
+- `MIRES_WITNESS_CHECK=1` is enabled by default so optimizer witness checks run on every fuzzed build.
 
 ## Files
 

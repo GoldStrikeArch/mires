@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
-const ONESHOT_EXIT_ENV: &str = "JSC_LINK_ONESHOT_EXIT";
+const ONESHOT_EXIT_ENV: &str = "MIRES_LINK_ONESHOT_EXIT";
 
 fn flush_stdio() {
     drop(std::io::stdout().flush());

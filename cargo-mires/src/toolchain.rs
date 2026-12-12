@@ -1347,7 +1347,7 @@ pub fn ensure_checkout_backend_built(
     let release_dir = checkout_root.join("target/release");
     let dylib_path = release_dir.join(current_dylib_filename());
     let default_linker = release_dir.join(current_mires_link_filename());
-    let mires_link_path = env::var_os("JSC_LINK_BIN")
+    let mires_link_path = env::var_os("MIRES_LINK_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .unwrap_or(default_linker);

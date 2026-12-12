@@ -1,6 +1,6 @@
 //! A Rust-defined `extern "C" fn` between a guard-holding Rust frame and a throwing host call.
 //!
-//! Under `-Cpanic=unwind` (`JSC_PANIC=unwind`) rustc gives the call to `middle` no cleanup edge (its
+//! Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) rustc gives the call to `middle` no cleanup edge (its
 //! ABI cannot unwind), and `middle`'s own call to `host_note` ends in `UnwindTerminate(Abi)`, which
 //! the backend lowers as a rethrow so that an export called from JavaScript keeps its cleanup
 //! (292). A host exception would therefore leave `guarded` with `Guard` undropped. The backend

@@ -42,7 +42,7 @@ const PROFITABLE_MIN_DEPTH: u8 = 2;
 
 fn pod_flat_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("RCGJS_POD_FLAT_DEBUG").is_some())
+    *DEBUG.get_or_init(|| std::env::var_os("MIRES_POD_FLAT_DEBUG").is_some())
 }
 
 /// Homogeneous 1-byte scalar element type backing a [`PodFlatLayout`].

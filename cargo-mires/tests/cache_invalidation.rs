@@ -191,7 +191,7 @@ mod unix_e2e {
                     &root.to_string_lossy(),
                 ])
                 .env_remove("CARGO_INCREMENTAL")
-                .env("JSC_LINK_BIN", wrapper)
+                .env("MIRES_LINK_BIN", wrapper)
                 .env("MIRES_TEST_LINK_LOG", &log_file)
                 .output()
                 .expect("run cargo-mires build");
@@ -264,7 +264,7 @@ mod unix_e2e {
                     &root.to_string_lossy(),
                 ])
                 .env_remove("CARGO_INCREMENTAL")
-                .env("JSC_LINK_BIN", wrapper)
+                .env("MIRES_LINK_BIN", wrapper)
                 .env("MIRES_TEST_LINK_LOG", &log_file)
                 .output()
                 .expect("run cargo-mires test --no-run");

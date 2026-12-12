@@ -20,7 +20,7 @@ and `pulldown-cmark`.
    - [x] Escape-analyzed `Box<T>` / `Vec<T>` / `String` native carriers
    - [ ] Streaming incremental multi-chunk code splitting
 3. **Proof-Witness Replay**: every optimizer pass emits a machine-checked witness
-   verified under `RCGJS_WITNESS_CHECK=1`.
+   verified under `MIRES_WITNESS_CHECK=1`.
 
 > **Note:** Synthetic pointer addresses stay aligned to at least 16 bytes so
 > `align_offset(4)` and `is_aligned()` resolve in $O(1)$ without minting.

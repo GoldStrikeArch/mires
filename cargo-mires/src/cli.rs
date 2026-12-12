@@ -1959,7 +1959,7 @@ Options:
       --profile <PROFILE>       Profile: dev|release|release-fast|release-speed|release-size
       --panic <MODE>            Panic strategy: abort|unwind (default: abort)
       --panic-fmt <MODE>        Panic message formatting: minimal|full (default: full in dev, minimal in release)
-      --rust-opt-level <LEVEL>  Rust `-Copt-level` for sysroot crates: 0|1|2|3|s|z (or JSC_RUST_OPT_LEVEL)
+      --rust-opt-level <LEVEL>  Rust `-Copt-level` for sysroot crates: 0|1|2|3|s|z (or MIRES_RUST_OPT_LEVEL)
       --mires-root <PATH>       Path to the Mires toolchain checkout or installed bundle
       --manifest-path <P>       Path to Cargo.toml
   -p, --package <NAME>          Package whose `[package.metadata.mires]` to read

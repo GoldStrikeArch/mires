@@ -1,7 +1,7 @@
 //! 290 with the import declared `extern "cdecl"`: an ABI other than "C" that cannot unwind.
 //!
 //! The unwind mode's rule is rustc's own (`fn_can_unwind`), not a list of ABI names, so the call
-//! loses its cleanup edge under `-Cpanic=unwind` (`JSC_PANIC=unwind`) exactly as 290's does, and
+//! loses its cleanup edge under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) exactly as 290's does, and
 //! the backend refuses it the same way, naming the ABI and `extern "C-unwind"`. Under the default
 //! `-Cpanic=abort` the program compiles, and `js-cleanup=on` keeps the drop on a host throw.
 //! `scripts/unwind-mode-test.sh` runs both.

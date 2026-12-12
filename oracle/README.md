@@ -5,7 +5,7 @@ and **`mires` (Rust → JavaScript)** across ten complementary tiers of real
 Rust code, using `cargo mires test --diff` and multi-engine JS execution across
 the canonical 3-profile matrix (**`dev`**, **`release-size`**, **`release-speed`**)
 so every test's pass/fail/ignore outcome and structured output must match native
-Rust. Optimizer proof witness replay (`RCGJS_WITNESS_CHECK=1`) and post-lowering
+Rust. Optimizer proof witness replay (`MIRES_WITNESS_CHECK=1`) and post-lowering
 JS-AST verification (`verify_ast.rs`) are enabled by default for every run.
 
 ## Suites
@@ -46,7 +46,7 @@ node oracle/run-oracle.mjs --tier fast
 Run the **full tier** (designed for scheduled daily CI — runs ALL `coretests`,
 `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, and ALL 95 `crates.io`
 crates across `dev`, `release-size`, AND `release-speed` with
-`RCGJS_WITNESS_CHECK=1`):
+`MIRES_WITNESS_CHECK=1`):
 
 ```bash
 node oracle/run-oracle.mjs --tier full

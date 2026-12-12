@@ -50,7 +50,7 @@ pub(super) const MAX_SOA_DEPTH: usize = 3;
 
 pub(super) fn soa_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("RCGJS_SOA_DEBUG").is_some())
+    *DEBUG.get_or_init(|| std::env::var_os("MIRES_SOA_DEBUG").is_some())
 }
 
 /// TypedArray column storage kind for one scalar field of an SoA element type.

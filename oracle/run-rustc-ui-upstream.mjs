@@ -5,7 +5,7 @@
 // (commit dc3f85158a955a87a6e4363af1fbe9cf2d063cce, matching nightly-2026-07-27),
 // caches files under `target/oracle-work/rustc-ui-upstream-cache/` with strict
 // SHA-256 verification, bundles compatible tests into Cargo `--test` shards by
-// edition, and executes `cargo mires test --diff` with `RCGJS_WITNESS_CHECK=1`.
+// edition, and executes `cargo mires test --diff` with `MIRES_WITNESS_CHECK=1`.
 //
 // Outputs:
 //   - build/oracle/rustc-ui-upstream-receipt.json
@@ -39,7 +39,7 @@ function parseArgs(argv) {
   let tier = "fast";
   let only = null;
   let profiles = null;
-  let witness = process.env.RCGJS_WITNESS_CHECK ?? "1";
+  let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
   let jobs = Math.max(1, Math.min(4, os.cpus().length));
   let shardSize = 30;
   let miresRoot = process.env.MIRES_ROOT ? path.resolve(process.env.MIRES_ROOT) : REPO_ROOT;
@@ -108,7 +108,7 @@ Options:
   --only <c1,c2,...>         Filter by category name(s) or test id/path substring(s)
   --profiles <p1,p2,...>     Profiles: ${VALID_PROFILES.join(", ")}
                              (default: dev for fast; dev,release-size,release-speed for full)
-  --witness <0|1>            Set RCGJS_WITNESS_CHECK (default: 1)
+  --witness <0|1>            Set MIRES_WITNESS_CHECK (default: 1)
   --jobs <N>                 Max concurrent shard workers per profile (default: ${jobs})
   --shard-size <N>           Tests bundled per shard binary (default: ${shardSize})
   --mires-root <path>        Mires checkout/bundle root (default: $MIRES_ROOT or repo root)
@@ -541,7 +541,7 @@ function runShard({
       if (profile !== "dev") {
         args.push("--profile", profile);
       }
-      env.RCGJS_WITNESS_CHECK = witness;
+      env.MIRES_WITNESS_CHECK = witness;
     }
 
     const started = Date.now();

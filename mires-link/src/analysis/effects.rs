@@ -376,7 +376,7 @@ pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
     Summaries { by_name }
 }
 
-/// Computes summaries and prints coverage under `RCGJS_SUMMARY_REPORT=1`.
+/// Computes summaries and prints coverage under `MIRES_SUMMARY_REPORT=1`.
 pub fn print_report<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -2517,7 +2517,7 @@ mod tests {
 }
 
 /// The summary fuzzer: every function of the fixture corpus (`build/**/*.o`, and
-/// the sysroots' `libcore` under `RCGJS_SSA_FIXTURES=core`) is summarized, revalidated with the
+/// the sysroots' `libcore` under `MIRES_SSA_FIXTURES=core`) is summarized, revalidated with the
 /// independent checker, and run on generated arguments by the JIR-R interpreter -- and every
 /// observed behavior must be admitted by the published summary: a `Const`/`Read` function
 /// never writes through a pointer argument on return or an admitted throw/assertion,
@@ -2579,7 +2579,7 @@ mod corpus {
 
     fn run_corpus() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
-        let core = std::env::var("RCGJS_SSA_FIXTURES").is_ok_and(|value| value == "core");
+        let core = std::env::var("MIRES_SSA_FIXTURES").is_ok_and(|value| value == "core");
         let mut paths = Vec::new();
         walk(&root, &mut paths, core);
         let mut counts = Counts::default();

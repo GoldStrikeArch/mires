@@ -241,7 +241,7 @@ Pass `--profile <name>` to `cargo-mires` (or `-Cllvm-args=js-profile=<name>` to 
 
 `cargo mires build --release`, `mires_build::profile_from_cargo()`, and `unplugin-mires` / `vite-plugin-mires` production builds all default to `release-speed`; pass `--profile release-size` (or `profile: "release-size"` in plugin options) when optimizing for minimum bundle size.
 
-`js-ecma-target=2018` constrains emitted JS syntax (for example, printing `BigInt("...")` calls instead of `1n` literals); runtime globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` still depend on the host engine. Set `RCGJS_WITNESS_CHECK=1` to run independent proof-witness checks on optimizer transforms during linking.
+`js-ecma-target=2018` constrains emitted JS syntax (for example, printing `BigInt("...")` calls instead of `1n` literals); runtime globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` still depend on the host engine. Set `MIRES_WITNESS_CHECK=1` to run independent proof-witness checks on optimizer transforms during linking.
 
 ## How it works
 
@@ -411,7 +411,7 @@ bash scripts/react-ecosystem-smoke.sh
 bash scripts/scaffold-e2e.sh
 bash scripts/bundler-e2e.sh
 
-# Continuous differential oracle (native rustc vs mires, RCGJS_WITNESS_CHECK=1)
+# Continuous differential oracle (native rustc vs mires, MIRES_WITNESS_CHECK=1)
 node oracle/run-oracle.mjs --tier fast
 node oracle/run-rustc-ui-upstream.mjs --tier fast
 node oracle/run-upstream-crates.mjs --tier fast
@@ -420,7 +420,7 @@ node oracle/run-js-ffi.mjs --tier fast --require-tsc
 bash scripts/apps-e2e.sh
 ```
 
-`scripts/check.sh` runs formatting checks, Clippy (`-D warnings`), workspace unit, property, and JIR-R translation-validation tests with `RCGJS_WITNESS_CHECK=1`, runtime shim tests, sysroot cache-key checks, landing-pad pruning tests, and multi-chunk linking tests. See [`oracle/README.md`](oracle/README.md) for the full differential oracle suites (`coretests`/`alloctests`/`alloc-internal`/`std-tests`/`rustc-ui`, **1,069** pinned upstream `rustc/tests/ui` + `miri/tests/pass` tests, **95** `crates.io` suites, **101** unmodified upstream crate suites across `dev`/`release-size`/`release-speed`, **1,044** multi-engine adversarial safe-Rust executions, and **207** multi-engine Node/Bun/Deno JS↔Rust FFI runs + strict `tsc`) and [`examples/apps/README.md`](examples/apps/README.md) for the 4 multi-crate composed stress apps.
+`scripts/check.sh` runs formatting checks, Clippy (`-D warnings`), workspace unit, property, and JIR-R translation-validation tests with `MIRES_WITNESS_CHECK=1`, runtime shim tests, sysroot cache-key checks, landing-pad pruning tests, and multi-chunk linking tests. See [`oracle/README.md`](oracle/README.md) for the full differential oracle suites (`coretests`/`alloctests`/`alloc-internal`/`std-tests`/`rustc-ui`, **1,069** pinned upstream `rustc/tests/ui` + `miri/tests/pass` tests, **95** `crates.io` suites, **101** unmodified upstream crate suites across `dev`/`release-size`/`release-speed`, **1,044** multi-engine adversarial safe-Rust executions, and **207** multi-engine Node/Bun/Deno JS↔Rust FFI runs + strict `tsc`) and [`examples/apps/README.md`](examples/apps/README.md) for the 4 multi-crate composed stress apps.
 
 ## Documentation
 

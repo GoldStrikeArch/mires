@@ -5,7 +5,7 @@
 //! after `let mut b = a; b.0 = 99;` the source `a` read 99 too, whether `a` was a parameter, a
 //! local, an element of a static, or an argument the callee was inlined around. Each case prints
 //! the source after writing the copy. Every case is wrong on the base linker under
-//! `js-profile=release-balanced`; with `JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on`, `local`,
+//! `js-profile=release-balanced`; with `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on`, `local`,
 //! `static element` and `loop` are. The expectations come from this file run natively at `-O0` and
 //! `-O3`.
 
@@ -38,8 +38,8 @@ fn parameter(a: W) -> u32 {
 #[inline(never)]
 fn nested(a: Outer) -> u32 {
     let mut b = a;
-    b.0.0 = 98;
-    a.0.0
+    b.0 .0 = 98;
+    a.0 .0
 }
 
 #[inline(never)]

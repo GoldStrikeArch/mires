@@ -135,7 +135,7 @@ jobs:
       - name: Run -Oz + MIR-inline regression subset
         run: |
           target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --rust-opt-level z --mires-root "$PWD" >/dev/null
-          SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
+          SKIP_BUILD=1 MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
             bash scripts/test.sh --require-core \
             517_round2_array_rest_write 518_round2_large_enum_copy \
             519_round2_static_projection_cycle 520_round2_static_proto_field
@@ -170,11 +170,11 @@ jobs:
       - name: Build abort + ES2018 sysroot and run core-tests (.maxbytes / .no_bigint / .late_bigint)
         run: |
           target/release/cargo-mires sysroot --profile dev --panic abort --panic-fmt full --mires-root "$PWD" >/dev/null
-          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
+          SKIP_BUILD=1 MIRES_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
       - name: Run ES2018 strict syntax & BigInt compatibility suite
         run: SKIP_BUILD=1 bash scripts/es2018-test.sh
-      - name: Run unwind-mode fixtures under JSC_PANIC=abort
-        run: SKIP_BUILD=1 JSC_PANIC=abort bash scripts/unwind-mode-test.sh
+      - name: Run unwind-mode fixtures under MIRES_PANIC=abort
+        run: SKIP_BUILD=1 MIRES_PANIC=abort bash scripts/unwind-mode-test.sh
 
   compiler-workspace-tests:
     needs: compiler-build

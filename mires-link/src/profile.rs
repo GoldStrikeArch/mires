@@ -1,4 +1,4 @@
-//! Opt-in compile-cost instrumentation: `RCGJS_COST_PROFILE=1`.
+//! Opt-in compile-cost instrumentation: `MIRES_COST_PROFILE=1`.
 //!
 //! Observation only. Nothing here is read by a decision, so the emitted program is the same with
 //! the variable set or unset, and when it is unset every hook is one cached `bool` test.
@@ -24,10 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-/// Whether `RCGJS_COST_PROFILE=1` is set. Read once per process.
+/// Whether `MIRES_COST_PROFILE=1` is set. Read once per process.
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("RCGJS_COST_PROFILE").is_ok_and(|value| value == "1"))
+    *ENABLED.get_or_init(|| std::env::var("MIRES_COST_PROFILE").is_ok_and(|value| value == "1"))
 }
 
 macro_rules! counters {

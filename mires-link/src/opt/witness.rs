@@ -664,24 +664,24 @@ pub fn strict_zero_failures() -> bool {
     }
     static STRICT_ENV: OnceLock<bool> = OnceLock::new();
     *STRICT_ENV.get_or_init(|| {
-        std::env::var_os("RCGJS_WITNESS_STRICT")
-            .or_else(|| std::env::var_os("RCGJS_ASSERT_ZERO_WITNESS_FAILURES"))
+        std::env::var_os("MIRES_WITNESS_STRICT")
+            .or_else(|| std::env::var_os("MIRES_ASSERT_ZERO_WITNESS_FAILURES"))
             .is_some_and(|v| parse_env_flag(&v))
     })
 }
 
 /// Whether witness verification runs: always in debug builds, whenever strict zero-witness
-/// enforcement is active, and wherever `RCGJS_WITNESS_CHECK` is truthy.
+/// enforcement is active, and wherever `MIRES_WITNESS_CHECK` is truthy.
 pub fn enabled() -> bool {
     if cfg!(debug_assertions) || strict_zero_failures() {
         return true;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
-        .get_or_init(|| std::env::var_os("RCGJS_WITNESS_CHECK").is_some_and(|v| parse_env_flag(&v)))
+        .get_or_init(|| std::env::var_os("MIRES_WITNESS_CHECK").is_some_and(|v| parse_env_flag(&v)))
 }
 
-/// Once-parsed `RCGJS_WITNESS_FAULT` fault-injection selector.
+/// Once-parsed `MIRES_WITNESS_FAULT` fault-injection selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WitnessFaultTarget {
     pub(crate) general: bool,
@@ -690,7 +690,7 @@ pub(crate) struct WitnessFaultTarget {
 }
 
 impl WitnessFaultTarget {
-    /// Parses a comma/whitespace-separated `RCGJS_WITNESS_FAULT` specification.
+    /// Parses a comma/whitespace-separated `MIRES_WITNESS_FAULT` specification.
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let mut has_any = false;
         let mut all = false;
@@ -720,11 +720,11 @@ impl WitnessFaultTarget {
     }
 }
 
-/// Cached process-wide `RCGJS_WITNESS_FAULT` target, if set and non-empty.
+/// Cached process-wide `MIRES_WITNESS_FAULT` target, if set and non-empty.
 pub(crate) fn env_witness_fault() -> Option<WitnessFaultTarget> {
     static FAULT: OnceLock<Option<WitnessFaultTarget>> = OnceLock::new();
     *FAULT.get_or_init(|| {
-        std::env::var_os("RCGJS_WITNESS_FAULT")
+        std::env::var_os("MIRES_WITNESS_FAULT")
             .and_then(|v| WitnessFaultTarget::parse(&v.to_string_lossy()))
     })
 }

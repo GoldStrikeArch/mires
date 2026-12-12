@@ -10,8 +10,8 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# Default `JSC_PANIC` to `abort`.
-export JSC_PANIC="${JSC_PANIC:-abort}"
+# Default `MIRES_PANIC` to `abort`.
+export MIRES_PANIC="${MIRES_PANIC:-abort}"
 oracle="$root/examples/native-tests/f64_to_string_oracle.rs"
 fixture="$root/examples/native-tests/301_f64_format_paths_js.rs"
 work=$(mktemp -d)
@@ -30,7 +30,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 	"$script_dir/build.sh" >/dev/null
 fi
 
-mires_link="${JSC_LINK_BIN:-$root/target/release/mires-link}"
+mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
 "$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 cat >"$work/test-shim.mjs" <<'EOF'
 export * from "./shim.mjs";
@@ -41,8 +41,8 @@ EOF
 
 "$root/target/release/cargo-mires" sysroot \
 	--profile dev \
-	--panic "$JSC_PANIC" \
-	--panic-fmt "${JSC_PANIC_FMT:-full}" \
+	--panic "$MIRES_PANIC" \
+	--panic-fmt "${MIRES_PANIC_FMT:-full}" \
 	--mires-root "$root" >/dev/null
 
 args="js-profile=release-speed js-shim-module=./test-shim.mjs"

@@ -1572,7 +1572,7 @@ fn negative_witness_rejects_false_claims_and_fault_injection_rolls_back() {
         );
     }
 
-    // 3) `RCGJS_WITNESS_FAULT=prune-invoke` rolls back all Invokes and increments `witnesses_failed`.
+    // 3) `MIRES_WITNESS_FAULT=prune-invoke` rolls back all Invokes and increments `witnesses_failed`.
     {
         let mut callee_interns = Interns::new();
         let unit_callee = unit_types(&mut callee_interns);

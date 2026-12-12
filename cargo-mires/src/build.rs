@@ -533,13 +533,13 @@ pub(crate) fn apply_default_cargo_env(
 /// Included in `link_fp` (and `cargo mires test`'s build fingerprint) so changing any of
 /// these triggers a relink without invalidating cached dependency `.rlib`s.
 const LINK_ENV_VARS: [&str; 7] = [
-    "JSC_DISABLE_PASSES",
-    "JSC_STR_PROVENANCE",
-    "RCGJS_JIR_PASSES",
-    "RCGJS_WITNESS_CHECK",
-    "RCGJS_WITNESS_FAULT",
-    "JSC_JIR_SELFCHECK",
-    "JSC_JIR_ABI_FAULT",
+    "MIRES_DISABLE_PASSES",
+    "MIRES_STR_PROVENANCE",
+    "MIRES_JIR_PASSES",
+    "MIRES_WITNESS_CHECK",
+    "MIRES_WITNESS_FAULT",
+    "MIRES_JIR_SELFCHECK",
+    "MIRES_JIR_ABI_FAULT",
 ];
 
 /// Collect currently set link-affecting environment overrides in deterministic order.
@@ -2416,16 +2416,16 @@ export function add(a, b) { return a + b; }
         );
         let base_link = compute_link_fp(&tc, &link_args, &[]);
 
-        let fat_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())];
-        let off_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "off".to_owned())];
-        let witness_env = vec![("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())];
-        let passes_env = vec![("RCGJS_JIR_PASSES".to_owned(), "constprop,dce".to_owned())];
-        let disable_loop_env = vec![("JSC_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())];
-        let disable_fn_env = vec![("JSC_DISABLE_PASSES".to_owned(), "fn_opt".to_owned())];
+        let fat_str_env = vec![("MIRES_STR_PROVENANCE".to_owned(), "fat".to_owned())];
+        let off_str_env = vec![("MIRES_STR_PROVENANCE".to_owned(), "off".to_owned())];
+        let witness_env = vec![("MIRES_WITNESS_CHECK".to_owned(), "1".to_owned())];
+        let passes_env = vec![("MIRES_JIR_PASSES".to_owned(), "constprop,dce".to_owned())];
+        let disable_loop_env = vec![("MIRES_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())];
+        let disable_fn_env = vec![("MIRES_DISABLE_PASSES".to_owned(), "fn_opt".to_owned())];
 
         assert!(
-            LINK_ENV_VARS.contains(&"JSC_DISABLE_PASSES"),
-            "JSC_DISABLE_PASSES must be tracked in LINK_ENV_VARS"
+            LINK_ENV_VARS.contains(&"MIRES_DISABLE_PASSES"),
+            "MIRES_DISABLE_PASSES must be tracked in LINK_ENV_VARS"
         );
 
         let fat_link = compute_link_fp(&tc, &link_args, &fat_str_env);

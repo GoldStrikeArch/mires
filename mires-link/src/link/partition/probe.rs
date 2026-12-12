@@ -63,7 +63,7 @@ where
     F: Fn(&LinkItem) -> PartitionId,
 {
     let str_prov_debug =
-        std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+        std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
     let Some(plan) =
         plan_stage1_probe_targets(table, reachable, &opts.roots, thin_scan, &part_id_of)
     else {
@@ -670,7 +670,7 @@ where
     if selected_sinks.is_empty() {
         return None;
     }
-    if std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0") {
+    if std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0") {
         eprintln!(
             "[probe-debug] total_sinks={} selected={}",
             graph.sink_indices.len(),

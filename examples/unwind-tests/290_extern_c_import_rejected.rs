@@ -1,6 +1,6 @@
 //! A foreign import declared `extern "C"`, called while a destructor is owed.
 //!
-//! Under `-Cpanic=unwind` (`JSC_PANIC=unwind`) rustc removes the cleanup edge of a call whose ABI
+//! Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) rustc removes the cleanup edge of a call whose ABI
 //! cannot unwind, so a JavaScript exception thrown by `host_note` would leave `Guard` undropped.
 //! The backend refuses the program instead, with a message that names the fix: declare the import
 //! `extern "C-unwind"` (291 is that form). Under the default `-Cpanic=abort` the program compiles,

@@ -62,7 +62,7 @@ impl OGroupCache {
 /// Summaries first ([`crate::analysis::effects`]), then the inliner and the devirtualizer, then
 /// `summary_check::enforce` demotes what the rewrites staled, then one dce run per func with the
 /// pure-call oracle the surviving summaries answer. Every rewrite is verified and witness-checked;
-/// a failure reverts that item's rewrite and the link goes on. `RCGJS_JIR_PASSES` selects the
+/// a failure reverts that item's rewrite and the link goes on. `MIRES_JIR_PASSES` selects the
 /// group's members exactly as it does the per-item passes.
 pub(super) fn o_group(
     table: &mut BTreeMap<JsName, LinkItem>,
@@ -1224,8 +1224,8 @@ pub(super) fn o_group_with_cache(
     }
     active_cache.summaries = summaries;
     *cache = Some(active_cache);
-    // The `RCGJS_REPR_DEBUG_FUNC` precedent, for the group's rewrites.
-    if let Ok(filter) = std::env::var("RCGJS_O_DEBUG_FUNC") {
+    // The `MIRES_REPR_DEBUG_FUNC` precedent, for the group's rewrites.
+    if let Ok(filter) = std::env::var("MIRES_O_DEBUG_FUNC") {
         for (name, func) in funcs.iter() {
             if name.as_str().contains(&filter) {
                 if let Ok(func) = func {

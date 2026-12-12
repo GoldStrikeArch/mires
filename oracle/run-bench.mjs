@@ -206,7 +206,7 @@ function parseArgs(argv) {
     "release",
     process.platform === "win32" ? "cargo-mires.exe" : "cargo-mires",
   );
-  let witness = process.env.RCGJS_WITNESS_CHECK ?? "1";
+  let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
   let assertZeroWitnessFailures = null;
   let includeWasm = true;
   let includeNative = true;
@@ -275,7 +275,7 @@ Options:
   --warmup <N>               Warmup samples per run (default: 3)
   --json <path>              Receipt JSON output path (default: build/oracle/bench-receipt.json)
   --cargo-mires <path>       Path to cargo-mires binary
-  --witness <0|1>                   RCGJS_WITNESS_CHECK value during build (default: 1)
+  --witness <0|1>                   MIRES_WITNESS_CHECK value during build (default: 1)
   --assert-zero-witness-failures    Hard-fail build if any optimizer witness fails (default: on when --witness 1)
   --no-assert-zero-witness-failures Allow silent witness fallbacks during build
   --time-all-profiles               Also execute release-size bundles when included in --profiles
@@ -547,21 +547,21 @@ function buildMires(cargoMires, workload, profile, witness, assertZeroWitnessFai
   const env = {
     ...process.env,
     CARGO_NET_OFFLINE: "true",
-    RCGJS_STR_PROV_DEBUG: "1",
+    MIRES_STR_PROV_DEBUG: "1",
   };
   delete env.CARGO_INCREMENTAL;
   if (witness === "1") {
-    env.RCGJS_WITNESS_CHECK = "1";
+    env.MIRES_WITNESS_CHECK = "1";
     if (assertZeroWitnessFailures) {
-      env.RCGJS_WITNESS_STRICT = "1";
+      env.MIRES_WITNESS_STRICT = "1";
     } else {
-      delete env.RCGJS_WITNESS_STRICT;
-      delete env.RCGJS_ASSERT_ZERO_WITNESS_FAILURES;
+      delete env.MIRES_WITNESS_STRICT;
+      delete env.MIRES_ASSERT_ZERO_WITNESS_FAILURES;
     }
   } else {
-    delete env.RCGJS_WITNESS_CHECK;
-    delete env.RCGJS_WITNESS_STRICT;
-    delete env.RCGJS_ASSERT_ZERO_WITNESS_FAILURES;
+    delete env.MIRES_WITNESS_CHECK;
+    delete env.MIRES_WITNESS_STRICT;
+    delete env.MIRES_ASSERT_ZERO_WITNESS_FAILURES;
   }
 
   const started = Date.now();

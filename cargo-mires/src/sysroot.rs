@@ -137,10 +137,10 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
         .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
     let rust_opt_level = match opts.rust_opt_level {
         Some(level) => Some(level),
-        None => match env::var("JSC_RUST_OPT_LEVEL") {
+        None => match env::var("MIRES_RUST_OPT_LEVEL") {
             Ok(raw) if !raw.is_empty() => Some(RustOptLevel::parse(&raw).ok_or_else(|| {
                 MiresError::Cli(format!(
-                    "invalid `JSC_RUST_OPT_LEVEL` value `{raw}` (expected 0|1|2|3|s|z)"
+                    "invalid `MIRES_RUST_OPT_LEVEL` value `{raw}` (expected 0|1|2|3|s|z)"
                 ))
             })?),
             _ => None,
@@ -298,7 +298,7 @@ fn ensure_from_installed_bundle(
             manifest.dylib
         )));
     }
-    let mires_link_path = env::var_os("JSC_LINK_BIN")
+    let mires_link_path = env::var_os("MIRES_LINK_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .unwrap_or_else(|| manifest.mires_link.join_onto(bundle_root));

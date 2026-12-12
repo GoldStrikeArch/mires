@@ -337,13 +337,13 @@ pub fn build_mires_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     args
 }
 
-/// Locate the `mires-link` executable via `JSC_LINK_BIN` or the active Mires toolchain without
+/// Locate the `mires-link` executable via `MIRES_LINK_BIN` or the active Mires toolchain without
 /// triggering a sysroot build.
 pub fn resolve_mires_link_bin(
     mires_root_override: Option<&Path>,
     verbose: bool,
 ) -> Result<PathBuf> {
-    if let Some(env_bin) = env::var_os("JSC_LINK_BIN")
+    if let Some(env_bin) = env::var_os("MIRES_LINK_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     {

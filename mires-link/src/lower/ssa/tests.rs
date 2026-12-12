@@ -1407,12 +1407,12 @@ pub(crate) mod check {
     ///
     /// The corpus is whatever `build/` holds, so a checkout that has not run the suites finds
     /// nothing and every property test passes without checking a thing. Setting
-    /// `RCGJS_SSA_FIXTURES_REQUIRED=1` — which `scripts/check.sh` does whenever the fixtures are
+    /// `MIRES_SSA_FIXTURES_REQUIRED=1` — which `scripts/check.sh` does whenever the fixtures are
     /// there — turns that vacuous pass into a failure.
     pub fn require_fixtures(loaded: usize, what: &str) {
         assert!(
-            loaded > 0 || !std::env::var("RCGJS_SSA_FIXTURES_REQUIRED").is_ok_and(|v| v == "1"),
-            "{what}: RCGJS_SSA_FIXTURES_REQUIRED=1 but the corpus loaded no bodies",
+            loaded > 0 || !std::env::var("MIRES_SSA_FIXTURES_REQUIRED").is_ok_and(|v| v == "1"),
+            "{what}: MIRES_SSA_FIXTURES_REQUIRED=1 but the corpus loaded no bodies",
         );
     }
 
@@ -1906,7 +1906,7 @@ pub(crate) mod check {
 }
 
 /// The fixture corpus: every format 20 object under `build/` (the suites' `.o` files), and,
-/// when `RCGJS_SSA_FIXTURES=core`, the `libcore` rlibs of the built sysroots too. Every body is
+/// when `MIRES_SSA_FIXTURES=core`, the `libcore` rlibs of the built sysroots too. Every body is
 /// built, verified, planned, structured, and — where the interpreters can run it — evaluated
 /// against the JIR-S interpreter on generated arguments.
 mod fixtures {
@@ -2051,7 +2051,7 @@ mod fixtures {
                         .collect::<Vec<_>>()
                         .join(" ");
                     *counts.declined.entry(key).or_insert(0) += 1;
-                    if std::env::var("RCGJS_SSA_VERBOSE").is_ok() {
+                    if std::env::var("MIRES_SSA_VERBOSE").is_ok() {
                         eprintln!("declined {label} {name}: {detail}");
                         if detail.contains("takes the address") {
                             for block in body.function_blocks() {
@@ -2137,7 +2137,7 @@ mod fixtures {
 
     fn run_fixtures() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
-        let core = std::env::var("RCGJS_SSA_FIXTURES").is_ok_and(|v| v == "core");
+        let core = std::env::var("MIRES_SSA_FIXTURES").is_ok_and(|v| v == "core");
         let mut paths = Vec::new();
         walk(&root, &mut paths, core);
         let mut counts = Counts::default();

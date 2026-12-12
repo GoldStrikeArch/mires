@@ -1905,7 +1905,7 @@ impl BoxScanAcc {
                 break;
             }
         }
-        if debug_enabled() && std::env::var("RCGJS_HEAP_DEBUG").is_ok_and(|v| v == "2") {
+        if debug_enabled() && std::env::var("MIRES_HEAP_DEBUG").is_ok_and(|v| v == "2") {
             eprintln!(
                 "[heap.zst.dump] erased_keys={:?} obs_keys={:?} edges={:?}",
                 self.zst_erased_refs
@@ -1965,7 +1965,7 @@ impl BoxScanAcc {
                 break;
             }
         }
-        if debug_enabled() && std::env::var("RCGJS_HEAP_DEBUG").is_ok_and(|v| v == "2") {
+        if debug_enabled() && std::env::var("MIRES_HEAP_DEBUG").is_ok_and(|v| v == "2") {
             eprintln!(
                 "[heap.slot.dump] obs={:?} ref2raw={:?} raw_field_proj={} field_slot_keys={:?}",
                 self.observed_slot_ptrs,

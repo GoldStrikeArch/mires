@@ -2,7 +2,7 @@
 //! bounds analysis over live JIR-R functions.
 //!
 //! Computes sound, fail-closed [`ProgramBoundsFacts`] consumed by `opt/range.rs` and independently
-//! re-verified by `opt/witness.rs` under `RCGJS_WITNESS_CHECK=1`:
+//! re-verified by `opt/witness.rs` under `MIRES_WITNESS_CHECK=1`:
 //!
 //! 1. **Immutable static scalar array bounds** (`static_array_bounds`, `static_array_lens`):
 //!    exact `[lo, hi]` element intervals and lengths of immutable `static` unsigned scalar arrays

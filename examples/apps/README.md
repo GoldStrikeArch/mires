@@ -21,7 +21,7 @@ bash scripts/build.sh --locked
 cargo build --release --locked -p cargo-mires
 ```
 
-Run the strict end-to-end matrix across all 4 apps, all 3 build profiles (`dev`, `release-size`, `release-speed`), `RCGJS_WITNESS_CHECK=1`, Node.js (V8), and Bun (JSC, when installed):
+Run the strict end-to-end matrix across all 4 apps, all 3 build profiles (`dev`, `release-size`, `release-speed`), `MIRES_WITNESS_CHECK=1`, Node.js (V8), and Bun (JSC, when installed):
 
 ```bash
 bash scripts/apps-e2e.sh
@@ -38,13 +38,13 @@ APPS_E2E_REPORT_JSON=/tmp/apps-e2e-metrics.json bash scripts/apps-e2e.sh --skip-
 ### What `scripts/apps-e2e.sh` Verifies Per App
 
 1. **Native `cargo test`**: Runs each app's native Rust test suite and captures its deterministic digest.
-2. **Differential unit test parity**: Runs `RCGJS_WITNESS_CHECK=1 cargo mires test --diff --compare-stdout` to verify every unit test outcome and stdout matches native `rustc` byte-for-byte.
-3. **Multi-profile ESM compilation**: Compiles each app with `RCGJS_WITNESS_CHECK=1 cargo mires build --profile <dev|release-size|release-speed>` (with per-build timeout guard, plus `--npm` and `.d.mts` / `package.json` validation on `sql-notebook` and `crypto-vault`).
+2. **Differential unit test parity**: Runs `MIRES_WITNESS_CHECK=1 cargo mires test --diff --compare-stdout` to verify every unit test outcome and stdout matches native `rustc` byte-for-byte.
+3. **Multi-profile ESM compilation**: Compiles each app with `MIRES_WITNESS_CHECK=1 cargo mires build --profile <dev|release-size|release-speed>` (with per-build timeout guard, plus `--npm` and `.d.mts` / `package.json` validation on `sql-notebook` and `crypto-vault`).
 4. **Multi-engine JS verification**: Executes each app's `harness.mjs` under **Node.js (V8)** and **Bun (JSC)**, asserting bit-identical deterministic digest parity with native Rust, interactive FFI / ES6 class / `JsUint8Array` / CSPRNG behavior, and logs raw + gzip bundle sizes.
 
 ## Verified Results (at `7d75c583`, Node.js V8 + Bun JSC — **24/24 PASS**)
 
-All 3 Phase 4C bugs (`MIRES-4C-001`, `MIRES-4C-002`, `MIRES-4C-003`) are resolved on `main` (`b5457980` + `7d75c583`). All 4 apps pass 100% of native `cargo test`, `cargo mires test --diff --compare-stdout` (13/13 unit tests with byte-exact stdout parity), and **all 24/24 app × profile × engine cells** (`dev`, `release-size`, `release-speed` × Node + Bun) with `RCGJS_WITNESS_CHECK=1`:
+All 3 Phase 4C bugs (`MIRES-4C-001`, `MIRES-4C-002`, `MIRES-4C-003`) are resolved on `main` (`b5457980` + `7d75c583`). All 4 apps pass 100% of native `cargo test`, `cargo mires test --diff --compare-stdout` (13/13 unit tests with byte-exact stdout parity), and **all 24/24 app × profile × engine cells** (`dev`, `release-size`, `release-speed` × Node + Bun) with `MIRES_WITNESS_CHECK=1`:
 
 | App | `cargo mires test --diff` | Profile | Deterministic Digest | Raw Size | Gzip Size | Node (V8) | Bun (JSC) |
 | --- | --- | --- | --- | ---: | ---: | --- | --- |

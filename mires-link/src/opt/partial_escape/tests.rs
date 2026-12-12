@@ -1,13 +1,13 @@
 //! The property the pass owes: it changes what a function *is*, never what it computes.
 //!
 //! Every function of the fixture corpus (`build/**/*.o`, and the sysroots' `libcore` too under
-//! `RCGJS_SSA_FIXTURES=core`) is built to JIR-R, run on generated arguments by the JIR-R
+//! `MIRES_SSA_FIXTURES=core`) is built to JIR-R, run on generated arguments by the JIR-R
 //! interpreter, rewritten, verified, and run again — and the two runs have to agree on the result
 //! *and* the call/drop trace. A construct the interpreter does not model traps the same way on
 //! both sides, so it is skipped rather than counted.
 //!
 //! The corpus is whatever `build/` holds, so on a checkout that has not run the suites the test
-//! reports that it found nothing and passes — unless `RCGJS_SSA_FIXTURES_REQUIRED=1` says the
+//! reports that it found nothing and passes — unless `MIRES_SSA_FIXTURES_REQUIRED=1` says the
 //! corpus must be there.
 
 #![allow(
@@ -56,7 +56,7 @@ fn pea_preserves_fixture_semantics() {
 fn run_corpus() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
     let mut counts = Counts::default();
-    let core = std::env::var("RCGJS_SSA_FIXTURES").is_ok_and(|value| value == "core");
+    let core = std::env::var("MIRES_SSA_FIXTURES").is_ok_and(|value| value == "core");
     let mut paths = Vec::new();
     walk(&root, &mut paths, core);
     let mut seen: BTreeMap<u128, ()> = BTreeMap::new();

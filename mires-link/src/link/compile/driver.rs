@@ -3545,7 +3545,7 @@ impl<'a> LaneSession<'a> {
             HeapSnapshot::conservative_dev(str_prov.is_fat())
         };
         // Effects-summary coverage: analysis only, stderr only, computed on demand.
-        if std::env::var("RCGJS_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
+        if std::env::var("MIRES_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
             crate::analysis::effects::print_report(table, &pristine_funcs);
         }
         let pristine_shells = crate::profile::time("lane.A.clone_pristine", || {
@@ -5741,7 +5741,7 @@ pub(crate) fn fold_unused_custom_panic_hook_in_funcs_for(
     if folded_names.is_empty() {
         return folded_names;
     }
-    if std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some() {
+    if std::env::var_os("MIRES_STR_PROV_DEBUG").is_some() {
         eprintln!(
             "[panic-hook] folded {} unused `has_custom_hook` symbol(s) to false",
             folded_names.len()
@@ -5879,13 +5879,13 @@ pub(super) fn build_funcs(
 fn opt_debug_func() -> Option<&'static str> {
     static FILTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     FILTER
-        .get_or_init(|| std::env::var("RCGJS_OPT_DEBUG_FUNC").ok())
+        .get_or_init(|| std::env::var("MIRES_OPT_DEBUG_FUNC").ok())
         .as_deref()
 }
 
 fn repr_debug_solve() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("RCGJS_REPR_DEBUG_SOLVE").is_ok())
+    *ENABLED.get_or_init(|| std::env::var("MIRES_REPR_DEBUG_SOLVE").is_ok())
 }
 
 /// Shared immutable inputs for [`prepare_opt_func`].
@@ -6130,7 +6130,7 @@ fn prepare_opt_func(
             Err(decline)
         }
         Ok(func) => {
-            // The `RCGJS_O_DEBUG_FUNC` precedent, after the per-item passes: the exact `Func`
+            // The `MIRES_O_DEBUG_FUNC` precedent, after the per-item passes: the exact `Func`
             // the alloc analysis counts and the printer prints.
             if opt_debug_func().is_some_and(|filter| name.as_str().contains(filter)) {
                 eprintln!("opt-func: {} = {:#?}", name.as_str(), func.as_func());
@@ -6377,7 +6377,7 @@ fn lower_one_item(
     if touched && lcx.fault.is_some_and(|item| name.as_str().contains(item)) {
         result = Err(Decline::Lower(LowerDecline::Other {
             op: OpClass::Region,
-            detail: "JSC_JIR_ABI_FAULT".to_owned(),
+            detail: "MIRES_JIR_ABI_FAULT".to_owned(),
         }));
     }
     if touched && repr_debug_solve() {
@@ -7094,7 +7094,7 @@ fn native_body_item(
     }
 }
 
-/// The item substring `JSC_JIR_ABI_FAULT` names, if any.
+/// The item substring `MIRES_JIR_ABI_FAULT` names, if any.
 ///
 /// A **test-only** hook, and the only reason it is read in every build rather than behind
 /// `debug_assertions` is that the fixtures run the release linker. What it does is make one item
@@ -7103,7 +7103,7 @@ fn native_body_item(
 /// the baseline ABI. It can only ever make the link step keep *less* of a plan, so a build that
 /// sets it by accident is slower, never wrong.
 fn abi_fault() -> Option<String> {
-    std::env::var("JSC_JIR_ABI_FAULT")
+    std::env::var("MIRES_JIR_ABI_FAULT")
         .ok()
         .filter(|item| !item.is_empty())
 }

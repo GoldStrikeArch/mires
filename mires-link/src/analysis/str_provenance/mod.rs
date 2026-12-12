@@ -73,7 +73,7 @@ const MAX_WITNESSES: usize = 4;
 const MAX_WITNESS_FUNCS: usize = 256;
 const TINY_CALLEE_CLOSURE_LIMIT: usize = 16;
 
-/// Override policy controlled by `JSC_STR_PROVENANCE=auto|fat|off`.
+/// Override policy controlled by `MIRES_STR_PROVENANCE=auto|fat|off`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StrProvenanceMode {
     /// Run whole-program demand analysis (default).
@@ -84,9 +84,9 @@ pub enum StrProvenanceMode {
     Off,
 }
 
-/// Reads `JSC_STR_PROVENANCE` (`auto`, `fat`, `off`; defaults to `auto`).
+/// Reads `MIRES_STR_PROVENANCE` (`auto`, `fat`, `off`; defaults to `auto`).
 pub fn env_mode() -> StrProvenanceMode {
-    match std::env::var("JSC_STR_PROVENANCE").ok().as_deref() {
+    match std::env::var("MIRES_STR_PROVENANCE").ok().as_deref() {
         Some("fat" | "FAT" | "1" | "true") => StrProvenanceMode::Fat,
         Some("off" | "OFF" | "0" | "false") => StrProvenanceMode::Off,
         _ => StrProvenanceMode::Auto,
@@ -96,7 +96,7 @@ pub fn env_mode() -> StrProvenanceMode {
 fn str_prov_debug_level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
     *LEVEL.get_or_init(
-        || match std::env::var("RCGJS_STR_PROV_DEBUG").ok().as_deref() {
+        || match std::env::var("MIRES_STR_PROV_DEBUG").ok().as_deref() {
             None | Some("" | "0") => 0,
             Some("2" | "verbose") => 2,
             Some(_) => 1,
@@ -125,10 +125,10 @@ pub enum StrProvenancePlan {
         trigger_funcs: BTreeSet<JsName>,
     },
     /// Fat-slice `&str` is required AND owned-`String` provenance was observed (or forced via
-    /// `JSC_STR_PROVENANCE=fat`), disabling universal native `{ s, cap }` `String`.
+    /// `MIRES_STR_PROVENANCE=fat`), disabling universal native `{ s, cap }` `String`.
     FatObserved {
         /// Non-stdlib functions that directly observe `&str` provenance (empty when forced via
-        /// `JSC_STR_PROVENANCE=fat`).
+        /// `MIRES_STR_PROVENANCE=fat`).
         trigger_funcs: BTreeSet<JsName>,
     },
 }
@@ -340,7 +340,7 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
     match mode {
         StrProvenanceMode::Fat => {
             if debug {
-                eprintln!("[str-prov] forced fat_str=true via JSC_STR_PROVENANCE=fat");
+                eprintln!("[str-prov] forced fat_str=true via MIRES_STR_PROVENANCE=fat");
             }
             return (
                 AnalysisState {
@@ -357,7 +357,7 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
         }
         StrProvenanceMode::Off => {
             if debug {
-                eprintln!("[str-prov] forced fat_str=false via JSC_STR_PROVENANCE=off");
+                eprintln!("[str-prov] forced fat_str=false via MIRES_STR_PROVENANCE=off");
             }
             return (
                 AnalysisState {

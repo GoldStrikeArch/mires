@@ -13,7 +13,7 @@
 //!
 //! The first half calls the intrinsic on such a pointer directly, which needs no inliner, so the
 //! suite pins it in every mode; the second is the slice comparisons themselves, which reach it only
-//! under `JSC_RUST_MIR_INLINE=on scripts/test.sh 345_byte_compare_heap_pointer` (the suite runs with
+//! under `MIRES_RUST_MIR_INLINE=on scripts/test.sh 345_byte_compare_heap_pointer` (the suite runs with
 //! the inliner off). Only equality is printed: the sign of an unequal answer is the order of two
 //! elements here and of two bytes natively.
 

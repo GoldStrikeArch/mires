@@ -95,7 +95,7 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
     let mut cmd = Command::new("rustc");
     cmd.args(&rustc_args);
     sysroot::scrub_cargo_env(&mut cmd);
-    cmd.env("JSC_LINK_BIN", &toolchain.mires_link_path)
+    cmd.env("MIRES_LINK_BIN", &toolchain.mires_link_path)
         .stdout(match cfg.message_format {
             MessageFormat::Human => Stdio::inherit(),
             MessageFormat::Json => Stdio::null(),

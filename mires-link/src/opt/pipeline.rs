@@ -14,7 +14,7 @@
 //! only removes `Assert` ops — it never renumbers; the trailing `dce` then sweeps the dead
 //! comparisons and length reads the removed asserts leave, with witnesses of its own.
 //!
-//! `RCGJS_JIR_PASSES` selects a subset of the passes by name for the metamorphic
+//! `MIRES_JIR_PASSES` selects a subset of the passes by name for the metamorphic
 //! matrix: a comma-separated list out of
 //! `constprop,inline,devirt,pea,host-args,slice-iter,range,dce`; unset runs them all. `dce` maps to
 //! the deletions and the discriminant threading, `constprop` to the constant-value parameter merge;
@@ -24,9 +24,9 @@
 //! are accepted and ignored.
 //!
 //! Every class-named rewrite records a [`Witness`], and the group ends with the independent
-//! [`witness::check_all`] in debug builds and under `RCGJS_WITNESS_CHECK=1`. A failed check is a
-//! `proof.witness` decline: the item falls back, the link goes on. `RCGJS_WITNESS_FAULT=1`
-//! corrupts every recorded witness before the check. `RCGJS_WITNESS_FAULT=slice-iterator`
+//! [`witness::check_all`] in debug builds and under `MIRES_WITNESS_CHECK=1`. A failed check is a
+//! `proof.witness` decline: the item falls back, the link goes on. `MIRES_WITNESS_FAULT=1`
+//! corrupts every recorded witness before the check. `MIRES_WITNESS_FAULT=slice-iterator`
 //! corrupts only the exact slice-cursor witness.
 
 use crate::analysis::arena::ProgramBoundsFacts;
@@ -377,7 +377,7 @@ pub fn optimize_verified_with_facts_and_effects<S>(
     Ok(target.into_verified())
 }
 
-/// Runs the lane's optimizer without injecting `RCGJS_WITNESS_FAULT`, for planning and sizing
+/// Runs the lane's optimizer without injecting `MIRES_WITNESS_FAULT`, for planning and sizing
 /// probes that precede Phase C transactional lowering.
 pub fn optimize_for_probe(
     func: &mut Func,

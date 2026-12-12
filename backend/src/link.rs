@@ -37,7 +37,7 @@ use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
 /// The environment variable that names the `mires-link` binary, for a build tree that does not keep
 /// it beside the dylib.
-const BIN_ENV: &str = "JSC_LINK_BIN";
+const BIN_ENV: &str = "MIRES_LINK_BIN";
 
 /// The `CodegenBackend::link` hook.
 pub(crate) fn link(
@@ -259,7 +259,7 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
 
 /// Where the `mires-link` binary is.
 ///
-/// `JSC_LINK_BIN` wins, for a build tree that keeps the two apart. Otherwise it is the sibling of
+/// `MIRES_LINK_BIN` wins, for a build tree that keeps the two apart. Otherwise it is the sibling of
 /// this dylib, which is where `cargo build -p rustc_codegen_mires -p mires-link` puts both of them —
 /// and the dylib's own path is the one rustc was given on the command line, because a dylib loaded
 /// into rustc cannot ask for it any other way (`current_exe` is rustc's).

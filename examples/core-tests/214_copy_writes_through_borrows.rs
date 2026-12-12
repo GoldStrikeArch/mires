@@ -10,7 +10,7 @@
 //!
 //! The moved-copy, `ptr::write`, `mem::swap`, closure, struct-update, transparent-aggregate and
 //! reborrow cases are wrong on the base linker under `js-profile=release-balanced`, with and
-//! without `JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on`; the others are neighbours that were
+//! without `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on`; the others are neighbours that were
 //! already right. The expectations come from this file run natively at `-O0` and `-O3`.
 
 #![no_std]
