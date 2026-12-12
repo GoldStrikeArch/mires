@@ -203,6 +203,7 @@ cargo +stable check --manifest-path "$crate_dir/Cargo.toml" --target-dir "$tmp/t
 echo "==> Building ecosystem consumer with cargo-mires --release --npm"
 "$cargo_mires" build --manifest-path "$crate_dir/Cargo.toml" --release --npm --out-dir "$tmp/out" --target-dir "$tmp/target" --mires-root "$root"
 
+# shellcheck disable=SC2016
 node --input-type=module -e '
   import assert from "node:assert/strict";
   import fs from "node:fs";
