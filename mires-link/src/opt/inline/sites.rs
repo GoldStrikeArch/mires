@@ -119,7 +119,7 @@ impl SiteCollector<'_> {
                 RTerm::Invoke { unwind, .. }
                     if op.result.is_some_and(|r| unwind.args.contains(&r))
             );
-            if !speed || unwind_uses_result {
+            if !(speed || self.config.allow_std_post_repr) || unwind_uses_result {
                 return Some(Err(InlineDecline::ExceptionalControlFlow));
             }
         }

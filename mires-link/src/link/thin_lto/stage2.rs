@@ -608,6 +608,11 @@ impl EffectiveHeapState {
         }
     }
 
+    fn modes_upgraded_by(&self, heap: &HeapPlan) -> bool {
+        (heap.native_string_enabled && !self.locked_native_modes.0)
+            || (heap.native_vec_enabled && !self.locked_native_modes.1)
+    }
+
     fn refresh_from_partition_facts(
         &mut self,
         plan: &ThinLtoPlan,
@@ -618,6 +623,11 @@ impl EffectiveHeapState {
             return;
         };
         let fact_refs: Vec<&heap_partition_facts::PartitionHeapFacts> = facts.iter().collect();
+        let iso_override = if repr_bodies.is_empty() {
+            plan.heap_iso_override
+        } else {
+            None
+        };
         let solved =
             heap_partition_facts::solve_heap_and_byte_views_from_partition_facts_with_allocator(
                 &fact_refs,
@@ -626,7 +636,7 @@ impl EffectiveHeapState {
                 plan.str_prov.is_fat(),
                 plan.str_prov.string_observed(),
                 repr_bodies,
-                plan.heap_iso_override,
+                iso_override,
             );
         self.byte_views = solved.byte_views;
         self.heap = solved.analysis.plan;
@@ -641,14 +651,13 @@ impl EffectiveHeapState {
         self.has_int_to_ptr = solved.analysis.has_int_to_ptr;
     }
 
-    fn refresh_from_funcs<F: std::borrow::Borrow<Func> + Sync>(
-        &mut self,
+    fn compute_from_funcs<F: std::borrow::Borrow<Func> + Sync>(
         table: &BTreeMap<JsName, LinkItem>,
         funcs: &BTreeMap<JsName, Result<F, Decline>>,
         repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
         plan: &ThinLtoPlan,
         opts: &Opts,
-    ) {
+    ) -> (ByteViewPlan, crate::analysis::heap::HeapAnalysis) {
         let byte_views = crate::analysis::byte_views::analyze_reachable(
             table,
             funcs,
@@ -666,6 +675,18 @@ impl EffectiveHeapState {
             plan.str_prov.string_observed(),
             Some(&plan.pod_flat),
         );
+        (byte_views, analysis)
+    }
+
+    fn install_from_funcs<F: std::borrow::Borrow<Func> + Sync>(
+        &mut self,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+        plan: &ThinLtoPlan,
+        byte_views: ByteViewPlan,
+        analysis: crate::analysis::heap::HeapAnalysis,
+    ) {
         self.byte_views = byte_views;
         self.heap = analysis.plan;
         if !repr_bodies.is_empty() {
@@ -685,6 +706,19 @@ impl EffectiveHeapState {
         };
         self.plain_box_only = analysis.plain_box_only;
         self.has_int_to_ptr = analysis.has_int_to_ptr;
+    }
+
+    fn refresh_from_funcs<F: std::borrow::Borrow<Func> + Sync>(
+        &mut self,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+        plan: &ThinLtoPlan,
+        opts: &Opts,
+    ) {
+        let (byte_views, analysis) =
+            Self::compute_from_funcs(table, funcs, repr_bodies, plan, opts);
+        self.install_from_funcs(table, funcs, repr_bodies, plan, byte_views, analysis);
     }
 
     fn fast_direct_bytes(&self) -> bool {
@@ -988,9 +1022,10 @@ fn run_thin_lto_misses(
         run_whole_program_post_o_refresh(
             table,
             &live,
+            &drop_glue_index,
             &mut part_pre_abi,
             &mut extra_pre_abi,
-            &repr,
+            &mut repr,
             &mut eff_heap,
             plan,
             opts,
@@ -1338,9 +1373,10 @@ fn collect_base_abi_excluded(
 fn run_whole_program_post_o_refresh(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
+    drop_glue_index: &DropGlueIndex,
     part_pre_abi: &mut [PartitionPreAbi],
     extra_pre_abi: &mut PreAbiFuncMap,
-    repr: &ReprOutcome,
+    repr: &mut ReprOutcome,
     eff_heap: &mut EffectiveHeapState,
     plan: &mut ThinLtoPlan,
     opts: &Opts,
@@ -1358,7 +1394,58 @@ fn run_whole_program_post_o_refresh(
             plan.str_prov
                 .observe_string_provenance(post_prov.string_provenance_observed());
         }
-        eff_heap.refresh_from_funcs(table, &all_refs, &repr.bodies, plan, opts);
+        let (byte_views, analysis) =
+            EffectiveHeapState::compute_from_funcs(table, &all_refs, &repr.bodies, plan, opts);
+        // Mirror monolithic `driver.rs`: when Phase O + `repr.bodies` eliminate raw-allocator
+        // fallbacks (e.g. `hashbrown` or `from_iter_in_place` -> `shrink_impl_runtime`) and unlock
+        // `native_string_enabled` / `native_vec_enabled`, re-emit `repr.bodies` against the
+        // upgraded `HeapPlan` instead of clamping the upgrade back down to stale pre-repr modes.
+        if !repr.bodies.is_empty() && eff_heap.modes_upgraded_by(&analysis.plan) {
+            let repr_live = crate::analysis::heap::filter_live_for_repr(
+                table,
+                &all_refs,
+                live,
+                opts,
+                &analysis.plan,
+            );
+            let repr_cx = crate::plan::native_types::ReprCx {
+                opts,
+                drop_glue: drop_glue_index,
+                heap: &analysis.plan,
+            };
+            let new_repr = crate::profile::time("thin_lto.b1_native_types.post_o", || {
+                crate::plan::native_types::plan_and_commit(table, &all_refs, &repr_live, &repr_cx)
+            });
+            let (verify_bv, verify_analysis) = EffectiveHeapState::compute_from_funcs(
+                table,
+                &all_refs,
+                &new_repr.bodies,
+                plan,
+                opts,
+            );
+            let upgraded_modes = (
+                analysis.plan.native_string_enabled,
+                analysis.plan.native_vec_enabled,
+            );
+            if (
+                verify_analysis.plan.native_string_enabled,
+                verify_analysis.plan.native_vec_enabled,
+            ) == upgraded_modes
+            {
+                *repr = new_repr;
+                eff_heap.locked_native_modes = upgraded_modes;
+                eff_heap.install_from_funcs(
+                    table,
+                    &all_refs,
+                    &repr.bodies,
+                    plan,
+                    verify_bv,
+                    verify_analysis,
+                );
+                return;
+            }
+        }
+        eff_heap.install_from_funcs(table, &all_refs, &repr.bodies, plan, byte_views, analysis);
     });
 
     let passes = PassConfig::from_opts(opts);
