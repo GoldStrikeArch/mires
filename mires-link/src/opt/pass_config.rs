@@ -27,6 +27,7 @@ pub enum JirPass {
     SliceForward = 8,
     Gvn = 9,
     InlineProbe = 10,
+    Licm = 11,
 }
 
 impl JirPass {
@@ -56,7 +57,7 @@ impl JirPass {
             Self::Inline => Some("inline"),
             Self::Devirt => Some("devirt"),
             Self::HostArgs => Some("host-args"),
-            Self::SliceForward | Self::Gvn | Self::InlineProbe => None,
+            Self::SliceForward | Self::Gvn | Self::InlineProbe | Self::Licm => None,
         }
     }
 
@@ -73,6 +74,7 @@ impl JirPass {
             Self::SliceForward => "slice-forward",
             Self::Gvn => "gvn",
             Self::InlineProbe => "inline-probe",
+            Self::Licm => "licm",
         }
     }
 }

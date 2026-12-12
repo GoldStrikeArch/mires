@@ -115,12 +115,12 @@ impl Hasher for FastHasher {
 
 type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
-const FLAG_EXCLUDED: u8 = 1 << 0;
-const FLAG_MUTATED: u8 = 1 << 1;
-const FLAG_WRITTEN: u8 = 1 << 2;
+pub(super) const FLAG_EXCLUDED: u8 = 1 << 0;
+pub(super) const FLAG_MUTATED: u8 = 1 << 1;
+pub(super) const FLAG_WRITTEN: u8 = 1 << 2;
 
 #[inline]
-fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
+pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
     let desc = table.get(ty)?;
     if desc.js.peeled == ty {
         Some(desc)
@@ -524,7 +524,7 @@ impl<V: Copy> ScopedDenseMap<V> {
 /// Canonical operand key used inside expression and projection keys so duplicate scalar literals
 /// match without un-inlining `OpKind::Const`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum OperandKey {
+pub(super) enum OperandKey {
     Val(ValueId),
     Const { bits: u128, ty: TypeId },
 }
@@ -685,13 +685,13 @@ enum ExprKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum PlaceRoot {
+pub(super) enum PlaceRoot {
     Value(ValueId),
     Cell(CellId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum ProjKey {
+pub(super) enum ProjKey {
     Deref,
     Field {
         field: u32,
@@ -715,7 +715,7 @@ enum ProjKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum StdReadOp {
+pub(super) enum StdReadOp {
     VecLen,
     VecCapacity,
     VecIsEmpty,
@@ -729,7 +729,7 @@ enum StdReadOp {
 }
 
 impl StdReadOp {
-    fn from_standard(op: StandardOperation) -> Option<Self> {
+    pub(super) fn from_standard(op: StandardOperation) -> Option<Self> {
         Some(match op {
             StandardOperation::VecLen => Self::VecLen,
             StandardOperation::VecCapacity => Self::VecCapacity,
@@ -1611,11 +1611,11 @@ impl GvnState<'_> {
     }
 }
 
-type DefsTable = IndexVec<ValueId, Option<(RBlockId, u32)>>;
+pub(super) type DefsTable = IndexVec<ValueId, Option<(RBlockId, u32)>>;
 
 /// Pre-scans `func` in a single pass to index op definitions and pack moved/mutated/written
 /// flags per value (avoiding `DefUse::of`'s full use-count walk and 3 separate bool tables).
-fn scan_defs_and_flags(func: &Func) -> (DefsTable, IndexVec<ValueId, u8>) {
+pub(super) fn scan_defs_and_flags(func: &Func) -> (DefsTable, IndexVec<ValueId, u8>) {
     let n = func.values.len();
     let mut defs: IndexVec<ValueId, Option<(RBlockId, u32)>> = IndexVec::from_elem(None, n);
     let mut flags: IndexVec<ValueId, u8> = IndexVec::from_elem(0, n);
@@ -1744,7 +1744,12 @@ fn step_safe_place_ty(
 /// Normalizes `ProjKey::ConstIndex { offset, from_end: true }` steps on fixed-size arrays
 /// `[T; N]` into `from_end: false` (`N - offset`) so front- and back-indexed array places share
 /// one canonical key and alias accurately.
-fn normalize_place_path(func: &Func, table: &TypeTable, root: PlaceRoot, path: &mut [ProjKey]) {
+pub(super) fn normalize_place_path(
+    func: &Func,
+    table: &TypeTable,
+    root: PlaceRoot,
+    path: &mut [ProjKey],
+) {
     let mut cur_ty = place_root_ty(func, root);
     let mut pending_variant: Option<u32> = None;
     for step in path.iter_mut() {
@@ -1777,7 +1782,12 @@ fn normalize_place_path(func: &Func, table: &TypeTable, root: PlaceRoot, path: &
 
 /// Returns `true` iff every step of `(root, path)` traverses only safe references and non-union
 /// aggregates.
-fn is_safe_ref_place(func: &Func, table: &TypeTable, root: PlaceRoot, path: &[ProjKey]) -> bool {
+pub(super) fn is_safe_ref_place(
+    func: &Func,
+    table: &TypeTable,
+    root: PlaceRoot,
+    path: &[ProjKey],
+) -> bool {
     let mut cur_ty = place_root_ty(func, root);
     let mut pending_variant: Option<u32> = None;
     for &step in path {
@@ -1799,7 +1809,7 @@ fn is_safe_ref_place(func: &Func, table: &TypeTable, root: PlaceRoot, path: &[Pr
 ///    (same `from_end` polarity, different `offset`) on an `Array`/`Slice` at step `k`.
 /// 4. No `ProjKey::Deref` in either remaining suffix `k + 1..` (preventing aliasing through
 ///    disjoint pointer fields that point to the same target memory).
-fn places_provably_disjoint(
+pub(super) fn places_provably_disjoint(
     func: &Func,
     table: &TypeTable,
     root_a: PlaceRoot,
@@ -1873,7 +1883,7 @@ fn places_provably_disjoint(
 /// Whether a value of `def` is a direct, non-cloned, non-ZST `Baseline` value safe to share across
 /// dominated uses without introducing JS object-identity aliasing.
 #[inline]
-fn is_cse_result_ty(table: &TypeTable, def: ValueDef) -> bool {
+pub(super) fn is_cse_result_ty(table: &TypeTable, def: ValueDef) -> bool {
     def.carrier == Carrier::Baseline
         && table
             .get(def.ty)
@@ -1915,7 +1925,7 @@ fn canonical_scalar_bits(table: &TypeTable, ty: TypeId, bits: u128, bytes: u8) -
 
 /// Exhaustive soundness check: returns `true` if `op` may mutate memory or observe a barrier that
 /// invalidates cached loads in Table 2.
-fn may_mutate_memory(
+pub(super) fn may_mutate_memory(
     op: &Op,
     func: &Func,
     table: &TypeTable,

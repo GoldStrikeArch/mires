@@ -19,6 +19,7 @@ pub mod devirtualize;
 pub mod gvn;
 pub mod host_args;
 pub mod inline;
+pub mod licm;
 pub mod partial_escape;
 pub mod pass_config;
 pub mod pipeline;

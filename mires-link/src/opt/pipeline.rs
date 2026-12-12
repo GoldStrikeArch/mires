@@ -290,6 +290,57 @@ fn run_dce_step<T: PipelineTarget>(
     Ok((target, changed))
 }
 
+/// Runs typed loop-invariant code motion followed by dominator-tree GVN and cleanup DCE.
+fn run_licm_and_gvn<T: PipelineTarget>(
+    mut target: T,
+    cx: &PipelineCx<'_>,
+    dce_options: &dce::Options<'_>,
+    stats: &mut OptStats,
+    any_changed: &mut bool,
+) -> Result<(T, bool), Decline> {
+    let (next, licm_changed) = target.run_step(cx, JirPass::Licm, any_changed, |func| {
+        let changed = crate::profile::time("opt.licm", || {
+            super::licm::run(func, cx.table, Some(cx.interns), cx.effects)
+        });
+        if changed {
+            PassResult::Changed(true)
+        } else {
+            PassResult::Unchanged(false)
+        }
+    })?;
+    target = next;
+    let (epoch, gvn_changed) = WitnessedTarget::begin(target).run_step(
+        cx,
+        JirPass::Gvn,
+        any_changed,
+        |func, witnesses| {
+            let changed = crate::profile::time("opt.gvn", || {
+                super::gvn::run_with_interns_and_effects(
+                    func,
+                    cx.table,
+                    Some(cx.interns),
+                    cx.effects,
+                    witnesses,
+                )
+            });
+            if changed {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        },
+    )?;
+    target = epoch.finish_and_check(cx, stats)?;
+    if licm_changed || gvn_changed {
+        stats.ast_dce_changed = true;
+    }
+    if gvn_changed {
+        let (next, _) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+        target = next;
+    }
+    Ok((target, licm_changed || gvn_changed))
+}
+
 /// Runs the lane's optimizer over one function, in place.
 ///
 /// Each pass runs only when `opts.applies` its name, and is verified only when it changed
@@ -587,34 +638,12 @@ fn run<T: PipelineTarget>(
     }
 
     if cx.mode.runs_gvn_and_range() && passes.ssa_gvn() {
-        let (epoch, gvn_changed) = WitnessedTarget::begin(target).run_step(
-            cx,
-            JirPass::Gvn,
-            &mut any_changed,
-            |func, witnesses| {
-                let changed = crate::profile::time("opt.gvn", || {
-                    super::gvn::run_with_interns_and_effects(
-                        func,
-                        table,
-                        Some(interns),
-                        cx.effects,
-                        witnesses,
-                    )
-                });
-                if changed {
-                    PassResult::Changed(true)
-                } else {
-                    PassResult::Unchanged(false)
-                }
-            },
-        )?;
-        target = epoch.finish_and_check(cx, stats)?;
-        if gvn_changed {
+        let (next, gvn_or_licm_changed) =
+            run_licm_and_gvn(target, cx, &dce_options, stats, &mut any_changed)?;
+        target = next;
+        if gvn_or_licm_changed {
             pea_clean = false;
             promote_clean = false;
-            stats.ast_dce_changed = true;
-            let (next, _) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
-            target = next;
         }
     }
 
