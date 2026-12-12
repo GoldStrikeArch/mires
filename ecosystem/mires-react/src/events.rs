@@ -395,7 +395,43 @@ impl From<JsCallback<(), ()>> for Callback<()> {
     }
 }
 
+#[doc(hidden)]
+pub struct OptCbSome;
+
+#[doc(hidden)]
+pub struct OptCbOption;
+
+/// Converts a closure, [`Callback<T>`], or `Option<Callback<T>>` into an optional callback prop.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as an optional callback prop (`Option<{Cb}>`)",
+    label = "expected a closure, `{Cb}`, `Option<{Cb}>`, or `None`",
+    note = "ensure the closure parameter type matches `{Cb}` (e.g. `move |ev| ...` or `Callback::new(...)`)"
+)]
+pub trait IntoOptionalCallback<Cb, M> {
+    /// Converts `self` into `Option<Cb>`.
+    fn into_optional_callback(self) -> Option<Cb>;
+}
+
+impl<T, V: Into<Callback<T>>> IntoOptionalCallback<Callback<T>, OptCbSome> for V {
+    #[inline(always)]
+    fn into_optional_callback(self) -> Option<Callback<T>> {
+        Some(self.into())
+    }
+}
+
+impl<T> IntoOptionalCallback<Callback<T>, OptCbOption> for Option<Callback<T>> {
+    #[inline(always)]
+    fn into_optional_callback(self) -> Option<Callback<T>> {
+        self
+    }
+}
+
 /// Converts a closure, [`Callback`], or typed [`JsFn`] into a React event handler prop value.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid React event handler for `{E}`",
+    label = "expected a closure `move |ev: {E}| ...`, `Callback<{E}>`, or `JsFn<({E},), ()>`",
+    note = "captured `State<T>`, `Ref<T>`, `Memo<T>`, and `Callback<T>` handles are `Copy`; clone owned values before moving them into the closure"
+)]
 pub trait IntoEventHandler<E> {
     /// Converts `self` into a JavaScript event handler function value.
     fn into_event_handler(self) -> JsValue;

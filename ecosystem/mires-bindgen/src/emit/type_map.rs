@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    ExportKind, TsInterface, TsInterfaceMember, TsLiteral, TsParam, TsPrimitive, TsType,
-    TsTypeAlias, TsTypeRef, TypePredicate,
+    ExportKind, MappedOptional, TsInterface, TsInterfaceMember, TsLiteral, TsParam, TsPrimitive,
+    TsType, TsTypeAlias, TsTypeRef, TypePredicate,
 };
 
 use super::ident::{sanitize_snake_ident, sanitize_type_ident};
@@ -16,10 +16,10 @@ use super::rust_type::{
 };
 use super::scope::{ScopeId, SymbolShape};
 use super::ts_ops::{
-    build_type_param_subst, extract_object_interface_parts, flatten_union,
-    insert_or_override_member, instantiate_type_alias, is_string_branded_intersection,
-    is_utility_name, is_utility_type_ref, strip_nullish, strip_undefined, substitute_iface_member,
-    substitute_type_ref, unwrap_parens,
+    build_type_param_subst, extract_object_interface_parts, extract_string_literal_union,
+    flatten_union, insert_or_override_member, instantiate_type_alias,
+    is_string_branded_intersection, is_utility_name, is_utility_type_ref, strip_nullish,
+    strip_undefined, substitute_iface_member, substitute_type, substitute_type_ref, unwrap_parens,
 };
 
 impl IndexedProgram {
@@ -144,6 +144,38 @@ impl IndexedProgram {
                 self.map_union_type(members, pos, scope_id, type_params, self_name, sink)
             }
             TsType::Intersection(_) => RustType::js_value(),
+            TsType::IndexedAccess { .. }
+            | TsType::KeyOf(_)
+            | TsType::TypeQuery(_)
+            | TsType::Conditional { .. }
+            | TsType::Mapped { .. } => {
+                if let Some(evaluated) = self.eval_ts_type(ty, scope_id, &mut BTreeSet::new(), 20) {
+                    return self.map_type(&evaluated, pos, scope_id, type_params, self_name, sink);
+                }
+                if let Some(sink) = sink {
+                    let msg = match ty {
+                        TsType::IndexedAccess { .. } => {
+                            "indexed access type `T[K]` degraded to `JsValue`".to_owned()
+                        }
+                        TsType::KeyOf(_) => {
+                            "`keyof` type operator degraded to `JsValue`".to_owned()
+                        }
+                        TsType::TypeQuery(path) => {
+                            format!("`typeof {}` degraded to `JsValue`", path.join("."))
+                        }
+                        TsType::Conditional { .. } => {
+                            "conditional type `T extends U ? X : Y` degraded to `JsValue`"
+                                .to_owned()
+                        }
+                        TsType::Mapped { .. } => {
+                            "mapped type `{ [K in ...]: ... }` degraded to `JsValue`".to_owned()
+                        }
+                        _ => unreachable!(),
+                    };
+                    sink.warnings.push(msg);
+                }
+                RustType::js_value()
+            }
             TsType::Unknown(raw) => {
                 if raw.starts_with('`') && raw.ends_with('`') {
                     Self::map_primitive_ty(TsPrimitive::String, pos)
@@ -266,7 +298,27 @@ impl IndexedProgram {
         }) {
             RustType::Primitive(RustPrimitive::Bool)
         } else {
-            RustType::js_value()
+            // If every non-nullish arm lowers to the exact same Rust type (common when merging
+            // overloaded component signatures or redundant TS unions like `T | T | undefined`),
+            // preserve that concrete type instead of degrading to `JsValue`.
+            let mut first: Option<RustType> = None;
+            let mut all_same = true;
+            for arm in &non_null {
+                let mapped = self.map_type(arm, pos, scope_id, type_params, self_name, None);
+                match &first {
+                    None => first = Some(mapped),
+                    Some(prev) if *prev == mapped => {}
+                    Some(_) => {
+                        all_same = false;
+                        break;
+                    }
+                }
+            }
+            if all_same {
+                first.unwrap_or_else(RustType::js_value)
+            } else {
+                RustType::js_value()
+            }
         };
 
         if has_nullish {
@@ -289,7 +341,7 @@ impl IndexedProgram {
         scope_id: ScopeId<'_>,
         type_params: &BTreeSet<String>,
         self_name: Option<&str>,
-        sink: Option<&mut EmitSink>,
+        mut sink: Option<&mut EmitSink>,
     ) -> RustType {
         if type_ref.path.len() == 1 {
             let name = &type_ref.path[0];
@@ -416,17 +468,32 @@ impl IndexedProgram {
                 | "PropertyKey"
                 | "ThisParameterType"
                 | "OmitThisParameter"
-                | "ReturnType"
                 | "Parameters"
                 | "ConstructorParameters"
                 | "InstanceType"
                 | "Awaited"
-                | "Exclude"
-                | "Extract"
                 | "Uppercase"
                 | "Lowercase"
                 | "Capitalize"
                 | "Uncapitalize" => {
+                    return RustType::js_value();
+                }
+                "ReturnType" | "Exclude" | "Extract" => {
+                    if let Some(evaluated) = self.eval_ts_type(
+                        &TsType::Reference(type_ref.clone()),
+                        scope_id,
+                        &mut BTreeSet::new(),
+                        20,
+                    ) {
+                        return self.map_type(
+                            &evaluated,
+                            pos,
+                            scope_id,
+                            type_params,
+                            self_name,
+                            sink,
+                        );
+                    }
                     return RustType::js_value();
                 }
                 _ => {}
@@ -438,10 +505,15 @@ impl IndexedProgram {
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
                 if pos == TypePos::ReactProp {
-                    if let Some(cb_ty) =
-                        self.try_inline_react_callback_alias(name, scope_id, &type_ref.type_args)
-                    {
-                        return cb_ty;
+                    if let Some(mapped) = self.try_map_react_prop_alias(
+                        name,
+                        type_ref,
+                        scope_id,
+                        type_params,
+                        self_name,
+                        sink.as_deref_mut(),
+                    ) {
+                        return mapped;
                     }
                 }
                 if matches!(pos, TypePos::Field | TypePos::ReactProp) {
@@ -563,16 +635,12 @@ impl IndexedProgram {
         self_name: Option<&str>,
         sink: Option<&mut EmitSink>,
     ) -> Option<RustType> {
-        // Only void/any/unknown-returning 0-or-1-arg functions map to `mires_react::Callback<T>`.
-        // Render props (`(item: T) => ReactNode`) and multi-arg functions remain `JsFn<...>`.
+        // Only void/undefined/any-returning 0-or-1-arg functions map to `mires_react::Callback<T>`.
+        // Value-returning selectors (`(s: T) => U` where `U` defaults to `unknown`) and render
+        // props (`(item: T) => ReactNode`) remain `JsFn<...>`.
         let is_void_like = matches!(
             unwrap_parens(return_type),
-            TsType::Primitive(
-                TsPrimitive::Void
-                    | TsPrimitive::Undefined
-                    | TsPrimitive::Any
-                    | TsPrimitive::Unknown
-            )
+            TsType::Primitive(TsPrimitive::Void | TsPrimitive::Undefined | TsPrimitive::Any)
         );
         if !is_void_like || params.len() > 1 || params.iter().any(|p| p.kind.is_rest()) {
             return None;
@@ -602,6 +670,42 @@ impl IndexedProgram {
             path: "mires_react::Callback".to_owned(),
             args: vec![payload],
         })
+    }
+
+    fn try_map_react_prop_alias(
+        &self,
+        name: &str,
+        type_ref: &TsTypeRef,
+        scope_id: ScopeId<'_>,
+        type_params: &BTreeSet<String>,
+        self_name: Option<&str>,
+        sink: Option<&mut EmitSink>,
+    ) -> Option<RustType> {
+        if let Some(cb_ty) =
+            self.try_inline_react_callback_alias(name, scope_id, &type_ref.type_args)
+        {
+            return Some(cb_ty);
+        }
+        if !type_ref.type_args.is_empty() {
+            let evaluated = self.eval_ts_type(
+                &TsType::Reference(type_ref.clone()),
+                scope_id,
+                &mut BTreeSet::new(),
+                20,
+            )?;
+            let mapped = self.map_type(
+                &evaluated,
+                TypePos::ReactProp,
+                scope_id,
+                type_params,
+                self_name,
+                sink,
+            );
+            if mapped != RustType::js_value() {
+                return Some(mapped);
+            }
+        }
+        None
     }
 
     fn try_inline_react_callback_alias(
@@ -894,7 +998,7 @@ impl IndexedProgram {
                         .collect();
                     Some(filtered)
                 }
-                "Omit" => {
+                "Omit" | "DistributiveOmit" => {
                     let target = r.type_args.first()?;
                     let key_ty = r.type_args.get(1)?;
                     let keys =
@@ -1123,7 +1227,598 @@ impl IndexedProgram {
                 }
                 self.collect_string_keys_rec(&alias.ty, scope_id, out, visited)
             }
+            TsType::KeyOf(inner) => {
+                let keys = self.extract_object_keys(inner, scope_id, visited, 16)?;
+                out.extend(keys);
+                Some(())
+            }
+            TsType::IndexedAccess { .. }
+            | TsType::TypeQuery(_)
+            | TsType::Conditional { .. }
+            | TsType::Reference(_) => {
+                let evaluated = self.eval_ts_type(ty, scope_id, visited, 16)?;
+                self.collect_string_keys_rec(&evaluated, scope_id, out, visited)
+            }
             _ => None,
         }
+    }
+
+    // ========================================================================
+    // General TypeScript Type-Level Evaluation (`T[K]`, `keyof`, `typeof`,
+    // conditional/mapped types, `Extract`, `Exclude`, `ReturnType`, `Record`)
+    // ========================================================================
+
+    pub(super) fn extract_resolved_string_literal_union(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+    ) -> Option<(Vec<String>, bool)> {
+        if let Some(direct) = extract_string_literal_union(ty) {
+            return Some(direct);
+        }
+        let evaluated = self.eval_ts_type(ty, scope_id, &mut BTreeSet::new(), 20)?;
+        extract_string_literal_union(&evaluated)
+    }
+
+    pub(super) fn lookup_const_type(
+        &self,
+        scope_id: ScopeId<'_>,
+        path: &[String],
+    ) -> Option<TsType> {
+        if path.is_empty() {
+            return None;
+        }
+        if path.len() == 1 {
+            let name = &path[0];
+            if let ScopeId::Namespace(ns) = scope_id {
+                if let Some(ty) = self.ns_consts.get(&(ns.to_owned(), name.clone())) {
+                    return Some(ty.clone());
+                }
+            }
+            return self.local_consts.get(name).cloned();
+        }
+        for split in 1..path.len() {
+            let ns_key = path[..split].join(".");
+            let item_key = path[split..].join(".");
+            if let Some(ty) = self.ns_consts.get(&(ns_key, item_key)) {
+                return Some(ty.clone());
+            }
+        }
+        let mut cur = self.lookup_const_type(scope_id, &path[..1])?;
+        for seg in &path[1..] {
+            cur = self.eval_ts_type(
+                &TsType::IndexedAccess {
+                    object: Box::new(cur),
+                    index: Box::new(TsType::Literal(TsLiteral::String(seg.clone()))),
+                },
+                scope_id,
+                &mut BTreeSet::new(),
+                12,
+            )?;
+        }
+        Some(cur)
+    }
+
+    pub(super) fn extract_object_keys(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<BTreeSet<String>> {
+        if depth == 0 {
+            return None;
+        }
+        match unwrap_parens(ty) {
+            TsType::Object(members) => Some(member_names(members)),
+            TsType::Reference(r) if r.path.len() == 1 && r.path[0] == "Record" => {
+                let key_arg = r.type_args.first()?;
+                self.extract_string_literal_keys(key_arg, scope_id, visited)
+            }
+            TsType::Mapped { constraint, .. } => {
+                self.extract_string_literal_keys(constraint, scope_id, visited)
+            }
+            TsType::TypeQuery(_) | TsType::IndexedAccess { .. } | TsType::Conditional { .. } => {
+                let evaluated = self.eval_ts_type(ty, scope_id, visited, depth - 1)?;
+                self.extract_object_keys(&evaluated, scope_id, visited, depth - 1)
+            }
+            TsType::Intersection(parts) => {
+                let mut keys = BTreeSet::new();
+                for p in parts {
+                    if let Some(sub) = self.extract_object_keys(p, scope_id, visited, depth - 1) {
+                        keys.extend(sub);
+                    }
+                }
+                (!keys.is_empty()).then_some(keys)
+            }
+            _ => {
+                let members = self.resolve_react_props_members(ty, scope_id, visited);
+                let keys = member_names(&members);
+                (!keys.is_empty()).then_some(keys)
+            }
+        }
+    }
+
+    pub(super) fn eval_ts_type(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<TsType> {
+        if depth == 0 {
+            return None;
+        }
+        match unwrap_parens(ty) {
+            TsType::TypeQuery(segments) => self.lookup_const_type(scope_id, segments),
+            TsType::KeyOf(inner) => {
+                let keys = self.extract_object_keys(inner, scope_id, visited, depth - 1)?;
+                let lits: Vec<TsType> = keys
+                    .into_iter()
+                    .map(|k| TsType::Literal(TsLiteral::String(k)))
+                    .collect();
+                Some(union_or_single(lits))
+            }
+            TsType::Conditional {
+                check,
+                extends,
+                true_ty,
+                false_ty,
+            } => {
+                let eval_check = self
+                    .eval_ts_type(check, scope_id, visited, depth - 1)
+                    .unwrap_or_else(|| (**check).clone());
+                let eval_extends = self
+                    .eval_ts_type(extends, scope_id, visited, depth - 1)
+                    .unwrap_or_else(|| (**extends).clone());
+                if matches!(
+                    unwrap_parens(&eval_check),
+                    TsType::Primitive(TsPrimitive::Never)
+                ) {
+                    return Some(TsType::Primitive(TsPrimitive::Never));
+                }
+                let branch = match self.is_assignable_simple(
+                    &eval_check,
+                    &eval_extends,
+                    scope_id,
+                    visited,
+                    depth - 1,
+                )? {
+                    true => true_ty.as_ref(),
+                    false => false_ty.as_ref(),
+                };
+                Some(
+                    self.eval_ts_type(branch, scope_id, visited, depth - 1)
+                        .unwrap_or_else(|| branch.clone()),
+                )
+            }
+            TsType::IndexedAccess { object, index } => {
+                self.eval_indexed_access(object, index, scope_id, visited, depth - 1)
+            }
+            TsType::Mapped {
+                param,
+                constraint,
+                value,
+                optional,
+            } => {
+                let keys = self.extract_string_literal_keys(constraint, scope_id, visited)?;
+                let mut members = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let mut subst = BTreeMap::new();
+                    subst.insert(param.clone(), TsType::Literal(TsLiteral::String(k.clone())));
+                    let inst = substitute_type(value, &subst);
+                    let evaluated = self
+                        .eval_ts_type(&inst, scope_id, visited, depth - 1)
+                        .unwrap_or(inst);
+                    members.push(TsInterfaceMember::Property {
+                        doc: None,
+                        name: k,
+                        ty: evaluated,
+                        optional: matches!(optional, MappedOptional::Add),
+                        readonly: false,
+                    });
+                }
+                Some(TsType::Object(members))
+            }
+            TsType::Reference(r) => self.eval_type_ref(r, scope_id, visited, depth - 1),
+            TsType::Union(parts) => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(parts.len());
+                for p in parts {
+                    if let Some(ev) = self.eval_ts_type(p, scope_id, visited, depth - 1) {
+                        changed = true;
+                        out.push(ev);
+                    } else {
+                        out.push(p.clone());
+                    }
+                }
+                changed.then(|| union_or_single(out))
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_indexed_access(
+        &self,
+        object: &TsType,
+        index: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<TsType> {
+        if let TsType::Reference(r) = unwrap_parens(object) {
+            let segs: Vec<&str> = r.path.iter().map(String::as_str).collect();
+            if matches!(
+                segs.as_slice(),
+                ["JSX", "IntrinsicElements"] | ["React", "JSX", "IntrinsicElements"]
+            ) {
+                let eval_idx = self
+                    .eval_ts_type(index, scope_id, visited, depth)
+                    .unwrap_or_else(|| index.clone());
+                return Some(TsType::Reference(TsTypeRef {
+                    path: vec!["React".to_owned(), "ComponentPropsWithoutRef".to_owned()],
+                    type_args: vec![eval_idx],
+                }));
+            }
+        }
+
+        let eval_obj = self
+            .eval_ts_type(object, scope_id, visited, depth)
+            .unwrap_or_else(|| object.clone());
+        let eval_idx = self
+            .eval_ts_type(index, scope_id, visited, depth)
+            .unwrap_or_else(|| index.clone());
+
+        if let TsType::Mapped {
+            param,
+            constraint,
+            value,
+            ..
+        } = unwrap_parens(&eval_obj)
+        {
+            let keys = self
+                .extract_string_literal_keys(&eval_idx, scope_id, visited)
+                .or_else(|| self.extract_string_literal_keys(constraint, scope_id, visited))?;
+            let mut results = Vec::new();
+            for k in keys {
+                let mut subst = BTreeMap::new();
+                subst.insert(param.clone(), TsType::Literal(TsLiteral::String(k)));
+                let inst = substitute_type(value, &subst);
+                let res = self
+                    .eval_ts_type(&inst, scope_id, visited, depth)
+                    .unwrap_or(inst);
+                if !matches!(unwrap_parens(&res), TsType::Primitive(TsPrimitive::Never)) {
+                    results.push(res);
+                }
+            }
+            return (!results.is_empty()).then(|| union_or_single(results));
+        }
+
+        let keys = self.extract_string_literal_keys(&eval_idx, scope_id, visited)?;
+        if let TsType::Reference(r) = unwrap_parens(&eval_obj) {
+            if r.path.len() == 1 && r.path[0] == "Record" {
+                if let Some(val_ty) = r.type_args.get(1) {
+                    return Some(val_ty.clone());
+                }
+            }
+        }
+        let members = self.resolve_react_props_members(&eval_obj, scope_id, visited);
+        let mut found = Vec::new();
+        for member in members {
+            match member {
+                TsInterfaceMember::Property { name, ty, .. } if keys.contains(&name) => {
+                    found.push(ty);
+                }
+                TsInterfaceMember::Method {
+                    name,
+                    type_params,
+                    params,
+                    return_type,
+                    ..
+                } if keys.contains(&name) => {
+                    found.push(TsType::Function {
+                        type_params,
+                        params,
+                        return_type: Box::new(
+                            return_type.unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        (!found.is_empty()).then(|| union_or_single(found))
+    }
+
+    fn eval_type_ref(
+        &self,
+        r: &TsTypeRef,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<TsType> {
+        if r.path.len() == 1 {
+            match r.path[0].as_str() {
+                "NonNullable" => {
+                    let inner = r.type_args.first()?;
+                    let eval = self
+                        .eval_ts_type(inner, scope_id, visited, depth)
+                        .unwrap_or_else(|| inner.clone());
+                    return Some(strip_nullish(&eval));
+                }
+                "ReturnType" => {
+                    let arg = r.type_args.first()?;
+                    let eval = self
+                        .eval_ts_type(arg, scope_id, visited, depth)
+                        .unwrap_or_else(|| arg.clone());
+                    match unwrap_parens(&eval) {
+                        TsType::Function { return_type, .. } => {
+                            return Some((**return_type).clone());
+                        }
+                        TsType::Reference(inner_r) => {
+                            let segs: Vec<&str> = inner_r.path.iter().map(String::as_str).collect();
+                            if matches!(
+                                segs.as_slice(),
+                                ["FC"]
+                                    | ["FunctionComponent"]
+                                    | ["React", "FC"]
+                                    | ["React", "FunctionComponent"]
+                            ) {
+                                return Some(TsType::Reference(TsTypeRef {
+                                    path: vec!["React".to_owned(), "ReactNode".to_owned()],
+                                    type_args: Vec::new(),
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                    return None;
+                }
+                "Extract" | "Exclude" => {
+                    let keep_matching = r.path[0] == "Extract";
+                    let source = r.type_args.first()?;
+                    let filter = r.type_args.get(1)?;
+                    let eval_src = self
+                        .eval_ts_type(source, scope_id, visited, depth)
+                        .unwrap_or_else(|| source.clone());
+                    let eval_flt = self
+                        .eval_ts_type(filter, scope_id, visited, depth)
+                        .unwrap_or_else(|| filter.clone());
+                    let mut flat = Vec::new();
+                    flatten_union(std::slice::from_ref(&eval_src), &mut flat);
+                    let mut kept = Vec::new();
+                    for item in flat {
+                        let matches = self
+                            .is_assignable_simple(item, &eval_flt, scope_id, visited, depth)
+                            == Some(true);
+                        if matches == keep_matching {
+                            kept.push(item.clone());
+                        }
+                    }
+                    return (!kept.is_empty()).then(|| union_or_single(kept));
+                }
+                "Record" => {
+                    let key_arg = r.type_args.first()?;
+                    let val_arg = r.type_args.get(1)?;
+                    let keys = self.extract_string_literal_keys(key_arg, scope_id, visited)?;
+                    let members = keys
+                        .into_iter()
+                        .map(|k| TsInterfaceMember::Property {
+                            doc: None,
+                            name: k,
+                            ty: val_arg.clone(),
+                            optional: false,
+                            readonly: false,
+                        })
+                        .collect();
+                    return Some(TsType::Object(members));
+                }
+                _ => {}
+            }
+        }
+
+        let (key_name, _, alias_opt) = self.lookup_interface_or_alias(scope_id, &r.path);
+        let alias = alias_opt?;
+        if !visited.insert(key_name.clone()) {
+            return None;
+        }
+        let result = instantiate_type_alias(&alias, &r.type_args)
+            .or_else(|| {
+                let mut subst = BTreeMap::new();
+                for (idx, tp) in alias.type_params.iter().enumerate() {
+                    let arg = r
+                        .type_args
+                        .get(idx)
+                        .cloned()
+                        .or_else(|| tp.default.clone())
+                        .unwrap_or(TsType::Primitive(TsPrimitive::Unknown));
+                    subst.insert(tp.name.clone(), arg);
+                }
+                Some(substitute_type(&alias.ty, &subst))
+            })
+            .map(|inst| {
+                self.eval_ts_type(&inst, scope_id, visited, depth)
+                    .unwrap_or(inst)
+            });
+        visited.remove(&key_name);
+        result
+    }
+
+    fn is_assignable_simple(
+        &self,
+        check: &TsType,
+        extends: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<bool> {
+        if depth == 0 {
+            return None;
+        }
+        let c = unwrap_parens(check);
+        let e = unwrap_parens(extends);
+        match e {
+            TsType::Primitive(TsPrimitive::Any | TsPrimitive::Unknown) => return Some(true),
+            TsType::Primitive(TsPrimitive::String) => {
+                return match c {
+                    TsType::Primitive(TsPrimitive::String)
+                    | TsType::Literal(TsLiteral::String(_))
+                    | TsType::TemplateLiteral => Some(true),
+                    TsType::Primitive(
+                        TsPrimitive::Number
+                        | TsPrimitive::Boolean
+                        | TsPrimitive::BigInt
+                        | TsPrimitive::Void
+                        | TsPrimitive::Undefined
+                        | TsPrimitive::Null
+                        | TsPrimitive::Symbol
+                        | TsPrimitive::Object,
+                    )
+                    | TsType::Literal(TsLiteral::Number(_) | TsLiteral::Boolean(_))
+                    | TsType::Object(_)
+                    | TsType::Array(_)
+                    | TsType::Tuple(_)
+                    | TsType::Function { .. } => Some(false),
+                    _ => None,
+                };
+            }
+            TsType::Primitive(TsPrimitive::Number) => {
+                return match c {
+                    TsType::Primitive(TsPrimitive::Number)
+                    | TsType::Literal(TsLiteral::Number(_)) => Some(true),
+                    TsType::Primitive(
+                        TsPrimitive::String
+                        | TsPrimitive::Boolean
+                        | TsPrimitive::BigInt
+                        | TsPrimitive::Void
+                        | TsPrimitive::Undefined
+                        | TsPrimitive::Null
+                        | TsPrimitive::Symbol
+                        | TsPrimitive::Object,
+                    )
+                    | TsType::Literal(TsLiteral::String(_) | TsLiteral::Boolean(_))
+                    | TsType::TemplateLiteral
+                    | TsType::Object(_)
+                    | TsType::Array(_)
+                    | TsType::Tuple(_)
+                    | TsType::Function { .. } => Some(false),
+                    _ => None,
+                };
+            }
+            TsType::Primitive(TsPrimitive::Boolean) => {
+                return match c {
+                    TsType::Primitive(TsPrimitive::Boolean)
+                    | TsType::Literal(TsLiteral::Boolean(_)) => Some(true),
+                    TsType::Primitive(
+                        TsPrimitive::String
+                        | TsPrimitive::Number
+                        | TsPrimitive::BigInt
+                        | TsPrimitive::Void
+                        | TsPrimitive::Undefined
+                        | TsPrimitive::Null
+                        | TsPrimitive::Symbol
+                        | TsPrimitive::Object,
+                    )
+                    | TsType::Literal(TsLiteral::String(_) | TsLiteral::Number(_))
+                    | TsType::TemplateLiteral
+                    | TsType::Object(_)
+                    | TsType::Array(_)
+                    | TsType::Tuple(_)
+                    | TsType::Function { .. } => Some(false),
+                    _ => None,
+                };
+            }
+            TsType::Literal(lit_e) => {
+                return match c {
+                    TsType::Literal(lit_c) => Some(lit_c == lit_e),
+                    TsType::Primitive(
+                        TsPrimitive::String
+                        | TsPrimitive::Number
+                        | TsPrimitive::Boolean
+                        | TsPrimitive::BigInt
+                        | TsPrimitive::Void
+                        | TsPrimitive::Undefined
+                        | TsPrimitive::Null
+                        | TsPrimitive::Symbol
+                        | TsPrimitive::Object,
+                    )
+                    | TsType::Object(_)
+                    | TsType::Array(_)
+                    | TsType::Tuple(_)
+                    | TsType::Function { .. } => Some(false),
+                    _ => None,
+                };
+            }
+            TsType::Union(arms) => {
+                let mut any_indeterminate = false;
+                for arm in arms {
+                    match self.is_assignable_simple(c, arm, scope_id, visited, depth - 1) {
+                        Some(true) => return Some(true),
+                        None => any_indeterminate = true,
+                        Some(false) => {}
+                    }
+                }
+                return (!any_indeterminate).then_some(false);
+            }
+            TsType::Reference(r) if r.path.len() == 1 && r.path[0] == "Function" => {
+                return match c {
+                    TsType::Function { .. } => Some(true),
+                    TsType::Object(_)
+                    | TsType::Primitive(_)
+                    | TsType::Literal(_)
+                    | TsType::Array(_)
+                    | TsType::Tuple(_) => Some(false),
+                    _ => None,
+                };
+            }
+            TsType::Object(req_members) => {
+                let c_members = self.resolve_react_props_members(c, scope_id, visited);
+                if c_members.is_empty() && !req_members.is_empty() {
+                    return None;
+                }
+                let c_names = member_names(&c_members);
+                let all_req_present = req_members.iter().all(|m| match m {
+                    TsInterfaceMember::Property { name, optional, .. }
+                    | TsInterfaceMember::Method { name, optional, .. } => {
+                        *optional || c_names.contains(name)
+                    }
+                    _ => true,
+                });
+                if all_req_present
+                    && req_members
+                        .iter()
+                        .all(|m| matches!(m, TsInterfaceMember::Property { optional: true, .. }))
+                {
+                    return Some(req_members.iter().any(|m| match m {
+                        TsInterfaceMember::Property { name, .. } => c_names.contains(name),
+                        _ => false,
+                    }));
+                }
+                return Some(all_req_present);
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn member_names(members: &[TsInterfaceMember]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for m in members {
+        match m {
+            TsInterfaceMember::Property { name, .. } | TsInterfaceMember::Method { name, .. } => {
+                out.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn union_or_single(mut items: Vec<TsType>) -> TsType {
+    match items.len() {
+        0 => TsType::Primitive(TsPrimitive::Never),
+        1 => items.pop().expect("checked len == 1"),
+        _ => TsType::Union(items),
     }
 }

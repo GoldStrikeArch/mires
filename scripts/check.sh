@@ -37,7 +37,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # The UI integration is not part of the standalone compiler workspace.
 node --test scripts/native-values.test.mjs scripts/host-future-driver.test.mjs \
-    scripts/runtime-*.test.mjs
+    scripts/runtime-*.test.mjs \
+    packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
 # Removing no-op landing pads must not change which bodies keep executable cleanup.
 bash scripts/noop-landing-pads-test.sh
 # The core fixtures that carry a `.chunks` file, built split and run (or refused), in the one mode

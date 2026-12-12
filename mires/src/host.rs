@@ -5,6 +5,12 @@
 /// This trait is sealed. It includes primitives, native host handles, and `&str`, but deliberately
 /// excludes owning Rust values such as [`alloc::string::String`] and [`alloc::vec::Vec`]. Erasing
 /// an owning value would bypass its Rust representation and `Drop` contract.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed zero-copy as a JavaScript `HostValue`",
+    label = "`{Self}` is not a zero-copy JS host value",
+    note = "`HostValue` covers JS primitives (`f64`, `i32`, `bool`, `&str`), `JsValue`/`JsString`/`JsObject`/`JsArray`, and `#[js_opaque]` handles",
+    note = "for owned Rust types (`String`, `Vec<T>`, `#[js_export]` structs) in callbacks, use `mires::JsCallback<Args, Ret>` (or `mires_react::Callback<T>` in React) instead of `JsFn`"
+)]
 pub trait HostValue: sealed::Sealed + Copy {
     /// Whether `value` can be read without violating this Rust type's value contract.
     #[doc(hidden)]
@@ -780,6 +786,11 @@ impl<T: HostValue> HostCallReturn for T {
 /// [`HostValue`]).
 ///
 /// This trait is sealed.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as zero-copy `JsFn` arguments",
+    label = "expected a tuple of up to 4 `HostValue` types (e.g. `()`, `(f64,)`, `(JsString, bool)`)",
+    note = "to pass owned Rust types (`String`, `Vec<T>`, `#[js_export]` structs) across JS callbacks, use `mires::JsCallback<Args, Ret>` instead of `JsFn`"
+)]
 pub trait JsFnArgs: sealed::SealedArgs + Copy {
     /// Calls JavaScript function `func` with `this = undefined` and these positional arguments.
     #[doc(hidden)]

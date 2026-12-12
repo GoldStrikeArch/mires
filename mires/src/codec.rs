@@ -260,12 +260,22 @@ pub fn from_json_js<T: FromJs>(json: JsString) -> Result<T, JsDecodeError> {
 
 /// Encodes a Rust value into a native JavaScript value (`Object`, `Array`, `string`, `number`,
 /// `boolean`, `null`) without `serde`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be encoded into a JavaScript value (`ToJs`)",
+    label = "missing `ToJs` implementation for `{Self}`",
+    note = "add `#[derive(ToJs, FromJs)]` or annotate the type with `#[js_export]` to marshal it across the JS boundary"
+)]
 pub trait ToJs {
     /// Converts `self` into a JavaScript value.
     fn to_js(&self) -> JsValue;
 }
 
 /// Decodes a Rust value from a native JavaScript value without `serde`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be decoded from a JavaScript value (`FromJs`)",
+    label = "missing `FromJs` implementation for `{Self}`",
+    note = "add `#[derive(ToJs, FromJs)]` or annotate the type with `#[js_export]` to marshal it across the JS boundary"
+)]
 pub trait FromJs: Sized {
     /// Decodes `Self` from `value`.
     ///

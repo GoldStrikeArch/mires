@@ -13,7 +13,8 @@ pub use mires::{
 };
 
 pub use crate::events::{
-    Callback, ChangeEvent, FocusEvent, FormEvent, KeyboardEvent, MouseEvent, SyntheticEvent,
+    Callback, ChangeEvent, FocusEvent, FormEvent, IntoOptionalCallback, KeyboardEvent, MouseEvent,
+    SyntheticEvent,
 };
 pub use crate::memo_cache::{
     memo_eval_probe, memo_sentinel, ActiveKeyedList, DepSlot, KeyedCache, KeyedSlot, MemoCache,
@@ -32,6 +33,7 @@ pub use crate::style::{IntoStyle, Style};
 pub fn ssr_bailout() -> ! {
     crate::ssr::bailout_to_react_ssr()
 }
+pub use crate::element::IntoOptionalString;
 pub use crate::{
     Component, Element, IntoEventHandler, IntoKey, IntoPropValue, IntoReactNode, ReactNode,
 };

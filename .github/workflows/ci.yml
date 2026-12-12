@@ -36,8 +36,8 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
-          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
+          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit
+          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit
           bash -n scripts/onboarding-e2e.sh
           shellcheck scripts/onboarding-e2e.sh
 
@@ -329,6 +329,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - uses: oven-sh/setup-bun@v2
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-e2e-dx
@@ -345,8 +346,19 @@ jobs:
           if ! rustup toolchain list | grep -q '^stable'; then
             rustup toolchain install stable --profile minimal
           fi
+      - name: Run JS bundler plugin tests & strict declaration typecheck
+        run: |
+          node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+          node_modules/.bin/tsc --noEmit --strict --target es2022 --module esnext \
+            packages/unplugin-mires/index.d.mts packages/vite-plugin-mires/index.d.mts
       - name: Run bindgen E2E suite
         run: bash scripts/bindgen-e2e.sh
+      - name: Run React ecosystem bindgen smoke suite
+        run: bash scripts/react-ecosystem-smoke.sh
+      - name: Run all-template scaffold E2E suite
+        run: bash scripts/scaffold-e2e.sh
+      - name: Run bundler & source-map E2E suite (Rollup + Bun)
+        run: bash scripts/bundler-e2e.sh
       - name: Run DX architecture E2E suite
         run: bash scripts/dx-architecture-e2e.sh
       - name: Run React + Vite Fast Refresh E2E suite

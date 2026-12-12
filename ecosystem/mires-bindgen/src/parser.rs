@@ -1600,12 +1600,20 @@ impl Parser {
         // Note: `U` may itself be a function/constructor type such as
         // `Function_ extends (this: infer This, ...parameters: infer Arguments) => infer Return ? ... : ...`
         if allow_conditional && self.eat_ident("extends") {
-            let _extends_ty = self.parse_non_conditional_type()?;
+            let extends_ty = self.parse_non_conditional_type()?;
             if self.eat(&TokenKind::Question) {
-                let _true_ty = self.parse_type()?;
-                if self.eat(&TokenKind::Colon) {
-                    let _false_ty = self.parse_type()?;
-                }
+                let true_ty = self.parse_type()?;
+                let false_ty = if self.eat(&TokenKind::Colon) {
+                    self.parse_type()?
+                } else {
+                    TsType::Primitive(TsPrimitive::Never)
+                };
+                return Ok(TsType::Conditional {
+                    check: Box::new(base),
+                    extends: Box::new(extends_ty),
+                    true_ty: Box::new(true_ty),
+                    false_ty: Box::new(false_ty),
+                });
             }
             self.warn(
                 check_span,
@@ -1736,11 +1744,9 @@ impl Parser {
             return Ok(TsType::Primitive(TsPrimitive::Symbol));
         }
         if self.is_ident("keyof") {
-            let span = self.current().span;
             self.bump();
-            let _ = self.parse_prefix_type()?;
-            self.warn(span, "`keyof` type operator degraded to `JsValue`");
-            return Ok(TsType::Unknown("keyof".to_owned()));
+            let inner = self.parse_prefix_type()?;
+            return Ok(TsType::KeyOf(Box::new(inner)));
         }
         if self.is_ident("infer") {
             let span = self.current().span;
@@ -1758,15 +1764,16 @@ impl Parser {
     fn parse_postfix_type(&mut self) -> Result<TsType, ParseError> {
         let mut ty = self.parse_primary_type()?;
         while self.at(&TokenKind::LBracket) {
-            let span = self.current().span;
             self.bump();
             if self.eat(&TokenKind::RBracket) {
                 ty = TsType::Array(Box::new(ty));
             } else {
-                let _index = self.parse_type()?;
+                let index = self.parse_type()?;
                 self.expect(&TokenKind::RBracket)?;
-                self.warn(span, "indexed access type `T[K]` degraded to `JsValue`");
-                ty = TsType::Unknown("indexed access".to_owned());
+                ty = TsType::IndexedAccess {
+                    object: Box::new(ty),
+                    index: Box::new(index),
+                };
             }
         }
         Ok(ty)
@@ -1821,22 +1828,23 @@ impl Parser {
                 if word == "typeof" && matches!(self.peek(1).kind, TokenKind::Ident(_)) =>
             {
                 self.bump(); // `typeof`
-                let mut path = String::new();
                 if self.is_ident("import") && self.peek(1).kind == TokenKind::LParen {
                     self.skip_import_type_prefix();
-                    path.push_str("import(...)");
-                } else if let Ok(head) = self.expect_ident() {
-                    path.push_str(&head);
+                    let _ = self.parse_optional_type_args()?;
+                    self.warn(tok.span, "`typeof import(...)` degraded to `JsValue`");
+                    return Ok(TsType::Unknown("typeof import(...)".to_owned()));
+                }
+                let mut segments = Vec::new();
+                if let Ok(head) = self.expect_ident() {
+                    segments.push(head);
                     while self.eat(&TokenKind::Dot) {
                         if let Ok(seg) = self.expect_ident() {
-                            path.push('.');
-                            path.push_str(&seg);
+                            segments.push(seg);
                         }
                     }
                 }
                 let _ = self.parse_optional_type_args()?;
-                self.warn(tok.span, format!("`typeof {path}` degraded to `JsValue`"));
-                Ok(TsType::Unknown(format!("typeof {path}")))
+                Ok(TsType::TypeQuery(segments))
             }
             TokenKind::Ident(word)
                 if word == "import" && self.peek(1).kind == TokenKind::LParen =>
@@ -1920,23 +1928,107 @@ impl Parser {
         let span = self.current().span;
         self.expect(&TokenKind::LBrace)?;
         if self.is_mapped_type_start() {
-            let mut depth = 1usize;
-            while depth > 0 && !self.at_eof() {
-                match self.bump().kind {
-                    TokenKind::LBrace => depth += 1,
-                    TokenKind::RBrace => depth -= 1,
-                    _ => {}
-                }
-            }
-            self.warn(
-                span,
-                "mapped type `{ [K in ...]: ... }` degraded to `JsValue`",
-            );
-            return Ok(TsType::Unknown("mapped type".to_owned()));
+            return Ok(self.parse_mapped_type_body(span));
         }
         let members = self.parse_interface_members()?;
         self.expect(&TokenKind::RBrace)?;
         Ok(TsType::Object(members))
+    }
+
+    fn parse_mapped_type_body(&mut self, open_span: Span) -> TsType {
+        let mut depth = 1usize;
+        let skip_rest = |p: &mut Self, mut d: usize| {
+            while d > 0 && !p.at_eof() {
+                match p.bump().kind {
+                    TokenKind::LBrace => d += 1,
+                    TokenKind::RBrace => d -= 1,
+                    _ => {}
+                }
+            }
+        };
+
+        // Optional `[+|-]? readonly`
+        if matches!(self.current().kind, TokenKind::Plus | TokenKind::Minus)
+            && self.peek_is_ident(1, "readonly")
+        {
+            self.bump();
+            self.bump();
+        } else {
+            let _ = self.eat_ident("readonly");
+        }
+
+        if !self.eat(&TokenKind::LBracket) {
+            skip_rest(self, depth);
+            self.warn(
+                open_span,
+                "mapped type `{ [K in ...]: ... }` degraded to `JsValue`",
+            );
+            return TsType::Unknown("mapped type".to_owned());
+        }
+        let Ok(param) = self.expect_ident() else {
+            skip_rest(self, depth);
+            return TsType::Unknown("mapped type".to_owned());
+        };
+        if !self.eat_ident("in") {
+            skip_rest(self, depth);
+            return TsType::Unknown("mapped type".to_owned());
+        }
+        let Ok(constraint) = self.parse_type() else {
+            skip_rest(self, depth);
+            return TsType::Unknown("mapped type".to_owned());
+        };
+        let has_as_remap = if self.eat_ident("as") {
+            let _ = self.parse_type();
+            true
+        } else {
+            false
+        };
+        if !self.eat(&TokenKind::RBracket) {
+            skip_rest(self, depth);
+            return TsType::Unknown("mapped type".to_owned());
+        }
+
+        let optional = if self.eat(&TokenKind::Minus) && self.eat(&TokenKind::Question) {
+            crate::ast::MappedOptional::Remove
+        } else if (self.eat(&TokenKind::Plus) && self.eat(&TokenKind::Question))
+            || self.eat(&TokenKind::Question)
+        {
+            crate::ast::MappedOptional::Add
+        } else {
+            crate::ast::MappedOptional::Preserve
+        };
+
+        let value = if self.eat(&TokenKind::Colon) {
+            match self.parse_type() {
+                Ok(v) => v,
+                Err(_) => {
+                    skip_rest(self, depth);
+                    return TsType::Unknown("mapped type".to_owned());
+                }
+            }
+        } else {
+            TsType::Primitive(TsPrimitive::Any)
+        };
+        let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
+
+        if self.eat(&TokenKind::RBrace) {
+            depth = 0;
+        }
+        if depth > 0 || has_as_remap {
+            skip_rest(self, depth);
+            self.warn(
+                open_span,
+                "mapped type `{ [K in ...]: ... }` degraded to `JsValue`",
+            );
+            return TsType::Unknown("mapped type".to_owned());
+        }
+
+        TsType::Mapped {
+            param,
+            constraint: Box::new(constraint),
+            value: Box::new(value),
+            optional,
+        }
     }
 
     fn skip_import_type_prefix(&mut self) {

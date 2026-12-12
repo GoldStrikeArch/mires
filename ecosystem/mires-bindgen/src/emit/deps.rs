@@ -297,6 +297,33 @@ pub(super) fn collect_type_deps(ty: &TsType, out: &mut Vec<String>) {
         TsType::TypePredicate(TypePredicate::Is(inner) | TypePredicate::Asserts(Some(inner))) => {
             collect_type_deps(inner, out);
         }
+        TsType::IndexedAccess { object, index } => {
+            collect_type_deps(object, out);
+            collect_type_deps(index, out);
+        }
+        TsType::KeyOf(inner) => collect_type_deps(inner, out),
+        TsType::TypeQuery(segments) => {
+            if let Some(head) = segments.first() {
+                out.push(head.clone());
+            }
+        }
+        TsType::Conditional {
+            check,
+            extends,
+            true_ty,
+            false_ty,
+        } => {
+            collect_type_deps(check, out);
+            collect_type_deps(extends, out);
+            collect_type_deps(true_ty, out);
+            collect_type_deps(false_ty, out);
+        }
+        TsType::Mapped {
+            constraint, value, ..
+        } => {
+            collect_type_deps(constraint, out);
+            collect_type_deps(value, out);
+        }
         TsType::Primitive(_)
         | TsType::Literal(_)
         | TsType::TemplateLiteral

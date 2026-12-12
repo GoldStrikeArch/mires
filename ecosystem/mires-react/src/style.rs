@@ -195,6 +195,11 @@ style_setters!(
 
 /// Sealed conversion trait enforcing that HTML `style=...` props receive a [`Style`] or
 /// [`JsObject`] (never a raw CSS string).
+#[diagnostic::on_unimplemented(
+    message = "React `style` props require a `Style` builder or `JsObject`, not `{Self}`",
+    label = "cannot pass `{Self}` as a React `style` prop",
+    note = "React rejects raw CSS strings at runtime; use `Style::new().color(\"red\").set(\"padding\", \"8px\")` instead"
+)]
 pub trait IntoStyle {
     /// Converts `self` into a React `style` prop value (`CSSProperties` or `undefined`).
     fn into_style(self) -> JsValue;

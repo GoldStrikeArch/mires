@@ -16,13 +16,12 @@ use super::ident::{
     sanitize_type_ident, sanitize_type_params_with_renames, snake_to_camel, strip_raw_prefix,
 };
 use super::index::IndexedProgram;
-use super::react::is_react_class_component;
+use super::react::{is_react_class_component, DetectedReactComponent};
 use super::rust_type::{RustPrimitive, RustType, TypePos};
 use super::scope::{MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape};
 use super::ts_ops::{
-    describe_literal_union, extract_object_interface_parts, extract_string_literal_union,
-    string_literal_to_variant_ident, substitute_iface_member, substitute_param, substitute_type,
-    substitute_type_ref,
+    describe_literal_union, extract_object_interface_parts, string_literal_to_variant_ident,
+    substitute_iface_member, substitute_param, substitute_type, substitute_type_ref,
 };
 
 /// Emission-only mutable accumulator (warnings + `JsUint8Array` usage tracking).
@@ -116,18 +115,34 @@ impl<'a> EmitContext<'a> {
         out.push('\n');
     }
 
-    pub(super) fn emit_scope(
-        &mut self,
-        out: &mut String,
-        scope: &MergedScope,
-        scope_id: ScopeId<'_>,
-        indent: usize,
-        used_free_fns: &mut BTreeSet<String>,
-        scope_visible_types: &BTreeSet<String>,
-    ) {
-        let pad = " ".repeat(indent);
+    fn warn_unflagged_react_components(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
+        if self.program.options.use_mires_react {
+            return;
+        }
+        let mut count = 0_usize;
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Const(c) if !c.export.is_internal_only() => {
+                    count += self.program.detect_const_components(c, scope_id).len();
+                }
+                ScopedDecl::Function(f) if self.program.detect_fn_component(f).is_some() => {
+                    count += 1;
+                }
+                ScopedDecl::Class(cls) if self.program.detect_class_component(cls).is_some() => {
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        if count > 0 {
+            self.sink.warnings.push(format!(
+                "detected {count} React component export(s) emitted as plain JS bindings; \
+                 re-run with `--react` to generate typed `mires_react::extern_components!` usable in `rsx!`"
+            ));
+        }
+    }
 
-        // Track type-namespace names in this scope to prevent enum module & component collisions.
+    fn collect_scope_type_ns(&self, scope: &MergedScope) -> BTreeSet<String> {
         let mut used_type_ns = BTreeSet::new();
         for decl in &scope.decls {
             match decl {
@@ -151,6 +166,20 @@ impl<'a> EmitContext<'a> {
                 ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
             }
         }
+        used_type_ns
+    }
+
+    pub(super) fn emit_scope(
+        &mut self,
+        out: &mut String,
+        scope: &MergedScope,
+        scope_id: ScopeId<'_>,
+        indent: usize,
+        used_free_fns: &mut BTreeSet<String>,
+        scope_visible_types: &BTreeSet<String>,
+    ) {
+        let pad = " ".repeat(indent);
+        let mut used_type_ns = self.collect_scope_type_ns(scope);
 
         // 1. Emit `#[js_interface]` structs, type aliases, and enums (outside `js_bindings!`).
         let mut iface_impl_blocks: Vec<String> = Vec::new();
@@ -192,11 +221,17 @@ impl<'a> EmitContext<'a> {
         //    `--react` detects React components).
         let mut bindings_body = String::new();
         let mut react_components_body = String::new();
+        let mut pending_fn_components: Vec<DetectedReactComponent> = Vec::new();
         let inner_indent = indent + 4;
+
+        self.warn_unflagged_react_components(scope, scope_id);
 
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Const(c) => {
+                    if c.export.is_internal_only() {
+                        continue;
+                    }
                     if self.program.options.use_mires_react {
                         let comps = self.program.detect_const_components(c, scope_id);
                         if !comps.is_empty() {
@@ -231,17 +266,7 @@ impl<'a> EmitContext<'a> {
                 ScopedDecl::Function(f) => {
                     if self.program.options.use_mires_react {
                         if let Some(comp) = self.program.detect_fn_component(f) {
-                            if self.emit_react_component(
-                                &mut react_components_body,
-                                &comp,
-                                scope_id,
-                                scope.module.as_deref(),
-                                scope.js_prefix.as_deref(),
-                                inner_indent,
-                                &mut used_type_ns,
-                            ) {
-                                self.stats.components += 1;
-                            }
+                            push_merged_fn_component(&mut pending_fn_components, comp);
                             continue;
                         }
                     }
@@ -286,6 +311,20 @@ impl<'a> EmitContext<'a> {
                 | ScopedDecl::TypeAlias(_)
                 | ScopedDecl::Enum(_)
                 | ScopedDecl::Namespace(_) => {}
+            }
+        }
+
+        for comp in pending_fn_components {
+            if self.emit_react_component(
+                &mut react_components_body,
+                &comp,
+                scope_id,
+                scope.module.as_deref(),
+                scope.js_prefix.as_deref(),
+                inner_indent,
+                &mut used_type_ns,
+            ) {
+                self.stats.components += 1;
             }
         }
 
@@ -759,9 +798,13 @@ impl<'a> EmitContext<'a> {
             .map(|s| s.rust_name.clone())
             .unwrap_or_else(|| sanitize_type_ident(&alias.name));
 
-        // 3. Named string-literal union enum (`export type ChartType = 'line' | 'bar' | 'pie';`).
+        // 3. Named string-literal union enum (`export type ChartType = 'line' | 'bar' | 'pie';`
+        //    or `type Mode = (typeof Mode)[keyof typeof Mode];`).
         if alias.type_params.is_empty() {
-            if let Some((literals, _has_nullish)) = extract_string_literal_union(&alias.ty) {
+            if let Some((literals, _has_nullish)) = self
+                .program
+                .extract_resolved_string_literal_union(&alias.ty, scope_id)
+            {
                 self.emit_string_union_enum(out, alias, &rust_name, &literals, scope_id, indent);
                 return None;
             }
@@ -1223,4 +1266,26 @@ pub(super) struct MethodEmitSpec<'a> {
     pub(super) owner_name: &'a str,
     pub(super) scope_id: ScopeId<'a>,
     pub(super) indent: usize,
+}
+
+fn push_merged_fn_component(
+    pending: &mut Vec<DetectedReactComponent>,
+    comp: DetectedReactComponent,
+) {
+    if let Some(existing) = pending
+        .iter_mut()
+        .find(|c| c.js_name == comp.js_name && c.is_default_export == comp.is_default_export)
+    {
+        if existing.doc.is_none() && comp.doc.is_some() {
+            existing.doc = comp.doc;
+        }
+        existing.props_ty = match (existing.props_ty.take(), comp.props_ty) {
+            (Some(a), Some(b)) => Some(TsType::Union(vec![a, b])),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    } else {
+        pending.push(comp);
+    }
 }

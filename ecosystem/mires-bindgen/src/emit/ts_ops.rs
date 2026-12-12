@@ -272,6 +272,47 @@ pub(super) fn substitute_type(ty: &TsType, subst: &BTreeMap<String, TsType>) -> 
         TsType::TypePredicate(TypePredicate::Asserts(Some(inner))) => TsType::TypePredicate(
             TypePredicate::Asserts(Some(Box::new(substitute_type(inner, subst)))),
         ),
+        TsType::IndexedAccess { object, index } => TsType::IndexedAccess {
+            object: Box::new(substitute_type(object, subst)),
+            index: Box::new(substitute_type(index, subst)),
+        },
+        TsType::KeyOf(inner) => TsType::KeyOf(Box::new(substitute_type(inner, subst))),
+        TsType::Conditional {
+            check,
+            extends,
+            true_ty,
+            false_ty,
+        } => TsType::Conditional {
+            check: Box::new(substitute_type(check, subst)),
+            extends: Box::new(substitute_type(extends, subst)),
+            true_ty: Box::new(substitute_type(true_ty, subst)),
+            false_ty: Box::new(substitute_type(false_ty, subst)),
+        },
+        TsType::Mapped {
+            param,
+            constraint,
+            value,
+            optional,
+        } => {
+            let new_constraint = substitute_type(constraint, subst);
+            let new_value = if subst.contains_key(param) {
+                let mut local = subst.clone();
+                local.remove(param);
+                if local.is_empty() {
+                    (**value).clone()
+                } else {
+                    substitute_type(value, &local)
+                }
+            } else {
+                substitute_type(value, subst)
+            };
+            TsType::Mapped {
+                param: param.clone(),
+                constraint: Box::new(new_constraint),
+                value: Box::new(new_value),
+                optional: *optional,
+            }
+        }
         _ => ty.clone(),
     }
 }
@@ -343,7 +384,44 @@ pub(super) fn substitute_iface_member(
             value_type: substitute_type(value_type, subst),
             readonly: *readonly,
         },
-        other => other.clone(),
+        TsInterfaceMember::CallSignature {
+            type_params,
+            params,
+            return_type,
+        } => {
+            let Some(local_subst) = shadow_subst(subst, type_params) else {
+                return member.clone();
+            };
+            TsInterfaceMember::CallSignature {
+                type_params: type_params.clone(),
+                params: params
+                    .iter()
+                    .map(|p| substitute_param(p, &local_subst))
+                    .collect(),
+                return_type: return_type
+                    .as_ref()
+                    .map(|r| substitute_type(r, &local_subst)),
+            }
+        }
+        TsInterfaceMember::ConstructSignature {
+            type_params,
+            params,
+            return_type,
+        } => {
+            let Some(local_subst) = shadow_subst(subst, type_params) else {
+                return member.clone();
+            };
+            TsInterfaceMember::ConstructSignature {
+                type_params: type_params.clone(),
+                params: params
+                    .iter()
+                    .map(|p| substitute_param(p, &local_subst))
+                    .collect(),
+                return_type: return_type
+                    .as_ref()
+                    .map(|r| substitute_type(r, &local_subst)),
+            }
+        }
     }
 }
 

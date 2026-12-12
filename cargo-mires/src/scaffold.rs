@@ -10,6 +10,7 @@ use crate::error::{io_err, MiresError, Result};
 
 const DEFAULT_MIRES_CRATE_VERSION: &str = "0.1";
 const DEFAULT_VITE_PLUGIN_VERSION: &str = "^0.1.0";
+const DEFAULT_UNPLUGIN_MIRES_VERSION: &str = "^0.1.0";
 
 const RUST_KEYWORDS: &[&str] = &[
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
@@ -34,6 +35,7 @@ struct DependencySpecs {
     mires_web: String,
     mires_build: String,
     vite_plugin_mires: String,
+    unplugin_mires: String,
 }
 
 impl DependencySpecs {
@@ -45,6 +47,7 @@ impl DependencySpecs {
                 mires_web: format!("\"{DEFAULT_MIRES_CRATE_VERSION}\""),
                 mires_build: format!("\"{DEFAULT_MIRES_CRATE_VERSION}\""),
                 vite_plugin_mires: DEFAULT_VITE_PLUGIN_VERSION.to_owned(),
+                unplugin_mires: DEFAULT_UNPLUGIN_MIRES_VERSION.to_owned(),
             });
         };
 
@@ -57,6 +60,10 @@ impl DependencySpecs {
             vite_plugin_mires: format!(
                 "file:{}",
                 path_to_posix_string(&abs_root.join("packages").join("vite-plugin-mires"))
+            ),
+            unplugin_mires: format!(
+                "file:{}",
+                path_to_posix_string(&abs_root.join("packages").join("unplugin-mires"))
             ),
         })
     }
@@ -208,6 +215,17 @@ pub fn run(opts: &ScaffoldCliOptions) -> Result<()> {
             println!("  cargo mires build -p client --release");
             println!("  cargo run -p server");
         }
+        ScaffoldTemplate::Nextjs => {
+            println!("  cargo test");
+            println!("  npm install");
+            println!("  npm run dev");
+        }
+        ScaffoldTemplate::Esbuild => {
+            println!("  cargo test");
+            println!("  npm install");
+            println!("  npm run build");
+            println!("  npm start");
+        }
     }
 
     Ok(())
@@ -249,6 +267,8 @@ pub fn scaffold_project(opts: &ScaffoldCliOptions) -> Result<ScaffoldReport> {
         ScaffoldTemplate::Lib => build_lib_files(&package_name, &deps),
         ScaffoldTemplate::ViteReact => build_vite_react_files(&package_name, &deps),
         ScaffoldTemplate::Fullstack => build_fullstack_files(&package_name, &deps),
+        ScaffoldTemplate::Nextjs => build_nextjs_files(&package_name, &deps),
+        ScaffoldTemplate::Esbuild => build_esbuild_files(&package_name, &deps),
     };
 
     let mut created = Vec::new();
@@ -967,6 +987,431 @@ cargo run -p server
     files
 }
 
+fn build_nextjs_files(pkg: &str, deps: &DependencySpecs) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+
+    files.insert(
+        rel_path(&["Cargo.toml"]),
+        format!(
+            r#"[package]
+name = "{pkg}"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = {mires}
+mires-react = {mires_react}
+mires-web = {mires_web}
+
+[package.metadata.mires]
+format = "esm"
+dts = true
+"#,
+            mires = deps.mires,
+            mires_react = deps.mires_react,
+            mires_web = deps.mires_web
+        ),
+    );
+
+    files.insert(
+        rel_path(&["src", "lib.rs"]),
+        r#"#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+use mires_react::prelude::*;
+
+#[js_export(name = "formatStatus")]
+pub fn format_status(count: i32) -> String {
+    if count == 1 {
+        "1 update from Rust".to_owned()
+    } else {
+        format!("{count} updates from Rust")
+    }
+}
+
+#[component(export)]
+pub fn CounterPanel(
+    title: String,
+    initial_count: i32,
+    on_change: Callback<i32>,
+    children: ReactNode,
+) -> Element {
+    let (count, set_count) = use_state(move || initial_count);
+    let card_style = Style::new()
+        .set("padding", "1.25rem")
+        .set("borderRadius", "12px")
+        .set("border", "1px solid #d0d7de")
+        .set("maxWidth", "460px");
+
+    rsx! {
+        <section class="counter-panel" style={card_style}>
+            <h2>{title}</h2>
+            <p>{format_status(count.get())}</p>
+            <div class="panel-body">{children}</div>
+            <button
+                type="button"
+                on_click={move |_| {
+                    let next = count.get() + 1;
+                    set_count.set(next);
+                    on_change.emit(next);
+                }}
+            >
+                "Increment"
+            </button>
+        </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_status_counts() {
+        assert_eq!(format_status(0), "0 updates from Rust");
+        assert_eq!(format_status(1), "1 update from Rust");
+        assert_eq!(format_status(3), "3 updates from Rust");
+    }
+}
+"#
+        .to_owned(),
+    );
+
+    let pkg_json_name = json_escape_str(pkg);
+    let unplugin_json = json_escape_str(&deps.unplugin_mires);
+    files.insert(
+        rel_path(&["package.json"]),
+        format!(
+            r#"{{
+  "name": {pkg_json_name},
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {{
+    "dev": "next dev --webpack",
+    "build": "next build --webpack",
+    "start": "next start",
+    "typecheck": "tsc --noEmit"
+  }},
+  "dependencies": {{
+    "next": "^15.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }},
+  "devDependencies": {{
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.6.0",
+    "unplugin-mires": {unplugin_json}
+  }}
+}}
+"#
+        ),
+    );
+
+    files.insert(
+        rel_path(&["next.config.mjs"]),
+        r#"import { withMires } from "unplugin-mires/next";
+
+// For Next.js Turbopack builds, you can also import `getMiresTurbopackAliases`
+// from "unplugin-mires/next" and pass it to `turbopack.resolveAlias`.
+export default withMires(
+  {
+    reactStrictMode: true,
+  },
+  {
+    crateDir: ".",
+  }
+);
+"#
+        .to_owned(),
+    );
+
+    files.insert(
+        rel_path(&["tsconfig.json"]),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "incremental": true,
+    "plugins": [{ "name": "next" }]
+  },
+  "include": ["next-env.d.ts", "mires-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "exclude": ["node_modules"]
+}
+"#
+        .to_owned(),
+    );
+
+    files.insert(
+        rel_path(&["app", "layout.tsx"]),
+        format!(
+            r#"import type {{ ReactNode }} from "react";
+
+export const metadata = {{
+  title: {title},
+  description: "Next.js + Rust React components compiled directly to native ESM with Mires",
+}};
+
+export default function RootLayout({{ children }}: {{ children: ReactNode }}) {{
+  return (
+    <html lang="en">
+      <body style={{{{ fontFamily: "system-ui, sans-serif", margin: 0 }}}}>{{children}}</body>
+    </html>
+  );
+}}
+"#,
+            title = json_escape_str(&format!("{pkg} — Mires + Next.js"))
+        ),
+    );
+
+    files.insert(
+        rel_path(&["app", "page.tsx"]),
+        r#""use client";
+
+import { useState } from "react";
+import { CounterPanel, formatStatus } from "virtual:mires";
+
+export default function HomePage() {
+  const [latest, setLatest] = useState(0);
+
+  return (
+    <main style={{ padding: "2rem" }}>
+      <CounterPanel
+        title="Next.js + Rust (Mires)"
+        initialCount={0}
+        onChange={(next) => setLatest(next)}
+      >
+        <p>Latest callback from Rust: {formatStatus(latest)}</p>
+      </CounterPanel>
+    </main>
+  );
+}
+"#
+        .to_owned(),
+    );
+
+    files.insert(
+        rel_path(&[".gitignore"]),
+        "/target\n/.next\n/node_modules\n/mires-env.d.ts\n/src/mires-env.d.ts\n".to_owned(),
+    );
+
+    files.insert(
+        rel_path(&["README.md"]),
+        format!(
+            r#"# `{pkg}`
+
+Next.js App Router + React 19 application powered by Rust components compiled to native ESM via Mires and `unplugin-mires/next` (which auto-generates `mires-env.d.ts` for `"virtual:mires"`).
+
+## Commands
+
+```bash
+# Run native Rust unit tests
+cargo test
+
+# Install JS dependencies and start Next.js dev server
+npm install
+npm run dev
+
+# Build for production
+npm run build
+```
+"#
+        ),
+    );
+
+    files
+}
+
+fn build_esbuild_files(pkg: &str, deps: &DependencySpecs) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+
+    files.insert(
+        rel_path(&["Cargo.toml"]),
+        format!(
+            r#"[package]
+name = "{pkg}"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = {mires}
+
+[package.metadata.mires]
+format = "esm"
+dts = true
+"#,
+            mires = deps.mires
+        ),
+    );
+
+    files.insert(
+        rel_path(&["src", "lib.rs"]),
+        r#"#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+
+#[js_export]
+pub fn greet(name: &str) -> String {
+    format!("Hello, {name}!")
+}
+
+#[js_export(name = "sumSquares")]
+pub fn sum_squares(nums: Vec<i32>) -> i64 {
+    nums.into_iter().map(|n| i64::from(n) * i64::from(n)).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_greeting_and_sum_squares() {
+        assert_eq!(greet("Mires"), "Hello, Mires!");
+        assert_eq!(sum_squares(vec![1, 2, 3, 4]), 30);
+    }
+}
+"#
+        .to_owned(),
+    );
+
+    let pkg_json_name = json_escape_str(pkg);
+    let unplugin_json = json_escape_str(&deps.unplugin_mires);
+    files.insert(
+        rel_path(&["package.json"]),
+        format!(
+            r#"{{
+  "name": {pkg_json_name},
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {{
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "start": "node dist/bundle.mjs",
+    "typecheck": "tsc --noEmit"
+  }},
+  "devDependencies": {{
+    "esbuild": "^0.25.0",
+    "typescript": "^5.6.0",
+    "unplugin-mires": {unplugin_json}
+  }}
+}}
+"#
+        ),
+    );
+
+    files.insert(
+        rel_path(&["build.mjs"]),
+        r#"import * as esbuild from "esbuild";
+import { miresEsbuildPlugin } from "unplugin-mires/esbuild";
+
+const watch = process.argv.includes("--watch");
+
+const config = {
+  entryPoints: ["src/index.ts"],
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  sourcemap: true,
+  outfile: "dist/bundle.mjs",
+  plugins: [
+    miresEsbuildPlugin({
+      crateDir: ".",
+      profile: watch ? "dev" : "release-speed",
+    }),
+  ],
+};
+
+if (watch) {
+  const ctx = await esbuild.context(config);
+  await ctx.watch();
+  console.log("Watching Rust and TypeScript sources...");
+} else {
+  await esbuild.build(config);
+}
+"#
+        .to_owned(),
+    );
+
+    files.insert(
+        rel_path(&["src", "index.ts"]),
+        r#"import { greet, sumSquares } from "virtual:mires";
+
+export function main() {
+  console.log(greet("esbuild + Mires"));
+  console.log("sumSquares([1, 2, 3, 4]) =", sumSquares([1, 2, 3, 4]));
+}
+
+main();
+"#
+        .to_owned(),
+    );
+
+    files.insert(
+        rel_path(&["tsconfig.json"]),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "include": ["src"]
+}
+"#
+        .to_owned(),
+    );
+
+    files.insert(
+        rel_path(&[".gitignore"]),
+        "/target\n/dist\n/node_modules\n/src/mires-env.d.ts\n".to_owned(),
+    );
+
+    files.insert(
+        rel_path(&["README.md"]),
+        format!(
+            r#"# `{pkg}`
+
+TypeScript + esbuild bundle consuming a Rust crate compiled directly to native ESM via Mires and `unplugin-mires/esbuild` (which auto-generates `src/mires-env.d.ts` for `"virtual:mires"`).
+
+## Commands
+
+```bash
+# Run native Rust unit tests
+cargo test
+
+# Install JS dependencies, bundle with esbuild, and run in Node
+npm install
+npm run build
+npm start
+```
+"#
+        ),
+    );
+
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn scaffolds_all_three_templates_with_new_and_mires_path() {
+    fn scaffolds_all_templates_with_new_and_mires_path() {
         let fake_root = temp_dir("mires-root");
         fs::create_dir_all(&fake_root).unwrap();
 
@@ -1028,6 +1473,29 @@ mod tests {
                     rel_path(&["client", "src", "lib.rs"]),
                     rel_path(&["server", "build.rs"]),
                     rel_path(&["server", "src", "main.rs"]),
+                ],
+            ),
+            (
+                ScaffoldTemplate::Nextjs,
+                vec![
+                    rel_path(&["Cargo.toml"]),
+                    rel_path(&["src", "lib.rs"]),
+                    rel_path(&["package.json"]),
+                    rel_path(&["next.config.mjs"]),
+                    rel_path(&["tsconfig.json"]),
+                    rel_path(&["app", "layout.tsx"]),
+                    rel_path(&["app", "page.tsx"]),
+                ],
+            ),
+            (
+                ScaffoldTemplate::Esbuild,
+                vec![
+                    rel_path(&["Cargo.toml"]),
+                    rel_path(&["src", "lib.rs"]),
+                    rel_path(&["package.json"]),
+                    rel_path(&["build.mjs"]),
+                    rel_path(&["src", "index.ts"]),
+                    rel_path(&["tsconfig.json"]),
                 ],
             ),
         ] {
@@ -1067,6 +1535,20 @@ mod tests {
                     !vite_env.contains("declare module \"virtual:mires\""),
                     "vite-plugin-mires auto-generates virtual:mires shim"
                 );
+            }
+
+            if matches!(
+                template,
+                ScaffoldTemplate::Nextjs | ScaffoldTemplate::Esbuild
+            ) {
+                let pkg_json: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(dest.join("package.json")).unwrap())
+                        .expect("package.json must be valid JSON");
+                let unplugin_dep = pkg_json["devDependencies"]["unplugin-mires"]
+                    .as_str()
+                    .unwrap();
+                assert!(unplugin_dep.starts_with("file:"));
+                assert!(unplugin_dep.ends_with("/packages/unplugin-mires"));
             }
 
             let _ = fs::remove_dir_all(dest.parent().unwrap());

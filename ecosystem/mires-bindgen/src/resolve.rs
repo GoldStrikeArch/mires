@@ -122,7 +122,8 @@ pub fn resolve_entry_point_from(input: &str, cwd: &Path) -> Result<ResolvedEntry
     Err(BindgenError::Resolve {
         message: format!(
             "could not resolve package `{trimmed}` from `{}` (checked `node_modules/{pkg_name}` \
-             and `node_modules/@types/{dt_name}`)",
+             and `node_modules/@types/{dt_name}`); run `npm install {pkg_name}` (or \
+             `npm install -D @types/{dt_name}`) or pass a `.d.ts` path directly",
             cwd.display()
         ),
     })
@@ -1027,8 +1028,17 @@ impl<'a> GraphMerger<'a> {
                 if let Some(supporting) = to_supporting_type_item(item) {
                     if let Some(name) = supporting.name() {
                         let entry = pool.entry(name.to_owned()).or_default();
-                        // Merge multiple interface declarations for the same name; otherwise keep first.
-                        if entry.is_empty() || matches!(supporting, DtsItem::Interface(_)) {
+                        // Merge multiple interface declarations, and preserve value-space `const`
+                        // alongside type-space declarations (`declare const Mode = ...; type Mode = ...`)
+                        // so `typeof Mode` resolves cleanly.
+                        let is_const = matches!(supporting, DtsItem::Const(_));
+                        let has_type = entry.iter().any(|it| !matches!(it, DtsItem::Const(_)));
+                        let has_const = entry.iter().any(|it| matches!(it, DtsItem::Const(_)));
+                        if entry.is_empty()
+                            || matches!(supporting, DtsItem::Interface(_))
+                            || (is_const && !has_const)
+                            || (!is_const && !has_type)
+                        {
                             entry.push(supporting);
                         }
                     }
@@ -1146,6 +1156,11 @@ fn to_supporting_type_item(item: &DtsItem) -> Option<DtsItem> {
             copy.export = ExportKind::InternalTypeOnly;
             Some(DtsItem::Class(copy))
         }
+        DtsItem::Const(c) => {
+            let mut copy = c.clone();
+            copy.export = ExportKind::InternalTypeOnly;
+            Some(DtsItem::Const(copy))
+        }
         DtsItem::Namespace(ns) => {
             let inner: Vec<DtsItem> = ns
                 .items
@@ -1163,7 +1178,7 @@ fn to_supporting_type_item(item: &DtsItem) -> Option<DtsItem> {
                 }))
             }
         }
-        DtsItem::Function(_) | DtsItem::Const(_) | DtsItem::Module(_) | DtsItem::Global(_) => None,
+        DtsItem::Function(_) | DtsItem::Module(_) | DtsItem::Global(_) => None,
     }
 }
 

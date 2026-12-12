@@ -5,6 +5,7 @@ mod bindgen;
 mod build;
 mod cli;
 mod compile;
+mod doctor;
 mod error;
 mod link;
 mod metadata;
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         Command::Toolchain(cmd) => toolchain::run_toolchain_cmd(&cmd),
         Command::Bindgen(opts) => bindgen::run_bindgen(&opts),
         Command::Scaffold(opts) => scaffold::run(&opts),
+        Command::Doctor(opts) => doctor::run_doctor(&opts),
     };
 
     match result {

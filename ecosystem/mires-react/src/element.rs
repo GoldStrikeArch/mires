@@ -187,6 +187,11 @@ pub fn create_element_raw_keyed(
 }
 
 /// Converts a Rust value into a renderable [`ReactNode`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be rendered as a React child (`IntoReactNode`)",
+    label = "`{Self}` does not implement `IntoReactNode`",
+    note = "renderable React children include `Element`, `ReactNode`, strings (`&str`/`String`), numbers, `Option<T>`, `Vec<T>`, or `.to_string()`"
+)]
 pub trait IntoReactNode: Sized {
     /// Converts `self` into a [`ReactNode`].
     fn into_react_node(self) -> ReactNode;
@@ -407,6 +412,61 @@ impl<T: IntoPropValue> IntoPropValue for Option<T> {
             Some(value) => value.into_prop_value(),
             None => JsValue::undefined(),
         }
+    }
+}
+
+#[doc(hidden)]
+pub struct OptStrSome;
+
+#[doc(hidden)]
+pub struct OptStrOption;
+
+/// Converts `&str`, `String`, `Option<&str>`, or `Option<String>` into an optional JS string prop
+/// for `extern_components!` builders.
+pub trait IntoOptionalString<M> {
+    /// Returns the JS string value when present, or `None` when omitted.
+    fn into_optional_string(self) -> Option<JsValue>;
+}
+
+impl IntoOptionalString<OptStrSome> for &str {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        Some(JsValue::erase(self))
+    }
+}
+
+impl IntoOptionalString<OptStrSome> for String {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        Some(JsValue::erase(self.as_str()))
+    }
+}
+
+impl IntoOptionalString<OptStrSome> for &String {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        Some(JsValue::erase(self.as_str()))
+    }
+}
+
+impl IntoOptionalString<OptStrOption> for Option<String> {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        self.map(|s| JsValue::erase(s.as_str()))
+    }
+}
+
+impl IntoOptionalString<OptStrOption> for Option<&str> {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        self.map(JsValue::erase)
+    }
+}
+
+impl IntoOptionalString<OptStrOption> for Option<&String> {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        self.map(|s| JsValue::erase(s.as_str()))
     }
 }
 

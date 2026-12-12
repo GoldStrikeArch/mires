@@ -514,6 +514,8 @@ pub enum ScaffoldTemplate {
     Lib,
     ViteReact,
     Fullstack,
+    Nextjs,
+    Esbuild,
 }
 
 impl ScaffoldTemplate {
@@ -522,6 +524,8 @@ impl ScaffoldTemplate {
             Self::Lib => "lib",
             Self::ViteReact => "vite-react",
             Self::Fullstack => "fullstack",
+            Self::Nextjs => "nextjs",
+            Self::Esbuild => "esbuild",
         }
     }
 
@@ -530,6 +534,8 @@ impl ScaffoldTemplate {
             "lib" => Some(Self::Lib),
             "vite-react" | "react" => Some(Self::ViteReact),
             "fullstack" => Some(Self::Fullstack),
+            "nextjs" | "next" => Some(Self::Nextjs),
+            "esbuild" => Some(Self::Esbuild),
             _ => None,
         }
     }
@@ -572,6 +578,14 @@ pub struct BindgenCliOptions {
     pub no_header: bool,
 }
 
+/// CLI options for `cargo mires doctor`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DoctorCliOptions {
+    pub manifest_path: Option<PathBuf>,
+    pub mires_root: Option<PathBuf>,
+    pub json: bool,
+}
+
 /// Parsed top-level command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -586,6 +600,7 @@ pub enum Command {
     Toolchain(ToolchainCliCommand),
     Bindgen(BindgenCliOptions),
     Scaffold(ScaffoldCliOptions),
+    Doctor(DoctorCliOptions),
     Help(Option<String>),
     Version,
 }
@@ -635,8 +650,9 @@ where
             parse_scaffold(ScaffoldMode::Init, rest),
             Command::Scaffold,
         ),
+        "doctor" => finish_subcommand("doctor", parse_doctor(rest), Command::Doctor),
         other => Err(MiresError::Cli(format!(
-            "unknown subcommand `{other}` (expected `new`, `init`, `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, or `bindgen`)"
+            "unknown subcommand `{other}` (expected `new`, `init`, `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, `bindgen`, or `doctor`)"
         ))),
     }
 }
@@ -1727,7 +1743,7 @@ fn parse_scaffold(
                     flag,
                     inline_value,
                     ScaffoldTemplate::parse,
-                    "`lib`, `vite-react` (or `react`), or `fullstack`",
+                    "`lib`, `vite-react` (or `react`), `fullstack`, `nextjs` (or `next`), or `esbuild`",
                 )?;
             }
             "--name" => {
@@ -1776,6 +1792,37 @@ fn parse_scaffold(
     }))
 }
 
+fn parse_doctor(args: &[String]) -> Result<ParsedSubcommand<DoctorCliOptions>> {
+    let mut opts = DoctorCliOptions::default();
+    let mut parser = ArgParser::new(args);
+
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
+        }
+        let (flag, inline_value) = split_flag(arg);
+        match flag {
+            "--manifest-path" => {
+                opts.manifest_path = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--mires-root" => {
+                opts.mires_root = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--json" => {
+                reject_value(flag, inline_value)?;
+                opts.json = true;
+            }
+            other => {
+                return Err(MiresError::Cli(format!(
+                    "unknown argument `{other}` for `doctor`"
+                )));
+            }
+        }
+    }
+
+    Ok(ParsedSubcommand::Opts(opts))
+}
+
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     if let Some((flag, value)) = arg.split_once('=') {
         if flag.starts_with('-') {
@@ -1794,11 +1841,7 @@ fn reject_value(flag: &str, inline_value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Format top-level or subcommand usage help.
-pub fn help_text(topic: Option<&str>) -> &'static str {
-    match topic {
-        Some("new") => {
-            "\
+const HELP_NEW: &str = "\
 Create a new Mires project in a new directory
 
 Usage: cargo mires new <PATH> [OPTIONS]
@@ -1807,15 +1850,14 @@ Arguments:
   <PATH>                      Directory to create for the new project
 
 Options:
-  -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), or fullstack
+  -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), fullstack, nextjs (alias: next), or esbuild
       --name <NAME>           Set the Cargo package name (default: directory name)
       --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
       --force                 Allow scaffolding into a non-empty directory and overwrite existing files
   -h, --help                  Print help
-"
-        }
-        Some("init") => {
-            "\
+";
+
+const HELP_INIT: &str = "\
 Initialize a Mires project in an existing directory (skipping existing files unless --force)
 
 Usage: cargo mires init [PATH] [OPTIONS]
@@ -1824,13 +1866,31 @@ Arguments:
   [PATH]                      Directory to initialize (default: `.`)
 
 Options:
-  -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), or fullstack
+  -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), fullstack, nextjs (alias: next), or esbuild
       --name <NAME>           Set the Cargo package name (default: directory name)
       --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
       --force                 Overwrite existing files
   -h, --help                  Print help
-"
-        }
+";
+
+const HELP_DOCTOR: &str = "\
+Check Mires toolchain, Rust nightlies, cached sysroots, JS runtimes, and project configuration
+
+Usage: cargo mires doctor [OPTIONS]
+
+Options:
+      --manifest-path <PATH>  Path to project Cargo.toml to inspect (default: auto-detect)
+      --mires-root <DIR>      Path to a local Mires checkout or installed toolchain bundle
+      --json                  Emit machine-readable JSON diagnostics
+  -h, --help                  Print help
+";
+
+/// Format top-level or subcommand usage help.
+pub fn help_text(topic: Option<&str>) -> &'static str {
+    match topic {
+        Some("new") => HELP_NEW,
+        Some("init") => HELP_INIT,
+        Some("doctor") => HELP_DOCTOR,
         Some("setup") => {
             "\
 Download and install a prebuilt Mires compiler toolchain bundle
@@ -2049,7 +2109,7 @@ Cargo subcommand for compiling Rust crates to JavaScript with Mires
 Usage: cargo mires <COMMAND> [OPTIONS]
 
 Commands:
-  new        Create a new Mires project (lib, vite-react, or fullstack)
+  new        Create a new Mires project (lib, vite-react, fullstack, nextjs, or esbuild)
   init       Initialize a Mires project in an existing directory
   build      Compile a crate to JavaScript and publish artifacts
   check      Typecheck a crate against the Mires sysroot without codegen
@@ -2061,6 +2121,7 @@ Commands:
   setup      Download and install a prebuilt Mires toolchain bundle
   toolchain  Inspect, clean, or package Mires toolchain bundles
   bindgen    Generate Rust `js_bindings!` / `#[js_interface]` from a TypeScript `.d.ts` file
+  doctor     Diagnose Mires toolchain, Rust, sysroot, JS runtime, and project setup
   help       Print this message or help for a subcommand
 
 Options:
@@ -3068,6 +3129,30 @@ mod tests {
         );
 
         assert_eq!(
+            parse_args(["cargo-mires", "new", "web-next", "-t", "next"]).unwrap(),
+            Command::Scaffold(ScaffoldCliOptions {
+                mode: ScaffoldMode::New,
+                path: PathBuf::from("web-next"),
+                name: None,
+                template: ScaffoldTemplate::Nextjs,
+                mires_path: None,
+                force: false,
+            })
+        );
+
+        assert_eq!(
+            parse_args(["cargo-mires", "new", "bundle-app", "--template=esbuild"]).unwrap(),
+            Command::Scaffold(ScaffoldCliOptions {
+                mode: ScaffoldMode::New,
+                path: PathBuf::from("bundle-app"),
+                name: None,
+                template: ScaffoldTemplate::Esbuild,
+                mires_path: None,
+                force: false,
+            })
+        );
+
+        assert_eq!(
             parse_args(["cargo-mires", "new", "--help"]).unwrap(),
             Command::Help(Some("new".to_owned()))
         );
@@ -3080,5 +3165,35 @@ mod tests {
         assert!(parse_args(["cargo-mires", "new", "a", "b"]).is_err());
         assert!(parse_args(["cargo-mires", "new", "a", "--template", "unknown"]).is_err());
         assert!(parse_args(["cargo-mires", "init", "--force=true"]).is_err());
+    }
+
+    #[test]
+    fn parses_doctor_subcommand() {
+        assert_eq!(
+            parse_args(["cargo-mires", "mires", "doctor"]).unwrap(),
+            Command::Doctor(DoctorCliOptions::default())
+        );
+        assert_eq!(
+            parse_args([
+                "cargo-mires",
+                "doctor",
+                "--json",
+                "--mires-root",
+                "/opt/mires",
+                "--manifest-path=app/Cargo.toml",
+            ])
+            .unwrap(),
+            Command::Doctor(DoctorCliOptions {
+                manifest_path: Some(PathBuf::from("app/Cargo.toml")),
+                mires_root: Some(PathBuf::from("/opt/mires")),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["cargo-mires", "doctor", "--help"]).unwrap(),
+            Command::Help(Some("doctor".to_owned()))
+        );
+        assert!(parse_args(["cargo-mires", "doctor", "--unknown"]).is_err());
+        assert!(parse_args(["cargo-mires", "doctor", "--json=1"]).is_err());
     }
 }

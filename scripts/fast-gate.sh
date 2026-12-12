@@ -156,6 +156,9 @@ touch_compiler=0
 touch_cli=0
 touch_runtime=0
 touch_ecosystem=0
+touch_plugins=0
+touch_react_bindgen=0
+touch_scaffold=0
 touch_crates=()
 touch_scripts=()
 
@@ -206,6 +209,14 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 	cargo-mires/*)
 		touch_cli=1
 		add_crate cargo-mires
+		case "$f" in
+		cargo-mires/src/scaffold.rs | cargo-mires/src/cli.rs)
+			touch_scaffold=1
+			;;
+		esac
+		;;
+	packages/unplugin-mires/* | packages/vite-plugin-mires/* | scripts/bundler-e2e.sh)
+		touch_plugins=1
 		;;
 	mires-build/*)
 		touch_cli=1
@@ -225,9 +236,19 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 		case "$f" in
 		ecosystem/mires-bindgen/*)
 			touch_cli=1
+			touch_react_bindgen=1
 			add_crate cargo-mires
 			;;
+		ecosystem/mires-react/* | ecosystem/mires-react-macro/*)
+			touch_react_bindgen=1
+			;;
 		esac
+		;;
+	scripts/react-ecosystem-smoke.sh)
+		touch_react_bindgen=1
+		;;
+	scripts/scaffold-e2e.sh)
+		touch_scaffold=1
 		;;
 	mires-std/* | mires-test/* | examples/* | oracle/*)
 		touch_cli=1
@@ -256,6 +277,9 @@ if [ "$run_all" -eq 1 ]; then
 	touch_cli=1
 	touch_runtime=1
 	touch_ecosystem=1
+	touch_plugins=1
+	touch_react_bindgen=1
+	touch_scaffold=1
 	for c in rcgjs-object mires-jir-ssa mires-jsast jsc-runtime jsc-link cargo-mires mires-build; do
 		add_crate "$c"
 	done
@@ -271,7 +295,7 @@ if [ "${#touch_crates[@]}" -gt 0 ]; then
 	crates_label="${touch_crates[*]}"
 fi
 
-echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime ecosystem=$touch_ecosystem) crates=($crates_label)"
+echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime ecosystem=$touch_ecosystem plugins=$touch_plugins react_bindgen=$touch_react_bindgen scaffold=$touch_scaffold) crates=($crates_label)"
 
 # 1. Always: shim sync check + formatting + workspace clippy + shell syntax check on touched scripts.
 step "node scripts/build-shim.mjs --check"
@@ -364,13 +388,42 @@ if [ "$touch_runtime" -eq 1 ]; then
 		scripts/runtime-*.test.mjs
 fi
 
-# 5. CLI / std / build fast integration smoke.
-if [ "$touch_cli" -eq 1 ]; then
+# 5. JS bundler plugin tests & strict `.d.mts` typecheck.
+if [ "$touch_plugins" -eq 1 ]; then
+	step "JS bundler plugin unit & integration tests (unplugin-mires + vite-plugin-mires)"
+	node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+	if [ -x "$root/node_modules/.bin/tsc" ]; then
+		step "Strict TypeScript check on plugin .d.mts declarations"
+		"$root/node_modules/.bin/tsc" --noEmit --strict --target es2022 --module esnext \
+			packages/unplugin-mires/index.d.mts packages/vite-plugin-mires/index.d.mts
+	fi
+fi
+
+# 6. CLI / std / build / DX fast integration smoke.
+if [ "$touch_cli" -eq 1 ] || [ "$touch_react_bindgen" -eq 1 ] || [ "$touch_scaffold" -eq 1 ] || [ "$touch_plugins" -eq 1 ]; then
 	if [ "$compiler_built" -eq 0 ]; then
 		step "Release compiler & cargo-mires build (scripts/build.sh --locked)"
 		bash scripts/build.sh --locked
+		compiler_built=1
 	fi
+fi
 
+if [ "$touch_plugins" -eq 1 ]; then
+	step "Bundler & Rust source-map E2E suite (scripts/bundler-e2e.sh)"
+	bash scripts/bundler-e2e.sh
+fi
+
+if [ "$touch_react_bindgen" -eq 1 ]; then
+	step "React ecosystem bindgen smoke suite (scripts/react-ecosystem-smoke.sh)"
+	bash scripts/react-ecosystem-smoke.sh
+fi
+
+if [ "$touch_scaffold" -eq 1 ]; then
+	step "All-template scaffold E2E smoke suite (scripts/scaffold-e2e.sh)"
+	bash scripts/scaffold-e2e.sh
+fi
+
+if [ "$touch_cli" -eq 1 ]; then
 	step "Standalone consumer check"
 	if rustup toolchain list 2>/dev/null | grep -q '^stable'; then
 		cargo +stable check --manifest-path examples/standalone-consumer/Cargo.toml
