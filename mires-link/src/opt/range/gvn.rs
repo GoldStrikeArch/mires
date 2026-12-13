@@ -483,6 +483,8 @@ impl VecLenTracker {
         if !self.cell_len_mutated.contains(&cell) {
             if let Some(origin) = self.len_origin(v, cv) {
                 self.cell_len.insert(cell, origin);
+            } else {
+                self.cell_len.remove(&cell);
             }
         } else {
             self.block_root_len.remove(&VecRootKey::Cell(cell));
@@ -703,7 +705,9 @@ impl Analysis {
                 // Track `CellStore` exact lengths for unmutated local `Vec` cells, and invalidate
                 // `block_root_len` on any length-mutating op!
                 match &op.kind {
-                    OpKind::CellStore { cell, v } => {
+                    OpKind::CellStore { cell, v }
+                        if is_global_vec_ty(table, func.cells[*cell].ty) =>
+                    {
                         let cv = self.canon(*v);
                         tracker.store_to_cell(*cell, *v, cv);
                     }
@@ -780,7 +784,10 @@ impl Analysis {
                         }
                         continue;
                     }
-                    OpKind::CellLoad(c) if !tracker.cell_len_mutated.contains(c) => {
+                    OpKind::CellLoad(c)
+                        if is_global_vec_ty(table, func.cells[*c].ty)
+                            && !tracker.cell_len_mutated.contains(c) =>
+                    {
                         tracker.load_from_cell(*c, result);
                         continue;
                     }

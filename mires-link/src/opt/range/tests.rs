@@ -3847,3 +3847,86 @@ fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
     );
     assert_eq!(asserts(&f_bad), 1);
 }
+
+#[test]
+fn gvn_ignores_non_vec_slice_cell_stores() {
+    let tbl = table();
+    let mut b = builder();
+    let e = FuncBuilder::ENTRY;
+    let init_slice = b.param(REF_SLICE, NO_ORIGIN);
+    let rest_slice = b.param(REF_SLICE, NO_ORIGIN);
+    let c = b.cell(REF_SLICE, false, NO_ORIGIN);
+    // Initial store of a known-length slice (`len == init_len`) into a non-Vec slice cell,
+    // followed by an overwrite with an unknown-length subslice (like `borsh::from_slice`).
+    let init_len = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: init_slice,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.effect(
+        e,
+        OpKind::CellStore {
+            cell: c,
+            v: init_slice,
+        },
+        NO_ORIGIN,
+    );
+    b.effect(
+        e,
+        OpKind::CellStore {
+            cell: c,
+            v: rest_slice,
+        },
+        NO_ORIGIN,
+    );
+    let reloaded = b.op(e, OpKind::CellLoad(c), REF_SLICE, NO_ORIGIN);
+    let cur_len = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: reloaded,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let eq = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_len,
+            r: init_len,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond: eq,
+            expected: true,
+            msg: mires_object::jir::semantic::AssertMessage::BoundsCheck {
+                length: init_len,
+                index: cur_len,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    b.terminate(e, RTerm::Return(Some(cur_len)));
+
+    let mut f = finished(b);
+    let mut w = Vec::new();
+    let res = run(&mut f, &tbl, &mut w);
+    assert_eq!(
+        res.asserts_removed, 0,
+        "non-Vec slice cell overwritten with a different slice must not retain stale length"
+    );
+    assert_eq!(asserts(&f), 1);
+}

@@ -6073,6 +6073,55 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
         js_big.contains("__rt.addr(") && !js_big.contains("__rt.ptr_align_mask("),
         "mask > 15 must NOT use ptr_align_mask: {js_big}"
     );
+
+    // Dynamic mask check: `(p_u8 as usize) & mask` guards `__rt.addr` with `<= 15 ? __rt.ptr_align_mask`.
+    let mut b_dyn = FuncBuilder::new(item(3), signature(vec![raw_u8, USIZE], USIZE));
+    let p_dyn = b_dyn.param(raw_u8, NO_ORIGIN);
+    let m_dyn = b_dyn.param(USIZE, NO_ORIGIN);
+    let ed = FuncBuilder::ENTRY;
+    let ad = b_dyn.op(
+        ed,
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: p_dyn,
+            from: raw_u8,
+            to: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let rd = b_dyn.op(
+        ed,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: ad,
+            r: m_dyn,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    b_dyn.terminate(ed, RTerm::Return(Some(rd)));
+    let func_dyn = b_dyn.finish();
+    let plan_dyn =
+        super::super::fuse::plan(&func_dyn, None, &interns.types, &interns, &Opts::default());
+    let body_dyn = body_of(fn_body_kind(), func_dyn.sig.clone());
+    let js_dyn = lower_with(
+        &interns,
+        "check_dyn_align",
+        &body_dyn,
+        &func_dyn,
+        &plan_dyn,
+        straight(&func_dyn),
+        super::host::EMPTY_ITEMS,
+        &super::unsize::EMPTY_VTABLES,
+    );
+    assert!(
+        js_dyn.contains("<= 15")
+            && js_dyn.contains("__rt.ptr_align_mask(")
+            && js_dyn.contains("__rt.addr("),
+        "dynamic align mask must guard __rt.addr with <= 15 ptr_align_mask fast path: {js_dyn}"
+    );
 }
 
 #[test]

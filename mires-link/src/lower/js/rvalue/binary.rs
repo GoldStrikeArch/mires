@@ -618,19 +618,10 @@ impl<'a> JsCx<'a> {
             }
             BinaryOp::BitAnd => {
                 if repr == IntRepr::Number && bits <= 32 {
-                    if let Some(c) = self.const_u32_expr(&rhs, bits) {
-                        if let Some(align_rem) =
-                            super::super::ptr::simplify_addr_align_mask(&lhs, c)
-                        {
-                            return Ok(align_rem);
-                        }
-                    }
-                    if let Some(c) = self.const_u32_expr(&lhs, bits) {
-                        if let Some(align_rem) =
-                            super::super::ptr::simplify_addr_align_mask(&rhs, c)
-                        {
-                            return Ok(align_rem);
-                        }
+                    if let Some(simplified) =
+                        self.try_simplify_addr_bitand(&lhs, &rhs, bits, signed)
+                    {
+                        return Ok(simplified);
                     }
                 }
                 mask(jsast::binary(JsBinOp::BitAnd, strip32(lhs), strip32(rhs)))
@@ -690,6 +681,44 @@ impl<'a> JsCx<'a> {
                 format!("`{op:?}` on a pointer operand"),
             )),
         }
+    }
+
+    fn try_simplify_addr_bitand(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        bits: u32,
+        signed: bool,
+    ) -> Option<Expr> {
+        let rhs_const = self.const_u32_expr(rhs, bits);
+        if let Some(c) = rhs_const {
+            if let Some(align_rem) = super::super::ptr::simplify_addr_align_mask(lhs, c) {
+                return Some(align_rem);
+            }
+        }
+        let lhs_const = self.const_u32_expr(lhs, bits);
+        if let Some(c) = lhs_const {
+            if let Some(align_rem) = super::super::ptr::simplify_addr_align_mask(rhs, c) {
+                return Some(align_rem);
+            }
+        }
+        if bits == 32 && rhs_const.is_none() && lhs_const.is_none() {
+            if let Some(guarded) =
+                super::super::ptr::simplify_addr_dynamic_align_mask(lhs, rhs, signed, &mut || {
+                    self.alloc_temp()
+                })
+            {
+                return Some(guarded);
+            }
+            if let Some(guarded) =
+                super::super::ptr::simplify_addr_dynamic_align_mask(rhs, lhs, signed, &mut || {
+                    self.alloc_temp()
+                })
+            {
+                return Some(guarded);
+            }
+        }
+        None
     }
 
     /// Resolves an exact unsigned `<= 32`-bit constant from an already-lowered RHS expression,

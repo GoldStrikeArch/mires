@@ -467,6 +467,7 @@ let _bsrc_k;
 let _bsrc_v;
 let _bsrc_miss;
 let _has_bstr_of = false;
+const _bstr_empty = { $b: new Uint8Array(0), $o: 0, $l: 0 };
 
 // The byte-view memo of `bstr_bytes`: holds at most 4 MiB of byte views (plus
 // up to two huge strings > budget / 4) and clears on microtask unwind. A view's
@@ -677,7 +678,6 @@ function _bstr_bytes_long(s, n) {
   }
   return record;
 }
-const _bstr_empty = { $b: new Uint8Array(0), $o: 0, $l: 0 };
 const _bstr_buf_from =
   typeof Buffer === "function" && typeof Buffer.from === "function"
     ? (s) => {
@@ -724,7 +724,7 @@ function _bstr_sub_propagate(s, start, sub) {
 // casts isolate writes without mutating the `Uint8Array` hidden class).
 globalThis.__rt.bstr_bytes_const = (s) => {
   const n = s.length;
-  if (n === 0) return _bconst_empty;
+  if (n === 0) return _bstr_empty;
   if (s === _bconst_k) return _bconst_v;
   let rec = _bconst_map !== null ? _bconst_map.get(s) : undefined;
   if (rec === undefined) {
@@ -752,7 +752,6 @@ globalThis.__rt.bstr_bytes_const = (s) => {
   _bconst_v = rec;
   return rec;
 };
-const _bconst_empty = { $b: new Uint8Array(0), $o: 0, $l: 0 };
 let _bconst_map = null;
 let _bconst_k = "";
 let _bconst_v;

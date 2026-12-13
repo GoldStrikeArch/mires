@@ -265,6 +265,53 @@ pub fn simplify_addr_align_mask(addr_expr: &Expr, mask: u32) -> Option<Expr> {
     ))
 }
 
+/// Guards a dynamic 32-bit `BitAnd` of `__rt.addr(ptr, size)` against a non-constant mask so
+/// alignments `<= 16` (e.g. debug `core::ptr::const_ptr::is_aligned_to`) resolve via
+/// `__rt.ptr_align_mask` without minting synthetic addresses or retaining `WeakRef`s during a
+/// synchronous turn.
+pub fn simplify_addr_dynamic_align_mask(
+    addr_expr: &Expr,
+    mask_expr: &Expr,
+    signed: bool,
+    alloc_temp: &mut impl FnMut() -> String,
+) -> Option<Expr> {
+    let (ptr, size, _) = unwrap_addr_ptr_wrapped(addr_expr)?;
+    if !duplicable(&ptr, &[])
+        || !jsast::is_droppable(&size)
+        || super::super::ast_util::expr_has_side_effect(mask_expr)
+    {
+        return None;
+    }
+    let tmp = alloc_temp();
+    let mask_u32 = jsast::binary(
+        BinOp::UShr,
+        value::strip_32bit_wrap(mask_expr.clone()),
+        jsast::num(0.0),
+    );
+    let assign = jsast::assign(jsast::AssignTarget::ident(tmp.clone()), mask_u32);
+    let m = jsast::id(tmp);
+    let fast = jsast::cond(
+        jsast::binary(BinOp::StrictEq, m.clone(), jsast::num(0.0)),
+        jsast::num(0.0),
+        shim_call(
+            ShimHelper::PtrAlignMask,
+            vec![ptr.clone(), size.clone(), m.clone()],
+        ),
+    );
+    let raw_and = jsast::binary(
+        BinOp::BitAnd,
+        shim_call(ShimHelper::Addr, vec![ptr, size]),
+        m.clone(),
+    );
+    let slow = if signed {
+        jsast::binary(BinOp::BitOr, raw_and, jsast::num(0.0))
+    } else {
+        jsast::binary(BinOp::UShr, raw_and, jsast::num(0.0))
+    };
+    let body = jsast::cond(jsast::binary(BinOp::Le, m, jsast::num(15.0)), fast, slow);
+    Some(jsast::seq(vec![assign, body]))
+}
+
 /// Canonical byte stride passed as the 2nd argument to `__rt.addr(ptr, stride)` /
 /// `__rt.ptr_align_mask` / `__rt.ptr_is_null` / `__rt.addr_diff` for `pointee`.
 pub(in super::super) fn ptr_addr_stride(table: &TypeTable, pointee: TypeId) -> u64 {

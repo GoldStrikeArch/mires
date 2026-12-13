@@ -940,6 +940,11 @@ impl<'a> Planner<'a> {
         })
     }
 
+    #[inline]
+    fn is_physical_slice_candidate(&self, v: ValueId) -> bool {
+        self.is_slice_value(v) && !matches!(self.defs[v.0 as usize], Some(Def::Param(RBlockId(0))))
+    }
+
     /// Cheap pre-check before computing [`Dominators::of`] for [`Self::physicalize_slices`].
     fn has_potential_slice_param(&self) -> bool {
         for (block_id, block) in self.func.blocks.iter_enumerated() {
@@ -977,7 +982,7 @@ impl<'a> Planner<'a> {
                 continue;
             }
             for (position, &param) in block.params.iter().enumerate() {
-                if !self.is_slice_value(param) {
+                if !self.is_physical_slice_candidate(param) {
                     continue;
                 }
                 let mut carried = false;
@@ -1038,7 +1043,7 @@ impl<'a> Planner<'a> {
             for op in block.all_ops() {
                 let Some(result) = op
                     .result
-                    .filter(|result| self.is_slice_value(*result))
+                    .filter(|result| self.is_physical_slice_candidate(*result))
                     .filter(|result| !self.uses[result.0 as usize].is_empty())
                 else {
                     continue;
@@ -1075,7 +1080,10 @@ impl<'a> Planner<'a> {
                                 self.func.blocks[target].params.iter().zip(&edge.args)
                             {
                                 let p_idx = param.0 as usize;
-                                if arg == value && !cand_bits[p_idx] && self.is_slice_value(param) {
+                                if arg == value
+                                    && !cand_bits[p_idx]
+                                    && self.is_physical_slice_candidate(param)
+                                {
                                     cand_bits[p_idx] = true;
                                     cand_count += 1;
                                     work.push(param);
@@ -1087,7 +1095,9 @@ impl<'a> Planner<'a> {
                         if loop_block_bits[use_.block.0 as usize] =>
                     {
                         if let Some(op) = block.op(pos as usize) {
-                            if let Some(result) = op.result.filter(|r| self.is_slice_value(*r)) {
+                            if let Some(result) =
+                                op.result.filter(|r| self.is_physical_slice_candidate(*r))
+                            {
                                 let r_idx = result.0 as usize;
                                 if !cand_bits[r_idx] && related_source(&op.kind) == Some(value) {
                                     cand_bits[r_idx] = true;
@@ -1106,7 +1116,7 @@ impl<'a> Planner<'a> {
                         if self.is_slice_value(value) {
                             if let Some(source) = related_source(&op.kind) {
                                 let s_idx = source.0 as usize;
-                                if !cand_bits[s_idx] {
+                                if !cand_bits[s_idx] && self.is_physical_slice_candidate(source) {
                                     cand_bits[s_idx] = true;
                                     cand_count += 1;
                                     work.push(source);
@@ -1126,7 +1136,9 @@ impl<'a> Planner<'a> {
                                 if edge.block == target {
                                     if let Some(&arg) = edge.args.get(position) {
                                         let a_idx = arg.0 as usize;
-                                        if !cand_bits[a_idx] && self.is_slice_value(arg) {
+                                        if !cand_bits[a_idx]
+                                            && self.is_physical_slice_candidate(arg)
+                                        {
                                             cand_bits[a_idx] = true;
                                             cand_count += 1;
                                             work.push(arg);
@@ -3717,6 +3729,163 @@ mod tests {
         assert!(
             !p.inline.contains(&v_impure),
             "non-pure sysroot addr must stay Purity::Effect and not fuse across effects"
+        );
+    }
+
+    #[test]
+    fn physicalize_slices_excludes_entry_param_and_non_slice_deref_source() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase};
+        use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use mires_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+
+        let u8_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let slice_ty = TypeId(3);
+        let ref_slice_ty = TypeId(4);
+        let mut_ref_ref_slice_ty = TypeId(5);
+        let mut table = TypeTable::new();
+        let make_js = |int, peeled, pointer_form| JsFacts {
+            int,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        table.insert(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::unknown(true),
+            js: make_js(
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                u8_ty,
+                None,
+            ),
+        });
+        table.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::unknown(true),
+            js: make_js(
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                None,
+            ),
+        });
+        table.insert(TypeDescriptor {
+            id: slice_ty,
+            name: None,
+            kind: TypeKind::Slice(u8_ty),
+            layout: LayoutFacts::default(),
+            js: make_js(None, slice_ty, None),
+        });
+        table.insert(TypeDescriptor {
+            id: ref_slice_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: slice_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::unknown(true),
+            js: make_js(None, ref_slice_ty, Some(PointerForm::FatSlice)),
+        });
+        table.insert(TypeDescriptor {
+            id: mut_ref_ref_slice_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ref_slice_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::unknown(true),
+            js: make_js(None, mut_ref_ref_slice_ty, Some(PointerForm::Slot)),
+        });
+
+        let interns = Interns::new();
+        let sig = Signature {
+            arguments: vec![mut_ref_ref_slice_ty, ref_slice_ty],
+            result: u32_ty,
+            abi: AbiSignature::default(),
+        };
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            sig,
+        );
+        let o = OriginId(0);
+        let entry = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let exit = b.block();
+        let slot_param = b.param(mut_ref_ref_slice_ty, o);
+        let slice_entry_param = b.param(ref_slice_ty, o);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(hdr, vec![slice_entry_param])),
+        );
+        let carried = b.block_param(hdr, ref_slice_ty, o);
+        let derefed = b.op(hdr, OpKind::Deref(slot_param), ref_slice_ty, o);
+        let len = b.op(
+            hdr,
+            OpKind::Unary {
+                op: mires_object::jir::semantic::UnaryOp::PtrMetadata,
+                v: carried,
+                ty: u32_ty,
+            },
+            u32_ty,
+            o,
+        );
+        let zero = b.op(
+            hdr,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            u32_ty,
+            o,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: len,
+                scrut_ty: u32_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::new(exit, Vec::new()),
+                }],
+                default: BlockTarget::new(hdr, vec![derefed]),
+            },
+        );
+        b.terminate(exit, RTerm::Return(Some(zero)));
+
+        let func = b.finish();
+        let p = plan(&func, None, &table, &interns, &Opts::default());
+        assert!(
+            !p.physical_slices.contains(&slot_param),
+            "non-slice entry parameter dereferenced to a slice must never become a physical slice"
+        );
+        assert!(
+            !p.physical_slices.contains(&slice_entry_param),
+            "entry parameter slice must never become a physical slice"
         );
     }
 }

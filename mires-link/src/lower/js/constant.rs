@@ -1297,10 +1297,23 @@ impl<'a> JsCx<'a> {
                 width: IntWidth::W8,
             })
         );
+        // Non-negative `i8` constants (`0..=127`, e.g. `b"foo" as *const _ as *const i8`)
+        // have identical JS element values as `u8` and share the same `$msb` / `$fs$...$b`
+        // backing array so cross-signedness pointer identity (`ptr::eq`) holds.
+        let is_nonneg_i8 = matches!(
+            value::kind(self.table, peeled_elem),
+            Some(TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            })
+        ) && elements
+            .iter()
+            .all(|el| matches!(el, ConstTree::Scalar { bits, .. } if *bits <= i8::MAX as u128));
+        let is_byte_compat = is_u8 || is_nonneg_i8;
         // Under `fat_str`, share the backing `$fs$h...$b` buffer between `&'static str` literals
-        // and CTFE-folded `*const u8` / `&[u8]` / `&[u8; N]` byte constants with identical UTF-8
-        // bytes (e.g. `const STR: &str = "hello"; STR as *const str as *const u8`).
-        if self.is_fat_str() && !elements.is_empty() && is_u8 {
+        // and CTFE-folded `*const u8` / `*const i8` / `&[u8]` / `&[u8; N]` byte constants with
+        // identical UTF-8 bytes (e.g. `const STR: &str = "hello"; STR as *const str as *const u8`).
+        if self.is_fat_str() && !elements.is_empty() && is_byte_compat {
             let mut bytes = Vec::with_capacity(elements.len());
             let mut all_bytes = true;
             for el in elements {
@@ -1326,7 +1339,7 @@ impl<'a> JsCx<'a> {
             .and_then(|d| d.layout.size())
             .unwrap_or(0);
         let key = format!("{elem_size}:{}", jsast::expr_to_string(&value));
-        let prefix = if is_u8 { "$msb" } else { "$ms" };
+        let prefix = if is_byte_compat { "$msb" } else { "$ms" };
         let name = hoisted_name(prefix, &key);
         self.state
             .hoisted_consts
@@ -2654,6 +2667,37 @@ mod tests {
                 standard: None,
             },
         );
+        let t_i8 = TypeId(106);
+        let t_slice_i8 = TypeId(107);
+        let t_ref_slice_i8 = TypeId(108);
+        interns.intern_type(mk_desc(
+            t_i8,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            },
+            sized(1, 1),
+            false,
+            Some(IntFacts {
+                signed: true,
+                width: IntWidth::W8,
+            }),
+        ));
+        interns.intern_type(mk_desc(
+            t_slice_i8,
+            TypeKind::Slice(t_i8),
+            unsized_(1),
+            true,
+            None,
+        ));
+        interns.intern_type(mk_desc(
+            t_ref_slice_i8,
+            ref_to(t_slice_i8),
+            sized(8, 4),
+            false,
+            None,
+        ));
+
         let mut cx = JsCx::with_plans(
             &func,
             &plan,
@@ -2675,12 +2719,30 @@ mod tests {
             ConstTree::Scalar { bits: 65, bytes: 4 },
             ConstTree::Scalar { bits: 66, bytes: 4 },
         ]);
-
+        let neg_i8_tree = ConstTree::Slice(vec![
+            ConstTree::Scalar {
+                bits: 255,
+                bytes: 1,
+            },
+            ConstTree::Scalar { bits: 66, bytes: 1 },
+        ]);
         let u8_js = jsast::expr_to_string(&cx.const_expr(&bytes_tree, t_ref_slice_u8).unwrap());
+        let i8_ascii_js =
+            jsast::expr_to_string(&cx.const_expr(&bytes_tree, t_ref_slice_i8).unwrap());
+        let i8_neg_js =
+            jsast::expr_to_string(&cx.const_expr(&neg_i8_tree, t_ref_slice_i8).unwrap());
         let u32_js = jsast::expr_to_string(&cx.const_expr(&u32s_tree, t_ref_slice_u32).unwrap());
         assert!(
             u8_js.starts_with(&format!("{{ $b: {U8_MEMORY_SLOT_PREFIX}")),
             "expected u8 slice backing array to carry `$msb$h` prefix: {u8_js}"
+        );
+        assert_eq!(
+            i8_ascii_js, u8_js,
+            "non-negative i8 slice must share the same `$msb$h` backing array as identical u8 bytes"
+        );
+        assert!(
+            i8_neg_js.starts_with("{ $b: $ms$h"),
+            "negative i8 slice must keep `$ms$h` prefix: {i8_neg_js}"
         );
         assert!(
             u32_js.starts_with("{ $b: $ms$h"),

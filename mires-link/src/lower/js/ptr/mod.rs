@@ -25,7 +25,9 @@ mod tests;
 mod use_index;
 mod window;
 
-pub use ptr_to_int::{simplify_addr_align_mask, simplify_addr_zero_eq};
+pub use ptr_to_int::{
+    simplify_addr_align_mask, simplify_addr_dynamic_align_mask, simplify_addr_zero_eq,
+};
 
 #[cfg(test)]
 pub(crate) use cast::compute_erased_cast_targets;

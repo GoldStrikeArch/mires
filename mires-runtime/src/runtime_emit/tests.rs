@@ -1059,7 +1059,7 @@ fn emit_inline_direct_prelude_omits_rt_object_avoids_forbidden_and_runs_in_node(
         "alloc",
         "dealloc",
     ]);
-    let forbidden: BTreeSet<String> = ["$_a", "$_b", "$_c", "_bconst_empty"]
+    let forbidden: BTreeSet<String> = ["$_a", "$_b", "$_c", "_bstr_empty"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -1089,8 +1089,8 @@ fn emit_inline_direct_prelude_omits_rt_object_avoids_forbidden_and_runs_in_node(
         );
     }
     assert!(
-        !prelude.source.contains("_bconst_empty"),
-        "forbidden helper name `_bconst_empty` must be mangled away:\n{}",
+        !prelude.source.contains("_bstr_empty"),
+        "forbidden helper name `_bstr_empty` must be mangled away:\n{}",
         prelude.source
     );
 
@@ -1104,14 +1104,14 @@ fn emit_inline_direct_prelude_omits_rt_object_avoids_forbidden_and_runs_in_node(
         &check_path,
         format!(
             "{}\n\
-             const $_a = 'user_a', $_b = 'user_b', $_c = 'user_c', _bconst_empty = 99;\n\
+             const $_a = 'user_a', $_b = 'user_b', $_c = 'user_c', _bstr_empty = 99;\n\
              const bs = {bstr_in}('hello direct 🚀');\n\
              if ({bstr_out}(bs) !== 'hello direct 🚀') throw new Error('roundtrip');\n\
              const c = {bstr_bytes_const}('abc');\n\
              if (c.$l !== 3 || c.$b[0] !== 97) throw new Error('bstr_bytes_const');\n\
              const p = {alloc}(16, 4);\n\
              {dealloc}(p, 16, 4);\n\
-             if ($_a !== 'user_a' || _bconst_empty !== 99) throw new Error('collision');\n",
+             if ($_a !== 'user_a' || _bstr_empty !== 99) throw new Error('collision');\n",
             prelude.source,
         ),
     )

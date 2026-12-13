@@ -25,7 +25,9 @@
         "hazmat"
       ],
       "notes": "hazmat + lib tests; tests/mod.rs exhausts Node V8 heap under dev.",
-      "skippedTests": {}
+      "skippedTests": {
+        "ni::test_expand::": "x86_64 AES-NI hardware key-expansion tests are compiled only on x86_64 native hosts."
+      }
     },
     {
       "name": "aho-corasick",
@@ -856,6 +858,15 @@
         "depth_limit",
         "json"
       ],
+      "dropDevDeps": [
+        "miette"
+      ],
+      "dropOptDeps": [
+        "miette"
+      ],
+      "clearFeatures": [
+        "miette-error"
+      ],
       "skippedTests": {
         "iterators::pairs_builder::tests::tag_without_rule_panics": "Formatted #[should_panic(expected = \"before any rule\")] stripped by 0001-panic-without-formatting.patch."
       }
@@ -881,6 +892,9 @@
       "dropDevDeps": [
         "rand",
         "itertools"
+      ],
+      "clearFeatures": [
+        "rayon"
       ],
       "notes": "Excludes lib/graph/iso/unionfind/graphmap/list/quickcheck/stable_graph (require itertools 0.12, rand 0.5, defmac, fxhash, or odds).",
       "skippedTests": {}
@@ -1018,6 +1032,7 @@
         "small_rng"
       ],
       "skippedTests": {
+        "distr::integer::tests::x86_integers": "x86/x86_64 SIMD integer tests are compiled only on x86/x86_64 native hosts.",
         "rngs::xoshiro128plusplus::": "SmallRng selects Xoshiro128++ on 32-bit mires32-unwind vs Xoshiro256++ on 64-bit host.",
         "rngs::xoshiro256plusplus::": "SmallRng selects Xoshiro256++ on 64-bit host vs Xoshiro128++ on 32-bit mires32-unwind."
       }
@@ -1404,6 +1419,9 @@
         "anstream",
         "anstyle",
         "foldhash"
+      ],
+      "clearFeatures": [
+        "debug"
       ],
       "notes": "Upstream crates.io tarball excludes integration tests (snapbox/toml-test-harness); lib contains 8 pure-Rust unit tests (comprehensive serde/span/roundtrip coverage lives in oracle/crates/tests/toml.rs).",
       "skippedTests": {}
