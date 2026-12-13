@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use mires_config::{
     SafeRelPath as ArtifactPath, SafeRelPathError as ArtifactPathError, Sha256Hex, Sha256HexError,
 };
-pub use rcgjs_object::artifact::{EntryKind, ARTIFACT_SCHEMA};
+pub use mires_object::artifact::{EntryKind, ARTIFACT_SCHEMA};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,8 +325,8 @@ fn validate_manifest_ref(manifest: &ArtifactManifest) -> io::Result<()> {
             manifest.schema
         )));
     }
-    if manifest.object_format != rcgjs_object::object::FORMAT_VERSION
-        || manifest.jir_schema != rcgjs_object::jir::JIR_SCHEMA
+    if manifest.object_format != mires_object::object::FORMAT_VERSION
+        || manifest.jir_schema != mires_object::jir::JIR_SCHEMA
     {
         return Err(invalid(
             "artifact compiler/schema compatibility mismatch".to_owned(),
@@ -506,8 +506,8 @@ mod tests {
         program.exports.insert("main".to_owned());
         ArtifactManifest {
             schema: ARTIFACT_SCHEMA,
-            object_format: rcgjs_object::object::FORMAT_VERSION,
-            jir_schema: rcgjs_object::jir::JIR_SCHEMA,
+            object_format: mires_object::object::FORMAT_VERSION,
+            jir_schema: mires_object::jir::JIR_SCHEMA,
             semantic_policy: "faithful".to_owned(),
             syntax_ceiling: "latest".to_owned(),
             entries: BTreeMap::from([(

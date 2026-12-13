@@ -10,17 +10,17 @@ use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 use rustc_span::Symbol;
 
-use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::origin::{CallerLocation, OriginKind};
-use rcgjs_object::jir::semantic::{
+use mires_object::index_vec::IndexVec;
+use mires_object::jir::decline::EncodeDecline;
+use mires_object::jir::origin::{CallerLocation, OriginKind};
+use mires_object::jir::semantic::{
     AbiSignature, AggregateKind, AssertMessage, BasicBlock, BinaryOp, BlockId, Body, BodySemantic,
     BorrowKind, CastKind, CoroutineDesugaring, CoroutineKind, CoroutineSource, FnBody, InlineHint,
     Local, LocalId, LocalRole, Operand, OperandKind, Place, Projection, RawPointerKind, Rvalue,
     Signature, SpreadArgument, Statement, StatementKind, TerminateReason, Terminator, UnaryOp,
     Unwind,
 };
-use rcgjs_object::jir::types::BoundaryKind;
+use mires_object::jir::types::BoundaryKind;
 
 use super::call::MarkerSection;
 use super::origins::{local_names, resolve_caller_location_span};
@@ -337,7 +337,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 }
                 mir::NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
                     // The consumer lowers this statement as an `Intrinsic` op named by an
-                    // interned string it cannot mint itself (`jsc-link/src/lower/ssa.rs`).
+                    // interned string it cannot mint itself (`mires-link/src/lower/ssa.rs`).
                     self.core.types.str("copy_nonoverlapping");
                     StatementKind::CopyNonOverlapping {
                         source: self.operand(&copy.src)?,
@@ -521,7 +521,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 unwind,
             } => {
                 // Drop optional arithmetic overflow checks here where the crate's own
-                // `-Coverflow-checks` flag is known, so `jsc-link` can emit every remaining
+                // `-Coverflow-checks` flag is known, so `mires-link` can emit every remaining
                 // `Assert` faithfully (enabling dev-mode overflow checks without affecting
                 // release builds or sysroot crates compiled with `-Coverflow-checks=off`).
                 if !self.tcx().sess.overflow_checks()

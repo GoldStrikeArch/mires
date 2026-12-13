@@ -13,8 +13,8 @@
 +#[cfg(not(no_global_oom_handling))]
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_rc_alloc_slice"]
-+unsafe fn rcgjs_rc_alloc_slice<T>(len: usize) -> *mut RcInner<[T]> {
++#[rustc_diagnostic_item = "mires_rc_alloc_slice"]
++unsafe fn mires_rc_alloc_slice<T>(len: usize) -> *mut RcInner<[T]> {
 +    unsafe {
 +        Rc::<[T]>::allocate_for_layout(
 +            Layout::array::<T>(len).unwrap(),
@@ -49,7 +49,7 @@
 +    #[inline]
 +    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
 +        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { rcgjs_rc_alloc_slice::<T>(len) }
++        unsafe { mires_rc_alloc_slice::<T>(len) }
      }
 +}
  
@@ -58,7 +58,7 @@
 +    #[inline]
 +    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
 +        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { rcgjs_rc_alloc_slice::<T>(len) }
++        unsafe { mires_rc_alloc_slice::<T>(len) }
 +    }
 +}
 +
@@ -67,7 +67,7 @@
 +    #[cfg(not(no_global_oom_handling))]
 +    unsafe fn allocate_for_slice(len: usize) -> *mut RcInner<[T]> {
 +        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { rcgjs_rc_alloc_slice::<T>(len) }
++        unsafe { mires_rc_alloc_slice::<T>(len) }
 +    }
 +
      /// Copy elements from slice into newly allocated `Rc<[T]>`
@@ -134,8 +134,8 @@
 +#[cfg(not(no_global_oom_handling))]
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_arc_alloc_slice"]
-+unsafe fn rcgjs_arc_alloc_slice<T>(len: usize) -> *mut ArcInner<[T]> {
++#[rustc_diagnostic_item = "mires_arc_alloc_slice"]
++unsafe fn mires_arc_alloc_slice<T>(len: usize) -> *mut ArcInner<[T]> {
 +    unsafe {
 +        Arc::<[T]>::allocate_for_layout(
 +            Layout::array::<T>(len).unwrap(),
@@ -170,7 +170,7 @@
 +    #[inline]
 +    unsafe fn alloc_arc_slice(&self, len: usize) -> *mut ArcInner<[T]> {
 +        let _ = arcinner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { rcgjs_arc_alloc_slice::<T>(len) }
++        unsafe { mires_arc_alloc_slice::<T>(len) }
      }
 +}
  
@@ -179,7 +179,7 @@
 +    #[inline]
 +    unsafe fn alloc_arc_slice(&self, len: usize) -> *mut ArcInner<[T]> {
 +        let _ = arcinner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { rcgjs_arc_alloc_slice::<T>(len) }
++        unsafe { mires_arc_alloc_slice::<T>(len) }
 +    }
 +}
 +
@@ -188,7 +188,7 @@
 +    #[cfg(not(no_global_oom_handling))]
 +    unsafe fn allocate_for_slice(len: usize) -> *mut ArcInner<[T]> {
 +        let _ = arcinner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { rcgjs_arc_alloc_slice::<T>(len) }
++        unsafe { mires_arc_alloc_slice::<T>(len) }
 +    }
 +
      /// Copy elements from slice into newly allocated `Arc<[T]>`

@@ -137,32 +137,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jsc-link"
-version = "0.1.0"
-dependencies = [
- "jsc-runtime",
- "mires-jir-ssa",
- "mires-jsast",
- "mires-marker-abi",
- "object",
- "postcard",
- "rcgjs-interp",
- "rcgjs-object",
- "serde_json",
- "sha2",
- "structurizer",
- "test-node",
-]
-
-[[package]]
-name = "jsc-runtime"
-version = "0.1.0"
-dependencies = [
- "mires-jsast",
- "rcgjs-object",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -224,10 +198,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mires-interp"
+version = "0.1.0"
+dependencies = [
+ "mires-jir-ssa",
+ "mires-object",
+]
+
+[[package]]
 name = "mires-jir-ssa"
 version = "0.1.0"
 dependencies = [
- "rcgjs-object",
+ "mires-object",
 ]
 
 [[package]]
@@ -236,10 +218,28 @@ version = "0.1.0"
 dependencies = [
  "mires-config",
  "mires-marker-abi",
+ "mires-object",
  "postcard",
- "rcgjs-object",
  "serde",
  "serde_json",
+ "test-node",
+]
+
+[[package]]
+name = "mires-link"
+version = "0.1.0"
+dependencies = [
+ "mires-interp",
+ "mires-jir-ssa",
+ "mires-jsast",
+ "mires-marker-abi",
+ "mires-object",
+ "mires-runtime",
+ "object",
+ "postcard",
+ "serde_json",
+ "sha2",
+ "structurizer",
  "test-node",
 ]
 
@@ -256,6 +256,25 @@ dependencies = [
 [[package]]
 name = "mires-marker-abi"
 version = "0.1.0"
+
+[[package]]
+name = "mires-object"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "mires-config",
+ "mires-marker-abi",
+ "postcard",
+ "serde",
+]
+
+[[package]]
+name = "mires-runtime"
+version = "0.1.0"
+dependencies = [
+ "mires-jsast",
+ "mires-object",
+]
 
 [[package]]
 name = "object"
@@ -303,31 +322,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rcgjs-interp"
-version = "0.1.0"
-dependencies = [
- "mires-jir-ssa",
- "rcgjs-object",
-]
-
-[[package]]
-name = "rcgjs-object"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide 0.8.9",
- "mires-config",
- "mires-marker-abi",
- "postcard",
- "serde",
-]
-
-[[package]]
 name = "rustc_codegen_mires"
 version = "0.1.0"
 dependencies = [
  "mires-marker-abi",
+ "mires-object",
  "postcard",
- "rcgjs-object",
  "sha2",
 ]
 
@@ -363,9 +363,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

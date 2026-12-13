@@ -1,159 +1,12 @@
 use crate::jsast::{self, AssignTarget, BinOp, Expr, Stmt};
-use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
+use mires_object::opts::{EcmaTarget, OptimizerMode};
 
-use super::alias::{forward_stable_aliases, rewrite_expr, rewrite_stmt, FreshAllocations};
+use super::alias::{forward_stable_aliases, FreshAllocations};
 use super::rewrite::split_locals;
 use super::{has_sroa_candidates, optimize_jir_for_speed_tracked};
 
 fn optimize_jir_default(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
     optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, false)
-}
-
-fn rewrite(expr: Expr) -> Expr {
-    rewrite_expr(expr)
-}
-
-fn bytes_to_int(operand: Expr) -> Expr {
-    let read = |index| jsast::index(jsast::id("$b"), jsast::num(f64::from(index)));
-    let body = jsast::binary(
-        BinOp::BitOr,
-        read(0),
-        jsast::binary(BinOp::Shl, read(1), jsast::num(8.0)),
-    );
-    jsast::call(jsast::arrow(vec!["$b".to_owned()], body), vec![operand])
-}
-
-#[test]
-fn a_copy_of_a_fresh_literal_is_the_literal() {
-    let literal = jsast::array(vec![jsast::id("a"), jsast::id("b")]);
-    let copy = jsast::method_call(literal.clone(), "slice", vec![]);
-    assert_eq!(rewrite(copy), literal);
-}
-
-#[test]
-fn a_copy_of_a_named_array_is_kept() {
-    let copy = jsast::method_call(jsast::id("xs"), "slice", vec![]);
-    assert_eq!(rewrite(copy.clone()), copy);
-}
-
-#[test]
-fn chained_copies_of_a_fresh_literal_collapse() {
-    let literal = jsast::array(vec![jsast::id("a")]);
-    let copy = jsast::method_call(
-        jsast::method_call(literal.clone(), "slice", vec![]),
-        "slice",
-        vec![],
-    );
-    assert_eq!(rewrite(copy), literal);
-}
-
-#[test]
-fn a_literal_operand_becomes_the_elements() {
-    let call = bytes_to_int(jsast::array(vec![jsast::id("x"), jsast::id("y")]));
-    assert_eq!(
-        rewrite(call).to_string(),
-        jsast::binary(
-            BinOp::BitOr,
-            jsast::id("x"),
-            jsast::binary(BinOp::Shl, jsast::id("y"), jsast::num(8.0)),
-        )
-        .to_string()
-    );
-}
-
-#[test]
-fn an_effectful_element_keeps_its_position() {
-    let call = bytes_to_int(jsast::array(vec![
-        jsast::call(jsast::id("f"), vec![]),
-        jsast::call(jsast::id("g"), vec![]),
-    ]));
-    assert_eq!(rewrite(call).to_string(), "f() | g() << 8");
-}
-
-#[test]
-fn a_copied_literal_operand_is_forwarded_too() {
-    let call = bytes_to_int(jsast::method_call(
-        jsast::array(vec![jsast::id("x"), jsast::id("y")]),
-        "slice",
-        vec![],
-    ));
-    assert_eq!(rewrite(call).to_string(), "x | y << 8");
-}
-
-#[test]
-fn a_named_operand_keeps_its_binding() {
-    let call = bytes_to_int(jsast::id("bytes"));
-    assert_eq!(rewrite(call.clone()), call);
-}
-
-#[test]
-fn a_wrong_length_operand_is_declined() {
-    let call = bytes_to_int(jsast::array(vec![jsast::id("x")]));
-    assert_eq!(rewrite(call.clone()), call);
-}
-
-#[test]
-fn an_out_of_order_read_is_declined() {
-    let read = |index| jsast::index(jsast::id("$b"), jsast::num(f64::from(index)));
-    let body = jsast::binary(BinOp::BitOr, read(1), read(0));
-    let call = jsast::call(
-        jsast::arrow(vec!["$b".to_owned()], body),
-        vec![jsast::array(vec![jsast::id("x"), jsast::id("y")])],
-    );
-    assert_eq!(rewrite(call.clone()), call);
-}
-
-#[test]
-fn a_repeated_read_is_declined() {
-    let read = |index| jsast::index(jsast::id("$b"), jsast::num(f64::from(index)));
-    let body = jsast::binary(
-        BinOp::BitOr,
-        read(0),
-        jsast::binary(BinOp::BitOr, read(0), read(1)),
-    );
-    let call = jsast::call(
-        jsast::arrow(vec!["$b".to_owned()], body),
-        vec![jsast::array(vec![jsast::id("x"), jsast::id("y")])],
-    );
-    assert_eq!(rewrite(call.clone()), call);
-}
-
-#[test]
-fn a_whole_parameter_use_is_declined() {
-    let call = jsast::call(
-        jsast::arrow(vec!["$b".to_owned()], jsast::id("$b")),
-        vec![jsast::array(vec![jsast::id("x")])],
-    );
-    assert_eq!(rewrite(call.clone()), call);
-}
-
-#[test]
-fn a_conditional_body_is_declined() {
-    let read = |index| jsast::index(jsast::id("$b"), jsast::num(f64::from(index)));
-    let body = jsast::cond(jsast::id("t"), read(0), read(1));
-    let call = jsast::call(
-        jsast::arrow(vec!["$b".to_owned()], body),
-        vec![jsast::array(vec![jsast::id("x"), jsast::id("y")])],
-    );
-    assert_eq!(rewrite(call.clone()), call);
-}
-
-#[test]
-fn rewrites_reach_into_statements() {
-    let literal = jsast::array(vec![jsast::id("a")]);
-    let decl = Stmt::FunctionDecl {
-        name: "f".to_owned(),
-        params: Vec::new(),
-        body: vec![Stmt::Return(Some(jsast::method_call(
-            literal.clone(),
-            "slice",
-            vec![],
-        )))],
-    };
-    let Stmt::FunctionDecl { body, .. } = rewrite_stmt(decl) else {
-        panic!("expected a function declaration")
-    };
-    assert_eq!(body, vec![Stmt::Return(Some(literal))]);
 }
 
 /// `function f(p) { let <locals>; <body> }` after splitting, printed.
@@ -1959,12 +1812,4 @@ fn sroa_candidate_prescan_is_exact() {
         jsast::ret(jsast::id("x")),
     ];
     assert!(has_sroa_candidates(&alias_body));
-
-    // Fresh array slice copy with no uninit locals: candidate for `rewrite_stmt`.
-    let slice_copy_body = vec![jsast::ret(jsast::method_call(
-        jsast::array(vec![jsast::id("a")]),
-        "slice",
-        Vec::new(),
-    ))];
-    assert!(has_sroa_candidates(&slice_copy_body));
 }

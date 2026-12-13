@@ -1,10 +1,10 @@
-//! The link seam: what the dylib knows, handed to `jsc-link`.
+//! The link seam: what the dylib knows, handed to `mires-link`.
 //!
 //! There is no linker, and there is no link step in this crate any more either. A program is the
 //! set of JavaScript items reachable from its roots, and working that out needs nothing but the
 //! object files — which is why the whole of it (the graph walk, deduplication, chunking, the source
 //! map, the `.d.ts`, the report, and the JIR optimizer) lives in the rustc-free
-//! `jsc-link` crate, with a plain `cargo test` and no `rustc_*` dependency at all.
+//! `mires-link` crate, with a plain `cargo test` and no `rustc_*` dependency at all.
 //!
 //! What is left here is everything that only rustc can answer:
 //!
@@ -16,7 +16,7 @@
 //! * the text of this crate's own sources, which the source map embeds and which only lives in the
 //!   session's source map.
 //!
-//! Those go into a [`Manifest`], written to the temp directory, and `jsc-link --manifest <path>`
+//! Those go into a [`Manifest`], written to the temp directory, and `mires-link --manifest <path>`
 //! runs. Its stderr is this process's stderr, so its diagnostics reach the user unchanged; a
 //! non-zero exit becomes one rustc error, because the messages have already been printed.
 
@@ -33,11 +33,11 @@ use rustc_session::config::{CrateType, OutFileName, OutputFilenames, OutputType}
 use rustc_session::output::out_filename;
 use rustc_session::Session;
 
-use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
+use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
-/// The environment variable that names the `jsc-link` binary, for a build tree that does not keep
+/// The environment variable that names the `mires-link` binary, for a build tree that does not keep
 /// it beside the dylib.
-const BIN_ENV: &str = "JSC_LINK_BIN";
+const BIN_ENV: &str = "MIRES_LINK_BIN";
 
 /// The `CodegenBackend::link` hook.
 pub(crate) fn link(
@@ -55,7 +55,7 @@ pub(crate) fn link(
         .collect();
     let has_non_program = crate_info.crate_types.iter().any(|ct| !is_program(ct));
 
-    // Link every program crate type (`cdylib`, `bin`, `dylib`) via `jsc-link` BEFORE running
+    // Link every program crate type (`cdylib`, `bin`, `dylib`) via `mires-link` BEFORE running
     // `link_binary` for any non-program crate types (e.g. `rlib` in a combined `["cdylib", "rlib"]`
     // build), because `link_binary` consumes `compiled_modules` and cleans up its temporary CGU
     // objects.
@@ -125,7 +125,7 @@ pub(crate) fn link(
         &[],
         crate_name,
         &crate::item::object_identity(sess),
-        rcgjs_object::jir::interns::Interns::new(),
+        mires_object::jir::interns::Interns::new(),
         &source_texts(sess),
     );
     if let Err(error) = std::fs::write(&path, bytes) {
@@ -210,7 +210,7 @@ fn source_texts(sess: &Session) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Writes the manifest and runs `jsc-link` over it.
+/// Writes the manifest and runs `mires-link` over it.
 fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
     let bytes = match postcard::to_allocvec(&manifest) {
         Ok(bytes) => bytes,
@@ -221,7 +221,7 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
             return;
         }
     };
-    let path = outputs.temp_path_for_diagnostic("jsc-link-manifest");
+    let path = outputs.temp_path_for_diagnostic("mires-link-manifest");
     if let Err(err) = std::fs::write(&path, &bytes) {
         sess.dcx().err(format!(
             "rustc_codegen_js: cannot write `{}`: {err}",
@@ -232,14 +232,14 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
 
     let Some(binary) = binary(sess) else {
         sess.dcx().err(format!(
-            "rustc_codegen_js: cannot find the `jsc-link` binary. Build it with \
-             `cargo build --release -p jsc-link`, or name it with `{BIN_ENV}=<path>`"
+            "rustc_codegen_js: cannot find the `mires-link` binary. Build it with \
+             `cargo build --release -p mires-link`, or name it with `{BIN_ENV}=<path>`"
         ));
         return;
     };
-    // Stderr is inherited, so `jsc-link`'s diagnostics land on this process's stderr as it writes
+    // Stderr is inherited, so `mires-link`'s diagnostics land on this process's stderr as it writes
     // them, in one piece and in order. Nothing is re-rendered here: the messages a user reads are
-    // the ones `jsc-link` printed, and the error below only says that the link failed.
+    // the ones `mires-link` printed, and the error below only says that the link failed.
     let status = Command::new(&binary).arg("--manifest").arg(&path).status();
     let _ = std::fs::remove_file(&path);
     match status {
@@ -257,10 +257,10 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
     }
 }
 
-/// Where the `jsc-link` binary is.
+/// Where the `mires-link` binary is.
 ///
-/// `JSC_LINK_BIN` wins, for a build tree that keeps the two apart. Otherwise it is the sibling of
-/// this dylib, which is where `cargo build -p rustc_codegen_mires -p jsc-link` puts both of them —
+/// `MIRES_LINK_BIN` wins, for a build tree that keeps the two apart. Otherwise it is the sibling of
+/// this dylib, which is where `cargo build -p rustc_codegen_mires -p mires-link` puts both of them —
 /// and the dylib's own path is the one rustc was given on the command line, because a dylib loaded
 /// into rustc cannot ask for it any other way (`current_exe` is rustc's).
 fn binary(sess: &Session) -> Option<PathBuf> {
@@ -269,6 +269,8 @@ fn binary(sess: &Session) -> Option<PathBuf> {
         return path.exists().then_some(path);
     }
     let dylib = sess.opts.unstable_opts.codegen_backend.as_ref()?;
-    let sibling = Path::new(dylib).parent()?.join("jsc-link");
+    let sibling = Path::new(dylib)
+        .parent()?
+        .join(format!("mires-link{}", std::env::consts::EXE_SUFFIX));
     sibling.exists().then_some(sibling)
 }

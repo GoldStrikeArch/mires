@@ -3,16 +3,16 @@
 //! A declaration reaches the backend as a `link_section` on the marker function the macro writes,
 //! which is how `codegen_fn_attrs` carries it across a crate boundary with no new machinery. This
 //! module is the ONE source of truth for the format, shared by `js-extern-macro`, the backend,
-//! and `jsc-link`. Two copies of a format is how a format drifts, and a drifted descriptor is a
+//! and `mires-link`. Two copies of a format is how a format drifts, and a drifted descriptor is a
 //! wrong emission rather than an error.
 //!
 //! # The encoding
 //!
 //! ```text
-//! rcgjs.ext.3.<shape><flags>.<slots>.<module-len>,<name-len>.<module><name>
+//! mires.ext.3.<shape><flags>.<slots>.<module-len>,<name-len>.<module><name>
 //! ```
 //!
-//! for example `rcgjs.ext.3.n-.-.8,5.chart.jsChart`, which is
+//! for example `mires.ext.3.n-.-.8,5.chart.jsChart`, which is
 //! `new Chart(..)` on the `Chart` export of `chart.js`.
 //!
 //! * `<version>` is [`VERSION`], and it is the first thing decoded, so a descriptor written by a
@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// The `link_section` prefix a `#[js_extern]` declaration carries.
-pub const PREFIX: &str = "rcgjs.ext.";
+pub const PREFIX: &str = "mires.ext.";
 
 /// The descriptor format version. A change to the grammar above bumps this.
 pub const VERSION: u32 = 3;
@@ -1341,7 +1341,7 @@ mod tests {
                 "Chart",
             )
             .encode(),
-            "rcgjs.ext.3.n-.-.8,5.chart.jsChart",
+            "mires.ext.3.n-.-.8,5.chart.jsChart",
         );
         assert_eq!(
             desc(
@@ -1352,7 +1352,7 @@ mod tests {
                 "width",
             )
             .encode(),
-            "rcgjs.ext.3.gn.-.0,5.width",
+            "mires.ext.3.gn.-.0,5.width",
         );
         // Both flags together, in the order `encode` writes them.
         assert_eq!(
@@ -1364,7 +1364,7 @@ mod tests {
                 "location.href",
             )
             .encode(),
-            "rcgjs.ext.3.gng.-.0,13.location.href",
+            "mires.ext.3.gng.-.0,13.location.href",
         );
         assert_eq!(
             desc(
@@ -1376,7 +1376,7 @@ mod tests {
                 "JSON.parse",
             )
             .encode(),
-            "rcgjs.ext.3.cf.-.0,10.JSON.parse",
+            "mires.ext.3.cf.-.0,10.JSON.parse",
         );
         assert_eq!(
             desc(
@@ -1387,7 +1387,7 @@ mod tests {
                 "location.href",
             )
             .encode(),
-            "rcgjs.ext.3.ggf.-.0,13.location.href",
+            "mires.ext.3.ggf.-.0,13.location.href",
         );
     }
 
@@ -1770,7 +1770,7 @@ mod tests {
             ..desc(call_f, "f")
         };
         assert_eq!(forwards.encode(), backwards.encode());
-        assert_eq!(forwards.encode(), "rcgjs.ext.3.c-.0x,2x.0,1.f");
+        assert_eq!(forwards.encode(), "mires.ext.3.c-.0x,2x.0,1.f");
     }
 
     #[test]

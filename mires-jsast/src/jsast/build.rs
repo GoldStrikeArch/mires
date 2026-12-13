@@ -9,7 +9,7 @@ use super::ast::{
 };
 use super::visit::target_and_expr_names;
 
-pub use rcgjs_object::ident::{is_plain_ident, is_reserved, sanitize_ident};
+pub use mires_object::ident::{is_plain_ident, is_reserved, sanitize_ident};
 
 /// A number literal. Accepts anything that converts to `f64`, so `num(1)` works.
 pub fn num(value: impl Into<f64>) -> Expr {
@@ -348,7 +348,7 @@ pub(super) fn lower_logical_assignment(op: BinOp, target: &AssignTarget, value: 
 
 fn fresh_identifier(used: &mut BTreeSet<String>, role: &str) -> String {
     for suffix in 0u32.. {
-        let candidate = format!("__rcgjs_es2018_{role}_{suffix}");
+        let candidate = format!("__mires_es2018_{role}_{suffix}");
         if used.insert(candidate.clone()) {
             return candidate;
         }

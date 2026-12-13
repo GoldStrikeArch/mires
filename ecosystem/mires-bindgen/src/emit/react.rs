@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ast::{
-    TsClass, TsConst, TsFunction, TsInterface, TsInterfaceMember, TsParam, TsPrimitive, TsType,
-    TsTypeParam, TsTypeRef,
+    TsClass, TsConst, TsFunction, TsInterface, TsInterfaceMember, TsLiteral, TsParam, TsPrimitive,
+    TsType, TsTypeParam, TsTypeRef,
 };
 
 use super::ident::{
@@ -70,20 +70,35 @@ fn strip_react_prefix(path: &[String]) -> Option<&str> {
 }
 
 /// Returns `true` if `ty` is a React element/node return type (`JSX.Element`, `React.ReactElement`,
-/// `React.ReactNode`, `React.ReactPortal`, optionally unioned with `null` / `undefined` / `false`).
+/// `React.ReactNode`, `React.ReactPortal`, `ReturnType<FunctionComponent>`, or an expanded
+/// `ReactNode` union containing a React element/node/portal alongside standard `ReactNode` primitives).
 pub(super) fn is_react_element_return_type(ty: &TsType) -> bool {
     let unwrapped = unwrap_parens(ty);
     match unwrapped {
-        TsType::Reference(r) => is_react_element_type_ref(r),
+        TsType::Reference(r) => is_react_element_type_ref(r) || is_react_return_type_helper(r),
         TsType::Union(members) => {
             let mut flat = Vec::new();
             flatten_union(members, &mut flat);
             let mut saw_element = false;
             for m in flat {
-                match m {
-                    TsType::Reference(r) if is_react_element_type_ref(r) => saw_element = true,
-                    TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {}
-                    TsType::Literal(crate::ast::TsLiteral::Boolean(false)) => {}
+                match unwrap_parens(m) {
+                    TsType::Reference(r)
+                        if is_react_element_type_ref(r) || is_react_return_type_helper(r) =>
+                    {
+                        saw_element = true;
+                    }
+                    TsType::Reference(r) if is_react_node_container_ref(r) => {
+                        saw_element = true;
+                    }
+                    TsType::Primitive(
+                        TsPrimitive::Null
+                        | TsPrimitive::Undefined
+                        | TsPrimitive::String
+                        | TsPrimitive::Number
+                        | TsPrimitive::BigInt
+                        | TsPrimitive::Boolean,
+                    ) => {}
+                    TsType::Literal(TsLiteral::Boolean(false)) => {}
                     _ => return false,
                 }
             }
@@ -91,6 +106,29 @@ pub(super) fn is_react_element_return_type(ty: &TsType) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_react_return_type_helper(r: &TsTypeRef) -> bool {
+    if r.path.len() == 1 && r.path[0] == "ReturnType" {
+        if let Some(TsType::Reference(inner)) = r.type_args.first().map(unwrap_parens) {
+            if let Some(name) = strip_react_prefix(&inner.path) {
+                return matches!(
+                    name,
+                    "FC" | "FunctionComponent" | "VFC" | "VoidFunctionComponent" | "SFC"
+                );
+            }
+        }
+    }
+    false
+}
+
+fn is_react_node_container_ref(r: &TsTypeRef) -> bool {
+    if r.path.len() == 1 && matches!(r.path[0].as_str(), "Iterable" | "Promise" | "PromiseLike") {
+        if let Some(inner) = r.type_args.first() {
+            return is_react_element_return_type(inner);
+        }
+    }
+    false
 }
 
 fn is_react_element_type_ref(r: &TsTypeRef) -> bool {
@@ -349,17 +387,19 @@ impl IndexedProgram {
                 self.extract_component_from_members(members, scope_id, allow_fn_shape, visited)
             }
             TsType::Intersection(parts) => {
-                let mut primary: Option<Option<TsType>> = None;
+                let mut overload_props: Vec<TsType> = Vec::new();
+                let mut saw_primary = false;
                 let mut compounds = Vec::new();
                 for part in parts {
-                    if primary.is_none() {
-                        if let Some(mut shape) =
-                            self.extract_component_shape(part, scope_id, allow_fn_shape, visited)
-                        {
-                            primary = Some(shape.props_ty);
-                            compounds.append(&mut shape.compounds);
-                            continue;
+                    if let Some(mut shape) =
+                        self.extract_component_shape(part, scope_id, allow_fn_shape, visited)
+                    {
+                        saw_primary = true;
+                        if let Some(p) = shape.props_ty {
+                            overload_props.push(p);
                         }
+                        compounds.append(&mut shape.compounds);
+                        continue;
                     }
                     if let TsType::Object(members) = unwrap_parens(part) {
                         self.collect_compound_subcomponents(
@@ -370,7 +410,15 @@ impl IndexedProgram {
                         );
                     }
                 }
-                primary.map(|props_ty| ComponentShape {
+                if !saw_primary {
+                    return None;
+                }
+                let props_ty = match overload_props.len() {
+                    0 => None,
+                    1 => overload_props.pop(),
+                    _ => Some(TsType::Union(overload_props)),
+                };
+                Some(ComponentShape {
                     props_ty,
                     compounds,
                 })
@@ -389,7 +437,8 @@ impl IndexedProgram {
         if !allow_fn_shape {
             return None;
         }
-        let mut primary: Option<Option<TsType>> = None;
+        let mut overload_props: Vec<TsType> = Vec::new();
+        let mut saw_call = false;
         for m in members {
             if let TsInterfaceMember::CallSignature {
                 type_params,
@@ -407,19 +456,26 @@ impl IndexedProgram {
                 if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
                     continue;
                 }
+                saw_call = true;
                 let subst = default_type_param_subst(type_params);
-                let props_ty = non_this.first().map(|p| {
-                    if subst.is_empty() {
+                if let Some(p) = non_this.first() {
+                    let instantiated = if subst.is_empty() {
                         p.ty.clone()
                     } else {
                         substitute_type(&p.ty, &subst)
-                    }
-                });
-                primary = Some(props_ty);
-                break;
+                    };
+                    overload_props.push(instantiated);
+                }
             }
         }
-        let props_ty = primary?;
+        if !saw_call {
+            return None;
+        }
+        let props_ty = match overload_props.len() {
+            0 => None,
+            1 => overload_props.pop(),
+            _ => Some(TsType::Union(overload_props)),
+        };
         let mut compounds = Vec::new();
         self.collect_compound_subcomponents(members, scope_id, visited, &mut compounds);
         Some(ComponentShape {
@@ -452,7 +508,8 @@ impl IndexedProgram {
     }
 
     /// Flattens a React component's props type expression into concrete interface members,
-    /// gracefully unwrapping `PropsWithChildren`, `PropsWithoutRef`, `Partial`/`Pick`/`Omit`,
+    /// gracefully unwrapping `PropsWithChildren`, `PropsWithoutRef`, `ComponentPropsWithoutRef<T>`,
+    /// `Partial`/`Pick`/`Omit`, `T[K]`, conditional/mapped utilities, discriminated unions,
     /// local interfaces/aliases, and `Props & React.RefAttributes<...>` intersections.
     pub(super) fn resolve_react_props_members(
         &self,
@@ -471,6 +528,35 @@ impl IndexedProgram {
                     }
                 }
                 combined
+            }
+            TsType::Union(arms) => {
+                let mut flat = Vec::new();
+                flatten_union(arms, &mut flat);
+                let mut resolved_arms: Vec<Vec<TsInterfaceMember>> = Vec::new();
+                for arm in flat {
+                    if matches!(
+                        unwrap_parens(arm),
+                        TsType::Primitive(
+                            TsPrimitive::Null | TsPrimitive::Undefined | TsPrimitive::Never
+                        )
+                    ) {
+                        continue;
+                    }
+                    let members = self.resolve_react_props_members(arm, scope_id, visited);
+                    if !members.is_empty() {
+                        resolved_arms.push(members);
+                    }
+                }
+                merge_union_props_members(&resolved_arms)
+            }
+            TsType::IndexedAccess { .. }
+            | TsType::Conditional { .. }
+            | TsType::TypeQuery(_)
+            | TsType::Mapped { .. } => {
+                if let Some(evaluated) = self.eval_ts_type(ty, scope_id, visited, 20) {
+                    return self.resolve_react_props_members(&evaluated, scope_id, visited);
+                }
+                Vec::new()
             }
             TsType::Reference(r) => {
                 if let Some(react_name) = strip_react_prefix(&r.path) {
@@ -503,10 +589,23 @@ impl IndexedProgram {
                         "RefAttributes" | "Attributes" | "ClassAttributes" => {
                             return Vec::new();
                         }
+                        "ComponentProps" | "ComponentPropsWithoutRef" | "ComponentPropsWithRef" => {
+                            return self.resolve_component_props_arg(
+                                r.type_args.first(),
+                                scope_id,
+                                visited,
+                            );
+                        }
                         name if is_react_html_attributes_name(name) => {
                             return synthesize_react_html_attr_members(name);
                         }
                         _ => {}
+                    }
+                }
+
+                if r.path.len() == 1 && r.path[0] == "Record" {
+                    if let Some(evaluated) = self.eval_ts_type(ty, scope_id, visited, 12) {
+                        return self.resolve_react_props_members(&evaluated, scope_id, visited);
                     }
                 }
 
@@ -581,7 +680,7 @@ impl IndexedProgram {
                                 })
                                 .collect();
                         }
-                        "Omit" => {
+                        "Omit" | "DistributiveOmit" => {
                             let (Some(target), Some(key_ty)) =
                                 (r.type_args.first(), r.type_args.get(1))
                             else {
@@ -632,6 +731,50 @@ impl IndexedProgram {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn resolve_component_props_arg(
+        &self,
+        arg: Option<&TsType>,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+    ) -> Vec<TsInterfaceMember> {
+        let Some(raw_arg) = arg else {
+            return synthesize_html_tag_attr_members("div");
+        };
+        let evaluated = self
+            .eval_ts_type(raw_arg, scope_id, visited, 16)
+            .unwrap_or_else(|| raw_arg.clone());
+        match unwrap_parens(&evaluated) {
+            TsType::Literal(TsLiteral::String(tag)) => {
+                return synthesize_html_tag_attr_members(tag);
+            }
+            TsType::TypeQuery(segments) => {
+                if let Some(const_ty) = self.lookup_const_type(scope_id, segments) {
+                    if let Some(shape) =
+                        self.extract_component_shape(&const_ty, scope_id, true, visited)
+                    {
+                        if let Some(props_ty) = shape.props_ty {
+                            return self.resolve_react_props_members(&props_ty, scope_id, visited);
+                        }
+                    }
+                }
+                if let Some(last) = segments.last() {
+                    if is_known_html_or_svg_tag(last) {
+                        return synthesize_html_tag_attr_members(last);
+                    }
+                }
+                return synthesize_html_tag_attr_members("div");
+            }
+            other => {
+                if let Some(shape) = self.extract_component_shape(other, scope_id, true, visited) {
+                    if let Some(props_ty) = shape.props_ty {
+                        return self.resolve_react_props_members(&props_ty, scope_id, visited);
+                    }
+                }
+            }
+        }
+        synthesize_html_tag_attr_members("div")
     }
 
     fn flatten_react_props_interface(
@@ -687,10 +830,185 @@ fn is_react_html_attributes_name(name: &str) -> bool {
             | "SVGAttributes"
             | "SVGProps"
             | "DetailedHTMLProps"
-            | "ComponentProps"
-            | "ComponentPropsWithoutRef"
-            | "ComponentPropsWithRef"
     )
+}
+
+fn is_known_html_or_svg_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "article"
+            | "aside"
+            | "button"
+            | "canvas"
+            | "code"
+            | "div"
+            | "fieldset"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "iframe"
+            | "img"
+            | "input"
+            | "label"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "option"
+            | "p"
+            | "pre"
+            | "section"
+            | "select"
+            | "span"
+            | "svg"
+            | "table"
+            | "tbody"
+            | "td"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+fn opt_prop(name: &str, ty: TsType) -> TsInterfaceMember {
+    TsInterfaceMember::Property {
+        doc: None,
+        name: name.to_owned(),
+        ty,
+        optional: true,
+        readonly: false,
+    }
+}
+
+fn synthesize_html_tag_attr_members(tag: &str) -> Vec<TsInterfaceMember> {
+    let attr_kind = match tag {
+        "button" => "ButtonHTMLAttributes",
+        "a" => "AnchorHTMLAttributes",
+        "input" => "InputHTMLAttributes",
+        "textarea" => "TextareaHTMLAttributes",
+        "select" => "SelectHTMLAttributes",
+        "form" => "FormHTMLAttributes",
+        "label" => "LabelHTMLAttributes",
+        "img" => "ImgHTMLAttributes",
+        "svg" => "SVGAttributes",
+        _ => "HTMLAttributes",
+    };
+    synthesize_react_html_attr_members(attr_kind)
+}
+
+fn merge_union_props_members(arms: &[Vec<TsInterfaceMember>]) -> Vec<TsInterfaceMember> {
+    if arms.is_empty() {
+        return Vec::new();
+    }
+    if arms.len() == 1 {
+        return arms[0].clone();
+    }
+
+    struct Acc {
+        doc: Option<String>,
+        types: Vec<TsType>,
+        required_count: usize,
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+    let total_arms = arms.len();
+
+    for arm in arms {
+        let mut seen_in_arm = BTreeSet::new();
+        for member in arm {
+            let (doc, name, ty, optional) = match member {
+                TsInterfaceMember::Property {
+                    doc,
+                    name,
+                    ty,
+                    optional,
+                    ..
+                } => (doc.clone(), name.clone(), ty.clone(), *optional),
+                TsInterfaceMember::Method {
+                    doc,
+                    name,
+                    type_params,
+                    params,
+                    return_type,
+                    optional,
+                } => (
+                    doc.clone(),
+                    name.clone(),
+                    TsType::Function {
+                        type_params: type_params.clone(),
+                        params: params.clone(),
+                        return_type: Box::new(
+                            return_type
+                                .clone()
+                                .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+                        ),
+                    },
+                    *optional,
+                ),
+                _ => continue,
+            };
+            if !seen_in_arm.insert(name.clone()) {
+                continue;
+            }
+            let stripped = strip_undefined(&ty);
+            let is_never = matches!(
+                unwrap_parens(&stripped),
+                TsType::Primitive(TsPrimitive::Never | TsPrimitive::Undefined)
+            );
+            let entry = map.entry(name.clone()).or_insert_with(|| {
+                order.push(name);
+                Acc {
+                    doc: None,
+                    types: Vec::new(),
+                    required_count: 0,
+                }
+            });
+            if entry.doc.is_none() && doc.is_some() {
+                entry.doc = doc;
+            }
+            if !is_never {
+                entry.types.push(ty);
+                if !optional {
+                    entry.required_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for name in order {
+        let Some(acc) = map.remove(&name) else {
+            continue;
+        };
+        if acc.types.is_empty() {
+            continue;
+        }
+        let ty = if acc.types.len() == 1 {
+            acc.types.into_iter().next().expect("checked len == 1")
+        } else {
+            TsType::Union(acc.types)
+        };
+        let optional = acc.required_count < total_arms;
+        out.push(TsInterfaceMember::Property {
+            doc: acc.doc,
+            name,
+            ty,
+            optional,
+            readonly: false,
+        });
+    }
+    out
 }
 
 fn react_type_ref(path: &[&str]) -> TsType {
@@ -721,51 +1039,141 @@ fn ensure_prop(members: &mut Vec<TsInterfaceMember>, prop_name: &str, ty: TsType
 
 fn synthesize_react_html_attr_members(name: &str) -> Vec<TsInterfaceMember> {
     let mut out = vec![
-        TsInterfaceMember::Property {
-            doc: None,
-            name: "id".to_owned(),
-            ty: TsType::Primitive(TsPrimitive::String),
-            optional: true,
-            readonly: false,
-        },
-        TsInterfaceMember::Property {
-            doc: None,
-            name: "className".to_owned(),
-            ty: TsType::Primitive(TsPrimitive::String),
-            optional: true,
-            readonly: false,
-        },
-        TsInterfaceMember::Property {
-            doc: None,
-            name: "style".to_owned(),
-            ty: react_type_ref(&["React", "CSSProperties"]),
-            optional: true,
-            readonly: false,
-        },
+        opt_prop("id", TsType::Primitive(TsPrimitive::String)),
+        opt_prop("className", TsType::Primitive(TsPrimitive::String)),
+        opt_prop("style", react_type_ref(&["React", "CSSProperties"])),
+        opt_prop("role", TsType::Primitive(TsPrimitive::String)),
+        opt_prop("tabIndex", TsType::Primitive(TsPrimitive::Number)),
+        opt_prop("aria-label", TsType::Primitive(TsPrimitive::String)),
+        opt_prop("onClick", react_type_ref(&["React", "MouseEventHandler"])),
     ];
-    if matches!(
-        name,
-        "ButtonHTMLAttributes"
-            | "InputHTMLAttributes"
-            | "SelectHTMLAttributes"
-            | "TextareaHTMLAttributes"
-    ) {
-        out.push(TsInterfaceMember::Property {
-            doc: None,
-            name: "disabled".to_owned(),
-            ty: TsType::Primitive(TsPrimitive::Boolean),
-            optional: true,
-            readonly: false,
-        });
+
+    match name {
+        "ButtonHTMLAttributes" => {
+            out.push(opt_prop(
+                "disabled",
+                TsType::Primitive(TsPrimitive::Boolean),
+            ));
+            out.push(opt_prop("type", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("name", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("value", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop(
+                "onFocus",
+                react_type_ref(&["React", "FocusEventHandler"]),
+            ));
+            out.push(opt_prop(
+                "onBlur",
+                react_type_ref(&["React", "FocusEventHandler"]),
+            ));
+            out.push(opt_prop(
+                "onKeyDown",
+                react_type_ref(&["React", "KeyboardEventHandler"]),
+            ));
+        }
+        "AnchorHTMLAttributes" => {
+            out.push(opt_prop("href", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("target", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("rel", TsType::Primitive(TsPrimitive::String)));
+        }
+        "InputHTMLAttributes" => {
+            out.push(opt_prop("type", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("name", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("value", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop(
+                "defaultValue",
+                TsType::Primitive(TsPrimitive::String),
+            ));
+            out.push(opt_prop(
+                "placeholder",
+                TsType::Primitive(TsPrimitive::String),
+            ));
+            out.push(opt_prop("checked", TsType::Primitive(TsPrimitive::Boolean)));
+            out.push(opt_prop(
+                "disabled",
+                TsType::Primitive(TsPrimitive::Boolean),
+            ));
+            out.push(opt_prop(
+                "readOnly",
+                TsType::Primitive(TsPrimitive::Boolean),
+            ));
+            out.push(opt_prop(
+                "required",
+                TsType::Primitive(TsPrimitive::Boolean),
+            ));
+            out.push(opt_prop(
+                "onChange",
+                react_type_ref(&["React", "ChangeEventHandler"]),
+            ));
+            out.push(opt_prop(
+                "onFocus",
+                react_type_ref(&["React", "FocusEventHandler"]),
+            ));
+            out.push(opt_prop(
+                "onBlur",
+                react_type_ref(&["React", "FocusEventHandler"]),
+            ));
+            out.push(opt_prop(
+                "onKeyDown",
+                react_type_ref(&["React", "KeyboardEventHandler"]),
+            ));
+        }
+        "TextareaHTMLAttributes" | "SelectHTMLAttributes" => {
+            out.push(opt_prop("name", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("value", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop(
+                "defaultValue",
+                TsType::Primitive(TsPrimitive::String),
+            ));
+            out.push(opt_prop(
+                "disabled",
+                TsType::Primitive(TsPrimitive::Boolean),
+            ));
+            out.push(opt_prop(
+                "required",
+                TsType::Primitive(TsPrimitive::Boolean),
+            ));
+            out.push(opt_prop(
+                "onChange",
+                react_type_ref(&["React", "ChangeEventHandler"]),
+            ));
+        }
+        "FormHTMLAttributes" => {
+            out.push(opt_prop("action", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("method", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop(
+                "onSubmit",
+                react_type_ref(&["React", "FormEventHandler"]),
+            ));
+        }
+        "LabelHTMLAttributes" => {
+            out.push(opt_prop("htmlFor", TsType::Primitive(TsPrimitive::String)));
+        }
+        "ImgHTMLAttributes" => {
+            out.push(opt_prop("src", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("alt", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("width", TsType::Primitive(TsPrimitive::Number)));
+            out.push(opt_prop("height", TsType::Primitive(TsPrimitive::Number)));
+        }
+        "SVGAttributes" | "SVGProps" => {
+            out.push(opt_prop("width", TsType::Primitive(TsPrimitive::Number)));
+            out.push(opt_prop("height", TsType::Primitive(TsPrimitive::Number)));
+            out.push(opt_prop("viewBox", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("color", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("fill", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop("stroke", TsType::Primitive(TsPrimitive::String)));
+            out.push(opt_prop(
+                "strokeWidth",
+                TsType::Primitive(TsPrimitive::Number),
+            ));
+        }
+        _ => {}
     }
+
     if !matches!(name, "InputHTMLAttributes" | "ImgHTMLAttributes") {
-        out.push(TsInterfaceMember::Property {
-            doc: None,
-            name: "children".to_owned(),
-            ty: react_type_ref(&["React", "ReactNode"]),
-            optional: true,
-            readonly: false,
-        });
+        out.push(opt_prop(
+            "children",
+            react_type_ref(&["React", "ReactNode"]),
+        ));
     }
     out
 }
@@ -814,7 +1222,7 @@ impl<'a> EmitContext<'a> {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut props: Vec<(Option<String>, String, String)> = Vec::new();
+        let mut props: Vec<(Option<String>, Option<String>, String, String)> = Vec::new();
 
         for member in &raw_members {
             let (name, ty, optional) = match member {
@@ -852,6 +1260,14 @@ impl<'a> EmitContext<'a> {
             }
 
             let rust_param = allocate_unique_field_ident(name, &mut used_prop_idents);
+            let allowed_values_doc = self
+                .program
+                .extract_resolved_string_literal_union(&ty, scope_id)
+                .map(|(lits, _)| {
+                    let formatted: Vec<String> =
+                        lits.into_iter().map(|s| format!("`\"{s}\"`")).collect();
+                    format!("Allowed values: {}", formatted.join(" | "))
+                });
             let mut mapped_ty = self
                 .program
                 .map_type(
@@ -873,7 +1289,7 @@ impl<'a> EmitContext<'a> {
                 None
             };
             let rendered_ty = self.program.render_type(scope_id, &mapped_ty);
-            props.push((rename_attr, rust_param, rendered_ty));
+            props.push((allowed_values_doc, rename_attr, rust_param, rendered_ty));
         }
 
         emit_doc_comment(out, comp.doc.as_deref(), indent);
@@ -887,7 +1303,10 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad}pub fn {rust_ident}();\n");
         } else {
             let _ = writeln!(out, "{pad}pub fn {rust_ident}(");
-            for (rename_attr, param_ident, ty_str) in props {
+            for (allowed_doc, rename_attr, param_ident, ty_str) in props {
+                if let Some(doc) = allowed_doc {
+                    let _ = writeln!(out, "{pad}    /// {doc}");
+                }
                 if let Some(rename) = rename_attr {
                     let _ = writeln!(out, "{pad}    #[js({rename})]");
                 }

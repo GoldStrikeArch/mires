@@ -11,8 +11,8 @@ crate-type = ["dylib"]
 sha2 = { workspace = true }
 # The rustc-free JIR-S wire schema (Phase 1 W1a). The encoder in `jir/encode` targets it.
 mires-marker-abi = { path = "../mires-marker-abi" }
-rcgjs-object = { path = "../rcgjs-object" }
-# The link manifest handed to `jsc-link`, and the `late_ir` summary the object carries.
+mires-object = { path = "../mires-object" }
+# The link manifest handed to `mires-link`, and the `late_ir` summary the object carries.
 postcard.workspace = true
 
 [lints]

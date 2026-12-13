@@ -36,8 +36,10 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
-          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh .githooks/pre-commit
+          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit
+          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit
+          bash -n scripts/onboarding-e2e.sh
+          shellcheck scripts/onboarding-e2e.sh
 
   deny:
     runs-on: ubuntu-latest
@@ -91,7 +93,7 @@ jobs:
         run: |
           paths=(
             target/release/librustc_codegen_mires.so
-            target/release/jsc-link
+            target/release/mires-link
             target/release/cargo-mires
             build/sysroots
             build/corpus
@@ -133,7 +135,7 @@ jobs:
       - name: Run -Oz + MIR-inline regression subset
         run: |
           target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --rust-opt-level z --mires-root "$PWD" >/dev/null
-          SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
+          SKIP_BUILD=1 MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
             bash scripts/test.sh --require-core \
             517_round2_array_rest_write 518_round2_large_enum_copy \
             519_round2_static_projection_cycle 520_round2_static_proto_field
@@ -168,11 +170,11 @@ jobs:
       - name: Build abort + ES2018 sysroot and run core-tests (.maxbytes / .no_bigint / .late_bigint)
         run: |
           target/release/cargo-mires sysroot --profile dev --panic abort --panic-fmt full --mires-root "$PWD" >/dev/null
-          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
+          SKIP_BUILD=1 MIRES_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
       - name: Run ES2018 strict syntax & BigInt compatibility suite
         run: SKIP_BUILD=1 bash scripts/es2018-test.sh
-      - name: Run unwind-mode fixtures under JSC_PANIC=abort
-        run: SKIP_BUILD=1 JSC_PANIC=abort bash scripts/unwind-mode-test.sh
+      - name: Run unwind-mode fixtures under MIRES_PANIC=abort
+        run: SKIP_BUILD=1 MIRES_PANIC=abort bash scripts/unwind-mode-test.sh
 
   compiler-workspace-tests:
     needs: compiler-build
@@ -327,6 +329,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - uses: oven-sh/setup-bun@v2
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-e2e-dx
@@ -343,9 +346,22 @@ jobs:
           if ! rustup toolchain list | grep -q '^stable'; then
             rustup toolchain install stable --profile minimal
           fi
+      - name: Run JS bundler plugin tests & strict declaration typecheck
+        run: |
+          node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+          node_modules/.bin/tsc --noEmit --strict --target es2022 --module esnext \
+            packages/unplugin-mires/index.d.mts packages/vite-plugin-mires/index.d.mts
       - name: Run bindgen E2E suite
         run: bash scripts/bindgen-e2e.sh
+      - name: Run React ecosystem bindgen smoke suite
+        run: bash scripts/react-ecosystem-smoke.sh
+      - name: Run all-template scaffold E2E suite
+        run: bash scripts/scaffold-e2e.sh
+      - name: Run bundler & source-map E2E suite (Rollup + Bun)
+        run: bash scripts/bundler-e2e.sh
       - name: Run DX architecture E2E suite
         run: bash scripts/dx-architecture-e2e.sh
       - name: Run React + Vite Fast Refresh E2E suite
         run: bash scripts/react-vite-e2e.sh
+      - name: Run full DX onboarding smoke suite
+        run: bash scripts/onboarding-e2e.sh

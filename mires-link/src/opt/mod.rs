@@ -1,0 +1,40 @@
+//! The JIR-R optimizer: the SSA passes `js-opt=on` runs before JavaScript emission.
+//!
+//! All pass-control surfaces (`js-opt-passes`, `js-jir-flat-abi`, `MIRES_JIR_PASSES`, and
+//! `MIRES_DISABLE_PASSES`) converge in [`pass_config::PassConfig`].
+//!
+//! * `sroa` ⇒ [`partial_escape`], partial escape analysis and scalar replacement (including
+//!   copy-of-literal and literal-into-`bytes_to_int` folding).
+//! * `ast-dce` ⇒ `ssa::build_with`'s `fold_runtime_checks` (wired in `lower/mod.rs`) plus [`dce`]
+//!   (constant folds, discriminant jump-threading, dead code and trivial parameter elimination) and
+//!   [`range`] (bounds-check elision).
+//! * `native-representations` ⇒ whole-type native container lowering in `plan::native_types`.
+//! * `link-dedup` ⇒ runs at link time on emitted JavaScript items (`link_dedup.rs`).
+
+pub mod candidates;
+pub(crate) mod cfg;
+pub(crate) mod copy_elide;
+pub mod dce;
+pub mod devirtualize;
+pub mod gvn;
+pub mod host_args;
+pub mod inline;
+pub mod licm;
+pub mod partial_escape;
+pub mod pass_config;
+pub mod pipeline;
+pub mod projection;
+pub mod prune_drops;
+pub mod prune_invoke;
+pub mod range;
+pub mod slice_forward;
+pub mod slice_iter;
+pub(crate) mod tx;
+pub(crate) mod type_id_fold;
+pub mod witness;
+
+#[expect(unused_imports, reason = "re-exported for optimizer unit tests")]
+pub use pipeline::{
+    observed_carriers, optimize, optimize_for_inline_probe, optimize_for_probe,
+    optimize_verified_with_facts_and_effects, optimize_with_facts, OptStats,
+};

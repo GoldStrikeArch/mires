@@ -7,8 +7,8 @@
 //! could not read, and the caller turns that into whichever kind of diagnostic or decline it deals
 //! in.
 
-use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::StaticStep;
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::StaticStep;
 use rustc_abi::{Align, FieldIdx, Size, TagEncoding, VariantIdx, Variants};
 use rustc_middle::mir::interpret::{
     alloc_range, read_target_uint, write_target_uint, AllocId, Allocation, CtfeProvenance,

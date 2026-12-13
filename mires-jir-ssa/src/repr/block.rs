@@ -2,8 +2,8 @@
 
 use std::ops::Deref;
 
-use rcgjs_object::jir::origin::OriginId;
-use rcgjs_object::jir::semantic::TypeId;
+use mires_object::jir::origin::OriginId;
+use mires_object::jir::semantic::TypeId;
 
 use super::{
     CellId, InvokeOp, Op, OpKind, RBlockId, ThrowingOpKind, ThrowingOpMut, ThrowingOpRef, ValueId,

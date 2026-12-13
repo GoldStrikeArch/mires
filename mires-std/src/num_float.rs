@@ -3,7 +3,7 @@
 
 use core_crate::intrinsics;
 
-// Compiler-lowered ES6 `Math.*` builtins (lowered directly to `Math.<fn>(...)` by `jsc-link`
+// Compiler-lowered ES6 `Math.*` builtins (lowered directly to `Math.<fn>(...)` by `mires-link`
 // with zero runtime shim overhead; never throw on JS numbers).
 unsafe extern "C" {
     fn __mires_math_tan(x: f64) -> f64;

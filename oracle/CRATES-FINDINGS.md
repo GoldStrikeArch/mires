@@ -2,7 +2,7 @@
 
 This ledger records live compatibility boundaries discovered by differentially testing real Rust code (`library/coretests`, `library/alloctests`, `rustc-ui`, and upstream `crates.io` suites) via `cargo mires test --diff` on pinned nightly `nightly-2026-07-27`.
 
-See [`oracle/README.md`](README.md) for live suite coverage (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 96 `oracle/crates/` suites, 101 unmodified upstream `crates.io` suites, 58 multi-engine adversarial safe-Rust stress tests, and 207 multi-engine JS↔Rust FFI runs + strict `tsc`, all gated with `RCGJS_WITNESS_CHECK=1`).
+See [`oracle/README.md`](README.md) for live suite coverage (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 96 `oracle/crates/` suites, 101 unmodified upstream `crates.io` suites, 58 multi-engine adversarial safe-Rust stress tests, and 207 multi-engine JS↔Rust FFI runs + strict `tsc`, all gated with `MIRES_WITNESS_CHECK=1`).
 
 ---
 

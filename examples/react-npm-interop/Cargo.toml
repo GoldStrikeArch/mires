@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "react-npm-interop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "../../mires" }
+mires-react = { path = "../../ecosystem/mires-react" }
+mires-web = { path = "../../ecosystem/mires-web" }
+
+[package.metadata.mires]
+format = "esm"
+dts = true
+source-map = true

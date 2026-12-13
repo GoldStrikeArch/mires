@@ -1,7 +1,7 @@
 //! Operand evaluation obligations shared by expression fusion and intrinsic emission.
 
 use crate::jsast::{self, BinOp, Expr, Stmt};
-use rcgjs_object::jir::semantic::BinaryOp;
+use mires_object::jir::semantic::BinaryOp;
 
 /// Whether an emitter can consume expressions directly instead of captured operand values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

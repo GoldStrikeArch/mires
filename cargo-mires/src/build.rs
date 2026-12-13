@@ -514,7 +514,7 @@ pub(crate) fn apply_default_cargo_env(
             env::var_os(ENV_CACHE_DIR).as_deref(),
             env::var_os(ENV_CACHE_DISABLE).as_deref(),
         ) {
-            // Cargo spawns `rustc` / `jsc-link` in the workspace root rather than the caller's
+            // Cargo spawns `rustc` / `mires-link` in the workspace root rather than the caller's
             // CWD, so resolve relative `--target-dir` paths up front.
             let resolved = if cache_dir.is_relative() {
                 env::current_dir()
@@ -528,18 +528,18 @@ pub(crate) fn apply_default_cargo_env(
     }
 }
 
-/// Environment variables that alter `jsc-link`'s linked output or link-time checks.
+/// Environment variables that alter `mires-link`'s linked output or link-time checks.
 ///
 /// Included in `link_fp` (and `cargo mires test`'s build fingerprint) so changing any of
 /// these triggers a relink without invalidating cached dependency `.rlib`s.
 const LINK_ENV_VARS: [&str; 7] = [
-    "JSC_DISABLE_PASSES",
-    "JSC_STR_PROVENANCE",
-    "RCGJS_JIR_PASSES",
-    "RCGJS_WITNESS_CHECK",
-    "RCGJS_WITNESS_FAULT",
-    "JSC_JIR_SELFCHECK",
-    "JSC_JIR_ABI_FAULT",
+    "MIRES_DISABLE_PASSES",
+    "MIRES_STR_PROVENANCE",
+    "MIRES_JIR_PASSES",
+    "MIRES_WITNESS_CHECK",
+    "MIRES_WITNESS_FAULT",
+    "MIRES_JIR_SELFCHECK",
+    "MIRES_JIR_ABI_FAULT",
 ];
 
 /// Collect currently set link-affecting environment overrides in deterministic order.
@@ -554,7 +554,7 @@ pub(crate) fn collect_link_env_overrides() -> Vec<(String, String)> {
 
 /// Compute Cargo's dependency-wide build fingerprint (`--cfg mires_build_fp="..."`).
 ///
-/// Intentionally hashes `dylib_sha256` (not `jsc_link_sha256`) so rebuilding `jsc-link`
+/// Intentionally hashes `dylib_sha256` (not `mires_link_sha256`) so rebuilding `mires-link`
 /// or `runtime/shim.js` preserves cached dependency `.rlib`s and only relinks the program.
 pub(crate) fn compute_build_fp(
     toolchain: &ToolchainInfo,
@@ -583,9 +583,9 @@ pub(crate) fn compute_build_fp(
 
 /// Compute Cargo's program-only link fingerprint (`--cfg mires_link_fp="..."`).
 ///
-/// Hashes `jsc_link_sha256` (which embeds `runtime/shim.js`), all linker args, and any
+/// Hashes `mires_link_sha256` (which embeds `runtime/shim.js`), all linker args, and any
 /// link-affecting environment overrides so Cargo never reuses stale `.artifacts.json` /
-/// `.mjs` / `.d.mts` outputs when `jsc-link` or the runtime shim changes.
+/// `.mjs` / `.d.mts` outputs when `mires-link` or the runtime shim changes.
 pub(crate) fn compute_link_fp(
     toolchain: &ToolchainInfo,
     link_args: &[String],
@@ -593,7 +593,7 @@ pub(crate) fn compute_link_fp(
 ) -> String {
     let link_joined = link_args.join("\n");
     let mut parts: Vec<String> = Vec::with_capacity(2 + link_env_overrides.len());
-    parts.push(toolchain.jsc_link_sha256.as_str().to_owned());
+    parts.push(toolchain.mires_link_sha256.as_str().to_owned());
     parts.push(link_joined);
     for (key, value) in link_env_overrides {
         parts.push(format!("{key}={value}"));
@@ -647,7 +647,7 @@ fn run_cargo_rustc(
                 codegen_units,
                 emit_args: emit_args.to_vec(),
                 link_args: link_args.to_vec(),
-                jsc_link: toolchain.jsc_link_path.clone(),
+                mires_link: toolchain.mires_link_path.clone(),
             },
             record_file: Some(record_file.to_path_buf()),
         },
@@ -934,7 +934,7 @@ fn publish_artifacts(
         })?;
         let minify_shim = ctx.config.profile.is_release();
         let out_shim_path = publish_external_runtime_shim(
-            &toolchain.jsc_link_path,
+            &toolchain.mires_link_path,
             ctx.config.format,
             minify_shim,
             manifest_path,
@@ -1078,7 +1078,7 @@ fn publish_npm_package_json(
 }
 
 fn publish_external_runtime_shim(
-    jsc_link: &Path,
+    mires_link: &Path,
     format: OutputFormat,
     minify: bool,
     manifest_path: &Path,
@@ -1090,7 +1090,7 @@ fn publish_external_runtime_shim(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let staged_shim_path = manifest_dir.join(shim_rel);
-    emit_external_runtime(jsc_link, format, minify, manifest_path, &staged_shim_path)?;
+    emit_external_runtime(mires_link, format, minify, manifest_path, &staged_shim_path)?;
 
     let out_shim_path = out_dir.join(shim_rel);
     if let Some(parent) = out_shim_path.parent() {
@@ -1117,14 +1117,14 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
 }
 
 pub(crate) fn emit_external_runtime(
-    jsc_link: &Path,
+    mires_link: &Path,
     format: OutputFormat,
     minify: bool,
     manifest_path: &Path,
     out_shim_path: &Path,
 ) -> Result<()> {
     let _ = format;
-    let mut cmd = Command::new(jsc_link);
+    let mut cmd = Command::new(mires_link);
     cmd.arg("--emit-runtime").arg("--module");
     if minify {
         cmd.arg("--minify");
@@ -1139,7 +1139,7 @@ pub(crate) fn emit_external_runtime(
         io_err(
             format!(
                 "failed to invoke `{}` for `--emit-runtime`",
-                jsc_link.display()
+                mires_link.display()
             ),
             err,
         )
@@ -1147,7 +1147,7 @@ pub(crate) fn emit_external_runtime(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(command_failed(
-            "jsc-link --emit-runtime",
+            "mires-link --emit-runtime",
             format!(
                 "({}) {}",
                 output.status,
@@ -1178,7 +1178,7 @@ pub(crate) fn external_shim_relative_path_str(shim_module: &str) -> Option<Strin
     SafeRelPath::parse_dot_slash(shim_module).map(SafeRelPath::into_string)
 }
 
-/// Locate the actual output path `rustc` / `jsc-link` wrote (usually inside `deps/`),
+/// Locate the actual output path `rustc` / `mires-link` wrote (usually inside `deps/`),
 /// where `.map`, `.d.ts`, and `.artifacts.json` sidecars reside.
 fn locate_raw_artifact(
     uplifted: &Path,
@@ -2295,8 +2295,8 @@ export function add(a, b) { return a + b; }
             channel: "nightly".to_owned(),
             dylib_path: PathBuf::new(),
             dylib_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
-            jsc_link_path: PathBuf::from("/nonexistent/jsc-link"),
-            jsc_link_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+            mires_link_path: PathBuf::from("/nonexistent/mires-link"),
+            mires_link_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
             sysroot_dir: PathBuf::new(),
             target: sysroot::TargetSpec::Builtin {
                 name: "mires32-unwind".to_owned(),
@@ -2347,13 +2347,13 @@ export function add(a, b) { return a + b; }
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn sample_toolchain(dylib_tag: &str, jsc_link_tag: &str) -> ToolchainInfo {
+    fn sample_toolchain(dylib_tag: &str, mires_link_tag: &str) -> ToolchainInfo {
         ToolchainInfo {
             channel: "nightly".to_owned(),
             dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
             dylib_sha256: mires_config::sha256_bytes(dylib_tag.as_bytes()),
-            jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
-            jsc_link_sha256: mires_config::sha256_bytes(jsc_link_tag.as_bytes()),
+            mires_link_path: PathBuf::from("/mires/target/release/mires-link"),
+            mires_link_sha256: mires_config::sha256_bytes(mires_link_tag.as_bytes()),
             sysroot_dir: PathBuf::from("/mires/build/sysroots/abc"),
             target: sysroot::TargetSpec::Json {
                 spec_path: PathBuf::from("/mires/targets/mires32-unwind.json"),
@@ -2363,9 +2363,9 @@ export function add(a, b) { return a + b; }
     }
 
     #[test]
-    fn link_fp_invalidates_on_jsc_link_hash_without_changing_build_fp() {
-        let tc1 = sample_toolchain("dylib-hash-1", "jsc-link-hash-1");
-        let tc2 = sample_toolchain("dylib-hash-1", "jsc-link-hash-2");
+    fn link_fp_invalidates_on_mires_link_hash_without_changing_build_fp() {
+        let tc1 = sample_toolchain("dylib-hash-1", "mires-link-hash-1");
+        let tc2 = sample_toolchain("dylib-hash-1", "mires-link-hash-2");
         let emit_args = vec!["js-profile=dev".to_owned()];
         let link_args = vec![
             "js-modules=esm".to_owned(),
@@ -2390,20 +2390,20 @@ export function add(a, b) { return a + b; }
         );
         assert_eq!(
             build1, build2,
-            "changing only jsc-link must preserve build_fp so Cargo keeps dep rlibs cached"
+            "changing only mires-link must preserve build_fp so Cargo keeps dep rlibs cached"
         );
 
         let link1 = compute_link_fp(&tc1, &link_args, &[]);
         let link2 = compute_link_fp(&tc2, &link_args, &[]);
         assert_ne!(
             link1, link2,
-            "changing jsc-link (or embedded runtime/shim.js) must invalidate link_fp"
+            "changing mires-link (or embedded runtime/shim.js) must invalidate link_fp"
         );
     }
 
     #[test]
     fn link_fp_invalidates_on_link_env_overrides_without_changing_build_fp() {
-        let tc = sample_toolchain("dylib-hash-1", "jsc-link-hash-1");
+        let tc = sample_toolchain("dylib-hash-1", "mires-link-hash-1");
         let emit_args = vec!["js-profile=release-speed".to_owned()];
         let link_args = vec!["js-modules=esm".to_owned(), "js-runtime=inline".to_owned()];
 
@@ -2416,16 +2416,16 @@ export function add(a, b) { return a + b; }
         );
         let base_link = compute_link_fp(&tc, &link_args, &[]);
 
-        let fat_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())];
-        let off_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "off".to_owned())];
-        let witness_env = vec![("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())];
-        let passes_env = vec![("RCGJS_JIR_PASSES".to_owned(), "constprop,dce".to_owned())];
-        let disable_loop_env = vec![("JSC_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())];
-        let disable_fn_env = vec![("JSC_DISABLE_PASSES".to_owned(), "fn_opt".to_owned())];
+        let fat_str_env = vec![("MIRES_STR_PROVENANCE".to_owned(), "fat".to_owned())];
+        let off_str_env = vec![("MIRES_STR_PROVENANCE".to_owned(), "off".to_owned())];
+        let witness_env = vec![("MIRES_WITNESS_CHECK".to_owned(), "1".to_owned())];
+        let passes_env = vec![("MIRES_JIR_PASSES".to_owned(), "constprop,dce".to_owned())];
+        let disable_loop_env = vec![("MIRES_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())];
+        let disable_fn_env = vec![("MIRES_DISABLE_PASSES".to_owned(), "fn_opt".to_owned())];
 
         assert!(
-            LINK_ENV_VARS.contains(&"JSC_DISABLE_PASSES"),
-            "JSC_DISABLE_PASSES must be tracked in LINK_ENV_VARS"
+            LINK_ENV_VARS.contains(&"MIRES_DISABLE_PASSES"),
+            "MIRES_DISABLE_PASSES must be tracked in LINK_ENV_VARS"
         );
 
         let fat_link = compute_link_fp(&tc, &link_args, &fat_str_env);
@@ -2457,11 +2457,11 @@ export function add(a, b) { return a + b; }
 
     #[test]
     fn build_fp_invalidates_on_dylib_sysroot_panic_emit_cfgs_and_codegen_units() {
-        let tc = sample_toolchain("dylib-1", "jsc-link-1");
+        let tc = sample_toolchain("dylib-1", "mires-link-1");
         let emit = vec!["js-profile=dev".to_owned()];
         let base = compute_build_fp(&tc, PanicMode::Unwind, &emit, &[], 16);
 
-        let tc_dylib = sample_toolchain("dylib-2", "jsc-link-1");
+        let tc_dylib = sample_toolchain("dylib-2", "mires-link-1");
         assert_ne!(
             base,
             compute_build_fp(&tc_dylib, PanicMode::Unwind, &emit, &[], 16)
@@ -2750,7 +2750,7 @@ export function add(a, b) { return a + b; }
             repository: Some("https://github.com/org/demo".to_owned()),
         });
 
-        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+        let toolchain = sample_toolchain("dylib-1", "mires-link-1");
         let published =
             publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
 
@@ -2886,7 +2886,7 @@ export function add(a, b) { return a + b; }
         ctx.package.manifest_dir = crate_dir.clone();
         ctx.config.source_map = false;
         ctx.config.dts = false;
-        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+        let toolchain = sample_toolchain("dylib-1", "mires-link-1");
 
         let published =
             publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
@@ -2958,7 +2958,7 @@ export function add(a, b) { return a + b; }
     #[test]
     fn build_link_args_emits_dev_modules_only_for_dev_esm_and_updates_link_fp() {
         let mut ctx = sample_context(PathBuf::from("/ws/dist"));
-        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+        let toolchain = sample_toolchain("dylib-1", "mires-link-1");
 
         ctx.config.profile = Profile::Dev;
         ctx.config.format = OutputFormat::Esm;
@@ -2987,7 +2987,7 @@ export function add(a, b) { return a + b; }
     #[test]
     fn build_link_args_emits_ecma_target_and_invalidates_only_link_fp() {
         let mut ctx = sample_context(PathBuf::from("/ws/dist"));
-        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+        let toolchain = sample_toolchain("dylib-1", "mires-link-1");
         ctx.config.profile = Profile::ReleaseSpeed;
 
         let emit_args = build_emit_args(&ctx.config);
@@ -3060,7 +3060,7 @@ export function add(a, b) { return a + b; }
         ctx.config.dev_esm = true;
         ctx.config.source_map = false;
         ctx.config.dts = false;
-        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+        let toolchain = sample_toolchain("dylib-1", "mires-link-1");
 
         let first = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
         let published_js = fs::read_to_string(out_dir.join("demo.mjs")).unwrap();

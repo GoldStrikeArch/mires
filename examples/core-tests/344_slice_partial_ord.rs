@@ -151,7 +151,7 @@ pub fn rust_entry() {
         print_flow(decode_flow(byte));
     }
     // A value the inliner cannot fold into a constant: a folded `Some(NonZero(5))` constant is
-    // read wrong under `JSC_RUST_MIR_INLINE=on`, a separate gap this fixture does not test.
+    // read wrong under `MIRES_RUST_MIR_INLINE=on`, a separate gap this fixture does not test.
     print_u32(encode_nonzero(NonZero::new(word.len() as u32)));
     print_u32(encode_nonzero(None));
     for value in [Some(false), Some(true), None] {

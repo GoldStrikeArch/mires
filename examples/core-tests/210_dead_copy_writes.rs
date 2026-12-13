@@ -13,7 +13,7 @@
 //! The same rule covers a write through a shared view (`212_interior_mutable_copy_writes`) and the
 //! remaining sources and shapes (`213_copy_sources_and_variants`, `214_copy_writes_through_borrows`).
 //! Every case but `aggregate` is wrong on the base linker under `js-profile=release-balanced`, with
-//! and without `JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on`. The expectations come from this file
+//! and without `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on`. The expectations come from this file
 //! run natively at `-O0` and `-O3`.
 
 #![no_std]
@@ -53,17 +53,41 @@ struct H {
 }
 
 static PS: [P; 24] = [
-    P { x: 0, y: 100 }, P { x: 1, y: 101 }, P { x: 2, y: 102 }, P { x: 3, y: 103 },
-    P { x: 4, y: 104 }, P { x: 5, y: 105 }, P { x: 6, y: 106 }, P { x: 7, y: 107 },
-    P { x: 8, y: 108 }, P { x: 9, y: 109 }, P { x: 10, y: 110 }, P { x: 11, y: 111 },
-    P { x: 12, y: 112 }, P { x: 13, y: 113 }, P { x: 14, y: 114 }, P { x: 15, y: 115 },
-    P { x: 16, y: 116 }, P { x: 17, y: 117 }, P { x: 18, y: 118 }, P { x: 19, y: 119 },
-    P { x: 20, y: 120 }, P { x: 21, y: 121 }, P { x: 22, y: 122 }, P { x: 23, y: 123 },
+    P { x: 0, y: 100 },
+    P { x: 1, y: 101 },
+    P { x: 2, y: 102 },
+    P { x: 3, y: 103 },
+    P { x: 4, y: 104 },
+    P { x: 5, y: 105 },
+    P { x: 6, y: 106 },
+    P { x: 7, y: 107 },
+    P { x: 8, y: 108 },
+    P { x: 9, y: 109 },
+    P { x: 10, y: 110 },
+    P { x: 11, y: 111 },
+    P { x: 12, y: 112 },
+    P { x: 13, y: 113 },
+    P { x: 14, y: 114 },
+    P { x: 15, y: 115 },
+    P { x: 16, y: 116 },
+    P { x: 17, y: 117 },
+    P { x: 18, y: 118 },
+    P { x: 19, y: 119 },
+    P { x: 20, y: 120 },
+    P { x: 21, y: 121 },
+    P { x: 22, y: 122 },
+    P { x: 23, y: 123 },
 ];
 const CS: &[P] = &[P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 }];
 static NS: [N; 2] = [
-    N { a: 7, inner: P { x: 8, y: 9 } },
-    N { a: 10, inner: P { x: 11, y: 12 } },
+    N {
+        a: 7,
+        inner: P { x: 8, y: 9 },
+    },
+    N {
+        a: 10,
+        inner: P { x: 11, y: 12 },
+    },
 ];
 static TEN: u32 = 10;
 static OTHER: u32 = 777;
@@ -162,7 +186,10 @@ pub fn rust_entry() {
     print_u32(TS[0].1);
 
     print_str("struct field");
-    let h = black_box(H { pad: 5, t: P { x: 17, y: 18 } });
+    let h = black_box(H {
+        pad: 5,
+        t: P { x: 17, y: 18 },
+    });
     let mut ht = h.t;
     ht.x = 99;
     print_u32(h.t.x + h.pad);

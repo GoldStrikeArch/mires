@@ -1,0 +1,77 @@
+{
+  "name": "unplugin-mires",
+  "version": "0.1.0",
+  "description": "Zero-dependency bundler plugins for compiling Rust crates to native JavaScript ESM with Mires (Vite, Rollup, esbuild, Webpack, Next.js, and Bun)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "import": "./index.mjs"
+    },
+    "./core": {
+      "types": "./core.d.mts",
+      "import": "./core.mjs"
+    },
+    "./vite": {
+      "types": "./vite.d.mts",
+      "import": "./vite.mjs"
+    },
+    "./rollup": {
+      "types": "./rollup.d.mts",
+      "import": "./rollup.mjs"
+    },
+    "./esbuild": {
+      "types": "./esbuild.d.mts",
+      "import": "./esbuild.mjs"
+    },
+    "./webpack": {
+      "types": "./webpack.d.mts",
+      "import": "./webpack.mjs"
+    },
+    "./next": {
+      "types": "./next.d.mts",
+      "import": "./next.mjs"
+    },
+    "./bun": {
+      "types": "./bun.d.mts",
+      "import": "./bun.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.mts",
+    "core.mjs",
+    "core.d.mts",
+    "react-refresh.mjs",
+    "react-refresh.d.mts",
+    "vite.mjs",
+    "vite.d.mts",
+    "rollup.mjs",
+    "rollup.d.mts",
+    "esbuild.mjs",
+    "esbuild.d.mts",
+    "webpack.mjs",
+    "webpack.d.mts",
+    "next.mjs",
+    "next.d.mts",
+    "bun.mjs",
+    "bun.d.mts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "keywords": [
+    "mires",
+    "rust",
+    "esm",
+    "unplugin",
+    "vite",
+    "rollup",
+    "esbuild",
+    "webpack",
+    "nextjs",
+    "bun"
+  ]
+}

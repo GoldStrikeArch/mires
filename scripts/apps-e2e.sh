@@ -17,9 +17,9 @@
 #
 # For each app:
 #   - Runs native `cargo test` and captures its deterministic digest.
-#   - Runs `cargo mires test --diff --compare-stdout` (with `RCGJS_WITNESS_CHECK=1`).
+#   - Runs `cargo mires test --diff --compare-stdout` (with `MIRES_WITNESS_CHECK=1`).
 #   - Compiles with `cargo mires build` in `dev`, `release-size`, and `release-speed`
-#     (with `RCGJS_WITNESS_CHECK=1`, plus `--npm` / `.d.mts` checks on `sql-notebook` & `crypto-vault`).
+#     (with `MIRES_WITNESS_CHECK=1`, plus `--npm` / `.d.mts` checks on `sql-notebook` & `crypto-vault`).
 #   - Runs `harness.mjs` under BOTH Node.js (V8) and Bun (JSC, when installed), asserting
 #     bit-identical native-vs-JS digest parity across profiles, and logs raw + gzip sizes.
 #   - In default strict mode, exits non-zero if ANY app/profile fails (including known bugs).
@@ -161,7 +161,7 @@ const errFd = fs.openSync(stderrFile, "w");
 const child = spawn(cmd, args, {
   stdio: ["ignore", outFd, errFd],
   detached: true,
-  env: { ...process.env, RCGJS_WITNESS_CHECK: "1" },
+  env: { ...process.env, MIRES_WITNESS_CHECK: "1" },
 });
 
 let timedOut = false;
@@ -234,7 +234,7 @@ for app in "${APPS[@]}"; do
 	echo "    native ${digest_key}=${native_digest}"
 
 	echo "==> [$app] 2. Differential unit test parity (cargo mires test --diff --compare-stdout)"
-	RCGJS_WITNESS_CHECK=1 "$cargo_mires" test \
+	MIRES_WITNESS_CHECK=1 "$cargo_mires" test \
 		--diff --compare-stdout \
 		--manifest-path "$manifest" \
 		--target-dir "$app_target_dir"
@@ -257,7 +257,7 @@ for app in "${APPS[@]}"; do
 			check_npm_dir="$out_dir"
 		fi
 
-		flags_label="RCGJS_WITNESS_CHECK=1"
+		flags_label="MIRES_WITNESS_CHECK=1"
 		if [ "${#extra_flags[@]}" -gt 0 ]; then
 			flags_label="${flags_label} ${extra_flags[*]}"
 		fi

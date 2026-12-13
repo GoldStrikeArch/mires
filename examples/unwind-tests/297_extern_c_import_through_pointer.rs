@@ -1,7 +1,7 @@
 //! 290's `extern "C"` import called only through a function pointer held in a `static`.
 //!
 //! No call names the import, so a check of direct calls never sees it, but the pointer's ABI is
-//! the import's: under `-Cpanic=unwind` (`JSC_PANIC=unwind`) the call loses its cleanup edge and
+//! the import's: under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) the call loses its cleanup edge and
 //! the backend refuses it, naming an `extern "C-unwind"` pointer type as the fix. Under the default
 //! `-Cpanic=abort` the program compiles and `js-cleanup=on` keeps the drop on a host throw. (The
 //! pointer is printed as the bare name `host_note`, so the harness also defines that global.)

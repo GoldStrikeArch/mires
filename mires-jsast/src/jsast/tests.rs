@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use super::*;
-use rcgjs_object::opts::EcmaTarget;
+use mires_object::opts::EcmaTarget;
 
 fn p(expr: Expr) -> String {
     expr_to_string(&expr)
@@ -386,8 +386,8 @@ fn es2018_logical_assignment_snapshots_member_references() {
             AssignTarget::member(call(id("object"), vec![]), "value"),
             call(id("make"), vec![]),
         )),
-        "((__rcgjs_es2018_object_0) => __rcgjs_es2018_object_0.value || \
-         (__rcgjs_es2018_object_0.value = make()))(object())"
+        "((__mires_es2018_object_0) => __mires_es2018_object_0.value || \
+         (__mires_es2018_object_0.value = make()))(object())"
     );
     assert_eq!(
         render(compound_assign(
@@ -395,9 +395,9 @@ fn es2018_logical_assignment_snapshots_member_references() {
             AssignTarget::index(call(id("object"), vec![]), call(id("key"), vec![])),
             call(id("make"), vec![]),
         )),
-        "((__rcgjs_es2018_object_0, __rcgjs_es2018_key_0) => \
-         __rcgjs_es2018_object_0[__rcgjs_es2018_key_0] && \
-         (__rcgjs_es2018_object_0[__rcgjs_es2018_key_0] = make()))(object(), key())"
+        "((__mires_es2018_object_0, __mires_es2018_key_0) => \
+         __mires_es2018_object_0[__mires_es2018_key_0] && \
+         (__mires_es2018_object_0[__mires_es2018_key_0] = make()))(object(), key())"
     );
 }
 
@@ -1168,7 +1168,7 @@ fn generated_columns_are_counted_in_utf16_units() {
         names,
         None,
         Style::Readable,
-        rcgjs_object::opts::EcmaTarget::Latest,
+        mires_object::opts::EcmaTarget::Latest,
     );
     assert_eq!(text, "let a = \"caf\u{03b1}\u{1f600}\", b;\n");
 
@@ -1828,7 +1828,7 @@ fn object_literal_proto_key_uses_computed_property_syntax() {
 
 #[test]
 fn print_options_from_opts_matches_profile_defaults() {
-    use rcgjs_object::opts::{parse_args, Diagnostics};
+    use mires_object::opts::{parse_args, Diagnostics};
 
     struct Ignore;
     impl Diagnostics for Ignore {

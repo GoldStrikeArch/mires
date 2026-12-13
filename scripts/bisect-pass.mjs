@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Pass-ablation bisector for `jsc-link` (`JSC_DISABLE_PASSES`).
+ * Pass-ablation bisector for `mires-link` (`MIRES_DISABLE_PASSES`).
  *
  * Given a failing Rust reproducer where `dev` passes and `release-speed` (or `release-size`)
  * fails — or an arbitrary shell test command (`--cmd`) — automatically toggles the 10
- * `JSC_DISABLE_PASSES` optimization groups via single-pass ablation and memoized delta-debugging
+ * `MIRES_DISABLE_PASSES` optimization groups via single-pass ablation and memoized delta-debugging
  * (`ddmin`) to pinpoint the minimal culprit pass set.
  *
  * Usage:
@@ -38,13 +38,13 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 function printHelp() {
   console.log(`Usage: node scripts/bisect-pass.mjs [options]
 
-Pinpoints which jsc-link optimization pass group(s) cause a failure by toggling
-JSC_DISABLE_PASSES via single-pass ablation and memoized delta-debugging (ddmin).
+Pinpoints which mires-link optimization pass group(s) cause a failure by toggling
+MIRES_DISABLE_PASSES via single-pass ablation and memoized delta-debugging (ddmin).
 
 Modes (supply one of --file or --cmd):
   --file <path.rs>          Rust source file where dev passes and --profile fails
   --cmd <shell command>     Shell command that exits 0 on PASS and non-zero on FAIL
-                            (receives JSC_DISABLE_PASSES in its environment)
+                            (receives MIRES_DISABLE_PASSES in its environment)
 
 Options:
   --profile <name>          Target profile to bisect (default: release-speed)
@@ -56,7 +56,7 @@ Options:
                             (default: ${DEFAULT_PASSES.join(',')})
   --out-dir <dir>           Directory for temporary build outputs (default: system tmpdir)
   --keep-tmp                Keep temporary build directory after exit
-  --no-witness              Do not force RCGJS_WITNESS_CHECK=1 during bisect runs
+  --no-witness              Do not force MIRES_WITNESS_CHECK=1 during bisect runs
   --json                    Print final report as JSON to stdout
   -q, --quiet               Suppress per-probe progress logs on stderr
   -h, --help                Show this help text
@@ -162,10 +162,10 @@ function compileAndRunRustFile({
   const env = {
     ...process.env,
     JS_EXTRA_ARGS: jsExtra,
-    JSC_DISABLE_PASSES: disabledPasses.join(','),
+    MIRES_DISABLE_PASSES: disabledPasses.join(','),
   };
   if (witness) {
-    env.RCGJS_WITNESS_CHECK = '1';
+    env.MIRES_WITNESS_CHECK = '1';
   }
 
   const compileScript = path.join(SCRIPT_DIR, 'compile_core.sh');
@@ -209,10 +209,10 @@ function compileAndRunRustFile({
 function runCustomCmd(cmd, disabledPasses, witness) {
   const env = {
     ...process.env,
-    JSC_DISABLE_PASSES: disabledPasses.join(','),
+    MIRES_DISABLE_PASSES: disabledPasses.join(','),
   };
   if (witness) {
-    env.RCGJS_WITNESS_CHECK = '1';
+    env.MIRES_WITNESS_CHECK = '1';
   }
   const res = spawnSync('sh', ['-c', cmd], {
     cwd: process.cwd(),
@@ -298,7 +298,7 @@ export function bisectPasses(passes, runProbe, log = () => {}) {
     probes++;
     const label = list.length === 0 ? '<none>' : list.join(',');
     const result = runProbe(list, probes);
-    log(`  [probe #${probes}] JSC_DISABLE_PASSES=${label} -> ${result.ok ? 'PASS' : `FAIL (${result.stage})`}`);
+    log(`  [probe #${probes}] MIRES_DISABLE_PASSES=${label} -> ${result.ok ? 'PASS' : `FAIL (${result.stage})`}`);
     cache.set(key, result.ok);
     return result.ok;
   };
@@ -373,7 +373,7 @@ function main() {
     if (opts.cmd) {
       log(`Bisecting custom command across ${opts.passes.length} pass groups...`);
       runProbe = (disabled) => runCustomCmd(opts.cmd, disabled, opts.witness);
-      reproHint = (culprits) => `JSC_DISABLE_PASSES=${culprits.join(',')} ${opts.cmd}`;
+      reproHint = (culprits) => `MIRES_DISABLE_PASSES=${culprits.join(',')} ${opts.cmd}`;
     } else {
       const srcPath = path.resolve(opts.file);
       if (!existsSync(srcPath)) {
@@ -439,7 +439,7 @@ function main() {
         return res;
       };
       reproHint = (culprits) =>
-        `JSC_DISABLE_PASSES=${culprits.join(',')} JS_EXTRA_ARGS="js-profile=${opts.profile}${opts.extraArgs ? ` ${opts.extraArgs}` : ''}" scripts/compile_core.sh ${opts.file} /tmp/out.js`;
+        `MIRES_DISABLE_PASSES=${culprits.join(',')} JS_EXTRA_ARGS="js-profile=${opts.profile}${opts.extraArgs ? ` ${opts.extraArgs}` : ''}" scripts/compile_core.sh ${opts.file} /tmp/out.js`;
     }
 
     const result = bisectPasses(opts.passes, runProbe, log);
@@ -453,13 +453,13 @@ function main() {
     if (opts.json) {
       console.log(JSON.stringify(payload, null, 2));
     } else if (result.status === 'already_passes') {
-      console.log(`Target already passes with JSC_DISABLE_PASSES="" (${result.probes} probe).`);
+      console.log(`Target already passes with MIRES_DISABLE_PASSES="" (${result.probes} probe).`);
     } else if (result.status === 'outside_pass_set') {
       console.log(
-        `Failure persists even with all ${opts.passes.length} JSC_DISABLE_PASSES disabled (${result.probes} probes).`,
+        `Failure persists even with all ${opts.passes.length} MIRES_DISABLE_PASSES disabled (${result.probes} probes).`,
       );
       console.log(
-        'Culprit is outside JSC_DISABLE_PASSES (check baseline lowering, JIR passes, or js-ecma-target=2018).',
+        'Culprit is outside MIRES_DISABLE_PASSES (check baseline lowering, JIR passes, or js-ecma-target=2018).',
       );
     } else {
       console.log(

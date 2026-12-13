@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::ast::{DtsFile, TsInterface, TsTypeAlias};
+use crate::ast::{DtsFile, TsInterface, TsType, TsTypeAlias};
 use crate::resolve::ResolvedDtsProgram;
 use crate::{BindgenOptions, BindgenOutput, BindgenStats};
 
@@ -17,7 +17,7 @@ use super::rust_type::{RustType, TypePos};
 use super::scope::{
     filter_scope, partition_scopes, MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape,
 };
-use super::ts_ops::{extract_string_literal_union, is_object_interface_alias, substitute_type};
+use super::ts_ops::{is_object_interface_alias, substitute_type};
 
 /// Phase 3 of the bindgen pipeline: a resolved `.d.ts` program whose scopes have been merged,
 /// filtered, symbol-indexed, cycle-checked, and alias-refined.
@@ -43,6 +43,10 @@ pub struct IndexedProgram {
     pub(super) local_aliases: BTreeMap<String, TsTypeAlias>,
     /// Namespace-local type alias definitions.
     pub(super) ns_aliases: BTreeMap<(String, String), TsTypeAlias>,
+    /// Local `const` value declarations indexed by name for `typeof Foo` type queries.
+    pub(super) local_consts: BTreeMap<String, TsType>,
+    /// Namespace-local `const` declarations for `typeof Ns.Foo` type queries.
+    pub(super) ns_consts: BTreeMap<(String, String), TsType>,
     /// Plain type aliases participating in a recursive cycle (degraded to `JsValue`).
     pub(super) cyclic_aliases: BTreeSet<(Option<String>, String)>,
     /// Top-level Rust type identifiers defined in the generated module (for prelude shadow checks).
@@ -68,6 +72,8 @@ impl ResolvedDtsProgram {
             ns_interfaces: BTreeMap::new(),
             local_aliases: BTreeMap::new(),
             ns_aliases: BTreeMap::new(),
+            local_consts: BTreeMap::new(),
+            ns_consts: BTreeMap::new(),
             cyclic_aliases: BTreeSet::new(),
             defined_type_idents: BTreeSet::new(),
             ns_defined_type_idents: BTreeMap::new(),
@@ -208,10 +214,16 @@ impl IndexedProgram {
                 ScopedDecl::Namespace(ns) => {
                     self.index_scope_definitions(&ns.scope, ScopeId::Namespace(&ns.name));
                 }
-                ScopedDecl::Function(_)
-                | ScopedDecl::Const(_)
-                | ScopedDecl::Class(_)
-                | ScopedDecl::Enum(_) => {}
+                ScopedDecl::Const(c) => match scope_id {
+                    ScopeId::Namespace(ns) => {
+                        self.ns_consts
+                            .insert((ns.to_owned(), c.name.clone()), c.ty.clone());
+                    }
+                    ScopeId::Root => {
+                        self.local_consts.insert(c.name.clone(), c.ty.clone());
+                    }
+                },
+                ScopedDecl::Function(_) | ScopedDecl::Class(_) | ScopedDecl::Enum(_) => {}
             }
         }
     }
@@ -285,7 +297,7 @@ impl IndexedProgram {
                     let is_obj = is_object_interface_alias(&alias.ty)
                         || self.expand_utility_alias(alias, scope_id).is_some();
                     let string_union = if !is_obj && alias.type_params.is_empty() {
-                        extract_string_literal_union(&alias.ty)
+                        self.extract_resolved_string_literal_union(&alias.ty, scope_id)
                     } else {
                         None
                     };

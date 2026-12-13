@@ -3,7 +3,7 @@
 //! Neither `bridge_fn_ptr` (which calls through an `extern "C" fn` pointer) nor `bridge_drop`
 //! (which holds no other droppable value while dropping `DropThrower`, whose `Drop` calls an
 //! `extern "C"` import) has `UnwindTerminate(Abi)` in its own body. Under `-Cpanic=unwind`
-//! (`JSC_PANIC=unwind`), the transitive check refuses both `guarded_c_fn_ptr` and `guarded_c_drop`.
+//! (`MIRES_PANIC=unwind`), the transitive check refuses both `guarded_c_fn_ptr` and `guarded_c_drop`.
 //! Under `-Cpanic=abort`, `js-cleanup=on` runs `Guard::drop` on the throw in both exports.
 
 #![no_std]

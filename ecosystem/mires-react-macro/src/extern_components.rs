@@ -414,6 +414,9 @@ impl Parse for ComponentJsAttr {
 fn parse_param_js_rename(attrs: &[Attribute]) -> syn::Result<Option<String>> {
     let mut rename: Option<String> = None;
     for attr in attrs {
+        if attr.path().is_ident("doc") {
+            continue;
+        }
         if !attr.path().is_ident("js") {
             return Err(syn::Error::new(
                 attr.span(),
@@ -1072,13 +1075,16 @@ fn emit_optional_prop_methods(
             #[inline]
             #[allow(dead_code, non_snake_case, reason = "generated external component optional Callback prop setter")]
             pub fn #field_ident<
-                __MiresV: ::core::convert::Into<::core::option::Option<#inner_ty>>,
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoOptionalCallback<#inner_ty, __MiresM>,
             >(
                 self,
                 __mires_value: __MiresV,
             ) -> Self {
                 if let ::core::option::Option::Some(__mires_cb) =
-                    ::core::convert::Into::into(__mires_value)
+                    ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
+                        __mires_value,
+                    )
                 {
                     ::mires_react::__private::prop_set(
                         &self.props,
@@ -1098,6 +1104,37 @@ fn emit_optional_prop_methods(
             ) -> Self {
                 let __mires_cb: #inner_ty = ::core::convert::Into::into(__mires_value);
                 self.#field_ident(::core::option::Option::Some(__mires_cb))
+            }
+        };
+    }
+
+    if is_owned_string_type(inner_ty) {
+        return quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component optional String prop setter")]
+            pub fn #field_ident<
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoOptionalString<__MiresM>,
+            >(
+                self,
+                __mires_value: __MiresV,
+            ) -> Self {
+                if let ::core::option::Option::Some(__mires_s) =
+                    ::mires_react::__private::IntoOptionalString::into_optional_string(
+                        __mires_value,
+                    )
+                {
+                    ::mires_react::__private::prop_set(&self.props, #js_key, __mires_s);
+                }
+                self
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component optional String literal prop setter")]
+            pub fn #lit_setter(self, __mires_value: &str) -> Self {
+                self.#field_ident(__mires_value)
             }
         };
     }
@@ -1243,6 +1280,27 @@ fn is_style_type(ty: &Type) -> bool {
 
 fn is_callback_type(ty: &Type) -> bool {
     type_last_ident_matches(ty, "Callback")
+}
+
+fn is_owned_string_type(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let segs: Vec<&syn::PathSegment> = tp.path.segments.iter().collect();
+    match segs.as_slice() {
+        [s] => s.ident == "String" && s.arguments.is_empty(),
+        [a, b] => a.ident == "string" && b.ident == "String" && b.arguments.is_empty(),
+        [a, b, c] => {
+            (a.ident == "std" || a.ident == "alloc")
+                && b.ident == "string"
+                && c.ident == "String"
+                && c.arguments.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// Replaces elided reference lifetimes (`&str`, `&[T]`) with explicit named lifetimes so they are

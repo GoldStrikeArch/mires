@@ -28,7 +28,7 @@
 // Symbol property mode for `_boxes` and `_offset0_of`: `false` uses non-enumerable
 // `Object.defineProperty` (invisible to `assert.deepStrictEqual` / `{ ...obj }`);
 // `true` uses direct strict-mode `k[_sym] = v` (~28x faster when no identity-exported
-// aggregate can be boxed). Specialized by `jsc-runtime` under `BoxSymMode::FastDirect`.
+// aggregate can be boxed). Specialized by `mires-runtime` under `BoxSymMode::FastDirect`.
 globalThis.__rt._fast_sym = false;
 
 globalThis.__rt._boxes = (() => {

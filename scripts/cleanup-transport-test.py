@@ -17,8 +17,8 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parent.parent
-panic_mode = os.environ.get("JSC_PANIC", "") or "unwind"
-assert panic_mode in ["abort", "unwind"], "JSC_PANIC must be unset, abort or unwind"
+panic_mode = os.environ.get("MIRES_PANIC", "") or "unwind"
+assert panic_mode in ["abort", "unwind"], "MIRES_PANIC must be unset, abort or unwind"
 unwind = panic_mode == "unwind"
 skipped = []
 
@@ -57,8 +57,8 @@ client = work / "client.rs"
 for target, name in [(producer, "cleanup_provider.rs"), (client, "cleanup_client.rs")]:
     shutil.copyfile(root / "examples/cross-crate-tests" / name, target)
 original_source = producer.read_text()
-jsc_link = os.environ.get("JSC_LINK_BIN") or str(root / "target/release/jsc-link")
-subprocess.run([jsc_link, "--emit-runtime", "--module", "--full", "--source", str(root / "runtime/shim.js"), str(work / "shim.mjs")], cwd=root, check=True)
+mires_link = os.environ.get("MIRES_LINK_BIN") or str(root / "target/release/mires-link")
+subprocess.run([mires_link, "--emit-runtime", "--module", "--full", "--source", str(root / "runtime/shim.js"), str(work / "shim.mjs")], cwd=root, check=True)
 checker = root / "scripts/active-poll-cleanup-check.mjs"
 changed_checker = work / "changed-check.mjs"
 changed_checker.write_text(re.sub(r"\b80\b", "180", checker.read_text()))
@@ -74,7 +74,7 @@ base = [
     "--cfg", "mires", "--check-cfg=cfg(mires)",
     "--remap-path-prefix", str(root) + "/=",
 ]
-env = dict(os.environ, JSC_LINK_BIN=str(root / "target/release/jsc-link"), JSC_JIR_SELFCHECK="1")
+env = dict(os.environ, MIRES_LINK_BIN=str(root / "target/release/mires-link"), MIRES_JIR_SELFCHECK="1")
 archive = work / "libcleanup_provider.rlib"
 program = work / "program.mjs"
 dependencies = ["--extern", "mires=" + str(library),
@@ -236,7 +236,7 @@ run("metadata-client-no-inline", separate + [
     "-Ldependency=" + str(metadata),
     "-Cllvm-args=js-opt-report=" + str(opt_report_no_inline),
     "-o", str(metadata_program_no_inline), str(fixtures / "cleanup_metadata_client.rs")],
-    extra_env={"RCGJS_JIR_PASSES": "constprop,pea,dce,slice-iter,range,devirt,host-args"})
+    extra_env={"MIRES_JIR_PASSES": "constprop,pea,dce,slice-iter,range,devirt,host-args"})
 opt_guarded = [
     row for row in json.loads(opt_report.read_text())["jir_lane"]["items"]
     if row["name"].startswith("cleanup_metadata_provider$guarded$")

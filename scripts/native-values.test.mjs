@@ -1647,7 +1647,7 @@ test("Track 1E: Symbol-backed _blocks/_blk_get, _put fast path, bstr_bytes short
     assert.equal(r._blocks.delete(manual), false);
     assert.equal(r._blk_get(manual), undefined);
 
-    // jsc-runtime elides _blocks/_blk_get when _register is absent
+    // mires-runtime elides _blocks/_blk_get when _register is absent
     const noReg = minimalShim([], shimSrc, { module: true, direct: ["_put", "addr"] });
     assert.match(noReg.source, /const \$rt__blocks = null;/);
     assert.match(noReg.source, /function \$rt__blk_get\(\) \{ return undefined; \}/);

@@ -1,7 +1,7 @@
 //! Standalone single-file Rust-to-JavaScript compilation (`cargo mires compile <input.rs>`).
 //!
 //! Pure-Rust driver that reuses `cargo-mires`'s toolchain/sysroot resolution and invokes
-//! the pinned `rustc` + `rustc_codegen_mires` + `jsc-link` directly on a single `.rs` file
+//! the pinned `rustc` + `rustc_codegen_mires` + `mires-link` directly on a single `.rs` file
 //! (zero bash scripts, zero Node.js dependency, works on macOS, Linux, and Windows).
 
 use std::fs;
@@ -95,7 +95,7 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
     let mut cmd = Command::new("rustc");
     cmd.args(&rustc_args);
     sysroot::scrub_cargo_env(&mut cmd);
-    cmd.env("JSC_LINK_BIN", &toolchain.jsc_link_path)
+    cmd.env("MIRES_LINK_BIN", &toolchain.mires_link_path)
         .stdout(match cfg.message_format {
             MessageFormat::Human => Stdio::inherit(),
             MessageFormat::Json => Stdio::null(),
@@ -152,7 +152,7 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
                 })?;
             }
             build::emit_external_runtime(
-                &toolchain.jsc_link_path,
+                &toolchain.mires_link_path,
                 cfg.format,
                 cfg.profile.is_release(),
                 manifest,
@@ -420,8 +420,8 @@ mod tests {
             channel: "nightly-2026-07-27".to_owned(),
             dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
             dylib_sha256: Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap(),
-            jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
-            jsc_link_sha256: Sha256Hex::parse(&"fedcba9876543210".repeat(4)).unwrap(),
+            mires_link_path: PathBuf::from("/mires/target/release/mires-link"),
+            mires_link_sha256: Sha256Hex::parse(&"fedcba9876543210".repeat(4)).unwrap(),
             sysroot_dir: PathBuf::from("/mires/build/sysroots/abc123"),
             target: if is_json_target {
                 TargetSpec::Json {

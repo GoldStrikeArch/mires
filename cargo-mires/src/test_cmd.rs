@@ -266,7 +266,7 @@ fn compute_test_build_fp(
         .join("\n");
     let mut parts: Vec<String> = Vec::with_capacity(9 + link_env_overrides.len());
     parts.push(toolchain.dylib_sha256.as_str().to_owned());
-    parts.push(toolchain.jsc_link_sha256.as_str().to_owned());
+    parts.push(toolchain.mires_link_sha256.as_str().to_owned());
     parts.push(sysroot.into_owned());
     parts.push(panic.as_str().to_owned());
     parts.push(emit_joined);
@@ -364,7 +364,7 @@ fn compile_mires_tests(
                 codegen_units,
                 emit_args,
                 link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
-                jsc_link: toolchain.jsc_link_path.clone(),
+                mires_link: toolchain.mires_link_path.clone(),
             },
         },
         target: toolchain.target.clone(),
@@ -1341,13 +1341,13 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
     }
 
     #[test]
-    fn test_build_fp_invalidates_on_jsc_link_hash_and_link_env_overrides() {
-        let make_tc = |dylib_tag: &str, jsc_link_tag: &str| ToolchainInfo {
+    fn test_build_fp_invalidates_on_mires_link_hash_and_link_env_overrides() {
+        let make_tc = |dylib_tag: &str, mires_link_tag: &str| ToolchainInfo {
             channel: "nightly".to_owned(),
             dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
             dylib_sha256: mires_config::sha256_bytes(dylib_tag.as_bytes()),
-            jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
-            jsc_link_sha256: mires_config::sha256_bytes(jsc_link_tag.as_bytes()),
+            mires_link_path: PathBuf::from("/mires/target/release/mires-link"),
+            mires_link_sha256: mires_config::sha256_bytes(mires_link_tag.as_bytes()),
             sysroot_dir: PathBuf::from("/mires/build/sysroots/abc"),
             target: sysroot::TargetSpec::Json {
                 spec_path: PathBuf::from("/mires/targets/mires32-unwind.json"),
@@ -1364,7 +1364,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
         ];
 
         let base = compute_test_build_fp(
-            &make_tc("dylib-1", "jsc-link-1"),
+            &make_tc("dylib-1", "mires-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
@@ -1373,7 +1373,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             16,
         );
         let new_linker = compute_test_build_fp(
-            &make_tc("dylib-1", "jsc-link-2"),
+            &make_tc("dylib-1", "mires-link-2"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
@@ -1382,7 +1382,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             16,
         );
         let new_dylib = compute_test_build_fp(
-            &make_tc("dylib-2", "jsc-link-1"),
+            &make_tc("dylib-2", "mires-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
@@ -1391,35 +1391,35 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             16,
         );
         let with_str_prov = compute_test_build_fp(
-            &make_tc("dylib-1", "jsc-link-1"),
+            &make_tc("dylib-1", "mires-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
             &[],
-            &[("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())],
+            &[("MIRES_STR_PROVENANCE".to_owned(), "fat".to_owned())],
             16,
         );
         let with_witness = compute_test_build_fp(
-            &make_tc("dylib-1", "jsc-link-1"),
+            &make_tc("dylib-1", "mires-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
             &[],
-            &[("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())],
+            &[("MIRES_WITNESS_CHECK".to_owned(), "1".to_owned())],
             16,
         );
         let with_disable_passes = compute_test_build_fp(
-            &make_tc("dylib-1", "jsc-link-1"),
+            &make_tc("dylib-1", "mires-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
             &[],
-            &[("JSC_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())],
+            &[("MIRES_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())],
             16,
         );
 
         let with_cfgs = compute_test_build_fp(
-            &make_tc("dylib-1", "jsc-link-1"),
+            &make_tc("dylib-1", "mires-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,
@@ -1428,7 +1428,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             16,
         );
         let with_different_cgu = compute_test_build_fp(
-            &make_tc("dylib-1", "jsc-link-1"),
+            &make_tc("dylib-1", "mires-link-1"),
             PanicMode::Unwind,
             &emit_args,
             &link_args,

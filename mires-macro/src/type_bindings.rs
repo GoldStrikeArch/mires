@@ -1751,7 +1751,7 @@ mod tests {
             .map_err(|err| err.to_string())
     }
 
-    /// Extracts every `rcgjs.ext.*` link_section descriptor emitted in `expanded` and decodes it.
+    /// Extracts every `mires.ext.*` link_section descriptor emitted in `expanded` and decodes it.
     fn extract_descriptors(expanded: &str) -> Vec<(String, Descriptor)> {
         let mut results = Vec::new();
         let mut rest = expanded;
@@ -2425,7 +2425,7 @@ mod tests {
         assert_eq!(descriptors.len(), 7, "{descriptors:#?}");
 
         // 0: free fn init_lib
-        assert_eq!(descriptors[0].0, "rcgjs.ext.3.c-.-.6,7.my-libinitLib");
+        assert_eq!(descriptors[0].0, "mires.ext.3.c-.-.6,7.my-libinitLib");
 
         // 1: Sink::open (fallible constructor + param 0 slot facts)
         assert_eq!(descriptors[1].1.shape(), Shape::New);
@@ -2436,7 +2436,7 @@ mod tests {
         assert!(slot0.has_observation(ObservationFact::Throws));
 
         // 2: Sink::write (slot 1 because slot 0 is `__mires_this`)
-        assert_eq!(descriptors[2].0, "rcgjs.ext.3.s-.1x.0,5.write");
+        assert_eq!(descriptors[2].0, "mires.ext.3.s-.1x.0,5.write");
 
         // 3: Sink::contains (`has`)
         assert_eq!(descriptors[3].1.shape(), Shape::Has);
@@ -2451,7 +2451,7 @@ mod tests {
         assert_eq!(descriptors[5].1.name, "ping");
 
         // 6: free fn Math.max
-        assert_eq!(descriptors[6].0, "rcgjs.ext.3.cg.-.0,8.Math.max");
+        assert_eq!(descriptors[6].0, "mires.ext.3.cg.-.0,8.Math.max");
     }
 
     #[test]

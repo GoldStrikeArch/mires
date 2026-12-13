@@ -1,7 +1,7 @@
 //! Niche-encoded `Option<NonZero<T>>` and `Result` constants across all twelve
 //! `NonZero` integer widths (MIRES-006).
 //!
-//! Under `JSC_RUST_MIR_INLINE=on JSC_RUST_OPT_LEVEL=z`, MIR inlining folds
+//! Under `MIRES_RUST_MIR_INLINE=on MIRES_RUST_OPT_LEVEL=z`, MIR inlining folds
 //! `NonZero::new(5)` into a `ConstValue::Scalar` of type `Option<NonZero<u32>>`;
 //! named `const` items have the same scalar representation even without inlining.
 //! Every width (`u8`..`u128`, `i8`..`i128`, `usize`, `isize`), `new_unchecked`,

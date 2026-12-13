@@ -36,7 +36,8 @@ pub struct ToolchainManifest {
     pub channel: String,
     pub host: String,
     pub dylib: SafeRelPath,
-    pub jsc_link: SafeRelPath,
+    #[serde(alias = "jsc_link")]
+    pub mires_link: SafeRelPath,
     pub dylib_sha256: Sha256Hex,
     pub target_spec: SafeRelPath,
     #[serde(default)]
@@ -82,21 +83,21 @@ pub fn dylib_filename_for_host(host: &str) -> &'static str {
     mires_config::dylib_filename_for_os(os).unwrap_or("librustc_codegen_mires.so")
 }
 
-/// Platform-appropriate `jsc-link` executable filename for the current host OS.
-pub const fn current_jsc_link_filename() -> &'static str {
+/// Platform-appropriate `mires-link` executable filename for the current host OS.
+pub const fn current_mires_link_filename() -> &'static str {
     if cfg!(target_os = "windows") {
-        "jsc-link.exe"
+        "mires-link.exe"
     } else {
-        "jsc-link"
+        "mires-link"
     }
 }
 
-/// Platform-appropriate `jsc-link` executable filename for a given host target triple.
-pub fn jsc_link_filename_for_host(host: &str) -> &'static str {
+/// Platform-appropriate `mires-link` executable filename for a given host target triple.
+pub fn mires_link_filename_for_host(host: &str) -> &'static str {
     if host.contains("windows") {
-        "jsc-link.exe"
+        "mires-link.exe"
     } else {
-        "jsc-link"
+        "mires-link"
     }
 }
 
@@ -845,11 +846,11 @@ fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest> {
         )));
     }
 
-    let jsc_link_path = manifest.jsc_link.join_onto(staging_dir);
-    if !jsc_link_path.is_file() {
+    let mires_link_path = manifest.mires_link.join_onto(staging_dir);
+    if !mires_link_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "toolchain bundle is missing linker `{}`",
-            manifest.jsc_link
+            manifest.mires_link
         )));
     }
 
@@ -862,7 +863,7 @@ fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest> {
     }
 
     ensure_executable(&dylib_path)?;
-    ensure_executable(&jsc_link_path)?;
+    ensure_executable(&mires_link_path)?;
     Ok(manifest)
 }
 
@@ -1149,12 +1150,12 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
 
     ensure_rustup_channel(&channel, false, opts.verbose)?;
 
-    let (dylib_src, jsc_link_src) =
+    let (dylib_src, mires_link_src) =
         ensure_checkout_backend_built(&checkout_root, &channel, opts.verbose)?;
     let checkout_dylib_sha = sha256_file(&dylib_src)?;
 
     let dylib_name = dylib_filename_for_host(&host);
-    let jsc_link_name = jsc_link_filename_for_host(&host);
+    let mires_link_name = mires_link_filename_for_host(&host);
     let target_spec_src = checkout_root.join("targets/mires32-unwind.json");
     if !target_spec_src.is_file() {
         return Err(MiresError::Toolchain(format!(
@@ -1180,9 +1181,9 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
         .map_err(|err| io_err(format!("failed to create `{}`", targets_dir.display()), err))?;
 
     let staged_dylib = bin_dir.join(dylib_name);
-    let staged_jsc_link = bin_dir.join(jsc_link_name);
+    let staged_mires_link = bin_dir.join(mires_link_name);
     copy_with_permissions(&dylib_src, &staged_dylib)?;
-    copy_with_permissions(&jsc_link_src, &staged_jsc_link)?;
+    copy_with_permissions(&mires_link_src, &staged_mires_link)?;
 
     if cfg!(target_os = "macos") && host.contains("apple-darwin") {
         fixup_macos_dylib_id(&staged_dylib)?;
@@ -1292,8 +1293,10 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
             "invalid backend dylib path `bin/{dylib_name}`: {err}"
         ))
     })?;
-    let jsc_link_rel = SafeRelPath::parse(&format!("bin/{jsc_link_name}")).map_err(|err| {
-        MiresError::Toolchain(format!("invalid linker path `bin/{jsc_link_name}`: {err}"))
+    let mires_link_rel = SafeRelPath::parse(&format!("bin/{mires_link_name}")).map_err(|err| {
+        MiresError::Toolchain(format!(
+            "invalid linker path `bin/{mires_link_name}`: {err}"
+        ))
     })?;
     let target_spec_rel = SafeRelPath::parse("targets/mires32-unwind.json")
         .map_err(|err| MiresError::Toolchain(format!("invalid target spec path: {err}")))?;
@@ -1303,7 +1306,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
         channel,
         host,
         dylib: dylib_rel,
-        jsc_link: jsc_link_rel,
+        mires_link: mires_link_rel,
         dylib_sha256: final_dylib_sha,
         target_spec: target_spec_rel,
         prebuilt_sysroots,
@@ -1335,7 +1338,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
     Ok(opts.out.clone())
 }
 
-/// Build the compiler backend dylib and `jsc-link` inside a source checkout using Cargo directly.
+/// Build the compiler backend dylib and `mires-link` inside a source checkout using Cargo directly.
 pub fn ensure_checkout_backend_built(
     checkout_root: &Path,
     channel: &str,
@@ -1343,17 +1346,17 @@ pub fn ensure_checkout_backend_built(
 ) -> Result<(PathBuf, PathBuf)> {
     let release_dir = checkout_root.join("target/release");
     let dylib_path = release_dir.join(current_dylib_filename());
-    let default_linker = release_dir.join(current_jsc_link_filename());
-    let jsc_link_path = env::var_os("JSC_LINK_BIN")
+    let default_linker = release_dir.join(current_mires_link_filename());
+    let mires_link_path = env::var_os("MIRES_LINK_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .unwrap_or(default_linker);
 
-    if dylib_path.is_file() && jsc_link_path.is_file() {
-        return Ok((dylib_path, jsc_link_path));
+    if dylib_path.is_file() && mires_link_path.is_file() {
+        return Ok((dylib_path, mires_link_path));
     }
 
-    eprintln!("cargo-mires: building compiler backend (`rustc_codegen_mires` + `jsc-link`)...");
+    eprintln!("cargo-mires: building compiler backend (`rustc_codegen_mires` + `mires-link`)...");
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{channel}"))
         .args([
@@ -1362,7 +1365,7 @@ pub fn ensure_checkout_backend_built(
             "-p",
             "rustc_codegen_mires",
             "-p",
-            "jsc-link",
+            "mires-link",
         ])
         .current_dir(checkout_root)
         .stdout(if verbose {
@@ -1383,10 +1386,10 @@ pub fn ensure_checkout_backend_built(
         ));
     }
 
-    let final_linker = if jsc_link_path.is_file() {
-        jsc_link_path
+    let final_linker = if mires_link_path.is_file() {
+        mires_link_path
     } else {
-        release_dir.join(current_jsc_link_filename())
+        release_dir.join(current_mires_link_filename())
     };
     if !dylib_path.is_file() {
         return Err(MiresError::Toolchain(format!(
@@ -1510,9 +1513,9 @@ mod tests {
 
         let dylib_rel = SafeRelPath::parse(&format!("bin/{}", current_dylib_filename())).unwrap();
         let linker_rel =
-            SafeRelPath::parse(&format!("bin/{}", current_jsc_link_filename())).unwrap();
+            SafeRelPath::parse(&format!("bin/{}", current_mires_link_filename())).unwrap();
         fs::write(dylib_rel.join_onto(&stage), b"fake-backend-dylib").unwrap();
-        fs::write(linker_rel.join_onto(&stage), b"fake-jsc-link").unwrap();
+        fs::write(linker_rel.join_onto(&stage), b"fake-mires-link").unwrap();
         fs::write(stage.join("targets/mires32-unwind.json"), b"{}").unwrap();
         fs::write(sysroot_lib.join("libcore-1.rlib"), b"core").unwrap();
         fs::write(sysroot_lib.join("libcompiler_builtins-1.rlib"), b"cb").unwrap();
@@ -1533,7 +1536,7 @@ mod tests {
             channel: DEFAULT_PINNED_CHANNEL.to_owned(),
             host: current_host_triple(),
             dylib: dylib_rel,
-            jsc_link: linker_rel,
+            mires_link: linker_rel,
             dylib_sha256,
             target_spec: SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
             prebuilt_sysroots: prebuilt,
@@ -1628,7 +1631,7 @@ mod tests {
             channel: DEFAULT_PINNED_CHANNEL.to_owned(),
             host: "aarch64-apple-darwin".to_owned(),
             dylib: SafeRelPath::parse("bin/librustc_codegen_mires.dylib").unwrap(),
-            jsc_link: SafeRelPath::parse("bin/jsc-link").unwrap(),
+            mires_link: SafeRelPath::parse("bin/mires-link").unwrap(),
             dylib_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
             target_spec: SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
             prebuilt_sysroots: prebuilt,
@@ -1639,7 +1642,7 @@ mod tests {
         assert_eq!(parsed, manifest);
 
         // Path traversal in manifest fields is rejected at deserialization.
-        let evil_json = json.replace("bin/jsc-link", "../escape/jsc-link");
+        let evil_json = json.replace("bin/mires-link", "../escape/mires-link");
         assert!(serde_json::from_str::<ToolchainManifest>(&evil_json).is_err());
 
         let sha_a = Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap();

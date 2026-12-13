@@ -6,7 +6,7 @@
 #
 #   * the shim is imported by the program rather than concatenated ahead of it,
 #     so it has to be a file the program can resolve. build/esm/shim.js is the
-#     ES module form of runtime/shim.js, emitted by `jsc-link --emit-runtime`;
+#     ES module form of runtime/shim.js, emitted by `mires-link --emit-runtime`;
 #     the default `-Cllvm-args=js-shim-module=./shim.js` is what makes that name
 #     the right one.
 #   * `rust_entry` is an export, not a global, so the entry point imports it by
@@ -49,9 +49,9 @@ if [ ! -f "$dir/package.json" ]; then
 fi
 
 # Derived once per change of the source or linker, not once per test.
-jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-if [ ! -f "$esm_shim" ] || [ "$shim" -nt "$esm_shim" ] || [ "$jsc_link" -nt "$esm_shim" ]; then
-	if ! "$jsc_link" --emit-runtime --module --full --source "$shim" "$esm_shim"; then
+mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
+if [ ! -f "$esm_shim" ] || [ "$shim" -nt "$esm_shim" ] || [ "$mires_link" -nt "$esm_shim" ]; then
+	if ! "$mires_link" --emit-runtime --module --full --source "$shim" "$esm_shim"; then
 		echo "run-esm.sh: could not derive the ES module shim from $shim" >&2
 		exit 1
 	fi

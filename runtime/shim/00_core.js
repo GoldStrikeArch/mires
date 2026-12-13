@@ -6,7 +6,7 @@
 // the `extern "C"` symbol names declared by examples/mini_core.rs.
 //
 // This file is also the single source of the ES module form emitted by
-// `jsc-runtime::runtime_emit` (`jsc-link --emit-runtime --module`). Keep
+// `mires-runtime::runtime_emit` (`mires-link --emit-runtime --module`). Keep
 // installing members on `globalThis.__rt`; do not add an `export` to this file,
 // which would stop the classic-script VM tests from loading it directly.
 

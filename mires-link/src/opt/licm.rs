@@ -1,0 +1,1803 @@
+//! Typed Loop-Invariant Code Motion (LICM) over JIR-R SSA.
+//!
+//! Runs before [`super::gvn`] and [`super::range`] on functions containing natural loops so
+//! hoisted loop-invariant `BorrowView` (`Thin` / `FatSlice` / `Str`), `PtrMetadata`, `Field`,
+//! `Discriminant`, `Deref`, `CellLoad`, read-only `StandardOperation` container queries
+//! (`Vec::len`, `Vec::as_slice`, `String::len`, `String::as_str`, `str::len`, `BTreeMap::len`),
+//! and pure arithmetic/cast ops land in loop preheaders where GVN deduplicates them and range
+//! analysis eliminates redundant bounds checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mires_object::index_vec::IndexVec;
+
+use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
+use crate::analysis::graph::natural_loops;
+use crate::jir::interns::Interns;
+use crate::jir::repr::{
+    BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root,
+    ValueId,
+};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
+};
+use crate::jir::types::{PointerForm, TypeKind, TypeTable};
+use crate::lower::semantic_ops;
+use mires_runtime::rt_helper::EffectMask;
+
+use super::cfg::Cfg;
+use super::gvn::{
+    is_cse_result_ty, is_safe_ref_place, may_mutate_memory, normalize_place_path, peeled_desc,
+    places_provably_disjoint, scan_defs_and_flags, DefsTable, OperandKey, PlaceRoot, ProjKey,
+    StdReadOp, FLAG_MUTATED, FLAG_WRITTEN,
+};
+
+#[derive(Clone, Copy, Debug)]
+enum Preheader {
+    /// Sole outside predecessor ends in `RTerm::Goto(header)`; append directly to its `plain_ops`.
+    Existing(RBlockId),
+    /// Sole outside predecessor ends in `RTerm::Switch` with exactly one arm targeting `header`;
+    /// lazily split that edge into a dedicated preheader block if any op is hoisted.
+    SplitSwitchEdge { pred: RBlockId, arm: SwitchArm },
+}
+
+impl Preheader {
+    const fn dom_anchor(self) -> RBlockId {
+        match self {
+            Self::Existing(pred) | Self::SplitSwitchEdge { pred, .. } => pred,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SwitchArm {
+    Case(usize),
+    Default,
+}
+
+struct LoopEffects {
+    has_opaque_write: bool,
+    has_any_store_through: bool,
+    written_cells: BTreeSet<CellId>,
+    mutated_values: BTreeSet<ValueId>,
+    store_through_places: Vec<Option<(PlaceRoot, Vec<ProjKey>)>>,
+}
+
+impl LoopEffects {
+    fn is_memory_clean(&self) -> bool {
+        !self.has_opaque_write && !self.has_any_store_through && self.written_cells.is_empty()
+    }
+}
+
+/// Hoists provably loop-invariant, pure or read-only operations out of natural loops into loop
+/// preheaders. Returns `true` iff any op was moved.
+pub fn run(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+) -> bool {
+    if func.blocks.len() <= 1 {
+        return false;
+    }
+    let mut cfg = Cfg::of(func);
+    let loop_info = natural_loops(func.blocks.len(), &cfg.doms);
+    if loop_info.loops.is_empty() {
+        return false;
+    }
+
+    // Order natural loops innermost-first so ops hoisted from an inner loop can immediately hoist
+    // out of enclosing outer loops in the same pass.
+    let mut loops: Vec<(RBlockId, BTreeSet<RBlockId>)> = loop_info
+        .loops
+        .into_iter()
+        .map(|(header, blocks)| (header, blocks.into_iter().collect()))
+        .collect();
+    loops.sort_by_key(|(header, blocks)| (blocks.len(), header.0));
+
+    let (mut defs, val_flags) = scan_defs_and_flags(func);
+    let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for &param in &block.params {
+            if bb != RBlockId(0) {
+                def_block[param] = Some(bb);
+            }
+        }
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                def_block[res] = Some(bb);
+            }
+        }
+    }
+
+    let use_counts = count_value_uses(func);
+    let moved_vals = collect_moved_values(func);
+    let func_has_drop = func_has_non_trivial_drop(func);
+    let entry_params: BTreeSet<ValueId> = func.params().iter().copied().collect();
+
+    let mut changed = false;
+    let mut hoisted_moved_vals: BTreeSet<ValueId> = BTreeSet::new();
+
+    for loop_idx in 0..loops.len() {
+        let header = loops[loop_idx].0;
+        let loop_blocks = loops[loop_idx].1.clone();
+        let Some(preheader) = find_preheader(func, &cfg, header, &loop_blocks) else {
+            continue;
+        };
+        let dom_anchor = preheader.dom_anchor();
+        if !cfg.doms.dominates(dom_anchor, header) {
+            continue;
+        }
+
+        let loop_fx = analyze_loop_effects(func, table, interns, effects, &defs, &loop_blocks);
+        let guaranteed_ops =
+            compute_guaranteed_entry_ops(func, table, interns, effects, &cfg, header, &loop_blocks);
+
+        let rpo_loop_blocks: Vec<RBlockId> = cfg
+            .doms
+            .rpo
+            .iter()
+            .copied()
+            .filter(|bb| loop_blocks.contains(bb))
+            .collect();
+
+        // Mark hoisted values with `dom_anchor` (outside `loop_blocks`) during the walk so
+        // dependent ops cascade out in a single pass.
+        let mut hoisted_sites: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+        let mut hoisted_ops: Vec<Op> = Vec::new();
+        let mut pending_consts: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+
+        for &bb in &rpo_loop_blocks {
+            let guar_limit = guaranteed_ops.get(&bb).copied().unwrap_or(0);
+            let op_count = func.blocks[bb].plain_ops.len();
+            for op_idx in 0..op_count {
+                if hoisted_sites.contains(&(bb, op_idx)) {
+                    continue;
+                }
+                let op = &func.blocks[bb].plain_ops[op_idx];
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if (val_flags[res] & FLAG_MUTATED) != 0 {
+                    continue;
+                }
+                if moved_vals[res] && !is_move_to_copy_safe(table, func.values[res]) {
+                    continue;
+                }
+                let is_guaranteed_exec = op_idx < guar_limit;
+
+                pending_consts.clear();
+                if !operands_invariant_or_single_const(
+                    func,
+                    op,
+                    &def_block,
+                    &defs,
+                    &use_counts,
+                    &loop_blocks,
+                    &hoisted_sites,
+                    &mut pending_consts,
+                ) {
+                    continue;
+                }
+
+                if !can_hoist_op(
+                    func,
+                    table,
+                    interns,
+                    effects,
+                    &cfg,
+                    &defs,
+                    &val_flags,
+                    &entry_params,
+                    func_has_drop,
+                    &loop_fx,
+                    dom_anchor,
+                    op,
+                    res,
+                    is_guaranteed_exec,
+                ) {
+                    continue;
+                }
+
+                for &(c_bb, c_idx, c_val) in &pending_consts {
+                    if hoisted_sites.insert((c_bb, c_idx)) {
+                        hoisted_ops.push(func.blocks[c_bb].plain_ops[c_idx].clone());
+                        def_block[c_val] = Some(dom_anchor);
+                    }
+                }
+                hoisted_sites.insert((bb, op_idx));
+                hoisted_ops.push(op.clone());
+                def_block[res] = Some(dom_anchor);
+                if moved_vals[res] {
+                    hoisted_moved_vals.insert(res);
+                }
+            }
+        }
+
+        if hoisted_ops.is_empty() {
+            continue;
+        }
+        changed = true;
+
+        // Remove hoisted ops from their original blocks in O(block.len()).
+        let mut touched_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+        for &(bb, _) in &hoisted_sites {
+            touched_blocks.insert(bb);
+        }
+        for &bb in &touched_blocks {
+            let mut keep_idx = 0usize;
+            func.blocks[bb].plain_ops.retain(|_| {
+                let keep = !hoisted_sites.contains(&(bb, keep_idx));
+                keep_idx += 1;
+                keep
+            });
+        }
+
+        // Install hoisted ops into the existing or lazily split preheader.
+        let target_pre = match preheader {
+            Preheader::Existing(pred) => {
+                func.blocks[pred].plain_ops.extend(hoisted_ops);
+                touched_blocks.insert(pred);
+                pred
+            }
+            Preheader::SplitSwitchEdge { pred, arm } => {
+                let new_bb = RBlockId(func.blocks.len() as u32);
+                let orig_target = match &mut func.blocks[pred].term {
+                    RTerm::Switch { cases, default, .. } => {
+                        let slot = match arm {
+                            SwitchArm::Case(ci) => &mut cases[ci].target,
+                            SwitchArm::Default => default,
+                        };
+                        std::mem::replace(slot, BlockTarget::bare(new_bb))
+                    }
+                    _ => {
+                        unreachable!("invariant: SplitSwitchEdge predecessor terminates in Switch")
+                    }
+                };
+                let pushed = func.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: hoisted_ops,
+                    term: RTerm::Goto(orig_target),
+                });
+                debug_assert_eq!(pushed, new_bb);
+                touched_blocks.insert(new_bb);
+                // Any enclosing outer loop that contains both `pred` and `header` also contains
+                // the newly split preheader block.
+                for (_, outer_blocks) in &mut loops[loop_idx + 1..] {
+                    if outer_blocks.contains(&pred) && outer_blocks.contains(&header) {
+                        outer_blocks.insert(new_bb);
+                    }
+                }
+                cfg = Cfg::of(func);
+                new_bb
+            }
+        };
+
+        // Refresh `defs` and `def_block` for all touched blocks so outer loops see exact positions.
+        for &bb in &touched_blocks {
+            for (oi, op) in func.blocks[bb].all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    defs[res] = Some((bb, oi as u32));
+                    def_block[res] = Some(bb);
+                }
+            }
+        }
+        // `target_pre` may hold ops that were tentatively tagged with `dom_anchor` when split.
+        for (oi, op) in func.blocks[target_pre].plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                defs[res] = Some((target_pre, oi as u32));
+                def_block[res] = Some(target_pre);
+            }
+        }
+    }
+
+    if !hoisted_moved_vals.is_empty() {
+        for block in &mut func.blocks {
+            for op in &mut block.plain_ops {
+                if let OpKind::Move(src) = op.kind {
+                    if hoisted_moved_vals.contains(&src) {
+                        op.kind = OpKind::Copy(src);
+                    }
+                }
+            }
+        }
+    }
+
+    changed
+}
+
+fn find_preheader(
+    func: &Func,
+    cfg: &Cfg,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+) -> Option<Preheader> {
+    if header == RBlockId(0) {
+        return None;
+    }
+    let mut outside_pred: Option<RBlockId> = None;
+    for pred in cfg.reachable_preds(header) {
+        if loop_blocks.contains(&pred) {
+            continue;
+        }
+        if outside_pred.is_some() {
+            return None;
+        }
+        outside_pred = Some(pred);
+    }
+    let pred = outside_pred?;
+    match &func.blocks[pred].term {
+        RTerm::Goto(target) if target.block == header => Some(Preheader::Existing(pred)),
+        RTerm::Switch { cases, default, .. } => {
+            let mut found: Option<SwitchArm> = None;
+            for (ci, case) in cases.iter().enumerate() {
+                if case.target.block == header {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(SwitchArm::Case(ci));
+                }
+            }
+            if default.block == header {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(SwitchArm::Default);
+            }
+            found.map(|arm| Preheader::SplitSwitchEdge { pred, arm })
+        }
+        _ => None,
+    }
+}
+
+fn count_value_uses(func: &Func) -> IndexVec<ValueId, u32> {
+    let mut counts = IndexVec::from_elem(0u32, func.values.len());
+    for block in &func.blocks {
+        block.for_each_use(|v| {
+            counts[v] = counts[v].saturating_add(1);
+        });
+    }
+    counts
+}
+
+fn collect_moved_values(func: &Func) -> IndexVec<ValueId, bool> {
+    let mut moved = IndexVec::from_elem(false, func.values.len());
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            if let OpKind::Move(src) = op.kind {
+                moved[src] = true;
+            }
+        }
+    }
+    moved
+}
+
+/// Whether replacing `OpKind::Move(v)` with `OpKind::Copy(v)` is semantically exact and zero-cost
+/// (scalars, raw pointers, and immutable `&T` references — never `&mut T` or indirect/cloned types).
+fn is_move_to_copy_safe(table: &TypeTable, def: crate::jir::repr::ValueDef) -> bool {
+    if !is_cse_result_ty(table, def) {
+        return false;
+    }
+    !matches!(
+        peeled_desc(table, def.ty).map(|d| &d.kind),
+        Some(TypeKind::Reference { mutable: true, .. })
+    )
+}
+
+fn func_has_non_trivial_drop(func: &Func) -> bool {
+    func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+fn analyze_loop_effects(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    defs: &DefsTable,
+    loop_blocks: &BTreeSet<RBlockId>,
+) -> LoopEffects {
+    let mut fx = LoopEffects {
+        has_opaque_write: false,
+        has_any_store_through: false,
+        written_cells: BTreeSet::new(),
+        mutated_values: BTreeSet::new(),
+        store_through_places: Vec::new(),
+    };
+    for &bb in loop_blocks {
+        for op in func.blocks[bb].all_ops() {
+            match &op.kind {
+                OpKind::CellAlloc(cell) | OpKind::CellStore { cell, .. } => {
+                    fx.written_cells.insert(*cell);
+                }
+                OpKind::StoreThrough { ptr, .. } => {
+                    fx.has_any_store_through = true;
+                    if !fx.has_opaque_write {
+                        let place = resolve_safe_deref_place(func, table, defs, *ptr);
+                        fx.store_through_places.push(place);
+                    }
+                }
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    fx.mutated_values.insert(*base);
+                    fx.has_opaque_write = true;
+                }
+                OpKind::BorrowView {
+                    root,
+                    path,
+                    mutable: true,
+                } => match root {
+                    Root::Cell(cell) => {
+                        if !matches!(path.first(), Some(Proj::Deref)) {
+                            fx.written_cells.insert(*cell);
+                        }
+                    }
+                    Root::Value(v) => {
+                        if !matches!(path.first(), Some(Proj::Deref)) {
+                            fx.mutated_values.insert(*v);
+                        }
+                    }
+                },
+                OpKind::RawView { root, path, .. } => match root {
+                    Root::Cell(cell) => {
+                        if !matches!(path.first(), Some(Proj::Deref)) {
+                            fx.written_cells.insert(*cell);
+                        }
+                    }
+                    Root::Value(v) => {
+                        if !matches!(path.first(), Some(Proj::Deref)) {
+                            fx.mutated_values.insert(*v);
+                        }
+                    }
+                },
+                OpKind::Drop { root, glue, .. } if !matches!(glue, DropGlue::None) => {
+                    match root {
+                        Root::Cell(cell) => {
+                            fx.written_cells.insert(*cell);
+                        }
+                        Root::Value(v) => {
+                            fx.mutated_values.insert(*v);
+                        }
+                    }
+                    if may_mutate_memory(op, func, table, interns, effects) {
+                        fx.has_opaque_write = true;
+                    }
+                }
+                _ => {
+                    if may_mutate_memory(op, func, table, interns, effects) {
+                        fx.has_opaque_write = true;
+                    }
+                }
+            }
+        }
+    }
+    fx
+}
+
+/// Computes, for blocks unconditionally reached from `header` along straight-line `Goto` chains
+/// inside `loop_blocks`, the prefix length of `plain_ops` guaranteed to execute before any
+/// potentially trapping, unwinding, or mutating barrier.
+fn compute_guaranteed_entry_ops(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    cfg: &Cfg,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+) -> BTreeMap<RBlockId, usize> {
+    let mut out = BTreeMap::new();
+    let mut cur = header;
+    let mut visited = BTreeSet::new();
+    while visited.insert(cur) {
+        let block = &func.blocks[cur];
+        let mut limit = block.plain_ops.len();
+        for (idx, op) in block.plain_ops.iter().enumerate() {
+            if op_may_trap_or_diverge(op, func, table, interns, effects)
+                || may_mutate_memory(op, func, table, interns, effects)
+            {
+                limit = idx;
+                break;
+            }
+        }
+        out.insert(cur, limit);
+        if limit < block.plain_ops.len() {
+            break;
+        }
+        match &block.term {
+            RTerm::Goto(target)
+                if target.block != header
+                    && loop_blocks.contains(&target.block)
+                    && cfg.reachable_preds(target.block).count() == 1 =>
+            {
+                cur = target.block;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn op_may_trap_or_diverge(
+    op: &Op,
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+) -> bool {
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. } => false,
+        OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path.iter().any(|step| {
+            matches!(
+                step,
+                Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. }
+            )
+        }),
+        OpKind::Unary { op: un, .. } => {
+            !matches!(un, UnaryOp::Not | UnaryOp::Neg | UnaryOp::PtrMetadata)
+        }
+        OpKind::Binary { op: bin, .. } => matches!(
+            bin,
+            BinaryOp::Div
+                | BinaryOp::Rem
+                | BinaryOp::Offset
+                | BinaryOp::AddUnchecked
+                | BinaryOp::SubUnchecked
+                | BinaryOp::MulUnchecked
+                | BinaryOp::ShlUnchecked
+                | BinaryOp::ShrUnchecked
+        ),
+        OpKind::Cast { kind, .. } => !matches!(
+            kind,
+            CastKind::IntToInt | CastKind::FloatToFloat | CastKind::IntToFloat | CastKind::Subtype
+        ),
+        OpKind::Call {
+            callee,
+            semantic,
+            args,
+            ..
+        } => match semantic {
+            CallSemantic::Standard(std_op) => {
+                if matches!(std_op, StandardOperation::StrLen) || std_op.is_type_id_cmp() {
+                    return false;
+                }
+                !semantic_ops::call_effect_mask(*std_op, Some(table), func, op.result, args)
+                    .is_some_and(|m| {
+                        !m.contains(EffectMask::MAY_THROW)
+                            && !m.contains(EffectMask::DIVERGES)
+                            && !m.writes_heap()
+                    })
+            }
+            CallSemantic::Ordinary | CallSemantic::RawParts => match callee {
+                RCallee::Nop => false,
+                RCallee::Direct { link_name, .. } => !interns
+                    .zip(effects)
+                    .and_then(|(i, e)| e.callee(i, *link_name))
+                    .is_some_and(|s| s.purity <= EffectsPurity::Read && !s.may_unwind),
+                _ => true,
+            },
+            CallSemantic::Host(_) | CallSemantic::GlobalAllocator => true,
+        },
+        OpKind::Drop { glue, .. } => !matches!(glue, DropGlue::None),
+        OpKind::Repeat { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Assert { .. } => true,
+    }
+}
+
+fn is_primitive_const(op: &Op) -> bool {
+    matches!(
+        op.kind,
+        OpKind::Const(ConstTree::Unit | ConstTree::Scalar { .. })
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks loop invariance and collects single-use constant operands without allocations"
+)]
+fn operands_invariant_or_single_const(
+    func: &Func,
+    op: &Op,
+    def_block: &IndexVec<ValueId, Option<RBlockId>>,
+    defs: &DefsTable,
+    use_counts: &IndexVec<ValueId, u32>,
+    loop_blocks: &BTreeSet<RBlockId>,
+    hoisted_sites: &BTreeSet<(RBlockId, usize)>,
+    pending_consts: &mut Vec<(RBlockId, usize, ValueId)>,
+) -> bool {
+    let mut ok = true;
+    op.kind.for_each_use(|v| {
+        if !ok {
+            return;
+        }
+        let Some(bb) = def_block[v] else {
+            return;
+        };
+        if !loop_blocks.contains(&bb) {
+            return;
+        }
+        // A single-use primitive `Const` inside `loop_blocks` can hoist right before its consumer
+        // without introducing extra JS locals (fuse.rs inlines it directly inside the preheader).
+        if use_counts[v] == 1 {
+            if let Some((c_bb, c_idx_u32)) = defs[v] {
+                let c_idx = c_idx_u32 as usize;
+                if let Some(c_op) = func.blocks[c_bb].plain_ops.get(c_idx) {
+                    if is_primitive_const(c_op)
+                        && !hoisted_sites.contains(&(c_bb, c_idx))
+                        && !pending_consts
+                            .iter()
+                            .any(|&(b, i, _)| b == c_bb && i == c_idx)
+                    {
+                        pending_consts.push((c_bb, c_idx, v));
+                        return;
+                    }
+                }
+            }
+        }
+        ok = false;
+    });
+    ok
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "soundness predicate consults function IR, types, effects, dominators, and loop summaries"
+)]
+fn can_hoist_op(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    cfg: &Cfg,
+    defs: &DefsTable,
+    val_flags: &IndexVec<ValueId, u8>,
+    entry_params: &BTreeSet<ValueId>,
+    func_has_drop: bool,
+    loop_fx: &LoopEffects,
+    dom_anchor: RBlockId,
+    op: &Op,
+    res: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    let res_def = func.values[res];
+    match &op.kind {
+        OpKind::Unary { op: un, v, .. } => {
+            if !is_cse_result_ty(table, res_def) {
+                return false;
+            }
+            match un {
+                UnaryOp::Not | UnaryOp::Neg => true,
+                UnaryOp::PtrMetadata => {
+                    is_guaranteed_exec
+                        || matches!(
+                            peeled_desc(table, func.values[*v].ty).map(|d| &d.kind),
+                            Some(TypeKind::Reference { .. })
+                        )
+                }
+            }
+        }
+
+        OpKind::Binary { op: bin, .. } => {
+            if !is_cse_result_ty(table, res_def) {
+                return false;
+            }
+            match bin {
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::BitXor
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+                | BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Cmp => true,
+                BinaryOp::AddUnchecked
+                | BinaryOp::SubUnchecked
+                | BinaryOp::MulUnchecked
+                | BinaryOp::ShlUnchecked
+                | BinaryOp::ShrUnchecked => is_guaranteed_exec,
+                BinaryOp::Div
+                | BinaryOp::Rem
+                | BinaryOp::Offset
+                | BinaryOp::AddWithOverflow
+                | BinaryOp::SubWithOverflow
+                | BinaryOp::MulWithOverflow => false,
+            }
+        }
+
+        OpKind::Cast { kind, .. } => {
+            if !is_cse_result_ty(table, res_def) {
+                return false;
+            }
+            match kind {
+                CastKind::IntToInt
+                | CastKind::FloatToFloat
+                | CastKind::IntToFloat
+                | CastKind::Subtype => true,
+                CastKind::FloatToInt => is_guaranteed_exec,
+                _ => false,
+            }
+        }
+
+        OpKind::Field { base, variant, .. } => {
+            if !is_cse_result_ty(table, res_def) || loop_fx.mutated_values.contains(base) {
+                return false;
+            }
+            if (val_flags[*base] & FLAG_WRITTEN) != 0 && !loop_fx.is_memory_clean() {
+                return false;
+            }
+            let base_ty = func.values[*base].ty;
+            if table.crosses_transparent_union(base_ty) {
+                return false;
+            }
+            variant.is_none() || is_guaranteed_exec
+        }
+
+        OpKind::Discriminant(base) => {
+            if !is_cse_result_ty(table, res_def) || loop_fx.mutated_values.contains(base) {
+                return false;
+            }
+            if (val_flags[*base] & FLAG_WRITTEN) != 0 && !loop_fx.is_memory_clean() {
+                return false;
+            }
+            !table.crosses_transparent_union(func.values[*base].ty)
+        }
+
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable,
+        } => {
+            if path.is_empty() || res_def.carrier != Carrier::Baseline || table.is_zst(res_def.ty) {
+                return false;
+            }
+            let Some(pform) = table.pointer_form(res_def.ty) else {
+                return false;
+            };
+            let form_ok = if *mutable {
+                pform == PointerForm::Thin
+            } else {
+                matches!(
+                    pform,
+                    PointerForm::Thin | PointerForm::FatSlice | PointerForm::Str
+                )
+            };
+            if !form_ok {
+                return false;
+            }
+            if !path
+                .iter()
+                .all(|step| matches!(step, Proj::Deref | Proj::Field { .. }))
+            {
+                return false;
+            }
+            if let Root::Cell(cell) = root {
+                if loop_fx.written_cells.contains(cell) {
+                    return false;
+                }
+            }
+            let Some((rr, rp)) = resolve_borrow_place(func, table, defs, res) else {
+                return false;
+            };
+            if !is_safe_ref_place(func, table, rr, &rp) {
+                return false;
+            }
+            if !place_readable_across_loop(
+                func,
+                table,
+                loop_fx,
+                rr,
+                &rp,
+                pform == PointerForm::Thin,
+            ) {
+                return false;
+            }
+            if is_guaranteed_exec {
+                return true;
+            }
+            if let PlaceRoot::Cell(cell) = rr {
+                let reads_cell_val = rp.contains(&ProjKey::Deref);
+                return !reads_cell_val || cell_initialized_before(func, cfg, cell, dom_anchor);
+            }
+            is_guaranteed_deref_place(func, table, entry_params, func_has_drop, rr, &rp)
+        }
+
+        OpKind::Deref(ptr) => {
+            if !is_cse_result_ty(table, res_def) {
+                return false;
+            }
+            let place = resolve_safe_deref_place(func, table, defs, *ptr);
+            if loop_fx.is_memory_clean() {
+                if is_guaranteed_exec {
+                    return true;
+                }
+                return place.is_some_and(|(rr, rp)| {
+                    if let PlaceRoot::Cell(cell) = rr {
+                        return rp.is_empty()
+                            && cell_initialized_before(func, cfg, cell, dom_anchor);
+                    }
+                    is_guaranteed_deref_place(func, table, entry_params, func_has_drop, rr, &rp)
+                });
+            }
+            let Some((rr, rp)) = place else {
+                return false;
+            };
+            if !place_readable_across_loop(func, table, loop_fx, rr, &rp, false) {
+                return false;
+            }
+            if is_guaranteed_exec {
+                return true;
+            }
+            if let PlaceRoot::Cell(cell) = rr {
+                return rp.is_empty() && cell_initialized_before(func, cfg, cell, dom_anchor);
+            }
+            is_guaranteed_deref_place(func, table, entry_params, func_has_drop, rr, &rp)
+        }
+
+        OpKind::CellLoad(cell) => {
+            if !is_cse_result_ty(table, res_def) || loop_fx.written_cells.contains(cell) {
+                return false;
+            }
+            if !place_readable_across_loop(func, table, loop_fx, PlaceRoot::Cell(*cell), &[], false)
+            {
+                return false;
+            }
+            is_guaranteed_exec || cell_initialized_before(func, cfg, *cell, dom_anchor)
+        }
+
+        OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            args,
+            ..
+        } if args.len() == 1 && StdReadOp::from_standard(*std_op).is_some() => {
+            if !is_cse_result_ty(table, res_def)
+                || may_mutate_memory(op, func, table, interns, effects)
+            {
+                return false;
+            }
+            let recv = args[0];
+            if *std_op == StandardOperation::StrLen {
+                return is_guaranteed_exec
+                    || matches!(
+                        peeled_desc(table, func.values[recv].ty).map(|d| &d.kind),
+                        Some(TypeKind::Reference { .. })
+                    );
+            }
+            let place = resolve_safe_deref_place(func, table, defs, recv);
+            if loop_fx.is_memory_clean() {
+                if is_guaranteed_exec {
+                    return true;
+                }
+                return place.is_some_and(|(rr, rp)| {
+                    if let PlaceRoot::Cell(cell) = rr {
+                        return rp.is_empty()
+                            && cell_initialized_before(func, cfg, cell, dom_anchor);
+                    }
+                    is_guaranteed_deref_place(func, table, entry_params, func_has_drop, rr, &rp)
+                });
+            }
+            let Some((rr, rp)) = place else {
+                return false;
+            };
+            if !place_readable_across_loop(func, table, loop_fx, rr, &rp, false) {
+                return false;
+            }
+            if is_guaranteed_exec {
+                return true;
+            }
+            if let PlaceRoot::Cell(cell) = rr {
+                return rp.is_empty() && cell_initialized_before(func, cfg, cell, dom_anchor);
+            }
+            is_guaranteed_deref_place(func, table, entry_params, func_has_drop, rr, &rp)
+        }
+
+        _ => false,
+    }
+}
+
+/// Whether reading `(rr, rp)` (or taking a `Thin` object address when `allow_deeper_store` is
+/// `true`) is unaffected by every memory write in `loop_fx`.
+fn place_readable_across_loop(
+    func: &Func,
+    table: &TypeTable,
+    loop_fx: &LoopEffects,
+    rr: PlaceRoot,
+    rp: &[ProjKey],
+    allow_deeper_store: bool,
+) -> bool {
+    if loop_fx.has_opaque_write {
+        return false;
+    }
+    if let PlaceRoot::Cell(cell) = rr {
+        if loop_fx.written_cells.contains(&cell) {
+            return false;
+        }
+    }
+    if !loop_fx.has_any_store_through {
+        return true;
+    }
+    for store_place in &loop_fx.store_through_places {
+        let Some((sw_r, sw_p)) = store_place else {
+            return false;
+        };
+        if places_provably_disjoint(func, table, rr, rp, *sw_r, sw_p) {
+            continue;
+        }
+        if allow_deeper_store
+            && *sw_r == rr
+            && sw_p.len() > rp.len()
+            && sw_p[..rp.len()] == *rp
+            && !sw_p[rp.len()..]
+                .iter()
+                .any(|step| matches!(step, ProjKey::Deref | ProjKey::Downcast { .. }))
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether dereferencing `(rr, rp)` speculatively before a loop is guaranteed non-null and
+/// initialized on function entry (rooted at a safe `Reference` entry parameter with only
+/// non-union `Deref` and `Field` projections).
+fn is_guaranteed_deref_place(
+    func: &Func,
+    table: &TypeTable,
+    entry_params: &BTreeSet<ValueId>,
+    func_has_drop: bool,
+    rr: PlaceRoot,
+    rp: &[ProjKey],
+) -> bool {
+    let PlaceRoot::Value(root_val) = rr else {
+        return false;
+    };
+    if !entry_params.contains(&root_val) {
+        return false;
+    }
+    let Some(TypeKind::Reference { mutable, .. }) =
+        peeled_desc(table, func.values[root_val].ty).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if *mutable && func_has_drop {
+        return false;
+    }
+    rp.iter()
+        .all(|step| matches!(step, ProjKey::Deref | ProjKey::Field { .. }))
+        && is_safe_ref_place(func, table, rr, rp)
+}
+
+/// Walks the dominator chain upward from `anchor` to check whether `cell` has a dominating
+/// `CellStore` before any `CellAlloc` (proving `cell` is initialized on entry to `anchor`).
+fn cell_initialized_before(func: &Func, cfg: &Cfg, cell: CellId, anchor: RBlockId) -> bool {
+    let mut cur = Some(anchor);
+    while let Some(bb) = cur {
+        for op in func.blocks[bb].plain_ops.iter().rev() {
+            match op.kind {
+                OpKind::CellStore { cell: c, .. } if c == cell => return true,
+                OpKind::CellAlloc(c) if c == cell => return false,
+                _ => {}
+            }
+        }
+        cur = cfg.doms.idom[bb];
+    }
+    false
+}
+
+fn def_kind<'f>(func: &'f Func, defs: &DefsTable, v: ValueId) -> Option<&'f OpKind> {
+    let (bb, oi) = defs.get(v).copied().flatten()?;
+    let block = &func.blocks[bb];
+    let oi = oi as usize;
+    if oi < block.plain_ops.len() {
+        Some(&block.plain_ops[oi].kind)
+    } else if oi == block.plain_ops.len() {
+        block.invoke_op().map(|inv| &inv.kind)
+    } else {
+        None
+    }
+}
+
+fn proj_key(proj: Proj) -> ProjKey {
+    match proj {
+        Proj::Deref => ProjKey::Deref,
+        Proj::Field { field, ty } => ProjKey::Field { field, ty },
+        Proj::Index(v) => ProjKey::Index(OperandKey::Val(v)),
+        Proj::ConstantIndex {
+            offset, from_end, ..
+        } => ProjKey::ConstIndex { offset, from_end },
+        Proj::Subslice { from, to, from_end } => ProjKey::Subslice { from, to, from_end },
+        Proj::Downcast { variant } => ProjKey::Downcast { variant },
+    }
+}
+
+fn resolve_borrow_place(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    ptr: ValueId,
+) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+    let OpKind::BorrowView { root, path, .. } = def_kind(func, defs, ptr)? else {
+        return None;
+    };
+    let mut cur_root = match *root {
+        Root::Value(v) => PlaceRoot::Value(v),
+        Root::Cell(c) => PlaceRoot::Cell(c),
+    };
+    let mut cur_path: Vec<ProjKey> = path.iter().copied().map(proj_key).collect();
+    for _ in 0..16 {
+        let PlaceRoot::Value(inner) = cur_root else {
+            break;
+        };
+        if cur_path.first() != Some(&ProjKey::Deref) {
+            break;
+        }
+        let Some(OpKind::BorrowView {
+            root: ir, path: ip, ..
+        }) = def_kind(func, defs, inner)
+        else {
+            break;
+        };
+        let mut merged = Vec::with_capacity(ip.len() + cur_path.len() - 1);
+        merged.extend(ip.iter().copied().map(proj_key));
+        merged.extend_from_slice(&cur_path[1..]);
+        cur_root = match *ir {
+            Root::Value(v) => PlaceRoot::Value(v),
+            Root::Cell(c) => PlaceRoot::Cell(c),
+        };
+        cur_path = merged;
+    }
+    normalize_place_path(func, table, cur_root, &mut cur_path);
+    Some((cur_root, cur_path))
+}
+
+fn resolve_safe_deref_place(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    ptr: ValueId,
+) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+    if let Some((root, path)) = resolve_borrow_place(func, table, defs, ptr) {
+        return is_safe_ref_place(func, table, root, &path).then_some((root, path));
+    }
+    if matches!(def_kind(func, defs, ptr), Some(OpKind::RawView { .. })) {
+        return None;
+    }
+    let ptr_ty = func.values[ptr].ty;
+    if table.crosses_transparent_union(ptr_ty) {
+        return None;
+    }
+    if matches!(
+        peeled_desc(table, ptr_ty).map(|d| &d.kind),
+        Some(TypeKind::Reference { pointee, .. }) if !table.crosses_transparent_union(*pointee)
+    ) {
+        Some((PlaceRoot::Value(ptr), vec![ProjKey::Deref]))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::interns::StrId;
+    use crate::jir::origin::OriginId;
+    use crate::jir::repr::{FuncBuilder, SwitchCase};
+    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature, TypeId};
+    use crate::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        TypeDescriptor,
+    };
+
+    const U32: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const SLICE_U32: TypeId = TypeId(3);
+    const REF_SLICE_U32: TypeId = TypeId(4);
+    const PAIR: TypeId = TypeId(5);
+    const REF_PAIR: TypeId = TypeId(6);
+    const REF_U32: TypeId = TypeId(7);
+    const REF_MUT_U32: TypeId = TypeId(8);
+    const ORIGIN: OriginId = OriginId(0);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn builder(args: Vec<TypeId>, result: TypeId) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: args.clone(),
+                result,
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+        )
+    }
+
+    fn test_table() -> TypeTable {
+        let mut table = TypeTable::new();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+
+        let mut u32_js = base_js(U32);
+        u32_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: base_js(BOOL),
+        });
+        table.insert(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::default(),
+            js: base_js(SLICE_U32),
+        });
+        for (id, pointee, form, mutable) in [
+            (REF_SLICE_U32, SLICE_U32, PointerForm::FatSlice, false),
+            (REF_PAIR, PAIR, PointerForm::Thin, true),
+            (REF_U32, U32, PointerForm::Slot, false),
+            (REF_MUT_U32, U32, PointerForm::Slot, true),
+        ] {
+            let mut js = base_js(id);
+            js.pointer_form = Some(form);
+            table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(
+                    if form == PointerForm::FatSlice { 16 } else { 8 },
+                    align8,
+                ),
+                js,
+            });
+        }
+        let pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(StrId(0)),
+                ty: U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(StrId(1)),
+                ty: U32,
+                offset: 4,
+            },
+        ];
+        let mut pair_js = base_js(PAIR);
+        pair_js.is_indirect = true;
+        pair_js.needs_clone = true;
+        pair_js.fields = pair_fields.clone();
+        table.insert(TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(2),
+                    fields: pair_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: pair_js,
+        });
+        table
+    }
+
+    #[test]
+    fn hoists_ptr_metadata_and_pure_arith_out_of_natural_loop() {
+        let table = test_table();
+        let mut b = builder(vec![REF_SLICE_U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE_U32, ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+
+        let body = b.block();
+        let exit = b.block();
+
+        let len = b.op(
+            header,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE_U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            header,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let limit = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: len,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: limit,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let step = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: step,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("initial IR valid");
+        assert!(run(&mut func, &table, None, None));
+        func.verify(&table).expect("post-LICM IR valid");
+
+        // `PtrMetadata`, its single-use `Const(1)`, and `Sub(len, 1)` moved to `entry`.
+        assert!(func.blocks[entry].plain_ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                ..
+            }
+        )));
+        assert!(func.blocks[entry].plain_ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                ..
+            }
+        )));
+        assert!(!func.blocks[header].plain_ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn hoists_disjoint_field_deref_but_blocks_aliased_field_store() {
+        let table = test_table();
+        let mut b = builder(vec![REF_PAIR], U32);
+        let entry = FuncBuilder::ENTRY;
+        let pair_ref = b.param(REF_PAIR, ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let a_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(pair_ref),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let b_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(pair_ref),
+                path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                mutable: true,
+            },
+            REF_MUT_U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+
+        let body = b.block();
+        let exit = b.block();
+
+        let ten = b.op(
+            header,
+            OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: ten,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        // `a_val` reads disjoint field 0 (`pair.a`); `b_val` reads mutated field 1 (`pair.b`).
+        let a_val = b.op(body, OpKind::Deref(a_ref), U32, ORIGIN);
+        let b_val = b.op(body, OpKind::Deref(b_ref), U32, ORIGIN);
+        let sum = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: a_val,
+                r: b_val,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.effect(body, OpKind::StoreThrough { ptr: b_ref, v: sum }, ORIGIN);
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("initial IR valid");
+        assert!(run(&mut func, &table, None, None));
+        func.verify(&table).expect("post-LICM IR valid");
+
+        // Disjoint field 0 deref hoisted to `entry`; mutated field 1 deref stays in `body`.
+        assert!(func.blocks[entry]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(a_val)));
+        assert!(func.blocks[body]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(b_val)));
+    }
+
+    #[test]
+    fn does_not_speculatively_hoist_uninitialized_cell_load() {
+        let table = test_table();
+        let mut b = builder(vec![U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let n = b.param(U32, ORIGIN);
+        let cell = b.cell(U32, false, ORIGIN);
+        b.effect(entry, OpKind::CellAlloc(cell), ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+
+        let body = b.block();
+        let exit = b.block();
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        // Conditional `CellLoad` of an uninitialized cell must NOT be hoisted to `entry`.
+        let loaded = b.op(body, OpKind::CellLoad(cell), U32, ORIGIN);
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![loaded])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("initial IR valid");
+        assert!(!run(&mut func, &table, None, None));
+    }
+
+    #[test]
+    fn hoists_moved_immutable_ref_borrow_by_converting_move_to_copy() {
+        let table = test_table();
+        let mut b = builder(vec![REF_SLICE_U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE_U32, ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+
+        let body = b.block();
+        let exit = b.block();
+
+        let len = b.op(
+            header,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE_U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let len_moved = b.op(header, OpKind::Move(len), U32, ORIGIN);
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: len_moved,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("initial IR valid");
+        assert!(run(&mut func, &table, None, None));
+        func.verify(&table).expect("post-LICM IR valid");
+        assert!(func.blocks[entry]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(len)));
+        assert!(func.blocks[header].plain_ops.iter().any(
+            |op| op.result == Some(len_moved) && matches!(op.kind, OpKind::Copy(v) if v == len)
+        ));
+    }
+
+    mod corpus {
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+
+        use mires_interp::Value;
+
+        use crate::jir::interns::StrId;
+        use crate::jir::repr::Func;
+        use crate::jir::semantic::TypeId;
+        use crate::jir::TypeTable;
+        use crate::lower::ssa;
+        use mires_object::object;
+
+        const SETS: usize = 32;
+        const STEPS: u64 = 50_000;
+
+        #[derive(Default)]
+        struct Counts {
+            functions: usize,
+            changed: usize,
+            agreed: usize,
+            skipped: usize,
+            verify_failures: Vec<String>,
+            mismatches: Vec<String>,
+        }
+
+        #[test]
+        fn licm_preserves_fixture_semantics() {
+            std::thread::Builder::new()
+                .stack_size(512 << 20)
+                .spawn(run_corpus)
+                .expect("spawn")
+                .join()
+                .expect("fixture thread");
+        }
+
+        fn run_corpus() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
+            let mut paths = Vec::new();
+            walk(&root, &mut paths);
+            let mut counts = Counts::default();
+            for path in &paths {
+                check_object(&path.display().to_string(), path, &mut counts);
+            }
+            eprintln!(
+                "licm property: {} functions, {} changed, {} argument sets agreed, {} skipped, \
+                 {} verify failures, {} mismatches",
+                counts.functions,
+                counts.changed,
+                counts.agreed,
+                counts.skipped,
+                counts.verify_failures.len(),
+                counts.mismatches.len(),
+            );
+            for failure in counts.verify_failures.iter().take(10) {
+                eprintln!("  VERIFY   {failure}");
+            }
+            for mismatch in counts.mismatches.iter().take(10) {
+                eprintln!("  MISMATCH {mismatch}");
+            }
+            ssa::check::require_fixtures(counts.functions, "licm property");
+            assert!(counts.verify_failures.is_empty(), "verify failures");
+            assert!(counts.mismatches.is_empty(), "functions changed meaning");
+        }
+
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            entries.sort();
+            for path in entries {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                if path.is_dir() {
+                    if matches!(
+                        name.as_deref(),
+                        Some("hostmacro-discover" | "sysroot-cache" | "sysroots" | "target")
+                    ) {
+                        continue;
+                    }
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "o") {
+                    out.push(path);
+                }
+            }
+        }
+
+        fn check_object(label: &str, path: &Path, counts: &mut Counts) {
+            let Ok(bytes) = std::fs::read(path) else {
+                return;
+            };
+            if !object::is_object(&bytes) {
+                return;
+            }
+            let Ok(Some(object)) = object::read(&bytes) else {
+                return;
+            };
+            let interns = object.interns().expect("object interns should decode");
+            let table = &interns.types;
+            let mut decoded = Vec::new();
+            let mut results: BTreeMap<StrId, TypeId> = BTreeMap::new();
+            for record in &object.records {
+                let item = &record.summary;
+                let Ok(Some((body, origins))) = object.decode_verified(item) else {
+                    continue;
+                };
+                let Some(fn_body) = body.as_fn() else {
+                    continue;
+                };
+                if let Some(id) = interns.str_id(item.key.link_name.as_str()) {
+                    results.insert(id, fn_body.signature.result);
+                }
+                decoded.push((item.key.link_name.clone(), body, origins));
+            }
+            for (name, body, origins) in decoded {
+                let Ok(before) = ssa::build(&body, Some(&origins), table, interns) else {
+                    continue;
+                };
+                counts.functions += 1;
+                let mut after = before.as_func().clone();
+                if !super::super::run(&mut after, table, Some(interns), None) {
+                    continue;
+                }
+                counts.changed += 1;
+                if let Err(error) = after.verify(table) {
+                    counts
+                        .verify_failures
+                        .push(format!("{label} {name}: {error}"));
+                    continue;
+                }
+                let Some(sets) = ssa::check::argument_sets(
+                    &before
+                        .params()
+                        .iter()
+                        .map(|param| before.values[*param].ty)
+                        .collect::<Vec<_>>(),
+                    table,
+                ) else {
+                    continue;
+                };
+                for set in sets.iter().take(SETS) {
+                    match compare(&before, &after, table, interns, &results, set) {
+                        None => counts.agreed += 1,
+                        Some(None) => counts.skipped += 1,
+                        Some(Some(why)) => {
+                            counts.mismatches.push(format!("{label} {name}: {why}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::option_option,
+            reason = "distinguishes agreement (None), inconclusive (Some(None)), and divergence (Some(Some(_)))"
+        )]
+        fn compare(
+            before: &Func,
+            after: &Func,
+            table: &TypeTable,
+            interns: &crate::jir::interns::Interns,
+            results: &BTreeMap<StrId, TypeId>,
+            set: &[(Value, Option<Value>)],
+        ) -> Option<Option<String>> {
+            match ssa::check::compare_funcs(before, after, table, interns, results, set, STEPS) {
+                ssa::check::Verdict::Agree => None,
+                ssa::check::Verdict::Skipped(_) => Some(None),
+                ssa::check::Verdict::Mismatch(why) => Some(Some(why)),
+            }
+        }
+    }
+}

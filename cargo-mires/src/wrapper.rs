@@ -23,7 +23,7 @@ pub const ENV_LINK_WRAPPER: &str = "MIRES_LINK_WRAPPER";
 pub const ENV_REAL_JSC_LINK: &str = "MIRES_REAL_JSC_LINK";
 pub const ENV_TEST_CRATE_NAME: &str = "MIRES_TEST_CRATE_NAME";
 
-/// Placeholder `js-root` resolved natively by `jsc-link --manifest <path> --test-main <crate>`
+/// Placeholder `js-root` resolved natively by `mires-link --manifest <path> --test-main <crate>`
 /// to the test binary's `main` JS symbol.
 const TEST_MAIN_ROOT_SENTINEL: &str = "__MIRES_TEST_MAIN__";
 
@@ -56,7 +56,7 @@ pub struct CodegenConfig {
     pub emit_args: Vec<String>,
     #[serde(default)]
     pub link_args: Vec<String>,
-    pub jsc_link: PathBuf,
+    pub mires_link: PathBuf,
 }
 
 /// Wrapper operating mode: `Check` runs typechecking without backend codegen, while `Build` and
@@ -137,11 +137,11 @@ pub struct ProgramOutputPaths {
 /// Linker invocation mode for codegen actions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LinkMode {
-    /// Invoke `jsc-link` directly via `JSC_LINK_BIN`.
-    Direct { jsc_link: PathBuf },
-    /// Route `JSC_LINK_BIN` through `cargo-mires`'s link-wrapper to append `--test-main`.
+    /// Invoke `mires-link` directly via `MIRES_LINK_BIN`.
+    Direct { mires_link: PathBuf },
+    /// Route `MIRES_LINK_BIN` through `cargo-mires`'s link-wrapper to append `--test-main`.
     TestWrapper {
-        real_jsc_link: PathBuf,
+        real_mires_link: PathBuf,
         crate_name: Option<String>,
     },
 }
@@ -149,7 +149,7 @@ pub enum LinkMode {
 /// Result of rewriting Cargo's `rustc` argument list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RewrittenAction {
-    /// Pass through without backend codegen or `JSC_LINK_BIN` (host crates, probes, `check`).
+    /// Pass through without backend codegen or `MIRES_LINK_BIN` (host crates, probes, `check`).
     Passthrough {
         kind: InvocationKind,
         args: Vec<String>,
@@ -216,17 +216,17 @@ pub fn run() -> ExitCode {
         .env_remove(ENV_WRAPPER_CONFIG);
     if let RewrittenAction::Codegen { link, .. } = &rewritten {
         match link {
-            LinkMode::Direct { jsc_link } => {
-                cmd.env("JSC_LINK_BIN", jsc_link);
+            LinkMode::Direct { mires_link } => {
+                cmd.env("MIRES_LINK_BIN", mires_link);
             }
             LinkMode::TestWrapper {
-                real_jsc_link,
+                real_mires_link,
                 crate_name,
             } => match env::current_exe() {
                 Ok(self_exe) => {
-                    cmd.env("JSC_LINK_BIN", &self_exe)
+                    cmd.env("MIRES_LINK_BIN", &self_exe)
                         .env(ENV_LINK_WRAPPER, "1")
-                        .env(ENV_REAL_JSC_LINK, real_jsc_link);
+                        .env(ENV_REAL_JSC_LINK, real_mires_link);
                     if let Some(crate_name) = crate_name {
                         cmd.env(ENV_TEST_CRATE_NAME, crate_name);
                     }
@@ -295,9 +295,9 @@ impl WrapperConfig {
             )));
         }
         if let Some(codegen) = cfg.mode.codegen() {
-            if codegen.backend.as_os_str().is_empty() || codegen.jsc_link.as_os_str().is_empty() {
+            if codegen.backend.as_os_str().is_empty() || codegen.mires_link.as_os_str().is_empty() {
                 return Err(MiresError::Config(format!(
-                    "`{ENV_WRAPPER_CONFIG}` requires non-empty `backend` and `jsc_link` for `{}` mode",
+                    "`{ENV_WRAPPER_CONFIG}` requires non-empty `backend` and `mires_link` for `{}` mode",
                     cfg.mode.kind_name()
                 )));
             }
@@ -453,12 +453,12 @@ fn rewrite_build_target(
 
     let link = if is_test_harness {
         LinkMode::TestWrapper {
-            real_jsc_link: codegen.jsc_link.clone(),
+            real_mires_link: codegen.mires_link.clone(),
             crate_name: extract_crate_name(args).map(str::to_owned),
         }
     } else {
         LinkMode::Direct {
-            jsc_link: codegen.jsc_link.clone(),
+            mires_link: codegen.mires_link.clone(),
         }
     };
 
@@ -556,17 +556,17 @@ fn extract_crate_name(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Entry point when `rustc_codegen_mires` invokes us as `JSC_LINK_BIN` for a test binary.
+/// Entry point when `rustc_codegen_mires` invokes us as `MIRES_LINK_BIN` for a test binary.
 ///
-/// Forwards all linker arguments directly to the real `jsc-link` and appends
-/// `--test-main <crate_name>` when `MIRES_TEST_CRATE_NAME` is set so `jsc-link` natively
+/// Forwards all linker arguments directly to the real `mires-link` and appends
+/// `--test-main <crate_name>` when `MIRES_TEST_CRATE_NAME` is set so `mires-link` natively
 /// discovers, roots, and exports `main()` on the emitted ESM module.
 pub fn run_link_wrapper() -> ExitCode {
     let args: Vec<String> = env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let Ok(real_jsc_link) = env::var(ENV_REAL_JSC_LINK) else {
+    let Ok(real_mires_link) = env::var(ENV_REAL_JSC_LINK) else {
         eprintln!("cargo-mires (link-wrapper): missing `{ENV_REAL_JSC_LINK}`");
         return ExitCode::from(2);
     };
@@ -574,7 +574,7 @@ pub fn run_link_wrapper() -> ExitCode {
     let crate_name = env::var(ENV_TEST_CRATE_NAME).ok();
     let forwarded = build_link_wrapper_args(&args, crate_name.as_deref());
 
-    let mut cmd = Command::new(&real_jsc_link);
+    let mut cmd = Command::new(&real_mires_link);
     cmd.args(&forwarded)
         .env_remove(ENV_LINK_WRAPPER)
         .env_remove(ENV_WRAPPER_ACTIVE)
@@ -583,7 +583,7 @@ pub fn run_link_wrapper() -> ExitCode {
     let status = match cmd.status() {
         Ok(status) => status,
         Err(err) => {
-            eprintln!("cargo-mires (link-wrapper): failed to execute `{real_jsc_link}`: {err}");
+            eprintln!("cargo-mires (link-wrapper): failed to execute `{real_mires_link}`: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -594,7 +594,7 @@ pub fn run_link_wrapper() -> ExitCode {
     }
 }
 
-/// Build the argument vector forwarded to the real `jsc-link` binary for test targets.
+/// Build the argument vector forwarded to the real `mires-link` binary for test targets.
 pub fn build_link_wrapper_args(args: &[String], test_crate_name: Option<&str>) -> Vec<String> {
     let mut forwarded = args.to_vec();
     if let Some(crate_name) = test_crate_name.filter(|name| !name.is_empty()) {
@@ -773,7 +773,7 @@ fn bridge_program_output(paths: &ProgramOutputPaths) -> Option<PathBuf> {
     None
 }
 
-/// Predict the exact output paths rustc/jsc-link writes and Cargo expects for a program crate.
+/// Predict the exact output paths rustc/mires-link writes and Cargo expects for a program crate.
 fn predict_program_output(args: &[String]) -> Option<ProgramOutputPaths> {
     let mut out_dir: Option<&str> = None;
     let mut crate_name: Option<&str> = None;
@@ -851,7 +851,7 @@ mod tests {
                 "js-dts=on".to_owned(),
                 "js-source-map=on".to_owned(),
             ],
-            jsc_link: PathBuf::from("/mires/target/release/jsc-link"),
+            mires_link: PathBuf::from("/mires/target/release/mires-link"),
         }
     }
 
@@ -1001,7 +1001,7 @@ mod tests {
         assert_eq!(
             link,
             LinkMode::Direct {
-                jsc_link: PathBuf::from("/mires/target/release/jsc-link")
+                mires_link: PathBuf::from("/mires/target/release/mires-link")
             }
         );
         assert_eq!(program_output, None);
@@ -1148,7 +1148,7 @@ mod tests {
         assert_eq!(
             link,
             LinkMode::TestWrapper {
-                real_jsc_link: PathBuf::from("/mires/target/release/jsc-link"),
+                real_mires_link: PathBuf::from("/mires/target/release/mires-link"),
                 crate_name: Some("shared".to_owned()),
             }
         );
@@ -1346,7 +1346,7 @@ mod tests {
         let parsed = WrapperConfig::from_env_json(&json).unwrap();
         assert_eq!(parsed, cfg);
 
-        // Check mode carries no backend/producer/jsc_link fields at all.
+        // Check mode carries no backend/producer/mires_link fields at all.
         let check_cfg = WrapperConfig {
             mode: WrapperMode::Check,
             target: TargetSpec::Builtin {
@@ -1363,7 +1363,7 @@ mod tests {
             check_cfg
         );
 
-        // Build mode rejects empty backend/jsc_link.
+        // Build mode rejects empty backend/mires_link.
         let invalid_build = WrapperConfig {
             mode: WrapperMode::Build {
                 codegen: CodegenConfig {
@@ -1374,7 +1374,7 @@ mod tests {
                     codegen_units: 1,
                     emit_args: Vec::new(),
                     link_args: Vec::new(),
-                    jsc_link: PathBuf::new(),
+                    mires_link: PathBuf::new(),
                 },
                 record_file: None,
             },

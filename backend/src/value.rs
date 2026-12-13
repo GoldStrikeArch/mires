@@ -5,7 +5,7 @@
 //!
 //! * `i8..=i32`, `u8..=u32`, `isize`/`usize`, `char`, `f32`/`f64` are JS numbers, `bool` is a JS
 //!   boolean, `&str` is a JS string.
-//! * `i64`/`u64`/`i128`/`u128` are JS **BigInt**s — see [`rcgjs_object::jir::types::IntRepr`].
+//! * `i64`/`u64`/`i128`/`u128` are JS **BigInt**s — see [`mires_object::jir::types::IntRepr`].
 //! * A struct is an object keyed by field name; a field whose name is a number (a tuple struct) is
 //!   keyed `_0`, `_1`, ... so the key stays a plain identifier.
 //! * Tuples, arrays and closure environments are JS arrays.
@@ -30,8 +30,8 @@
 //! the accessor objects (`{ get, set }`) earlier stages emitted, and with them the last of the
 //! contract's cells.
 
-use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::types::{FieldKey, IntWidth, WireEnumRepr};
+use mires_object::jir::interns::Interns;
+use mires_object::jir::types::{FieldKey, IntWidth, WireEnumRepr};
 use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants, FIRST_VARIANT};
 use rustc_middle::ty::{self, AdtDef, Ty, TyCtxt};
 

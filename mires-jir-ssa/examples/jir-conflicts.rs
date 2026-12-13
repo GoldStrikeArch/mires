@@ -25,11 +25,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use mires_jir_ssa::conflict::{self, BodyHashes, DiffCause};
-use rcgjs_object::jir::origin::OriginTable;
-use rcgjs_object::jir::semantic::Body;
-use rcgjs_object::jir::summary::{merge_headers, ItemSummary, NormalizedBody};
-use rcgjs_object::jir::Hash128;
-use rcgjs_object::object::{self, RawObject};
+use mires_object::jir::origin::OriginTable;
+use mires_object::jir::semantic::Body;
+use mires_object::jir::summary::{merge_headers, ItemSummary, NormalizedBody};
+use mires_object::jir::Hash128;
+use mires_object::object::{self, RawObject};
 
 fn main() {
     let mut limit = 20usize;

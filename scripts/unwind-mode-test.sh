@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The unwind build mode's own fixtures (examples/unwind-tests/), in the mode JSC_PANIC selects:
-# run it once unset (`unwind` default) and once with `JSC_PANIC=abort`. Each fixture compiles under
+# The unwind build mode's own fixtures (examples/unwind-tests/), in the mode MIRES_PANIC selects:
+# run it once unset (`unwind` default) and once with `MIRES_PANIC=abort`. Each fixture compiles under
 # js-profile=release-speed in optimizer modes off and on, in two settings (rustc's defaults, and
-# JSC_RUST_MIR_INLINE=on JSC_RUST_OPT_LEVEL=z), then runs normally and with the host throwing
+# MIRES_RUST_MIR_INLINE=on MIRES_RUST_OPT_LEVEL=z), then runs normally and with the host throwing
 # (scripts/unwind-mode-check.mjs): the guard must drop and the thrown value must leave unchanged.
 #
 #   290  a foreign import declared extern "C".
@@ -36,11 +36,11 @@
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-panic=${JSC_PANIC:-unwind}
+panic=${MIRES_PANIC:-unwind}
 case "$panic" in
 unwind | abort) ;;
 *)
-	echo "unwind-mode-test.sh: invalid JSC_PANIC: $panic (expected unwind or abort)" >&2
+	echo "unwind-mode-test.sh: invalid MIRES_PANIC: $panic (expected unwind or abort)" >&2
 	exit 2
 	;;
 esac
@@ -218,8 +218,8 @@ dependency() {
 
 mkdir -p "$root/build"
 work=$(mktemp -d "$root/build/unwind-mode.XXXXXX")
-jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
+"$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 cat >"$work/test-shim.mjs" <<'EOF'
 export * from './shim.mjs'
 export function host_note(v) { return globalThis.__test_host_note(v) }
@@ -229,14 +229,14 @@ echo "unwind mode tests ($panic): retained output at $work"
 failures=0
 for setting in defaults inline-z; do
 	if [ "$setting" = inline-z ]; then
-		export JSC_RUST_MIR_INLINE=on JSC_RUST_OPT_LEVEL=z
+		export MIRES_RUST_MIR_INLINE=on MIRES_RUST_OPT_LEVEL=z
 	else
-		unset JSC_RUST_MIR_INLINE JSC_RUST_OPT_LEVEL
+		unset MIRES_RUST_MIR_INLINE MIRES_RUST_OPT_LEVEL
 	fi
 	"$root/target/release/cargo-mires" sysroot \
 		--profile dev \
 		--panic "$panic" \
-		--panic-fmt "${JSC_PANIC_FMT:-full}" \
+		--panic-fmt "${MIRES_PANIC_FMT:-full}" \
 		--mires-root "$root" >"$work/sysroot-$setting.log" 2>&1
 	for mode in off on; do
 		# `UNWIND_MODE_LINK_ARGS` adds link-only options (e.g. `js-ecma-target=2018`) to every build.

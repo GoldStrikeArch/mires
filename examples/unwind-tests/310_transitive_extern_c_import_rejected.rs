@@ -2,7 +2,7 @@
 //!
 //! Neither `bridge` (no drops held) nor `bridge`'s call to `host_throw` (`"C"` ABI gives
 //! `UnwindAction::Unreachable`, not `UnwindTerminate(Abi)`) triggers a shallow `UnwindTerminate(Abi)`
-//! check on `bridge`. Under `-Cpanic=unwind` (`JSC_PANIC=unwind`), the transitive check walks
+//! check on `bridge`. Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`), the transitive check walks
 //! `bridge` -> `host_throw` and refuses `audit_entry`'s call to `bridge`, naming `extern "C-unwind"`.
 //! Under `-Cpanic=abort`, `js-cleanup=on` runs `Guard::drop` on the throw.
 

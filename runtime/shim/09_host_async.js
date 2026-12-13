@@ -256,7 +256,7 @@ globalThis.__rt.u8array_from_bytes = (s) => {
 // it. A detached view has length zero. No host code runs: anything that is not
 // a `Uint8Array` -- a Proxy, another typed array, a host value a declaration
 // mistyped -- is refused with the same `TypeError` a mismatched host read
-// raises (`rcgjs.host.badread`), so cleanup still runs on the way out.
+// raises (`mires.host.badread`), so cleanup still runs on the way out.
 globalThis.__rt.u8array_length = (view) => {
   const typed = globalThis.__rt._typed_array;
   if (Reflect.apply(typed.tag, view, []) !== "Uint8Array") {

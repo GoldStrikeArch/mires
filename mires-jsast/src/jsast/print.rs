@@ -4,9 +4,9 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
-use rcgjs_object::ident::write_js_string;
-use rcgjs_object::item::ItemKind;
-use rcgjs_object::opts::{EcmaTarget, Opts};
+use mires_object::ident::write_js_string;
+use mires_object::item::ItemKind;
+use mires_object::opts::{EcmaTarget, Opts};
 
 use super::ast::{
     ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Mapping,

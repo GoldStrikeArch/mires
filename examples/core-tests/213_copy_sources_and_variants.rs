@@ -13,7 +13,7 @@
 //!
 //! The nested, constant-slice, promoted, local-array and box cases are wrong on the base linker
 //! under `js-profile=release-balanced`, and all of them but `promoted` and `box by reference` with
-//! `JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on` too; the other cases are the neighbours that were
+//! `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on` too; the other cases are the neighbours that were
 //! already right and must stay so. The expectations come from this file run natively at `-O0` and
 //! `-O3`.
 

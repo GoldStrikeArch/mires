@@ -46,7 +46,7 @@
 //! From a local Mires checkout, build the compiler backend and `cargo-mires` once:
 //!
 //! ```sh
-//! scripts/build.sh                      # the codegen backend + jsc-link
+//! scripts/build.sh                      # the codegen backend + mires-link
 //! cargo build --release -p cargo-mires  # the pure-Rust CLI driver
 //! ```
 //!

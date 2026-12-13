@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# Curated React ecosystem bindgen smoke suite (zero-network by default).
+#
+# Generates `mires_react::extern_components!` bindings from real-world `.d.ts` patterns
+# (Lucide SVG icons, Radix UI primitives, MUI OverridableComponent/ExtendButtonBase,
+# TanStack Table generics/discriminated unions/overloads, and polymorphic `as` components),
+# then compiles a real Rust crate consuming every generated component inside `rsx!` under
+# BOTH `cargo +stable check` and `cargo-mires build --release`.
+#
+# Optional: pass `--live-npm <dir-containing-node_modules>` to also probe live installed
+# npm packages (`lucide-react`, `@radix-ui/react-dialog`, `@radix-ui/react-tabs`,
+# `@mui/material`, `@tanstack/react-table`).
+
+set -euo pipefail
+unset CARGO_INCREMENTAL
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd -- "$script_dir/.." && pwd)
+cargo_mires="$root/target/release/cargo-mires"
+live_npm_dir=""
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--live-npm)
+			shift
+			live_npm_dir="${1:?missing directory after --live-npm}"
+			shift
+			;;
+		*)
+			echo "usage: $0 [--live-npm <dir-with-node_modules>]" >&2
+			exit 2
+			;;
+	esac
+done
+
+if [ ! -x "$cargo_mires" ]; then
+	echo "react-ecosystem-smoke.sh: missing $cargo_mires (run bash scripts/build.sh --locked)" >&2
+	exit 1
+fi
+
+tmp=$(cd -- "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+
+dts_dir="$tmp/dts"
+crate_dir="$tmp/consumer"
+mkdir -p "$dts_dir" "$crate_dir/src"
+
+cat >"$dts_dir/lucide.d.ts" <<'EOF'
+import * as React from "react";
+export interface LucideProps extends Omit<React.SVGProps<SVGSVGElement>, "ref"> {
+  size?: string | number;
+  absoluteStrokeWidth?: boolean;
+}
+export declare const Check: React.ForwardRefExoticComponent<LucideProps & React.RefAttributes<SVGSVGElement>>;
+export declare const ArrowRight: React.ForwardRefExoticComponent<LucideProps & React.RefAttributes<SVGSVGElement>>;
+export declare const icons: { Check: typeof Check; ArrowRight: typeof ArrowRight };
+EOF
+
+cat >"$dts_dir/radix.d.ts" <<'EOF'
+import * as React from "react";
+declare const Primitive: {
+  button: React.ForwardRefExoticComponent<React.ComponentPropsWithoutRef<"button">>;
+  div: React.ForwardRefExoticComponent<React.ComponentPropsWithoutRef<"div">>;
+};
+declare const ActivationMode: {
+  readonly Automatic: "automatic";
+  readonly Manual: "manual";
+};
+export type ActivationMode = (typeof ActivationMode)[keyof typeof ActivationMode];
+export interface DialogProps {
+  open?: boolean | undefined;
+  onOpenChange?: { bivarianceHack(open: boolean): void }["bivarianceHack"] | undefined;
+  activationMode?: ActivationMode | undefined;
+  children?: React.ReactNode;
+}
+export declare const Dialog: React.FC<DialogProps>;
+export interface DialogTriggerProps extends React.ComponentPropsWithoutRef<typeof Primitive.button> {
+  asChild?: boolean;
+}
+export declare const DialogTrigger: React.ForwardRefExoticComponent<DialogTriggerProps & React.RefAttributes<HTMLButtonElement>>;
+EOF
+
+cat >"$dts_dir/mui.d.ts" <<'EOF'
+import * as React from "react";
+type DistributiveOmit<T, K extends keyof any> = T extends any ? Omit<T, K> : never;
+type Overwrite<T, U> = DistributiveOmit<T, keyof U> & U;
+type GenerateStringUnion<T> = Extract<{ [Key in keyof T]: true extends T[Key] ? Key : never }[keyof T], string>;
+type OverridableStringUnion<T extends string, U = {}> = GenerateStringUnion<Overwrite<Record<T, true>, U>>;
+export interface OverridableTypeMap { props: {}; defaultComponent: React.ElementType; }
+export interface CommonProps { className?: string; style?: React.CSSProperties; }
+export type BaseProps<M extends OverridableTypeMap> = M["props"] & CommonProps;
+export type OverrideProps<M extends OverridableTypeMap, C extends React.ElementType> =
+  BaseProps<M> & DistributiveOmit<React.ComponentPropsWithRef<C>, keyof BaseProps<M>>;
+export type DefaultComponentProps<M extends OverridableTypeMap> =
+  BaseProps<M> & DistributiveOmit<React.ComponentPropsWithRef<M["defaultComponent"]>, keyof BaseProps<M>>;
+export interface OverridableComponent<M extends OverridableTypeMap> {
+  <C extends React.ElementType>(props: { component: C } & OverrideProps<M, C>): React.JSX.Element | null;
+  (props: DefaultComponentProps<M>): React.JSX.Element | null;
+}
+export interface ButtonOwnProps {
+  children?: React.ReactNode;
+  disabled?: boolean;
+  variant?: OverridableStringUnion<"text" | "outlined" | "contained", {}>;
+  size?: OverridableStringUnion<"small" | "medium" | "large", {}>;
+}
+export interface ButtonTypeMap<P = {}, D extends React.ElementType = "button"> {
+  props: P & ButtonOwnProps;
+  defaultComponent: D;
+}
+export type ExtendButtonBase<M extends OverridableTypeMap> =
+  ((props: { href: string } & OverrideProps<M, "a">) => React.JSX.Element) & OverridableComponent<M>;
+export declare const MuiButton: ExtendButtonBase<ButtonTypeMap>;
+EOF
+
+cat >"$dts_dir/tanstack.d.ts" <<'EOF'
+import * as React from "react";
+export type FlexRenderProps<TData, TValue = unknown> =
+  | { cell: TValue; header?: never; footer?: never }
+  | { header: TData; cell?: never; footer?: never }
+  | { footer: TData; cell?: never; header?: never };
+export declare function FlexRender<TData, TValue = unknown>(
+  props: FlexRenderProps<TData, TValue>
+): string | number | boolean | Iterable<React.ReactNode> | JSX.Element | null | undefined;
+export declare function Subscribe<TSource>(props: {
+  source: TSource;
+  selector?: undefined;
+  children: React.ReactNode;
+}): ReturnType<React.FunctionComponent>;
+export declare function Subscribe<TSource, TSelected>(props: {
+  source: TSource;
+  selector: (state: TSource) => TSelected;
+  children: React.ReactNode;
+}): ReturnType<React.FunctionComponent>;
+EOF
+
+"$cargo_mires" bindgen "$dts_dir/lucide.d.ts" --module "lucide-react" --react --include Check,ArrowRight -o "$crate_dir/src/lucide.rs"
+"$cargo_mires" bindgen "$dts_dir/radix.d.ts" --module "@radix-ui/react-dialog" --react -o "$crate_dir/src/radix.rs"
+"$cargo_mires" bindgen "$dts_dir/mui.d.ts" --module "@mui/material" --react -o "$crate_dir/src/mui.rs"
+"$cargo_mires" bindgen "$dts_dir/tanstack.d.ts" --module "@tanstack/react-table" --react -o "$crate_dir/src/tanstack.rs"
+
+cat >"$crate_dir/Cargo.toml" <<EOF
+[workspace]
+
+[package]
+name = "react-ecosystem-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+mires-web = { path = "$root/ecosystem/mires-web" }
+EOF
+cp "$root/Cargo.lock" "$crate_dir/Cargo.lock"
+
+cat >"$crate_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+
+pub mod lucide;
+pub mod mui;
+pub mod radix;
+pub mod tanstack;
+
+use mires::prelude::*;
+use mires_react::prelude::*;
+
+use crate::lucide::{ArrowRight, Check};
+use crate::mui::MuiButton;
+use crate::radix::{ActivationMode, Dialog, DialogTrigger};
+use crate::tanstack::{FlexRender, Subscribe};
+
+#[component(export)]
+pub fn EcosystemShowcase(source: JsValue, cell: JsValue) -> Element {
+    let (open, set_open) = use_state(|| false);
+    let btn_style = Style::new().set("gap", "8px");
+
+    rsx! {
+        <Dialog
+            open={open.get()}
+            activation_mode={ActivationMode::Automatic.as_str()}
+            on_open_change={Callback::new(move |next: bool| set_open.set(next))}
+        >
+            <DialogTrigger disabled={false} on_click={move |_| set_open.set(true)}>
+                <Check color="green" stroke_width={2.0} />
+                "Open Dialog"
+            </DialogTrigger>
+            <MuiButton variant="contained" size="medium" style={btn_style} on_click={move |_| set_open.set(false)}>
+                "Confirm"
+                <ArrowRight color="white" />
+            </MuiButton>
+            <FlexRender cell={cell} />
+            <Subscribe source={source}>
+                <span>"Subscribed"</span>
+            </Subscribe>
+        </Dialog>
+    }
+}
+EOF
+
+echo "==> Running cargo +stable check on generated ecosystem bindings + rsx! consumer"
+cargo +stable check --manifest-path "$crate_dir/Cargo.toml" --target-dir "$tmp/target"
+
+echo "==> Building ecosystem consumer with cargo-mires --release --npm"
+"$cargo_mires" build --manifest-path "$crate_dir/Cargo.toml" --release --npm --out-dir "$tmp/out" --target-dir "$tmp/target" --mires-root "$root"
+
+# shellcheck disable=SC2016
+node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import fs from "node:fs";
+  const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  for (const dep of ["react", "lucide-react", "@radix-ui/react-dialog", "@mui/material", "@tanstack/react-table"]) {
+    assert.ok(pkg.peerDependencies?.[dep], `expected peerDependency "${dep}" in ${JSON.stringify(pkg.peerDependencies)}`);
+  }
+  console.log("ECOSYSTEM_PEER_DEPS_OK:", Object.keys(pkg.peerDependencies).sort().join(", "));
+' "$tmp/out/package.json"
+
+echo "==> Verifying examples/react-npm-interop showcase (native tests, Mires build, TSX types, .rs stack trace)"
+showcase_dir="$tmp/react-npm-interop"
+cp -R "$root/examples/react-npm-interop" "$showcase_dir"
+rm -rf "$showcase_dir/Cargo.lock" "$showcase_dir/target" "$showcase_dir/dist" "$showcase_dir/node_modules"
+cp "$root/Cargo.lock" "$showcase_dir/Cargo.lock"
+SHOWCASE_TOML="$showcase_dir/Cargo.toml" REPO_ROOT="$root" node --input-type=module <<'EOF'
+import fs from "node:fs";
+const p = process.env.SHOWCASE_TOML;
+const root = process.env.REPO_ROOT;
+fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll('path = "../../', `path = "${root}/`));
+EOF
+
+cargo +stable test --manifest-path "$showcase_dir/Cargo.toml" --target-dir "$tmp/target"
+"$cargo_mires" build \
+	--manifest-path "$showcase_dir/Cargo.toml" \
+	--profile dev \
+	--npm \
+	--source-map \
+	--dts \
+	--out-dir "$tmp/showcase-out" \
+	--target-dir "$tmp/target" \
+	--mires-root "$root"
+
+SHOWCASE_DIR="$showcase_dir" SHOWCASE_OUT="$tmp/showcase-out" MIRES_ROOT="$root" \
+	node --enable-source-maps --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const outDir = process.env.SHOWCASE_OUT;
+const pkg = JSON.parse(fs.readFileSync(path.join(outDir, "package.json"), "utf8"));
+for (const dep of ["react", "lucide-react", "@radix-ui/react-dialog"]) {
+  assert.ok(
+    pkg.peerDependencies?.[dep],
+    `expected showcase peerDependency "${dep}", got ${JSON.stringify(pkg.peerDependencies)}`
+  );
+}
+
+// Verify auto-generated `src/mires-env.d.ts` via `unplugin-mires/core`
+const { renderVirtualDtsShim } = await import(
+  pathToFileURL(path.join(process.env.MIRES_ROOT, "packages", "unplugin-mires", "core.mjs")).href
+);
+const shimPath = path.join(process.env.SHOWCASE_DIR, "src", "mires-env.d.ts");
+const shim = renderVirtualDtsShim({
+  shimPath,
+  entryDts: path.join(outDir, "react_npm_interop.d.mts"),
+});
+assert.ok(shim && shim.includes("ReleaseNoteModal") && shim.includes("ReleaseNote"));
+fs.writeFileSync(shimPath, shim, "utf8");
+
+// Verify Node `--enable-source-maps` maps a Rust panic stack trace back to `src/lib.rs`
+// running the UNMODIFIED `react_npm_interop.mjs` + `.mjs.map` against stub ESM packages!
+const stubMod = (exports) =>
+  exports.map((e) => `export const ${e} = () => null;`).join("\n") + "\n";
+const nm = path.join(outDir, "node_modules");
+fs.mkdirSync(path.join(nm, "react"), { recursive: true });
+fs.writeFileSync(
+  path.join(nm, "react", "package.json"),
+  JSON.stringify({
+    name: "react",
+    type: "module",
+    exports: {
+      ".": "./index.mjs",
+      "./jsx-runtime": "./jsx-runtime.mjs",
+      "./compiler-runtime": "./compiler-runtime.mjs",
+    },
+  })
+);
+fs.writeFileSync(path.join(nm, "react", "index.mjs"), stubMod(["useState", "useMemo", "useRef", "useEffect", "useCallback", "useId"]));
+fs.writeFileSync(path.join(nm, "react", "jsx-runtime.mjs"), stubMod(["jsx", "jsxs", "Fragment"]));
+fs.writeFileSync(path.join(nm, "react", "compiler-runtime.mjs"), "export const c = (n) => new Array(n);\n");
+fs.mkdirSync(path.join(nm, "lucide-react"), { recursive: true });
+fs.writeFileSync(path.join(nm, "lucide-react", "package.json"), JSON.stringify({ name: "lucide-react", type: "module", main: "index.mjs" }));
+fs.writeFileSync(path.join(nm, "lucide-react", "index.mjs"), stubMod(["Check", "Plus", "Sparkles", "X"]));
+fs.mkdirSync(path.join(nm, "@radix-ui", "react-dialog"), { recursive: true });
+fs.writeFileSync(path.join(nm, "@radix-ui", "react-dialog", "package.json"), JSON.stringify({ name: "@radix-ui/react-dialog", type: "module", main: "index.mjs" }));
+fs.writeFileSync(
+  path.join(nm, "@radix-ui", "react-dialog", "index.mjs"),
+  stubMod(["Root", "Trigger", "Portal", "Overlay", "Content", "Title", "Description", "Close"])
+);
+
+const mod = await import(pathToFileURL(path.join(outDir, "react_npm_interop.mjs")).href);
+assert.equal(typeof mod.ReleaseNoteModal, "function");
+assert.equal(mod.assertValidTag(" v0.2.0 "), "v0.2.0");
+let caughtStack = "";
+try {
+  mod.assertValidTag("   ");
+} catch (err) {
+  caughtStack = err instanceof Error ? (err.stack ?? "") : String(err);
+}
+assert.match(caughtStack, /lib\.rs:\d+/, `expected .rs stack frame, got:\n${caughtStack}`);
+console.log("SHOWCASE_RUNTIME_AND_SOURCEMAP_OK");
+EOF
+
+if [ -x "$root/node_modules/.bin/tsc" ]; then
+	mkdir -p \
+		"$showcase_dir/node_modules/@types/react" \
+		"$showcase_dir/node_modules/@types/react-dom" \
+		"$showcase_dir/node_modules/vite"
+	cat >"$showcase_dir/node_modules/@types/react/package.json" <<'EOF'
+{"name":"@types/react","version":"19.0.0","types":"index.d.ts","exports":{".":{"types":"./index.d.ts"},"./jsx-runtime":{"types":"./jsx-runtime.d.ts"}}}
+EOF
+	cat >"$showcase_dir/node_modules/@types/react/index.d.ts" <<'EOF'
+export type ReactNode = ReactElement<any> | string | number | bigint | boolean | Iterable<ReactNode> | null | undefined;
+export interface ReactElement<P = any, T = any> { type: T; props: P; key: string | null; }
+export type Dispatch<A> = (value: A) => void;
+export type SetStateAction<S> = S | ((prevState: S) => S);
+export declare function useState<S>(initialState: S | (() => S)): [S, Dispatch<SetStateAction<S>>];
+export declare const StrictMode: (props: { children?: ReactNode }) => ReactElement;
+export namespace JSX {
+  export interface Element extends ReactElement<any> {}
+  export interface ElementChildrenAttribute { children: {}; }
+  export interface IntrinsicAttributes { key?: string | number | null; }
+  export interface IntrinsicElements { [elemName: string]: any; }
+}
+EOF
+	cat >"$showcase_dir/node_modules/@types/react/jsx-runtime.d.ts" <<'EOF'
+import type { JSX, ReactElement } from "./index.js";
+export { JSX };
+export declare const Fragment: unique symbol;
+export declare function jsx(type: any, props: any, key?: any): ReactElement;
+export declare function jsxs(type: any, props: any, key?: any): ReactElement;
+EOF
+	cat >"$showcase_dir/node_modules/@types/react-dom/package.json" <<'EOF'
+{"name":"@types/react-dom","version":"19.0.0","types":"client.d.ts","exports":{".":{"types":"./client.d.ts"},"./client":{"types":"./client.d.ts"}}}
+EOF
+	cat >"$showcase_dir/node_modules/@types/react-dom/client.d.ts" <<'EOF'
+import type { ReactNode } from "react";
+export interface Root { render(children: ReactNode): void; unmount(): void; }
+export declare function createRoot(container: Element | DocumentFragment): Root;
+EOF
+	cat >"$showcase_dir/node_modules/vite/package.json" <<'EOF'
+{"name":"vite","version":"6.0.0","types":"client.d.ts","exports":{"./client":{"types":"./client.d.ts"}}}
+EOF
+	: >"$showcase_dir/node_modules/vite/client.d.ts"
+	"$root/node_modules/.bin/tsc" -p "$showcase_dir/tsconfig.json"
+	echo "SHOWCASE_STRICT_TSX_OK"
+fi
+
+if [ -n "$live_npm_dir" ]; then
+	echo "==> Running optional --live-npm checks in $live_npm_dir"
+	live_dir="$tmp/live-check"
+	mkdir -p "$live_dir/src"
+	(
+		cd "$live_npm_dir"
+		"$cargo_mires" bindgen lucide-react --react --include Check,ArrowRight,Search -o "$live_dir/src/lucide.rs"
+		"$cargo_mires" bindgen @radix-ui/react-dialog --react -o "$live_dir/src/radix_dialog.rs"
+		"$cargo_mires" bindgen @radix-ui/react-tabs --react -o "$live_dir/src/radix_tabs.rs"
+		"$cargo_mires" bindgen @mui/material --react --include Button,Chip,Dialog -o "$live_dir/src/mui.rs"
+		"$cargo_mires" bindgen @tanstack/react-table --react -o "$live_dir/src/tanstack.rs"
+	)
+	cat >"$live_dir/Cargo.toml" <<EOF
+[workspace]
+
+[package]
+name = "live-npm-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+mires-web = { path = "$root/ecosystem/mires-web" }
+EOF
+	cp "$root/Cargo.lock" "$live_dir/Cargo.lock"
+	cat >"$live_dir/src/lib.rs" <<'EOF'
+pub mod lucide;
+pub mod mui;
+pub mod radix_dialog;
+pub mod radix_tabs;
+pub mod tanstack;
+EOF
+	cargo +stable check --manifest-path "$live_dir/Cargo.toml" --target-dir "$tmp/target"
+	echo "LIVE_NPM_CHECK_OK"
+fi
+
+echo "=== REACT ECOSYSTEM BINDGEN SMOKE SUITE PASSED ==="

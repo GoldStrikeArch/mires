@@ -1,6 +1,6 @@
 //! `rustc_codegen_mires` — an out-of-tree rustc codegen backend that encodes monomorphized MIR
-//! into JIR-S binary objects (`rcgjs-object`) for whole-program linking and JavaScript emission
-//! by `jsc-link`.
+//! into JIR-S binary objects (`mires-object`) for whole-program linking and JavaScript emission
+//! by `mires-link`.
 //!
 //! Plug-in mechanics are modeled on `rustc_codegen_cranelift`: the crate is a `dylib` exposing
 //! `__rustc_codegen_backend`, and `codegen_crate` delegates to
@@ -76,7 +76,7 @@ static DEFAULT_EXTERN_CODEGEN_FN_ATTRS: OnceLock<
 
 /// Whether `def_id` is a standard library `HashMap` / `HashSet` / `BTreeMap` (or `btree_map`
 /// iterator) method whose rustc MIR inlining is suppressed via `codegen_fn_attrs`
-/// (`InlineAttr::Never`) so `jsc-link`'s native collection planner sees intact method call
+/// (`InlineAttr::Never`) so `mires-link`'s native collection planner sees intact method call
 /// boundaries.
 pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let crate_sym = tcx.crate_name(def_id.krate);

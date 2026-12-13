@@ -428,7 +428,7 @@ fn validate_signature(item_fn: &ItemFn) -> syn::Result<()> {
     if let Some(kw) = &sig.asyncness {
         return Err(syn::Error::new(
             kw.span(),
-            "`#[component]` does not support `async fn`; React components must be synchronous functions",
+            "`#[component]` does not support `async fn`; React components must be synchronous functions (use `use_promise` / `Suspense` or `use_effect` for async data)",
         ));
     }
     if let Some(kw) = &sig.constness {
@@ -458,7 +458,7 @@ fn validate_signature(item_fn: &ItemFn) -> syn::Result<()> {
     if !sig.generics.params.is_empty() {
         return Err(syn::Error::new(
             sig.generics.span(),
-            "`#[component]` does not support generic parameters",
+            "`#[component]` does not support generic parameters; wrap generic logic inside a concrete component function",
         ));
     }
     Ok(())

@@ -11,7 +11,7 @@
 //! - [`window`](mod@window) — `Window`, `Location`, viewport & scroll helpers
 //! - [`console`] — `log`, `info`, `warn`, `error`, `debug`
 //!
-//! Because every binding is an independent `js_bindings!` marker function, `jsc-link`
+//! Because every binding is an independent `js_bindings!` marker function, `mires-link`
 //! dead-code-eliminates every API your app does not call: depending on `mires-web` adds **zero**
 //! bytes to your JS bundle for unused modules.
 

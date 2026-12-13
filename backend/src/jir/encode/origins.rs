@@ -9,13 +9,13 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::Span;
 
-use rcgjs_object::ident::Loc;
-use rcgjs_object::index_vec::IndexVec as ObjIndexVec;
-use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::{
+use mires_object::ident::Loc;
+use mires_object::index_vec::IndexVec as ObjIndexVec;
+use mires_object::jir::interns::StrId;
+use mires_object::jir::origin::{
     Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
 };
-use rcgjs_object::jir::semantic::{BlockId, LocalId};
+use mires_object::jir::semantic::{BlockId, LocalId};
 
 use crate::jir::types::TypeCx;
 

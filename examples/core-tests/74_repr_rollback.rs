@@ -1,4 +1,4 @@
-//! The transactional commit's rollback (Phase 4, D4): under `RCGJS_REPR_FAULT=verify` every
+//! The transactional commit's rollback (Phase 4, D4): under `MIRES_REPR_FAULT=verify` every
 //! region's commit-time verification fails, the regions decline atomically
 //! (`version.carrier-commit-rollback` in the sidecar's `repr` block), the originals are kept,
 //! and the printed program is byte for byte the one a build without the

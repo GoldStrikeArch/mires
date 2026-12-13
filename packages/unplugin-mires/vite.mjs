@@ -1,0 +1,337 @@
+import path from "node:path";
+
+import {
+  createMiresBuildSession,
+  renderVirtualDtsShim,
+  runCargoMiresBuild,
+  stripQuery,
+} from "./core.mjs";
+import {
+  buildReactRefreshPreambleScript,
+  extractMiresComponentFactories,
+  extractReactComponentExports,
+  normalizeReactRefreshOption,
+  normalizeRefreshRuntimeId,
+  REACT_JSX_RUNTIMES,
+  wrapWithReactRefresh,
+} from "./react-refresh.mjs";
+
+const DEFAULT_DEBOUNCE_MS = 100;
+
+export {
+  extractMiresComponentFactories,
+  extractReactComponentExports,
+  renderVirtualDtsShim,
+  runCargoMiresBuild,
+  wrapWithReactRefresh,
+};
+
+/**
+ * Vite plugin that compiles a Rust crate via `cargo mires build --message-format=json`,
+ * resolves `virtual:mires` and `virtual:mires/<chunk>` to emitted ESM artifacts, auto-generates
+ * `mires-env.d.ts`, composes Rust source maps, leaves external npm imports to Vite, and supports
+ * React Fast Refresh HMR and live rebuilds in dev mode.
+ */
+export function miresPlugin(options = {}) {
+  const session = createMiresBuildSession(options, {
+    label: "vite-plugin-mires",
+    defaultProfile: "dev",
+  });
+  const reactRefreshMode = normalizeReactRefreshOption(options.reactRefresh, "vite-plugin-mires");
+  const refreshRuntimeId = normalizeRefreshRuntimeId(options.refreshRuntimeId, "vite-plugin-mires");
+  const debounceMs =
+    typeof options.debounceMs === "number" && options.debounceMs >= 0
+      ? options.debounceMs
+      : DEFAULT_DEBOUNCE_MS;
+
+  let isServe = false;
+  let commandResolved = false;
+  let addedToWatcher = new Set();
+  let devServer = null;
+  let debounceTimer = null;
+  let rebuildPending = false;
+  let activeRebuild = false;
+
+  function isReactRefreshActive() {
+    if (!isServe || reactRefreshMode === false) {
+      return false;
+    }
+    if (reactRefreshMode === true) {
+      return true;
+    }
+    for (const specifier of session.getExternalImports()) {
+      if (REACT_JSX_RUNTIMES.has(specifier)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function syncServerWatcher() {
+    if (!devServer || !devServer.watcher || typeof devServer.watcher.add !== "function") {
+      return;
+    }
+    const toAdd = [];
+    for (const dep of session.getWatchedExactPaths()) {
+      if (!addedToWatcher.has(dep)) {
+        addedToWatcher.add(dep);
+        toAdd.push(dep);
+      }
+    }
+    if (toAdd.length > 0) {
+      devServer.watcher.add(toAdd);
+    }
+  }
+
+  async function executeBuild() {
+    const res = await session.build();
+    syncServerWatcher();
+    return res;
+  }
+
+  function clearDebounceTimer() {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+
+  function invalidateViteModules(server, ids) {
+    const graph = server.moduleGraph;
+    const invalidated = new Set();
+    if (!graph) {
+      return invalidated;
+    }
+    const invalidateNode = (mod) => {
+      if (!mod || invalidated.has(mod)) {
+        return;
+      }
+      invalidated.add(mod);
+      if (typeof graph.invalidateModule === "function") {
+        graph.invalidateModule(mod);
+      }
+    };
+
+    for (const id of ids) {
+      if (typeof graph.getModuleById === "function") {
+        invalidateNode(graph.getModuleById(id));
+      }
+      if (typeof graph.getModulesByFile === "function") {
+        const byFile = graph.getModulesByFile(id);
+        if (byFile) {
+          for (const mod of byFile) {
+            invalidateNode(mod);
+          }
+        }
+      }
+    }
+
+    return invalidated;
+  }
+
+  function isRefreshEligibleModuleNode(mod) {
+    if (!mod || typeof mod !== "object") {
+      return false;
+    }
+    const candidates = [];
+    if (typeof mod.file === "string" && mod.file.length > 0) {
+      candidates.push(path.resolve(stripQuery(mod.file)));
+    }
+    if (
+      typeof mod.id === "string" &&
+      mod.id.length > 0 &&
+      mod.id !== session.virtualId &&
+      !mod.id.startsWith(session.virtualChunkPrefix)
+    ) {
+      candidates.push(path.resolve(stripQuery(mod.id)));
+    }
+    const emitted = session.getEmittedFiles();
+    for (const candidate of candidates) {
+      const entry = emitted.get(candidate);
+      if (entry && entry.refreshEligible === true) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function collectHmrUpdates(invalidatedNodes, timestamp) {
+    const updates = [];
+    const seenPaths = new Set();
+    for (const mod of invalidatedNodes) {
+      if (!isRefreshEligibleModuleNode(mod)) {
+        continue;
+      }
+      const updatePath = typeof mod.url === "string" && mod.url.length > 0 ? mod.url : mod.id;
+      if (typeof updatePath !== "string" || updatePath.length === 0 || seenPaths.has(updatePath)) {
+        continue;
+      }
+      seenPaths.add(updatePath);
+      updates.push({
+        type: "js-update",
+        timestamp,
+        path: updatePath,
+        acceptedPath: updatePath,
+      });
+    }
+    return updates;
+  }
+
+  async function triggerDevRebuild() {
+    if (!devServer) {
+      return;
+    }
+    if (activeRebuild) {
+      rebuildPending = true;
+      return;
+    }
+
+    activeRebuild = true;
+    try {
+      do {
+        rebuildPending = false;
+        try {
+          const { prevEmitted } = await executeBuild();
+          const idsToInvalidate = new Set([
+            session.virtualId,
+            ...prevEmitted,
+            ...session.getEmittedFiles().keys(),
+          ]);
+          for (const chunkName of session.getChunksByName().keys()) {
+            idsToInvalidate.add(`${session.virtualChunkPrefix}${chunkName}`);
+          }
+          const invalidatedNodes = invalidateViteModules(devServer, idsToInvalidate);
+          if (devServer.ws && typeof devServer.ws.send === "function") {
+            const hmrUpdates = isReactRefreshActive()
+              ? collectHmrUpdates(invalidatedNodes, Date.now())
+              : [];
+            if (hmrUpdates.length > 0) {
+              devServer.ws.send({
+                type: "update",
+                updates: hmrUpdates,
+              });
+            } else {
+              devServer.ws.send({ type: "full-reload", path: "*" });
+            }
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const stack = err instanceof Error && err.stack ? err.stack : "";
+          if (devServer.config?.logger?.error) {
+            devServer.config.logger.error(`[vite-plugin-mires] ${message}`);
+          } else {
+            console.error(`[vite-plugin-mires] ${message}`);
+          }
+          if (devServer.ws && typeof devServer.ws.send === "function") {
+            devServer.ws.send({
+              type: "error",
+              err: { message, stack },
+            });
+          }
+        }
+      } while (rebuildPending && devServer);
+    } finally {
+      activeRebuild = false;
+    }
+  }
+
+  function scheduleDevRebuild(changedPath) {
+    if (!session.isTrackedRustInput(changedPath)) {
+      return;
+    }
+    clearDebounceTimer();
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void triggerDevRebuild();
+    }, debounceMs);
+  }
+
+  return {
+    name: "vite-plugin-mires",
+
+    configResolved(config) {
+      commandResolved = true;
+      isServe = config.command === "serve";
+      if (typeof config.root === "string" && config.root.trim().length > 0) {
+        session.setProjectRoot(config.root);
+      }
+      session.setProfile(config.command === "build" ? "release-speed" : "dev");
+    },
+
+    transformIndexHtml(html) {
+      if (!isReactRefreshActive()) {
+        return html;
+      }
+      if (typeof html !== "string" || html.includes("$RefreshReg$")) {
+        return html;
+      }
+      const scriptTag = buildReactRefreshPreambleScript(refreshRuntimeId);
+      const headOpenMatch = /<head\b[^>]*>/i.exec(html);
+      if (headOpenMatch) {
+        const insertPos = headOpenMatch.index + headOpenMatch[0].length;
+        return `${html.slice(0, insertPos)}\n${scriptTag}${html.slice(insertPos)}`;
+      }
+      const headCloseMatch = /<\/head>/i.exec(html);
+      if (headCloseMatch) {
+        const insertPos = headCloseMatch.index;
+        return `${html.slice(0, insertPos)}${scriptTag}\n${html.slice(insertPos)}`;
+      }
+      return `${scriptTag}\n${html}`;
+    },
+
+    async buildStart() {
+      const { report: built } = await executeBuild();
+      if (typeof this?.addWatchFile === "function") {
+        for (const dep of built.dep_files) {
+          this.addWatchFile(dep);
+        }
+      }
+    },
+
+    async resolveId(source, importer) {
+      return session.resolveId(source, importer);
+    },
+
+    async load(id) {
+      const loaded = await session.loadModule(id);
+      if (!loaded) {
+        return null;
+      }
+
+      let code = loaded.code;
+      if (isReactRefreshActive() && loaded.entry.refreshEligible === true) {
+        code = wrapWithReactRefresh(code, loaded.entry.path, { refreshRuntimeId });
+      }
+      return { code, map: loaded.map };
+    },
+
+    configureServer(server) {
+      if (!commandResolved) {
+        isServe = true;
+      }
+      devServer = server;
+      addedToWatcher = new Set();
+      syncServerWatcher();
+
+      if (server.watcher && typeof server.watcher.on === "function") {
+        server.watcher.on("change", scheduleDevRebuild);
+        server.watcher.on("add", scheduleDevRebuild);
+        server.watcher.on("unlink", scheduleDevRebuild);
+      }
+
+      if (server.httpServer && typeof server.httpServer.once === "function") {
+        server.httpServer.once("close", () => {
+          clearDebounceTimer();
+          devServer = null;
+        });
+      }
+    },
+
+    closeBundle() {
+      clearDebounceTimer();
+    },
+  };
+}
+
+export const miresVitePlugin = miresPlugin;
+export default miresPlugin;

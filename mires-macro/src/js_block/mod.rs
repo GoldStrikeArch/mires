@@ -361,36 +361,36 @@ mod tests {
         assert_eq!(source("typeof x"), "typeof x");
         assert_eq!(
             section("document.getElementById(id)"),
-            "rcgjs.js.1.0.document.getElementById(id)"
+            "mires.js.1.0.document.getElementById(id)"
         );
         assert_eq!(
             section("console.log(Math.PI)"),
-            "rcgjs.js.1.0.console.log(Math.PI)"
+            "mires.js.1.0.console.log(Math.PI)"
         );
-        assert_eq!(section(r#"$(".x")"#), r#"rcgjs.js.1.0.$(".x")"#);
+        assert_eq!(section(r#"$(".x")"#), r#"mires.js.1.0.$(".x")"#);
     }
 
     #[test]
     fn explicit_holes_support_arbitrary_expressions_and_preserve_spacing() {
-        assert_eq!(section("a + #{b}"), "rcgjs.js.1.1.a+_$js0");
-        assert_eq!(section("a+#{b}"), "rcgjs.js.1.1.a+_$js0");
-        assert_eq!(section("#{a} * #{b}"), "rcgjs.js.1.2._$js0*_$js1");
-        assert_eq!(section("#{a} + #{a}"), "rcgjs.js.1.2._$js0+_$js1");
-        assert_eq!(section("#{a} - -#{b}"), "rcgjs.js.1.2._$js0- -_$js1");
-        assert_eq!(section("typeof #{x}"), "rcgjs.js.1.1.typeof _$js0");
+        assert_eq!(section("a + #{b}"), "mires.js.1.1.a+_$js0");
+        assert_eq!(section("a+#{b}"), "mires.js.1.1.a+_$js0");
+        assert_eq!(section("#{a} * #{b}"), "mires.js.1.2._$js0*_$js1");
+        assert_eq!(section("#{a} + #{a}"), "mires.js.1.2._$js0+_$js1");
+        assert_eq!(section("#{a} - -#{b}"), "mires.js.1.2._$js0- -_$js1");
+        assert_eq!(section("typeof #{x}"), "mires.js.1.1.typeof _$js0");
         assert_eq!(
             section("(() => { return #{x}; })()"),
-            "rcgjs.js.1.1.(()=>{return _$js0;})()"
+            "mires.js.1.1.(()=>{return _$js0;})()"
         );
         assert_eq!(
             section("#{x} instanceof Error"),
-            "rcgjs.js.1.1._$js0 instanceof Error"
+            "mires.js.1.1._$js0 instanceof Error"
         );
         assert_eq!(
             section(
                 r#"fetch(#{url}, { method: "POST", headers: { "content-type": #{kind} }, body: #{body} })"#
             ),
-            r#"rcgjs.js.1.3.fetch(_$js0,{method:"POST",headers:{"content-type":_$js1},body:_$js2})"#,
+            r#"mires.js.1.3.fetch(_$js0,{method:"POST",headers:{"content-type":_$js1},body:_$js2})"#,
         );
         let js = Js::parse(tokens(
             "{ onClick: #{cb}, class: #{class}, count: #{a + b} }",
@@ -398,7 +398,7 @@ mod tests {
         .expect("it parses");
         assert_eq!(
             js.section(),
-            "rcgjs.js.1.3.{onClick:_$js0,class:_$js1,count:_$js2}"
+            "mires.js.1.3.{onClick:_$js0,class:_$js1,count:_$js2}"
         );
         assert_eq!(js.captures.len(), 3);
     }
@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(source("obj.#priv"), "obj.#priv");
         assert_eq!(
             section("obj.#priv + #{delta}"),
-            "rcgjs.js.1.1.obj.#priv+_$js0"
+            "mires.js.1.1.obj.#priv+_$js0"
         );
     }
 
@@ -416,24 +416,24 @@ mod tests {
     fn raw_string_verbatim_form_supports_templates_comments_and_explicit_holes() {
         assert_eq!(
             section(r##"r#"`${#{a}} of ${#{b}}`"# "##),
-            "rcgjs.js.1.2.`${_$js0} of ${_$js1}`"
+            "mires.js.1.2.`${_$js0} of ${_$js1}`"
         );
         assert_eq!(
             section(r##"r#"`${#{a + 1}} of ${#{format!("{b}")}}`"#"##),
-            "rcgjs.js.1.2.`${_$js0} of ${_$js1}`"
+            "mires.js.1.2.`${_$js0} of ${_$js1}`"
         );
         assert_eq!(source(r#""a + b""#), "\"a + b\"");
-        assert_eq!(section(r#""a + b""#), "rcgjs.js.1.0.\"a + b\"");
+        assert_eq!(section(r#""a + b""#), "mires.js.1.0.\"a + b\"");
         assert_eq!(
             section(r###"r##""#{not_a_hole}" + #{real}"##"###),
-            r##"rcgjs.js.1.1."#{not_a_hole}" + _$js0"##
+            r##"mires.js.1.1."#{not_a_hole}" + _$js0"##
         );
         assert_eq!(
             section(
                 r##"r#"#{a} // #{ignored}
 + #{b}"#"##
             ),
-            "rcgjs.js.1.2._$js0 // #{ignored}\\n+ _$js1"
+            "mires.js.1.2._$js0 // #{ignored}\\n+ _$js1"
         );
     }
 

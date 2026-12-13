@@ -6,7 +6,7 @@
 // the `extern "C"` symbol names declared by examples/mini_core.rs.
 //
 // This file is also the single source of the ES module form emitted by
-// `jsc-runtime::runtime_emit` (`jsc-link --emit-runtime --module`). Keep
+// `mires-runtime::runtime_emit` (`mires-link --emit-runtime --module`). Keep
 // installing members on `globalThis.__rt`; do not add an `export` to this file,
 // which would stop the classic-script VM tests from loading it directly.
 
@@ -184,7 +184,7 @@ globalThis.__rt.overwrite = (target, value) => {
 // Symbol property mode for `_boxes` and `_offset0_of`: `false` uses non-enumerable
 // `Object.defineProperty` (invisible to `assert.deepStrictEqual` / `{ ...obj }`);
 // `true` uses direct strict-mode `k[_sym] = v` (~28x faster when no identity-exported
-// aggregate can be boxed). Specialized by `jsc-runtime` under `BoxSymMode::FastDirect`.
+// aggregate can be boxed). Specialized by `mires-runtime` under `BoxSymMode::FastDirect`.
 globalThis.__rt._fast_sym = false;
 
 globalThis.__rt._boxes = (() => {
@@ -10280,7 +10280,7 @@ globalThis.__rt.fmt_int_dec = (val, width, zeroPad, signPlus) => {
 // Modes: 0=fixed(prec), 1=shortest(minPrec), 2=exp_exact_lo(prec), 3=exp_exact_hi(prec),
 // 4=exp_short_lo, 5=exp_short_hi. Writes ASCII bytes into outPtr (len >= 800) and part
 // descriptors into metaPtr (len >= 10). Never throws.
-globalThis.__rt.rcgjs_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) => {
+globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) => {
   const obuf = outPtr.$b;
   const ooff = outPtr.$o;
   const mbuf = metaPtr.$b;
@@ -11981,7 +11981,7 @@ globalThis.__rt.u8array_from_bytes = (s) => {
 // it. A detached view has length zero. No host code runs: anything that is not
 // a `Uint8Array` -- a Proxy, another typed array, a host value a declaration
 // mistyped -- is refused with the same `TypeError` a mismatched host read
-// raises (`rcgjs.host.badread`), so cleanup still runs on the way out.
+// raises (`mires.host.badread`), so cleanup still runs on the way out.
 globalThis.__rt.u8array_length = (view) => {
   const typed = globalThis.__rt._typed_array;
   if (Reflect.apply(typed.tag, view, []) !== "Uint8Array") {
@@ -12827,7 +12827,7 @@ globalThis.__rt.nstr_into_nvec = (s) => {
 };
 
 // Mires v5 Phase 1B monomorphic per-TypedArray-kind constructors & grow/reserve helpers
-// (each is a top-level `__rt.<name>` assignment so `jsc-runtime` tree-shakes unused kinds).
+// (each is a top-level `__rt.<name>` assignment so `mires-runtime` tree-shakes unused kinds).
 globalThis.__rt.nv_with_cap_u8 = (cap, maxElems) => {
   if (cap === 0) return { buf: globalThis.__rt._nv_et(0), len: 0 };
   if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
@@ -13332,8 +13332,8 @@ globalThis.__rt.js_getrandom_bytes = (ptr, len) => {
   return 0;
 };
 
-// Fast closure-free HostBox value read (`rcgjs.host.boxval`) and zero-copy NativeVec -> JS Array
-// (`rcgjs.host.vecarr`). Append below, do not reorder.
+// Fast closure-free HostBox value read (`mires.host.boxval`) and zero-copy NativeVec -> JS Array
+// (`mires.host.vecarr`). Append below, do not reorder.
 globalThis.__rt.box_val = (cell) => {
   if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
   if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");

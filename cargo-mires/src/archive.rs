@@ -912,7 +912,7 @@ mod tests {
         fs::create_dir_all(long_file.parent().unwrap()).unwrap();
         fs::write(&long_file, b"rlib payload bytes 0123456789").unwrap();
 
-        let bin_file = src.join("bin/jsc-link");
+        let bin_file = src.join("bin/mires-link");
         fs::create_dir_all(bin_file.parent().unwrap()).unwrap();
         fs::write(&bin_file, b"#!/bin/sh\necho ok\n").unwrap();
         #[cfg(unix)]
@@ -931,7 +931,7 @@ mod tests {
             b"rlib payload bytes 0123456789"
         );
         assert_eq!(
-            fs::read(dst.join("bin/jsc-link")).unwrap(),
+            fs::read(dst.join("bin/mires-link")).unwrap(),
             b"#!/bin/sh\necho ok\n"
         );
         assert!(dst.join("empty/sub").is_dir());
@@ -939,7 +939,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dst.join("bin/jsc-link"))
+            let mode = fs::metadata(dst.join("bin/mires-link"))
                 .unwrap()
                 .permissions()
                 .mode();

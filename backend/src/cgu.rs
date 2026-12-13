@@ -11,8 +11,8 @@
 
 use std::collections::BTreeSet;
 
-use rcgjs_object::jir::types::BoundaryKind;
-use rcgjs_object::jir::Interns;
+use mires_object::jir::types::BoundaryKind;
+use mires_object::jir::Interns;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;

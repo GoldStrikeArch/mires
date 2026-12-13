@@ -4,7 +4,7 @@
 //! and passes it as `--extern sysroot_named`. The imports of the sysroot's own crates are the
 //! runtime's and are accepted, but which crates those are is decided by where rustc loaded the
 //! crate from, not by its name: this one is the program's, so under `-Cpanic=unwind`
-//! (`JSC_PANIC=unwind`) the call is refused like 290's, naming `extern "C-unwind"`. Under the
+//! (`MIRES_PANIC=unwind`) the call is refused like 290's, naming `extern "C-unwind"`. Under the
 //! default `-Cpanic=abort` the program compiles and `js-cleanup=on` keeps the drop on a host throw.
 
 #![no_std]

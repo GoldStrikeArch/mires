@@ -492,6 +492,14 @@ pub enum TypePredicate {
     Asserts(Option<Box<TsType>>),
 }
 
+/// Optionality modifier on a TypeScript mapped type (`?`, `+?`, `-?`, or unchanged).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MappedOptional {
+    Preserve,
+    Add,
+    Remove,
+}
+
 /// A TypeScript type expression.
 #[derive(Clone, Debug)]
 pub enum TsType {
@@ -516,6 +524,29 @@ pub enum TsType {
     Intersection(Vec<TsType>),
     Parenthesized(Box<TsType>),
     TypePredicate(TypePredicate),
+    /// Indexed access type (`T[K]`, e.g. `ButtonTypeMap['props']` or `{ bivarianceHack(x: T): void }['bivarianceHack']`).
+    IndexedAccess {
+        object: Box<TsType>,
+        index: Box<TsType>,
+    },
+    /// Property key union operator (`keyof T`).
+    KeyOf(Box<TsType>),
+    /// Value-space type query (`typeof Foo` or `typeof Primitive.button`).
+    TypeQuery(Vec<String>),
+    /// Conditional type (`T extends U ? X : Y`).
+    Conditional {
+        check: Box<TsType>,
+        extends: Box<TsType>,
+        true_ty: Box<TsType>,
+        false_ty: Box<TsType>,
+    },
+    /// Mapped object type (`{ [K in Constraint]?: Value }`).
+    Mapped {
+        param: String,
+        constraint: Box<TsType>,
+        value: Box<TsType>,
+        optional: MappedOptional,
+    },
     This,
     Unknown(String),
 }

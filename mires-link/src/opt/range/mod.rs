@@ -1,0 +1,1046 @@
+//! Bounds-check elision: a forward interval analysis with symbolic length facts deletes an
+//! `Assert` bounds check whose condition a dominating fact implies.
+//!
+//! Three ingredients, all per [`Func`]:
+//!
+//! * **Value numbering** over the pure ops (`Const` scalars, arithmetic, `PtrMetadata`, copies,
+//!   whole-slice reborrows), so the length the guard compared against and the length the assert
+//!   re-reads count as one term. The lens rules: `PtrMetadata` of a `SliceView` is that view's
+//!   length operand, and a `BorrowView` reborrow of a whole slice is the slice itself.
+//! * **Unsigned intervals** per value, to a fixpoint over the block parameters: constants are
+//!   points, arithmetic transfers where it cannot wrap, and the metadata of a slice of non-ZST
+//!   elements is bounded by `isize::MAX` — the certificate that lets an index's `+ k` peel without
+//!   a wrap. Back-edge arguments are refined by the facts that hold at the edge, with a widening
+//!   round so a counted loop converges.
+//! * **Facts**: a `Switch` whose one edge into a block decides a comparison, and every earlier
+//!   `Assert`, each normalized to `x < y` or `x <= y`.
+//!
+//! An assert `index < length` is deleted when either the intervals alone prove it, or a
+//! dominating fact `base + k' </<= length` covers the assert's peeled `base + k` — provided no op
+//! that may observe or write memory sits on any fact-free path between the fact and the assert
+//! (`Purity::Effect`, asserts themselves excepted). The pass only removes
+//! `Assert` ops: no value or block is ever renumbered, so the recorded
+//! [`Witness::BoundsRemoved`] evidence stays checkable against the final function.
+
+mod arena_origins;
+mod bounds;
+mod facts;
+mod gvn;
+mod intervals;
+mod iv;
+mod local_vecs;
+mod metadata;
+mod signed;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+use mires_object::index_vec::IndexVec;
+
+use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
+use crate::analysis::effects::Summaries as EffectsSummaries;
+use crate::jir::interns::Interns;
+use crate::jir::repr::{
+    BlockTarget, CellId, Dominators, Func, OpKind, RAssertMessage, RBlockId, RTerm, SwitchCase,
+    ValueId,
+};
+use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DefinitionId, ItemId, TypeId, UnaryOp};
+use crate::jir::types::{IntRepr, TypeDescriptor, TypeKind};
+use crate::jir::TypeTable;
+
+#[derive(Default)]
+pub(super) struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.write_u64(i as u64);
+        self.write_u64((i >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(super) type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+#[inline]
+pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
+    let desc = table.get(ty)?;
+    if desc.js.peeled == ty {
+        Some(desc)
+    } else {
+        table.get(desc.js.peeled)
+    }
+}
+
+use super::cfg::Cfg;
+use super::witness::{
+    ArenaIndexSource, BoundsFact, CmpOp, IntBytes, LocalVecRoot, SentinelGuard, SubOffset, Witness,
+};
+use gvn::LenOrigin;
+use iv::{width_max, Iv};
+pub(super) use metadata::is_slice_pointer;
+use metadata::is_vec_len_preserving_call;
+use signed::SignedAnalysis;
+
+/// What the narrow range pass proved in one function.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RangeStats {
+    /// Bounds-check asserts removed.
+    pub asserts_removed: u32,
+    /// Comparisons and switches folded from aligned-prefix and interval facts.
+    pub comparisons_folded: u32,
+}
+
+impl RangeStats {
+    /// Whether the pass changed the function.
+    pub fn changed(self) -> bool {
+        self.asserts_removed > 0 || self.comparisons_folded > 0
+    }
+}
+
+/// Runs the pass over `func` in place, without interned names: every sysroot runtime shim with the
+/// right shape is trusted. Production uses [`run_with_interns_facts_and_effects`]; this form
+/// serves the unit and corpus tests, whose functions carry no intern table.
+#[cfg(test)]
+pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> RangeStats {
+    run_impl(func, table, None, None, None, witnesses)
+}
+
+/// Test helper running the pass with explicit [`ProgramBoundsFacts`].
+#[cfg(test)]
+pub fn run_with_facts(
+    func: &mut Func,
+    table: &TypeTable,
+    arena_facts: &ProgramBoundsFacts,
+    witnesses: &mut Vec<Witness>,
+) -> RangeStats {
+    run_impl(func, table, None, Some(arena_facts), None, witnesses)
+}
+
+/// Runs the pass over `func` in place with `interns` and optional whole-program
+/// [`ProgramBoundsFacts`], without interprocedural effects summaries.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "default-effects wrapper used by unit tests")
+)]
+pub fn run_with_interns_and_facts(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    witnesses: &mut Vec<Witness>,
+) -> RangeStats {
+    run_impl(func, table, Some(interns), arena_facts, None, witnesses)
+}
+
+/// Runs the pass over `func` in place with `interns`, optional whole-program
+/// [`ProgramBoundsFacts`], and optional interprocedural [`EffectsSummaries`].
+pub fn run_with_interns_facts_and_effects(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut Vec<Witness>,
+) -> RangeStats {
+    run_impl(func, table, Some(interns), arena_facts, effects, witnesses)
+}
+
+/// Computes the set of unsigned 32-bit (`u32`/`usize`) SSA values in `func` whose mathematical
+/// value is statically proven to lie in `[0, i32::MAX]` (`0..=0x7fff_ffff`).
+///
+/// Because every value in `[0, 2^31 - 1]` has an identical JavaScript `Number` under signed `| 0`
+/// and unsigned `>>> 0`, JS lowering can demote unsigned 32-bit wrappers on these values from
+/// `>>> 0` to `| 0` (keeping counted loop indices and bounded arithmetic in V8/JSC Smi registers).
+pub fn nonneg_i31_u32_values(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> BTreeSet<ValueId> {
+    let is_u32_num = |ty: TypeId| {
+        table
+            .int_facts(ty)
+            .is_some_and(|int| !int.signed && int.bits() == 32 && int.repr() == IntRepr::Number)
+    };
+    let has_candidate = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            let Some(res) = op.result else {
+                return false;
+            };
+            if !is_u32_num(func.values[res].ty) {
+                return false;
+            }
+            match &op.kind {
+                OpKind::Binary { op: bin, .. } => matches!(
+                    bin,
+                    BinaryOp::Add
+                        | BinaryOp::AddUnchecked
+                        | BinaryOp::Sub
+                        | BinaryOp::SubUnchecked
+                        | BinaryOp::Mul
+                        | BinaryOp::MulUnchecked
+                        | BinaryOp::Div
+                        | BinaryOp::Rem
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::ShlUnchecked
+                        | BinaryOp::Shr
+                        | BinaryOp::ShrUnchecked
+                ),
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    ..
+                } => true,
+                OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(|n| {
+                    matches!(
+                        n,
+                        "wrapping_add"
+                            | "unchecked_add"
+                            | "wrapping_sub"
+                            | "unchecked_sub"
+                            | "wrapping_mul"
+                            | "unchecked_mul"
+                            | "unchecked_div"
+                            | "exact_div"
+                            | "unchecked_rem"
+                            | "disjoint_bitor"
+                            | "unchecked_shl"
+                            | "unchecked_shr"
+                    )
+                }),
+                _ => false,
+            }
+        })
+    });
+    if !has_candidate {
+        return BTreeSet::new();
+    }
+    let analysis = Analysis::intervals_for_smi(func, table, interns);
+    let i31_max = u128::from(i32::MAX as u32);
+    let mut out = BTreeSet::new();
+    for (v, def) in func.values.iter_enumerated() {
+        if !is_u32_num(def.ty) {
+            continue;
+        }
+        let Some(local_iv) = analysis.intervals[v] else {
+            continue;
+        };
+        let hi = analysis
+            .interval(v)
+            .map_or(local_iv.hi(), |canon_iv| local_iv.hi().min(canon_iv.hi()));
+        if hi <= i31_max {
+            out.insert(v);
+        }
+    }
+    out
+}
+
+/// Immutable inputs shared across range analysis and proof passes.
+#[derive(Clone, Copy)]
+struct RangeInputs<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    arena_facts: Option<&'a ProgramBoundsFacts>,
+    effects: Option<&'a EffectsSummaries>,
+}
+
+fn run_impl(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut Vec<Witness>,
+) -> RangeStats {
+    let mut any_bounds_assert = false;
+    let mut any_int_cmp = false;
+    let mut any_int_switch = false;
+    let mut has_signed_cmp_or_switch = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Assert {
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck { .. },
+                    ..
+                } => any_bounds_assert = true,
+                OpKind::Binary { op, ty, .. }
+                    if (!any_int_cmp || !has_signed_cmp_or_switch)
+                        && CmpOp::from_binary(*op).is_some() =>
+                {
+                    if let Some((signed, _)) = table.int_info(*ty) {
+                        any_int_cmp = true;
+                        has_signed_cmp_or_switch |= signed;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if (!any_int_switch || !has_signed_cmp_or_switch)
+            && matches!(block.term, RTerm::Switch { .. })
+        {
+            if let RTerm::Switch {
+                scrut_ty, cases, ..
+            } = &block.term
+            {
+                if !cases.is_empty() {
+                    if let Some((signed, _)) = table.int_info(*scrut_ty) {
+                        any_int_switch = true;
+                        has_signed_cmp_or_switch |= signed;
+                    }
+                }
+            }
+        }
+    }
+    if !any_bounds_assert && !any_int_cmp && !any_int_switch {
+        return RangeStats::default();
+    }
+    let mut analysis = Analysis::of(
+        func,
+        table,
+        interns,
+        arena_facts,
+        effects,
+        any_bounds_assert,
+    );
+    let mut stats = RangeStats::default();
+
+    // Phase 1: Prove and schedule `BoundsCheck` assert deletions first, before folding comparisons
+    // or switches, so bounds witnesses observe the exact pre-fold `Lt(idx, len)` assert conditions
+    // and survive re-verification strictly from non-deleted asserts and branch edges.
+    let (deleted, verified_witnesses) = if any_bounds_assert {
+        let ctx = RangeInputs {
+            func,
+            table,
+            interns,
+            arena_facts,
+            effects,
+        };
+        prove_bounds_deletions(&mut analysis, ctx)
+    } else {
+        (BTreeSet::new(), Vec::new())
+    };
+
+    // Collect values and blocks referenced by `BoundsRemoved` witnesses so Phase 2 never rewrites
+    // a guard op or disconnects a block needed by `witness::check_all`.
+    let protected = ProtectedBoundsInfo::collect(&verified_witnesses, func, table, &analysis);
+    let deleted_only_assert_conds = collect_deleted_only_assert_conds(func, &deleted);
+
+    // Phase 2: Fold aligned-prefix comparisons, interval/peel-decided integer comparisons,
+    // boolean `Not` over folded comparisons, and statically-decided `RTerm::Switch` terminators
+    // using facts strictly from surviving (non-deleted) asserts and branch edges.
+    let signed =
+        has_signed_cmp_or_switch.then(|| SignedAnalysis::of(func, table, &analysis, &deleted));
+    let mut folded_ops: Vec<(RBlockId, usize, bool)> = Vec::new();
+    let mut op_witnesses: Vec<Witness> = Vec::new();
+    let mut folded_bools: BTreeMap<ValueId, bool> = BTreeMap::new();
+    let mut folded_switches: Vec<(RBlockId, BlockTarget, Witness, bool)> = Vec::new();
+
+    for &block_id in &analysis.doms.rpo {
+        let block = &func.blocks[block_id];
+        if any_int_cmp {
+            for (index, op) in block.plain_ops.iter().enumerate() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                let is_cmp = matches!(&op.kind, OpKind::Binary { op, .. } if CmpOp::from_binary(*op).is_some());
+                let is_not = !is_cmp
+                    && !folded_bools.is_empty()
+                    && matches!(
+                        &op.kind,
+                        OpKind::Unary {
+                            op: UnaryOp::Not,
+                            ..
+                        }
+                    );
+                if !is_cmp && !is_not {
+                    continue;
+                }
+                if protected.is_value_protected(result, analysis.canon(result))
+                    || (!deleted_only_assert_conds.is_empty()
+                        && deleted_only_assert_conds.contains(&result))
+                {
+                    continue;
+                }
+                if is_cmp {
+                    if let Some((left, right, cmp_op, value)) =
+                        analysis.aligned_prefix_comparison(func, table, &op.kind)
+                    {
+                        folded_ops.push((block_id, index, value));
+                        folded_bools.insert(result, value);
+                        op_witnesses.push(Witness::AlignedPrefix {
+                            left,
+                            right,
+                            op: cmp_op,
+                            result: value,
+                        });
+                        continue;
+                    }
+                    if let Some((value, maybe_witness)) = analysis.interval_comparison(
+                        func,
+                        table,
+                        signed.as_ref(),
+                        block_id,
+                        index,
+                        &deleted,
+                        &op.kind,
+                    ) {
+                        folded_ops.push((block_id, index, value));
+                        folded_bools.insert(result, value);
+                        if let Some(w) = maybe_witness {
+                            op_witnesses.push(w);
+                        }
+                    }
+                } else if let OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v,
+                    ty,
+                } = &op.kind
+                {
+                    if is_bool_ty(table, *ty) {
+                        if let Some(inner) = resolve_folded_bool(func, &analysis, &folded_bools, *v)
+                        {
+                            let value = !inner;
+                            folded_ops.push((block_id, index, value));
+                            folded_bools.insert(result, value);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &block.term
+        {
+            if (any_int_switch || !folded_bools.is_empty() || cases.is_empty())
+                && !protected.switch_touches_guard(cases, default)
+            {
+                if let Some((taken, witness, from_folded_bool)) = analysis.try_fold_switch(
+                    func,
+                    table,
+                    signed.as_ref(),
+                    block_id,
+                    &deleted,
+                    &folded_bools,
+                    *scrut,
+                    *scrut_ty,
+                    cases,
+                    default,
+                ) {
+                    folded_switches.push((block_id, taken, witness, from_folded_bool));
+                }
+            }
+        }
+    }
+
+    for &(block, index, value) in &folded_ops {
+        func.blocks[block].plain_ops[index].kind = OpKind::Const(ConstTree::Scalar {
+            bits: u128::from(value),
+            bytes: 1,
+        });
+        stats.comparisons_folded += 1;
+    }
+    witnesses.extend(op_witnesses);
+
+    if !folded_switches.is_empty() {
+        if verified_witnesses.is_empty() {
+            for (block, taken, witness, from_folded_bool) in folded_switches {
+                func.blocks[block].term = RTerm::Goto(taken);
+                witnesses.push(witness);
+                if !from_folded_bool {
+                    stats.comparisons_folded += 1;
+                }
+            }
+        } else {
+            let mut saved_terms: Vec<(RBlockId, RTerm)> = Vec::with_capacity(folded_switches.len());
+            for (block, taken, _, _) in &folded_switches {
+                let prev =
+                    std::mem::replace(&mut func.blocks[*block].term, RTerm::Goto(taken.clone()));
+                saved_terms.push((*block, prev));
+            }
+            if protected.cfg_still_valid(func) {
+                for (_, _, witness, from_folded_bool) in folded_switches {
+                    witnesses.push(witness);
+                    if !from_folded_bool {
+                        stats.comparisons_folded += 1;
+                    }
+                }
+            } else {
+                for (block, prev) in saved_terms {
+                    func.blocks[block].term = prev;
+                }
+            }
+        }
+    }
+
+    if !deleted.is_empty() {
+        witnesses.extend(verified_witnesses);
+        apply_bounds_deletions(func, &deleted);
+        stats.asserts_removed = deleted.len() as u32;
+    }
+    stats
+}
+
+fn prove_bounds_deletions(
+    analysis: &mut Analysis,
+    ctx: RangeInputs<'_>,
+) -> (BTreeSet<OpSite>, Vec<Witness>) {
+    let mut deleted: BTreeSet<OpSite> = BTreeSet::new();
+    let mut verified_witnesses: Vec<Witness> = Vec::new();
+    let mut candidates: Vec<(OpSite, ValueId)> = Vec::new();
+    for &block in &analysis.doms.rpo {
+        for (index, op) in ctx.func.blocks[block].all_ops().enumerate() {
+            let OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck { .. },
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let site = OpSite { block, index };
+            if analysis.prove(ctx, *cond, site, &deleted).is_some() {
+                deleted.insert(site);
+                candidates.push((site, *cond));
+            }
+        }
+    }
+    if deleted.is_empty() {
+        return (deleted, verified_witnesses);
+    }
+    // Re-verify every scheduled bounds-check deletion against facts and intervals derived
+    // strictly from surviving (non-deleted) asserts and branch edges so a deleted
+    // `BoundsCheck` assert can never circularly justify itself (or another deletion)
+    // through loop-interval widening.
+    loop {
+        analysis.recompute_facts_without(ctx, &deleted);
+        let mut kept: BTreeSet<OpSite> = BTreeSet::new();
+        verified_witnesses.clear();
+        for &(site, cond) in &candidates {
+            if !deleted.contains(&site) {
+                continue;
+            }
+            if let Some((cond_idx, cond_len, fact)) = analysis.prove(ctx, cond, site, &deleted) {
+                kept.insert(site);
+                verified_witnesses.push(Witness::BoundsRemoved {
+                    block: site.block,
+                    index: cond_idx,
+                    length: cond_len,
+                    fact,
+                });
+            }
+        }
+        if kept.len() == deleted.len() {
+            break;
+        }
+        deleted = kept;
+        if deleted.is_empty() {
+            analysis.recompute_facts_without(ctx, &deleted);
+            break;
+        }
+    }
+    (deleted, verified_witnesses)
+}
+
+fn apply_bounds_deletions(func: &mut Func, deleted: &BTreeSet<OpSite>) {
+    for (block_id, block) in func.blocks.iter_enumerated_mut() {
+        let lo_site = OpSite {
+            block: block_id,
+            index: 0,
+        };
+        let hi_site = OpSite {
+            block: block_id,
+            index: usize::MAX,
+        };
+        if deleted.range(lo_site..=hi_site).next().is_none() {
+            continue;
+        }
+        let invoke_idx = block.plain_ops.len();
+        let invoke_removed = block.is_invoke_op(invoke_idx)
+            && deleted.contains(&OpSite {
+                block: block_id,
+                index: invoke_idx,
+            });
+        let mut index = 0usize;
+        block.plain_ops.retain(|_| {
+            let keep = !deleted.contains(&OpSite {
+                block: block_id,
+                index,
+            });
+            index += 1;
+            keep
+        });
+        if invoke_removed {
+            if let RTerm::Invoke { normal, .. } =
+                std::mem::replace(&mut block.term, RTerm::Unreachable)
+            {
+                block.term = RTerm::Goto(normal);
+            }
+        }
+    }
+}
+
+/// Values, blocks, and guard sites referenced by emitted `BoundsRemoved` witnesses that Phase 2
+/// must keep intact so `witness::check_all` succeeds.
+struct ProtectedBoundsInfo {
+    values: BTreeSet<ValueId>,
+    guard_blocks: BTreeSet<RBlockId>,
+    blocks: BTreeSet<RBlockId>,
+    downward_headers: BTreeSet<RBlockId>,
+    dominance_pairs: Vec<(RBlockId, RBlockId)>,
+}
+
+impl ProtectedBoundsInfo {
+    fn collect(witnesses: &[Witness], func: &Func, table: &TypeTable, analysis: &Analysis) -> Self {
+        let mut info = Self {
+            values: BTreeSet::new(),
+            guard_blocks: BTreeSet::new(),
+            blocks: BTreeSet::new(),
+            downward_headers: BTreeSet::new(),
+            dominance_pairs: Vec::new(),
+        };
+        let mut protect_val = |mut v: ValueId| {
+            for _ in 0..8 {
+                info.values.insert(v);
+                info.values.insert(analysis.canon(v));
+                match analysis.def_kind(func, v) {
+                    Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+                    Some(OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: src,
+                        from,
+                        to,
+                    }) if matches!(
+                        (table.int_info(*from), table.int_info(*to)),
+                        (Some((sa, a)), Some((sb, b))) if sa == sb && a == b
+                    ) =>
+                    {
+                        v = *src;
+                    }
+                    _ => break,
+                }
+            }
+        };
+        for w in witnesses {
+            let Witness::BoundsRemoved {
+                block,
+                index,
+                length,
+                fact,
+            } = w
+            else {
+                continue;
+            };
+            info.blocks.insert(*block);
+            protect_val(*index);
+            protect_val(*length);
+            match fact {
+                BoundsFact::Numeric(_) => {}
+                BoundsFact::Dominating { guard, .. } => {
+                    info.guard_blocks.insert(guard.block);
+                    info.blocks.insert(guard.block);
+                    info.dominance_pairs.push((guard.block, *block));
+                    protect_val(guard.cond);
+                }
+                BoundsFact::DownwardLoop {
+                    header,
+                    param,
+                    guard,
+                    ..
+                } => {
+                    info.downward_headers.insert(*header);
+                    info.blocks.insert(*header);
+                    info.guard_blocks.insert(guard.block);
+                    info.blocks.insert(guard.block);
+                    info.dominance_pairs.push((*header, *block));
+                    info.dominance_pairs.push((guard.block, *block));
+                    protect_val(*param);
+                    protect_val(guard.cond);
+                }
+                BoundsFact::Bitmask {
+                    and_val,
+                    mask_val,
+                    len_val,
+                    nonzero_guard,
+                } => {
+                    protect_val(*and_val);
+                    protect_val(*mask_val);
+                    protect_val(*len_val);
+                    if let Some(guard) = nonzero_guard {
+                        info.guard_blocks.insert(guard.block);
+                        info.blocks.insert(guard.block);
+                        info.dominance_pairs.push((guard.block, *block));
+                        protect_val(guard.cond);
+                    }
+                }
+                BoundsFact::MonotoneArena { sentinel, .. } => {
+                    if let Some(SentinelGuard { guard, .. }) = sentinel {
+                        info.guard_blocks.insert(guard.block);
+                        info.blocks.insert(guard.block);
+                        info.dominance_pairs.push((guard.block, *block));
+                        protect_val(guard.cond);
+                    }
+                }
+                BoundsFact::LocalBoundedVec {
+                    load_val,
+                    sub_offset,
+                    ..
+                } => {
+                    protect_val(*load_val);
+                    if let SubOffset::Guarded { guard, .. } = sub_offset {
+                        info.guard_blocks.insert(guard.block);
+                        info.blocks.insert(guard.block);
+                        info.dominance_pairs.push((guard.block, *block));
+                        protect_val(guard.cond);
+                    }
+                }
+            }
+        }
+        info
+    }
+
+    fn is_value_protected(&self, v: ValueId, canon: ValueId) -> bool {
+        !self.values.is_empty() && (self.values.contains(&v) || self.values.contains(&canon))
+    }
+
+    fn switch_touches_guard(&self, cases: &[SwitchCase], default: &BlockTarget) -> bool {
+        if self.guard_blocks.is_empty() {
+            return false;
+        }
+        self.guard_blocks.contains(&default.block)
+            || cases
+                .iter()
+                .any(|case| self.guard_blocks.contains(&case.target.block))
+    }
+
+    fn cfg_still_valid(&self, func: &Func) -> bool {
+        let cfg = Cfg::of(func);
+        for &b in &self.blocks {
+            if !cfg.doms.rpo.contains(&b) {
+                return false;
+            }
+        }
+        for &(dom, sub) in &self.dominance_pairs {
+            if !cfg.doms.dominates(dom, sub) {
+                return false;
+            }
+        }
+        for &header in &self.downward_headers {
+            let preds = &cfg.preds[header];
+            let has_back = preds.iter().any(|&p| cfg.doms.dominates(header, p));
+            let has_entry = preds.iter().any(|&p| !cfg.doms.dominates(header, p));
+            if !has_back || !has_entry {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Returns the set of comparison values whose ONLY uses in `func` were `BoundsCheck` asserts
+/// scheduled in `deleted`.
+fn collect_deleted_only_assert_conds(func: &Func, deleted: &BTreeSet<OpSite>) -> BTreeSet<ValueId> {
+    if deleted.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut conds: BTreeSet<ValueId> = BTreeSet::new();
+    for &site in deleted {
+        if let Some(op) = func.blocks[site.block].op(site.index) {
+            if let OpKind::Assert { cond, .. } = &op.kind {
+                conds.insert(*cond);
+            }
+        }
+    }
+    if conds.is_empty() {
+        return conds;
+    }
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (index, op) in block.all_ops().enumerate() {
+            if deleted.contains(&OpSite {
+                block: block_id,
+                index,
+            }) {
+                continue;
+            }
+            op.kind.for_each_use(|v| {
+                conds.remove(&v);
+            });
+        }
+        block.term.for_each_use(|v| {
+            conds.remove(&v);
+        });
+    }
+    conds
+}
+
+fn is_bool_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Bool)
+    )
+}
+
+fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<IntBytes> {
+    match peeled_desc(table, ty).map(|d| &d.kind)? {
+        TypeKind::Bool => Some(IntBytes::B1),
+        TypeKind::Char => Some(IntBytes::B4),
+        TypeKind::Integer { width, .. } => IntBytes::from_bits(width.bits()),
+        _ => None,
+    }
+}
+
+fn resolve_folded_bool(
+    func: &Func,
+    analysis: &Analysis,
+    folded_bools: &BTreeMap<ValueId, bool>,
+    mut v: ValueId,
+) -> Option<bool> {
+    for _ in 0..8 {
+        if let Some(&b) = folded_bools.get(&v) {
+            return Some(b);
+        }
+        match analysis.def_kind(func, v) {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+            _ => return None,
+        }
+    }
+    folded_bools.get(&v).copied()
+}
+
+/// Location of one operation inside a [`Func`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct OpSite {
+    block: RBlockId,
+    index: usize,
+}
+
+/// Operating mode of [`Analysis`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RangeMode {
+    /// Soundness-critical bounds-check proof and witness mode.
+    BoundsProof,
+    /// Read-only Smi interval estimate mode for `nonneg_i31_u32_values`.
+    SmiEstimate,
+}
+
+impl RangeMode {
+    const fn is_smi(self) -> bool {
+        matches!(self, Self::SmiEstimate)
+    }
+}
+
+/// A comparison relation a fact carries, always spelled `x rel y`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Rel {
+    Lt,
+    Le,
+}
+
+/// Where a fact is established.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Site {
+    /// Taking the one edge into `target` decided the comparison `cond`.
+    Edge { target: RBlockId, cond: ValueId },
+    /// The assert at `block.op(index)` passed.
+    Assert {
+        block: RBlockId,
+        index: usize,
+        cond: ValueId,
+    },
+}
+
+/// One side of a recorded fact: either a dynamic SSA value or a switch-matched integer constant.
+#[derive(Clone, Copy, Debug)]
+enum Bound {
+    Value(ValueId),
+    Const(u128),
+}
+
+/// One known-true comparison: `x rel y`.
+#[derive(Clone, Copy, Debug)]
+struct Fact {
+    x: Bound,
+    rel: Rel,
+    y: Bound,
+    site: Site,
+}
+
+/// The two flood-fill directions of [`Analysis::flood`].
+#[derive(Clone, Copy)]
+enum Direction {
+    Forward(RBlockId),
+    Backward(RBlockId),
+}
+
+/// One known-true disequality: `v != c`, established at `site`.
+#[derive(Clone, Copy, Debug)]
+struct NeFact {
+    v: ValueId,
+    c: u128,
+    site: Site,
+}
+
+/// Evidence justifying a downward-monotone loop parameter bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DownwardOrigin {
+    /// Entry argument satisfied a dominating comparison `entry_arg rel len_canon` at `site`.
+    EntryFact { site: Site, rel: Rel },
+    /// Every entry edge passed `len_canon` directly (`param <= len_canon`), so prove-time attaches
+    /// a dominating `param >= 1` / `param != 0` guard when `k_index < 0`.
+    EntryEqualsLen,
+}
+
+/// Downward-monotone loop parameter `param` bounded by `len_canon` via [`DownwardOrigin`].
+#[derive(Clone, Copy, Debug)]
+struct DownwardBound {
+    param: ValueId,
+    header: RBlockId,
+    len_canon: ValueId,
+    origin: DownwardOrigin,
+}
+
+/// Element bound kind for a local non-escaping `Vec<u32|usize>` cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalElemBound {
+    /// Every element `x < len_canon`.
+    Lt,
+    /// Every element `x <= len_canon` (so when `x != 0`, `x - 1 < len_canon`).
+    Le,
+    /// Every element `x <= len_canon + 1` (so when `x >= 2`, `x - 2 < len_canon`).
+    LePlusOne,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalBoundedVecFact {
+    vec_root: LocalVecRoot,
+    len_canon: ValueId,
+    bound: LocalElemBound,
+}
+
+/// Provenance of an arena index value inside the current function.
+#[derive(Clone, Copy, Debug)]
+struct ArenaValOrigin {
+    elem_def: DefinitionId,
+    handle: ArenaHandle,
+    sentinel: Option<u128>,
+    source: ArenaIndexSource,
+}
+
+/// Identifies the storage root of a `Vec<T, Global>` for same-Vec length unification.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum VecRootKey {
+    Cell(CellId),
+    Value(ValueId),
+    Param(usize),
+    ParamField(usize, u32),
+    CellField(CellId, u32),
+}
+
+/// Affine unsigned arithmetic definition recorded per value so facts on `base` (e.g. `h < 16`
+/// established by a branch or same-block assert after `off = 8 * h`) tighten `const * x`,
+/// `x << const`, and `x + const` intervals whenever no unsigned overflow can occur.
+#[derive(Clone, Copy, Debug)]
+enum AffineDef {
+    Scale {
+        base: ValueId,
+        scale: u128,
+        bits: u32,
+    },
+    AddConst {
+        base: ValueId,
+        offset: u128,
+        bits: u32,
+    },
+}
+
+/// Everything the proofs read, computed once per function.
+struct Analysis {
+    doms: Dominators,
+    /// The value-numbering class representative per value.
+    canon: IndexVec<ValueId, ValueId>,
+    /// The defining op per value.
+    defs: IndexVec<ValueId, Option<OpSite>>,
+    /// The defining block per value (`RBlockId(0)` for entry params).
+    def_blocks: IndexVec<ValueId, RBlockId>,
+    /// The interval per value; `None` for non-unsigned-integer values and unreachable code.
+    intervals: IndexVec<ValueId, Option<Iv>>,
+    /// The unsigned bit width per value.
+    widths: IndexVec<ValueId, Option<u32>>,
+    /// Affine unsigned `const * x` / `x + const` definitions for on-demand fact refinement.
+    affine_defs: Option<IndexVec<ValueId, Option<AffineDef>>>,
+    facts: Vec<Fact>,
+    /// Fact indices valid on entry to each block (dominating edges and asserts).
+    entry_facts: IndexVec<RBlockId, Vec<usize>>,
+    /// Fact indices established by `Site::Assert` directly inside each block.
+    block_assert_facts: IndexVec<RBlockId, Vec<usize>>,
+    /// Known-true `v != c` disequality facts.
+    ne_facts: Vec<NeFact>,
+    /// `ne_facts` indices valid on entry to each block.
+    entry_ne_facts: IndexVec<RBlockId, Vec<usize>>,
+    /// `ne_facts` indices established by `Site::Assert` directly inside each block.
+    block_assert_ne_facts: IndexVec<RBlockId, Vec<usize>>,
+    /// Exact length facts (`Const` / `OneShl` / `Dynamic`) attached during value numbering.
+    len_origins: Option<IndexVec<ValueId, Option<LenOrigin>>>,
+    /// Downward-monotone loop parameters bounded against a canonical length.
+    downward_bounds: Vec<DownwardBound>,
+    /// Local non-escaping bounded-element `Vec` facts and `Deref` loads referencing them.
+    local_bounded_vecs: Vec<LocalBoundedVecFact>,
+    load_to_local_vec: BTreeMap<ValueId, usize>,
+    /// Mapping from canonical length value -> `(elem_def, ArenaHandle)` for proven arenas.
+    arena_len_handle: BTreeMap<ValueId, Vec<(DefinitionId, ArenaHandle)>>,
+    /// Mapping from canonical value -> proven arena index provenance.
+    arena_val_origin: BTreeMap<ValueId, ArenaValOrigin>,
+    /// Elements loaded from a `ReturnVecElemBound`-certified `Vec`: `load_canon -> (len_canon, callee)`.
+    ret_vec_elem_len: BTreeMap<ValueId, (ValueId, ItemId)>,
+    /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
+    mode: RangeMode,
+}

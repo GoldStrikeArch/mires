@@ -80,7 +80,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p rustc_codegen_mires -p jsc-link -p cargo-mires
+          cargo build --release --locked -p rustc_codegen_mires -p mires-link -p cargo-mires
 
       - name: Package toolchain bundle and CLI archive (Unix)
         if: runner.os != 'Windows'

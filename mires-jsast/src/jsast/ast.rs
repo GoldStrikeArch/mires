@@ -625,7 +625,7 @@ impl SwitchCase {
     }
 }
 
-pub use rcgjs_object::ident::Loc;
+pub use mires_object::ident::Loc;
 
 /// One source map entry: a position in the printed JavaScript and the [`Loc`] it came from.
 ///

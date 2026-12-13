@@ -1,27 +1,27 @@
 //! Shared `#[js_export]` and `#[js_opaque]` wire formats between proc macros, `rustc_codegen_mires`,
-//! and `jsc-link`.
+//! and `mires-link`.
 
 use std::fmt;
 
 /// Default `link_section` emitted by `#[js_export]` to request automatic JS↔Rust boundary marshaling.
-pub const EXPORT_MARSHAL_SECTION: &str = "rcgjs.export.v1";
+pub const EXPORT_MARSHAL_SECTION: &str = "mires.export.v1";
 
 /// Prefix for marshaled `#[js_export]` items that also declare an automatic code-split chunk.
-pub const EXPORT_CHUNK_PREFIX: &str = "rcgjs.export.v1.chunk.";
+pub const EXPORT_CHUNK_PREFIX: &str = "mires.export.v1.chunk.";
 
 /// Prefix for raw (`#[js_export(raw)]`) items that declare an automatic code-split chunk.
-pub const RAW_CHUNK_PREFIX: &str = "rcgjs.chunk.v1.";
+pub const RAW_CHUNK_PREFIX: &str = "mires.chunk.v1.";
 
 /// Internal `link_section` emitted for the return-marshaling helper of `#[js_export] async fn`.
-pub const EXPORT_OUT_SECTION: &str = "rcgjs.export.out.v1";
+pub const EXPORT_OUT_SECTION: &str = "mires.export.out.v1";
 
 /// Internal `link_section` emitted for compiler-driven `mires::marshal_to_js` (`Rust -> JsValue`)
 /// helpers lowered directly through `MarshalPool`.
-pub const EXPORT_TO_JS_SECTION: &str = "rcgjs.export.tojs.v1";
+pub const EXPORT_TO_JS_SECTION: &str = "mires.export.tojs.v1";
 
 /// Internal `link_section` emitted for compiler-driven `mires::marshal_from_js` (`JsValue -> Rust`)
 /// helpers lowered directly through `MarshalPool`.
-pub const EXPORT_FROM_JS_SECTION: &str = "rcgjs.export.fromjs.v1";
+pub const EXPORT_FROM_JS_SECTION: &str = "mires.export.fromjs.v1";
 
 /// Hidden associated constant name emitted by `#[js_opaque]` to convey a TypeScript type spelling
 /// across crate boundaries to `backend/src/dts.rs`.
@@ -61,7 +61,7 @@ pub const DEFAULT_EXPORT_PREFIX: &str = "__mires_default$";
 
 /// ECMAScript strict-mode reserved words (sorted for binary search).
 ///
-/// Shared across `js-extern-macro`, `js-macro`, and `rcgjs-object` so export validation,
+/// Shared across `js-extern-macro`, `js-macro`, and `mires-object` so export validation,
 /// inline `js!{}` lexing, and JS AST identifier sanitization always agree on reserved keywords.
 pub const JS_RESERVED_WORDS: &[&str] = &[
     "await",
@@ -583,7 +583,7 @@ impl fmt::Display for ChunkName {
 /// unencodable `{ marshal: false, chunk: None }` state is unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportSection {
-    /// Marshaled export with no code-split chunk (`rcgjs.export.v1`).
+    /// Marshaled export with no code-split chunk (`mires.export.v1`).
     MarshalOnly,
     /// Code-split chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
     Chunk {
@@ -1223,11 +1223,11 @@ mod tests {
         );
         assert!(is_valid_chunk_name("counter_1-a$b"));
 
-        assert_eq!(parse_export_section("rcgjs.export.v1.chunk."), None);
-        assert_eq!(parse_export_section("rcgjs.export.v1.chunk.a.b"), None);
-        assert_eq!(parse_export_section("rcgjs.chunk.v1."), None);
-        assert_eq!(parse_export_section("rcgjs.chunk.v1.shared.foo"), None);
-        assert_eq!(parse_export_section("rcgjs.export.out.v1"), None);
+        assert_eq!(parse_export_section("mires.export.v1.chunk."), None);
+        assert_eq!(parse_export_section("mires.export.v1.chunk.a.b"), None);
+        assert_eq!(parse_export_section("mires.chunk.v1."), None);
+        assert_eq!(parse_export_section("mires.chunk.v1.shared.foo"), None);
+        assert_eq!(parse_export_section("mires.export.out.v1"), None);
     }
 
     #[test]

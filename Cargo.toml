@@ -3,12 +3,12 @@ resolver = "2"
 exclude = ["ecosystem", "experiments", "experiments-pro", "mires-std", "mires-test", "oracle"]
 members = [
     "backend",
-    "rcgjs-object",
+    "mires-object",
     "mires-jir-ssa",
     "mires-jsast",
-    "jsc-runtime",
-    "rcgjs-interp",
-    "jsc-link",
+    "mires-runtime",
+    "mires-interp",
+    "mires-link",
     "mires-build",
     "mires-config",
     "mires-marker-abi",

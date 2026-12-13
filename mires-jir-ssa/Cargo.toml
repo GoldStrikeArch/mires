@@ -9,7 +9,7 @@ description = "Link-time JIR-R SSA representation, cross-crate conflict autopsy,
 crate-type = ["rlib"]
 
 [dependencies]
-rcgjs-object = { path = "../rcgjs-object" }
+mires-object = { path = "../mires-object" }
 
 [lints]
 workspace = true

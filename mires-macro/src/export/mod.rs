@@ -44,7 +44,9 @@ pub(super) fn reject_non_lifetime_generics(generics: &Generics, context: &str) -
         if !matches!(param, GenericParam::Lifetime(_)) {
             return Err(syn::Error::new(
                 param.span(),
-                format!("`#[js_export]` does not support generic {context}"),
+                format!(
+                    "`#[js_export]` does not support generic {context}; export a concrete non-generic wrapper instead"
+                ),
             ));
         }
     }

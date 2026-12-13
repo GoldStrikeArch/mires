@@ -8,11 +8,11 @@
 //! start that loads the whole runtime costs tens of milliseconds alone and far more when a test
 //! run starts them by the hundred.
 //!
-//! `RCGJS_TEST_NODE=spawn` spawns one node per program instead, exactly as the tests did before,
-//! for debugging and for comparing the two. `RCGJS_TEST_NODE_TIMEOUT` (seconds, 60 by default)
+//! `MIRES_TEST_NODE=spawn` spawns one node per program instead, exactly as the tests did before,
+//! for debugging and for comparing the two. `MIRES_TEST_NODE_TIMEOUT` (seconds, 60 by default)
 //! bounds one program in a worker. A spawned node has no bound, as before.
 //!
-//! The unit tests inside `rcgjs-object/src` still spawn their node (seven programs a run, with
+//! The unit tests inside `mires-object/src` still spawn their node (seven programs a run, with
 //! `node -e`, `node <path>` and `node --check`): every byte of that crate's source files, its
 //! `#[cfg(test)]` code included, reaches the crate hash the backend dylib records, and that
 //! dylib's SHA-256 keys every sysroot.
@@ -100,10 +100,10 @@ pub fn run(invocation: Node<'_>) -> io::Result<Output> {
     }
 }
 
-/// Whether `RCGJS_TEST_NODE=spawn` was requested, bypassing the worker pool.
+/// Whether `MIRES_TEST_NODE=spawn` was requested, bypassing the worker pool.
 fn spawn_mode() -> bool {
     static SPAWN: OnceLock<bool> = OnceLock::new();
-    *SPAWN.get_or_init(|| std::env::var_os("RCGJS_TEST_NODE").is_some_and(|mode| mode == "spawn"))
+    *SPAWN.get_or_init(|| std::env::var_os("MIRES_TEST_NODE").is_some_and(|mode| mode == "spawn"))
 }
 
 /// One node process for `invocation`, spawned as the tests spawned it before the pool.
@@ -139,7 +139,7 @@ fn piped(arg: &str, program: &str) -> io::Result<std::process::Output> {
 fn timeout() -> Duration {
     static TIMEOUT: OnceLock<Duration> = OnceLock::new();
     *TIMEOUT.get_or_init(|| {
-        let seconds = std::env::var("RCGJS_TEST_NODE_TIMEOUT")
+        let seconds = std::env::var("MIRES_TEST_NODE_TIMEOUT")
             .ok()
             .and_then(|seconds| seconds.parse().ok())
             .filter(|&seconds| seconds > 0)

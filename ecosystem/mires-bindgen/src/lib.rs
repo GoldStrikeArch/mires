@@ -2428,4 +2428,322 @@ mod tests {
         assert_eq!(out.stats.components, 2);
         assert_eq!(out.stats.classes, 0);
     }
+
+    #[test]
+    fn react_ecosystem_radix_bivariance_primitive_props_and_typeof_enum() {
+        let dts = r#"
+            import * as React from "react";
+            declare const Primitive: {
+                button: React.ForwardRefExoticComponent<React.ComponentPropsWithoutRef<"button">>;
+                div: React.ForwardRefExoticComponent<React.ComponentPropsWithoutRef<"div">>;
+            };
+            declare const ActivationMode: {
+                readonly Automatic: "automatic";
+                readonly Manual: "manual";
+            };
+            export type ActivationMode = (typeof ActivationMode)[keyof typeof ActivationMode];
+
+            type PrimitiveButtonProps = React.ComponentPropsWithoutRef<typeof Primitive.button>;
+            export interface DialogProps {
+                children?: React.ReactNode | undefined;
+                open?: boolean | undefined;
+                onOpenChange?: {
+                    bivarianceHack(open: boolean): void;
+                }["bivarianceHack"] | undefined;
+                activationMode?: ActivationMode | undefined;
+            }
+            export declare const Dialog: React.FC<DialogProps>;
+
+            export interface DialogTriggerProps extends PrimitiveButtonProps {
+                asChild?: boolean | undefined;
+            }
+            export declare const DialogTrigger: React.ForwardRefExoticComponent<
+                DialogTriggerProps & React.RefAttributes<HTMLButtonElement>
+            >;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("@radix-ui/react-dialog".to_owned()),
+                use_mires_react: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("radix-style bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        assert!(out.code.contains("pub enum ActivationMode"), "{}", out.code);
+        assert!(out.code.contains("Automatic,"), "{}", out.code);
+        assert!(out.code.contains("Manual,"), "{}", out.code);
+        assert!(
+            out.code
+                .contains("on_open_change: Option<mires_react::Callback<bool>>,"),
+            "bivarianceHack indexed access should map to Callback<bool>:\n{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("/// Allowed values: `\"automatic\"` | `\"manual\"`\n        activation_mode: Option<String>,"),
+            "{}",
+            out.code
+        );
+        let trigger = out
+            .code
+            .split("pub fn DialogTrigger(")
+            .nth(1)
+            .expect("DialogTrigger section");
+        assert!(trigger.contains("disabled: Option<bool>,"), "{trigger}");
+        assert!(
+            trigger.contains("on_click: Option<mires_react::Callback<mires_react::MouseEvent>>,"),
+            "{trigger}"
+        );
+        assert!(trigger.contains("as_child: Option<bool>,"), "{trigger}");
+    }
+
+    #[test]
+    fn react_ecosystem_mui_overridable_polymorphic_and_string_union_algebra() {
+        let dts = r#"
+            import * as React from "react";
+            type DistributiveOmit<T, K extends keyof any> = T extends any ? Omit<T, K> : never;
+            type Overwrite<T, U> = DistributiveOmit<T, keyof U> & U;
+            type GenerateStringUnion<T> = Extract<
+                { [Key in keyof T]: true extends T[Key] ? Key : never }[keyof T],
+                string
+            >;
+            type OverridableStringUnion<T extends string, U = {}> = GenerateStringUnion<
+                Overwrite<Record<T, true>, U>
+            >;
+            export interface OverridableTypeMap {
+                props: {};
+                defaultComponent: React.ElementType;
+            }
+            export interface CommonProps {
+                className?: string | undefined;
+                style?: React.CSSProperties | undefined;
+            }
+            export type BaseProps<M extends OverridableTypeMap> = M["props"] & CommonProps;
+            export type OverrideProps<M extends OverridableTypeMap, C extends React.ElementType> =
+                BaseProps<M> & DistributiveOmit<React.ComponentPropsWithRef<C>, keyof BaseProps<M>>;
+            export type DefaultComponentProps<M extends OverridableTypeMap> =
+                BaseProps<M> & DistributiveOmit<React.ComponentPropsWithRef<M["defaultComponent"]>, keyof BaseProps<M>>;
+            export interface OverridableComponent<M extends OverridableTypeMap> {
+                <C extends React.ElementType>(props: { component: C } & OverrideProps<M, C>): React.JSX.Element | null;
+                (props: DefaultComponentProps<M>): React.JSX.Element | null;
+            }
+
+            export interface ButtonPropsVariantOverrides {}
+            export interface ButtonOwnProps {
+                children?: React.ReactNode;
+                disabled?: boolean | undefined;
+                variant?: OverridableStringUnion<"text" | "outlined" | "contained", ButtonPropsVariantOverrides> | undefined;
+                startIcon?: React.ReactNode;
+            }
+            export interface ButtonTypeMap<P = {}, D extends React.ElementType = "button"> {
+                props: P & ButtonOwnProps;
+                defaultComponent: D;
+            }
+            export type ExtendButtonBase<M extends OverridableTypeMap> =
+                ((props: { href: string } & OverrideProps<M, "a">) => React.JSX.Element)
+                & OverridableComponent<M>;
+
+            export declare const ActionButton: ExtendButtonBase<ButtonTypeMap>;
+
+            export interface PolymorphicBoxProps<C extends React.ElementType = "div"> {
+                as?: C;
+                padding?: number;
+            }
+            export declare function PolymorphicBox<C extends React.ElementType = "div">(
+                props: PolymorphicBoxProps<C> & Omit<React.ComponentPropsWithoutRef<C>, keyof PolymorphicBoxProps<C>>
+            ): React.JSX.Element;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("@mui/material".to_owned()),
+                use_mires_react: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("mui-style bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        let btn = out
+            .code
+            .split("pub fn ActionButton(")
+            .nth(1)
+            .expect("ActionButton section")
+            .split(");")
+            .next()
+            .expect("ActionButton params");
+        assert!(btn.contains("href: Option<String>,"), "{btn}");
+        assert!(btn.contains("component: Option<JsValue>,"), "{btn}");
+        assert!(btn.contains("disabled: Option<bool>,"), "{btn}");
+        assert!(btn.contains("style: Option<mires_react::Style>,"), "{btn}");
+        assert!(
+            btn.contains("on_click: Option<mires_react::Callback<mires_react::MouseEvent>>,"),
+            "{btn}"
+        );
+        assert!(
+            btn.contains("/// Allowed values: `\"contained\"` | `\"outlined\"` | `\"text\"`")
+                && btn.contains("variant: Option<String>,"),
+            "OverridableStringUnion should resolve to String with allowed values doc:\n{btn}"
+        );
+
+        let poly = out
+            .code
+            .split("pub fn PolymorphicBox(")
+            .nth(1)
+            .expect("PolymorphicBox section")
+            .split(");")
+            .next()
+            .expect("PolymorphicBox params");
+        assert!(poly.contains("r#as: Option<String>,"), "{poly}");
+        assert!(poly.contains("padding: Option<f64>,"), "{poly}");
+        assert!(poly.contains("class_name: Option<String>,"), "{poly}");
+        assert!(
+            poly.contains("children: Option<mires_react::ReactNode>,"),
+            "{poly}"
+        );
+    }
+
+    #[test]
+    fn react_ecosystem_tanstack_generics_unions_overloads_and_lucide_svg() {
+        let dts = r#"
+            import * as React from "react";
+            export type FlexRenderProps<TData, TValue = unknown> =
+                | { cell: TValue; header?: never; footer?: never }
+                | { header: TData; cell?: never; footer?: never }
+                | { footer: TData; cell?: never; header?: never };
+            export declare function FlexRender<TData, TValue = unknown>(
+                props: FlexRenderProps<TData, TValue>
+            ): string | number | bigint | boolean | Iterable<React.ReactNode> | Promise<React.ReactNode> | JSX.Element | null | undefined;
+
+            export declare function Subscribe<TSource>(props: {
+                source: TSource;
+                selector?: undefined;
+                children: React.ReactNode;
+            }): ReturnType<React.FunctionComponent>;
+            export declare function Subscribe<TSource, TSelected>(props: {
+                source: TSource;
+                selector: (state: TSource) => TSelected;
+                children: React.ReactNode;
+            }): ReturnType<React.FunctionComponent>;
+
+            export interface IconProps extends Omit<React.SVGProps<SVGSVGElement>, "ref"> {
+                size?: string | number;
+                absoluteStrokeWidth?: boolean;
+            }
+            export declare const CheckIcon: React.ForwardRefExoticComponent<IconProps & React.RefAttributes<SVGSVGElement>>;
+            export declare const UnusedIcon: React.ForwardRefExoticComponent<IconProps & React.RefAttributes<SVGSVGElement>>;
+            export declare const icons: { CheckIcon: typeof CheckIcon; UnusedIcon: typeof UnusedIcon };
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("ui-suite".to_owned()),
+                include: vec![
+                    "FlexRender".to_owned(),
+                    "Subscribe".to_owned(),
+                    "CheckIcon".to_owned(),
+                ],
+                use_mires_react: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("tanstack + lucide bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        assert!(
+            out.warnings.is_empty(),
+            "filtered-out `typeof` icons must not emit spurious warnings: {:?}",
+            out.warnings
+        );
+        assert_eq!(out.stats.components, 3, "{}", out.code);
+
+        let flex = out
+            .code
+            .split("pub fn FlexRender(")
+            .nth(1)
+            .expect("FlexRender")
+            .split(");")
+            .next()
+            .expect("FlexRender params");
+        assert!(flex.contains("cell: Option<JsValue>,"), "{flex}");
+        assert!(flex.contains("header: Option<JsValue>,"), "{flex}");
+        assert!(flex.contains("footer: Option<JsValue>,"), "{flex}");
+
+        let sub = out
+            .code
+            .split("pub fn Subscribe(")
+            .nth(1)
+            .expect("Subscribe")
+            .split(");")
+            .next()
+            .expect("Subscribe params");
+        assert!(sub.contains("source: JsValue,"), "{sub}");
+        assert!(
+            sub.contains("selector: Option<JsFn<(JsValue,), JsValue>>,"),
+            "{sub}"
+        );
+        assert!(sub.contains("children: mires_react::ReactNode,"), "{sub}");
+
+        let icon = out
+            .code
+            .split("pub fn CheckIcon(")
+            .nth(1)
+            .expect("CheckIcon")
+            .split(");")
+            .next()
+            .expect("CheckIcon params");
+        assert!(icon.contains("color: Option<String>,"), "{icon}");
+        assert!(icon.contains("stroke_width: Option<f64>,"), "{icon}");
+        assert!(
+            icon.contains("absolute_stroke_width: Option<bool>,"),
+            "{icon}"
+        );
+    }
+
+    #[test]
+    fn warns_when_react_components_emitted_without_react_flag() {
+        let dts = r#"
+            import * as React from "react";
+            export declare const FancyButton: React.FC<{ label: string }>;
+            export declare function Badge(props: { count: number }): React.JSX.Element;
+        "#;
+        let without_react = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("ui-kit".to_owned()),
+                use_mires_react: false,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("generate without --react");
+        assert!(
+            without_react
+                .warnings
+                .iter()
+                .any(|w| w.contains("2 React component export(s)") && w.contains("--react")),
+            "expected --react suggestion warning, got: {:?}",
+            without_react.warnings
+        );
+
+        let with_react = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("ui-kit".to_owned()),
+                use_mires_react: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("generate with --react");
+        assert!(
+            !with_react.warnings.iter().any(|w| w.contains("--react")),
+            "should not emit --react hint when --react is enabled: {:?}",
+            with_react.warnings
+        );
+    }
 }

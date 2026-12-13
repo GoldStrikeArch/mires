@@ -5,7 +5,7 @@
 //! 2. `Box::<MaybeUninit<Shared>>::new_uninit()` + `ptr::write` + `assume_init` + drop
 //!    (the `bytes::Bytes::drop` `_boxes` registration pattern).
 //! 3. `Box::into_raw` -> `alloc::alloc::dealloc` and `alloc` -> `Box::from_raw` -> drop.
-//! 4. `const` `vec![...]` (`patches/0023-native-vec.patch` `const fn rcgjs_vec_from_array`).
+//! 4. `const` `vec![...]` (`patches/0023-native-vec.patch` `const fn mires_vec_from_array`).
 
 #![no_std]
 #![no_main]
@@ -16,7 +16,7 @@ extern crate alloc;
 #[path = "prelude.rs"]
 mod prelude;
 
-use alloc::alloc::{Layout, alloc, dealloc};
+use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;

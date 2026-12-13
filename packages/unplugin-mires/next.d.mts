@@ -1,0 +1,60 @@
+import type { MiresBundlerOptions } from "./core.mjs";
+
+export type { MiresBundlerOptions } from "./core.mjs";
+
+export interface MiresNextWebpackContext {
+  readonly dir?: string;
+  readonly dev?: boolean;
+  readonly isServer?: boolean;
+  readonly nextRuntime?: "nodejs" | "edge";
+}
+
+export interface MiresNextWebpackConfig {
+  plugins?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface MiresNextConfig {
+  webpack?: (
+    config: MiresNextWebpackConfig,
+    context: MiresNextWebpackContext
+  ) => MiresNextWebpackConfig;
+  [key: string]: unknown;
+}
+
+/**
+ * Wraps a Next.js configuration object to compile a Mires Rust crate with Webpack.
+ */
+export function withMires<T extends MiresNextConfig = MiresNextConfig>(
+  nextConfig?: T,
+  miresOptions?: MiresBundlerOptions
+): T & {
+  webpack: (
+    config: MiresNextWebpackConfig,
+    context?: MiresNextWebpackContext
+  ) => MiresNextWebpackConfig;
+};
+
+/**
+ * Curried helper for composing Mires with other Next.js plugins.
+ */
+export function createWithMires(
+  miresOptions?: MiresBundlerOptions
+): <T extends MiresNextConfig = MiresNextConfig>(
+  nextConfig?: T
+) => T & {
+  webpack: (
+    config: MiresNextWebpackConfig,
+    context?: MiresNextWebpackContext
+  ) => MiresNextWebpackConfig;
+};
+
+/**
+ * Synchronously compiles the Mires crate and returns a POSIX-relative alias map
+ * for Next.js `turbopack.resolveAlias`.
+ */
+export function getMiresTurbopackAliases(
+  miresOptions?: MiresBundlerOptions
+): Record<string, string>;
+
+export default withMires;

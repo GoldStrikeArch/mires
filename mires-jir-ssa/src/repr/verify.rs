@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
-use rcgjs_object::jir::semantic::{BinaryOp, TypeId};
-use rcgjs_object::jir::types::{
+use mires_object::jir::semantic::{BinaryOp, TypeId};
+use mires_object::jir::types::{
     AdtKind, SigAbi, SigTable, TransparentField, TypeDescriptor, TypeKind, TypeTable,
 };
-use rcgjs_object::jir::verify::{VerifyError, VerifyErrorKind};
+use mires_object::jir::verify::{VerifyError, VerifyErrorKind};
 
 use super::{
     Carrier, CarrierPolicy, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee,

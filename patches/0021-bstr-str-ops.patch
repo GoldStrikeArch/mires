@@ -6,16 +6,16 @@
  /// the `str` type.
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_cmp"]
-+fn rcgjs_str_cmp(a: &str, b: &str) -> Ordering {
++#[rustc_diagnostic_item = "mires_str_cmp"]
++fn mires_str_cmp(a: &str, b: &str) -> Ordering {
 +    a.as_bytes().cmp(b.as_bytes())
 +}
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_eq"]
++#[rustc_diagnostic_item = "mires_str_eq"]
 +#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
-+const fn rcgjs_str_eq(a: &str, b: &str) -> bool {
++const fn mires_str_eq(a: &str, b: &str) -> bool {
 +    a.as_bytes() == b.as_bytes()
 +}
 +
@@ -24,7 +24,7 @@
      #[inline]
      fn cmp(&self, other: &str) -> Ordering {
 -        self.as_bytes().cmp(other.as_bytes())
-+        rcgjs_str_cmp(self, other)
++        mires_str_cmp(self, other)
      }
  }
  
@@ -33,7 +33,7 @@
      #[inline]
      fn eq(&self, other: &str) -> bool {
 -        self.as_bytes() == other.as_bytes()
-+        rcgjs_str_eq(self, other)
++        mires_str_eq(self, other)
      }
  }
  
@@ -56,8 +56,8 @@
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_find_char"]
-+fn rcgjs_str_find_char(haystack: &str, mut start: usize, end: usize, needle: char) -> usize {
++#[rustc_diagnostic_item = "mires_str_find_char"]
++fn mires_str_find_char(haystack: &str, mut start: usize, end: usize, needle: char) -> usize {
 +    let mut utf8_encoded = [0u8; char::MAX_LEN_UTF8];
 +    let utf8_size = needle.encode_utf8(&mut utf8_encoded).len();
 +    let last_byte = utf8_encoded[utf8_size - 1];
@@ -91,8 +91,8 @@
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_rfind_char"]
-+fn rcgjs_str_rfind_char(haystack: &str, start: usize, mut end: usize, needle: char) -> usize {
++#[rustc_diagnostic_item = "mires_str_rfind_char"]
++fn mires_str_rfind_char(haystack: &str, start: usize, mut end: usize, needle: char) -> usize {
 +    let mut utf8_encoded = [0u8; char::MAX_LEN_UTF8];
 +    let utf8_size = needle.encode_utf8(&mut utf8_encoded).len();
 +    let last_byte = utf8_encoded[utf8_size - 1];
@@ -120,22 +120,22 @@
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_starts_with"]
-+fn rcgjs_str_starts_with(haystack: &str, needle: &str) -> bool {
++#[rustc_diagnostic_item = "mires_str_starts_with"]
++fn mires_str_starts_with(haystack: &str, needle: &str) -> bool {
 +    haystack.as_bytes().starts_with(needle.as_bytes())
 +}
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_ends_with"]
-+fn rcgjs_str_ends_with(haystack: &str, needle: &str) -> bool {
++#[rustc_diagnostic_item = "mires_str_ends_with"]
++fn mires_str_ends_with(haystack: &str, needle: &str) -> bool {
 +    haystack.as_bytes().ends_with(needle.as_bytes())
 +}
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_contains"]
-+fn rcgjs_str_contains(haystack: &str, needle: &str) -> bool {
++#[rustc_diagnostic_item = "mires_str_contains"]
++fn mires_str_contains(haystack: &str, needle: &str) -> bool {
 +    if needle.is_empty() {
 +        return true;
      }
@@ -145,13 +145,13 @@
 +    if needle.len() == haystack.len() {
 +        return needle == haystack;
 +    }
-+    rcgjs_str_find_str(haystack, 0, haystack.len(), needle) != usize::MAX
++    mires_str_find_str(haystack, 0, haystack.len(), needle) != usize::MAX
  }
  
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_find_str"]
-+fn rcgjs_str_find_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize {
++#[rustc_diagnostic_item = "mires_str_find_str"]
++fn mires_str_find_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize {
 +    let nb = needle.as_bytes();
 +    if nb.is_empty() || start > end || end > haystack.len() || end - start < nb.len() {
 +        return usize::MAX;
@@ -167,8 +167,8 @@
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_rfind_str"]
-+fn rcgjs_str_rfind_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize {
++#[rustc_diagnostic_item = "mires_str_rfind_str"]
++fn mires_str_rfind_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize {
 +    let nb = needle.as_bytes();
 +    if nb.is_empty() || start > end || end > haystack.len() || end - start < nb.len() {
 +        return usize::MAX;
@@ -227,7 +227,7 @@
 -                self.finger = self.finger_back;
 -                return None;
 -            }
-+        let idx = rcgjs_str_find_char(self.haystack, self.finger, self.finger_back, self.needle);
++        let idx = mires_str_find_char(self.haystack, self.finger, self.finger_back, self.needle);
 +        if idx != usize::MAX {
 +            self.finger = idx + self.utf8_size();
 +            Some((idx, self.finger))
@@ -286,7 +286,7 @@
 -                // found nothing, exit
 -                return None;
 -            }
-+        let idx = rcgjs_str_rfind_char(self.haystack, self.finger, self.finger_back, self.needle);
++        let idx = mires_str_rfind_char(self.haystack, self.finger, self.finger_back, self.needle);
 +        if idx != usize::MAX {
 +            self.finger_back = idx;
 +            Some((idx, idx + self.utf8_size()))
@@ -306,7 +306,7 @@
 -            let mut buffer = [0u8; 4];
 -            self.encode_utf8(&mut buffer).is_contained_in(haystack)
 -        }
-+        rcgjs_str_find_char(haystack, 0, haystack.len(), self) != usize::MAX
++        mires_str_find_char(haystack, 0, haystack.len(), self) != usize::MAX
      }
  
      #[inline]
@@ -317,7 +317,7 @@
 -        self.encode_utf8(&mut [0u8; 4]).strip_suffix_of(haystack)
 +        let mut buffer = [0u8; 4];
 +        let encoded = self.encode_utf8(&mut buffer);
-+        if rcgjs_str_ends_with(haystack, encoded) {
++        if mires_str_ends_with(haystack, encoded) {
 +            let start = haystack.len() - encoded.len();
 +            // SAFETY: suffix was just verified to exist at a char boundary.
 +            unsafe { Some(haystack.get_unchecked(..start)) }
@@ -332,7 +332,7 @@
      #[inline]
      fn is_prefix_of(self, haystack: &str) -> bool {
 -        haystack.as_bytes().starts_with(self.as_bytes())
-+        rcgjs_str_starts_with(haystack, self)
++        mires_str_starts_with(haystack, self)
      }
  
      /// Checks whether the pattern matches anywhere in the haystack
@@ -363,7 +363,7 @@
 -            }
 -            _ => self == haystack,
 -        }
-+        rcgjs_str_contains(haystack, self)
++        mires_str_contains(haystack, self)
      }
  
      /// Removes the pattern from the front of haystack, if it matches.
@@ -381,7 +381,7 @@
          Self::Searcher<'a>: ReverseSearcher<'a>,
      {
 -        haystack.as_bytes().ends_with(self.as_bytes())
-+        rcgjs_str_ends_with(haystack, self)
++        mires_str_ends_with(haystack, self)
      }
  
      /// Removes the pattern from the back of haystack, if it matches.
@@ -408,7 +408,7 @@
 -                        true,
 -                    )
 +                let idx =
-+                    rcgjs_str_find_str(self.haystack, searcher.position, searcher.end, self.needle);
++                    mires_str_find_str(self.haystack, searcher.position, searcher.end, self.needle);
 +                if idx != usize::MAX {
 +                    let match_end = idx + self.needle.len();
 +                    searcher.position = match_end;
@@ -439,7 +439,7 @@
 -                        self.needle.as_bytes(),
 -                        true,
 -                    )
-+                let idx = rcgjs_str_rfind_str(
++                let idx = mires_str_rfind_str(
 +                    self.haystack,
 +                    searcher.position,
 +                    searcher.end,

@@ -2,11 +2,11 @@ rustc_codegen_js: mark FromStr for host dec2flt and delegate f32/f64 Formatter f
 
 Mark `core::str::FromStr` with a private compiler-owned diagnostic item so the
 backend recognizes `<f64 as FromStr>::from_str` and `<f32 as FromStr>::from_str`
-by exact rustc identity (never by path/symbol substrings), allowing `jsc-link`
+by exact rustc identity (never by path/symbol substrings), allowing `mires-link`
 to replace their bodies with host-delegated IEEE-754 parsing and drop `dec2flt`.
 
 Delegate `f32` and `f64` `Display`/`Debug`/`LowerExp`/`UpperExp` formatting in
-`core::fmt::float` to `rcgjs_fmt_float_parts` feeding `Formatter::pad_formatted_parts`,
+`core::fmt::float` to `mires_fmt_float_parts` feeding `Formatter::pad_formatted_parts`,
 preserving 100% of `Formatter` width/alignment/fill/zero-pad/error semantics
 while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 
@@ -16,7 +16,7 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
  /// ```
  #[stable(feature = "rust1", since = "1.0.0")]
  #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-+#[rustc_diagnostic_item = "rcgjs_from_str"]
++#[rustc_diagnostic_item = "mires_from_str"]
  pub const trait FromStr: Sized {
      /// The associated error which can be returned from parsing.
      #[stable(feature = "rust1", since = "1.0.0")]
@@ -98,7 +98,7 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +}
 +
 +#[inline(never)]
-+fn rcgjs_pad_float(
++fn mires_pad_float(
 +    fmt: &mut Formatter<'_>,
 +    val: f64,
 +    is_f32: u8,
@@ -106,7 +106,7 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +    param: u16,
 +) -> Result {
 +    unsafe extern "C" {
-+        fn rcgjs_fmt_float_parts(
++        fn mires_fmt_float_parts(
 +            val: f64,
 +            is_f32: u8,
 +            mode: u8,
@@ -119,9 +119,9 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +    let mut buf = [0u8; 800];
 +    let mut meta = [0usize; 10];
 +    let force_sign = if fmt.sign_plus() { 1u8 } else { 0u8 };
-+    // SAFETY: `rcgjs_fmt_float_parts` writes valid ASCII into `buf[..800]` and at most 4 parts into `meta[..10]`.
++    // SAFETY: `mires_fmt_float_parts` writes valid ASCII into `buf[..800]` and at most 4 parts into `meta[..10]`.
 +    unsafe {
-+        rcgjs_fmt_float_parts(
++        mires_fmt_float_parts(
 +            val,
 +            is_f32,
 +            mode,
@@ -142,7 +142,7 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +    while i < nparts && i < 4 {
 +        let kind = meta[2 + 2 * i];
 +        let arg = meta[3 + 2 * i];
-+        // SAFETY: `rcgjs_fmt_float_parts` guarantees `start + len <= buf.len()` and `i < 4`.
++        // SAFETY: `mires_fmt_float_parts` guarantees `start + len <= buf.len()` and `i < 4`.
 +        unsafe {
 +            *parts.get_unchecked_mut(i) = if kind == 0 {
 +                let start = arg >> 16;
@@ -156,7 +156,7 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
      }
 +    let count = if nparts <= 4 { nparts } else { 4 };
 +    let formatted = numfmt::Formatted { sign, parts: unsafe { parts.get_unchecked(..count) } };
-+    // SAFETY: `rcgjs_fmt_float_parts` writes only ASCII bytes into `buf`.
++    // SAFETY: `mires_fmt_float_parts` writes only ASCII bytes into `buf`.
 +    unsafe { fmt.pad_formatted_parts(&formatted) }
  }
  
@@ -167,11 +167,11 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +            impl Debug for $ty {
 +                fn fmt(&self, fmt: &mut Formatter<'_>) -> Result {
 +                    if let Some(precision) = fmt.options.get_precision() {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 0, precision)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 0, precision)
 +                    } else if self.already_rounded_value_should_use_exponential() {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 4, 0)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 4, 0)
 +                    } else {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 1, 1)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 1, 1)
 +                    }
 +                }
 +            }
@@ -180,9 +180,9 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +            impl Display for $ty {
 +                fn fmt(&self, fmt: &mut Formatter<'_>) -> Result {
 +                    if let Some(precision) = fmt.options.get_precision() {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 0, precision)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 0, precision)
 +                    } else {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 1, 0)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 1, 0)
 +                    }
 +                }
 +            }
@@ -191,9 +191,9 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +            impl LowerExp for $ty {
 +                fn fmt(&self, fmt: &mut Formatter<'_>) -> Result {
 +                    if let Some(precision) = fmt.options.get_precision() {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 2, precision)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 2, precision)
 +                    } else {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 4, 0)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 4, 0)
 +                    }
 +                }
 +            }
@@ -202,9 +202,9 @@ while dropping `core::num::imp::flt2dec` (Grisu/Dragon4/BigNum).
 +            impl UpperExp for $ty {
 +                fn fmt(&self, fmt: &mut Formatter<'_>) -> Result {
 +                    if let Some(precision) = fmt.options.get_precision() {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 3, precision)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 3, precision)
 +                    } else {
-+                        rcgjs_pad_float(fmt, *self as f64, $is_f32, 5, 0)
++                        mires_pad_float(fmt, *self as f64, $is_f32, 5, 0)
 +                    }
 +                }
 +            }

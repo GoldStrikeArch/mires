@@ -1,6 +1,6 @@
 //! 293 with `middle` marked `#[inline(always)]`.
 //!
-//! Without MIR inlining this is 293's direct call. With `JSC_RUST_MIR_INLINE=on` rustc inlines
+//! Without MIR inlining this is 293's direct call. With `MIRES_RUST_MIR_INLINE=on` rustc inlines
 //! `middle` into `guarded_inlined`: the call disappears, and `middle`'s `UnwindTerminate(Abi)` edge
 //! is left inside the caller, whose cleanup for `Guard` rustc had already removed. In unwind mode
 //! the backend refuses both forms and names the inlined function and the fix. Under the default

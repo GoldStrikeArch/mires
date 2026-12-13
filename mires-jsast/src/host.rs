@@ -1,9 +1,9 @@
-//! The dynamic host operations identified by `rcgjs.host.*` markers.
+//! The dynamic host operations identified by `mires.host.*` markers.
 //! Both compiler lanes use this contract after decoding the marker identity.
 
 use std::fmt;
 
-pub use rcgjs_object::ident::{extern_import_name, fnv1a64, readable_ident};
+pub use mires_object::ident::{extern_import_name, fnv1a64, readable_ident};
 
 use crate::evaluation::{captured, OperandEvaluation};
 use crate::jsast::{self, BinOp, Expr, UnOp};

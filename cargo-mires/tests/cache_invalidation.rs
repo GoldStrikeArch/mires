@@ -1,9 +1,9 @@
 //! End-to-end cache-invalidation tests for `cargo-mires`.
 //!
-//! Verifies that changing `jsc-link` (or its embedded `runtime/shim.js`) forces
+//! Verifies that changing `mires-link` (or its embedded `runtime/shim.js`) forces
 //! Cargo to relink the final program crate (and `cargo mires test` binaries)
 //! without recompiling cached dependency `.rlib`s, while leaving builds fully
-//! cached when `jsc-link` is unchanged.
+//! cached when `mires-link` is unchanged.
 
 #[cfg(unix)]
 mod unix_e2e {
@@ -33,13 +33,13 @@ mod unix_e2e {
         dir
     }
 
-    fn write_linker_wrapper(path: &Path, tag: &str, real_jsc_link: &Path) {
+    fn write_linker_wrapper(path: &Path, tag: &str, real_mires_link: &Path) {
         let script = format!(
             "#!/bin/sh\n\
              # {tag}\n\
              printf '%s:%s\\n' '{tag}' \"$*\" >> \"$MIRES_TEST_LINK_LOG\"\n\
              exec '{}' \"$@\"\n",
-            real_jsc_link.display()
+            real_mires_link.display()
         );
         fs::write(path, script).expect("write linker wrapper script");
         let mut perms = fs::metadata(path).expect("stat wrapper").permissions();
@@ -92,14 +92,14 @@ mod unix_e2e {
     }
 
     #[test]
-    #[ignore = "requires prebuilt release backend (`cargo build --release -p rustc_codegen_mires -p jsc-link`); run with -- --ignored"]
-    fn jsc_link_hash_change_relinks_program_and_tests_without_recompiling_deps() {
+    #[ignore = "requires prebuilt release backend (`cargo build --release -p rustc_codegen_mires -p mires-link`); run with -- --ignored"]
+    fn mires_link_hash_change_relinks_program_and_tests_without_recompiling_deps() {
         let root = repo_root();
-        let real_jsc_link = root.join("target/release/jsc-link");
+        let real_mires_link = root.join("target/release/mires-link");
         assert!(
-            real_jsc_link.is_file(),
-            "missing prebuilt `{}`; run `cargo build --release -p rustc_codegen_mires -p jsc-link` first",
-            real_jsc_link.display()
+            real_mires_link.is_file(),
+            "missing prebuilt `{}`; run `cargo build --release -p rustc_codegen_mires -p mires-link` first",
+            real_mires_link.display()
         );
 
         let cargo_mires = PathBuf::from(env!("CARGO_BIN_EXE_cargo-mires"));
@@ -164,10 +164,10 @@ mod unix_e2e {
         )
         .expect("write app lib.rs");
 
-        let wrapper_v1 = tmp.join("jsc-link-v1.sh");
-        let wrapper_v2 = tmp.join("jsc-link-v2.sh");
-        write_linker_wrapper(&wrapper_v1, "v1-alpha", &real_jsc_link);
-        write_linker_wrapper(&wrapper_v2, "v2-beta-different-bytes", &real_jsc_link);
+        let wrapper_v1 = tmp.join("mires-link-v1.sh");
+        let wrapper_v2 = tmp.join("mires-link-v2.sh");
+        write_linker_wrapper(&wrapper_v1, "v1-alpha", &real_mires_link);
+        write_linker_wrapper(&wrapper_v2, "v2-beta-different-bytes", &real_mires_link);
 
         let log_file = tmp.join("link.log");
         let target_dir = tmp.join("target");
@@ -191,7 +191,7 @@ mod unix_e2e {
                     &root.to_string_lossy(),
                 ])
                 .env_remove("CARGO_INCREMENTAL")
-                .env("JSC_LINK_BIN", wrapper)
+                .env("MIRES_LINK_BIN", wrapper)
                 .env("MIRES_TEST_LINK_LOG", &log_file)
                 .output()
                 .expect("run cargo-mires build");
@@ -212,7 +212,7 @@ mod unix_e2e {
         assert_eq!(count_link_invocations(&log1, "v1-alpha"), 1);
         assert_eq!(count_emit_runtime_invocations(&log1, "v1-alpha"), 1);
 
-        // 2. Rebuild with wrapper_v2 (different jsc_link_sha256, identical dylib_sha256).
+        // 2. Rebuild with wrapper_v2 (different mires_link_sha256, identical dylib_sha256).
         //    Must relink `cache_app` via wrapper_v2 while keeping `cache_dep` cached.
         fs::write(&log_file, "").expect("reset link log");
         run_build(&wrapper_v2);
@@ -220,13 +220,13 @@ mod unix_e2e {
         assert_eq!(dep_rlib_after, dep_rlib_path);
         assert_eq!(
             dep_mtime_after, dep_mtime_before,
-            "cache_dep rlib should NOT be recompiled when only jsc-link changes"
+            "cache_dep rlib should NOT be recompiled when only mires-link changes"
         );
         let log2 = fs::read_to_string(&log_file).expect("read link log 2");
         assert_eq!(
             count_link_invocations(&log2, "v2-beta-different-bytes"),
             1,
-            "program crate must relink when jsc_link_sha256 changes; log:\n{log2}"
+            "program crate must relink when mires_link_sha256 changes; log:\n{log2}"
         );
         assert_eq!(
             count_emit_runtime_invocations(&log2, "v2-beta-different-bytes"),
@@ -240,14 +240,14 @@ mod unix_e2e {
         assert_eq!(
             count_link_invocations(&log3, "v2-beta-different-bytes"),
             0,
-            "program crate should stay cached when jsc_link_sha256 is unchanged; log:\n{log3}"
+            "program crate should stay cached when mires_link_sha256 is unchanged; log:\n{log3}"
         );
         assert_eq!(
             count_emit_runtime_invocations(&log3, "v2-beta-different-bytes"),
             1
         );
 
-        // 4. `cargo mires test --no-run` must also relink test binaries when jsc-link changes.
+        // 4. `cargo mires test --no-run` must also relink test binaries when mires-link changes.
         let run_test_no_run = |wrapper: &Path| {
             let output = Command::new(&cargo_mires)
                 .args([
@@ -264,7 +264,7 @@ mod unix_e2e {
                     &root.to_string_lossy(),
                 ])
                 .env_remove("CARGO_INCREMENTAL")
-                .env("JSC_LINK_BIN", wrapper)
+                .env("MIRES_LINK_BIN", wrapper)
                 .env("MIRES_TEST_LINK_LOG", &log_file)
                 .output()
                 .expect("run cargo-mires test --no-run");
@@ -289,7 +289,7 @@ mod unix_e2e {
         let tlog2 = fs::read_to_string(&log_file).expect("read test log 2");
         assert!(
             count_link_invocations(&tlog2, "v2-beta-different-bytes") >= 1,
-            "test binary must relink when jsc_link_sha256 changes; log:\n{tlog2}"
+            "test binary must relink when mires_link_sha256 changes; log:\n{tlog2}"
         );
 
         let _ = fs::remove_dir_all(&tmp);

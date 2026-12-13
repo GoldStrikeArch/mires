@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# Builds the rustc_codegen_js backend dylib and the jsc-link binary, and prints
+# Builds the rustc_codegen_js backend dylib and the mires-link binary, and prints
 # both paths (the dylib first, so a caller reading one line still gets it).
 #
 #   scripts/build.sh [extra cargo args...]
 #
 # The compiler is two programs now: the dylib rustc loads, which turns MIR into
-# object files, and `jsc-link`, which turns object files into a program. The
+# object files, and `mires-link`, which turns object files into a program. The
 # dylib execs its sibling, so the two are always built together.
 #
 # The nightly used is pinned by ./rust-toolchain.toml, so plain `cargo` picks it
@@ -27,11 +27,11 @@ Darwin) dylib="$root/target/release/librustc_codegen_mires.dylib" ;;
 *) dylib="$root/target/release/librustc_codegen_mires.so" ;;
 esac
 
-linker="$root/target/release/jsc-link"
+linker="$root/target/release/mires-link"
 cli="$root/target/release/cargo-mires"
 
 cd "$root"
-cargo build --release -p rustc_codegen_mires -p jsc-link -p cargo-mires "$@"
+cargo build --release -p rustc_codegen_mires -p mires-link -p cargo-mires "$@"
 
 if [ ! -f "$dylib" ]; then
 	echo "build.sh: cargo succeeded but $dylib is missing" >&2
@@ -41,7 +41,7 @@ fi
 
 if [ ! -f "$linker" ]; then
 	echo "build.sh: cargo succeeded but $linker is missing" >&2
-	echo "build.sh: check that jsc-link/Cargo.toml declares [[bin]] jsc-link" >&2
+	echo "build.sh: check that mires-link/Cargo.toml declares [[bin]] mires-link" >&2
 	exit 1
 fi
 

@@ -350,10 +350,10 @@ mod tests {
         assert_eq!(SafeRelPath::parse_normalized(".").unwrap(), None);
         assert_eq!(SafeRelPath::parse_normalized("./").unwrap(), None);
         assert_eq!(
-            SafeRelPath::parse_normalized("./bin/jsc-link")
+            SafeRelPath::parse_normalized("./bin/mires-link")
                 .unwrap()
                 .map(SafeRelPath::into_string),
-            Some("bin/jsc-link".to_owned())
+            Some("bin/mires-link".to_owned())
         );
         assert_eq!(
             SafeRelPath::parse_normalized("empty/sub/")

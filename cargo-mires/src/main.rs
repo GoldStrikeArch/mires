@@ -5,6 +5,7 @@ mod bindgen;
 mod build;
 mod cli;
 mod compile;
+mod doctor;
 mod error;
 mod link;
 mod metadata;
@@ -26,7 +27,7 @@ use cli::Command;
 
 fn main() -> ExitCode {
     // Dual/triple role binary:
-    // 1. Link wrapper (`JSC_LINK_BIN`) for `cargo mires test` binaries to root & export `main()`.
+    // 1. Link wrapper (`MIRES_LINK_BIN`) for `cargo mires test` binaries to root & export `main()`.
     if env::var_os(wrapper::ENV_LINK_WRAPPER).as_deref() == Some(std::ffi::OsStr::new("1")) {
         return wrapper::run_link_wrapper();
     }
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         Command::Toolchain(cmd) => toolchain::run_toolchain_cmd(&cmd),
         Command::Bindgen(opts) => bindgen::run_bindgen(&opts),
         Command::Scaffold(opts) => scaffold::run(&opts),
+        Command::Doctor(opts) => doctor::run_doctor(&opts),
     };
 
     match result {

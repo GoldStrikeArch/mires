@@ -1525,19 +1525,19 @@ mod tests {
 
         // Plain identifier getters use `Shape::Get` (`g-` / `gn`).
         assert!(
-            expanded.contains("rcgjs.ext.3.g-.-.0,12.initialCount"),
+            expanded.contains("mires.ext.3.g-.-.0,12.initialCount"),
             "{expanded}"
         );
         assert!(
-            expanded.contains("rcgjs.ext.3.gn.-.0,5.label"),
+            expanded.contains("mires.ext.3.gn.-.0,5.label"),
             "{expanded}"
         );
         assert!(
-            expanded.contains("rcgjs.ext.3.g-.-.0,8.onChange"),
+            expanded.contains("mires.ext.3.g-.-.0,8.onChange"),
             "{expanded}"
         );
         // Non-identifier key uses `Shape::Index` (`i-`) with `"data-id"` argument.
-        assert!(expanded.contains("rcgjs.ext.3.i-.-.0,0."), "{expanded}");
+        assert!(expanded.contains("mires.ext.3.i-.-.0,0."), "{expanded}");
         assert!(
             expanded.contains(r#"__mires_get (* self , "data-id")"#),
             "{expanded}"
@@ -1545,7 +1545,7 @@ mod tests {
         // Mutable field emits `set_count` with `Shape::Set` (`t-`), readonly fields do not.
         assert!(expanded.contains("pub fn set_count"), "{expanded}");
         assert!(
-            expanded.contains("rcgjs.ext.3.t-.-.0,5.count"),
+            expanded.contains("mires.ext.3.t-.-.0,5.count"),
             "{expanded}"
         );
         assert!(!expanded.contains("fn set_initial_count"), "{expanded}");
@@ -1588,8 +1588,8 @@ mod tests {
         assert!(!expanded.contains("fn set_fixed_id"), "{expanded}");
         assert!(expanded.contains("pub fn set_aria_label"), "{expanded}");
         // Optional non-identifier getter uses `in` and setter uses `j-` with JsValue conversion.
-        assert!(expanded.contains("rcgjs.ext.3.in.-.0,0."), "{expanded}");
-        assert!(expanded.contains("rcgjs.ext.3.j-.-.0,0."), "{expanded}");
+        assert!(expanded.contains("mires.ext.3.in.-.0,0."), "{expanded}");
+        assert!(expanded.contains("mires.ext.3.j-.-.0,0."), "{expanded}");
         assert!(
             expanded.contains("mires_js :: __export :: JsValue :: undefined ()"),
             "{expanded}"
@@ -1694,8 +1694,8 @@ mod tests {
         assert_eq!(extract_ts_const(&raw), "{ type: string }");
         assert!(raw.contains("pub fn r#type"), "{raw}");
         assert!(raw.contains("pub fn set_type"), "{raw}");
-        assert!(raw.contains("rcgjs.ext.3.g-.-.0,4.type"), "{raw}");
-        assert!(raw.contains("rcgjs.ext.3.t-.-.0,4.type"), "{raw}");
+        assert!(raw.contains("mires.ext.3.g-.-.0,4.type"), "{raw}");
+        assert!(raw.contains("mires.ext.3.t-.-.0,4.type"), "{raw}");
     }
 
     #[test]

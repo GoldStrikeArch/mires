@@ -37,7 +37,7 @@ use mires_marker_abi::export::{
     parse_export_schema, ExportSchemaWire, EXPORT_SCHEMA_CONST_NAME, FROM_JS_SCHEMA_CONST_NAME,
     TO_JS_SCHEMA_CONST_NAME,
 };
-use rcgjs_object::ident::{self, extern_import_name, readable_ident};
+use mires_object::ident::{self, extern_import_name, readable_ident};
 use rustc_abi::{FieldIdx, Size};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
@@ -624,7 +624,7 @@ impl<'tcx> Namer<'tcx> {
 
 /// The local a `#[js_extern]` import binds, stable across crates and unique per (module, name).
 ///
-/// Shared with `jsc-link` through [`rcgjs_object::ident::extern_import_name`].
+/// Shared with `mires-link` through [`mires_object::ident::extern_import_name`].
 pub(crate) fn extern_import(module: &str, name: &str) -> String {
     extern_import_name(module, name)
 }
@@ -632,7 +632,7 @@ pub(crate) fn extern_import(module: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgjs_object::ident::fnv1a64;
+    use mires_object::ident::fnv1a64;
 
     #[test]
     fn readable_names_satisfy_the_link_invariants() {

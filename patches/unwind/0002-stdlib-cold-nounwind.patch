@@ -4,7 +4,7 @@ Under `-Cpanic=unwind` with `mires-std`, ordinary `core`/`alloc` panics (`panic_
 `panic_bounds_check`, `Option::unwrap`, `Result::unwrap`, `assert_eq!`, slice/str index panics,
 `RawVec` capacity overflow) raise a catchable JS panic caught by `std::panic::catch_unwind`.
 They MUST NOT be marked `#[rustc_nounwind]`, or `rustc` omits `UnwindAction::Cleanup` edges and
-live `Drop` guards are silently skipped on unwind. Whole-program `prune_invoke` in `jsc-link`
+live `Drop` guards are silently skipped on unwind. Whole-program `prune_invoke` in `mires-link`
 already prunes cleanup edges automatically whenever a program uses an aborting `#[panic_handler]`
 or has no live droppable values.
 

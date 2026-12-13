@@ -1,10 +1,10 @@
 use super::*;
-use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::semantic::{
+use mires_object::jir::origin::CallerLocation;
+use mires_object::jir::semantic::{
     AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, HostPayload,
 };
-use rcgjs_object::jir::types::{AdtKind, SigAbi, TypeKind};
-use rcgjs_object::jir::verify::VerifyErrorKind;
+use mires_object::jir::types::{AdtKind, SigAbi, TypeKind};
+use mires_object::jir::verify::VerifyErrorKind;
 
 #[test]
 fn repr_mut_visitors_and_func_helpers() {
@@ -143,7 +143,7 @@ fn rblock_all_ops_and_invoke_op_preserve_separation() {
 
 #[test]
 fn invoke_op_round_trips_all_throwing_variants_and_rejects_non_throwing() {
-    use rcgjs_object::jir::interns::BytesId;
+    use mires_object::jir::interns::BytesId;
 
     let non_throwing = Op::value(ValueId(0), OriginId(0), OpKind::Const(ConstTree::Unit));
     assert_eq!(
@@ -227,7 +227,7 @@ fn carrier_policy_covers_every_carrier_variant() {
 fn test_type_table() -> TypeTable {
     use std::num::NonZeroU64;
 
-    use rcgjs_object::jir::types::{
+    use mires_object::jir::types::{
         AdtMeta, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, PointerForm,
         TypeDescriptor,
     };
@@ -720,7 +720,7 @@ fn verifier_handles_more_than_64_values_and_cells() {
     reason = "covers Binary, Repeat, Discriminant, SliceView, Intrinsic, Spill, and Call verifier rejections"
 )]
 fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
-    use rcgjs_object::jir::types::{
+    use mires_object::jir::types::{
         AdtMeta, EnumTagLayout, IntFacts, IntWidth, JsFacts, LayoutFacts, SigDescriptor,
         TypeDescriptor, VariantDescriptor,
     };
@@ -1036,8 +1036,8 @@ fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
 
 #[test]
 fn verified_func_enforces_verification_and_stage_transitions() {
-    use rcgjs_object::jir::semantic::InlineHint;
-    use rcgjs_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+    use mires_object::jir::semantic::InlineHint;
+    use mires_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
 
     let mut interns = Interns::new();
     let i32_ty = TypeId(1);

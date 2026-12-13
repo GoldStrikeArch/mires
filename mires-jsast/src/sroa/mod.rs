@@ -32,13 +32,11 @@ mod tests;
 use std::ops::ControlFlow;
 
 use crate::jsast::{
-    self, try_walk_expr, try_walk_stmt, ArgOrElem, ArrowBody, AssignTarget, Expr, Stmt, TryVisit,
+    self, try_walk_expr, try_walk_stmt, ArgOrElem, AssignTarget, Expr, Stmt, TryVisit,
 };
-use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
+use mires_object::opts::{EcmaTarget, OptimizerMode};
 
-use self::alias::{
-    forward_stable_aliases_in_place, rewrite_stmt_tracked, AliasPassOutcome, FreshAllocations,
-};
+use self::alias::{forward_stable_aliases_in_place, AliasPassOutcome, FreshAllocations};
 use self::analyze::{TryCatchOpaqueCache, MAX_ARRAY_LEN};
 use self::box_sink::sink_boxed_array_inits_in_place;
 use self::pod_slot::{is_single_slot_array_init, scalarize_pod_init_slots_in_place};
@@ -67,12 +65,7 @@ pub fn optimize_jir_for_speed_tracked(
 
     let presence = match &decl {
         Stmt::FunctionDecl { params, body, .. } => SroaPresence::scan_fn(params, body),
-        other => {
-            if !stmt_has_literal_rewrite_candidate(other) {
-                return (decl, false);
-            }
-            return (rewrite_stmt_tracked(decl).0, false);
-        }
+        _ => return (decl, false),
     };
 
     let mut may_pod = presence.has_uninit_local
@@ -80,27 +73,13 @@ pub fn optimize_jir_for_speed_tracked(
         && presence.has_pod_init_slot;
     let mut may_alias = presence.has_uninit_local && presence.has_alias_cand;
     let mut may_split = presence.has_uninit_local && presence.has_split_literal_assign;
-    let mut may_box_sink = presence.has_empty_array_init;
+    let may_box_sink = presence.has_empty_array_init;
 
-    if !presence.has_literal_rewrite_cand && !may_pod && !may_alias && !may_split && !may_box_sink {
+    if !may_pod && !may_alias && !may_split && !may_box_sink {
         return (decl, false);
     }
 
-    let (mut rewritten, lit_changed) = if presence.has_literal_rewrite_cand {
-        rewrite_stmt_tracked(decl)
-    } else {
-        (decl, false)
-    };
-    if lit_changed {
-        if presence.has_uninit_local {
-            may_alias = true;
-            may_split = true;
-            if presence.has_pod_init_slot {
-                may_pod = true;
-            }
-        }
-        may_box_sink = true;
-    }
+    let mut rewritten = decl;
 
     let mut try_cache = TryCatchOpaqueCache::from_has_try_catch(presence.has_try_catch);
     let mut best = BestState::Initial;
@@ -350,24 +329,6 @@ pub(super) fn is_fixed_path(mut expr: &Expr) -> bool {
 }
 
 #[inline]
-fn is_literal_rewrite_call(callee: &Expr, args: &[ArgOrElem]) -> bool {
-    if args.is_empty() {
-        matches!(
-            callee,
-            Expr::Member(receiver, name)
-                if name == "slice" && matches!(receiver.as_ref(), Expr::Array(_))
-        )
-    } else if matches!(args, [ArgOrElem::Value(Expr::Array(_))]) {
-        matches!(
-            callee,
-            Expr::Arrow(params, ArrowBody::Expr(_)) if params.len() == 1
-        )
-    } else {
-        false
-    }
-}
-
-#[inline]
 pub(super) fn is_split_literal_rhs(expr: &Expr) -> bool {
     match expr {
         Expr::Object(_) => true,
@@ -389,22 +350,6 @@ fn is_pod_init_slot_call(callee: &Expr) -> bool {
     )
 }
 
-fn stmt_has_literal_rewrite_candidate(stmt: &Stmt) -> bool {
-    struct Scan;
-    impl TryVisit for Scan {
-        type Break = ();
-        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            if let Expr::Call(callee, args) = expr {
-                if is_literal_rewrite_call(callee, args) {
-                    return ControlFlow::Break(());
-                }
-            }
-            try_walk_expr(self, expr)
-        }
-    }
-    Scan.visit_stmt(stmt).is_break()
-}
-
 /// Exact zero-allocation structural pre-scan for all SROA sub-passes on a `Stmt::FunctionDecl`.
 #[derive(Clone, Copy, Debug, Default)]
 struct SroaPresence {
@@ -413,7 +358,6 @@ struct SroaPresence {
     has_single_slot_array_init: bool,
     has_pod_init_slot: bool,
     has_try_catch: bool,
-    has_literal_rewrite_cand: bool,
     has_alias_cand: bool,
     has_split_literal_assign: bool,
 }
@@ -461,7 +405,6 @@ impl SroaPresence {
             fn all_known(&self) -> bool {
                 let p = &*self.0;
                 p.has_try_catch
-                    && p.has_literal_rewrite_cand
                     && (!p.has_uninit_local
                         || (p.has_alias_cand
                             && p.has_split_literal_assign
@@ -520,11 +463,7 @@ impl SroaPresence {
                             return ControlFlow::Break(());
                         }
                     }
-                    Expr::Call(callee, args) => {
-                        if !self.0.has_literal_rewrite_cand && is_literal_rewrite_call(callee, args)
-                        {
-                            self.0.has_literal_rewrite_cand = true;
-                        }
+                    Expr::Call(callee, _) => {
                         if self.0.has_uninit_local
                             && self.0.has_single_slot_array_init
                             && !self.0.has_pod_init_slot
@@ -548,8 +487,7 @@ impl SroaPresence {
 
     #[cfg(test)]
     const fn has_any_candidate(self) -> bool {
-        self.has_literal_rewrite_cand
-            || self.has_empty_array_init
+        self.has_empty_array_init
             || (self.has_uninit_local
                 && (self.has_alias_cand
                     || self.has_split_literal_assign
@@ -690,43 +628,5 @@ mod fast_path_tests {
             prop_printed.contains("c2 = c1;"),
             "analytic cost must reject property-expanding copy component:\n{prop_printed}"
         );
-    }
-
-    #[test]
-    fn literal_rewrite_prescan_requires_exact_slice_or_array_iife_redex() {
-        // Calling an ordinary function with an array literal is NOT a literal-rewrite candidate.
-        let ordinary_call = vec![Stmt::Return(Some(jsast::call(
-            jsast::id("consume"),
-            vec![jsast::array(vec![jsast::id("a"), jsast::id("b")])],
-        )))];
-        let ordinary_presence = SroaPresence::scan_fn(&[], &ordinary_call);
-        assert!(!ordinary_presence.has_literal_rewrite_cand);
-        assert!(!ordinary_presence.has_any_candidate());
-
-        // Named array `.slice()` is NOT a literal-rewrite candidate.
-        let named_slice = vec![Stmt::Return(Some(jsast::method_call(
-            jsast::id("xs"),
-            "slice",
-            vec![],
-        )))];
-        assert!(!SroaPresence::scan_fn(&[], &named_slice).has_literal_rewrite_cand);
-
-        // Fresh array `.slice()` IS a literal-rewrite candidate.
-        let fresh_slice = vec![Stmt::Return(Some(jsast::method_call(
-            jsast::array(vec![jsast::id("a")]),
-            "slice",
-            vec![],
-        )))];
-        assert!(SroaPresence::scan_fn(&[], &fresh_slice).has_literal_rewrite_cand);
-
-        // Single-param expression-arrow IIFE on an array literal IS a literal-rewrite candidate.
-        let array_iife = vec![Stmt::Return(Some(jsast::call(
-            jsast::arrow(
-                vec!["$b".to_owned()],
-                jsast::index(jsast::id("$b"), jsast::num(0.0)),
-            ),
-            vec![jsast::array(vec![jsast::id("a")])],
-        )))];
-        assert!(SroaPresence::scan_fn(&[], &array_iife).has_literal_rewrite_cand);
     }
 }

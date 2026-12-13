@@ -1,13 +1,13 @@
 # Optimizer architecture
 
-Optimization runs in `jsc-link` over the SSA representation JIR-R (`jsc-link/src/opt/`), whole-program planners (`jsc-link/src/plan/`), and JS AST post-passes (`jsc-link/src/lower/js/`), followed by link-time duplicate merging (`jsc-link/src/link_dedup.rs`).
+Optimization runs in `mires-link` over the SSA representation JIR-R (`mires-link/src/opt/`), whole-program planners (`mires-link/src/plan/`), and JS AST post-passes (`mires-link/src/lower/js/`), followed by link-time duplicate merging (`mires-link/src/link_dedup.rs`).
 
 ## Semantic guarantees
 
 When enabled (`js-opt=on`), the optimizer may change internal value layouts (such as native `String` / `Vec` carriers, structure-of-arrays columns, flattened call ABIs, and `Option`/`Result` niches) while preserving Rust-visible length, mutation, move, aliasing, panic, unwind, and drop behavior.
 
 - **Exact capacity exception:** native `String` values created by `format!` or `to_string` may report an exact-fit `capacity()` equal to `len()` where standard amortized growth would reserve extra headroom; `capacity()` is never below `len()`.
-- **Fail-closed proofs:** every pass runs `Func::verify` after rewriting. With `RCGJS_WITNESS_CHECK=1` (and in debug builds), independent witness checkers replay constant folding, branch folding, range/bounds proofs, and invoke pruning. A failed verification or witness check discards the transform instead of risking miscompilation.
+- **Fail-closed proofs:** every pass runs `Func::verify` after rewriting. With `MIRES_WITNESS_CHECK=1` (and in debug builds), independent witness checkers replay constant folding, branch folding, range/bounds proofs, and invoke pruning. A failed verification or witness check discards the transform instead of risking miscompilation.
 - **Pinned boundaries:** `JsValue`, `JsString`, `JsArray`, `repr(C)` layouts, foreign host handles, exports, indirect calls, and raw-pointer provenance edges stay on canonical representations unless proven safe across the boundary.
 - **Generic rules:** passes match Rust types and standard-library diagnostic items (`core`/`alloc`), never workload names, source file paths, or application annotations. All compiler code is safe Rust (`unsafe_code = "deny"`).
 
@@ -22,7 +22,7 @@ Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `carg
 | `release-speed` (alias `release`) | `on` | `on` (locals + items) | `2020` | Maximum runtime throughput, aggressive inlining, skips `link-dedup` |
 | `release-fast` | `on` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
 
-Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-link` in the manifest:
+Individual `-Cllvm-args` options parsed by the backend and forwarded to `mires-link` in the manifest:
 
 | Option | Effect |
 | --- | --- |
@@ -40,11 +40,11 @@ All valid `-Cllvm-args` options are link-only and share one cached sysroot (`mir
 
 `mires-build` exposes profile and emit controls through `Crate` and `SingleFile` (`profile`, `release`, `release_size`, `debug_names`, `profile_from_cargo`, `panic_mode`, `source_map`).
 
-For debugging and bisecting, `RCGJS_JIR_PASSES` takes a comma-separated subset of `constprop,inline,devirt,pea,host-args,slice-iter,range,dce` at link time, `JSC_STR_PROVENANCE=auto|fat|off` overrides selective fat-slice `&str` provenance lowering, and `RCGJS_WITNESS_CHECK=1` enables full witness verification in release builds.
+For debugging and bisecting, `MIRES_JIR_PASSES` takes a comma-separated subset of `constprop,inline,devirt,pea,host-args,slice-iter,range,dce` at link time, `MIRES_STR_PROVENANCE=auto|fat|off` overrides selective fat-slice `&str` provenance lowering, and `MIRES_WITNESS_CHECK=1` enables full witness verification in release builds.
 
 ## Pipeline overview
 
-`jsc-link/src/link/compile/driver.rs` runs whole-program optimization in three phases:
+`mires-link/src/link/compile/driver.rs` runs whole-program optimization in three phases:
 
 1. **Phase A (SSA & whole-program analysis):** Builds JIR-R `Func`s (`lower/ssa/`) for reachable items, computes call graphs, effect/throw summaries (`analysis/effects.rs`), wide-byte-view reachability and lazy-proxy elision (`analysis/byte_views/`), typed-heap eligibility (`analysis/heap/`), selective `&str` pointer/offset provenance demand (`analysis/str_provenance/`), monotone arena proofs (`analysis/arena/`), and known-ASCII tracking (`analysis/ascii.rs`).
 2. **Phase B (interprocedural optimization & planning):**
@@ -69,6 +69,6 @@ If a Phase C function declines after Phase B reshaped its ABI, the driver retrie
 
 ```sh
 bash scripts/check.sh
-RCGJS_WITNESS_CHECK=1 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/test.sh --require-core
+MIRES_WITNESS_CHECK=1 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/test.sh --require-core
 bash scripts/prune-invoke-test.sh
 ```

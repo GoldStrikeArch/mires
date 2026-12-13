@@ -10,15 +10,15 @@ cargo build -p mires-macro --locked >"$work/macro.log" 2>&1
 case "$(uname -s)" in Darwin) ext=dylib ;; *) ext=so ;; esac
 macro="$root/target/debug/libmires_macro.$ext"
 ln -sf "$macro" "$work/proc-macro/libmires_macro.$ext"
-jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
-"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+mires_link="${MIRES_LINK_BIN:-$root/target/release/mires-link}"
+"$mires_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 cat >"$work/zst-shim.mjs" <<'EOF'
 export * from './shim.mjs'
 export function js_log_f64(v) { return globalThis.__test_js_log_f64(v) }
 export function host_throw() { return globalThis.__test_host_throw() }
 EOF
 "$root/target/release/cargo-mires" sysroot \
-  --profile dev --panic "${JSC_PANIC:-unwind}" --panic-fmt "${JSC_PANIC_FMT:-full}" \
+  --profile dev --panic "${MIRES_PANIC:-unwind}" --panic-fmt "${MIRES_PANIC_FMT:-full}" \
   --mires-root "$root" >"$work/sysroot.log" 2>&1
 for mode in on off; do
   export JS_EXTRA_ARGS="js-profile=release-speed js-opt=$mode"

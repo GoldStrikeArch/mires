@@ -1,4 +1,4 @@
-//! MIR -> JIR-S: the tcx side of the schema in `rcgjs-object`.
+//! MIR -> JIR-S: the tcx side of the schema in `mires-object`.
 //!
 //! [`EncodeCore`] holds the shared encoding state used by functions, statics, and vtables, while
 //! [`FnEncoder`] wraps it with the concrete [`Instance`] and [`mir::Body`] needed for function
@@ -21,10 +21,10 @@ use rustc_middle::mir as rustc_mir;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt, TypeFoldable, VtblEntry};
 
-use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::{OriginId, OriginKind, OriginTable, SourceFactId};
-use rcgjs_object::jir::semantic::{
+use mires_object::jir::decline::EncodeDecline;
+use mires_object::jir::interns::StrId;
+use mires_object::jir::origin::{OriginId, OriginKind, OriginTable, SourceFactId};
+use mires_object::jir::semantic::{
     Body, BodySemantic, ConstTree, DefinitionId, DirectItemRef, ItemId, StaticBody, TypeId,
     VtableBody, VtableMethod,
 };
@@ -59,7 +59,7 @@ struct FinishedEncoded<'tcx> {
 /// Whether the debug-only self checks (postcard round trip of every body) run.
 fn self_check() -> bool {
     cfg!(debug_assertions)
-        || std::env::var_os("JSC_JIR_SELFCHECK").is_some_and(|value| value == "1")
+        || std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1")
 }
 
 fn flush_finished<'tcx>(cgu: &mut CguCx<'tcx>, finished: FinishedEncoded<'tcx>) -> EncodedJir {

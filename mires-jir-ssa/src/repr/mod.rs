@@ -25,7 +25,7 @@
 //! a block parameter does not duplicate it.
 //!
 //! The lowerer is what maps this onto JavaScript object identity (`Carrier::Baseline`), and the
-//! two interpreters in the `rcgjs-interp` dev crate are what check that a lowering from JIR-S preserved the
+//! two interpreters in the `mires-interp` dev crate are what check that a lowering from JIR-S preserved the
 //! meaning: they evaluate a JIR-S `Body` and a JIR-R `Func` on one abstract heap and compare
 //! results and traces.
 //!
@@ -33,7 +33,7 @@
 //!
 //! Every enum here is **append-only** (postcard serializes a variant by index): add at the end,
 //! never reorder, rename in place, remove, or change a payload; struct fields are positional. A
-//! change that cannot be expressed that way bumps [`rcgjs_object::jir::JIR_SCHEMA`]. JIR-R is derived from
+//! change that cannot be expressed that way bumps [`mires_object::jir::JIR_SCHEMA`]. JIR-R is derived from
 //! JIR-S at link time and is not stored in objects today; the derives are there so a lane dump,
 //! a cache, or a test fixture can serialize one.
 //!
@@ -64,12 +64,12 @@ pub use ops::{
 
 use std::num::NonZeroU32;
 
-use rcgjs_object::index_vec::{Idx, IndexVec};
-use rcgjs_object::jir::interns::{Interns, StrId};
-use rcgjs_object::jir::origin::OriginId;
-use rcgjs_object::jir::semantic::{CallSemantic, DropGlue, ItemId, Signature, TypeId};
-use rcgjs_object::jir::types::{SigTable, TypeTable};
-use rcgjs_object::jir::verify::VerifyError;
+use mires_object::index_vec::{Idx, IndexVec};
+use mires_object::jir::interns::{Interns, StrId};
+use mires_object::jir::origin::OriginId;
+use mires_object::jir::semantic::{CallSemantic, DropGlue, ItemId, Signature, TypeId};
+use mires_object::jir::types::{SigTable, TypeTable};
+use mires_object::jir::verify::VerifyError;
 /// An SSA value: an index into [`Func::values`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ValueId(pub u32);
@@ -269,7 +269,7 @@ pub enum PassResult<T, E> {
 ///
 /// ```compile_fail,E0277
 /// use mires_jir_ssa::repr::{AbiRewritten, Func, VerifiedFunc};
-/// use rcgjs_object::jir::types::TypeTable;
+/// use mires_object::jir::types::TypeTable;
 ///
 /// fn forge_abi_rewritten(func: Func, table: &TypeTable) -> VerifiedFunc<AbiRewritten> {
 ///     func.into_verified::<AbiRewritten>(table).unwrap()

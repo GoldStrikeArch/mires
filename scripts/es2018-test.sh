@@ -17,8 +17,8 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 	"$script_dir/build.sh" >/dev/null
 fi
 
-jsc_panic_mode=${JSC_PANIC:-unwind}
-jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+jsc_panic_mode=${MIRES_PANIC:-unwind}
+jsc_panic_fmt=${MIRES_PANIC_FMT:-full}
 "$root/target/release/cargo-mires" sysroot \
 	--profile dev \
 	--panic "$jsc_panic_mode" \

@@ -294,7 +294,7 @@ globalThis.__rt.fmt_int_dec = (val, width, zeroPad, signPlus) => {
 // Modes: 0=fixed(prec), 1=shortest(minPrec), 2=exp_exact_lo(prec), 3=exp_exact_hi(prec),
 // 4=exp_short_lo, 5=exp_short_hi. Writes ASCII bytes into outPtr (len >= 800) and part
 // descriptors into metaPtr (len >= 10). Never throws.
-globalThis.__rt.rcgjs_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) => {
+globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) => {
   const obuf = outPtr.$b;
   const ooff = outPtr.$o;
   const mbuf = metaPtr.$b;

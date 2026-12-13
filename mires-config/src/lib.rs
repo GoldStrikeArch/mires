@@ -1,6 +1,6 @@
 //! Shared configuration enums, validated paths, IPC wire schemas, and toolchain helpers for Mires crates.
 //!
-//! Kept free of heavy default dependencies so `rcgjs-object`, `cargo-mires`, and `mires-build`
+//! Kept free of heavy default dependencies so `mires-object`, `cargo-mires`, and `mires-build`
 //! share a single source of truth for compiler profiles, module formats, minification modes,
 //! panic formatting, emit-affecting options, `cfg` validation, safe relative paths, environment
 //! scrubbing, (under `feature = "serde"`) JSON IPC schemas, and (under `feature = "sysroot"`)
@@ -313,7 +313,7 @@ impl PanicMode {
         }
     }
 
-    /// Value to set on `JSC_PANIC` for child processes (`None` removes an inherited variable).
+    /// Value to set on `MIRES_PANIC` for child processes (`None` removes an inherited variable).
     #[must_use]
     pub const fn env_value(self) -> Option<&'static str> {
         match self {
@@ -332,7 +332,7 @@ impl PanicMode {
         }
     }
 
-    /// Parse an optional `JSC_PANIC` environment variable value (`None` or `""` defaults to
+    /// Parse an optional `MIRES_PANIC` environment variable value (`None` or `""` defaults to
     /// [`PanicMode::Unwind`]).
     #[must_use]
     pub fn parse_env(value: Option<&str>) -> Option<Self> {
@@ -1272,7 +1272,7 @@ mod tests {
         ] {
             assert!(should_scrub_env_key(var), "expected `{var}` to be scrubbed");
         }
-        for var in ["PATH", "HOME", "MIRES_ROOT", "MIRES_HOME", "JSC_PANIC"] {
+        for var in ["PATH", "HOME", "MIRES_ROOT", "MIRES_HOME", "MIRES_PANIC"] {
             assert!(
                 !should_scrub_env_key(var),
                 "expected `{var}` NOT to be scrubbed"

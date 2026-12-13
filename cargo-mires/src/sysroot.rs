@@ -96,8 +96,8 @@ pub struct ToolchainInfo {
     pub channel: String,
     pub dylib_path: PathBuf,
     pub dylib_sha256: Sha256Hex,
-    pub jsc_link_path: PathBuf,
-    pub jsc_link_sha256: Sha256Hex,
+    pub mires_link_path: PathBuf,
+    pub mires_link_sha256: Sha256Hex,
     pub sysroot_dir: PathBuf,
     pub target: TargetSpec,
 }
@@ -137,10 +137,10 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
         .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
     let rust_opt_level = match opts.rust_opt_level {
         Some(level) => Some(level),
-        None => match env::var("JSC_RUST_OPT_LEVEL") {
+        None => match env::var("MIRES_RUST_OPT_LEVEL") {
             Ok(raw) if !raw.is_empty() => Some(RustOptLevel::parse(&raw).ok_or_else(|| {
                 MiresError::Cli(format!(
-                    "invalid `JSC_RUST_OPT_LEVEL` value `{raw}` (expected 0|1|2|3|s|z)"
+                    "invalid `MIRES_RUST_OPT_LEVEL` value `{raw}` (expected 0|1|2|3|s|z)"
                 ))
             })?),
             _ => None,
@@ -223,7 +223,7 @@ pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
     }
 }
 
-/// Ensure the backend dylib, `jsc-link`, pinned nightly toolchain, and matching sysroot exist.
+/// Ensure the backend dylib, `mires-link`, pinned nightly toolchain, and matching sysroot exist.
 pub fn ensure_sysroot(req: &SysrootRequest<'_>) -> Result<ToolchainInfo> {
     match resolve_toolchain_source(req.mires_root_override)? {
         ToolchainSource::SourceCheckout(checkout_root) => {
@@ -242,10 +242,10 @@ fn ensure_from_source_checkout(
     let channel = read_pinned_channel(checkout_root);
     ensure_rustup_channel(&channel, false, req.verbose)?;
 
-    let (dylib_path, jsc_link_path) =
+    let (dylib_path, mires_link_path) =
         ensure_checkout_backend_built(checkout_root, &channel, req.verbose)?;
     let dylib_sha256 = sha256_file(&dylib_path)?;
-    let jsc_link_sha256 = sha256_file(&jsc_link_path)?;
+    let mires_link_sha256 = sha256_file(&mires_link_path)?;
     let spec_path = checkout_root.join("targets/mires32-unwind.json");
     let target = resolve_target(&spec_path, req.panic)?;
 
@@ -276,8 +276,8 @@ fn ensure_from_source_checkout(
         channel,
         dylib_path,
         dylib_sha256,
-        jsc_link_path,
-        jsc_link_sha256,
+        mires_link_path,
+        mires_link_sha256,
         sysroot_dir,
         target,
     })
@@ -298,20 +298,20 @@ fn ensure_from_installed_bundle(
             manifest.dylib
         )));
     }
-    let jsc_link_path = env::var_os("JSC_LINK_BIN")
+    let mires_link_path = env::var_os("MIRES_LINK_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| manifest.jsc_link.join_onto(bundle_root));
-    if !jsc_link_path.is_file() {
+        .unwrap_or_else(|| manifest.mires_link.join_onto(bundle_root));
+    if !mires_link_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "installed toolchain at `{}` is missing linker `{}`",
             bundle_root.display(),
-            manifest.jsc_link
+            manifest.mires_link
         )));
     }
 
     let dylib_sha256 = sha256_file(&dylib_path)?;
-    let jsc_link_sha256 = sha256_file(&jsc_link_path)?;
+    let mires_link_sha256 = sha256_file(&mires_link_path)?;
     let spec_path = manifest.target_spec.join_onto(bundle_root);
     let target = resolve_target(&spec_path, req.panic)?;
 
@@ -343,8 +343,8 @@ fn ensure_from_installed_bundle(
                 channel: manifest.channel.clone(),
                 dylib_path,
                 dylib_sha256,
-                jsc_link_path,
-                jsc_link_sha256,
+                mires_link_path,
+                mires_link_sha256,
                 sysroot_dir: candidate,
                 target,
             });
@@ -389,8 +389,8 @@ fn ensure_from_installed_bundle(
         channel: manifest.channel.clone(),
         dylib_path,
         dylib_sha256,
-        jsc_link_path,
-        jsc_link_sha256,
+        mires_link_path,
+        mires_link_sha256,
         sysroot_dir,
         target,
     })
@@ -478,7 +478,7 @@ profile = \"minimal\"
     }
 
     #[test]
-    fn installed_bundle_hashes_jsc_link_separately_from_dylib() {
+    fn installed_bundle_hashes_mires_link_separately_from_dylib() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -497,9 +497,9 @@ profile = \"minimal\"
         fs::create_dir_all(&prebuilt_libs).unwrap();
 
         let dylib_path = lib_dir.join("librustc_codegen_mires.dylib");
-        let jsc_link_path = bin_dir.join("jsc-link");
+        let mires_link_path = bin_dir.join("mires-link");
         fs::write(&dylib_path, b"fake-backend-dylib-v1").unwrap();
-        fs::write(&jsc_link_path, b"fake-jsc-link-v1-with-shim-a").unwrap();
+        fs::write(&mires_link_path, b"fake-mires-link-v1-with-shim-a").unwrap();
         fs::write(targets_dir.join("mires32-unwind.json"), b"{}").unwrap();
         for lib in [
             "libcore-1111.rlib",
@@ -533,7 +533,7 @@ profile = \"minimal\"
             channel,
             dylib: mires_config::SafeRelPath::parse("lib/librustc_codegen_mires.dylib").unwrap(),
             dylib_sha256: sha256_file(&dylib_path).unwrap(),
-            jsc_link: mires_config::SafeRelPath::parse("bin/jsc-link").unwrap(),
+            mires_link: mires_config::SafeRelPath::parse("bin/mires-link").unwrap(),
             target_spec: mires_config::SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
             prebuilt_sysroots: prebuilt,
             has_sysroot_sources: false,
@@ -550,7 +550,10 @@ profile = \"minimal\"
 
         let first = ensure_from_installed_bundle(&root, &manifest, &req).unwrap();
         assert_eq!(first.dylib_sha256, sha256_file(&dylib_path).unwrap());
-        assert_eq!(first.jsc_link_sha256, sha256_file(&jsc_link_path).unwrap());
+        assert_eq!(
+            first.mires_link_sha256,
+            sha256_file(&mires_link_path).unwrap()
+        );
 
         // Requesting non-default `Minimal` for `dev:unwind` must not silently reuse the `Full` prebuilt entry.
         let minimal_req = SysrootRequest {
@@ -559,12 +562,15 @@ profile = \"minimal\"
         };
         assert!(ensure_from_installed_bundle(&root, &manifest, &minimal_req).is_err());
 
-        // Simulate rebuilding `jsc-link` / `runtime/shim.js` without changing backend dylib.
-        fs::write(&jsc_link_path, b"fake-jsc-link-v2-with-shim-b").unwrap();
+        // Simulate rebuilding `mires-link` / `runtime/shim.js` without changing backend dylib.
+        fs::write(&mires_link_path, b"fake-mires-link-v2-with-shim-b").unwrap();
         let second = ensure_from_installed_bundle(&root, &manifest, &req).unwrap();
         assert_eq!(second.dylib_sha256, first.dylib_sha256);
-        assert_ne!(second.jsc_link_sha256, first.jsc_link_sha256);
-        assert_eq!(second.jsc_link_sha256, sha256_file(&jsc_link_path).unwrap());
+        assert_ne!(second.mires_link_sha256, first.mires_link_sha256);
+        assert_eq!(
+            second.mires_link_sha256,
+            sha256_file(&mires_link_path).unwrap()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
