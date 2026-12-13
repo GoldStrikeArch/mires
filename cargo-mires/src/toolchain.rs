@@ -1152,7 +1152,6 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
 
     let (dylib_src, mires_link_src) =
         ensure_checkout_backend_built(&checkout_root, &channel, opts.verbose)?;
-    let checkout_dylib_sha = sha256_file(&dylib_src)?;
 
     let dylib_name = dylib_filename_for_host(&host);
     let mires_link_name = mires_link_filename_for_host(&host);
@@ -1188,6 +1187,10 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
     if cfg!(target_os = "macos") && host.contains("apple-darwin") {
         fixup_macos_dylib_id(&staged_dylib)?;
     }
+
+    // Hash after any macOS install-name fixup so packaged sysroots embed the exact
+    // `js-producer` digest of the distributed dylib.
+    let final_dylib_sha = sha256_file(&staged_dylib)?;
 
     if opts.include_cli {
         let cli_name = cargo_mires_filename_for_host(&host);
@@ -1237,6 +1240,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
             (Profile::Dev, PanicMode::Abort),
             (Profile::ReleaseSpeed, PanicMode::Abort),
             (Profile::Dev, PanicMode::Unwind),
+            (Profile::ReleaseSpeed, PanicMode::Unwind),
         ] {
             let panic_target = match panic {
                 PanicMode::Abort => PanicTarget::Abort,
@@ -1244,15 +1248,16 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                     target_spec: Some(target_spec_src.as_path()),
                 },
             };
+            let panic_fmt = PanicFmt::default_for_profile(profile);
             let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
                 sources_root: &checkout_root,
                 cache_root: &checkout_root.join("build"),
                 sysroots_dir: &checkout_root.join("build/sysroots"),
-                dylib_path: &dylib_src,
-                dylib_sha256: &checkout_dylib_sha,
+                dylib_path: &staged_dylib,
+                dylib_sha256: &final_dylib_sha,
                 channel: &channel,
                 panic_target,
-                panic_fmt: PanicFmt::default_for_profile(profile),
+                panic_fmt,
                 emit_args_raw: &format!("js-profile={}", profile.as_str()),
                 rust_opt_level: None,
                 clean: false,
@@ -1276,18 +1281,26 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                     "invalid staged sysroot path `sysroots/{key}`: {err}"
                 ))
             })?;
-            prebuilt_sysroots.insert(
-                mires_config::prebuilt_sysroot_key(
-                    profile,
-                    panic,
-                    PanicFmt::default_for_profile(profile),
-                ),
-                rel,
-            );
+            if profile == Profile::ReleaseSpeed {
+                for rel_profile in [
+                    Profile::ReleaseSpeed,
+                    Profile::ReleaseSize,
+                    Profile::ReleaseFast,
+                ] {
+                    prebuilt_sysroots.insert(
+                        mires_config::prebuilt_sysroot_key(rel_profile, panic, panic_fmt),
+                        rel.clone(),
+                    );
+                }
+            } else {
+                prebuilt_sysroots.insert(
+                    mires_config::prebuilt_sysroot_key(profile, panic, panic_fmt),
+                    rel,
+                );
+            }
         }
     }
 
-    let final_dylib_sha = sha256_file(&staged_dylib)?;
     let dylib_rel = SafeRelPath::parse(&format!("bin/{dylib_name}")).map_err(|err| {
         MiresError::Toolchain(format!(
             "invalid backend dylib path `bin/{dylib_name}`: {err}"

@@ -731,15 +731,16 @@ pub(super) fn try_memoize_provider_call(
     if eff.places.is_empty() {
         let box_slot = alloc.alloc_value().tokens();
         return syn::parse2(quote! {{
+            let __mires_ctx_ref = &(#recv);
             let __mires_slot = #box_slot;
             let __mires_ctx_val = if #cache_ident.is_sentinel(__mires_slot) {
-                let __mires_bv = ::mires_react::__private::mires::HostBox::new(#val_arg).as_value();
+                let __mires_bv = __mires_ctx_ref.__mires_encode_provider_val(#val_arg);
                 #cache_ident.set_value(__mires_slot, __mires_bv);
                 __mires_bv
             } else {
                 #cache_ident.get_value(__mires_slot)
             };
-            (#recv).__mires_provider_boxed(__mires_ctx_val, #children_arg)
+            __mires_ctx_ref.__mires_provider_boxed(__mires_ctx_val, #children_arg)
         }})
         .ok();
     }
@@ -769,16 +770,17 @@ pub(super) fn try_memoize_provider_call(
         )]
         use ::mires_react::__private::MemoDepFallback as _;
         #(#probe_stmts)*
+        let __mires_ctx_ref = &(#recv);
         let __mires_slot = #box_slot;
         let __mires_ctx_val = if #(#dirty_checks)||* {
-            let __mires_bv = ::mires_react::__private::mires::HostBox::new(#val_arg).as_value();
+            let __mires_bv = __mires_ctx_ref.__mires_encode_provider_val(#val_arg);
             #(#store_deps)*
             #cache_ident.set_value(__mires_slot, __mires_bv);
             __mires_bv
         } else {
             #cache_ident.get_value(__mires_slot)
         };
-        (#recv).__mires_provider_boxed(__mires_ctx_val, #children_arg)
+        __mires_ctx_ref.__mires_provider_boxed(__mires_ctx_val, #children_arg)
     }})
     .ok()
 }

@@ -150,7 +150,7 @@ export function miresPlugin(options = {}) {
     }
   }
 
-  function invalidateViteModules(server, ids) {
+  function invalidateViteModules(server, ids, timestamp = Date.now()) {
     const graph = server.moduleGraph;
     const invalidated = new Set();
     if (!graph) {
@@ -162,7 +162,7 @@ export function miresPlugin(options = {}) {
       }
       invalidated.add(mod);
       if (typeof graph.invalidateModule === "function") {
-        graph.invalidateModule(mod);
+        graph.invalidateModule(mod, undefined, timestamp, true);
       }
     };
 
@@ -254,10 +254,11 @@ export function miresPlugin(options = {}) {
           for (const chunkName of session.getChunksByName().keys()) {
             idsToInvalidate.add(`${session.virtualChunkPrefix}${chunkName}`);
           }
-          const invalidatedNodes = invalidateViteModules(devServer, idsToInvalidate);
+          const timestamp = Date.now();
+          const invalidatedNodes = invalidateViteModules(devServer, idsToInvalidate, timestamp);
           if (devServer.ws && typeof devServer.ws.send === "function") {
             const hmrUpdates = isReactRefreshActive()
-              ? collectHmrUpdates(invalidatedNodes, Date.now())
+              ? collectHmrUpdates(invalidatedNodes, timestamp)
               : [];
             if (hmrUpdates.length > 0) {
               devServer.ws.send({
@@ -271,6 +272,21 @@ export function miresPlugin(options = {}) {
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           const stack = err instanceof Error && err.stack ? err.stack : "";
+          const locMatch = /-->\s+([^:\n]+):(\d+):(\d+)/.exec(message);
+          const errPayload = {
+            message,
+            stack,
+            plugin: "vite-plugin-mires",
+            ...(locMatch
+              ? {
+                  loc: {
+                    file: path.resolve(options.crateDir ? path.resolve(options.crateDir) : process.cwd(), locMatch[1].trim()),
+                    line: Number(locMatch[2]),
+                    column: Number(locMatch[3]),
+                  },
+                }
+              : {}),
+          };
           if (devServer.config?.logger?.error) {
             devServer.config.logger.error(`[vite-plugin-mires] ${message}`);
           } else {
@@ -279,7 +295,7 @@ export function miresPlugin(options = {}) {
           if (devServer.ws && typeof devServer.ws.send === "function") {
             devServer.ws.send({
               type: "error",
-              err: { message, stack },
+              err: errPayload,
             });
           }
         }
@@ -302,6 +318,25 @@ export function miresPlugin(options = {}) {
 
   return {
     name: "vite-plugin-mires",
+
+    config(userConfig) {
+      const crateDirAbs = options.crateDir ? path.resolve(options.crateDir) : process.cwd();
+      const extraAllow = [crateDirAbs, path.join(crateDirAbs, "target")];
+      if (options.outDir) {
+        extraAllow.push(path.resolve(crateDirAbs, options.outDir));
+      }
+      const existingAllow = userConfig?.server?.fs?.allow;
+      if (Array.isArray(existingAllow)) {
+        return {
+          server: {
+            fs: {
+              allow: Array.from(new Set([...existingAllow, ...extraAllow])),
+            },
+          },
+        };
+      }
+      return undefined;
+    },
 
     configResolved(config) {
       commandResolved = true;
@@ -358,10 +393,32 @@ export function miresPlugin(options = {}) {
     },
 
     async buildStart() {
-      const { report: built } = await executeBuild();
-      if (typeof this?.addWatchFile === "function") {
-        for (const dep of built.dep_files) {
-          this.addWatchFile(dep);
+      try {
+        const { report: built } = await executeBuild();
+        if (typeof this?.addWatchFile === "function") {
+          for (const dep of built.dep_files) {
+            this.addWatchFile(dep);
+          }
+        }
+      } catch (err) {
+        if (!isServe || !devServer) {
+          throw err;
+        }
+        // Seed fallback watchers on dev startup failure so fixing the `.rs` error triggers a rebuild
+        // instead of leaving the dev server permanently stuck.
+        session.seedFallbackWatchPaths();
+        syncServerWatcher();
+        const message = err instanceof Error ? err.message : String(err);
+        if (devServer.config?.logger?.error) {
+          devServer.config.logger.error(`[vite-plugin-mires] ${message}`);
+        } else {
+          console.error(`[vite-plugin-mires] ${message}`);
+        }
+        if (devServer.ws && typeof devServer.ws.send === "function") {
+          devServer.ws.send({
+            type: "error",
+            err: { message, stack: err instanceof Error && err.stack ? err.stack : "", plugin: "vite-plugin-mires" },
+          });
         }
       }
     },
@@ -402,6 +459,8 @@ export function miresPlugin(options = {}) {
       }
       devServer = server;
       addedToWatcher = new Set();
+      session.seedFallbackWatchPaths();
+      session.startDevDaemon();
       syncServerWatcher();
 
       if (server.watcher && typeof server.watcher.on === "function") {
@@ -413,6 +472,7 @@ export function miresPlugin(options = {}) {
       if (server.httpServer && typeof server.httpServer.once === "function") {
         server.httpServer.once("close", () => {
           clearDebounceTimer();
+          session.stopDevDaemon();
           devServer = null;
         });
       }

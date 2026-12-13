@@ -4,8 +4,8 @@ use std::{
 };
 
 pub use mires_config::{
-    CfgSpec, DiscoverChunks, Edition, EntryKind, Modules as ModuleFormat, PanicFmt, PanicMode,
-    Profile, RuntimeMode, Sha256Hex,
+    CfgSpec, DiscoverChunks, EcmaTarget, Edition, EntryKind, Modules as ModuleFormat, PanicFmt,
+    PanicMode, Profile, RuntimeMode, Sha256Hex,
 };
 
 /// Environment variable overriding the Mires toolchain checkout or bundle root.

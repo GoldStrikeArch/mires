@@ -316,12 +316,23 @@ fn ensure_from_installed_bundle(
     let target = resolve_target(&spec_path, req.panic)?;
 
     // Fast path: reuse a prebuilt sysroot from `manifest.json` instantaneously (no `rust-src` needed!).
+    // Sysroots are profile-independent (keyed only by panic mode + panic-fmt), so if an exact
+    // profile key is absent (e.g. an older bundle lacking `release-size`), fall back to any
+    // prebuilt entry matching the same `(panic, panic_fmt)`.
     let explicit_key = mires_config::prebuilt_sysroot_key(req.profile, req.panic, req.panic_fmt);
+    let panic_suffix = format!(":{}:{}", req.panic.as_str(), req.panic_fmt.as_str());
     let lookup_entry = if !req.clean && req.rust_opt_level.is_none() {
         manifest
             .prebuilt_sysroots
             .get(&explicit_key)
             .map(|rel| (explicit_key.as_str(), rel))
+            .or_else(|| {
+                manifest
+                    .prebuilt_sysroots
+                    .iter()
+                    .find(|(k, _)| k.ends_with(&panic_suffix))
+                    .map(|(k, rel)| (k.as_str(), rel))
+            })
     } else {
         None
     };

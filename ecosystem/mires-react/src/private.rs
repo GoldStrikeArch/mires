@@ -23,8 +23,8 @@ pub use crate::memo_cache::{
 };
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,
-    ssr_child, ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_with_context, SsrAttrVal,
-    SsrCarrier, SsrChild, SsrHtml,
+    ssr_child, ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_join_child,
+    ssr_with_context, SsrAttrVal, SsrCarrier, SsrChild, SsrContext, SsrHtml,
 };
 pub use crate::style::{IntoStyle, Style};
 
@@ -33,7 +33,10 @@ pub use crate::style::{IntoStyle, Style};
 pub fn ssr_bailout() -> ! {
     crate::ssr::bailout_to_react_ssr()
 }
-pub use crate::element::IntoOptionalString;
+pub use crate::element::{
+    IntoJsNum, IntoOptionalJsNum, IntoOptionalNumOrStr, IntoOptionalPropInto, IntoOptionalString,
+    NumOrStr,
+};
 pub use crate::{
     Component, Element, IntoEventHandler, IntoKey, IntoPropValue, IntoReactNode, ReactNode,
 };
@@ -620,4 +623,41 @@ pub fn register_component_with_ssr<P>(
 })(#{func}, #{ssr_func}, #{name}, #{refresh_id})"#
     );
     Component::<P>::from_value(registered)
+}
+
+/// Registers a React Fast Refresh hook signature on a component handle during debug builds so
+/// hook edits reset component state cleanly instead of crashing with a hook-order mismatch.
+#[inline(always)]
+#[must_use]
+pub fn register_component_sig<P>(comp: Component<P>, sig: &str) -> Component<P> {
+    #[cfg(all(mires, debug_assertions))]
+    {
+        let func = comp.as_value();
+        mires::js!(
+            r#"((fn, sig) => {
+  if (sig && typeof globalThis.__miresRefreshSig === "function") {
+    globalThis.__miresRefreshSig(fn, sig);
+  }
+})(#{func}, #{sig})"#
+        );
+    }
+    #[cfg(not(all(mires, debug_assertions)))]
+    {
+        let _ = sig;
+    }
+    comp
+}
+
+/// Retains a static hook-signature marker string in debug ESM output so `unplugin-mires`'s Fast
+/// Refresh wrapper can attach `$RefreshSig$` to exported Rust components at module eval time.
+#[inline(always)]
+pub fn mark_hook_sig(marker: &str) {
+    #[cfg(all(mires, debug_assertions))]
+    {
+        let _ = mires::js!(r#"(void #{marker})"#);
+    }
+    #[cfg(not(all(mires, debug_assertions)))]
+    {
+        let _ = marker;
+    }
 }

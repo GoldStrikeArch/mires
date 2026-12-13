@@ -349,6 +349,7 @@ pub struct BuildCliOptions {
     pub out_dir: Option<PathBuf>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
+    pub use_client: Option<bool>,
     pub npm: Option<bool>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
@@ -576,13 +577,81 @@ pub struct BindgenCliOptions {
     pub use_mires_react: bool,
     pub no_follow: bool,
     pub no_header: bool,
+    pub strict: bool,
+    pub check: bool,
+}
+
+/// CLI options for `cargo mires add` (integrate Mires into an existing project).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddCliOptions {
+    pub path: PathBuf,
+    pub react: bool,
+    pub vite: bool,
+    pub mires_path: Option<PathBuf>,
+    pub dry_run: bool,
+}
+
+impl Default for AddCliOptions {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("."),
+            react: false,
+            vite: false,
+            mires_path: None,
+            dry_run: false,
+        }
+    }
+}
+
+/// CLI options for `cargo mires types` (emit `.d.mts` and `mires-env.d.ts` without a bundler run).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypesCliOptions {
+    pub package: Option<String>,
+    pub manifest_path: Option<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub no_shim: bool,
+    pub virtual_id: String,
+    pub out_dir: Option<PathBuf>,
+    pub target_dir: Option<PathBuf>,
+    pub mires_root: Option<PathBuf>,
+    pub profile: Option<ProfileSelection>,
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+    pub cfgs: Vec<CfgSpec>,
+    pub reexport: Vec<String>,
+    pub verbose: bool,
+}
+
+impl Default for TypesCliOptions {
+    fn default() -> Self {
+        Self {
+            package: None,
+            manifest_path: None,
+            out: None,
+            no_shim: false,
+            virtual_id: "virtual:mires".to_owned(),
+            out_dir: None,
+            target_dir: None,
+            mires_root: None,
+            profile: None,
+            features: Vec::new(),
+            all_features: false,
+            no_default_features: false,
+            cfgs: Vec::new(),
+            reexport: Vec::new(),
+            verbose: false,
+        }
+    }
 }
 
 /// CLI options for `cargo mires doctor`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DoctorCliOptions {
     pub manifest_path: Option<PathBuf>,
+    pub package: Option<String>,
     pub mires_root: Option<PathBuf>,
+    pub project: bool,
     pub json: bool,
 }
 
@@ -600,6 +669,8 @@ pub enum Command {
     Toolchain(ToolchainCliCommand),
     Bindgen(BindgenCliOptions),
     Scaffold(ScaffoldCliOptions),
+    Add(AddCliOptions),
+    Types(TypesCliOptions),
     Doctor(DoctorCliOptions),
     Help(Option<String>),
     Version,
@@ -650,9 +721,11 @@ where
             parse_scaffold(ScaffoldMode::Init, rest),
             Command::Scaffold,
         ),
+        "add" => finish_subcommand("add", parse_add(rest), Command::Add),
+        "types" => finish_subcommand("types", parse_types(rest), Command::Types),
         "doctor" => finish_subcommand("doctor", parse_doctor(rest), Command::Doctor),
         other => Err(MiresError::Cli(format!(
-            "unknown subcommand `{other}` (expected `new`, `init`, `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, `bindgen`, or `doctor`)"
+            "unknown subcommand `{other}` (expected `new`, `init`, `add`, `build`, `check`, `types`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, `bindgen`, or `doctor`)"
         ))),
     }
 }
@@ -1076,6 +1149,14 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                     DiscoverChunks::parse,
                     "`auto`, `on`, or `off`",
                 )?);
+            }
+            "--use-client" => {
+                reject_value(flag, inline_value)?;
+                opts.use_client = Some(true);
+            }
+            "--no-use-client" => {
+                reject_value(flag, inline_value)?;
+                opts.use_client = Some(false);
             }
             other => {
                 return Err(MiresError::Cli(format!("unknown option `{other}`")));
@@ -1680,6 +1761,14 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
                 reject_value(flag, inline_value)?;
                 opts.no_header = true;
             }
+            "--strict" => {
+                reject_value(flag, inline_value)?;
+                opts.strict = true;
+            }
+            "--check" => {
+                reject_value(flag, inline_value)?;
+                opts.check = true;
+            }
             other if other.starts_with('-') => {
                 return Err(MiresError::Cli(format!(
                     "unknown option `{other}` for `bindgen`"
@@ -1792,6 +1881,141 @@ fn parse_scaffold(
     }))
 }
 
+fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOptions>> {
+    let mut opts = AddCliOptions::default();
+    let mut parser = ArgParser::new(args);
+    let mut saw_path = false;
+
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
+        }
+        let (flag, inline_value) = split_flag(arg);
+        match flag {
+            "--react" => {
+                reject_value(flag, inline_value)?;
+                opts.react = true;
+            }
+            "--vite" => {
+                reject_value(flag, inline_value)?;
+                opts.vite = true;
+            }
+            "--mires-path" => {
+                opts.mires_path = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--dry-run" => {
+                reject_value(flag, inline_value)?;
+                opts.dry_run = true;
+            }
+            other if !other.starts_with('-') => {
+                if saw_path {
+                    return Err(MiresError::Cli(format!(
+                        "unexpected extra positional argument `{other}` for `add`"
+                    )));
+                }
+                opts.path = PathBuf::from(other);
+                saw_path = true;
+            }
+            other => {
+                return Err(MiresError::Cli(format!(
+                    "unknown argument `{other}` for `add`"
+                )));
+            }
+        }
+    }
+
+    Ok(ParsedSubcommand::Opts(opts))
+}
+
+fn parse_types(args: &[String]) -> Result<ParsedSubcommand<TypesCliOptions>> {
+    let mut opts = TypesCliOptions::default();
+    let mut parser = ArgParser::new(args);
+
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
+        }
+        let (flag, inline_value) = split_flag(arg);
+        match flag {
+            "-p" | "--package" => {
+                opts.package = Some(parser.take_value(flag, inline_value)?);
+            }
+            "--manifest-path" => {
+                opts.manifest_path = Some(parser.take_path(flag, inline_value)?);
+            }
+            "-o" | "--out" => {
+                opts.out = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--no-shim" => {
+                reject_value(flag, inline_value)?;
+                opts.no_shim = true;
+            }
+            "--virtual-id" => {
+                opts.virtual_id = parser.take_value(flag, inline_value)?;
+            }
+            "--out-dir" => {
+                opts.out_dir = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--target-dir" => {
+                opts.target_dir = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--mires-root" => {
+                opts.mires_root = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--release" => {
+                reject_value(flag, inline_value)?;
+                ProfileSelection::merge_release(&mut opts.profile);
+            }
+            "--profile" => {
+                let raw = parser.take_value(flag, inline_value)?;
+                let parsed = Profile::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--profile` (expected `dev`, `release`, `release-fast`, `release-speed`, or `release-size`)"
+                    ))
+                })?;
+                ProfileSelection::merge_profile(&mut opts.profile, parsed);
+            }
+            "-F" | "--features" => {
+                opts.features.push(parser.take_value(flag, inline_value)?);
+            }
+            "--all-features" => {
+                reject_value(flag, inline_value)?;
+                opts.all_features = true;
+            }
+            "--no-default-features" => {
+                reject_value(flag, inline_value)?;
+                opts.no_default_features = true;
+            }
+            "--cfg" => {
+                let raw = parser.take_value(flag, inline_value)?;
+                opts.cfgs.push(CfgSpec::parse(&raw).map_err(|err| {
+                    MiresError::Cli(format!("invalid value `{raw}` for `--cfg`: {err}"))
+                })?);
+            }
+            "--reexport" => {
+                let raw = parser.take_value(flag, inline_value)?;
+                let normalized = normalize_reexport_crate(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
+                    ))
+                })?;
+                opts.reexport.push(normalized);
+            }
+            "-v" | "--verbose" => {
+                reject_value(flag, inline_value)?;
+                opts.verbose = true;
+            }
+            other => {
+                return Err(MiresError::Cli(format!(
+                    "unknown argument `{other}` for `types`"
+                )));
+            }
+        }
+    }
+
+    Ok(ParsedSubcommand::Opts(opts))
+}
+
 fn parse_doctor(args: &[String]) -> Result<ParsedSubcommand<DoctorCliOptions>> {
     let mut opts = DoctorCliOptions::default();
     let mut parser = ArgParser::new(args);
@@ -1805,8 +2029,15 @@ fn parse_doctor(args: &[String]) -> Result<ParsedSubcommand<DoctorCliOptions>> {
             "--manifest-path" => {
                 opts.manifest_path = Some(parser.take_path(flag, inline_value)?);
             }
+            "-p" | "--package" => {
+                opts.package = Some(parser.take_value(flag, inline_value)?);
+            }
             "--mires-root" => {
                 opts.mires_root = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--project" => {
+                reject_value(flag, inline_value)?;
+                opts.project = true;
             }
             "--json" => {
                 reject_value(flag, inline_value)?;
@@ -1873,12 +2104,55 @@ Options:
   -h, --help                  Print help
 ";
 
+const HELP_ADD: &str = "\
+Safely integrate Mires into an existing Rust and/or Vite/React project
+
+Usage: cargo mires add [PATH] [OPTIONS]
+
+Arguments:
+  [PATH]                      Existing crate directory (default: `.`)
+
+Options:
+      --react                 Add `mires-react` and `mires-web` (plus React Vite setup with `--vite`)
+      --vite                  Add `unplugin-mires` to `package.json` and wire `vite.config.*`
+      --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
+      --dry-run               Print planned edits without modifying any files
+  -h, --help                  Print help
+";
+
+const HELP_TYPES: &str = "\
+Generate TypeScript `.d.mts` declarations and an ambient `mires-env.d.ts` shim for `virtual:mires`
+
+Usage: cargo mires types [OPTIONS]
+
+Options:
+  -p, --package <NAME>        Package to generate declarations for
+      --manifest-path <PATH>  Path to Cargo.toml
+  -o, --out <PATH>            Output path for the ambient shim (default: `src/mires-env.d.ts` or `mires-env.d.ts`)
+      --no-shim               Emit only `.d.mts` files in `--out-dir` without writing `mires-env.d.ts`
+      --virtual-id <ID>       Virtual module specifier (default: `virtual:mires`)
+      --out-dir <DIR>         Output directory for compiled artifacts (default: `<target_dir>/mires`)
+      --target-dir <DIR>      Override Cargo target directory
+      --mires-root <DIR>      Path to a local Mires checkout or installed toolchain bundle
+      --release               Build with release optimizations
+      --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
+  -F, --features <LIST>       Space or comma separated Cargo features
+      --all-features          Activate all available features
+      --no-default-features   Do not activate the `default` feature
+      --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable)
+      --reexport <CRATE>      Re-export `#[js_export]` items from a dependency crate (repeatable)
+  -v, --verbose               Print verbose compiler/wrapper logs
+  -h, --help                  Print help
+";
+
 const HELP_DOCTOR: &str = "\
 Check Mires toolchain, Rust nightlies, cached sysroots, JS runtimes, and project configuration
 
 Usage: cargo mires doctor [OPTIONS]
 
 Options:
+      --project               Run reachability-backed compatibility audit on the current Rust project
+  -p, --package <SPEC>        Package to inspect when running `--project` in a workspace
       --manifest-path <PATH>  Path to project Cargo.toml to inspect (default: auto-detect)
       --mires-root <DIR>      Path to a local Mires checkout or installed toolchain bundle
       --json                  Emit machine-readable JSON diagnostics
@@ -1890,6 +2164,8 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("new") => HELP_NEW,
         Some("init") => HELP_INIT,
+        Some("add") => HELP_ADD,
+        Some("types") => HELP_TYPES,
         Some("doctor") => HELP_DOCTOR,
         Some("setup") => {
             "\
@@ -1943,6 +2219,8 @@ Options:
       --react                 Emit `mires_react::extern_components!` and `mires_react::*` types for React `.d.ts`
       --no-follow             Do not follow relative `import` / `export ... from` across `.d.ts` files
       --no-header             Omit top-level `#![allow(...)]` and `use mires::prelude::*;` header
+      --strict                Fail if warnings, 0 declarations, or `JsValue` degradations occur
+      --check                 Verify `-o <PATH>` matches generated bindings without writing
   -h, --help                  Print help
 "
         }
@@ -2111,8 +2389,10 @@ Usage: cargo mires <COMMAND> [OPTIONS]
 Commands:
   new        Create a new Mires project (lib, vite-react, fullstack, nextjs, or esbuild)
   init       Initialize a Mires project in an existing directory
+  add        Safely integrate Mires into an existing Rust and/or Vite/React project
   build      Compile a crate to JavaScript and publish artifacts
   check      Typecheck a crate against the Mires sysroot without codegen
+  types      Generate `.d.mts` declarations and ambient `mires-env.d.ts` without a bundler run
   compile    Compile a standalone `.rs` file directly to JavaScript
   link       Relink cached `.o` / `.rlib` artifacts directly via `mires-link`
   test       Compile and run Rust `#[test]` suites in Node.js (with optional `--diff`)
@@ -2913,6 +3193,8 @@ mod tests {
             "--react",
             "--no-follow",
             "--no-header",
+            "--strict",
+            "--check",
         ])
         .unwrap() else {
             panic!("expected Bindgen command");
@@ -2925,6 +3207,8 @@ mod tests {
         assert!(opts.use_mires_react);
         assert!(opts.no_follow);
         assert!(opts.no_header);
+        assert!(opts.strict);
+        assert!(opts.check);
 
         assert_eq!(
             parse_args(["cargo-mires", "bindgen", "--help"]).unwrap(),
@@ -3181,11 +3465,16 @@ mod tests {
                 "--mires-root",
                 "/opt/mires",
                 "--manifest-path=app/Cargo.toml",
+                "--project",
+                "-p",
+                "demo",
             ])
             .unwrap(),
             Command::Doctor(DoctorCliOptions {
                 manifest_path: Some(PathBuf::from("app/Cargo.toml")),
+                package: Some("demo".to_owned()),
                 mires_root: Some(PathBuf::from("/opt/mires")),
+                project: true,
                 json: true,
             })
         );

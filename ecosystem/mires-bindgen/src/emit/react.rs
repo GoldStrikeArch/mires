@@ -14,7 +14,7 @@ use super::ident::{
 };
 use super::index::IndexedProgram;
 use super::render::EmitContext;
-use super::rust_type::{MiresBuiltin, RustType, TypePos};
+use super::rust_type::{is_react_namespace_ident, MiresBuiltin, RustType, TypePos};
 use super::scope::ScopeId;
 use super::ts_ops::{
     build_type_param_subst, flatten_union, insert_or_override_member, instantiate_type_alias,
@@ -45,26 +45,30 @@ pub(super) struct DetectedReactComponent {
 }
 
 /// Returns `true` when `cls` explicitly extends `React.Component`, `React.PureComponent`, or
-/// `PureComponent`.
-pub(super) fn is_react_class_component(cls: &TsClass) -> bool {
+/// `PureComponent` (including aliased React namespaces such as `React$1`).
+pub(super) fn is_react_class_component(cls: &TsClass, react_namespaces: &BTreeSet<String>) -> bool {
     let Some(ext) = &cls.extends else {
         return false;
     };
     let segs: Vec<&str> = ext.path.iter().map(String::as_str).collect();
-    matches!(
-        segs.as_slice(),
-        ["React", "Component"] | ["React", "PureComponent"] | ["PureComponent"]
-    )
+    match segs.as_slice() {
+        ["PureComponent"] => true,
+        [ns, "Component" | "PureComponent"] => is_react_namespace_ident(ns, react_namespaces),
+        _ => false,
+    }
 }
 
 fn is_pascal_case_ident(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
-fn strip_react_prefix(path: &[String]) -> Option<&str> {
+fn strip_react_prefix<'a>(
+    path: &'a [String],
+    react_namespaces: &BTreeSet<String>,
+) -> Option<&'a str> {
     match path {
         [single] => Some(single.as_str()),
-        [ns, name] if ns == "React" => Some(name.as_str()),
+        [ns, name] if is_react_namespace_ident(ns, react_namespaces) => Some(name.as_str()),
         _ => None,
     }
 }
@@ -72,11 +76,17 @@ fn strip_react_prefix(path: &[String]) -> Option<&str> {
 /// Returns `true` if `ty` is a React element/node return type (`JSX.Element`, `React.ReactElement`,
 /// `React.ReactNode`, `React.ReactPortal`, `ReturnType<FunctionComponent>`, or an expanded
 /// `ReactNode` union containing a React element/node/portal alongside standard `ReactNode` primitives).
-pub(super) fn is_react_element_return_type(ty: &TsType) -> bool {
+pub(super) fn is_react_element_return_type(
+    ty: &TsType,
+    react_namespaces: &BTreeSet<String>,
+) -> bool {
     let unwrapped = unwrap_parens(ty);
     match unwrapped {
-        TsType::Reference(r) => is_react_element_type_ref(r) || is_react_return_type_helper(r),
-        TsType::Array(inner) => is_react_element_return_type(inner),
+        TsType::Reference(r) => {
+            is_react_element_type_ref(r, react_namespaces)
+                || is_react_return_type_helper(r, react_namespaces)
+        }
+        TsType::Array(inner) => is_react_element_return_type(inner, react_namespaces),
         TsType::Union(members) => {
             let mut flat = Vec::new();
             flatten_union(members, &mut flat);
@@ -84,14 +94,17 @@ pub(super) fn is_react_element_return_type(ty: &TsType) -> bool {
             for m in flat {
                 match unwrap_parens(m) {
                     TsType::Reference(r)
-                        if is_react_element_type_ref(r) || is_react_return_type_helper(r) =>
+                        if is_react_element_type_ref(r, react_namespaces)
+                            || is_react_return_type_helper(r, react_namespaces) =>
                     {
                         saw_element = true;
                     }
-                    TsType::Reference(r) if is_react_node_container_ref(r) => {
+                    TsType::Reference(r) if is_react_node_container_ref(r, react_namespaces) => {
                         saw_element = true;
                     }
-                    TsType::Array(inner) if is_react_element_return_type(inner) => {
+                    TsType::Array(inner)
+                        if is_react_element_return_type(inner, react_namespaces) =>
+                    {
                         saw_element = true;
                     }
                     TsType::Primitive(
@@ -112,10 +125,10 @@ pub(super) fn is_react_element_return_type(ty: &TsType) -> bool {
     }
 }
 
-fn is_react_return_type_helper(r: &TsTypeRef) -> bool {
+fn is_react_return_type_helper(r: &TsTypeRef, react_namespaces: &BTreeSet<String>) -> bool {
     if r.path.len() == 1 && r.path[0] == "ReturnType" {
         if let Some(TsType::Reference(inner)) = r.type_args.first().map(unwrap_parens) {
-            if let Some(name) = strip_react_prefix(&inner.path) {
+            if let Some(name) = strip_react_prefix(&inner.path, react_namespaces) {
                 return matches!(
                     name,
                     "FC" | "FunctionComponent" | "VFC" | "VoidFunctionComponent" | "SFC"
@@ -126,28 +139,25 @@ fn is_react_return_type_helper(r: &TsTypeRef) -> bool {
     false
 }
 
-fn is_react_node_container_ref(r: &TsTypeRef) -> bool {
+fn is_react_node_container_ref(r: &TsTypeRef, react_namespaces: &BTreeSet<String>) -> bool {
     if r.path.len() == 1 && matches!(r.path[0].as_str(), "Iterable" | "Promise" | "PromiseLike") {
         if let Some(inner) = r.type_args.first() {
-            return is_react_element_return_type(inner);
+            return is_react_element_return_type(inner, react_namespaces);
         }
     }
     false
 }
 
-fn is_react_element_type_ref(r: &TsTypeRef) -> bool {
+fn is_react_element_type_ref(r: &TsTypeRef, react_namespaces: &BTreeSet<String>) -> bool {
     let segs: Vec<&str> = r.path.iter().map(String::as_str).collect();
-    matches!(
-        segs.as_slice(),
-        ["JSX", "Element"]
-            | ["React", "JSX", "Element"]
-            | ["React", "ReactElement"]
-            | ["ReactElement"]
-            | ["React", "ReactNode"]
-            | ["ReactNode"]
-            | ["React", "ReactPortal"]
-            | ["ReactPortal"]
-    )
+    match segs.as_slice() {
+        ["JSX", "Element"] | ["ReactElement"] | ["ReactNode"] | ["ReactPortal"] => true,
+        [ns, "JSX", "Element"] => is_react_namespace_ident(ns, react_namespaces),
+        [ns, "ReactElement" | "ReactNode" | "ReactPortal"] => {
+            is_react_namespace_ident(ns, react_namespaces)
+        }
+        _ => false,
+    }
 }
 
 fn default_type_param_subst(params: &[TsTypeParam]) -> BTreeMap<String, TsType> {
@@ -218,7 +228,7 @@ impl IndexedProgram {
             return None;
         }
         let ret = f.return_type.as_ref()?;
-        if !is_react_element_return_type(ret) {
+        if !is_react_element_return_type(ret, &self.react_namespaces) {
             return None;
         }
         let non_this: Vec<&TsParam> = f.params.iter().filter(|p| p.name != "this").collect();
@@ -249,7 +259,7 @@ impl IndexedProgram {
 
     /// Detects a class-based React component (`export class Widget extends React.Component<Props>`).
     pub(super) fn detect_class_component(&self, cls: &TsClass) -> Option<DetectedReactComponent> {
-        if !is_react_class_component(cls) {
+        if !is_react_class_component(cls, &self.react_namespaces) {
             return None;
         }
         let ext = cls.extends.as_ref()?;
@@ -284,7 +294,7 @@ impl IndexedProgram {
     ) -> Option<ComponentShape> {
         match unwrap_parens(ty) {
             TsType::Reference(r) => {
-                if let Some(name) = strip_react_prefix(&r.path) {
+                if let Some(name) = strip_react_prefix(&r.path, &self.react_namespaces) {
                     match name {
                         "FC"
                         | "FunctionComponent"
@@ -412,7 +422,7 @@ impl IndexedProgram {
                 params,
                 return_type,
             } if allow_fn_shape => {
-                if !is_react_element_return_type(return_type) {
+                if !is_react_element_return_type(return_type, &self.react_namespaces) {
                     return None;
                 }
                 let non_this: Vec<&TsParam> = params.iter().filter(|p| p.name != "this").collect();
@@ -498,7 +508,7 @@ impl IndexedProgram {
                 let Some(ret) = return_type else {
                     continue;
                 };
-                if !is_react_element_return_type(ret) {
+                if !is_react_element_return_type(ret, &self.react_namespaces) {
                     continue;
                 }
                 let non_this: Vec<&TsParam> = params.iter().filter(|p| p.name != "this").collect();
@@ -608,7 +618,7 @@ impl IndexedProgram {
                 Vec::new()
             }
             TsType::Reference(r) => {
-                if let Some(react_name) = strip_react_prefix(&r.path) {
+                if let Some(react_name) = strip_react_prefix(&r.path, &self.react_namespaces) {
                     match react_name {
                         "PropsWithChildren" => {
                             let mut members = r
@@ -626,7 +636,7 @@ impl IndexedProgram {
                             );
                             return members;
                         }
-                        "PropsWithoutRef" | "PropsWithRef" => {
+                        "PropsWithoutRef" => {
                             return r
                                 .type_args
                                 .first()
@@ -635,10 +645,47 @@ impl IndexedProgram {
                                 })
                                 .unwrap_or_default();
                         }
-                        "RefAttributes" | "Attributes" | "ClassAttributes" => {
+                        "PropsWithRef" => {
+                            let mut members = r
+                                .type_args
+                                .first()
+                                .map(|inner| {
+                                    self.resolve_react_props_members(inner, scope_id, visited)
+                                })
+                                .unwrap_or_default();
+                            ensure_prop(
+                                &mut members,
+                                "ref",
+                                react_type_ref(&["React", "Ref"]),
+                                true,
+                            );
+                            return members;
+                        }
+                        "RefAttributes" | "ClassAttributes" => {
+                            let ref_ty = TsType::Reference(TsTypeRef {
+                                path: vec!["React".to_owned(), "Ref".to_owned()],
+                                type_args: r.type_args.clone(),
+                            });
+                            return vec![opt_prop("ref", ref_ty)];
+                        }
+                        "Attributes" => {
                             return Vec::new();
                         }
-                        "ComponentProps" | "ComponentPropsWithoutRef" | "ComponentPropsWithRef" => {
+                        "ComponentProps" | "ComponentPropsWithRef" => {
+                            let mut members = self.resolve_component_props_arg(
+                                r.type_args.first(),
+                                scope_id,
+                                visited,
+                            );
+                            ensure_prop(
+                                &mut members,
+                                "ref",
+                                react_type_ref(&["React", "Ref"]),
+                                true,
+                            );
+                            return members;
+                        }
+                        "ComponentPropsWithoutRef" => {
                             return self.resolve_component_props_arg(
                                 r.type_args.first(),
                                 scope_id,

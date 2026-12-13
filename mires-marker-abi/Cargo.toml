@@ -8,7 +8,6 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "abi", "mires", "compiler", "ffi"]
 categories = ["compilers", "development-tools::ffi"]
-publish = false
 
 [lints]
 workspace = true

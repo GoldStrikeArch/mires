@@ -361,6 +361,12 @@ impl EventListener {
         }
     }
 
+    /// Detaches ownership of this handle without removing the listener, keeping it attached
+    /// for the lifetime of the page.
+    pub fn forget(self) {
+        core::mem::forget(self);
+    }
+
     /// Removes this listener from its target (`target.removeEventListener(type, listener)`),
     /// disposing its closure captures if attached via [`attach_disposable`](Self::attach_disposable).
     pub fn remove(self) {

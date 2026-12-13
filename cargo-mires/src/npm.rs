@@ -24,6 +24,9 @@ pub struct NpmPackageInput<'a> {
     pub version: &'a str,
     pub description: Option<&'a str>,
     pub license: Option<&'a str>,
+    pub repository: Option<&'a str>,
+    pub homepage: Option<&'a str>,
+    pub keywords: &'a [String],
     pub format: OutputFormat,
     pub entry_file: &'a str,
     pub dts_file: Option<&'a str>,
@@ -43,6 +46,8 @@ struct PackageJson<'a> {
     license: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repository: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    homepage: Option<&'a str>,
     #[serde(skip_serializing_if = "is_empty_slice")]
     keywords: &'a [String],
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -80,11 +85,13 @@ struct ExportConditions {
     #[serde(skip_serializing_if = "Option::is_none")]
     types: Option<String>,
     import: String,
+    default: String,
 }
 
 fn conditions_for(entry: String, dts: Option<String>) -> ExportConditions {
     ExportConditions {
         types: dts,
+        default: entry.clone(),
         import: entry,
     }
 }
@@ -107,7 +114,7 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         .files
         .iter()
         .map(|f| f.trim_start_matches("./").to_owned())
-        .filter(|f| !f.is_empty() && f != "package.json")
+        .filter(|f| !f.is_empty() && f != "package.json" && !f.ends_with(".artifacts.json"))
         .collect();
     files_set.insert(input.entry_file.trim_start_matches("./").to_owned());
     if let Some(dts) = input.dts_file {
@@ -129,10 +136,15 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         .npm_config
         .and_then(|cfg| cfg.name.as_deref())
         .unwrap_or(input.name);
-    let repository = input.npm_config.and_then(|cfg| cfg.repository.as_deref());
+    let repository = input
+        .npm_config
+        .and_then(|cfg| cfg.repository.as_deref())
+        .or(input.repository);
+    let homepage = input.homepage;
     let keywords = input
         .npm_config
-        .map_or(&[][..], |cfg| cfg.keywords.as_slice());
+        .filter(|cfg| !cfg.keywords.is_empty())
+        .map_or(input.keywords, |cfg| cfg.keywords.as_slice());
     let side_effects = input.npm_config.and_then(|cfg| cfg.side_effects);
     let dependencies = input.npm_config.map(|cfg| &cfg.dependencies);
     let merged_peers =
@@ -145,6 +157,7 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         description: input.description,
         license: input.license,
         repository,
+        homepage,
         keywords,
         pkg_type,
         side_effects,
@@ -247,7 +260,7 @@ pub fn npm_package_from_specifier(spec: &str) -> Option<String> {
 
 fn default_inferred_peer_version(pkg: &str) -> &'static str {
     match pkg {
-        "react" | "react-dom" => ">=18",
+        "react" | "react-dom" => ">=19",
         _ => "*",
     }
 }
@@ -311,6 +324,7 @@ mod tests {
             "my_lib.mjs".to_owned(),
             "my_lib.mjs.map".to_owned(),
             "my_lib.d.ts".to_owned(),
+            "my_lib.artifacts.json".to_owned(),
             "shim.mjs".to_owned(),
         ];
         let chunks = vec![NpmChunkExport {
@@ -323,6 +337,9 @@ mod tests {
             version: "1.2.3",
             description: Some("Compiled with Mires"),
             license: Some("MIT"),
+            repository: Some("https://github.com/org/my-lib"),
+            homepage: Some("https://my-lib.dev"),
+            keywords: &["rust".to_owned()],
             format: OutputFormat::Esm,
             entry_file: "my_lib.mjs",
             dts_file: Some("my_lib.d.ts"),
@@ -338,13 +355,18 @@ mod tests {
         assert_eq!(parsed["version"], "1.2.3");
         assert_eq!(parsed["description"], "Compiled with Mires");
         assert_eq!(parsed["license"], "MIT");
+        assert_eq!(parsed["repository"], "https://github.com/org/my-lib");
+        assert_eq!(parsed["homepage"], "https://my-lib.dev");
+        assert_eq!(parsed["keywords"], serde_json::json!(["rust"]));
         assert_eq!(parsed["type"], "module");
         assert_eq!(parsed["main"], "./my_lib.mjs");
         assert_eq!(parsed["types"], "./my_lib.d.ts");
         assert_eq!(parsed["exports"]["."]["types"], "./my_lib.d.ts");
         assert_eq!(parsed["exports"]["."]["import"], "./my_lib.mjs");
+        assert_eq!(parsed["exports"]["."]["default"], "./my_lib.mjs");
         assert_eq!(parsed["exports"]["./counter"]["types"], "./counter.d.mts");
         assert_eq!(parsed["exports"]["./counter"]["import"], "./counter.mjs");
+        assert_eq!(parsed["exports"]["./counter"]["default"], "./counter.mjs");
         assert_eq!(
             parsed["files"],
             serde_json::json!([
@@ -370,6 +392,9 @@ mod tests {
             version: "0.1.0",
             description: None,
             license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
             format: OutputFormat::Esm,
             entry_file: "app.mjs",
             dts_file: None,
@@ -415,6 +440,9 @@ mod tests {
             version: "2.0.0",
             description: Some("Scoped package"),
             license: Some("MIT"),
+            repository: Some("https://github.com/org/fallback"),
+            homepage: None,
+            keywords: &["fallback".to_owned()],
             format: OutputFormat::Esm,
             entry_file: "my_lib.mjs",
             dts_file: Some("my_lib.d.mts"),
@@ -456,6 +484,9 @@ mod tests {
             version: "0.1.0",
             description: None,
             license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
             format: OutputFormat::Esm,
             entry_file: "lib.mjs",
             dts_file: None,
@@ -471,6 +502,9 @@ mod tests {
             version: "0.1.0",
             description: None,
             license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
             format: OutputFormat::Esm,
             entry_file: "lib.mjs",
             dts_file: None,
@@ -498,6 +532,9 @@ mod tests {
             version: "0.1.0",
             description: None,
             license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
             format: OutputFormat::Esm,
             entry_file: "lib.mjs",
             dts_file: None,
@@ -540,6 +577,9 @@ mod tests {
             version: "0.1.0",
             description: None,
             license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
             format: OutputFormat::Esm,
             entry_file: "widget.mjs",
             dts_file: Some("widget.d.mts"),
@@ -550,14 +590,14 @@ mod tests {
         })
         .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        // Explicit peer version wins (`react: ^19.0.0`); `react-dom` gets `>=18`; `@mui/material`
+        // Explicit peer version wins (`react: ^19.0.0`); `react-dom` gets `>=19`; `@mui/material`
         // gets `*`; `lodash-es` stays only in `dependencies`; self/builtins/relative/virtual skipped.
         assert_eq!(
             parsed["peerDependencies"],
             serde_json::json!({
                 "@mui/material": "*",
                 "react": "^19.0.0",
-                "react-dom": ">=18"
+                "react-dom": ">=19"
             })
         );
 
@@ -570,6 +610,9 @@ mod tests {
             version: "0.1.0",
             description: None,
             license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
             format: OutputFormat::Esm,
             entry_file: "widget.mjs",
             dts_file: Some("widget.d.mts"),

@@ -166,11 +166,28 @@ pub fn queue_microtask(handler: impl FnOnce() + 'static) {
 }
 
 /// Asynchronously sleeps for `ms` milliseconds using a host `Promise` + `setTimeout`.
+///
+/// Dropping the returned future before it completes automatically cancels the pending timeout
+/// via `clearTimeout`, and the executor closure is scoped with zero permanent capture leaks.
 pub async fn sleep(ms: u32) {
-    let promise = js_new_promise(JsFn::new(move |resolve: JsValue| {
-        let _ = js_set_timeout_raw(resolve, ms);
-    }));
+    struct CancelTimeout(Option<u32>);
+    impl Drop for CancelTimeout {
+        fn drop(&mut self) {
+            if let Some(id) = self.0.take() {
+                js_clear_timeout(id);
+            }
+        }
+    }
+
+    let mut guard = CancelTimeout(None);
+    let promise = JsFn::with_scoped_mut(
+        |resolve: JsValue| {
+            guard.0 = Some(js_set_timeout_raw(resolve, ms));
+        },
+        js_new_promise,
+    );
     let _ = promise.await;
+    guard.0 = None;
 }
 
 js_bindings! {

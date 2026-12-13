@@ -183,13 +183,24 @@ impl CrateArtifacts {
 ///     .unwrap();
 /// println!("built {}", artifacts.program.display());
 /// ```
+/// Cargo target selection for [`Crate`] (`--lib` or `--bin <name>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetSelection {
+    /// Compile only the crate's library target (`--lib`).
+    Lib,
+    /// Compile only the named binary target (`--bin <name>`).
+    Bin(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Crate {
     pub(super) manifest_path: PathBuf,
     pub(super) crate_dir: PathBuf,
     package: Option<String>,
+    target_selection: Option<TargetSelection>,
     pub(super) common: CommonBuildSpec,
     npm: Option<bool>,
+    dev_esm: Option<bool>,
     target_dir: Option<PathBuf>,
     skip_on_clippy: bool,
     skip_on_rust_analyzer: bool,
@@ -197,6 +208,7 @@ pub struct Crate {
     chunks: Vec<ChunkSpec>,
     shared_chunk: Option<String>,
     discover_chunks: Option<DiscoverChunks>,
+    reexports: Vec<String>,
     rust_module: Option<String>,
 }
 
@@ -213,8 +225,10 @@ impl Crate {
             manifest_path,
             crate_dir,
             package: None,
+            target_selection: None,
             common: CommonBuildSpec::default(),
             npm: None,
+            dev_esm: None,
             target_dir: None,
             skip_on_clippy: false,
             skip_on_rust_analyzer: false,
@@ -222,6 +236,7 @@ impl Crate {
             chunks: Vec::new(),
             shared_chunk: None,
             discover_chunks: None,
+            reexports: Vec::new(),
             rust_module: None,
         }
     }
@@ -243,6 +258,34 @@ impl Crate {
     #[must_use]
     pub fn package(mut self, name: impl Into<String>) -> Self {
         self.package = Some(name.into());
+        self
+    }
+
+    /// Build only the crate's library target (`--lib`), useful when a crate has both `lib.rs` and `main.rs`.
+    #[must_use]
+    pub fn lib(mut self) -> Self {
+        self.target_selection = Some(TargetSelection::Lib);
+        self
+    }
+
+    /// Build only the named binary target (`--bin <name>`).
+    #[must_use]
+    pub fn bin(mut self, name: impl Into<String>) -> Self {
+        self.target_selection = Some(TargetSelection::Bin(name.into()));
+        self
+    }
+
+    /// Re-export `#[js_export]` items from a dependency crate (`--reexport <crate>`). Repeatable.
+    #[must_use]
+    pub fn reexport(mut self, crate_name: impl Into<String>) -> Self {
+        self.reexports.push(crate_name.into());
+        self
+    }
+
+    /// Control incremental per-partition ES modules in dev builds (`--dev-esm` / `--no-dev-esm`).
+    #[must_use]
+    pub fn dev_esm(mut self, on: bool) -> Self {
+        self.dev_esm = Some(on);
         self
     }
 
@@ -515,14 +558,31 @@ impl Crate {
         let target_dir = self.resolved_target_dir(&out_dir);
         let profile = self.common.resolve_profile();
         let args = self.build_args(&out_dir, &target_dir, profile, toolchain_root.as_deref());
-        let stdout = self.common.run_cargo_mires(
+        let stdout = match self.common.run_cargo_mires(
             &cargo_mires,
             &args,
             &format!(
                 "cargo-mires failed building {}",
                 self.manifest_path.display()
             ),
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(err)
+                if self.common.optional && CommonBuildSpec::is_missing_toolchain_error(&err) =>
+            {
+                println!(
+                    "cargo:warning=mires-build: Mires toolchain not set up yet; emitting stub artifacts for \
+                     {} (run `cargo mires setup` or set {SKIP_BUILD_ENV}=1 to silence)",
+                    self.manifest_path.display()
+                );
+                return self.write_stub_artifacts(
+                    &out_dir,
+                    rust_module.as_ref(),
+                    "Mires toolchain not set up",
+                );
+            }
+            Err(err) => return Err(err),
+        };
         let parsed = parse_cargo_mires_json(&stdout)?;
 
         for dep in &parsed.dep_files {
@@ -685,10 +745,6 @@ impl Crate {
         })
     }
 
-    pub(super) fn resolved_dts(&self) -> bool {
-        self.common.dts.unwrap_or(true)
-    }
-
     /// Resolve the Cargo target directory used by `cargo-mires`.
     ///
     /// When [`target_dir`](Self::target_dir) is unset, inspects `out_dir` for a
@@ -745,12 +801,27 @@ impl Crate {
             args.push(OsString::from(pkg));
         }
 
-        self.common.push_core_emit_args(
-            &mut args,
-            profile,
-            self.resolved_runtime(),
-            self.resolved_dts(),
-        );
+        match &self.target_selection {
+            Some(TargetSelection::Lib) => {
+                args.push(OsString::from("--lib"));
+            }
+            Some(TargetSelection::Bin(name)) => {
+                args.push(OsString::from("--bin"));
+                args.push(OsString::from(name));
+            }
+            None => {}
+        }
+
+        self.common
+            .push_crate_emit_args(&mut args, profile, !self.chunks.is_empty());
+
+        if let Some(dev_esm) = self.dev_esm {
+            args.push(OsString::from(if dev_esm {
+                "--dev-esm"
+            } else {
+                "--no-dev-esm"
+            }));
+        }
 
         if let Some(npm) = self.npm {
             args.push(OsString::from(if npm { "--npm" } else { "--no-npm" }));
@@ -758,6 +829,11 @@ impl Crate {
 
         self.common.push_panic_args(&mut args);
         self.common.push_cfg_args(&mut args);
+
+        for crate_name in &self.reexports {
+            args.push(OsString::from("--reexport"));
+            args.push(OsString::from(crate_name));
+        }
 
         for chunk in &self.chunks {
             args.push(OsString::from("--chunk"));

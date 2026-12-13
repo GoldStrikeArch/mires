@@ -1428,7 +1428,10 @@ fn ts_short_fragment<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: u32) -> Strin
     }
     match ty.kind() {
         ty::Adt(def, args) => {
-            let mut out = pascal_ident(tcx.item_name(def.did()).as_str());
+            let custom_name = crate::naming::export_schema(tcx, def.did())
+                .and_then(|s| s.js_name().map(str::to_owned));
+            let mut out =
+                custom_name.unwrap_or_else(|| pascal_ident(tcx.item_name(def.did()).as_str()));
             for arg in args.types() {
                 out.push_str(&ts_short_fragment(tcx, arg, depth + 1));
             }

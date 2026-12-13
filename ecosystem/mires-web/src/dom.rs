@@ -662,9 +662,10 @@ impl Document {
         self.raw_title().to_string()
     }
 
-    /// Attaches an event listener on `document`.
+    /// Attaches a disposable event listener on `document` that removes itself and frees its
+    /// Rust closure captures when [`EventListener::remove`] is called or the handle is dropped.
     pub fn on(self, event_type: &str, handler: impl FnMut(Event) + 'static) -> EventListener {
-        self.on_fn(event_type, JsFn::new_mut(handler))
+        EventListener::attach_disposable(self, event_type, handler)
     }
 
     /// Attaches a typed [`JsFn`] event listener on `document`.
@@ -875,9 +876,11 @@ impl Element {
         self.raw_insert_adjacent_html(position.as_str(), html);
     }
 
-    /// Attaches a DOM event listener (`element.addEventListener`) and returns a removable handle.
+    /// Attaches a disposable DOM event listener (`element.addEventListener`) that removes itself
+    /// and frees its Rust closure captures when [`EventListener::remove`] is called or the handle
+    /// is dropped.
     pub fn on(self, event_type: &str, handler: impl FnMut(Event) + 'static) -> EventListener {
-        self.on_fn(event_type, JsFn::new_mut(handler))
+        EventListener::attach_disposable(self, event_type, handler)
     }
 
     /// Attaches a typed [`JsFn`] DOM event listener and returns a removable handle.

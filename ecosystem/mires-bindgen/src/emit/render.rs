@@ -1,6 +1,6 @@
 //! Top-level module, interface, type alias, enum, const, and function Rust code emission.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ast::{
@@ -15,7 +15,7 @@ use super::ident::{
     format_generics, is_js_name, parse_ts_int, qualify_js_name, sanitize_snake_ident,
     sanitize_type_ident, sanitize_type_params_with_renames, snake_to_camel, strip_raw_prefix,
 };
-use super::index::IndexedProgram;
+use super::index::{callable_interface_fn_type, IndexedProgram};
 use super::react::{is_react_class_component, DetectedReactComponent};
 use super::rust_type::{RustPrimitive, RustType, TypePos};
 use super::scope::{MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape};
@@ -24,10 +24,20 @@ use super::ts_ops::{
     substitute_iface_member, substitute_param, substitute_type, substitute_type_ref,
 };
 
-/// Emission-only mutable accumulator (warnings + `JsUint8Array` usage tracking).
+/// Emission-only mutable accumulator (warnings, `JsUint8Array`, referenced types, degradations).
 pub(super) struct EmitSink {
     pub(super) warnings: Vec<String>,
     pub(super) uses_uint8_array: bool,
+    pub(super) referenced_types: BTreeSet<(Option<String>, String)>,
+    pub(super) degraded_types: usize,
+}
+
+struct PreparedNamespace {
+    doc: Option<String>,
+    rust_mod: String,
+    sub_uses_u8: bool,
+    imported_candidates: Vec<String>,
+    sub_body: String,
 }
 
 /// Read-only code generator borrowing an immutable [`IndexedProgram`].
@@ -73,9 +83,23 @@ impl<'a> EmitContext<'a> {
             code.push('\n');
         }
 
+        let mut warnings = std::mem::take(&mut self.sink.warnings);
+        if let Some(source_name) = self.program.options.source_name.as_deref() {
+            for warning in &mut warnings {
+                if !warning.contains(".d.ts")
+                    && !warning.contains(".d.mts")
+                    && !warning.contains(".d.cts")
+                    && !warning.starts_with(source_name)
+                {
+                    *warning = format!("{source_name}: {warning}");
+                }
+            }
+        }
+        self.stats.degraded_types = self.sink.degraded_types;
+
         BindgenOutput {
             code,
-            warnings: std::mem::take(&mut self.sink.warnings),
+            warnings,
             stats: self.stats.clone(),
         }
     }
@@ -147,7 +171,9 @@ impl<'a> EmitContext<'a> {
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Class(c) => {
-                    if !(self.program.options.use_mires_react && is_react_class_component(c)) {
+                    if !(self.program.options.use_mires_react
+                        && is_react_class_component(c, &self.program.react_namespaces))
+                    {
                         used_type_ns.insert(class_rust_ident(&c.name));
                     }
                 }
@@ -180,48 +206,23 @@ impl<'a> EmitContext<'a> {
     ) {
         let pad = " ".repeat(indent);
         let mut used_type_ns = self.collect_scope_type_ns(scope);
+        let prune_unused_types = !self.program.options.include.is_empty();
+        let explicit_include: BTreeSet<&str> = self
+            .program
+            .options
+            .include
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let scope_key = scope_id.to_owned_key();
 
-        // 1. Emit `#[js_interface]` structs, type aliases, and enums (outside `js_bindings!`).
-        let mut iface_impl_blocks: Vec<String> = Vec::new();
-        for decl in &scope.decls {
-            match decl {
-                ScopedDecl::Interface(iface) => {
-                    let extra_impl = self.emit_interface(out, iface, scope_id, indent);
-                    if let Some(impl_block) = extra_impl {
-                        iface_impl_blocks.push(impl_block);
-                    }
-                    self.stats.interfaces += 1;
-                }
-                ScopedDecl::TypeAlias(alias) => {
-                    let is_string_enum = self
-                        .program
-                        .lookup_symbol(scope_id, &alias.name)
-                        .is_some_and(|s| s.shape.string_union_nullable().is_some());
-                    if let Some(impl_block) = self.emit_type_alias(out, alias, scope_id, indent) {
-                        iface_impl_blocks.push(impl_block);
-                    }
-                    if is_string_enum {
-                        self.stats.enums += 1;
-                    } else {
-                        self.stats.type_aliases += 1;
-                    }
-                }
-                ScopedDecl::Enum(ts_enum) => {
-                    self.emit_enum(out, ts_enum, scope_id, indent, &mut used_type_ns);
-                    self.stats.enums += 1;
-                }
-                ScopedDecl::Function(_)
-                | ScopedDecl::Const(_)
-                | ScopedDecl::Class(_)
-                | ScopedDecl::Namespace(_) => {}
-            }
-        }
-
-        // 2. Emit `js_bindings! { ... }` block (and `mires_react::extern_components! { ... }` when
-        //    `--react` detects React components).
+        // 1. Emit `js_bindings! { ... }` and `mires_react::extern_components! { ... }` value items
+        //    first when `--include` pruning is active so `self.sink.referenced_types` records the
+        //    exact set of helper types actually referenced by emitted Rust code.
         let mut bindings_body = String::new();
         let mut react_components_body = String::new();
         let mut pending_fn_components: Vec<DetectedReactComponent> = Vec::new();
+        let mut emitted_value_type_idents = BTreeSet::new();
         let inner_indent = indent + 4;
 
         self.warn_unflagged_react_components(scope, scope_id);
@@ -305,6 +306,9 @@ impl<'a> EmitContext<'a> {
                         scope.js_prefix.as_deref(),
                         inner_indent,
                     );
+                    if let Some(sym) = self.program.lookup_symbol(scope_id, &cls.name) {
+                        emitted_value_type_idents.insert(sym.rust_name.clone());
+                    }
                     self.stats.classes += 1;
                 }
                 ScopedDecl::Interface(_)
@@ -325,6 +329,41 @@ impl<'a> EmitContext<'a> {
                 &mut used_type_ns,
             ) {
                 self.stats.components += 1;
+            }
+        }
+
+        let prepared_namespaces = self.prepare_nested_namespaces(
+            scope,
+            scope_id,
+            indent,
+            scope_visible_types,
+            &mut emitted_value_type_idents,
+        );
+
+        // 3. Emit `#[js_interface]` structs, type aliases, and enums (outside `js_bindings!`),
+        //    pruning unreferenced helper types when `--include` filtering is active.
+        let mut emitted_type_idents = emitted_value_type_idents;
+        let rendered_types = self.emit_scope_type_decls(
+            scope,
+            scope_id,
+            indent,
+            prune_unused_types,
+            &explicit_include,
+            &scope_key,
+            &mut used_type_ns,
+            &mut emitted_type_idents,
+        );
+
+        let mut iface_impl_blocks: Vec<String> = Vec::new();
+        for (piece, extra_impl) in rendered_types.into_values() {
+            if !piece.is_empty() {
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    out.push('\n');
+                }
+                out.push_str(piece.trim_start_matches('\n'));
+            }
+            if let Some(impl_block) = extra_impl {
+                iface_impl_blocks.push(impl_block);
             }
         }
 
@@ -361,10 +400,124 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad}}}\n");
         }
 
-        // 3. Emit nested namespaces as `pub mod <snake_name> { ... }`.
-        //    Import only identifiers guaranteed to exist in `super` (plus `mires::prelude::*`)
-        //    instead of `use super::*;` so `js_bindings!`'s private `__mires_binding_*` modules
-        //    in the parent scope never cause E0659 ambiguity inside child modules.
+        for ns in prepared_namespaces {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            let imported: Vec<String> = if prune_unused_types {
+                ns.imported_candidates
+                    .into_iter()
+                    .filter(|name| emitted_type_idents.contains(name))
+                    .collect()
+            } else {
+                ns.imported_candidates
+            };
+            emit_doc_comment(out, ns.doc.as_deref(), indent);
+            let _ = writeln!(out, "{pad}pub mod {} {{", ns.rust_mod);
+            let _ = writeln!(out, "{pad}    use mires::prelude::*;");
+            if ns.sub_uses_u8 {
+                let _ = writeln!(out, "{pad}    use mires::JsUint8Array;");
+            }
+            if !imported.is_empty() {
+                let _ = writeln!(out, "{pad}    use super::{{{}}};", imported.join(", "));
+            }
+            out.push('\n');
+            out.push_str(&ns.sub_body);
+            let _ = writeln!(out, "{pad}}}\n");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "type declaration fixpoint emitter shares scope pruning state"
+    )]
+    fn emit_scope_type_decls(
+        &mut self,
+        scope: &MergedScope,
+        scope_id: ScopeId<'_>,
+        indent: usize,
+        prune_unused_types: bool,
+        explicit_include: &BTreeSet<&str>,
+        scope_key: &Option<String>,
+        used_type_ns: &mut BTreeSet<String>,
+        emitted_type_idents: &mut BTreeSet<String>,
+    ) -> BTreeMap<usize, (String, Option<String>)> {
+        let mut rendered_types: BTreeMap<usize, (String, Option<String>)> = BTreeMap::new();
+        loop {
+            let mut progress = false;
+            for (idx, decl) in scope.decls.iter().enumerate() {
+                if rendered_types.contains_key(&idx) {
+                    continue;
+                }
+                let type_name = match decl {
+                    ScopedDecl::Interface(i) => i.name.as_str(),
+                    ScopedDecl::TypeAlias(a) => a.name.as_str(),
+                    ScopedDecl::Enum(e) => e.name.as_str(),
+                    _ => continue,
+                };
+                if prune_unused_types {
+                    let needed = explicit_include.contains(type_name)
+                        || self
+                            .sink
+                            .referenced_types
+                            .contains(&(scope_key.clone(), type_name.to_owned()));
+                    if !needed {
+                        continue;
+                    }
+                }
+                let mut piece = String::new();
+                let extra_impl = match decl {
+                    ScopedDecl::Interface(iface) => {
+                        let res = self.emit_interface(&mut piece, iface, scope_id, indent);
+                        if callable_interface_fn_type(iface).is_some() {
+                            self.stats.type_aliases += 1;
+                        } else {
+                            self.stats.interfaces += 1;
+                        }
+                        res
+                    }
+                    ScopedDecl::TypeAlias(alias) => {
+                        let is_string_enum = self
+                            .program
+                            .lookup_symbol(scope_id, &alias.name)
+                            .is_some_and(|s| s.shape.string_union_nullable().is_some());
+                        let res = self.emit_type_alias(&mut piece, alias, scope_id, indent);
+                        if is_string_enum {
+                            self.stats.enums += 1;
+                        } else {
+                            self.stats.type_aliases += 1;
+                        }
+                        res
+                    }
+                    ScopedDecl::Enum(ts_enum) => {
+                        self.emit_enum(&mut piece, ts_enum, scope_id, indent, used_type_ns);
+                        self.stats.enums += 1;
+                        None
+                    }
+                    _ => continue,
+                };
+                if let Some(sym) = self.program.lookup_symbol(scope_id, type_name) {
+                    emitted_type_idents.insert(sym.rust_name.clone());
+                }
+                rendered_types.insert(idx, (piece, extra_impl));
+                progress = true;
+            }
+            if !prune_unused_types || !progress {
+                break;
+            }
+        }
+        rendered_types
+    }
+
+    fn prepare_nested_namespaces(
+        &mut self,
+        scope: &MergedScope,
+        scope_id: ScopeId<'_>,
+        indent: usize,
+        scope_visible_types: &BTreeSet<String>,
+        emitted_value_type_idents: &mut BTreeSet<String>,
+    ) -> Vec<PreparedNamespace> {
+        let mut prepared_namespaces: Vec<PreparedNamespace> = Vec::new();
         for decl in &scope.decls {
             if let ScopedDecl::Namespace(ns) = decl {
                 if ns.scope.is_empty() {
@@ -377,13 +530,8 @@ impl<'a> EmitContext<'a> {
                     .get(&ns_lookup_key)
                     .cloned()
                     .unwrap_or_else(|| sanitize_snake_ident(&ns.name.replace('.', "_")));
-                if !out.is_empty() && !out.ends_with("\n\n") {
-                    out.push('\n');
-                }
 
                 let child_scope_id = ScopeId::Namespace(&ns.name);
-                // Compute identifiers declared directly in this child namespace so we never
-                // import a parent item that collides with a child declaration.
                 let mut child_own_types = BTreeSet::new();
                 self.program.collect_scope_exported_rust_types(
                     &ns.scope,
@@ -391,7 +539,7 @@ impl<'a> EmitContext<'a> {
                     &mut child_own_types,
                 );
 
-                let imported: Vec<String> = scope_visible_types
+                let imported_candidates: Vec<String> = scope_visible_types
                     .iter()
                     .filter(|name| {
                         name.as_str() != rust_mod.as_str() && !child_own_types.contains(*name)
@@ -400,7 +548,7 @@ impl<'a> EmitContext<'a> {
                     .collect();
 
                 let mut child_visible = child_own_types;
-                child_visible.extend(imported.iter().cloned());
+                child_visible.extend(imported_candidates.iter().cloned());
 
                 let mut sub_body = String::new();
                 let prev_u8 = std::mem::replace(&mut self.sink.uses_uint8_array, false);
@@ -416,20 +564,19 @@ impl<'a> EmitContext<'a> {
                 let sub_uses_u8 = self.sink.uses_uint8_array;
                 self.sink.uses_uint8_array = prev_u8 || sub_uses_u8;
 
-                emit_doc_comment(out, ns.doc.as_deref(), indent);
-                let _ = writeln!(out, "{pad}pub mod {rust_mod} {{");
-                let _ = writeln!(out, "{pad}    use mires::prelude::*;");
-                if sub_uses_u8 {
-                    let _ = writeln!(out, "{pad}    use mires::JsUint8Array;");
+                if !sub_body.trim().is_empty() {
+                    emitted_value_type_idents.insert(rust_mod.clone());
+                    prepared_namespaces.push(PreparedNamespace {
+                        doc: ns.doc.clone(),
+                        rust_mod,
+                        sub_uses_u8,
+                        imported_candidates,
+                        sub_body,
+                    });
                 }
-                if !imported.is_empty() {
-                    let _ = writeln!(out, "{pad}    use super::{{{}}};", imported.join(", "));
-                }
-                out.push('\n');
-                out.push_str(&sub_body);
-                let _ = writeln!(out, "{pad}}}\n");
             }
         }
+        prepared_namespaces
     }
 
     pub(super) fn emit_interface(
@@ -439,6 +586,17 @@ impl<'a> EmitContext<'a> {
         scope_id: ScopeId<'_>,
         indent: usize,
     ) -> Option<String> {
+        if let Some(fn_ty) = callable_interface_fn_type(iface) {
+            let synthetic = TsTypeAlias {
+                doc: iface.doc.clone(),
+                name: iface.name.clone(),
+                export: iface.export.clone(),
+                type_params: iface.type_params.clone(),
+                ty: fn_ty,
+            };
+            return self.emit_type_alias(out, &synthetic, scope_id, indent);
+        }
+
         let pad = " ".repeat(indent);
         let struct_name = self
             .program

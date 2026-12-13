@@ -72,13 +72,18 @@ impl JsError {
         Self { message: out }
     }
 
-    /// Throws this error as a synchronous JavaScript exception on the `mires` JS target.
+    /// Throws this error as a synchronous JavaScript `Error` on the `mires` JS target.
     ///
     /// On native host targets (such as `cargo test`), panics with the error message.
     pub fn throw(self) -> ! {
         #[cfg(mires)]
         {
-            crate::throw_value(crate::JsValue::erase(self.message.as_str()))
+            crate::js_bindings! {
+                crate = crate;
+                #[js(global, new = "Error")]
+                fn js_new_error(msg: &str) -> JsValue;
+            }
+            crate::throw_value(js_new_error(self.message.as_str()))
         }
         #[cfg(not(mires))]
         {

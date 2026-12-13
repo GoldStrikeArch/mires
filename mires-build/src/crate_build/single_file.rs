@@ -275,11 +275,28 @@ impl SingleFile {
             validated_edition,
             toolchain_root.as_deref(),
         );
-        let stdout = self.common.run_cargo_mires(
+        let stdout = match self.common.run_cargo_mires(
             &cargo_mires,
             &args,
             &format!("cargo-mires compile failed for {}", self.input.display()),
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(err)
+                if self.common.optional && CommonBuildSpec::is_missing_toolchain_error(&err) =>
+            {
+                println!(
+                    "cargo:warning=mires-build: Mires toolchain not set up yet; emitting stub artifacts for \
+                     {} (run `cargo mires setup` or set {SKIP_BUILD_ENV}=1 to silence)",
+                    self.input.display()
+                );
+                return self.write_stub_artifacts(
+                    &out_dir,
+                    validated_output_name.as_ref(),
+                    "Mires toolchain not set up",
+                );
+            }
+            Err(err) => return Err(err),
+        };
         let parsed = parse_ipc_json(&stdout, |parsed: &CompileJsonOutput| parsed.schema)?;
         build_single_file_artifacts_from_json(parsed)
     }

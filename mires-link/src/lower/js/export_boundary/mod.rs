@@ -64,6 +64,7 @@ use classify::{
 };
 use helpers::MarshalEmitter;
 
+pub(crate) use classify::find_unsupported_nested_collection;
 pub use helpers::{FinalizedMarshalPool, MarshalRecorder};
 
 #[inline]
@@ -154,6 +155,7 @@ pub(super) fn build_export_wrapper_in_pool(
     export_name: &str,
     inner_name: &str,
     sig: &Signature,
+    param_names: Option<&[String]>,
     loc_arg: Option<(String, Expr)>,
     pool: &mut FinalizedMarshalPool,
 ) -> Option<Stmt> {
@@ -163,31 +165,66 @@ pub(super) fn build_export_wrapper_in_pool(
     }
     let mut emitter = MarshalEmitter::new_wrapper_with_checks(cx, pool, boundary_checks);
     let mut params: Vec<String> = (0..sig.arguments.len()).map(|i| format!("a{i}")).collect();
-    let mut call_args: Vec<Expr> = params
-        .iter()
-        .zip(&sig.arguments)
-        .map(|(param, &arg_ty)| {
-            let arg_expr = jsast::id(param.clone());
-            if emitter.needs_js_to_rust_value(arg_ty) {
-                emitter.js_to_rust(arg_expr, arg_ty)
+    let mut prelude_stmts: Vec<Stmt> = Vec::new();
+    let mut call_args: Vec<Expr> = Vec::with_capacity(sig.arguments.len() + 1);
+    for (idx, (param, &arg_ty)) in params.iter().zip(&sig.arguments).enumerate() {
+        let arg_expr = jsast::id(param.clone());
+        if emitter.needs_js_to_rust_value(arg_ty) {
+            let converted = emitter.js_to_rust(arg_expr, arg_ty);
+            if boundary_checks {
+                let param_label = param_names
+                    .and_then(|names| names.get(idx))
+                    .filter(|name| !name.is_empty() && !name.starts_with("__mires_arg_"))
+                    .map_or_else(|| format!("arg{idx}"), String::clone);
+                let bound_name = format!("$b{idx}");
+                let prefix = format!("{export_name}({param_label}): ");
+                prelude_stmts.push(jsast::let_uninit(bound_name.clone()));
+                prelude_stmts.push(Stmt::TryCatch {
+                    body: vec![jsast::expr_stmt(jsast::assign(
+                        jsast::AssignTarget::Ident(bound_name.clone()),
+                        converted,
+                    ))],
+                    binding: "$e".to_owned(),
+                    handler: vec![
+                        jsast::if_(
+                            helpers::is_proto_of("TypeError", jsast::id("$e")),
+                            vec![jsast::expr_stmt(jsast::assign(
+                                jsast::AssignTarget::Member(
+                                    Box::new(jsast::id("$e")),
+                                    "message".to_owned(),
+                                ),
+                                jsast::binary(
+                                    jsast::BinOp::Add,
+                                    jsast::string(prefix),
+                                    jsast::member(jsast::id("$e"), "message"),
+                                ),
+                            ))],
+                        ),
+                        Stmt::Throw(jsast::id("$e")),
+                    ],
+                });
+                call_args.push(jsast::id(bound_name));
             } else {
-                arg_expr
+                call_args.push(converted);
             }
-        })
-        .collect();
+        } else {
+            call_args.push(arg_expr);
+        }
+    }
     if let Some((loc_param, loc_expr)) = loc_arg {
         params.push(loc_param);
         call_args.push(loc_expr);
     }
     let call = jsast::call(jsast::id(inner_name.to_owned()), call_args);
-    let body = match classify_return(cx, sig.result) {
-        ReturnPlan::Result(res) => emitter.result_return_stmts(call, &res),
-        ReturnPlan::Zst => vec![jsast::expr_stmt(call)],
+    let mut body = prelude_stmts;
+    match classify_return(cx, sig.result) {
+        ReturnPlan::Result(res) => body.extend(emitter.result_return_stmts(call, &res)),
+        ReturnPlan::Zst => body.push(jsast::expr_stmt(call)),
         ReturnPlan::Value(ret_ty) if emitter.needs_rust_to_js_value(ret_ty) => {
-            vec![jsast::ret(emitter.rust_to_js(call, ret_ty))]
+            body.push(jsast::ret(emitter.rust_to_js(call, ret_ty)));
         }
-        ReturnPlan::Value(_) => vec![jsast::ret(call)],
-    };
+        ReturnPlan::Value(_) => body.push(jsast::ret(call)),
+    }
     Some(jsast::function(export_name.to_owned(), params, body))
 }
 

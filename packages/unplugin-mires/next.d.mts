@@ -57,4 +57,13 @@ export function getMiresTurbopackAliases(
   miresOptions?: MiresBundlerOptions
 ): Record<string, string>;
 
+/**
+ * Returns a Next.js 15/16 `turbopack` config (`resolveAlias` + `rules`) backed by
+ * `turbopack-loader.cjs` with live Rust source dependency tracking.
+ */
+export function getMiresTurbopackConfig(miresOptions?: MiresBundlerOptions): {
+  resolveAlias: Record<string, string>;
+  rules: Record<string, unknown>;
+};
+
 export default withMires;

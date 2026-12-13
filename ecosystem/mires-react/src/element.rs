@@ -470,6 +470,168 @@ impl IntoOptionalString<OptStrOption> for Option<&String> {
     }
 }
 
+/// Ergonomic React prop type representing TypeScript's `number | string` union (such as `size`,
+/// `width`, `height`, or `strokeWidth` on Lucide, Recharts, and MUI components).
+#[js_opaque(ts = "number | string")]
+#[derive(Clone, Copy)]
+pub struct NumOrStr(HostHandle);
+
+impl From<&str> for NumOrStr {
+    #[inline(always)]
+    fn from(value: &str) -> Self {
+        Self::from_value_unchecked(JsValue::erase(value))
+    }
+}
+
+impl From<String> for NumOrStr {
+    #[inline(always)]
+    fn from(value: String) -> Self {
+        Self::from_value_unchecked(JsValue::erase(value.as_str()))
+    }
+}
+
+impl From<&String> for NumOrStr {
+    #[inline(always)]
+    fn from(value: &String) -> Self {
+        Self::from_value_unchecked(JsValue::erase(value.as_str()))
+    }
+}
+
+impl From<JsString> for NumOrStr {
+    #[inline(always)]
+    fn from(value: JsString) -> Self {
+        Self::from_value_unchecked(value.as_value())
+    }
+}
+
+macro_rules! impl_num_or_str_from_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for NumOrStr {
+                #[inline(always)]
+                fn from(value: $ty) -> Self {
+                    Self::from_value_unchecked(JsValue::erase(value as f64))
+                }
+            }
+        )*
+    };
+}
+
+impl_num_or_str_from_number!(i8, i16, i32, isize, u8, u16, u32, usize, f32, f64);
+
+impl IntoPropValue for NumOrStr {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl IntoReactNode for NumOrStr {
+    #[inline(always)]
+    fn into_react_node(self) -> ReactNode {
+        ReactNode::from_value(self.as_value())
+    }
+}
+
+/// Converts Rust integer or floating-point values into JS `number` (`f64`) for numeric
+/// `extern_components!` props so integer literals like `size={16}` compile without `.0`.
+pub trait IntoJsNum {
+    fn into_js_num(self) -> f64;
+}
+
+macro_rules! impl_into_js_num {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoJsNum for $ty {
+                #[inline(always)]
+                fn into_js_num(self) -> f64 {
+                    self as f64
+                }
+            }
+        )*
+    };
+}
+
+impl_into_js_num!(i8, i16, i32, isize, u8, u16, u32, usize, f32, f64);
+
+#[doc(hidden)]
+pub struct OptNumSome;
+
+#[doc(hidden)]
+pub struct OptNumOption;
+
+/// Converts numeric primitives (`16`, `16.5`, `usize`, etc.) or `Option<f64>` into an optional JS
+/// `number` prop for `extern_components!` builders.
+pub trait IntoOptionalJsNum<M> {
+    fn into_optional_js_num(self) -> Option<f64>;
+}
+
+impl<T: IntoJsNum> IntoOptionalJsNum<OptNumSome> for T {
+    #[inline(always)]
+    fn into_optional_js_num(self) -> Option<f64> {
+        Some(self.into_js_num())
+    }
+}
+
+impl IntoOptionalJsNum<OptNumOption> for Option<f64> {
+    #[inline(always)]
+    fn into_optional_js_num(self) -> Option<f64> {
+        self
+    }
+}
+
+#[doc(hidden)]
+pub struct OptNumOrStrSome;
+
+#[doc(hidden)]
+pub struct OptNumOrStrOption;
+
+/// Converts strings, numeric primitives, [`NumOrStr`], or `Option<NumOrStr>` into an optional
+/// `number | string` JS prop for `extern_components!` builders.
+pub trait IntoOptionalNumOrStr<M> {
+    fn into_optional_num_or_str(self) -> Option<JsValue>;
+}
+
+impl<T: Into<NumOrStr>> IntoOptionalNumOrStr<OptNumOrStrSome> for T {
+    #[inline(always)]
+    fn into_optional_num_or_str(self) -> Option<JsValue> {
+        Some(self.into().as_value())
+    }
+}
+
+impl IntoOptionalNumOrStr<OptNumOrStrOption> for Option<NumOrStr> {
+    #[inline(always)]
+    fn into_optional_num_or_str(self) -> Option<JsValue> {
+        self.map(|v| v.as_value())
+    }
+}
+
+#[doc(hidden)]
+pub struct OptPropIntoSome;
+
+#[doc(hidden)]
+pub struct OptPropIntoOption;
+
+/// Converts `U: Into<T>` or `Option<T>` into `Option<T>` for `#[prop(into)]` optional props on
+/// `#[component]`.
+pub trait IntoOptionalPropInto<T, M> {
+    fn into_optional_prop_into(self) -> Option<T>;
+}
+
+impl<T, U: Into<T>> IntoOptionalPropInto<T, OptPropIntoSome> for U {
+    #[inline(always)]
+    fn into_optional_prop_into(self) -> Option<T> {
+        Some(self.into())
+    }
+}
+
+impl<T> IntoOptionalPropInto<T, OptPropIntoOption> for Option<T> {
+    #[inline(always)]
+    fn into_optional_prop_into(self) -> Option<T> {
+        self
+    }
+}
+
 /// Converts a Rust value into a React reconciliation `key` argument.
 pub trait IntoKey {
     /// Converts `self` into a JavaScript value accepted as React's `key` argument.

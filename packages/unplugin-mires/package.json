@@ -3,39 +3,55 @@
   "version": "0.1.0",
   "description": "Zero-dependency bundler plugins for compiling Rust crates to native JavaScript ESM with Mires (Vite, Rollup, esbuild, Webpack, Next.js, and Bun)",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GoldStrikeArch/mires.git",
+    "directory": "packages/unplugin-mires"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "exports": {
     ".": {
       "types": "./index.d.mts",
-      "import": "./index.mjs"
+      "import": "./index.mjs",
+      "default": "./index.mjs"
     },
     "./core": {
       "types": "./core.d.mts",
-      "import": "./core.mjs"
+      "import": "./core.mjs",
+      "default": "./core.mjs"
     },
     "./vite": {
       "types": "./vite.d.mts",
-      "import": "./vite.mjs"
+      "import": "./vite.mjs",
+      "default": "./vite.mjs"
     },
     "./rollup": {
       "types": "./rollup.d.mts",
-      "import": "./rollup.mjs"
+      "import": "./rollup.mjs",
+      "default": "./rollup.mjs"
     },
     "./esbuild": {
       "types": "./esbuild.d.mts",
-      "import": "./esbuild.mjs"
+      "import": "./esbuild.mjs",
+      "default": "./esbuild.mjs"
     },
     "./webpack": {
       "types": "./webpack.d.mts",
-      "import": "./webpack.mjs"
+      "import": "./webpack.mjs",
+      "default": "./webpack.mjs"
     },
     "./next": {
       "types": "./next.d.mts",
-      "import": "./next.mjs"
+      "import": "./next.mjs",
+      "default": "./next.mjs"
     },
     "./bun": {
       "types": "./bun.d.mts",
-      "import": "./bun.mjs"
+      "import": "./bun.mjs",
+      "default": "./bun.mjs"
     }
   },
   "files": [
@@ -55,6 +71,7 @@
     "webpack.d.mts",
     "next.mjs",
     "next.d.mts",
+    "turbopack-loader.cjs",
     "bun.mjs",
     "bun.d.mts",
     "README.md"

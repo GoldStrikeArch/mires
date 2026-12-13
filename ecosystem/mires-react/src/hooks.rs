@@ -1112,7 +1112,10 @@ pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
 ///
 /// Defaults to `NodeRef<JsValue>` so untyped `NodeRef` code stays source-compatible while
 /// allowing typed DOM handles such as `NodeRef<mires_web::HtmlInputElement>`.
-#[js_opaque(ts = "React.RefObject<any>", ts_import = "* as React from \"react\"")]
+#[js_opaque(
+    ts = "React.RefObject<T | null>",
+    ts_import = "* as React from \"react\""
+)]
 pub struct NodeRef<T = JsValue>(HostHandle, PhantomData<fn() -> T>);
 
 impl<T> Clone for NodeRef<T> {
@@ -1207,6 +1210,15 @@ impl<T> Clone for Context<T> {
 impl<T> Copy for Context<T> {}
 
 impl<T: 'static> Context<T> {
+    /// Internal encoder used by `#[component]` auto-memoization to box a context value before
+    /// storing it in `MemoCache`.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[must_use]
+    pub fn __mires_encode_provider_val(&self, value: T) -> JsValue {
+        HostBox::new(value).as_value()
+    }
+
     /// Internal provider entry point accepting a pre-boxed `HostBox<T>` [`JsValue`] so
     /// `#[component]` auto-memoization can preserve `Object.is` Context identity across renders.
     #[doc(hidden)]
@@ -1239,7 +1251,7 @@ impl<T: 'static> Context<T> {
     /// React 19.
     #[must_use]
     pub fn provider(&self, value: T, children: impl IntoReactNode) -> Element {
-        self.__mires_provider_boxed(HostBox::new(value).as_value(), children)
+        self.__mires_provider_boxed(self.__mires_encode_provider_val(value), children)
     }
 }
 
@@ -1262,6 +1274,101 @@ pub fn use_context<T: 'static>(ctx: &Context<T>) -> State<T> {
     }
     let raw = react_use_context(ctx.as_value());
     State::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
+}
+
+/// A React Context handle whose values are plain marshaled JavaScript values (`React.Context<T>`),
+/// enabling bidirectional context sharing between TypeScript/JSX and Rust components.
+#[js_opaque(ts = "React.Context<T>", ts_import = "* as React from \"react\"")]
+pub struct JsContext<T>(HostHandle, PhantomData<fn() -> T>);
+
+impl<T> Clone for JsContext<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for JsContext<T> {}
+
+impl<T> JsContext<T> {
+    /// Wraps an existing JavaScript `React.Context` handle (e.g. imported from TSX or an npm
+    /// package via `js_bindings!`) as a typed [`JsContext<T>`].
+    #[must_use]
+    pub fn from_raw(raw: JsValue) -> Self {
+        Self::from_value_unchecked(raw)
+    }
+
+    /// Internal encoder used by `#[component]` auto-memoization to marshal a context value to JS
+    /// before caching it in `MemoCache`.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[must_use]
+    pub fn __mires_encode_provider_val(&self, value: T) -> JsValue {
+        mires::marshal_to_js(&value)
+    }
+
+    /// Internal provider entry point accepting a pre-marshaled JavaScript [`JsValue`].
+    #[doc(hidden)]
+    #[inline(always)]
+    #[must_use]
+    pub fn __mires_provider_boxed(&self, js_val: JsValue, children: impl IntoReactNode) -> Element {
+        let ctx = self.as_value();
+        let provider = mires::js_prop_get(ctx, "Provider");
+        let provider_type = if provider.is_null() || provider.is_undefined() {
+            ctx
+        } else {
+            provider
+        };
+        let props = mires::js_obj2(
+            "value",
+            js_val,
+            "children",
+            children.into_react_node().as_value(),
+        );
+        crate::__private::jsx_type_unkeyed(provider_type, props)
+    }
+
+    /// Renders a React context provider supplying a marshaled JavaScript `value` to `children`.
+    ///
+    /// Resolves `ctx.Provider || ctx` so the provider works on both React 18 and React 19.
+    #[must_use]
+    pub fn provider(&self, value: T, children: impl IntoReactNode) -> Element {
+        self.__mires_provider_boxed(self.__mires_encode_provider_val(value), children)
+    }
+}
+
+/// Creates a JS-interoperable React Context (`React.createContext`) initialized with a marshaled
+/// JavaScript default value.
+#[must_use]
+pub fn create_js_context<T>(default: T) -> JsContext<T> {
+    let default_js = mires::marshal_to_js(&default);
+    let raw = react_create_context(default_js);
+    #[cfg(mires)]
+    mires::js_prop_set(raw, "__miresJsDefault", default_js);
+    JsContext::from_value_unchecked(raw)
+}
+
+/// Subscribes to the nearest enclosing provider for a JS-interoperable [`JsContext<T>`]
+/// (`React.useContext`) and unmarshals the value into `T`.
+#[must_use]
+pub fn use_js_context<T>(ctx: &JsContext<T>) -> T {
+    #[cfg(mires)]
+    if crate::ssr::is_ssr_active() {
+        return crate::ssr::ssr_read_js_context(ctx);
+    }
+    let raw = react_use_context(ctx.as_value());
+    mires::marshal_from_js_unchecked(raw)
+}
+
+/// Like [`use_js_context`], returning `Err(JsDecodeError)` instead of throwing if the JS provider
+/// supplied an unexpected value shape.
+pub fn try_use_js_context<T>(ctx: &JsContext<T>) -> Result<T, mires::JsDecodeError> {
+    #[cfg(mires)]
+    if crate::ssr::is_ssr_active() {
+        let raw = crate::ssr::ssr_read_js_context_raw(ctx);
+        return mires::marshal_from_js(raw);
+    }
+    let raw = react_use_context(ctx.as_value());
+    mires::marshal_from_js(raw)
 }
 
 js_bindings! {

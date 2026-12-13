@@ -8,7 +8,6 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["typescript", "dts", "bindgen", "javascript", "mires"]
 categories = ["development-tools::ffi", "web-programming"]
-publish = false
 
 [dependencies]
 

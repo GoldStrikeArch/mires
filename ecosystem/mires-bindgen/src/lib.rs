@@ -78,6 +78,7 @@ pub struct BindgenStats {
     pub type_aliases: usize,
     pub enums: usize,
     pub components: usize,
+    pub degraded_types: usize,
 }
 
 /// Error returned when resolving, reading, lexing, or parsing a `.d.ts` file fails.
@@ -642,6 +643,7 @@ mod tests {
                 type_aliases: 0,
                 enums: 1,
                 components: 0,
+                degraded_types: 0,
             }
         );
     }
@@ -2922,5 +2924,183 @@ mod tests {
         assert!(out.code.contains("pub fn MotionBox("), "{}", out.code);
         assert!(out.code.contains("pub fn ExtraBadge("), "{}", out.code);
         assert_eq!(out.stats.components, 2);
+    }
+
+    #[test]
+    fn react_aliases_callable_interfaces_ref_num_or_str_include_pruning_and_sibling_npm_imports() {
+        // 1. Aliased React imports (`React$1`, custom `R`), callable interface (`NavigateFunction`),
+        //    `RefAttributes`, `string | number` -> `NumOrStr`, unused-type pruning on `--include`,
+        //    and filename-prefixed warnings.
+        let dts = r#"
+            import * as React$1 from "react";
+            import * as R from "react";
+
+            export interface ThemeOverrides { accordion: UnusedAccordionProps; }
+            export interface UnusedAccordionProps { expanded?: boolean; }
+            export interface ButtonTypeMap { theme?: ThemeOverrides; }
+            export interface LinkProps {
+                to: string;
+                size?: string | number;
+                replace?: boolean;
+            }
+            export declare const Link: React$1.ForwardRefExoticComponent<LinkProps & React$1.RefAttributes<HTMLAnchorElement>>;
+            export declare const CustomBadge: R.FC<{ label: string; count?: number | string }>;
+
+            export interface NavigateOptions { replace?: boolean; }
+            export interface NavigateFunction {
+                (to: string, options?: NavigateOptions): void;
+                (delta: number): void;
+            }
+            export declare function useNavigate(): NavigateFunction;
+            export declare const Button: React$1.FC<{
+                label: string;
+                extra?: ButtonTypeMap["unknown_key"];
+            }>;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("router-ui".to_owned()),
+                include: vec![
+                    "Link".to_owned(),
+                    "CustomBadge".to_owned(),
+                    "useNavigate".to_owned(),
+                    "Button".to_owned(),
+                ],
+                use_mires_react: true,
+                use_mires_web: true,
+                source_name: Some("router-ui.d.ts".to_owned()),
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        assert_eq!(out.stats.components, 3, "{}", out.code);
+        assert!(out.code.contains("pub fn Link("), "{}", out.code);
+        assert!(
+            out.code.contains("size: Option<mires_react::NumOrStr>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("r#ref: Option<mires_react::NodeRef<mires_web::Element>>,")
+                || out.code.contains("r#ref: Option<mires_react::NodeRef>,"),
+            "{}",
+            out.code
+        );
+        assert!(out.code.contains("pub fn CustomBadge("), "{}", out.code);
+        assert!(
+            out.code.contains("count: Option<mires_react::NumOrStr>,"),
+            "{}",
+            out.code
+        );
+        // Callable interface lowers to `pub type NavigateFunction = JsFn<...>;` instead of empty struct.
+        assert!(
+            out.code.contains("pub type NavigateFunction = JsFn<"),
+            "{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("pub struct NavigateFunction"),
+            "{}",
+            out.code
+        );
+        // Unused supporting interfaces (`ThemeOverrides`, `UnusedAccordionProps`, `ButtonTypeMap`) pruned!
+        assert!(
+            !out.code.contains("pub struct ThemeOverrides"),
+            "{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("pub struct UnusedAccordionProps"),
+            "{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains("pub struct ButtonTypeMap"),
+            "{}",
+            out.code
+        );
+        // Warnings include the source `.d.ts` filename and record degraded_types.
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.starts_with("router-ui.d.ts:")),
+            "warnings should name the source file: {:?}",
+            out.warnings
+        );
+        assert!(out.stats.degraded_types >= 1);
+
+        // 2. Non-re-exported bare sibling npm import (`@radix-ui/react-primitive`) resolves `asChild`.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mires-bindgen-sibling-{unique}"));
+        let write_rel = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&full, body).expect("write");
+        };
+        write_rel(
+            "node_modules/@radix-ui/react-primitive/package.json",
+            r#"{"name": "@radix-ui/react-primitive", "types": "dist/index.d.ts"}"#,
+        );
+        write_rel(
+            "node_modules/@radix-ui/react-primitive/dist/index.d.ts",
+            r#"
+                import * as React from "react";
+                export type PrimitiveButtonProps = React.ComponentPropsWithoutRef<"button"> & {
+                    asChild?: boolean;
+                };
+            "#,
+        );
+        write_rel(
+            "node_modules/@radix-ui/react-dialog/package.json",
+            r#"{"name": "@radix-ui/react-dialog", "types": "dist/index.d.ts"}"#,
+        );
+        write_rel(
+            "node_modules/@radix-ui/react-dialog/dist/index.d.ts",
+            r#"
+                import * as React from "react";
+                import type { PrimitiveButtonProps } from "@radix-ui/react-primitive";
+                export interface DialogTriggerProps extends PrimitiveButtonProps {
+                    customTitle?: string;
+                }
+                export declare const Trigger: React.ForwardRefExoticComponent<
+                    DialogTriggerProps & React.RefAttributes<HTMLButtonElement>
+                >;
+            "#,
+        );
+
+        let entry = resolve_entry_point_from("@radix-ui/react-dialog", &root)
+            .expect("resolve @radix-ui/react-dialog");
+        let radix_out = generate_from_file(
+            &entry.dts_path,
+            &BindgenOptions {
+                module: entry.inferred_module,
+                use_mires_react: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("generate radix dialog");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_valid_generated_rust(&radix_out.code);
+        assert!(
+            radix_out.code.contains("as_child: Option<bool>,"),
+            "expected inherited `asChild` from sibling @radix-ui/react-primitive:\n{}",
+            radix_out.code
+        );
+        assert!(
+            radix_out
+                .code
+                .contains("r#ref: Option<mires_react::NodeRef>,"),
+            "expected preserved `ref` prop:\n{}",
+            radix_out.code
+        );
     }
 }

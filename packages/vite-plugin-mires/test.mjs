@@ -820,9 +820,10 @@ test("transformIndexHtml injects React Fast Refresh preamble once and coexists w
   assert.ok(injected.includes('import * as __RefreshNs from "/@react-refresh";'));
   assert.ok(injected.includes("RefreshRuntime.injectIntoGlobalHook(window);"));
   assert.ok(injected.includes("window.$RefreshReg$ = () => {};"));
-  assert.ok(injected.includes("window.$RefreshSig$ = () => (type) => type;"));
+  assert.ok(injected.includes("RefreshRuntime.createSignatureFunctionForTransform"));
   assert.ok(injected.includes("window.__vite_plugin_react_preamble_installed__ = true;"));
   assert.ok(injected.includes("window.__miresRefreshRegister = (type, id) => {"));
+  assert.ok(injected.includes("window.__miresRefreshSig = (type, key, forceReset = false) => {"));
   assert.ok(injected.includes("RefreshRuntime.register(type, id);"));
 
   // Idempotent when invoked again on already-transformed HTML.
@@ -1050,8 +1051,10 @@ test("resolves crate-local copied JS assets in out_dir without Fast Refresh wrap
   assert.equal(buildCount, 1);
   assert.ok(addedWatchPaths.includes(srcHelperPath), "tracked crate-local JS source should be watched");
 
-  // Resolves copied local JS asset from emitted Mires entry module.
-  assert.equal(await plugin.resolveId("./helper.js", fx.entryPath), outHelperPath);
+  // Resolves crate-local source files directly against `crateDir/src` (so their own relative
+  // imports and TSX/CSS transforms work), falling back to `out_dir` for emitted/copied assets.
+  assert.equal(await plugin.resolveId("./helper.js", fx.entryPath), srcHelperPath);
+  assert.equal(await plugin.resolveId("./helper", fx.entryPath), srcHelperPath);
   assert.equal(await plugin.resolveId("./js/utils.mjs", fx.entryPath), outUtilsPath);
   // Resolves nested relative imports between copied local JS assets inside out_dir.
   assert.equal(await plugin.resolveId("./sub.js", outUtilsPath), outNestedPath);
@@ -1062,7 +1065,7 @@ test("resolves crate-local copied JS assets in out_dir without Fast Refresh wrap
   assert.equal(await plugin.resolveId("./does-not-exist.js", fx.entryPath), null);
   assert.equal(await plugin.resolveId("./js", fx.entryPath), null);
 
-  // Loads copied local JS asset cleanly WITHOUT React Fast Refresh wrapping even though Fast Refresh is active.
+  // Loads out_dir local JS asset cleanly WITHOUT React Fast Refresh wrapping even though Fast Refresh is active.
   const loadedHelperV1 = await plugin.load(outHelperPath);
   assert.ok(loadedHelperV1);
   assert.equal(loadedHelperV1.code, "export function Helper() { return 'v1'; }\n");
@@ -1364,6 +1367,24 @@ test("wrapWithReactRefresh supports @vitejs/plugin-react v4.7+ named exports and
   assert.equal(noProvider.transformIndexHtml("<html><head></head></html>"), "<html><head></head></html>");
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /@vitejs\/plugin-react/);
+});
+
+test("wrapWithReactRefresh wires exported component hook signatures to __miresRefreshSig", () => {
+  const sample = [
+    "export function Counter() {",
+    '  void "__mires_hook_sig:Counter:h:0123456789abcdef";',
+    "  return null;",
+    "}",
+    "",
+  ].join("\n");
+
+  const wrapped = wrapWithReactRefresh(sample, "/dist/counter.mjs", {
+    refreshRuntimeId: "/@react-refresh",
+  });
+  assert.ok(
+    wrapped.includes('globalThis.__miresRefreshSig(Counter, "h:0123456789abcdef")'),
+    wrapped
+  );
 });
 
 

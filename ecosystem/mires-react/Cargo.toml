@@ -8,11 +8,10 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["react", "jsx", "rsx", "javascript", "mires"]
 categories = ["web-programming", "gui", "no-std"]
-publish = false
 
 [dependencies]
-mires = { path = "../../mires" }
-mires-react-macro = { path = "../mires-react-macro" }
+mires = { version = "0.1.0", path = "../../mires" }
+mires-react-macro = { version = "0.1.0", path = "../mires-react-macro" }
 
 [lints]
 workspace = true

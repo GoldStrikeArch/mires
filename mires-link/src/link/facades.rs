@@ -235,6 +235,7 @@ pub(super) fn js_export_facades(
 
     // Pass 1: scan every eligible `#[js_export]` signature into the shared marshaling recorder so
     // cyclic ADTs and types shared across multiple exports hoist once into `$m_in_N` / `$m_out_N`.
+    let mut unsupported_zombies: Vec<(JsName, String)> = Vec::new();
     for name in reachable.iter() {
         let Some(item) = table.get(name) else {
             continue;
@@ -264,11 +265,27 @@ pub(super) fn js_export_facades(
             heap,
             str_repr,
         };
+        if let Some(reason) = crate::lower::js::export_boundary::find_unsupported_nested_collection(
+            &boundary, signature,
+        ) {
+            unsupported_zombies.push((name.clone(), reason));
+            continue;
+        }
         if !needs_js_export_wrapper_with_checks(&boundary, signature, opts.boundary_checks) {
             continue;
         }
         recorder.record_signature(&boundary, signature);
         eligible.push(name.clone());
+    }
+
+    for (name, reason) in unsupported_zombies {
+        if let Some(item) = table.get_mut(&name) {
+            let loc = item.debug_path.clone();
+            item.zombies.push(mires_object::item::Zombie {
+                loc,
+                message: reason,
+            });
+        }
     }
 
     if eligible.is_empty() {
@@ -323,9 +340,18 @@ pub(super) fn js_export_facades(
         } else {
             None
         };
-        if let Some(decl) =
-            pool.build_export_wrapper(&boundary, name.as_str(), inner.as_str(), signature, loc_arg)
-        {
+        let param_names: Option<Vec<String>> = item
+            .dts
+            .as_ref()
+            .map(|dts| dts.params.iter().map(|p| p.name.clone()).collect());
+        if let Some(decl) = pool.build_export_wrapper_named(
+            &boundary,
+            name.as_str(),
+            inner.as_str(),
+            signature,
+            param_names.as_deref(),
+            loc_arg,
+        ) {
             reserved_inners.insert(inner.clone());
             facades.push((name.clone(), inner, decl));
         }

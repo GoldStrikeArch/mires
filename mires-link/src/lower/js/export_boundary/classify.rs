@@ -1670,3 +1670,169 @@ impl RawVecLayout {
         jsast::member(vec_expr, self.len_key.clone())
     }
 }
+
+/// Inspects a `#[js_export]` signature for nested `BTreeMap`/`BTreeSet` or incoming nested
+/// `std::collections::HashMap`/`HashSet` types that cannot be marshaled in place and would
+/// otherwise silently leak internal Rust collection layouts across the JS boundary.
+pub(crate) fn find_unsupported_nested_collection(
+    cx: &BoundaryCx<'_>,
+    sig: &mires_object::jir::semantic::Signature,
+) -> Option<String> {
+    let mut visited = BTreeSet::new();
+    for &arg_ty in &sig.arguments {
+        if let Some(msg) = check_nested_collection_ty(cx, arg_ty, Dir::JsToRust, &mut visited) {
+            return Some(msg);
+        }
+    }
+    visited.clear();
+    match classify_return(cx, sig.result) {
+        ReturnPlan::Result(res) => {
+            if let Some(msg) =
+                check_nested_collection_ty(cx, res.ok_ty, Dir::RustToJs, &mut visited)
+            {
+                return Some(msg);
+            }
+            check_nested_collection_ty(cx, res.err_ty, Dir::RustToJs, &mut visited)
+        }
+        ReturnPlan::Zst => None,
+        ReturnPlan::Value(ret_ty) => {
+            check_nested_collection_ty(cx, ret_ty, Dir::RustToJs, &mut visited)
+        }
+    }
+}
+
+fn check_nested_collection_ty(
+    cx: &BoundaryCx<'_>,
+    ty: TypeId,
+    dir: Dir,
+    visited: &mut BTreeSet<TypeId>,
+) -> Option<String> {
+    if !visited.insert(ty) {
+        return None;
+    }
+    let desc = cx.table.get(ty)?;
+    match (desc.boundary_kind(), dir) {
+        (BoundaryKind::BTreeMap, _) => {
+            return Some(
+                "nested `BTreeMap` cannot be marshaled across a `#[js_export]` boundary \
+                 (use `mires::collections::HashMap`, a top-level parameter/return, or `Vec<(K, V)>`)"
+                    .to_owned(),
+            );
+        }
+        (BoundaryKind::BTreeSet, _) => {
+            return Some(
+                "nested `BTreeSet` cannot be marshaled across a `#[js_export]` boundary \
+                 (use `mires::collections::HashSet`, a top-level parameter/return, or `Vec<T>`)"
+                    .to_owned(),
+            );
+        }
+        (BoundaryKind::StdHashMap, Dir::JsToRust) => {
+            return Some(
+                "nested `std::collections::HashMap` cannot be marshaled from JS into Rust across a `#[js_export]` boundary \
+                 (use `mires::collections::HashMap`, a top-level parameter, or `Vec<(K, V)>`)"
+                    .to_owned(),
+            );
+        }
+        (BoundaryKind::StdHashSet, Dir::JsToRust) => {
+            return Some(
+                "nested `std::collections::HashSet` cannot be marshaled from JS into Rust across a `#[js_export]` boundary \
+                 (use `mires::collections::HashSet`, a top-level parameter, or `Vec<T>`)"
+                    .to_owned(),
+            );
+        }
+        (
+            BoundaryKind::HostAny
+            | BoundaryKind::Opaque
+            | BoundaryKind::HostBox
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::JsString
+            | BoundaryKind::JsObject
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array
+            | BoundaryKind::JsFn
+            | BoundaryKind::DisposableCallback
+            | BoundaryKind::JsCallback
+            | BoundaryKind::String
+            | BoundaryKind::JsMapEntries
+            | BoundaryKind::JsBTreeMapEntries
+            | BoundaryKind::JsSetEntries
+            | BoundaryKind::JsBTreeSetEntries
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::HostHashSet,
+            _,
+        ) => return None,
+        (BoundaryKind::StdHashMap, Dir::RustToJs) => {
+            if let Some(info) = std_hashmap_info(cx.table, cx.interns, ty) {
+                return check_nested_collection_ty(cx, info.key_ty, dir, visited)
+                    .or_else(|| check_nested_collection_ty(cx, info.val_ty, dir, visited));
+            }
+            return None;
+        }
+        (BoundaryKind::StdHashSet, Dir::RustToJs) => {
+            if let Some(info) = std_hashset_info(cx.table, cx.interns, ty) {
+                return check_nested_collection_ty(cx, info.map.key_ty, dir, visited);
+            }
+            return None;
+        }
+        (BoundaryKind::Vec, _) => {
+            if let Some((elem_ty, _)) = vec_elem_and_global(cx.table, ty) {
+                return check_nested_collection_ty(cx, elem_ty, dir, visited);
+            }
+            return None;
+        }
+        (BoundaryKind::Box, _) => {
+            if let Some(info) = box_info(cx.table, ty) {
+                return check_nested_collection_ty(cx, info.inner_ty, dir, visited);
+            }
+            return None;
+        }
+        (BoundaryKind::Option, _) => {
+            if let Some(info) = option_info(cx.table, cx.interns, ty) {
+                return check_nested_collection_ty(cx, info.inner_ty, dir, visited);
+            }
+            return None;
+        }
+        (BoundaryKind::None | BoundaryKind::Result, _) => {}
+    }
+
+    match &desc.kind {
+        TypeKind::Tuple(elems) => {
+            for &elem in elems {
+                if let Some(msg) = check_nested_collection_ty(cx, elem, dir, visited) {
+                    return Some(msg);
+                }
+            }
+        }
+        TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+            return check_nested_collection_ty(cx, *element, dir, visited);
+        }
+        TypeKind::Reference { pointee, .. } => {
+            return check_nested_collection_ty(cx, *pointee, dir, visited);
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            for field in fields {
+                if let Some(msg) = check_nested_collection_ty(cx, field.ty, dir, visited) {
+                    return Some(msg);
+                }
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => {
+            for variant in variants {
+                for field in &variant.fields {
+                    if let Some(msg) = check_nested_collection_ty(cx, field.ty, dir, visited) {
+                        return Some(msg);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}

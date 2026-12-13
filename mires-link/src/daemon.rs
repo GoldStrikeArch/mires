@@ -1163,9 +1163,17 @@ pub fn socket_path_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Parses CLI arguments following `--daemon` (`--socket <path>` or `--socket=<path>`).
-pub fn parse_daemon_args(args: &[String]) -> Result<PathBuf, String> {
+/// Parsed CLI options for `mires-link --daemon`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaemonCliConfig {
+    pub socket_path: PathBuf,
+    pub watch_parent_stdin: bool,
+}
+
+/// Parses CLI arguments following `--daemon` (`--socket <path>`, optional `--watch-parent-stdin`).
+pub fn parse_daemon_config(args: &[String]) -> Result<DaemonCliConfig, String> {
     let mut socket: Option<PathBuf> = None;
+    let mut watch_parent_stdin = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1189,12 +1197,23 @@ pub fn parse_daemon_args(args: &[String]) -> Result<PathBuf, String> {
                 return Err("`--socket` requires a non-empty path".to_owned());
             }
             socket = Some(PathBuf::from(value));
+        } else if arg == "--watch-parent-stdin" {
+            watch_parent_stdin = true;
         } else {
             return Err(format!("unknown option `{arg}` for `--daemon`"));
         }
         i += 1;
     }
-    socket.ok_or_else(|| "missing required `--socket <path>`".to_owned())
+    let socket_path = socket.ok_or_else(|| "missing required `--socket <path>`".to_owned())?;
+    Ok(DaemonCliConfig {
+        socket_path,
+        watch_parent_stdin,
+    })
+}
+
+/// Parses CLI arguments following `--daemon` (`--socket <path>` or `--socket=<path>`).
+pub fn parse_daemon_args(args: &[String]) -> Result<PathBuf, String> {
+    parse_daemon_config(args).map(|cfg| cfg.socket_path)
 }
 
 /// Collects link-affecting env vars from the current client process to forward to the daemon.
@@ -1615,7 +1634,36 @@ mod transport {
 
 /// Runs `mires-link --daemon --socket <path>` until a [`DaemonRequest::Shutdown`] arrives.
 pub fn run_daemon_server(socket_path: &Path) -> ExitCode {
-    match transport::serve_daemon(socket_path) {
+    run_daemon_server_with_config(&DaemonCliConfig {
+        socket_path: socket_path.to_path_buf(),
+        watch_parent_stdin: false,
+    })
+}
+
+/// Runs `mires-link --daemon` with optional parent-stdin EOF shutdown monitoring so Ctrl-C,
+/// `SIGTERM`, or `SIGKILL` of the parent `cargo-mires watch` / bundler process never orphans the
+/// daemon or its socket file.
+pub fn run_daemon_server_with_config(config: &DaemonCliConfig) -> ExitCode {
+    if config.watch_parent_stdin {
+        let sock = config.socket_path.clone();
+        let _ = std::thread::Builder::new()
+            .name("mires-daemon-stdin-watch".to_owned())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 32];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = shutdown(&sock);
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            });
+    }
+    match transport::serve_daemon(&config.socket_path) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: mires-link daemon failed: {err}");

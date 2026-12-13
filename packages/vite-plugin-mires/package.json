@@ -2,11 +2,21 @@
   "name": "vite-plugin-mires",
   "version": "0.1.0",
   "description": "Zero-dependency Vite plugin for compiling Rust crates to native JavaScript ESM with Mires",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GoldStrikeArch/mires.git",
+    "directory": "packages/vite-plugin-mires"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "exports": {
     ".": {
       "types": "./index.d.mts",
-      "import": "./index.mjs"
+      "import": "./index.mjs",
+      "default": "./index.mjs"
     }
   },
   "files": [
@@ -14,6 +24,9 @@
     "index.d.mts",
     "README.md"
   ],
+  "dependencies": {
+    "unplugin-mires": "^0.1.0"
+  },
   "peerDependencies": {
     "vite": ">=5.0.0"
   },

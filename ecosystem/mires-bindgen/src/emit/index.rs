@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::ast::{DtsFile, TsInterface, TsType, TsTypeAlias};
+use crate::ast::{
+    DtsFile, TsImport, TsInterface, TsInterfaceMember, TsPrimitive, TsType, TsTypeAlias,
+};
 use crate::resolve::ResolvedDtsProgram;
 use crate::{BindgenOptions, BindgenOutput, BindgenStats};
 
@@ -53,6 +55,78 @@ pub struct IndexedProgram {
     pub(super) defined_type_idents: BTreeSet<String>,
     /// Per-namespace defined Rust type identifiers.
     pub(super) ns_defined_type_idents: BTreeMap<String, BTreeSet<String>>,
+    /// Identifiers imported as React namespaces (`import * as React$1 from "react"`).
+    pub(super) react_namespaces: BTreeSet<String>,
+}
+
+/// If `iface` is a pure callable interface (no `extends`, no fields/methods/indexers/constructors,
+/// at least one call signature), returns a synthetic `TsType::Function` for its primary signature
+/// so it lowers to a callable `JsFn<...>` type alias instead of an empty `#[js_interface]`.
+pub(super) fn callable_interface_fn_type(iface: &TsInterface) -> Option<TsType> {
+    if !iface.extends.is_empty() || iface.members.is_empty() {
+        return None;
+    }
+    let mut call_sigs = Vec::new();
+    for m in &iface.members {
+        match m {
+            TsInterfaceMember::CallSignature {
+                type_params,
+                params,
+                return_type,
+            } => call_sigs.push((type_params, params, return_type)),
+            _ => return None,
+        }
+    }
+    if call_sigs.is_empty() {
+        return None;
+    }
+    let &(type_params, params, return_type) = call_sigs
+        .iter()
+        .find(|(_, p, _)| p.len() <= 4 && !p.iter().any(|arg| arg.kind.is_rest()))
+        .unwrap_or(&call_sigs[0]);
+    Some(TsType::Function {
+        type_params: type_params.clone(),
+        params: params.clone(),
+        return_type: Box::new(
+            return_type
+                .clone()
+                .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+        ),
+    })
+}
+
+fn collect_react_namespaces(file: &DtsFile) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for imp in &file.imports {
+        match imp {
+            TsImport::Clause {
+                specifier,
+                bindings,
+                ..
+            } if matches!(
+                specifier.as_str(),
+                "react" | "react/jsx-runtime" | "react/jsx-dev-runtime"
+            ) =>
+            {
+                if let Some(ns) = bindings.namespace_binding() {
+                    out.insert(ns.to_owned());
+                }
+                if let Some(def) = bindings.default_binding() {
+                    out.insert(def.to_owned());
+                }
+            }
+            TsImport::EqualsRequire { alias, specifier }
+                if matches!(
+                    specifier.as_str(),
+                    "react" | "react/jsx-runtime" | "react/jsx-dev-runtime"
+                ) =>
+            {
+                out.insert(alias.clone());
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 impl ResolvedDtsProgram {
@@ -77,6 +151,7 @@ impl ResolvedDtsProgram {
             cyclic_aliases: BTreeSet::new(),
             defined_type_idents: BTreeSet::new(),
             ns_defined_type_idents: BTreeMap::new(),
+            react_namespaces: collect_react_namespaces(&file),
         };
         program.build_from_file(&file);
         program
@@ -101,6 +176,8 @@ impl IndexedProgram {
             sink: EmitSink {
                 warnings: self.warnings.clone(),
                 uses_uint8_array: false,
+                referenced_types: BTreeSet::new(),
+                degraded_types: 0,
             },
             stats: BindgenStats::default(),
         };
@@ -109,6 +186,12 @@ impl IndexedProgram {
 
     pub(super) fn build_from_file(&mut self, file: &DtsFile) {
         let scopes = partition_scopes(file, &self.options);
+
+        // Index full scope type definitions BEFORE `--include` filtering so React prop flattening
+        // and utility type evaluation always see supporting interfaces/aliases even when pruned.
+        for scope in &scopes {
+            self.index_scope_definitions(scope, ScopeId::Root);
+        }
 
         // Apply transitive `--include` filtering when requested.
         let retained_names = if self.options.include.is_empty() {
@@ -122,11 +205,6 @@ impl IndexedProgram {
             .map(|scope| filter_scope(scope, retained_names.as_ref()))
             .filter(|scope| !scope.is_empty())
             .collect();
-
-        // Pass 1: index interfaces and type aliases so utility expansion works regardless of order.
-        for scope in &scopes {
-            self.index_scope_definitions(scope, ScopeId::Root);
-        }
 
         // Pass 2: register all symbol kinds, disambiguate builder collisions, and record shadowed
         // Rust/mires prelude identifiers.
@@ -234,7 +312,7 @@ impl IndexedProgram {
         let mut reserved_builders: BTreeSet<String> = BTreeSet::new();
         for decl in &scope.decls {
             match decl {
-                ScopedDecl::Interface(iface) => {
+                ScopedDecl::Interface(iface) if callable_interface_fn_type(iface).is_none() => {
                     let name = sanitize_type_ident(&iface.name);
                     reserved_builders.insert(format!("{name}Builder"));
                 }
@@ -267,7 +345,9 @@ impl IndexedProgram {
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Class(cls) => {
-                    if self.options.use_mires_react && is_react_class_component(cls) {
+                    if self.options.use_mires_react
+                        && is_react_class_component(cls, &self.react_namespaces)
+                    {
                         continue;
                     }
                     let rust_name =
@@ -285,12 +365,18 @@ impl IndexedProgram {
                     let rust_name =
                         alloc_rust_type(sanitize_type_ident(&iface.name), &mut used_rust_names);
                     self.record_defined_type(scope_id, &rust_name);
-                    let entry = SymbolEntry {
-                        rust_name,
-                        shape: SymbolShape::Interface {
+                    let shape = if callable_interface_fn_type(iface).is_some() {
+                        SymbolShape::TypeAlias {
+                            kept_param_indices: (0..iface.type_params.len()).collect(),
+                            inline_for_field: None,
+                            nullable: false,
+                        }
+                    } else {
+                        SymbolShape::Interface {
                             param_arity: iface.type_params.len(),
-                        },
+                        }
                     };
+                    let entry = SymbolEntry { rust_name, shape };
                     self.insert_symbol(scope_id, iface.name.clone(), entry);
                 }
                 ScopedDecl::TypeAlias(alias) => {
@@ -531,6 +617,53 @@ impl IndexedProgram {
                         }
                     }
                 }
+                ScopedDecl::Interface(iface) => {
+                    let Some(fn_ty) = callable_interface_fn_type(iface) else {
+                        continue;
+                    };
+                    let (type_param_list, param_renames) =
+                        sanitize_type_params_with_renames(&iface.type_params);
+                    let type_param_set: BTreeSet<String> =
+                        type_param_list.iter().cloned().collect();
+                    let alias_ty = if param_renames.is_empty() {
+                        fn_ty
+                    } else {
+                        substitute_type(&fn_ty, &param_renames)
+                    };
+                    let mapped = self.map_type(
+                        &alias_ty,
+                        TypePos::Field,
+                        scope_id,
+                        &type_param_set,
+                        None,
+                        None,
+                    );
+                    let kept_indices: Vec<usize> = type_param_list
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, tp)| mapped.mentions_param(tp))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let sym_opt = match scope_id {
+                        ScopeId::Namespace(ns) => self
+                            .ns_symbols
+                            .get_mut(&(ns.to_owned(), iface.name.clone())),
+                        ScopeId::Root => self.symbols.get_mut(&iface.name),
+                    };
+                    if let Some(SymbolEntry {
+                        shape:
+                            SymbolShape::TypeAlias {
+                                kept_param_indices, ..
+                            },
+                        ..
+                    }) = sym_opt
+                    {
+                        if *kept_param_indices != kept_indices {
+                            *kept_param_indices = kept_indices;
+                            changed = true;
+                        }
+                    }
+                }
                 ScopedDecl::Namespace(ns) => {
                     if self.refine_type_alias_symbols(&ns.scope, ScopeId::Namespace(&ns.name)) {
                         changed = true;
@@ -539,7 +672,6 @@ impl IndexedProgram {
                 ScopedDecl::Function(_)
                 | ScopedDecl::Const(_)
                 | ScopedDecl::Class(_)
-                | ScopedDecl::Interface(_)
                 | ScopedDecl::Enum(_) => {}
             }
         }

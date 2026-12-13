@@ -438,9 +438,7 @@ fn emit_node_into_parts(node: &RsxNode, parts: &mut SsrParts) {
     match node {
         RsxNode::Html(el) => emit_html_into_parts(el, parts),
         RsxNode::Fragment(frag) => {
-            for child in &frag.children {
-                emit_child_into_parts(child, parts);
-            }
+            emit_children_into_parts(&frag.children, parts);
         }
         RsxNode::Component(comp) => {
             parts.push_dyn(expand_component_ssr(comp));
@@ -550,19 +548,66 @@ fn emit_html_into_parts(el: &HtmlElement, parts: &mut SsrParts) {
     }
 
     parts.push_static(">");
-    for child in &el.children {
-        emit_child_into_parts(child, parts);
-    }
+    emit_children_into_parts(&el.children, parts);
     parts.push_static("</");
     parts.push_static(&el.tag);
     parts.push_static(">");
 }
 
+fn is_guaranteed_html_element(child: &RsxChild) -> bool {
+    matches!(child, RsxChild::Node(RsxNode::Html(_)))
+}
+
+fn child_to_ssr_html_tokens(child: &RsxChild) -> TokenStream {
+    let mut sub = SsrParts::default();
+    emit_child_into_parts(child, &mut sub);
+    sub.into_ssr_html_tokens()
+}
+
+fn emit_children_into_parts(children: &[RsxChild], parts: &mut SsrParts) {
+    let mut idx = 0;
+    while idx < children.len() {
+        if is_guaranteed_html_element(&children[idx]) {
+            emit_child_into_parts(&children[idx], parts);
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < children.len() && !is_guaranteed_html_element(&children[idx]) {
+            idx += 1;
+        }
+        let run = &children[run_start..idx];
+        if run.len() == 1 {
+            emit_child_into_parts(&run[0], parts);
+        } else if run.iter().all(|c| matches!(c, RsxChild::Text(_))) {
+            let mut emitted_nonempty = false;
+            for c in run {
+                if let RsxChild::Text(lit) = c {
+                    let text = lit.value();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if emitted_nonempty {
+                        parts.push_static("<!-- -->");
+                    }
+                    parts.push_static(&escape_html_static(&text));
+                    emitted_nonempty = true;
+                }
+            }
+        } else {
+            let mut iter = run.iter().map(child_to_ssr_html_tokens);
+            let first = iter.next().expect("run has >= 2 children");
+            let joined = iter.fold(first, |acc, next| {
+                quote! { ::mires_react::__private::ssr_join_child(#acc, #next) }
+            });
+            parts.push_dyn(joined);
+        }
+    }
+}
+
 fn expand_ssr_children(children: &[RsxChild]) -> TokenStream {
     let mut parts = SsrParts::default();
-    for child in children {
-        emit_child_into_parts(child, &mut parts);
-    }
+    emit_children_into_parts(children, &mut parts);
     parts.into_ssr_html_tokens()
 }
 
@@ -605,10 +650,17 @@ fn expand_rsx_for_ssr(rsx_for: &RsxFor) -> TokenStream {
     rewrite_expr_for_ssr(&mut iter);
     let body_html = expand_ssr_children(&rsx_for.body);
     let acc_ident = format_ident!("__mires_ssr_for");
+    let body_is_html =
+        !rsx_for.body.is_empty() && rsx_for.body.iter().all(is_guaranteed_html_element);
+    let combine = if body_is_html {
+        quote! { ::mires_react::__private::ssr_add(#acc_ident, #body_html) }
+    } else {
+        quote! { ::mires_react::__private::ssr_join_child(#acc_ident, #body_html) }
+    };
     quote! {{
         let mut #acc_ident = ::mires_react::__private::SsrHtml::empty();
         for #pat in #iter {
-            #acc_ident = ::mires_react::__private::ssr_add(#acc_ident, #body_html);
+            #acc_ident = #combine;
         }
         #acc_ident
     }}
@@ -664,11 +716,7 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
     let children_call = if comp.children.is_empty() {
         quote! {}
     } else {
-        let mut child_parts = SsrParts::default();
-        for child in &comp.children {
-            emit_child_into_parts(child, &mut child_parts);
-        }
-        let html = child_parts.into_ssr_html_tokens();
+        let html = expand_ssr_children(&comp.children);
         quote! { .children(::mires_react::__private::ssr_html_node(#html)) }
     };
 
@@ -687,6 +735,9 @@ fn react_prop_to_html_attr(js_name: &str) -> &str {
         "className" => "class",
         "htmlFor" => "for",
         "tabIndex" => "tabindex",
+        "readOnly" => "readonly",
+        "allowFullScreen" => "allowfullscreen",
+        "formNoValidate" => "formnovalidate",
         "autoFocus" => "autofocus",
         "autoComplete" => "autocomplete",
         "maxLength" => "maxlength",
@@ -710,7 +761,8 @@ fn is_html_boolean_attr(html_name: &str) -> bool {
         html_name,
         "disabled"
             | "checked"
-            | "readOnly"
+            | "readonly"
+            | "allowfullscreen"
             | "selected"
             | "hidden"
             | "required"

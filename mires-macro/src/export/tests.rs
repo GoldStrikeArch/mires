@@ -145,7 +145,17 @@ fn struct_export_passes_through_and_rejects_raw() {
     assert_eq!(plain, "pub struct Counter { value : i32 }");
 
     let renamed = expand_str(r#"name = "JsCounter""#, "pub struct Counter { value: i32 }").unwrap();
-    assert_eq!(renamed, "pub struct Counter { value : i32 }");
+    assert!(
+        renamed.contains("pub struct Counter { value : i32 }"),
+        "{renamed}"
+    );
+    assert_eq!(
+        extract_schema_const(&renamed),
+        Some(ExportSchemaWire::Struct {
+            js_name: Some("JsCounter".to_owned()),
+            fields: Vec::new(),
+        })
+    );
 
     let err = expand_str("raw", "pub struct Counter;").unwrap_err();
     assert!(err.contains("cannot be used on `struct`"), "{err}");
@@ -1173,6 +1183,7 @@ fn enum_tag_emits_export_schema_const_and_rejects_invalid_targets() {
     assert_eq!(
         unit_schema,
         ExportSchemaWire::Enum {
+            js_name: None,
             tag: Some("type".to_owned()),
             variants: Vec::new(),
             fields: Vec::new(),

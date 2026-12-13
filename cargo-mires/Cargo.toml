@@ -8,7 +8,6 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "compiler", "cargo", "codegen", "mires"]
 categories = ["development-tools::cargo-plugins", "web-programming"]
-publish = false
 
 [[bin]]
 name = "cargo-mires"
@@ -16,8 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 flate2.workspace = true
-mires-bindgen = { path = "../ecosystem/mires-bindgen" }
-mires-config = { path = "../mires-config", features = ["serde", "sysroot"] }
+mires-bindgen = { version = "0.1.0", path = "../ecosystem/mires-bindgen" }
+mires-config = { version = "0.1.0", path = "../mires-config", features = ["serde", "sysroot"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

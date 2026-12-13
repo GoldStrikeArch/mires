@@ -15,10 +15,10 @@ use mires::{js_bindings, HostHandle, JsArray, JsFn, JsObject, JsString, JsValue}
 
 #[cfg(mires)]
 use crate::__private::{js_map_delete, js_map_get, js_map_has, js_map_new, js_map_set, symbol_for};
-use crate::element::{Component, Element, ReactNode};
+use crate::element::{Component, Element, NumOrStr, ReactNode};
 #[cfg(mires)]
 use crate::hooks::State;
-use crate::hooks::{Context, NodeRef};
+use crate::hooks::{Context, JsContext, NodeRef};
 
 js_bindings! {
     #[js(call = "Array.isArray", global)]
@@ -29,6 +29,9 @@ js_bindings! {
 
     #[js(method = "call")]
     fn js_fn_call1(func: JsValue, this_arg: JsValue, arg0: JsValue) -> JsValue;
+
+    #[js(method = "call")]
+    fn js_fn_call2(func: JsValue, this_arg: JsValue, arg0: JsValue, arg1: JsValue) -> JsValue;
 }
 
 #[cfg(mires)]
@@ -217,6 +220,43 @@ pub fn ssr_add(a: SsrHtml, b: SsrHtml) -> SsrHtml {
     SsrHtml(a.0 + b.0)
 }
 
+#[cfg(mires)]
+#[inline(always)]
+fn join_ssr_child_fn() -> JsValue {
+    mires::js_once(|| {
+        mires::js!(
+            r#"((a, b) => {
+  if (!a) return b;
+  if (!b) return a;
+  return a.charCodeAt(a.length - 1) !== 62 && b.charCodeAt(0) !== 60
+    ? a + "<!-- -->" + b
+    : a + b;
+})"#
+        )
+    })
+}
+
+/// Concatenates two adjacent sibling [`SsrHtml`] child fragments, inserting React's `<!-- -->`
+/// text-node hydration comment whenever both fragments are non-empty and meet on bare escaped text
+/// (neither separated by an HTML tag `>` / `<`).
+#[inline(always)]
+#[must_use]
+pub fn ssr_join_child(a: SsrHtml, b: SsrHtml) -> SsrHtml {
+    #[cfg(mires)]
+    {
+        SsrHtml(js_fn_call2(
+            join_ssr_child_fn(),
+            JsValue::undefined(),
+            a.0,
+            b.0,
+        ))
+    }
+    #[cfg(not(mires))]
+    {
+        ssr_add(a, b)
+    }
+}
+
 /// Wraps a rendered [`SsrHtml`] fragment into an [`Element`] carrier.
 #[inline(always)]
 #[must_use]
@@ -264,25 +304,62 @@ impl SsrCarrier for Element {
     }
 }
 
+/// Context handle supported by [`ssr_with_context`] (both [`Context<T>`] and [`JsContext<T>`]).
+pub trait SsrContext<T> {
+    #[cfg(mires)]
+    fn ssr_context_key(&self) -> JsValue;
+
+    #[cfg(mires)]
+    fn ssr_encode_value(&self, value: T) -> JsValue;
+}
+
+impl<T: 'static> SsrContext<T> for Context<T> {
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_context_key(&self) -> JsValue {
+        self.as_value()
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_encode_value(&self, value: T) -> JsValue {
+        HostBox::new(value).as_value()
+    }
+}
+
+impl<T> SsrContext<T> for JsContext<T> {
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_context_key(&self) -> JsValue {
+        self.as_value()
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_encode_value(&self, value: T) -> JsValue {
+        mires::marshal_to_js(&value)
+    }
+}
+
 /// Runs `body` with `ctx` bound to `value` on the active SSR context stack, restoring the previous
 /// binding even if `body` throws or bails out.
 #[must_use]
-pub fn ssr_with_context<T: 'static, R: SsrCarrier>(
-    ctx: &Context<T>,
+pub fn ssr_with_context<T, C: SsrContext<T>, R: SsrCarrier>(
+    ctx: &C,
     value: T,
     body: impl FnOnce() -> R,
 ) -> R {
     #[cfg(mires)]
     {
         let map = mires::js_prop_get(ssr_state(), "m");
-        let key = ctx.as_value();
+        let key = ctx.ssr_context_key();
         let had = js_map_has(map, key);
         let prev = if had {
             js_map_get(map, key)
         } else {
             JsValue::undefined()
         };
-        js_map_set(map, key, HostBox::new(value).as_value());
+        js_map_set(map, key, ctx.ssr_encode_value(value));
         let body_slot = core::cell::RefCell::new(Some(body));
         let res = mires::try_host(|| {
             let f = body_slot
@@ -324,6 +401,28 @@ pub(crate) fn ssr_read_context<T: 'static>(ctx: &Context<T>) -> State<T> {
         def
     };
     State::from_raw_box(HostBox::<T>::from_value_unchecked(raw))
+}
+
+#[cfg(mires)]
+#[must_use]
+pub(crate) fn ssr_read_js_context_raw<T>(ctx: &JsContext<T>) -> JsValue {
+    let map = mires::js_prop_get(ssr_state(), "m");
+    let key = ctx.as_value();
+    if js_map_has(map, key) {
+        js_map_get(map, key)
+    } else {
+        let def = mires::js_prop_get(key, "__miresJsDefault");
+        if def.is_undefined() {
+            bailout_to_react_ssr();
+        }
+        def
+    }
+}
+
+#[cfg(mires)]
+#[must_use]
+pub(crate) fn ssr_read_js_context<T>(ctx: &JsContext<T>) -> T {
+    mires::marshal_from_js_unchecked(ssr_read_js_context_raw(ctx))
 }
 
 /// Attempts to render `element` using its attached compiled `__miresSsr` function.
@@ -376,7 +475,7 @@ pub trait SsrChild: Sized {
     fn __mires_vec_into_ssr_html(vec: Vec<Self>) -> SsrHtml {
         let mut out = SsrHtml::empty();
         for item in vec {
-            out = ssr_add(out, item.into_ssr_html());
+            out = ssr_join_child(out, item.into_ssr_html());
         }
         out
     }
@@ -485,6 +584,18 @@ impl SsrChild for JsValue {
     }
 }
 
+impl SsrChild for NumOrStr {
+    #[inline(always)]
+    fn into_ssr_html(self) -> SsrHtml {
+        let v = self.as_value();
+        if v.is_number() {
+            SsrHtml(JsValue::erase("") + v)
+        } else {
+            SsrHtml(escape_html_js(v))
+        }
+    }
+}
+
 macro_rules! impl_ssr_child_number {
     ($($ty:ty),* $(,)?) => {
         $(
@@ -537,7 +648,7 @@ impl<T: Clone + SsrChild> SsrChild for &[T] {
     fn into_ssr_html(self) -> SsrHtml {
         let mut out = SsrHtml::empty();
         for item in self {
-            out = ssr_add(out, item.clone().into_ssr_html());
+            out = ssr_join_child(out, item.clone().into_ssr_html());
         }
         out
     }
@@ -809,6 +920,23 @@ impl SsrAttrVal for JsValue {
         } else {
             self.render_ssr_normal(prefix)
         }
+    }
+}
+
+impl SsrAttrVal for NumOrStr {
+    #[inline(always)]
+    fn render_ssr_normal(self, prefix: &str) -> SsrHtml {
+        self.as_value().render_ssr_normal(prefix)
+    }
+
+    #[inline(always)]
+    fn render_ssr_bool(self, static_attr: &str) -> SsrHtml {
+        self.as_value().render_ssr_bool(static_attr)
+    }
+
+    #[inline(always)]
+    fn render_ssr_data_aria(self, prefix: &str) -> SsrHtml {
+        self.as_value().render_ssr_data_aria(prefix)
     }
 }
 

@@ -126,9 +126,10 @@ impl Window {
         session_storage()
     }
 
-    /// Attaches an event listener on `window` (`"resize"`, `"scroll"`, `"keydown"`, `"popstate"`, etc.).
+    /// Attaches a disposable event listener on `window` (`"resize"`, `"scroll"`, `"keydown"`,
+    /// `"popstate"`, etc.) that removes itself and frees its closure captures on drop or `.remove()`.
     pub fn on(self, event_type: &str, handler: impl FnMut(Event) + 'static) -> EventListener {
-        self.on_fn(event_type, JsFn::new_mut(handler))
+        EventListener::attach_disposable(self, event_type, handler)
     }
 
     /// Attaches a typed [`JsFn`] event listener on `window`.

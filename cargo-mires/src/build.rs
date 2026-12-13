@@ -66,6 +66,116 @@ struct PublishedArtifacts {
     local_assets: Vec<PathBuf>,
 }
 
+/// Minimal artifact summary returned to `cargo mires types`.
+pub(crate) struct TypesBuildArtifacts {
+    pub manifest_dir: PathBuf,
+    pub dts: Option<PathBuf>,
+    pub chunks: Vec<JsonChunkInfo>,
+}
+
+/// Reachability-backed build artifacts returned to `cargo mires doctor --project`.
+pub(crate) struct DoctorBuildArtifacts {
+    pub package_name: String,
+    pub manifest_dir: PathBuf,
+    pub program: PathBuf,
+    pub dts: Option<PathBuf>,
+    pub chunk_programs: Vec<PathBuf>,
+    pub external_imports: Vec<String>,
+}
+
+/// Build a crate with declarations enabled and return emitted `.d.mts` paths for `cargo mires types`.
+pub(crate) fn build_artifacts_for_types(opts: &BuildCliOptions) -> Result<TypesBuildArtifacts> {
+    let ctx = metadata::load_package_context(opts)?;
+    let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
+        mires_root_override: opts.mires_root.as_deref(),
+        profile: ctx.config.profile,
+        panic: ctx.config.panic,
+        panic_fmt: ctx.config.panic_fmt,
+        rust_opt_level: None,
+        clean: false,
+        verbose: opts.verbose,
+    })?;
+
+    let emit_args = build_emit_args(&ctx.config);
+    let link_args = build_link_args(&ctx);
+
+    let record_file = TempFileGuard::new(temp_record_path(&ctx.package.name));
+    let artifact_path = run_cargo_rustc(
+        opts,
+        &ctx,
+        &toolchain,
+        &emit_args,
+        &link_args,
+        record_file.path(),
+    )?;
+
+    let recorded_raw = fs::read_to_string(record_file.path())
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    drop(record_file);
+
+    let published = publish_artifacts(&ctx, &toolchain, &artifact_path, recorded_raw.as_deref())?;
+    let chunks = published.manifest.map(|m| m.chunks).unwrap_or_default();
+
+    Ok(TypesBuildArtifacts {
+        manifest_dir: ctx.package.manifest_dir,
+        dts: published.dts,
+        chunks,
+    })
+}
+
+/// Build a crate and return emitted JS + `.d.mts` paths for `cargo mires doctor --project`.
+pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<DoctorBuildArtifacts> {
+    let ctx = metadata::load_package_context(opts)?;
+    let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
+        mires_root_override: opts.mires_root.as_deref(),
+        profile: ctx.config.profile,
+        panic: ctx.config.panic,
+        panic_fmt: ctx.config.panic_fmt,
+        rust_opt_level: None,
+        clean: false,
+        verbose: opts.verbose,
+    })?;
+
+    let emit_args = build_emit_args(&ctx.config);
+    let link_args = build_link_args(&ctx);
+
+    let record_file = TempFileGuard::new(temp_record_path(&ctx.package.name));
+    let artifact_path = run_cargo_rustc(
+        opts,
+        &ctx,
+        &toolchain,
+        &emit_args,
+        &link_args,
+        record_file.path(),
+    )?;
+
+    let recorded_raw = fs::read_to_string(record_file.path())
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    drop(record_file);
+
+    let published = publish_artifacts(&ctx, &toolchain, &artifact_path, recorded_raw.as_deref())?;
+    let (chunk_programs, external_imports) = match published.manifest {
+        Some(m) => (
+            m.chunks.into_iter().map(|c| c.path).collect(),
+            m.external_imports,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+
+    Ok(DoctorBuildArtifacts {
+        package_name: ctx.package.name,
+        manifest_dir: ctx.package.manifest_dir,
+        program: published.program,
+        dts: published.dts,
+        chunk_programs,
+        external_imports,
+    })
+}
+
 /// Run `cargo mires build`: ensure sysroot, invoke `cargo rustc`, publish artifacts.
 pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
     let started = Instant::now();
@@ -835,23 +945,32 @@ fn publish_artifacts(
         .filter(|src_name| *src_name != out_parts_name);
 
     let out_js_path = out_dir.join(&out_js_name);
-    let final_js_bytes = if ctx.config.source_map || rewrite_parts_from.is_some() {
-        let mut js_text = String::from_utf8(js_bytes).map_err(|err| {
-            MiresError::Build(format!(
-                "emitted JavaScript `{}` is not valid UTF-8: {err}",
-                artifact_path.display()
-            ))
-        })?;
-        if let Some(from_dir) = rewrite_parts_from {
-            js_text = rewrite_dev_parts_dir_imports(&js_text, from_dir, &out_parts_name);
-        }
-        if ctx.config.source_map {
-            js_text = rewrite_source_mapping_url(&js_text, &out_map_name);
-        }
-        js_text.into_bytes()
-    } else {
-        js_bytes
-    };
+    let mut prepended_use_client = false;
+    let final_js_bytes =
+        if ctx.config.source_map || ctx.config.use_client || rewrite_parts_from.is_some() {
+            let mut js_text = String::from_utf8(js_bytes).map_err(|err| {
+                MiresError::Build(format!(
+                    "emitted JavaScript `{}` is not valid UTF-8: {err}",
+                    artifact_path.display()
+                ))
+            })?;
+            if let Some(from_dir) = rewrite_parts_from {
+                js_text = rewrite_dev_parts_dir_imports(&js_text, from_dir, &out_parts_name);
+            }
+            if ctx.config.use_client
+                && !js_text.starts_with("\"use client\"")
+                && !js_text.starts_with("'use client'")
+            {
+                js_text = format!("\"use client\";\n{js_text}");
+                prepended_use_client = true;
+            }
+            if ctx.config.source_map {
+                js_text = rewrite_source_mapping_url(&js_text, &out_map_name);
+            }
+            js_text.into_bytes()
+        } else {
+            js_bytes
+        };
 
     fs::write(&out_js_path, &final_js_bytes)
         .map_err(|err| io_err(format!("failed to write `{}`", out_js_path.display()), err))?;
@@ -882,7 +1001,16 @@ fn publish_artifacts(
                     err,
                 )
             })?;
-            let rewritten = rewrite_source_map_file(&map_text, &out_js_name)?;
+            let mut rewritten = rewrite_source_map_for_publish(
+                &map_text,
+                &out_js_name,
+                out_dir,
+                &ctx.workspace_root,
+                ctx.config.npm.is_some(),
+            )?;
+            if prepended_use_client {
+                rewritten = shift_source_map_lines(&rewritten, 1)?;
+            }
             let out_map_path = out_dir.join(&out_map_name);
             fs::write(&out_map_path, rewritten.as_bytes()).map_err(|err| {
                 io_err(
@@ -1024,7 +1152,12 @@ fn publish_npm_package_json(
     external_imports: &[String],
     emitted: &mut Vec<EmittedFile>,
 ) -> Result<PathBuf> {
-    let rel_files: Vec<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
+    copy_npm_docs_and_license(ctx, out_dir, emitted)?;
+    let rel_files: Vec<String> = emitted
+        .iter()
+        .filter(|f| !f.relative_name.ends_with(".artifacts.json"))
+        .map(|f| f.relative_name.clone())
+        .collect();
     let owned_chunks: Vec<(String, String, Option<String>)> = chunks
         .iter()
         .filter(|chunk| !chunk.kind.is_shared())
@@ -1059,6 +1192,9 @@ fn publish_npm_package_json(
             version: &ctx.package.version,
             description: ctx.package.description.as_deref(),
             license: ctx.package.license.as_deref(),
+            repository: ctx.package.repository.as_deref(),
+            homepage: ctx.package.homepage.as_deref(),
+            keywords: &ctx.package.keywords,
             format: ctx.config.format,
             entry_file: out_js_name,
             dts_file: emitted_dts_name,
@@ -1075,6 +1211,61 @@ fn publish_npm_package_json(
         bytes: pkg_bytes,
     });
     Ok(pkg_path)
+}
+
+fn copy_npm_docs_and_license(
+    ctx: &PackageContext,
+    out_dir: &Path,
+    emitted: &mut Vec<EmittedFile>,
+) -> Result<()> {
+    let mut existing: BTreeSet<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
+    let mut copy_first = |candidates: &[PathBuf], dst_name: &str| -> Result<()> {
+        if existing.contains(dst_name) {
+            return Ok(());
+        }
+        let Some(src) = candidates.iter().find(|p| p.is_file()) else {
+            return Ok(());
+        };
+        let dst = out_dir.join(dst_name);
+        if !same_existing_file(src, &dst) {
+            fs::copy(src, &dst).map_err(|err| {
+                io_err(
+                    format!("failed to copy `{}` to `{}`", src.display(), dst.display()),
+                    err,
+                )
+            })?;
+        }
+        let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        existing.insert(dst_name.to_owned());
+        emitted.push(EmittedFile {
+            path: dst,
+            relative_name: dst_name.to_owned(),
+            bytes,
+        });
+        Ok(())
+    };
+
+    let mut readme_candidates = Vec::new();
+    if let Some(readme) = &ctx.package.readme {
+        let p = PathBuf::from(readme);
+        readme_candidates.push(if p.is_absolute() {
+            p
+        } else {
+            ctx.package.manifest_dir.join(p)
+        });
+    }
+    readme_candidates.push(ctx.package.manifest_dir.join("README.md"));
+    readme_candidates.push(ctx.workspace_root.join("README.md"));
+    copy_first(&readme_candidates, "README.md")?;
+
+    for license_name in ["LICENSE", "LICENSE.md", "LICENSE-MIT", "LICENSE-APACHE"] {
+        let candidates = [
+            ctx.package.manifest_dir.join(license_name),
+            ctx.workspace_root.join(license_name),
+        ];
+        copy_first(&candidates, license_name)?;
+    }
+    Ok(())
 }
 
 fn publish_external_runtime_shim(
@@ -1814,8 +2005,16 @@ pub fn rewrite_source_mapping_url(js: &str, new_map_name: &str) -> String {
     out
 }
 
-/// Rewrite the top-level `"file"` field in a source map JSON document to `new_js_file`.
-pub fn rewrite_source_map_file(map_json: &str, new_js_file: &str) -> Result<String> {
+/// Rewrite a source map for publication into `out_dir`: updates `"file"`, resolves workspace
+/// `"sources"` relative to `out_dir` (and redacts external absolute local paths), and optionally
+/// strips `sourcesContent` for npm packages.
+pub fn rewrite_source_map_for_publish(
+    map_json: &str,
+    new_js_file: &str,
+    out_dir: &Path,
+    workspace_root: &Path,
+    strip_sources_content: bool,
+) -> Result<String> {
     let mut value: serde_json::Value = serde_json::from_str(map_json)
         .map_err(|err| MiresError::Build(format!("failed to parse source map JSON: {err}")))?;
     if let Some(obj) = value.as_object_mut() {
@@ -1823,12 +2022,120 @@ pub fn rewrite_source_map_file(map_json: &str, new_js_file: &str) -> Result<Stri
             "file".to_owned(),
             serde_json::Value::String(new_js_file.to_owned()),
         );
+        if let Some(sources) = obj.get_mut("sources").and_then(|v| v.as_array_mut()) {
+            for entry in sources.iter_mut() {
+                if let Some(raw) = entry.as_str() {
+                    let normalized = normalize_source_map_entry(raw, out_dir, workspace_root);
+                    *entry = serde_json::Value::String(normalized);
+                }
+            }
+        }
+        if strip_sources_content {
+            obj.remove("sourcesContent");
+        }
     }
     serde_json::to_string(&value).map_err(|err| {
         MiresError::Build(format!(
             "failed to serialize updated source map JSON: {err}"
         ))
     })
+}
+
+fn shift_source_map_lines(map_json: &str, lines: usize) -> Result<String> {
+    if lines == 0 {
+        return Ok(map_json.to_owned());
+    }
+    let mut value: serde_json::Value = serde_json::from_str(map_json)
+        .map_err(|err| MiresError::Build(format!("failed to parse source map JSON: {err}")))?;
+    if let Some(mappings) = value
+        .as_object()
+        .and_then(|obj| obj.get("mappings"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "mappings".to_owned(),
+                serde_json::Value::String(format!("{}{mappings}", ";".repeat(lines))),
+            );
+        }
+    }
+    serde_json::to_string(&value).map_err(|err| {
+        MiresError::Build(format!(
+            "failed to serialize updated source map JSON: {err}"
+        ))
+    })
+}
+
+fn normalize_source_map_entry(raw: &str, out_dir: &Path, workspace_root: &Path) -> String {
+    if raw.starts_with('<') || raw.contains("://") {
+        return raw.to_owned();
+    }
+    let candidate = Path::new(raw);
+    let abs_path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace_root.join(candidate)
+    };
+    let canon_ws =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canon_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let canon_src = fs::canonicalize(&abs_path).unwrap_or(abs_path);
+
+    if canon_src.starts_with(&canon_ws) {
+        if let Some(rel) = relative_posix_path(&canon_out, &canon_src) {
+            return rel;
+        }
+    }
+    if candidate.is_absolute() {
+        // Avoid leaking local user home directories / absolute filesystem paths.
+        if let Some(marker_pos) = raw.find("/registry/src/") {
+            let tail = &raw[marker_pos + "/registry/src/".len()..];
+            if let Some((_, crate_rel)) = tail.split_once('/') {
+                return format!("cargo://{crate_rel}");
+            }
+        }
+        if let Some(marker_pos) = raw.find("/library/") {
+            return format!("rustc://{}", &raw[marker_pos + 1..]);
+        }
+        if let Some(name) = candidate.file_name().and_then(|n| n.to_str()) {
+            return format!("<external>/{name}");
+        }
+    }
+    raw.replace('\\', "/")
+}
+
+fn relative_posix_path(from_dir: &Path, to_file: &Path) -> Option<String> {
+    use std::path::Component;
+
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let to_comps: Vec<Component<'_>> = to_file.components().collect();
+    if from_comps.first() != to_comps.first() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &from_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_owned());
+        }
+    }
+    for comp in &to_comps[common..] {
+        if let Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().into_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
 fn temp_record_path(package_name: &str) -> PathBuf {
@@ -1901,13 +2208,19 @@ export function add(a, b) { return a + b; }
 
     #[test]
     fn rewrites_file_field_inside_source_map_json() {
-        let raw =
-            r#"{"version":3,"file":"my_crate.wasm","sources":["src/lib.rs"],"mappings":"AAAA"}"#;
-        let updated = rewrite_source_map_file(raw, "my_crate.mjs").unwrap();
+        let raw = r#"{"version":3,"file":"my_crate.wasm","sources":["src/lib.rs","/Users/dev/.cargo/registry/src/index/foo/src/lib.rs"],"sourcesContent":["fn a() {}"],"mappings":"AAAA"}"#;
+        let ws = PathBuf::from("ws");
+        let out_dir = ws.join("target").join("mires");
+        let updated =
+            rewrite_source_map_for_publish(raw, "my_crate.mjs", &out_dir, &ws, true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
         assert_eq!(parsed["version"], 3);
         assert_eq!(parsed["file"], "my_crate.mjs");
-        assert_eq!(parsed["sources"], serde_json::json!(["src/lib.rs"]));
+        assert_eq!(
+            parsed["sources"],
+            serde_json::json!(["../../src/lib.rs", "cargo://foo/src/lib.rs"])
+        );
+        assert!(parsed.get("sourcesContent").is_none());
         assert_eq!(parsed["mappings"], "AAAA");
     }
 
@@ -1989,6 +2302,10 @@ export function add(a, b) { return a + b; }
                 version: "0.1.0".to_owned(),
                 description: None,
                 license: None,
+                repository: None,
+                homepage: None,
+                keywords: Vec::new(),
+                readme: None,
                 edition: "2021".to_owned(),
                 manifest_path: PathBuf::from("/ws/demo/Cargo.toml"),
                 manifest_dir: PathBuf::from("/ws/demo"),
@@ -2006,6 +2323,7 @@ export function add(a, b) { return a + b; }
                 runtime: ResolvedRuntime::Inline,
                 dts: true,
                 source_map: true,
+                use_client: false,
                 npm: None,
                 panic: PanicMode::Unwind,
                 panic_fmt: crate::cli::PanicFmt::Full,

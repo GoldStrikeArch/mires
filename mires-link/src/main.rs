@@ -139,8 +139,8 @@ fn run_daemon_mode(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let socket_path = match mires_link::daemon::parse_daemon_args(args) {
-        Ok(path) => path,
+    let config = match mires_link::daemon::parse_daemon_config(args) {
+        Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!("{USAGE}");
@@ -149,7 +149,7 @@ fn run_daemon_mode(args: &[String]) -> ExitCode {
     };
     // Daemon processes stay resident across many links and must always free whole-program state.
     std::env::remove_var(ONESHOT_EXIT_ENV);
-    mires_link::daemon::run_daemon_server(&socket_path)
+    mires_link::daemon::run_daemon_server_with_config(&config)
 }
 
 fn run_manifest_mode(args: &[String]) -> ExitCode {

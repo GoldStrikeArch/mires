@@ -140,19 +140,52 @@ fn resolve_bare_package_dts_in_ancestors(
     None
 }
 
-fn is_react_core_package_specifier(specifier: &str) -> bool {
-    matches!(specifier, "react" | "react-dom")
-        || specifier.starts_with("react/")
+fn is_skipped_bare_package_specifier(specifier: &str) -> bool {
+    matches!(
+        specifier,
+        "react"
+            | "react-dom"
+            | "csstype"
+            | "scheduler"
+            | "prop-types"
+            | "@types/react"
+            | "@types/react-dom"
+            | "fs"
+            | "path"
+            | "url"
+            | "http"
+            | "https"
+            | "stream"
+            | "events"
+            | "crypto"
+            | "buffer"
+            | "util"
+            | "os"
+            | "net"
+            | "tls"
+            | "zlib"
+            | "child_process"
+    ) || specifier.starts_with("react/")
         || specifier.starts_with("react-dom/")
+        || specifier.starts_with("@types/react/")
+        || specifier.starts_with("@types/react-dom/")
+        || specifier.starts_with("node:")
 }
 
-fn resolve_bare_reexport_dts(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
-    if is_react_core_package_specifier(specifier) || looks_like_file_path(specifier) {
+fn resolve_bare_package_dts(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
+    if is_skipped_bare_package_specifier(specifier) || looks_like_file_path(specifier) {
         return None;
     }
     let (pkg_name, subpath) = parse_bare_package_specifier(specifier)?;
     let dt_name = to_definitely_typed_dir(&pkg_name);
     resolve_bare_package_dts_in_ancestors(base_dir, &pkg_name, subpath.as_deref(), &dt_name)
+}
+
+fn is_react_import_specifier(specifier: &str) -> bool {
+    matches!(
+        specifier,
+        "react" | "react/jsx-runtime" | "react/jsx-dev-runtime"
+    )
 }
 
 fn looks_like_file_path(s: &str) -> bool {
@@ -522,7 +555,7 @@ fn load_and_merge_file(entry_path: &Path, follow_imports: bool) -> Result<DtsFil
 
     let mut loader = GraphLoader::default();
     let entry_canon = canonicalize_or_normalize(entry_path);
-    loader.load_recursive(entry_path, &entry_canon)?;
+    loader.load_recursive(entry_path, &entry_canon, 0)?;
 
     // Single-file fast path when no relative sub-files were pulled in.
     if loader.files.len() <= 1 {
@@ -538,6 +571,7 @@ fn load_and_merge_file(entry_path: &Path, follow_imports: bool) -> Result<DtsFil
     let merger = GraphMerger {
         files: &loader.files,
         resolved_targets: &loader.resolved_targets,
+        bare_external_files: &loader.bare_external_files,
     };
     let mut merged = merger.merge(&entry_canon);
     merged.warnings.extend(loader.warnings);
@@ -549,7 +583,18 @@ fn read_and_parse_dts(path: &Path) -> Result<DtsFile, BindgenError> {
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(ParsedDtsFile::parse_str(&source)?.into_inner())
+    let mut file = ParsedDtsFile::parse_str(&source)?.into_inner();
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string());
+    for warning in &mut file.warnings {
+        if !warning.starts_with(&label) {
+            *warning = format!("{label}: {warning}");
+        }
+    }
+    Ok(file)
 }
 
 /// Applies local export directives (`export default Foo`, `export = Foo`, `export { Foo as default }`,
@@ -604,10 +649,14 @@ fn apply_single_file_export_directives(file: &mut DtsFile) {
     }
 }
 
+const MAX_BARE_IMPORT_DEPTH: usize = 2;
+const MAX_BARE_EXTERNAL_FILES: usize = 48;
+
 #[derive(Default)]
 struct GraphLoader {
     files: BTreeMap<PathBuf, DtsFile>,
     resolved_targets: BTreeMap<(PathBuf, String), PathBuf>,
+    bare_external_files: BTreeSet<PathBuf>,
     visited: BTreeSet<PathBuf>,
     warnings: Vec<String>,
 }
@@ -616,10 +665,16 @@ enum NextTarget {
     Reference(String),
     Relative(String),
     BareReexport(String),
+    BareSiblingImport(String),
 }
 
 impl GraphLoader {
-    fn load_recursive(&mut self, orig_path: &Path, canon_path: &Path) -> Result<(), BindgenError> {
+    fn load_recursive(
+        &mut self,
+        orig_path: &Path,
+        canon_path: &Path,
+        bare_depth: usize,
+    ) -> Result<(), BindgenError> {
         if !self.visited.insert(canon_path.to_path_buf()) {
             return Ok(());
         }
@@ -647,7 +702,7 @@ impl GraphLoader {
             }
         }
 
-        // Collect all relative and re-exported package targets before inserting `parsed` into `self.files`.
+        // Collect all relative and sibling package targets before inserting `parsed` into `self.files`.
         let mut next_targets: Vec<NextTarget> = Vec::new();
         for ref_path in &parsed.references {
             if !Path::new(ref_path).is_absolute() {
@@ -670,6 +725,10 @@ impl GraphLoader {
                         next_targets.push(NextTarget::Relative(specifier.clone()));
                     } else if import_bindings_reexported(bindings, &locally_reexported) {
                         next_targets.push(NextTarget::BareReexport(specifier.clone()));
+                    } else if bare_depth < MAX_BARE_IMPORT_DEPTH
+                        && !is_skipped_bare_package_specifier(specifier)
+                    {
+                        next_targets.push(NextTarget::BareSiblingImport(specifier.clone()));
                     }
                 }
                 TsImport::EqualsRequire { alias, specifier } => {
@@ -677,6 +736,10 @@ impl GraphLoader {
                         next_targets.push(NextTarget::Relative(specifier.clone()));
                     } else if locally_reexported.contains(alias) {
                         next_targets.push(NextTarget::BareReexport(specifier.clone()));
+                    } else if bare_depth < MAX_BARE_IMPORT_DEPTH
+                        && !is_skipped_bare_package_specifier(specifier)
+                    {
+                        next_targets.push(NextTarget::BareSiblingImport(specifier.clone()));
                     }
                 }
             }
@@ -705,17 +768,43 @@ impl GraphLoader {
         for target in next_targets {
             match target {
                 NextTarget::Reference(spec) => {
-                    self.load_relative_target(orig_path, canon_path, base_dir, spec, true)?;
+                    self.load_relative_target(
+                        orig_path, canon_path, base_dir, spec, true, bare_depth,
+                    )?;
                 }
                 NextTarget::Relative(spec) => {
-                    self.load_relative_target(orig_path, canon_path, base_dir, spec, false)?;
+                    self.load_relative_target(
+                        orig_path, canon_path, base_dir, spec, false, bare_depth,
+                    )?;
                 }
                 NextTarget::BareReexport(spec) => {
-                    if let Some(target_path) = resolve_bare_reexport_dts(base_dir, &spec) {
+                    if let Some(target_path) = resolve_bare_package_dts(base_dir, &spec) {
                         let target_canon = canonicalize_or_normalize(&target_path);
                         self.resolved_targets
                             .insert((canon_path.to_path_buf(), spec), target_canon.clone());
-                        self.load_recursive(&target_path, &target_canon)?;
+                        self.load_recursive(&target_path, &target_canon, bare_depth)?;
+                    }
+                }
+                NextTarget::BareSiblingImport(spec) => {
+                    if self.bare_external_files.len() >= MAX_BARE_EXTERNAL_FILES {
+                        continue;
+                    }
+                    if let Some(target_path) = resolve_bare_package_dts(base_dir, &spec) {
+                        let target_canon = canonicalize_or_normalize(&target_path);
+                        self.resolved_targets
+                            .insert((canon_path.to_path_buf(), spec), target_canon.clone());
+                        self.bare_external_files.insert(target_canon.clone());
+                        if let Err(err) =
+                            self.load_recursive(&target_path, &target_canon, bare_depth + 1)
+                        {
+                            // Sibling npm declarations are best-effort supporting types; never abort
+                            // bindgen on an unrelated peer package parse quirk.
+                            self.warnings.push(format!(
+                                "{}: skipped sibling declaration `{}`: {err}",
+                                orig_path.display(),
+                                target_path.display()
+                            ));
+                        }
                     }
                 }
             }
@@ -731,13 +820,21 @@ impl GraphLoader {
         base_dir: &Path,
         spec: String,
         is_ref: bool,
+        bare_depth: usize,
     ) -> Result<(), BindgenError> {
         if let Some(target_path) = resolve_relative_dts_in_dir(base_dir, &spec) {
             let target_canon = canonicalize_or_normalize(&target_path);
             self.resolved_targets
                 .insert((canon_path.to_path_buf(), spec), target_canon.clone());
-            self.load_recursive(&target_path, &target_canon)?;
-        } else if !spec.ends_with(".json") && !spec.ends_with(".css") && !spec.ends_with(".wasm") {
+            if bare_depth > 0 {
+                self.bare_external_files.insert(target_canon.clone());
+            }
+            self.load_recursive(&target_path, &target_canon, bare_depth)?;
+        } else if bare_depth == 0
+            && !spec.ends_with(".json")
+            && !spec.ends_with(".css")
+            && !spec.ends_with(".wasm")
+        {
             let kind = if is_ref {
                 "/// <reference path>"
             } else {
@@ -780,6 +877,7 @@ fn import_bindings_reexported(
 struct GraphMerger<'a> {
     files: &'a BTreeMap<PathBuf, DtsFile>,
     resolved_targets: &'a BTreeMap<(PathBuf, String), PathBuf>,
+    bare_external_files: &'a BTreeSet<PathBuf>,
 }
 
 impl<'a> GraphMerger<'a> {
@@ -787,14 +885,31 @@ impl<'a> GraphMerger<'a> {
         let mut active_stack = BTreeSet::new();
         let public_items = self.collect_module_exports(entry_canon, &mut active_stack);
 
-        // Gather all warnings across loaded files in deterministic order.
+        // Gather all warnings across entry-package files in deterministic order (ignore noisy
+        // parse warnings from best-effort external sibling node_modules packages).
         let mut warnings = Vec::new();
         if let Some(entry_file) = self.files.get(entry_canon) {
             warnings.extend(entry_file.warnings.iter().cloned());
         }
         for (path, file) in self.files {
-            if path != entry_canon {
+            if path != entry_canon && !self.bare_external_files.contains(path) {
                 warnings.extend(file.warnings.iter().cloned());
+            }
+        }
+
+        // Preserve React import declarations across loaded files so downstream React component
+        // detection recognizes aliased React namespaces (`import * as React$1 from "react"`).
+        let mut react_imports = Vec::new();
+        for file in self.files.values() {
+            for imp in &file.imports {
+                let spec = match imp {
+                    TsImport::SideEffect { specifier }
+                    | TsImport::Clause { specifier, .. }
+                    | TsImport::EqualsRequire { specifier, .. } => specifier.as_str(),
+                };
+                if is_react_import_specifier(spec) {
+                    react_imports.push(imp.clone());
+                }
             }
         }
 
@@ -851,7 +966,7 @@ impl<'a> GraphMerger<'a> {
 
         DtsFile {
             items: merged_items,
-            imports: Vec::new(),
+            imports: react_imports,
             exports: Vec::new(),
             references: Vec::new(),
             warnings,
@@ -869,7 +984,7 @@ impl<'a> GraphMerger<'a> {
         let found = if is_relative_specifier(specifier) {
             resolve_relative_dts_in_dir(base_dir, specifier)?
         } else {
-            resolve_bare_reexport_dts(base_dir, specifier)?
+            resolve_bare_package_dts(base_dir, specifier)?
         };
         let canon = canonicalize_or_normalize(&found);
         self.files.contains_key(&canon).then_some(canon)
@@ -1151,9 +1266,14 @@ impl<'a> GraphMerger<'a> {
     fn build_supporting_type_pool(&self, entry_canon: &Path) -> BTreeMap<String, Vec<DtsItem>> {
         let mut pool: BTreeMap<String, Vec<DtsItem>> = BTreeMap::new();
 
-        // Process entry file first so entry-local helper types take priority over sub-files.
+        // Process entry file first, then entry-package files, then external sibling packages.
         let mut ordered_paths: Vec<&PathBuf> = self.files.keys().collect();
-        ordered_paths.sort_by_key(|p| i32::from(p.as_path() != entry_canon));
+        ordered_paths.sort_by_key(|p| {
+            (
+                i32::from(p.as_path() != entry_canon),
+                i32::from(self.bare_external_files.contains(p.as_path())),
+            )
+        });
 
         for file_path in &ordered_paths {
             let Some(file) = self.files.get(*file_path) else {
@@ -1204,8 +1324,14 @@ impl<'a> GraphMerger<'a> {
 
                 if let Some(ns_alias) = bindings.namespace_binding() {
                     if !pool.contains_key(ns_alias) {
-                        let type_items: Vec<DtsItem> = target_file
-                            .items
+                        let exported =
+                            self.collect_module_exports(&target_canon, &mut BTreeSet::new());
+                        let source_items = if exported.is_empty() {
+                            &target_file.items
+                        } else {
+                            &exported
+                        };
+                        let type_items: Vec<DtsItem> = source_items
                             .iter()
                             .filter_map(to_supporting_type_item)
                             .collect();
@@ -1225,12 +1351,14 @@ impl<'a> GraphMerger<'a> {
 
                 if let Some(def_alias) = bindings.default_binding() {
                     if !pool.contains_key(def_alias) {
-                        if let Some(def_item) = target_file
-                            .items
+                        let exported =
+                            self.collect_module_exports(&target_canon, &mut BTreeSet::new());
+                        let def_item = exported
                             .iter()
+                            .chain(target_file.items.iter())
                             .find(|it| it.is_default_export())
-                            .and_then(to_supporting_type_item)
-                        {
+                            .and_then(to_supporting_type_item);
+                        if let Some(def_item) = def_item {
                             if let Some(src_name) = def_item.name() {
                                 if src_name != def_alias {
                                     pool.insert(
@@ -1249,9 +1377,11 @@ impl<'a> GraphMerger<'a> {
 
                 for b in bindings.named() {
                     if b.alias != b.source_name && !pool.contains_key(&b.alias) {
-                        let type_params = target_file
-                            .items
+                        let exported =
+                            self.collect_module_exports(&target_canon, &mut BTreeSet::new());
+                        let type_params = exported
                             .iter()
+                            .chain(target_file.items.iter())
                             .find(|it| it.name() == Some(b.source_name.as_str()))
                             .map(item_type_params)
                             .unwrap_or_default();

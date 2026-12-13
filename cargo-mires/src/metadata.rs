@@ -37,6 +37,10 @@ pub struct PackageInfo {
     pub version: String,
     pub description: Option<String>,
     pub license: Option<String>,
+    pub repository: Option<String>,
+    pub homepage: Option<String>,
+    pub keywords: Vec<String>,
+    pub readme: Option<String>,
     pub edition: String,
     pub manifest_path: PathBuf,
     pub manifest_dir: PathBuf,
@@ -87,6 +91,7 @@ pub struct ResolvedConfig {
     pub runtime: ResolvedRuntime,
     pub dts: bool,
     pub source_map: bool,
+    pub use_client: bool,
     pub npm: Option<ResolvedNpmConfig>,
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
@@ -117,6 +122,7 @@ pub struct MiresMetadata {
     pub runtime: Option<RuntimeMode>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
+    pub use_client: Option<bool>,
     pub profile: Option<Profile>,
     pub ecma_target: Option<EcmaTarget>,
     pub out_dir: Option<String>,
@@ -133,25 +139,32 @@ pub struct MiresMetadata {
 
 /// Raw `[package.metadata.mires]` wire shape deserialized before validation.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawMiresMetadata {
     format: Option<String>,
     #[serde(alias = "dev_esm")]
     dev_esm: Option<bool>,
     runtime: Option<String>,
     dts: Option<bool>,
+    #[serde(alias = "source_map")]
     source_map: Option<bool>,
+    #[serde(alias = "use_client")]
+    use_client: Option<bool>,
     profile: Option<String>,
     #[serde(alias = "ecma_target")]
     ecma_target: Option<String>,
+    #[serde(alias = "out_dir")]
     out_dir: Option<String>,
     npm: Option<NpmMetadata>,
+    #[serde(alias = "shim_module")]
     shim_module: Option<String>,
     panic: Option<String>,
     #[serde(alias = "panic_fmt")]
     panic_fmt: Option<String>,
     chunks: Option<ChunksMetadata>,
+    #[serde(alias = "shared_chunk")]
     shared_chunk: Option<String>,
+    #[serde(alias = "discover_chunks")]
     discover_chunks: Option<String>,
     cfgs: Option<Vec<String>>,
     #[serde(default)]
@@ -171,16 +184,17 @@ pub enum NpmMetadata {
 
 /// Rich npm packaging options from `[package.metadata.mires.npm]`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NpmTableMetadata {
     pub enabled: Option<bool>,
     pub name: Option<String>,
     #[serde(default)]
     pub dependencies: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, alias = "peer_dependencies")]
     pub peer_dependencies: BTreeMap<String, String>,
     #[serde(alias = "infer_peer_dependencies")]
     pub infer_peer_dependencies: Option<bool>,
+    #[serde(alias = "side_effects")]
     pub side_effects: Option<bool>,
     #[serde(default)]
     pub keywords: Vec<String>,
@@ -211,6 +225,14 @@ struct CargoPackage {
     version: String,
     description: Option<String>,
     license: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    homepage: Option<String>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    readme: Option<String>,
     edition: String,
     manifest_path: PathBuf,
     targets: Vec<CargoTarget>,
@@ -320,6 +342,10 @@ fn parse_metadata_json(
         version: pkg.version.clone(),
         description: pkg.description.clone(),
         license: pkg.license.clone(),
+        repository: pkg.repository.clone(),
+        homepage: pkg.homepage.clone(),
+        keywords: pkg.keywords.clone(),
+        readme: pkg.readme.clone(),
         edition: pkg.edition.clone(),
         manifest_path: pkg.manifest_path.clone(),
         manifest_dir,
@@ -579,6 +605,7 @@ impl RawMiresMetadata {
             runtime,
             dts: self.dts,
             source_map: self.source_map,
+            use_client: self.use_client,
             profile,
             ecma_target,
             out_dir: self.out_dir,
@@ -626,8 +653,9 @@ pub fn merge_config(
         cli.shim_module.clone().or_else(|| meta.shim_module.clone()),
     );
     let dts = cli.dts.or(meta.dts).unwrap_or(true);
-    let source_map = cli.source_map.or(meta.source_map).unwrap_or(true);
     let npm = resolve_npm_config(cli.npm, meta.npm.as_ref())?;
+    let source_map = cli.source_map.or(meta.source_map).unwrap_or(npm.is_none());
+    let use_client = cli.use_client.or(meta.use_client).unwrap_or(false);
     let panic = cli.panic.or(meta.panic).unwrap_or(PanicMode::Abort);
     let discover_chunks = cli
         .discover_chunks
@@ -673,6 +701,7 @@ pub fn merge_config(
         runtime,
         dts,
         source_map,
+        use_client,
         npm,
         panic,
         panic_fmt,
@@ -1075,6 +1104,7 @@ mod tests {
             runtime: Some(RuntimeMode::External),
             dts: Some(true),
             source_map: Some(false),
+            use_client: Some(true),
             profile: Some(Profile::ReleaseSize),
             ecma_target: Some(EcmaTarget::Es2020),
             out_dir: Some("dist".to_owned()),

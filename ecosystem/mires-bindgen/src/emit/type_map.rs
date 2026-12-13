@@ -176,7 +176,12 @@ impl IndexedProgram {
             }
             TsType::Constructor { .. } => RustType::js_value(),
             TsType::Union(members) => self.map_union_type(members, pos, next_ctx, sink),
-            TsType::Intersection(_) => RustType::js_value(),
+            TsType::Intersection(_) => {
+                if let Some(sink) = sink {
+                    sink.degraded_types += 1;
+                }
+                RustType::js_value()
+            }
             TsType::IndexedAccess { .. }
             | TsType::KeyOf(_)
             | TsType::TypeQuery(_)
@@ -207,6 +212,7 @@ impl IndexedProgram {
                         }
                         _ => unreachable!(),
                     };
+                    sink.degraded_types += 1;
                     sink.warnings.push(msg);
                 }
                 RustType::js_value()
@@ -231,6 +237,7 @@ impl IndexedProgram {
     ) -> RustType {
         if params.len() > 4 || params.iter().any(|p| p.kind.is_rest()) {
             if let Some(sink) = sink {
+                sink.degraded_types += 1;
                 sink.warnings.push(format!(
                     "function type with {} parameter(s) degraded to `JsValue` (`JsFn` supports arity 0..=4 without rest params)",
                     params.len()
@@ -312,6 +319,21 @@ impl IndexedProgram {
             )
         }) {
             RustType::Primitive(RustPrimitive::Bool)
+        } else if pos == TypePos::ReactProp
+            && self.options.use_mires_react
+            && non_null.iter().all(|t| {
+                matches!(
+                    t,
+                    TsType::Literal(TsLiteral::String(_) | TsLiteral::Number(_))
+                        | TsType::Primitive(TsPrimitive::String | TsPrimitive::Number)
+                        | TsType::TemplateLiteral
+                ) || is_string_branded_intersection(t)
+            })
+        {
+            RustType::Named {
+                path: "mires_react::NumOrStr".to_owned(),
+                args: Vec::new(),
+            }
         } else {
             // If every non-nullish arm lowers to the exact same Rust type (common when merging
             // overloaded component signatures or redundant TS unions like `T | T | undefined`),
@@ -332,6 +354,9 @@ impl IndexedProgram {
             if all_same {
                 first.unwrap_or_else(RustType::js_value)
             } else {
+                if let Some(sink) = sink {
+                    sink.degraded_types += 1;
+                }
                 RustType::js_value()
             }
         };
@@ -507,6 +532,17 @@ impl IndexedProgram {
                 {
                     return RustType::SelfTy;
                 }
+                if let Some(sink) = sink.as_deref_mut() {
+                    let owner_scope = match ctx.scope_id {
+                        ScopeId::Namespace(ns)
+                            if self.ns_symbols.contains_key(&(ns.to_owned(), name.clone())) =>
+                        {
+                            Some(ns.to_owned())
+                        }
+                        _ => None,
+                    };
+                    sink.referenced_types.insert((owner_scope, name.clone()));
+                }
                 return self.build_symbol_ref(
                     &sym.rust_name,
                     &sym.shape,
@@ -518,7 +554,9 @@ impl IndexedProgram {
 
             // React / JSX built-in types & event handlers mapped to `mires_react::*` when `--react` is enabled.
             if self.options.use_mires_react {
-                if let Some(react_ty) = self.map_react_type_ref(&type_ref.path, pos) {
+                if let Some(react_ty) =
+                    self.map_react_type_ref(&type_ref.path, &type_ref.type_args, pos)
+                {
                     return react_ty;
                 }
             }
@@ -540,7 +578,7 @@ impl IndexedProgram {
         for split in 1..type_ref.path.len() {
             let ns_key = type_ref.path[..split].join(".");
             let item_key = type_ref.path[split..].join(".");
-            if let Some(sym) = self.ns_symbols.get(&(ns_key.clone(), item_key)) {
+            if let Some(sym) = self.ns_symbols.get(&(ns_key.clone(), item_key.clone())) {
                 if let Some(is_nullable) = sym.shape.string_union_nullable() {
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
@@ -548,6 +586,10 @@ impl IndexedProgram {
                     if let Some(inlined) = sym.shape.inline_for_field() {
                         return inlined.clone();
                     }
+                }
+                if let Some(sink) = sink.as_deref_mut() {
+                    sink.referenced_types
+                        .insert((Some(ns_key.clone()), item_key));
                 }
                 let mod_name = self
                     .ns_mod_names
@@ -567,7 +609,9 @@ impl IndexedProgram {
 
         // Qualified React / JSX type references (`React.ReactNode`, `React.MouseEvent`, `JSX.Element`, ...).
         if self.options.use_mires_react {
-            if let Some(react_ty) = self.map_react_type_ref(&type_ref.path, pos) {
+            if let Some(react_ty) =
+                self.map_react_type_ref(&type_ref.path, &type_ref.type_args, pos)
+            {
                 return react_ty;
             }
         }
@@ -575,8 +619,13 @@ impl IndexedProgram {
         RustType::js_value()
     }
 
-    pub(super) fn map_react_type_ref(&self, path: &[String], pos: TypePos) -> Option<RustType> {
-        if let Some(event_ty) = map_mires_react_event_handler(path) {
+    pub(super) fn map_react_type_ref(
+        &self,
+        path: &[String],
+        type_args: &[TsType],
+        pos: TypePos,
+    ) -> Option<RustType> {
+        if let Some(event_ty) = map_mires_react_event_handler(path, &self.react_namespaces) {
             let ev = RustType::Named {
                 path: event_ty.to_owned(),
                 args: Vec::new(),
@@ -594,10 +643,27 @@ impl IndexedProgram {
             });
         }
         let allow_unqualified_dom_events = pos == TypePos::ReactProp || !self.options.use_mires_web;
-        map_mires_react_type(path, allow_unqualified_dom_events).map(|react_path| RustType::Named {
-            path: react_path.to_owned(),
-            args: Vec::new(),
-        })
+        map_mires_react_type(path, allow_unqualified_dom_events, &self.react_namespaces).map(
+            |react_path| {
+                let mut args = Vec::new();
+                if react_path == "mires_react::NodeRef" && self.options.use_mires_web {
+                    if let Some(TsType::Reference(arg_ref)) = type_args.first().map(unwrap_parens) {
+                        if arg_ref.path.len() == 1 {
+                            if let Some(web_ty) = map_mires_web_type(&arg_ref.path[0]) {
+                                args.push(RustType::Named {
+                                    path: web_ty.to_owned(),
+                                    args: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                RustType::Named {
+                    path: react_path.to_owned(),
+                    args,
+                }
+            },
+        )
     }
 
     fn try_map_react_callback(
@@ -691,8 +757,10 @@ impl IndexedProgram {
                 return_type,
                 ..
             } => self.try_map_react_callback(params, return_type, cb_ctx, None),
-            TsType::Reference(r) if map_mires_react_event_handler(&r.path).is_some() => {
-                self.map_react_type_ref(&r.path, TypePos::ReactProp)
+            TsType::Reference(r)
+                if map_mires_react_event_handler(&r.path, &self.react_namespaces).is_some() =>
+            {
+                self.map_react_type_ref(&r.path, &r.type_args, TypePos::ReactProp)
             }
             _ => None,
         }
@@ -774,6 +842,19 @@ impl IndexedProgram {
                 let name = &type_ref.path[0];
                 if let Some(sym) = self.lookup_visible_symbol(scope_id, name) {
                     if sym.shape.is_extendable() && sym.rust_name != self_rust_name {
+                        if let Some(sink) = sink.as_deref_mut() {
+                            let owner_scope = match scope_id {
+                                ScopeId::Namespace(ns)
+                                    if self
+                                        .ns_symbols
+                                        .contains_key(&(ns.to_owned(), name.clone())) =>
+                                {
+                                    Some(ns.to_owned())
+                                }
+                                _ => None,
+                            };
+                            sink.referenced_types.insert((owner_scope, name.clone()));
+                        }
                         let ty = self.build_symbol_ref(
                             &sym.rust_name,
                             &sym.shape,
@@ -793,26 +874,32 @@ impl IndexedProgram {
             } else {
                 let head = &type_ref.path[0];
                 let tail = type_ref.path[1..].join(".");
-                self.ns_symbols.get(&(head.clone(), tail)).and_then(|sym| {
-                    if sym.shape.is_extendable() {
-                        let mod_name = self
-                            .ns_mod_names
-                            .get(head)
-                            .cloned()
-                            .unwrap_or_else(|| sanitize_snake_ident(head));
-                        let qualified = format!("{mod_name}::{}", sym.rust_name);
-                        let ty = self.build_symbol_ref(
-                            &qualified,
-                            &sym.shape,
-                            &type_ref.type_args,
-                            ctx,
-                            sink.as_deref_mut(),
-                        );
-                        Some(self.render_type(scope_id, &ty))
-                    } else {
-                        None
-                    }
-                })
+                self.ns_symbols
+                    .get(&(head.clone(), tail.clone()))
+                    .and_then(|sym| {
+                        if sym.shape.is_extendable() {
+                            if let Some(sink) = sink.as_deref_mut() {
+                                sink.referenced_types
+                                    .insert((Some(head.clone()), tail.clone()));
+                            }
+                            let mod_name = self
+                                .ns_mod_names
+                                .get(head)
+                                .cloned()
+                                .unwrap_or_else(|| sanitize_snake_ident(head));
+                            let qualified = format!("{mod_name}::{}", sym.rust_name);
+                            let ty = self.build_symbol_ref(
+                                &qualified,
+                                &sym.shape,
+                                &type_ref.type_args,
+                                ctx,
+                                sink.as_deref_mut(),
+                            );
+                            Some(self.render_type(scope_id, &ty))
+                        } else {
+                            None
+                        }
+                    })
             };
 
             if let Some(path) = resolved {

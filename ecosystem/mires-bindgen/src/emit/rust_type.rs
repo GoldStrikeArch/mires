@@ -1,5 +1,6 @@
 //! Intermediate Rust type representation and `mires-web` DOM type mappings.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Syntactic context in which a TypeScript type is being mapped to a Rust type.
@@ -320,6 +321,15 @@ pub(super) fn map_mires_web_type(ts_name: &str) -> Option<&'static str> {
     })
 }
 
+/// Returns `true` when `ns` refers to the `react` module namespace (literal `React`, bundler-mangled
+/// aliases such as `React$1` / `React_2`, or any identifier imported from `"react"`).
+pub(super) fn is_react_namespace_ident(ns: &str, react_namespaces: &BTreeSet<String>) -> bool {
+    ns == "React"
+        || ns.starts_with("React$")
+        || ns.starts_with("React_")
+        || react_namespaces.contains(ns)
+}
+
 /// Maps React / JSX TypeScript type paths to `mires_react::*` opaque handles when `--react` is enabled.
 ///
 /// When `allow_unqualified_dom_events` is `true`, bare `MouseEvent` / `KeyboardEvent` map to
@@ -328,73 +338,64 @@ pub(super) fn map_mires_web_type(ts_name: &str) -> Option<&'static str> {
 pub(super) fn map_mires_react_type(
     path: &[String],
     allow_unqualified_dom_events: bool,
+    react_namespaces: &BTreeSet<String>,
 ) -> Option<&'static str> {
     let segs: Vec<&str> = path.iter().map(String::as_str).collect();
-    match segs.as_slice() {
-        ["React", "ReactNode"] | ["ReactNode"] => Some("mires_react::ReactNode"),
-        ["React", "ReactElement"]
-        | ["ReactElement"]
-        | ["JSX", "Element"]
-        | ["React", "JSX", "Element"]
-        | ["React", "ReactPortal"]
-        | ["ReactPortal"] => Some("mires_react::Element"),
-        ["React", "CSSProperties"] | ["CSSProperties"] => Some("mires_react::Style"),
-        ["React", "MouseEvent"] | ["React", "PointerEvent"] => Some("mires_react::MouseEvent"),
-        ["React", "ChangeEvent"] | ["ChangeEvent"] => Some("mires_react::ChangeEvent"),
-        ["React", "FormEvent"] | ["FormEvent"] => Some("mires_react::FormEvent"),
-        ["React", "KeyboardEvent"] => Some("mires_react::KeyboardEvent"),
-        ["React", "FocusEvent"] | ["FocusEvent"] => Some("mires_react::FocusEvent"),
-        ["React", "SyntheticEvent"]
-        | ["SyntheticEvent"]
-        | ["React", "UIEvent"]
-        | ["React", "WheelEvent"]
-        | ["React", "TouchEvent"]
-        | ["React", "DragEvent"]
-        | ["React", "ClipboardEvent"]
-        | ["React", "AnimationEvent"]
-        | ["React", "TransitionEvent"] => Some("mires_react::SyntheticEvent"),
-        ["MouseEvent"] | ["PointerEvent"] if allow_unqualified_dom_events => {
+    let (qualified_react, leaf) = match segs.as_slice() {
+        [single] => (false, *single),
+        [ns, name] if is_react_namespace_ident(ns, react_namespaces) => (true, *name),
+        ["JSX", "Element"] => return Some("mires_react::Element"),
+        [ns, "JSX", "Element"] if is_react_namespace_ident(ns, react_namespaces) => {
+            return Some("mires_react::Element");
+        }
+        _ => return None,
+    };
+    match leaf {
+        "ReactNode" => Some("mires_react::ReactNode"),
+        "ReactElement" | "ReactPortal" => Some("mires_react::Element"),
+        "CSSProperties" => Some("mires_react::Style"),
+        "MouseEvent" | "PointerEvent" if qualified_react || allow_unqualified_dom_events => {
             Some("mires_react::MouseEvent")
         }
-        ["KeyboardEvent"] if allow_unqualified_dom_events => Some("mires_react::KeyboardEvent"),
-        ["React", "RefObject"]
-        | ["RefObject"]
-        | ["React", "MutableRefObject"]
-        | ["MutableRefObject"]
-        | ["React", "Ref"]
-        | ["React", "LegacyRef"]
-        | ["React", "ForwardedRef"]
-        | ["ForwardedRef"] => Some("mires_react::NodeRef"),
-        ["React", "ComponentType"]
-        | ["ComponentType"]
-        | ["React", "FC"]
-        | ["FC"]
-        | ["React", "FunctionComponent"]
-        | ["FunctionComponent"]
-        | ["React", "VFC"]
-        | ["React", "VoidFunctionComponent"]
-        | ["React", "ElementType"]
-        | ["ElementType"]
-        | ["React", "ForwardRefExoticComponent"]
-        | ["ForwardRefExoticComponent"]
-        | ["React", "MemoExoticComponent"]
-        | ["MemoExoticComponent"]
-        | ["React", "NamedExoticComponent"]
-        | ["NamedExoticComponent"]
-        | ["React", "ExoticComponent"]
-        | ["ExoticComponent"]
-        | ["React", "JSXElementConstructor"]
-        | ["JSXElementConstructor"] => Some("mires_react::Component"),
+        "ChangeEvent" => Some("mires_react::ChangeEvent"),
+        "FormEvent" => Some("mires_react::FormEvent"),
+        "KeyboardEvent" if qualified_react || allow_unqualified_dom_events => {
+            Some("mires_react::KeyboardEvent")
+        }
+        "FocusEvent" => Some("mires_react::FocusEvent"),
+        "SyntheticEvent" => Some("mires_react::SyntheticEvent"),
+        "UIEvent" | "WheelEvent" | "TouchEvent" | "DragEvent" | "ClipboardEvent"
+        | "AnimationEvent" | "TransitionEvent"
+            if qualified_react =>
+        {
+            Some("mires_react::SyntheticEvent")
+        }
+        "RefObject" | "MutableRefObject" | "ForwardedRef" => Some("mires_react::NodeRef"),
+        "Ref" | "LegacyRef" if qualified_react => Some("mires_react::NodeRef"),
+        "ComponentType"
+        | "FC"
+        | "FunctionComponent"
+        | "VFC"
+        | "VoidFunctionComponent"
+        | "ElementType"
+        | "ForwardRefExoticComponent"
+        | "MemoExoticComponent"
+        | "NamedExoticComponent"
+        | "ExoticComponent"
+        | "JSXElementConstructor" => Some("mires_react::Component"),
         _ => None,
     }
 }
 
 /// Maps React `*EventHandler` aliases (`React.MouseEventHandler<...>`, etc.) to their corresponding
 /// `mires_react::*Event` payload type path.
-pub(super) fn map_mires_react_event_handler(path: &[String]) -> Option<&'static str> {
+pub(super) fn map_mires_react_event_handler(
+    path: &[String],
+    react_namespaces: &BTreeSet<String>,
+) -> Option<&'static str> {
     let name = match path {
         [single] => single.as_str(),
-        [ns, name] if ns == "React" => name.as_str(),
+        [ns, name] if is_react_namespace_ident(ns, react_namespaces) => name.as_str(),
         _ => return None,
     };
     Some(match name {

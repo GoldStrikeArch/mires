@@ -8,10 +8,9 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "web", "dom", "browser", "mires"]
 categories = ["web-programming", "api-bindings", "no-std"]
-publish = false
 
 [dependencies]
-mires = { path = "../../mires" }
+mires = { version = "0.1.0", path = "../../mires" }
 
 [lints]
 workspace = true

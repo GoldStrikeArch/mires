@@ -87,11 +87,12 @@ pub(super) fn profile_from_env(profile: Option<&str>) -> Profile {
 #[derive(Debug, Clone)]
 pub(super) struct CommonBuildSpec {
     pub(super) profile: Option<Profile>,
+    pub(super) ecma_target: Option<crate::EcmaTarget>,
     pub(super) debug_names: bool,
     pub(super) format: ModuleFormat,
     pub(super) runtime: Option<RuntimeMode>,
     pub(super) dts: Option<bool>,
-    pub(super) source_map: bool,
+    pub(super) source_map: Option<bool>,
     pub(super) panic_mode: Option<PanicMode>,
     pub(super) panic_fmt: Option<PanicFmt>,
     pub(super) out_dir: Option<PathBuf>,
@@ -106,11 +107,12 @@ impl Default for CommonBuildSpec {
     fn default() -> Self {
         Self {
             profile: None,
+            ecma_target: None,
             debug_names: false,
             format: ModuleFormat::Esm,
             runtime: None,
             dts: None,
-            source_map: true,
+            source_map: None,
             panic_mode: None,
             panic_fmt: None,
             out_dir: None,
@@ -209,6 +211,11 @@ impl CommonBuildSpec {
         args.push(OsString::from("--profile"));
         args.push(OsString::from(profile.as_str()));
 
+        if let Some(ecma) = self.ecma_target {
+            args.push(OsString::from("--ecma-target"));
+            args.push(OsString::from(ecma.as_str()));
+        }
+
         if self.debug_names {
             args.push(OsString::from("--debug-names"));
         }
@@ -225,11 +232,73 @@ impl CommonBuildSpec {
         }
 
         args.push(OsString::from(if dts { "--dts" } else { "--no-dts" }));
-        args.push(OsString::from(if self.source_map {
+        args.push(OsString::from(if self.source_map.unwrap_or(true) {
             "--source-map"
         } else {
             "--no-source-map"
         }));
+    }
+
+    /// Emit only explicitly configured overrides for `Crate::build` so `[package.metadata.mires]`
+    /// inside the target crate's `Cargo.toml` is respected rather than silently clobbered.
+    pub(super) fn push_crate_emit_args(
+        &self,
+        args: &mut Vec<OsString>,
+        resolved_profile: Profile,
+        has_chunks: bool,
+    ) {
+        if let Some(profile) = self.profile {
+            args.push(OsString::from("--profile"));
+            args.push(OsString::from(profile.as_str()));
+        } else if resolved_profile.is_release() {
+            args.push(OsString::from("--release"));
+        }
+
+        if let Some(ecma) = self.ecma_target {
+            args.push(OsString::from("--ecma-target"));
+            args.push(OsString::from(ecma.as_str()));
+        }
+
+        if self.debug_names {
+            args.push(OsString::from("--debug-names"));
+        }
+
+        if let Some(runtime) = self.runtime {
+            args.push(OsString::from("--runtime"));
+            args.push(OsString::from(runtime.as_str()));
+        } else if has_chunks || self.shim_module.is_some() {
+            args.push(OsString::from("--runtime"));
+            args.push(OsString::from(RuntimeMode::External.as_str()));
+        }
+
+        if let Some(specifier) = &self.shim_module {
+            args.push(OsString::from("--shim-module"));
+            args.push(OsString::from(specifier));
+        }
+
+        if let Some(dts) = self.dts {
+            args.push(OsString::from(if dts { "--dts" } else { "--no-dts" }));
+        }
+
+        if let Some(source_map) = self.source_map {
+            args.push(OsString::from(if source_map {
+                "--source-map"
+            } else {
+                "--no-source-map"
+            }));
+        }
+    }
+
+    pub(super) fn is_missing_toolchain_error(err: &BuildError) -> bool {
+        match err {
+            BuildError::CargoMiresMissing { .. } => true,
+            BuildError::CargoMires { stderr, .. } => {
+                stderr.contains("Mires compiler toolchain not found")
+                    || stderr.contains("run `cargo mires setup`")
+                    || stderr.contains("no Mires toolchain installed")
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn push_panic_args(&self, args: &mut Vec<OsString>) {
@@ -341,10 +410,17 @@ macro_rules! delegate_common_setters {
             self
         }
 
-        /// Control `.map` source map emission (`--source-map` / `--no-source-map`). Defaults to `true`.
+        /// Override the emitted JavaScript syntax ceiling (`--ecma-target 2018|2020|latest`).
+        #[must_use]
+        pub fn ecma_target(mut self, target: crate::EcmaTarget) -> Self {
+            self.common.ecma_target = Some(target);
+            self
+        }
+
+        /// Control `.map` source map emission (`--source-map` / `--no-source-map`).
         #[must_use]
         pub fn source_map(mut self, on: bool) -> Self {
-            self.common.source_map = on;
+            self.common.source_map = Some(on);
             self
         }
 

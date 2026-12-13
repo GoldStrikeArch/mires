@@ -314,8 +314,9 @@ fn spawn_and_wait_daemon(
     cmd.arg("--daemon")
         .arg("--socket")
         .arg(socket_path)
+        .arg("--watch-parent-stdin")
         .env_remove(ENV_DAEMON_SOCK)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut child = match cmd.spawn() {

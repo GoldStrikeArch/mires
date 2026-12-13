@@ -164,7 +164,7 @@ const devLoaded = await devPlugin.load(devResolved);
 const hmrCode = typeof devLoaded === "string" ? devLoaded : devLoaded?.code;
 assert.ok(hmrCode && hmrCode.includes("OnboardingPanel"), "expected OnboardingPanel in dev code");
 assert.ok(
-  hmrCode.includes('import __miresRefreshRuntime from "/@react-refresh";') &&
+  hmrCode.includes('import * as __miresRefreshNs from "/@react-refresh";') &&
     hmrCode.includes("import.meta.hot.accept"),
   "expected Fast Refresh HMR footer for OnboardingPanel"
 );

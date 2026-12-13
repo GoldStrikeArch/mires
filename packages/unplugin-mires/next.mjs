@@ -1,7 +1,59 @@
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { createMiresBuildSession } from "./core.mjs";
+import { createMiresBuildSession, toPosixRelativeImport } from "./core.mjs";
 import { MiresWebpackPlugin } from "./webpack.mjs";
+
+const TURBOPACK_LOADER_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "turbopack-loader.cjs"
+);
+
+/**
+ * Returns Next.js 15/16 `turbopack` config (`resolveAlias` + `rules`) backed by
+ * `turbopack-loader.cjs`, giving live `.rs` / `Cargo.toml` dependency watching in Turbopack.
+ */
+export function getMiresTurbopackConfig(miresOptions = {}) {
+  const projectRoot = path.resolve(miresOptions.projectRoot ?? process.cwd());
+  const virtualId = (miresOptions.virtualId ?? "virtual:mires").trim().replace(/\/+$/, "");
+  const sentinelDir = path.join(projectRoot, ".next", "mires");
+  fs.mkdirSync(sentinelDir, { recursive: true });
+  const entrySentinel = path.join(sentinelDir, "entry.mires-entry");
+  if (!fs.existsSync(entrySentinel)) {
+    fs.writeFileSync(entrySentinel, "// @generated sentinel for Next.js Turbopack loader\n", "utf8");
+  }
+
+  const aliases = getMiresTurbopackAliases(miresOptions);
+  aliases[virtualId] = toPosixRelativeImport(projectRoot, entrySentinel);
+
+  return {
+    resolveAlias: aliases,
+    rules: {
+      "*.mires-entry": {
+        loaders: [
+          {
+            loader: TURBOPACK_LOADER_PATH,
+            options: {
+              crateDir: miresOptions.crateDir ? path.resolve(projectRoot, miresOptions.crateDir) : projectRoot,
+              packageName: miresOptions.packageName,
+              profile: miresOptions.profile,
+              outDir: miresOptions.outDir,
+              targetDir: miresOptions.targetDir,
+              miresRoot: miresOptions.miresRoot,
+              cargoMiresBin: typeof miresOptions.cargoMiresBin === "string" ? miresOptions.cargoMiresBin : undefined,
+              dts: miresOptions.dts,
+              sourceMap: miresOptions.sourceMap,
+              useClient: miresOptions.useClient ?? "auto",
+              extraArgs: miresOptions.extraArgs,
+            },
+          },
+        ],
+        as: "*.js",
+      },
+    },
+  };
+}
 
 /**
  * Wraps a Next.js config (`next.config.mjs` / `next.config.ts`) to compile a Mires Rust crate
@@ -11,6 +63,10 @@ import { MiresWebpackPlugin } from "./webpack.mjs";
 export function withMires(nextConfig = {}, miresOptions = {}) {
   const userWebpack = typeof nextConfig.webpack === "function" ? nextConfig.webpack : null;
   const sessionsByKey = new Map();
+  const effectiveOptions = {
+    useClient: "auto",
+    ...miresOptions,
+  };
 
   function getSharedSession(profile, projectRoot) {
     const key = `${profile}\0${projectRoot ?? ""}`;
@@ -18,9 +74,9 @@ export function withMires(nextConfig = {}, miresOptions = {}) {
     if (!session) {
       session = createMiresBuildSession(
         {
-          ...miresOptions,
+          ...effectiveOptions,
           profile,
-          projectRoot: miresOptions.projectRoot ?? projectRoot,
+          projectRoot: effectiveOptions.projectRoot ?? projectRoot,
         },
         {
           label: "next-plugin-mires",
@@ -36,9 +92,9 @@ export function withMires(nextConfig = {}, miresOptions = {}) {
   return {
     ...nextConfig,
     webpack(config, context = {}) {
-      const profile = miresOptions.profile ?? (context.dev ? "dev" : "release-speed");
+      const profile = effectiveOptions.profile ?? (context.dev ? "dev" : "release-speed");
       const projectRoot =
-        miresOptions.projectRoot ??
+        effectiveOptions.projectRoot ??
         (typeof context.dir === "string" && context.dir.length > 0 ? context.dir : undefined);
       const session = getSharedSession(profile, projectRoot);
 
@@ -48,7 +104,7 @@ export function withMires(nextConfig = {}, miresOptions = {}) {
       config.plugins.push(
         new MiresWebpackPlugin(
           {
-            ...miresOptions,
+            ...effectiveOptions,
             profile,
             projectRoot,
           },

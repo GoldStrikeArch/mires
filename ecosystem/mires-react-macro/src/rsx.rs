@@ -1312,11 +1312,12 @@ pub(crate) fn expand_component_props<E: NodeExpander>(
         expand_component_children(&comp.children, expander)
     };
 
+    let build_call = quote_spanned! { path.span() => .build() };
     quote! {
         #path::__mires_props_builder()
             #(#prop_calls)*
             #children_call
-            .build()
+            #build_call
     }
 }
 

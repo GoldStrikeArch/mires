@@ -629,6 +629,24 @@ export function extractMiresComponentFactories(code) {
   return factories;
 }
 
+const MIRES_HOOK_SIG_RE = /["']__mires_hook_sig:([A-Za-z0-9_$]+):([^"']+)["']/g;
+
+/**
+ * Extracts static debug-build React hook signature markers emitted by `#[component(export)]`.
+ */
+export function extractMiresHookSignatures(code) {
+  const sigs = new Map();
+  if (typeof code !== "string" || code.length === 0) {
+    return sigs;
+  }
+  MIRES_HOOK_SIG_RE.lastIndex = 0;
+  let match;
+  while ((match = MIRES_HOOK_SIG_RE.exec(code)) !== null) {
+    sigs.set(match[1], match[2]);
+  }
+  return sigs;
+}
+
 /**
  * Appends a React Fast Refresh HMR registration and acceptance footer to an emitted ESM module
  * without shifting original source-map line numbers.
@@ -641,6 +659,7 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
   const componentFactories = Array.isArray(options.componentFactories)
     ? options.componentFactories
     : extractMiresComponentFactories(code);
+  const hookSignatures = extractMiresHookSignatures(code);
 
   const lines = [
     `import * as __miresRefreshNs from ${JSON.stringify(refreshRuntimeId)};`,
@@ -648,12 +667,21 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
     "  const __miresRefreshRuntime = typeof __miresRefreshNs.register === \"function\" || typeof __miresRefreshNs.getRefreshReg === \"function\" ? __miresRefreshNs : __miresRefreshNs.default;",
     "  const __miresDirectReg = typeof __miresRefreshRuntime?.register === \"function\" ? __miresRefreshRuntime.register.bind(__miresRefreshRuntime) : null;",
     `  const __miresScopedReg = !__miresDirectReg && typeof __miresRefreshRuntime?.getRefreshReg === "function" ? __miresRefreshRuntime.getRefreshReg(${JSON.stringify(moduleId)}) : null;`,
+    "  const __miresCreateSig = typeof __miresRefreshRuntime?.createSignatureFunctionForTransform === \"function\" ? __miresRefreshRuntime.createSignatureFunctionForTransform.bind(__miresRefreshRuntime) : null;",
     "  const __miresPrevComps = {};",
     "  let __miresRegisteredAny = false;",
     "  globalThis.__miresRefreshRegister = (type, id) => {",
     "    __miresRegisteredAny = true;",
     "    if (__miresDirectReg) __miresDirectReg(type, id);",
     "    else if (__miresScopedReg) __miresScopedReg(type, id);",
+    "  };",
+    "  globalThis.__miresRefreshSig = (type, key, forceReset = false) => {",
+    "    if (__miresCreateSig && typeof type === \"function\" && typeof key === \"string\") {",
+    "      const __sig = __miresCreateSig();",
+    "      __sig(type, key, forceReset);",
+    "      __sig();",
+    "    }",
+    "    return type;",
     "  };",
   ];
 
@@ -669,12 +697,18 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
       continue;
     }
     const refreshId = `${moduleId} ${exportName}`;
+    const hookSig = hookSignatures.get(exportName) ?? hookSignatures.get(localName);
     lines.push(
       `  if (typeof ${localName} === "function") {`,
       `    __miresRegisteredAny = true;`,
       `    __miresPrevComps[${JSON.stringify(exportName)}] = ${localName};`,
       `    if (__miresDirectReg) __miresDirectReg(${localName}, ${JSON.stringify(refreshId)});`,
       `    else if (__miresScopedReg) __miresScopedReg(${localName}, ${JSON.stringify(exportName)});`,
+      ...(hookSig
+        ? [
+            `    if (typeof globalThis.__miresRefreshSig === "function") globalThis.__miresRefreshSig(${localName}, ${JSON.stringify(hookSig)});`,
+          ]
+        : []),
       "  }"
     );
   }
@@ -716,11 +750,19 @@ export function buildReactRefreshPreambleScript(refreshRuntimeId) {
     'const RefreshRuntime = typeof __RefreshNs.injectIntoGlobalHook === "function" ? __RefreshNs : __RefreshNs.default;',
     "RefreshRuntime.injectIntoGlobalHook(window);",
     "window.$RefreshReg$ = () => {};",
-    "window.$RefreshSig$ = () => (type) => type;",
+    'window.$RefreshSig$ = typeof RefreshRuntime.createSignatureFunctionForTransform === "function" ? RefreshRuntime.createSignatureFunctionForTransform : () => (type) => type;',
     "window.__vite_plugin_react_preamble_installed__ = true;",
     "window.__miresRefreshRegister = (type, id) => {",
     '  if (typeof RefreshRuntime.register === "function") RefreshRuntime.register(type, id);',
     '  else if (typeof RefreshRuntime.getRefreshReg === "function") RefreshRuntime.getRefreshReg("mires")(type, id);',
+    "};",
+    "window.__miresRefreshSig = (type, key, forceReset = false) => {",
+    '  if (typeof RefreshRuntime.createSignatureFunctionForTransform === "function" && typeof type === "function" && typeof key === "string") {',
+    "    const __sig = RefreshRuntime.createSignatureFunctionForTransform();",
+    "    __sig(type, key, forceReset);",
+    "    __sig();",
+    "  }",
+    "  return type;",
     "};",
     "</script>",
   ].join("\n");

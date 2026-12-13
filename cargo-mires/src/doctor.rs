@@ -7,7 +7,8 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::cli::DoctorCliOptions;
+use crate::build;
+use crate::cli::{BuildCliOptions, DoctorCliOptions};
 use crate::error::{MiresError, Result};
 use crate::sysroot::{read_pinned_channel, scrub_cargo_env};
 use crate::toolchain::{
@@ -114,11 +115,395 @@ pub fn collect_doctor_report(opts: &DoctorCliOptions) -> DoctorReport {
     check_sysroot_cache(source_opt.as_ref(), &mut checks);
     check_js_runtimes(&mut checks);
 
-    if let Some(manifest_path) = locate_project_manifest(opts.manifest_path.as_deref()) {
+    if opts.project {
+        run_project_audit(opts, &mut checks);
+    } else if let Some(manifest_path) = locate_project_manifest(opts.manifest_path.as_deref()) {
         check_project_health(&manifest_path, &mut checks);
     }
 
     DoctorReport::from_checks(checks)
+}
+
+fn run_project_audit(opts: &DoctorCliOptions, checks: &mut Vec<DoctorCheck>) {
+    let Some(manifest_path) = locate_project_manifest(opts.manifest_path.as_deref()) else {
+        checks.push(DoctorCheck {
+            id: "project_manifest",
+            category: "project",
+            status: CheckStatus::Fail,
+            summary: "No Cargo.toml found for `--project` audit".to_owned(),
+            detail: None,
+            fix: Some(
+                "Run inside a Rust crate directory or pass `--manifest-path <Cargo.toml>`"
+                    .to_owned(),
+            ),
+        });
+        return;
+    };
+
+    check_project_health(&manifest_path, checks);
+
+    let build_opts = BuildCliOptions {
+        package: opts.package.clone(),
+        manifest_path: Some(manifest_path.clone()),
+        mires_root: opts.mires_root.clone(),
+        dts: Some(true),
+        source_map: Some(false),
+        ..BuildCliOptions::default()
+    };
+
+    let artifacts = match build::build_artifacts_for_doctor(&build_opts) {
+        Ok(artifacts) => artifacts,
+        Err(err) => {
+            checks.push(DoctorCheck {
+                id: "project_compile",
+                category: "project",
+                status: CheckStatus::Fail,
+                summary: "Project failed to compile for the Mires JS target".to_owned(),
+                detail: Some(err.to_string()),
+                fix: Some("Run `cargo mires check` to inspect the full compiler output".to_owned()),
+            });
+            return;
+        }
+    };
+
+    checks.push(DoctorCheck {
+        id: "project_compile",
+        category: "project",
+        status: CheckStatus::Ok,
+        summary: format!(
+            "Crate `{}` compiled cleanly to JavaScript",
+            artifacts.package_name
+        ),
+        detail: Some(format!("output: {}", artifacts.program.display())),
+        fix: None,
+    });
+
+    if let Some(dts_path) = &artifacts.dts {
+        let export_count = fs::read_to_string(dts_path)
+            .map(|src| count_dts_exports(&src))
+            .unwrap_or(0);
+        if export_count > 0 {
+            checks.push(DoctorCheck {
+                id: "project_exports",
+                category: "project",
+                status: CheckStatus::Ok,
+                summary: format!(
+                    "{export_count} JavaScript export(s) with TypeScript declarations"
+                ),
+                detail: Some(format!("declarations: {}", dts_path.display())),
+                fix: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "project_exports",
+                category: "project",
+                status: CheckStatus::Warn,
+                summary: "0 JavaScript exports found in emitted `.d.mts`".to_owned(),
+                detail: Some(
+                    "Annotate public functions with `#[mires::js_export]` or components with `#[component(export)]`."
+                        .to_owned(),
+                ),
+                fix: Some("Add `#[mires::js_export]` to the functions you want to call from JS".to_owned()),
+            });
+        }
+    } else {
+        checks.push(DoctorCheck {
+            id: "project_exports",
+            category: "project",
+            status: CheckStatus::Warn,
+            summary: "No `.d.mts` declaration file was emitted".to_owned(),
+            detail: None,
+            fix: Some("Ensure `dts = true` (default) in `[package.metadata.mires]`".to_owned()),
+        });
+    }
+
+    // Real whole-program reachability check: inspect linked JS outputs for `mires-std`
+    // Unsupported stub messages that survived dead-code elimination.
+    let mut js_paths = vec![artifacts.program.clone()];
+    js_paths.extend(artifacts.chunk_programs.iter().cloned());
+    let reachable_stubs = detect_reachable_unsupported_stubs(&js_paths);
+    if reachable_stubs.is_empty() {
+        checks.push(DoctorCheck {
+            id: "project_reachability",
+            category: "project",
+            status: CheckStatus::Ok,
+            summary: "No unsupported std::fs / std::net / std::thread / std::process calls reachable from exports"
+                .to_owned(),
+            detail: None,
+            fix: None,
+        });
+    } else {
+        for stub in reachable_stubs {
+            checks.push(DoctorCheck {
+                id: stub.check_id,
+                category: "project",
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "Exported code reaches {} (returns Unsupported or panics on JS)",
+                    stub.api_name
+                ),
+                detail: Some(format!("matched reachable stub in {}", stub.matched_file)),
+                fix: Some(stub.fix_hint.to_owned()),
+            });
+        }
+    }
+
+    // Check React version compatibility when React is imported or configured in package.json.
+    if let Some(react_check) =
+        check_project_react_version(&artifacts.manifest_dir, &artifacts.external_imports)
+    {
+        checks.push(react_check);
+    }
+
+    // Audit checked-in `mires-bindgen` output files for `JsValue` fallbacks.
+    if let Some(bindgen_check) = audit_generated_bindgen_files(&artifacts.manifest_dir.join("src"))
+    {
+        checks.push(bindgen_check);
+    }
+}
+
+struct ReachableStubHit {
+    check_id: &'static str,
+    api_name: &'static str,
+    matched_file: String,
+    fix_hint: &'static str,
+}
+
+const UNSUPPORTED_STUB_MARKERS: &[(&str, &str, &[&str], &str)] = &[
+    (
+        "project_reachability_fs",
+        "std::fs filesystem access",
+        &["filesystem operations are not supported on JavaScript targets"],
+        "Gate filesystem code behind `#[cfg(not(mires))]` or move it to a server crate",
+    ),
+    (
+        "project_reachability_net",
+        "std::net native sockets",
+        &["networking sockets are not supported on JavaScript targets"],
+        "Use `mires_web::fetch` or JS WebSocket bindings on the JS target",
+    ),
+    (
+        "project_reachability_thread",
+        "std::thread spawning / blocking sleep",
+        &[
+            "spawning threads is not supported on JavaScript targets",
+            "thread::sleep is not supported on single-threaded JavaScript targets",
+            "thread::park_timeout is not supported on single-threaded JavaScript targets",
+        ],
+        "Use async JS timers (`mires_web::timers::sleep`) or Web Workers instead of OS threads",
+    ),
+    (
+        "project_reachability_process",
+        "std::process child process spawning",
+        &["process spawning is not supported on JavaScript targets"],
+        "Gate process spawning behind `#[cfg(not(mires))]`",
+    ),
+    (
+        "project_reachability_env_paths",
+        "std::env::{current_dir, current_exe}",
+        &[
+            "current_dir is not supported on JavaScript targets",
+            "set_current_dir is not supported on JavaScript targets",
+            "current_exe is not supported on JavaScript targets",
+        ],
+        "Avoid host working-directory / executable-path lookups in JS-exported code",
+    ),
+];
+
+fn detect_reachable_unsupported_stubs(js_paths: &[PathBuf]) -> Vec<ReachableStubHit> {
+    let mut hits = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for path in js_paths {
+        let Ok(js) = fs::read_to_string(path) else {
+            continue;
+        };
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.display().to_string());
+        for &(check_id, api_name, markers, fix_hint) in UNSUPPORTED_STUB_MARKERS {
+            if seen_ids.contains(check_id) {
+                continue;
+            }
+            if markers.iter().any(|m| js.contains(m)) {
+                seen_ids.insert(check_id);
+                hits.push(ReachableStubHit {
+                    check_id,
+                    api_name,
+                    matched_file: label.clone(),
+                    fix_hint,
+                });
+            }
+        }
+    }
+    hits
+}
+
+fn count_dts_exports(dts: &str) -> usize {
+    dts.lines()
+        .map(str::trim_start)
+        .filter(|line| {
+            line.starts_with("export declare function ")
+                || line.starts_with("export declare class ")
+                || line.starts_with("export declare const ")
+                || line.starts_with("export default ")
+        })
+        .count()
+}
+
+fn check_project_react_version(
+    manifest_dir: &Path,
+    external_imports: &[String],
+) -> Option<DoctorCheck> {
+    let pkg_json_path = [
+        manifest_dir.join("package.json"),
+        manifest_dir
+            .parent()
+            .map(|p| p.join("package.json"))
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+
+    let uses_react = external_imports
+        .iter()
+        .any(|imp| imp == "react" || imp.starts_with("react/"));
+
+    if let Some(pkg_path) = pkg_json_path {
+        if let Ok(raw) = fs::read_to_string(&pkg_path) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let react_ver = ["dependencies", "peerDependencies", "devDependencies"]
+                    .into_iter()
+                    .find_map(|sec| {
+                        parsed
+                            .get(sec)
+                            .and_then(serde_json::Value::as_object)
+                            .and_then(|m| m.get("react"))
+                            .and_then(serde_json::Value::as_str)
+                    });
+                if let Some(ver) = react_ver {
+                    let major = parse_semver_major(ver);
+                    if major.is_some_and(|m| m < 19) {
+                        return Some(DoctorCheck {
+                            id: "project_react",
+                            category: "project",
+                            status: CheckStatus::Warn,
+                            summary: format!(
+                                "React `{ver}` detected in {} (`mires-react` targets React 19+)",
+                                pkg_path.display()
+                            ),
+                            detail: Some(
+                                "`mires-react` auto-memoization imports `react/compiler-runtime` and React 19 JSX runtime."
+                                    .to_owned(),
+                            ),
+                            fix: Some("npm install react@^19 react-dom@^19".to_owned()),
+                        });
+                    }
+                    return Some(DoctorCheck {
+                        id: "project_react",
+                        category: "project",
+                        status: CheckStatus::Ok,
+                        summary: format!("React {ver} detected (React 19+ compatible)"),
+                        detail: None,
+                        fix: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if uses_react {
+        return Some(DoctorCheck {
+            id: "project_react",
+            category: "project",
+            status: CheckStatus::Warn,
+            summary:
+                "Emitted JS imports `react`, but no `package.json` with `react` was found nearby"
+                    .to_owned(),
+            detail: None,
+            fix: Some(
+                "Ensure consuming frontend installs `react@^19` and `react-dom@^19`".to_owned(),
+            ),
+        });
+    }
+    None
+}
+
+fn parse_semver_major(spec: &str) -> Option<u32> {
+    let digits: String = spec
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn audit_generated_bindgen_files(src_dir: &Path) -> Option<DoctorCheck> {
+    if !src_dir.is_dir() {
+        return None;
+    }
+    let mut stack = vec![src_dir.to_path_buf()];
+    let mut bindgen_files = 0_usize;
+    let mut js_value_hits = 0_usize;
+    let mut files_with_fallbacks = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                if let Ok(src) = fs::read_to_string(&path) {
+                    if src.contains("Automatically generated by `mires-bindgen`.") {
+                        bindgen_files += 1;
+                        let count = src.matches("JsValue").count();
+                        if count > 0 {
+                            js_value_hits += count;
+                            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                                files_with_fallbacks.push(format!("{name} ({count})"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if bindgen_files == 0 {
+        return None;
+    }
+    files_with_fallbacks.sort();
+    if js_value_hits == 0 {
+        Some(DoctorCheck {
+            id: "project_bindgen",
+            category: "project",
+            status: CheckStatus::Ok,
+            summary: format!(
+                "{bindgen_files} generated bindgen file(s) with 0 `JsValue` fallbacks"
+            ),
+            detail: None,
+            fix: None,
+        })
+    } else {
+        Some(DoctorCheck {
+            id: "project_bindgen",
+            category: "project",
+            status: CheckStatus::Warn,
+            summary: format!(
+                "{bindgen_files} generated bindgen file(s) contain {js_value_hits} `JsValue` fallback reference(s)"
+            ),
+            detail: Some(files_with_fallbacks.join(", ")),
+            fix: Some("Run `cargo mires bindgen --strict` to review degraded TypeScript types".to_owned()),
+        })
+    }
 }
 
 fn check_toolchain_and_binaries(
@@ -414,12 +799,18 @@ fn check_sysroot_cache(source: Option<&ToolchainSource>, checks: &mut Vec<Doctor
         ToolchainSource::SourceCheckout(root) => root.join("build").join("sysroots"),
         ToolchainSource::InstalledBundle { root, .. } => root.join("sysroots"),
     };
-    let cached_count = count_cached_sysroots(&sysroots_dir);
-    let prebuilt_count = match src {
-        ToolchainSource::InstalledBundle { manifest, .. } => manifest.prebuilt_sysroots.len(),
-        ToolchainSource::SourceCheckout(_) => 0,
+    let total = match src {
+        ToolchainSource::SourceCheckout(_) => count_cached_sysroots(&sysroots_dir),
+        ToolchainSource::InstalledBundle { manifest, .. } => {
+            // `sysroots/` holds both prebuilt and on-demand cached sysroots; avoid double-counting.
+            let unique_prebuilt: std::collections::BTreeSet<&str> = manifest
+                .prebuilt_sysroots
+                .values()
+                .map(|p| p.as_str())
+                .collect();
+            count_cached_sysroots(&sysroots_dir).max(unique_prebuilt.len())
+        }
     };
-    let total = cached_count + prebuilt_count;
 
     if total > 0 {
         checks.push(DoctorCheck {
@@ -438,7 +829,7 @@ fn check_sysroot_cache(source: Option<&ToolchainSource>, checks: &mut Vec<Doctor
             summary: "No cached sysroots built yet (first `cargo mires build` will build one)"
                 .to_owned(),
             detail: Some(format!("cache dir: {}", sysroots_dir.display())),
-            fix: Some("cargo mires sysroot --profile release-speed".to_owned()),
+            fix: Some("cargo mires sysroot --profile dev --panic abort".to_owned()),
         });
     }
 }
@@ -895,5 +1286,67 @@ mod tests {
         assert_eq!(json["ok_count"], 1);
         assert_eq!(json["warn_count"], 1);
         assert_eq!(json["fail_count"], 0);
+    }
+
+    #[test]
+    fn project_audit_helpers_detect_reachable_stubs_exports_react_version_and_bindgen_fallbacks() {
+        let dir = temp_dir("project-audit");
+        let js_file = dir.join("app.mjs");
+        fs::write(
+            &js_file,
+            r#"const msg = "filesystem operations are not supported on JavaScript targets";
+const thr = "spawning threads is not supported on JavaScript targets";
+"#,
+        )
+        .unwrap();
+        let hits = detect_reachable_unsupported_stubs(&[js_file]);
+        let ids: Vec<&str> = hits.iter().map(|h| h.check_id).collect();
+        assert_eq!(
+            ids,
+            vec!["project_reachability_fs", "project_reachability_thread"]
+        );
+
+        let dts = "\
+export declare function greet(name: string): string;
+export declare class Counter {}
+export default function App(): void;
+export type Helper = string;
+";
+        assert_eq!(count_dts_exports(dts), 3);
+
+        // React 18 warns; React 19 passes.
+        fs::write(
+            dir.join("package.json"),
+            r#"{"dependencies": {"react": "^18.3.1"}}"#,
+        )
+        .unwrap();
+        let warn = check_project_react_version(&dir, &["react".to_owned()]).unwrap();
+        assert_eq!(warn.status, CheckStatus::Warn);
+
+        fs::write(
+            dir.join("package.json"),
+            r#"{"dependencies": {"react": "^19.0.0"}}"#,
+        )
+        .unwrap();
+        let ok = check_project_react_version(&dir, &["react".to_owned()]).unwrap();
+        assert_eq!(ok.status, CheckStatus::Ok);
+
+        // Generated bindgen file with JsValue fallbacks warns cleanly.
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("ui.rs"),
+            "//! Automatically generated by `mires-bindgen`.\npub fn f(x: JsValue, y: JsValue) {}\n",
+        )
+        .unwrap();
+        let bindgen = audit_generated_bindgen_files(&src_dir).unwrap();
+        assert_eq!(bindgen.status, CheckStatus::Warn);
+        assert!(
+            bindgen.summary.contains("2 `JsValue`"),
+            "{}",
+            bindgen.summary
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

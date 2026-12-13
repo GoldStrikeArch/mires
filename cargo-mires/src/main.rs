@@ -1,5 +1,6 @@
 //! `cargo-mires` — Cargo subcommand, `RUSTC_WRAPPER`, and toolchain manager for Mires.
 
+mod add;
 mod archive;
 mod bindgen;
 mod build;
@@ -16,6 +17,7 @@ mod sysroot;
 mod sysroot_build;
 mod test_cmd;
 mod toolchain;
+mod types_cmd;
 mod util;
 mod watch;
 mod wrapper;
@@ -65,6 +67,8 @@ fn main() -> ExitCode {
         Command::Toolchain(cmd) => toolchain::run_toolchain_cmd(&cmd),
         Command::Bindgen(opts) => bindgen::run_bindgen(&opts),
         Command::Scaffold(opts) => scaffold::run(&opts),
+        Command::Add(opts) => add::run(&opts),
+        Command::Types(opts) => types_cmd::run(&opts),
         Command::Doctor(opts) => doctor::run_doctor(&opts),
     };
 

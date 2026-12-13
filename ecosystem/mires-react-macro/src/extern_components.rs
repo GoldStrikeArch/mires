@@ -643,6 +643,33 @@ fn emit_extern_component(
     let has_required = !req_type_params.is_empty();
 
     let marker_structs = if has_required {
+        let mut req_traits = Vec::new();
+        for (idx, param) in item.params.iter().enumerate() {
+            if req_slots[idx].is_some() {
+                let prop_raw = strip_raw_ident(&param.ident);
+                let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
+                let diag_msg =
+                    format!("missing required prop `{prop_raw}` on component `<{raw_name} />`");
+                let diag_label = format!("pass `{prop_raw}={{...}}` to `<{raw_name} />`");
+                req_traits.push(quote! {
+                    #(#cfg_attrs)*
+                    #[doc(hidden)]
+                    #[diagnostic::on_unimplemented(
+                        message = #diag_msg,
+                        label = #diag_label
+                    )]
+                    #[allow(
+                        non_camel_case_types,
+                        dead_code,
+                        reason = "diagnostic marker trait for missing required external component prop"
+                    )]
+                    #vis trait #trait_ident {}
+
+                    #(#cfg_attrs)*
+                    impl #trait_ident for #set_ident {}
+                });
+            }
+        }
         quote! {
             #(#cfg_attrs)*
             #[doc(hidden)]
@@ -661,6 +688,8 @@ fn emit_extern_component(
                 reason = "typestate marker for satisfied required external component prop"
             )]
             #vis struct #set_ident {}
+
+            #(#req_traits)*
         }
     } else {
         quote! {}
@@ -689,13 +718,6 @@ fn emit_extern_component(
     let init_builder_ty = if has_required {
         let missing_args = req_type_params.iter().map(|_| quote! { #missing_ident });
         quote! { #builder_ident<#(#missing_args),*> }
-    } else {
-        quote! { #builder_ident }
-    };
-
-    let complete_builder_ty = if has_required {
-        let set_args = req_type_params.iter().map(|_| quote! { #set_ident });
-        quote! { #builder_ident<#(#set_args),*> }
     } else {
         quote! { #builder_ident }
     };
@@ -738,6 +760,44 @@ fn emit_extern_component(
         }
     };
 
+    let build_impl = if has_required {
+        let mut where_preds = Vec::new();
+        for (idx, param) in item.params.iter().enumerate() {
+            if let Some(slot) = req_slots[idx] {
+                let tp = &req_type_params[slot];
+                let prop_raw = strip_raw_ident(&param.ident);
+                let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
+                where_preds.push(quote! { #tp: #trait_ident });
+            }
+        }
+        quote! {
+            #(#cfg_attrs)*
+            impl #builder_generics #builder_ident #builder_generics {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(dead_code, reason = "called by rsx! macro expansion")]
+                pub fn build(self) -> ::mires_react::__private::mires::JsObject
+                where
+                    #(#where_preds,)*
+                {
+                    self.props
+                }
+            }
+        }
+    } else {
+        quote! {
+            #(#cfg_attrs)*
+            impl #builder_ident {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(dead_code, reason = "called by rsx! macro expansion")]
+                pub fn build(self) -> ::mires_react::__private::mires::JsObject {
+                    self.props
+                }
+            }
+        }
+    };
+
     let render_methods = emit_extern_render_methods(&getter_ident);
 
     Ok(quote! {
@@ -761,15 +821,7 @@ fn emit_extern_component(
         #(#required_impls)*
         #shared_impl
 
-        #(#cfg_attrs)*
-        impl #complete_builder_ty {
-            #[doc(hidden)]
-            #[inline]
-            #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn build(self) -> ::mires_react::__private::mires::JsObject {
-                self.props
-            }
-        }
+        #build_impl
 
         #(#cfg_attrs)*
         #(#doc_attrs)*
@@ -1021,6 +1073,60 @@ fn emit_required_prop_methods(
         };
     }
 
+    if is_f64_type(ty) {
+        return quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component required numeric prop setter")]
+            pub fn #field_ident(
+                self,
+                __mires_value: impl ::mires_react::__private::IntoJsNum,
+            ) -> #ret_ty {
+                let __mires_num: f64 = ::mires_react::__private::IntoJsNum::into_js_num(__mires_value);
+                ::mires_react::__private::prop_set(
+                    &self.props,
+                    #js_key,
+                    ::mires_react::__private::marshal_prop_val(&__mires_num),
+                );
+                #ret_val
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component required literal prop setter")]
+            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoJsNum>(
+                self,
+                __mires_value: __MiresS,
+            ) -> #ret_ty {
+                self.#field_ident(__mires_value)
+            }
+        };
+    }
+
+    if is_num_or_str_type(ty) {
+        return quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component required NumOrStr prop setter")]
+            pub fn #field_ident(
+                self,
+                __mires_value: impl ::core::convert::Into<::mires_react::__private::NumOrStr>,
+            ) -> #ret_ty {
+                let __mires_ns: ::mires_react::__private::NumOrStr =
+                    ::core::convert::Into::into(__mires_value);
+                ::mires_react::__private::prop_set(&self.props, #js_key, __mires_ns.as_value());
+                #ret_val
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component required NumOrStr literal prop setter")]
+            pub fn #lit_setter(self, __mires_value: &str) -> #ret_ty {
+                self.#field_ident(__mires_value)
+            }
+        };
+    }
+
     let (lts, named_ty) = inject_elided_lifetimes(ty);
     let lt_params = if lts.is_empty() {
         quote! {}
@@ -1185,6 +1291,73 @@ fn emit_optional_prop_methods(
         };
     }
 
+    if is_f64_type(inner_ty) {
+        return quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component optional numeric prop setter")]
+            pub fn #field_ident<
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoOptionalJsNum<__MiresM>,
+            >(
+                self,
+                __mires_value: __MiresV,
+            ) -> Self {
+                if let ::core::option::Option::Some(__mires_num) =
+                    ::mires_react::__private::IntoOptionalJsNum::into_optional_js_num(__mires_value)
+                {
+                    ::mires_react::__private::prop_set(
+                        &self.props,
+                        #js_key,
+                        ::mires_react::__private::marshal_prop_val(&__mires_num),
+                    );
+                }
+                self
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component optional numeric literal prop setter")]
+            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoJsNum>(
+                self,
+                __mires_value: __MiresS,
+            ) -> Self {
+                self.#field_ident(__mires_value)
+            }
+        };
+    }
+
+    if is_num_or_str_type(inner_ty) {
+        return quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component optional NumOrStr prop setter")]
+            pub fn #field_ident<
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoOptionalNumOrStr<__MiresM>,
+            >(
+                self,
+                __mires_value: __MiresV,
+            ) -> Self {
+                if let ::core::option::Option::Some(__mires_ns) =
+                    ::mires_react::__private::IntoOptionalNumOrStr::into_optional_num_or_str(
+                        __mires_value,
+                    )
+                {
+                    ::mires_react::__private::prop_set(&self.props, #js_key, __mires_ns);
+                }
+                self
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, non_snake_case, reason = "generated external component optional NumOrStr literal prop setter")]
+            pub fn #lit_setter(self, __mires_value: &str) -> Self {
+                self.#field_ident(__mires_value)
+            }
+        };
+    }
+
     let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
     let val_generics = if lts.is_empty() {
         quote! { <__MiresV: ::core::convert::Into<::core::option::Option<#named_inner>>> }
@@ -1326,6 +1499,20 @@ fn is_style_type(ty: &Type) -> bool {
 
 fn is_callback_type(ty: &Type) -> bool {
     type_last_ident_matches(ty, "Callback")
+}
+
+fn is_f64_type(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    tp.qself.is_none()
+        && tp.path.segments.len() == 1
+        && tp.path.segments[0].ident == "f64"
+        && tp.path.segments[0].arguments.is_empty()
+}
+
+fn is_num_or_str_type(ty: &Type) -> bool {
+    type_last_ident_matches(ty, "NumOrStr")
 }
 
 fn is_owned_string_type(ty: &Type) -> bool {

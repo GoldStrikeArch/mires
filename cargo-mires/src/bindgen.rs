@@ -43,6 +43,59 @@ pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
         eprintln!("warning: {warning}");
     }
 
+    let total_emitted = output.stats.components
+        + output.stats.classes
+        + output.stats.interfaces
+        + output.stats.functions
+        + output.stats.constants
+        + output.stats.type_aliases
+        + output.stats.enums;
+
+    if opts.strict {
+        let mut reasons = Vec::new();
+        if total_emitted == 0 {
+            reasons.push("generated 0 declarations".to_owned());
+        }
+        if !output.warnings.is_empty() {
+            reasons.push(format!("{} warning(s) emitted", output.warnings.len()));
+        }
+        if output.stats.degraded_types > 0 {
+            reasons.push(format!(
+                "{} type(s) degraded to `JsValue`",
+                output.stats.degraded_types
+            ));
+        }
+        if !reasons.is_empty() {
+            return Err(MiresError::Cli(format!(
+                "bindgen --strict failed for `{}`: {}",
+                opts.input,
+                reasons.join(", ")
+            )));
+        }
+    }
+
+    if opts.check {
+        let Some(out_path) = &opts.output else {
+            return Err(MiresError::Cli(
+                "`cargo mires bindgen --check` requires `-o <PATH>` to compare against".to_owned(),
+            ));
+        };
+        let existing = fs::read_to_string(out_path).map_err(|e| {
+            MiresError::Cli(format!(
+                "bindgen --check failed: `{}` is missing or unreadable ({e}); re-run without `--check` to generate it",
+                out_path.display()
+            ))
+        })?;
+        if normalize_lf(&existing) != normalize_lf(&output.code) {
+            return Err(MiresError::Cli(format!(
+                "bindgen --check failed: `{}` is out of date; re-run `cargo mires bindgen` without `--check` to update it",
+                out_path.display()
+            )));
+        }
+        eprintln!("bindgen --check: `{}` is up to date", out_path.display());
+        return Ok(());
+    }
+
     if let Some(out_path) = &opts.output {
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -87,4 +140,72 @@ pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn normalize_lf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cargo-mires-bindgen-{name}-{unique}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn bindgen_strict_and_check_verify_output_and_catch_drift() {
+        let dir = temp_dir("strict-check");
+        let dts = dir.join("demo.d.ts");
+        let out_rs = dir.join("demo.rs");
+        fs::write(
+            &dts,
+            "export declare function greet(name: string): string;\n",
+        )
+        .expect("write dts");
+
+        let opts = BindgenCliOptions {
+            input: dts.to_string_lossy().into_owned(),
+            output: Some(out_rs.clone()),
+            target: BindgenTarget::Module("demo".to_owned()),
+            strict: true,
+            ..BindgenCliOptions::default()
+        };
+        run_bindgen(&opts).expect("strict bindgen succeeds on clean dts");
+
+        // --check passes when file matches.
+        let check_opts = BindgenCliOptions {
+            check: true,
+            ..opts.clone()
+        };
+        run_bindgen(&check_opts).expect("check passes on fresh file");
+
+        // --check fails on drift.
+        fs::write(&out_rs, "// stale\n").expect("corrupt output");
+        let err = run_bindgen(&check_opts)
+            .expect_err("check fails on drift")
+            .to_string();
+        assert!(err.contains("out of date"), "{err}");
+
+        // --strict fails when --include matches nothing.
+        let strict_miss = BindgenCliOptions {
+            include: vec!["DoesNotExist".to_owned()],
+            check: false,
+            ..opts
+        };
+        let err = run_bindgen(&strict_miss)
+            .expect_err("strict fails on missing include")
+            .to_string();
+        assert!(err.contains("--strict failed"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

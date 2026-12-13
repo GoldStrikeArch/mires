@@ -9,7 +9,6 @@ use crate::cli::{ScaffoldCliOptions, ScaffoldMode, ScaffoldTemplate};
 use crate::error::{io_err, MiresError, Result};
 
 const DEFAULT_MIRES_CRATE_VERSION: &str = "0.1";
-const DEFAULT_VITE_PLUGIN_VERSION: &str = "^0.1.0";
 const DEFAULT_UNPLUGIN_MIRES_VERSION: &str = "^0.1.0";
 
 const RUST_KEYWORDS: &[&str] = &[
@@ -29,43 +28,68 @@ pub struct ScaffoldReport {
     pub skipped: Vec<PathBuf>,
 }
 
-struct DependencySpecs {
-    mires: String,
-    mires_react: String,
-    mires_web: String,
-    mires_build: String,
-    vite_plugin_mires: String,
-    unplugin_mires: String,
+pub(crate) struct DependencySpecs {
+    pub(crate) mires: String,
+    pub(crate) mires_react: String,
+    pub(crate) mires_web: String,
+    pub(crate) mires_build: String,
+    pub(crate) unplugin_mires: String,
+    pub(crate) mires_root_posix: Option<String>,
+    pub(crate) cargo_mires_bin_posix: Option<String>,
 }
 
 impl DependencySpecs {
-    fn resolve(mires_path: Option<&Path>) -> Result<Self> {
+    pub(crate) fn resolve(mires_path: Option<&Path>) -> Result<Self> {
         let Some(raw_root) = mires_path else {
             return Ok(Self {
                 mires: format!("\"{DEFAULT_MIRES_CRATE_VERSION}\""),
                 mires_react: format!("\"{DEFAULT_MIRES_CRATE_VERSION}\""),
                 mires_web: format!("\"{DEFAULT_MIRES_CRATE_VERSION}\""),
                 mires_build: format!("\"{DEFAULT_MIRES_CRATE_VERSION}\""),
-                vite_plugin_mires: DEFAULT_VITE_PLUGIN_VERSION.to_owned(),
                 unplugin_mires: DEFAULT_UNPLUGIN_MIRES_VERSION.to_owned(),
+                mires_root_posix: None,
+                cargo_mires_bin_posix: None,
             });
         };
 
         let abs_root = resolve_mires_root_path(raw_root)?;
+        let mires_root_posix = Some(path_to_posix_string(&abs_root));
+        let bin_name = if cfg!(windows) {
+            "cargo-mires.exe"
+        } else {
+            "cargo-mires"
+        };
+        let candidate_bin = abs_root.join("target").join("release").join(bin_name);
+        let cargo_mires_bin_posix = candidate_bin
+            .is_file()
+            .then(|| path_to_posix_string(&candidate_bin));
+
         Ok(Self {
             mires: toml_path_dep(&abs_root.join("mires")),
             mires_react: toml_path_dep(&abs_root.join("ecosystem").join("mires-react")),
             mires_web: toml_path_dep(&abs_root.join("ecosystem").join("mires-web")),
             mires_build: toml_path_dep(&abs_root.join("mires-build")),
-            vite_plugin_mires: format!(
-                "file:{}",
-                path_to_posix_string(&abs_root.join("packages").join("vite-plugin-mires"))
-            ),
             unplugin_mires: format!(
                 "file:{}",
                 path_to_posix_string(&abs_root.join("packages").join("unplugin-mires"))
             ),
+            mires_root_posix,
+            cargo_mires_bin_posix,
         })
+    }
+
+    pub(crate) fn js_plugin_extra_options(&self, indent: &str) -> String {
+        let mut out = String::new();
+        if let Some(root) = &self.mires_root_posix {
+            out.push_str(&format!("\n{indent}miresRoot: {},", json_escape_str(root)));
+        }
+        if let Some(bin) = &self.cargo_mires_bin_posix {
+            out.push_str(&format!(
+                "\n{indent}cargoMiresBin: {},",
+                json_escape_str(bin)
+            ));
+        }
+        out
     }
 }
 
@@ -192,6 +216,13 @@ pub fn run(opts: &ScaffoldCliOptions) -> Result<()> {
     }
     for rel in &report.skipped {
         println!("  skip   {} (already exists)", rel.display());
+    }
+    if opts.mode == ScaffoldMode::Init
+        && report.skipped.iter().any(|p| p == Path::new("Cargo.toml"))
+    {
+        eprintln!(
+            "warning: existing `Cargo.toml` was skipped; use `cargo mires add` to integrate Mires into an existing crate"
+        );
     }
 
     println!();
@@ -431,10 +462,18 @@ name = "{pkg}"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 mires = {mires}
 mires-react = {mires_react}
 mires-web = {mires_web}
+
+[package.metadata.mires]
+format = "esm"
+dts = true
+source-map = true
 "#,
             mires = deps.mires,
             mires_react = deps.mires_react,
@@ -491,7 +530,7 @@ pub fn GreetingCard(
     }
 }
 
-#[js_export(name = "renderGreetingHtml")]
+#[js_export(name = "renderGreetingHtml", chunk = "ssr")]
 pub fn render_greeting_html(title: &str) -> String {
     render_to_string(rsx! {
         <GreetingCard
@@ -520,7 +559,7 @@ mod tests {
     );
 
     let pkg_json_name = json_escape_str(pkg);
-    let vite_plugin_json = json_escape_str(&deps.vite_plugin_mires);
+    let unplugin_json = json_escape_str(&deps.unplugin_mires);
     files.insert(
         rel_path(&["package.json"]),
         format!(
@@ -532,7 +571,7 @@ mod tests {
   "scripts": {{
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "cargo mires types && tsc --noEmit",
     "preview": "vite preview"
   }},
   "dependencies": {{
@@ -544,8 +583,8 @@ mod tests {
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
     "typescript": "^5.6.0",
-    "vite": "^6.0.0",
-    "vite-plugin-mires": {vite_plugin_json}
+    "unplugin-mires": {unplugin_json},
+    "vite": "^6.0.0"
   }}
 }}
 "#
@@ -570,23 +609,25 @@ mod tests {
         .to_owned(),
     );
 
+    let vite_extra = deps.js_plugin_extra_options("      ");
     files.insert(
         rel_path(&["vite.config.ts"]),
-        r#"import { defineConfig } from "vite";
+        format!(
+            r#"import {{ defineConfig }} from "vite";
 import react from "@vitejs/plugin-react";
-import miresPlugin from "vite-plugin-mires";
+import {{ miresVitePlugin }} from "unplugin-mires/vite";
 
-export default defineConfig({
+export default defineConfig({{
   plugins: [
     react(),
-    miresPlugin({
+    miresVitePlugin({{
       crateDir: ".",
-      reactRefresh: "auto",
-    }),
+      reactRefresh: "auto",{vite_extra}
+    }}),
   ],
-});
+}});
 "#
-        .to_owned(),
+        ),
     );
 
     files.insert(
@@ -1097,7 +1138,7 @@ mod tests {
     "dev": "next dev --webpack",
     "build": "next build --webpack",
     "start": "next start",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "cargo mires types && tsc --noEmit"
   }},
   "dependencies": {{
     "next": "^15.0.0",
@@ -1116,22 +1157,24 @@ mod tests {
         ),
     );
 
+    let next_extra = deps.js_plugin_extra_options("    ");
     files.insert(
         rel_path(&["next.config.mjs"]),
-        r#"import { withMires } from "unplugin-mires/next";
+        format!(
+            r#"import {{ withMires }} from "unplugin-mires/next";
 
 // For Next.js Turbopack builds, you can also import `getMiresTurbopackAliases`
 // from "unplugin-mires/next" and pass it to `turbopack.resolveAlias`.
 export default withMires(
-  {
+  {{
     reactStrictMode: true,
-  },
-  {
-    crateDir: ".",
-  }
+  }},
+  {{
+    crateDir: ".",{next_extra}
+  }}
 );
 "#
-        .to_owned(),
+        ),
     );
 
     files.insert(
@@ -1153,7 +1196,7 @@ export default withMires(
     "incremental": true,
     "plugins": [{ "name": "next" }]
   },
-  "include": ["next-env.d.ts", "mires-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "include": ["next-env.d.ts", "mires-env.d.ts", "src/mires-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
   "exclude": ["node_modules"]
 }
 "#
@@ -1309,7 +1352,7 @@ mod tests {
     "build": "node build.mjs",
     "watch": "node build.mjs --watch",
     "start": "node dist/bundle.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "cargo mires types && tsc --noEmit"
   }},
   "devDependencies": {{
     "esbuild": "^0.25.0",
@@ -1321,14 +1364,16 @@ mod tests {
         ),
     );
 
+    let esbuild_extra = deps.js_plugin_extra_options("      ");
     files.insert(
         rel_path(&["build.mjs"]),
-        r#"import * as esbuild from "esbuild";
-import { miresEsbuildPlugin } from "unplugin-mires/esbuild";
+        format!(
+            r#"import * as esbuild from "esbuild";
+import {{ miresEsbuildPlugin }} from "unplugin-mires/esbuild";
 
 const watch = process.argv.includes("--watch");
 
-const config = {
+const config = {{
   entryPoints: ["src/index.ts"],
   bundle: true,
   format: "esm",
@@ -1336,22 +1381,22 @@ const config = {
   sourcemap: true,
   outfile: "dist/bundle.mjs",
   plugins: [
-    miresEsbuildPlugin({
+    miresEsbuildPlugin({{
       crateDir: ".",
-      profile: watch ? "dev" : "release-speed",
-    }),
+      profile: watch ? "dev" : "release-speed",{esbuild_extra}
+    }}),
   ],
-};
+}};
 
-if (watch) {
+if (watch) {{
   const ctx = await esbuild.context(config);
   await ctx.watch();
   console.log("Watching Rust and TypeScript sources...");
-} else {
+}} else {{
   await esbuild.build(config);
-}
+}}
 "#
-        .to_owned(),
+        ),
     );
 
     files.insert(
@@ -1528,15 +1573,20 @@ mod tests {
                 let pkg_json: serde_json::Value =
                     serde_json::from_str(&fs::read_to_string(dest.join("package.json")).unwrap())
                         .expect("package.json must be valid JSON");
-                let vite_dep = pkg_json["devDependencies"]["vite-plugin-mires"]
+                let unplugin_dep = pkg_json["devDependencies"]["unplugin-mires"]
                     .as_str()
                     .unwrap();
-                assert!(vite_dep.starts_with("file:"));
-                assert!(vite_dep.ends_with("/packages/vite-plugin-mires"));
+                assert!(unplugin_dep.starts_with("file:"));
+                assert!(unplugin_dep.ends_with("/packages/unplugin-mires"));
+                let vite_cfg = fs::read_to_string(dest.join("vite.config.ts")).unwrap();
+                assert!(vite_cfg.contains("unplugin-mires/vite"));
+                assert!(vite_cfg.contains("miresRoot:"));
+                let lib_rs = fs::read_to_string(dest.join("src").join("lib.rs")).unwrap();
+                assert!(lib_rs.contains("chunk = \"ssr\""));
                 let vite_env = fs::read_to_string(dest.join("src").join("vite-env.d.ts")).unwrap();
                 assert!(
                     !vite_env.contains("declare module \"virtual:mires\""),
-                    "vite-plugin-mires auto-generates virtual:mires shim"
+                    "unplugin-mires/vite auto-generates virtual:mires shim"
                 );
             }
 

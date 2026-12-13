@@ -801,13 +801,17 @@ pub enum ExportSchemaWire {
     /// No schema overrides (`""` on the wire).
     #[default]
     Empty,
-    /// Struct field overrides.
+    /// Struct type rename and field overrides.
     Struct {
+        /// Optional custom TypeScript/JS type name (`#[js_export(name = "..")]`).
+        js_name: Option<String>,
         /// Per-field JavaScript property renames and behavioral flags.
         fields: Vec<ExportFieldWire>,
     },
-    /// Enum discriminant tag, variant renames, and variant-scoped field overrides.
+    /// Enum type rename, discriminant tag, variant renames, and variant-scoped field overrides.
     Enum {
+        /// Optional custom TypeScript/JS type name (`#[js_export(name = "..")]`).
+        js_name: Option<String>,
         /// Optional custom enum discriminant property name (`#[js(tag = "..")]` / `#[js_export(tag = "..")]`).
         tag: Option<String>,
         /// Per-variant JavaScript tag name overrides.
@@ -821,14 +825,20 @@ impl ExportSchemaWire {
     /// Builds a normalized struct schema (`Empty` when `fields` has no effective entries).
     #[must_use]
     pub fn for_struct(fields: Vec<ExportFieldWire>) -> Self {
+        Self::for_struct_named(None, fields)
+    }
+
+    /// Builds a normalized struct schema with an optional custom JS/TS type name.
+    #[must_use]
+    pub fn for_struct_named(js_name: Option<String>, fields: Vec<ExportFieldWire>) -> Self {
         let fields: Vec<ExportFieldWire> = fields
             .into_iter()
             .filter(|f| f.js_name.is_some() || !f.flags.is_empty())
             .collect();
-        if fields.is_empty() {
+        if js_name.is_none() && fields.is_empty() {
             Self::Empty
         } else {
-            Self::Struct { fields }
+            Self::Struct { js_name, fields }
         }
     }
 
@@ -839,14 +849,26 @@ impl ExportSchemaWire {
         variants: Vec<ExportVariantWire>,
         fields: Vec<ExportVariantFieldWire>,
     ) -> Self {
+        Self::for_enum_named(None, tag, variants, fields)
+    }
+
+    /// Builds a normalized enum schema with an optional custom JS/TS type name.
+    #[must_use]
+    pub fn for_enum_named(
+        js_name: Option<String>,
+        tag: Option<String>,
+        variants: Vec<ExportVariantWire>,
+        fields: Vec<ExportVariantFieldWire>,
+    ) -> Self {
         let fields: Vec<ExportVariantFieldWire> = fields
             .into_iter()
             .filter(|f| f.field.js_name.is_some() || !f.field.flags.is_empty())
             .collect();
-        if tag.is_none() && variants.is_empty() && fields.is_empty() {
+        if js_name.is_none() && tag.is_none() && variants.is_empty() && fields.is_empty() {
             Self::Empty
         } else {
             Self::Enum {
+                js_name,
                 tag,
                 variants,
                 fields,
@@ -854,17 +876,27 @@ impl ExportSchemaWire {
         }
     }
 
-    /// Whether this schema has no tag, variant renames, or field overrides.
+    /// Whether this schema has no type rename, tag, variant renames, or field overrides.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Empty => true,
-            Self::Struct { fields } => fields.is_empty(),
+            Self::Struct { js_name, fields } => js_name.is_none() && fields.is_empty(),
             Self::Enum {
+                js_name,
                 tag,
                 variants,
                 fields,
-            } => tag.is_none() && variants.is_empty() && fields.is_empty(),
+            } => js_name.is_none() && tag.is_none() && variants.is_empty() && fields.is_empty(),
+        }
+    }
+
+    /// Returns the custom TypeScript/JS type name (`#[js_export(name = "..")]`), if present.
+    #[must_use]
+    pub fn js_name(&self) -> Option<&str> {
+        match self {
+            Self::Struct { js_name, .. } | Self::Enum { js_name, .. } => js_name.as_deref(),
+            Self::Empty => None,
         }
     }
 
@@ -893,7 +925,9 @@ impl ExportSchemaWire {
     #[must_use]
     pub fn field(&self, variant: Option<&str>, rust_field: &str) -> Option<&ExportFieldWire> {
         match (self, variant) {
-            (Self::Struct { fields }, None) => fields.iter().find(|f| f.rust_field == rust_field),
+            (Self::Struct { fields, .. }, None) => {
+                fields.iter().find(|f| f.rust_field == rust_field)
+            }
             (Self::Enum { fields, .. }, Some(var)) => fields
                 .iter()
                 .find(|f| f.variant == var && f.field.rust_field == rust_field)
@@ -1001,17 +1035,29 @@ pub fn encode_export_schema(schema: &ExportSchemaWire) -> String {
     let mut out = String::new();
     match schema {
         ExportSchemaWire::Empty => {}
-        ExportSchemaWire::Struct { fields } => {
+        ExportSchemaWire::Struct { js_name, fields } => {
+            if let Some(name) = js_name {
+                out.push_str("ns\t");
+                escape_schema_token(name, &mut out);
+            }
             for f in fields {
                 write_field_line(&mut out, None, f);
             }
         }
         ExportSchemaWire::Enum {
+            js_name,
             tag,
             variants,
             fields,
         } => {
+            if let Some(name) = js_name {
+                out.push_str("ne\t");
+                escape_schema_token(name, &mut out);
+            }
             if let Some(tag) = tag {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
                 out.push_str("t\t");
                 escape_schema_token(tag, &mut out);
             }
@@ -1090,11 +1136,50 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
         }
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
+            ["ns", raw_name] => {
+                let name_val = unescape_schema_token(raw_name)?;
+                match &mut schema {
+                    ExportSchemaWire::Empty => {
+                        schema = ExportSchemaWire::Struct {
+                            js_name: Some(name_val),
+                            fields: Vec::new(),
+                        };
+                    }
+                    ExportSchemaWire::Struct { js_name, .. } => {
+                        if js_name.is_some() {
+                            return None;
+                        }
+                        *js_name = Some(name_val);
+                    }
+                    ExportSchemaWire::Enum { .. } => return None,
+                }
+            }
+            ["ne", raw_name] => {
+                let name_val = unescape_schema_token(raw_name)?;
+                match &mut schema {
+                    ExportSchemaWire::Empty => {
+                        schema = ExportSchemaWire::Enum {
+                            js_name: Some(name_val),
+                            tag: None,
+                            variants: Vec::new(),
+                            fields: Vec::new(),
+                        };
+                    }
+                    ExportSchemaWire::Enum { js_name, .. } => {
+                        if js_name.is_some() {
+                            return None;
+                        }
+                        *js_name = Some(name_val);
+                    }
+                    ExportSchemaWire::Struct { .. } => return None,
+                }
+            }
             ["t", raw_tag] => {
                 let tag_val = unescape_schema_token(raw_tag)?;
                 match &mut schema {
                     ExportSchemaWire::Empty => {
                         schema = ExportSchemaWire::Enum {
+                            js_name: None,
                             tag: Some(tag_val),
                             variants: Vec::new(),
                             fields: Vec::new(),
@@ -1117,6 +1202,7 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                 match &mut schema {
                     ExportSchemaWire::Empty => {
                         schema = ExportSchemaWire::Enum {
+                            js_name: None,
                             tag: None,
                             variants: vec![entry],
                             fields: Vec::new(),
@@ -1143,10 +1229,11 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                     match &mut schema {
                         ExportSchemaWire::Empty => {
                             schema = ExportSchemaWire::Struct {
+                                js_name: None,
                                 fields: vec![field],
                             };
                         }
-                        ExportSchemaWire::Struct { fields } => fields.push(field),
+                        ExportSchemaWire::Struct { fields, .. } => fields.push(field),
                         ExportSchemaWire::Enum { .. } => return None,
                     }
                 } else {
@@ -1155,6 +1242,7 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                     match &mut schema {
                         ExportSchemaWire::Empty => {
                             schema = ExportSchemaWire::Enum {
+                                js_name: None,
                                 tag: None,
                                 variants: Vec::new(),
                                 fields: vec![vfield],

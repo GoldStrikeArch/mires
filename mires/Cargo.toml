@@ -8,10 +8,9 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "compiler", "mires", "esm", "web"]
 categories = ["web-programming", "compilers", "no-std"]
-publish = false
 
 [dependencies]
-mires-macro = { path = "../mires-macro" }
+mires-macro = { version = "0.1.0", path = "../mires-macro" }
 
 [lints]
 workspace = true

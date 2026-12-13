@@ -272,7 +272,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     let _ = writeln!(
         out,
@@ -281,7 +281,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
     );
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     let _ = writeln!(
         out,
@@ -290,7 +290,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
     );
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     let _ = writeln!(
         out,
@@ -300,7 +300,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     if let Some(map_path) = &artifacts.source_map {
         let map_inc = include_path_for(module_dir, map_path);
@@ -314,7 +314,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
     }
 
     out.push_str(
-        "\n#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]\n\
+        "\n#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]\n\
          #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n\
          pub struct ChunkAsset {\n\
              pub name: &'static str,\n\
@@ -329,7 +329,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     out.push_str("pub const CHUNKS: &[ChunkAsset] = &[\n");
     for chunk in &artifacts.chunks {
@@ -395,7 +395,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     out.push_str("pub const FILES: &[(&str, &[u8])] = &[\n");
     for (rel, inc) in &files {
@@ -410,7 +410,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     out.push_str("pub const EXTERNAL_IMPORTS: &[&str] = &[\n");
     for specifier in &artifacts.external_imports {
@@ -420,7 +420,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+        "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     if let Some(manifest_path) = &artifacts.manifest_path {
         if manifest_path.is_file() {

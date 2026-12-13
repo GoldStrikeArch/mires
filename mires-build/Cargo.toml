@@ -2,7 +2,6 @@
 name = "mires-build"
 version = "0.1.0"
 edition = "2021"
-publish = false
 description = "Cargo build.rs helper for embedding Mires-compiled Rust-to-JavaScript crates"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GoldStrikeArch/mires"
@@ -13,7 +12,7 @@ categories = ["development-tools::build-utils", "web-programming"]
 [dependencies]
 # The `Display` impls for `BuildError`.
 thiserror = "2.0.19"
-mires-config = { path = "../mires-config", features = ["serde"] }
+mires-config = { version = "0.1.0", path = "../mires-config", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

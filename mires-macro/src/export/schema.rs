@@ -375,7 +375,7 @@ pub(super) fn expand_export_struct(
             "`rename_all` on a `struct` requires named fields",
         ));
     }
-    let schema = ExportSchemaWire::for_struct(fields);
+    let schema = ExportSchemaWire::for_struct_named(spec.name, fields);
     let schema_consts =
         emit_export_schema_const(&item_struct.ident, &item_struct.generics, &schema);
     let default_asserts = emit_default_asserts(&item_struct.generics, &default_check_tys);
@@ -474,7 +474,7 @@ pub(super) fn expand_export_enum(
             "`rename_all` on an `enum` requires at least one struct variant with named fields",
         ));
     }
-    let schema = ExportSchemaWire::for_enum(tag, variants, fields);
+    let schema = ExportSchemaWire::for_enum_named(spec.name, tag, variants, fields);
     let schema_consts = emit_export_schema_const(&item_enum.ident, &item_enum.generics, &schema);
     let default_asserts = emit_default_asserts(&item_enum.generics, &default_check_tys);
     Ok(quote! {

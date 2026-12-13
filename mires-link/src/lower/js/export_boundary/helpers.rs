@@ -176,6 +176,7 @@ impl FinalizedMarshalPool {
 
     /// Builds a thin external JavaScript wrapper declaration `function <export_name>(...)`
     /// emitting any shared/cyclic marshaling helpers into this finalized pool.
+    #[cfg(test)]
     pub fn build_export_wrapper(
         &mut self,
         cx: &BoundaryCx<'_>,
@@ -184,7 +185,30 @@ impl FinalizedMarshalPool {
         sig: &Signature,
         loc_arg: Option<(String, Expr)>,
     ) -> Option<Stmt> {
-        super::build_export_wrapper_in_pool(cx, export_name, inner_name, sig, loc_arg, self)
+        self.build_export_wrapper_named(cx, export_name, inner_name, sig, None, loc_arg)
+    }
+
+    /// Builds a thin external JavaScript wrapper declaration `function <export_name>(...)`,
+    /// attaching real Rust parameter names to dev-mode boundary `TypeError` messages
+    /// (`"<fn>(<param>): ..."`).
+    pub fn build_export_wrapper_named(
+        &mut self,
+        cx: &BoundaryCx<'_>,
+        export_name: &str,
+        inner_name: &str,
+        sig: &Signature,
+        param_names: Option<&[String]>,
+        loc_arg: Option<(String, Expr)>,
+    ) -> Option<Stmt> {
+        super::build_export_wrapper_in_pool(
+            cx,
+            export_name,
+            inner_name,
+            sig,
+            param_names,
+            loc_arg,
+            self,
+        )
     }
 
     fn should_hoist(

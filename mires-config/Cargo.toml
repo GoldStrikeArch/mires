@@ -8,7 +8,6 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "config", "mires", "compiler"]
 categories = ["compilers", "development-tools"]
-publish = false
 
 [features]
 default = []

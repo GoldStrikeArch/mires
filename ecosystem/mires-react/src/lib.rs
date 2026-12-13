@@ -30,18 +30,19 @@ pub use mires_react_macro::{component, extern_components, rsx};
 pub use dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
 pub use element::{
     create_element, create_element_keyed, create_element_raw, create_element_raw_keyed, Component,
-    Element, IntoKey, IntoPropValue, IntoReactNode, ReactNode,
+    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode,
 };
 pub use events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
     SyntheticEvent,
 };
 pub use hooks::{
-    create_context, use_callback, use_context, use_context_value, use_deferred_value, use_dom_ref,
-    use_effect, use_effect_with_cleanup, use_id, use_js, use_layout_effect,
-    use_layout_effect_with_cleanup, use_memo, use_promise, use_reducer, use_ref, use_state,
-    use_sync_external_store, use_transition, use_typed_dom_ref, Context, Deferrable, DepValue,
-    Dispatch, EveryRender, IntoDeps, Memo, NodeRef, Ref, State, StateSetter, TransitionStarter,
+    create_context, create_js_context, try_use_js_context, use_callback, use_context,
+    use_context_value, use_deferred_value, use_dom_ref, use_effect, use_effect_with_cleanup,
+    use_id, use_js, use_js_context, use_layout_effect, use_layout_effect_with_cleanup, use_memo,
+    use_promise, use_reducer, use_ref, use_state, use_sync_external_store, use_transition,
+    use_typed_dom_ref, Context, Deferrable, DepValue, Dispatch, EveryRender, IntoDeps, JsContext,
+    Memo, NodeRef, Ref, State, StateSetter, TransitionStarter,
 };
 pub use primitives::{suspense, ErrorBoundary, IntoErrorFallback, Suspense};
 pub use server::{render_to_static_markup, render_to_string, SsrHtml};
@@ -107,8 +108,13 @@ mod tests {
         assert_eq!(FormEvent::__MIRES_TS_TYPE, "React.FormEvent");
         assert_eq!(KeyboardEvent::__MIRES_TS_TYPE, "React.KeyboardEvent");
         assert_eq!(FocusEvent::__MIRES_TS_TYPE, "React.FocusEvent");
-        assert_eq!(NodeRef::<JsValue>::__MIRES_TS_TYPE, "React.RefObject<any>");
+        assert_eq!(
+            NodeRef::<JsValue>::__MIRES_TS_TYPE,
+            "React.RefObject<T | null>"
+        );
         assert_eq!(Context::<i32>::__MIRES_TS_TYPE, "React.Context<any>");
+        assert_eq!(JsContext::<String>::__MIRES_TS_TYPE, "React.Context<T>");
+        assert_eq!(NumOrStr::__MIRES_TS_TYPE, "number | string");
         assert_eq!(Style::__MIRES_TS_TYPE, "React.CSSProperties");
         assert_eq!(Style::__MIRES_TS_IMPORT, "* as React from \"react\"");
         assert_eq!(Root::__MIRES_TS_TYPE, "ReactDOM.Root");
@@ -947,5 +953,74 @@ mod tests {
         let _keep_card_wrapper: fn(ExportedCardProps) -> Element = __mires_export_ExportedCard;
         let _keep_check: fn(JsValue, JsObject, mires::TypedPromise<String>) -> Element =
             check_external_and_boundaries;
+    }
+
+    #[test]
+    fn ergonomics_prop_attrs_spread_js_context_num_coercion_and_ssr_typecheck() {
+        #[component(export)]
+        pub fn ErgonomicCard(
+            /// Primary heading shown at the top of the card.
+            #[prop(into)]
+            title: String,
+            /// Initial counter value.
+            #[prop(default = 10_i32)]
+            count: i32,
+            /// Optional subheading.
+            #[prop(into)]
+            subtitle: Option<String>,
+        ) -> Element {
+            let (n, _set_n) = use_state(move || count);
+            rsx! {
+                <article>
+                    <input read_only />
+                    <span>"Title: " {title}</span>
+                    <span>"Count: " {n.get()}</span>
+                    {subtitle.map(|s| rsx! { <p>{s}</p> })}
+                </article>
+            }
+        }
+
+        crate::extern_components! {
+            module = "lucide-react";
+
+            pub fn CheckIcon(
+                size: Option<NumOrStr>,
+                stroke_width: Option<f64>,
+                r#ref: Option<NodeRef<Element>>,
+            );
+        }
+
+        fn check_ergonomic_surface(
+            raw_ctx: JsValue,
+            title_slice: &str,
+            dom_ref: NodeRef<Element>,
+        ) -> Element {
+            let js_ctx: JsContext<String> = create_js_context(String::from("dark"));
+            let foreign_ctx: JsContext<String> = JsContext::from_raw(raw_ctx);
+            let theme: String = use_js_context(&js_ctx);
+            let _checked: Result<String, mires::JsDecodeError> = try_use_js_context(&foreign_ctx);
+
+            let base_props = ErgonomicCardProps {
+                title: String::from("Base"),
+                count: None,
+                subtitle: None,
+            };
+
+            js_ctx.provider(
+                theme,
+                rsx! {
+                    <>
+                        <ErgonomicCard title={title_slice} subtitle={title_slice} />
+                        <ErgonomicCard title={title_slice} subtitle={None} count={5} />
+                        <ErgonomicCard {...base_props} count={42} title="Override" />
+                        <CheckIcon size={16} stroke_width={2} r#ref={dom_ref} />
+                        <CheckIcon size="1.5rem" stroke_width={1.5} />
+                        <CheckIcon size={None} stroke_width={None} />
+                    </>
+                },
+            )
+        }
+
+        let _keep: fn(JsValue, &str, NodeRef<Element>) -> Element = check_ergonomic_surface;
     }
 }
