@@ -1741,7 +1741,7 @@ fn bigint_and_float_and_casts_spell_as_v1() {
     );
     assert_eq!(
         js128,
-        "function g128(a, n, f) {\n  return BigInt.asIntN(128, -BigInt.asIntN(128, BigInt.asIntN(128, BigInt.asIntN(128, a << (BigInt(n) & 127n)) + BigInt.asIntN(128, BigInt(n))) - __rt.f2i_big(Math.fround(f * f), 128, true)));\n}\n"
+        "function g128(a, n, f) {\n  return BigInt.asIntN(128, -BigInt.asIntN(128, BigInt.asIntN(128, BigInt.asIntN(128, a << (BigInt(n) & 127n)) + BigInt(n | 0)) - __rt.f2i_big(Math.fround(f * f), 128, true)));\n}\n"
     );
 }
 

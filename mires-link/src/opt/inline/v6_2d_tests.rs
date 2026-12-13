@@ -727,7 +727,7 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
         "shrinking hot-loop leaf in (SPEED_HOT_LOOP_CALLER_CAP..=SIZE_CALLER_CAP] must not get a tighter limit than cold sites"
     );
 
-    // 5. Megafunctions beyond `SIZE_CALLER_CAP` remain blocked even for shrinking sites.
+    // 5. Megafunctions beyond `SIZE_CALLER_CAP` remain blocked for non-trivial shrinking sites.
     input.in_loop = false;
     input.callee_func = &wrapper;
     input.bytes = SIZE_CALLER_CAP + 4_000;
@@ -737,5 +737,31 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
         speed_cost.evaluate_site(&input).err(),
         Some(InlineDecline::CostRejected),
         "megafunctions above SIZE_CALLER_CAP must stay capped"
+    );
+
+    // 6. SizeFirst allows strictly-shrinking trivial pure leaves even in callers above
+    // `SIZE_CALLER_CAP` (e.g. `#[track_caller]` `f64::add` helpers in large kernels), while still
+    // rejecting growing sites and non-trivial callees past `SIZE_CALLER_CAP`.
+    let size_cost = CostModel::new(CostPolicy::SizeFirst, 100_000);
+    input.limit = size_cost.caller_limit(input.bytes);
+    input.callee_func = &leaf_helper;
+    input.trivial_leaf = true;
+    input.after = input.bytes - 50;
+    assert!(
+        size_cost.evaluate_site(&input).is_ok(),
+        "SizeFirst must accept strictly-shrinking trivial leaf past SIZE_CALLER_CAP"
+    );
+    input.after = input.bytes + 10;
+    assert_eq!(
+        size_cost.evaluate_site(&input).err(),
+        Some(InlineDecline::CostRejected),
+        "SizeFirst must still reject growing trivial leaf past SIZE_CALLER_CAP"
+    );
+    input.after = input.bytes - 50;
+    input.trivial_leaf = false;
+    assert_eq!(
+        size_cost.evaluate_site(&input).err(),
+        Some(InlineDecline::CostRejected),
+        "SizeFirst must still reject non-trivial shrinking helper past SIZE_CALLER_CAP"
     );
 }

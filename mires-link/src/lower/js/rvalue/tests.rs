@@ -1479,12 +1479,18 @@ fn bigint_lossless_widening_cast_elides_mask_but_keeps_signed_to_unsigned_and_na
     let t_i64 = TypeId(2);
     let t_u128 = TypeId(3);
     let t_i128 = TypeId(4);
+    let t_u8 = TypeId(5);
+    let t_u32 = TypeId(6);
+    let t_i32 = TypeId(7);
     let mut table = TypeTable::new();
     for (id, signed, width, size) in [
         (1, false, IntWidth::W64, 8),
         (2, true, IntWidth::W64, 8),
         (3, false, IntWidth::W128, 16),
         (4, true, IntWidth::W128, 16),
+        (5, false, IntWidth::W8, 1),
+        (6, false, IntWidth::W32, 4),
+        (7, true, IntWidth::W32, 4),
     ] {
         let mut d = scalar_desc(id, TypeKind::Integer { signed, width }, size, None);
         d.js.int = Some(IntFacts { signed, width });
@@ -1537,6 +1543,16 @@ fn bigint_lossless_widening_cast_elides_mask_but_keeps_signed_to_unsigned_and_na
     assert_eq!(cast(&mut cx, t_i128, t_i64), "BigInt.asIntN(64, a)");
     assert_eq!(cast(&mut cx, t_u64, t_i64), "BigInt.asIntN(64, a)");
     assert_eq!(cast(&mut cx, t_i64, t_u64), "BigInt.asUintN(64, a)");
+    // Lossless Number -> BigInt widenings drop redundant BigInt.asUintN/asIntN wrappers while
+    // keeping signed-to-unsigned wrap semantics exact.
+    assert_eq!(cast(&mut cx, t_u8, t_u128), "BigInt(a >>> 0)");
+    assert_eq!(cast(&mut cx, t_u32, t_u128), "BigInt(a >>> 0)");
+    assert_eq!(cast(&mut cx, t_u32, t_i64), "BigInt(a >>> 0)");
+    assert_eq!(cast(&mut cx, t_i32, t_i128), "BigInt(a | 0)");
+    assert_eq!(
+        cast(&mut cx, t_i32, t_u128),
+        "BigInt.asUintN(128, BigInt(a))"
+    );
 }
 
 #[test]

@@ -5503,3 +5503,347 @@ fn compact_const_tables_promotes_small_release_speed_u8_slice_consts_to_typed_ar
         "shadowed Uint8Array binding must block typed-array promotion: {shadowed_ok_js}"
     );
 }
+
+#[test]
+fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics() {
+    use crate::item::LinkJir;
+    use crate::jir::summary::ItemSummary;
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+    };
+    use std::sync::Arc;
+
+    let mut interns = Interns::new();
+    let u64_ty = TypeId(1);
+    let u128_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let hasher_ty = TypeId(4);
+    let other_ty = TypeId(5);
+    let plain_int_js = |id: TypeId, width: IntWidth| JsFacts {
+        int: Some(IntFacts {
+            signed: false,
+            width,
+        }),
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let plain_adt_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    interns.intern_type(TypeDescriptor {
+        id: u64_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: plain_int_js(u64_ty, IntWidth::W64),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: u128_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W128,
+        },
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(16).unwrap()),
+        js: plain_int_js(u128_ty, IntWidth::W128),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_int_js(u32_ty, IntWidth::W32),
+    });
+    let f_acc = interns.intern_str("acc_u64");
+    let f_sponge = interns.intern_str("sponge_u128");
+    let f_conflict = interns.intern_str("conflict_prop");
+    let s_hasher = interns.intern_str("Hasher");
+    let s_other = interns.intern_str("Other");
+    interns.intern_type(TypeDescriptor {
+        id: hasher_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_hasher,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_acc),
+                        ty: u64_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_sponge),
+                        ty: u128_ty,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_conflict),
+                        ty: u64_ty,
+                        offset: 24,
+                    },
+                ],
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(16).unwrap()),
+        js: plain_adt_js(hasher_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: other_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_other,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(f_conflict),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_adt_js(other_ty),
+    });
+    let shared_interns = Arc::new(interns);
+
+    let unpack = |var: &str, shift: u32| {
+        let arg = if shift == 0 {
+            jsast::id(var)
+        } else {
+            jsast::binary(BinOp::Shr, jsast::id(var), Expr::BigInt(shift.to_string()))
+        };
+        jsast::call(
+            jsast::id("Number"),
+            vec![jsast::call(
+                jsast::member(jsast::id("BigInt"), "asIntN"),
+                vec![Expr::Num(32.0), arg],
+            )],
+        )
+    };
+    let pack4 = |l0: Expr, l1: Expr, l2: Expr, l3: Expr| {
+        let sh = |e: Expr, bits: &str| {
+            jsast::binary(
+                BinOp::Shl,
+                jsast::to_bigint(jsast::u32_wrap(e)),
+                Expr::BigInt(bits.to_owned()),
+            )
+        };
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(BinOp::BitOr, sh(l3, "96"), sh(l2, "64")),
+                sh(l1, "32"),
+            ),
+            jsast::to_bigint(jsast::u32_wrap(l0)),
+        )
+    };
+
+    // Exercises:
+    // - 4-limb `sponge_u128` init (`0n`), `BigInt(x >>> 0)` widening write, 4-limb pack write,
+    //   and temp-materialized 4-limb unpack read.
+    // - Typed mixed `acc_u64` plain-BigInt constructor init (with side-effecting call),
+    //   2-limb unpack reads, and plain-BigInt read reconstruction.
+    // - Conflicting `conflict_prop` (`u64` in one struct, `u32` in another) stays unsplit.
+    let f_decl = jsast::function(
+        "run_hasher",
+        vec!["seed_fn".into(), "x".into()],
+        vec![
+            jsast::lets(vec![
+                ("h".into(), None),
+                ("s".into(), None),
+                ("a".into(), None),
+                ("c".into(), None),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("h"),
+                Expr::Object(vec![
+                    (
+                        "acc_u64".to_owned(),
+                        jsast::call(jsast::id("seed_fn"), vec![]),
+                    ),
+                    ("sponge_u128".to_owned(), Expr::BigInt("0".to_owned())),
+                    (
+                        "conflict_prop".to_owned(),
+                        jsast::call(jsast::id("seed_fn"), vec![]),
+                    ),
+                ]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::member(jsast::id("h"), "sponge_u128"),
+                jsast::to_bigint(jsast::u32_wrap(jsast::id("x"))),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("s"),
+                jsast::member(jsast::id("h"), "sponge_u128"),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::member(jsast::id("h"), "sponge_u128"),
+                pack4(
+                    jsast::binary(BinOp::BitXor, unpack("s", 0), Expr::Num(1.0)),
+                    jsast::binary(BinOp::BitXor, unpack("s", 32), Expr::Num(2.0)),
+                    jsast::binary(BinOp::BitXor, unpack("s", 64), Expr::Num(3.0)),
+                    jsast::binary(BinOp::BitXor, unpack("s", 96), Expr::Num(4.0)),
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("a"),
+                jsast::member(jsast::id("h"), "acc_u64"),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::member(jsast::id("h"), "conflict_prop"),
+            ),
+            Stmt::Return(Some(jsast::array(vec![
+                unpack("a", 0),
+                unpack("a", 32),
+                jsast::member(jsast::id("h"), "acc_u64"),
+                unpack("c", 0),
+                unpack("c", 32),
+                jsast::binary(
+                    BinOp::BitXor,
+                    jsast::binary(
+                        BinOp::BitXor,
+                        unpack("s", 0),
+                        jsast::call(
+                            jsast::id("Number"),
+                            vec![jsast::call(
+                                jsast::member(jsast::id("BigInt"), "asIntN"),
+                                vec![
+                                    Expr::Num(32.0),
+                                    jsast::binary(
+                                        BinOp::Shr,
+                                        jsast::member(jsast::id("h"), "sponge_u128"),
+                                        Expr::BigInt("96".to_owned()),
+                                    ),
+                                ],
+                            )],
+                        ),
+                    ),
+                    jsast::call(
+                        jsast::id("Number"),
+                        vec![jsast::call(
+                            jsast::member(jsast::id("BigInt"), "asIntN"),
+                            vec![
+                                Expr::Num(32.0),
+                                jsast::binary(
+                                    BinOp::Shr,
+                                    jsast::member(jsast::id("h"), "sponge_u128"),
+                                    Expr::BigInt("64".to_owned()),
+                                ),
+                            ],
+                        )],
+                    ),
+                ),
+            ]))),
+        ],
+    );
+
+    let orig_js = jsast::stmt_to_string(&f_decl);
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let fn_name = JsName::new("run_hasher".to_owned());
+    let mut item = make_link_item("run_hasher", ItemKind::Fn, "");
+    item.jir = LinkJir::from_summary_with_interns(
+        ItemSummary::synthetic_available(fn_name.clone(), None),
+        shared_interns,
+    );
+    table.insert(fn_name.clone(), item);
+    defined.insert(fn_name.clone());
+    live.insert(fn_name);
+    let mut lowered_size = vec![make_lowered_row("run_hasher", f_decl.clone())];
+    let mut lowered = vec![make_lowered_row("run_hasher", f_decl)];
+    let exclusions = collect_program_exclusions(&table, &lowered, &live);
+    let size_opts = Opts {
+        profile: Some(mires_object::opts::Profile::ReleaseSize),
+        ecma_target: EcmaTarget::Es2020,
+        ..Opts::default()
+    };
+    super::bigint_props::split_bigint_props(
+        &table,
+        &live,
+        &mut lowered_size,
+        &exclusions,
+        &size_opts,
+    );
+    let size_split_js = jsast::stmt_to_string(&lowered_size[0].1.as_ref().unwrap().decl);
+    assert!(
+        !size_split_js.contains("sponge_u128$l0")
+            && !size_split_js.contains("acc_u64$lo")
+            && !size_split_js.contains("conflict_prop$lo"),
+        "expected ReleaseSize to skip typed mixed properties (sponge_u128 live across write, acc_u64 plain read/write):\n{size_split_js}"
+    );
+
+    let opts = Opts {
+        profile: Some(mires_object::opts::Profile::ReleaseSpeed),
+        ecma_target: EcmaTarget::Es2020,
+        ..Opts::default()
+    };
+    super::bigint_props::split_bigint_props(&table, &live, &mut lowered, &exclusions, &opts);
+    let split_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
+
+    assert!(
+        split_js.contains("sponge_u128$l0")
+            && split_js.contains("sponge_u128$l3")
+            && split_js.contains("acc_u64$lo")
+            && split_js.contains("acc_u64$hi")
+            && !split_js.contains("conflict_prop$lo"),
+        "expected sponge_u128 (4-limb) and acc_u64 (typed 2-limb) split, conflict_prop unsplit:\n{split_js}"
+    );
+    // Execute both original and split versions in Node and assert exact equivalence (including
+    // call order of `seed_fn`).
+    let script = format!(
+        "const orig = (() => {{ {orig_js}; return run_hasher; }})();\n\
+         const split = (() => {{ {split_js}; return run_hasher; }})();\n\
+         for (const [s1, s2, x] of [\n\
+           [0xfeedfacecafebeefn, 0x1122334455667788n, 0xdeadbeef],\n\
+           [0xffffffffffffffffn, 0n, 0],\n\
+           [0x8000000000000001n, 0x7fffffff80000000n, 42],\n\
+         ]) {{\n\
+           let c1 = 0, c2 = 0;\n\
+           const r1 = orig(() => (++c1 === 1 ? s1 : s2), x);\n\
+           const r2 = split(() => (++c2 === 1 ? s1 : s2), x);\n\
+           if (c1 !== c2) throw new Error(`call count mismatch ${{c1}} vs ${{c2}}`);\n\
+           for (let i = 0; i < r1.length; i++) {{\n\
+             if (r1[i] !== r2[i]) throw new Error(`elem ${{i}} mismatch: ${{r1[i]}} vs ${{r2[i]}}`);\n\
+           }}\n\
+         }}\n"
+    );
+    run_node_check(&script);
+}

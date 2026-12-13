@@ -315,6 +315,8 @@ impl CostModel {
         } else if net <= 0 && (input.is_sole || input.after <= input.bytes) {
             if speed {
                 shrink_cap
+            } else if input.trivial_leaf && input.after <= input.bytes {
+                input.limit.max(input.bytes)
             } else if input.is_sole {
                 input.limit.max(16_384)
             } else {

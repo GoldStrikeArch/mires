@@ -2557,7 +2557,9 @@ impl CallerWorker<'_, '_, '_> {
                 None
             }
         } else {
-            let size_limit = if is_sole && net <= 0 {
+            let size_limit = if trivial_leaf && after <= current_bytes {
+                state.limit.max(current_bytes)
+            } else if is_sole && net <= 0 {
                 state.limit.max(16_384)
             } else {
                 state.limit
@@ -2769,6 +2771,8 @@ impl CallerWorker<'_, '_, '_> {
             } else {
                 state.limit
             }
+        } else if q.trivial_leaf {
+            state.limit.max(current_bytes)
         } else if q.is_sole {
             state.limit.max(16_384)
         } else {

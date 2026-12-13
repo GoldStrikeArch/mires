@@ -813,6 +813,14 @@ impl<'a> JsCx<'a> {
                 }
             }
             (IntRepr::Number, IntRepr::BigInt) => {
+                if let Some((from_signed, from_bits)) = table.int_info(from_ty) {
+                    if !from_signed && from_bits <= 32 {
+                        return Ok(jsast::to_bigint(value::simplify_u32_wrap(value)));
+                    }
+                    if from_signed && signed && from_bits <= 32 {
+                        return Ok(jsast::to_bigint(value::simplify_i32_wrap(value)));
+                    }
+                }
                 jsast::bigint_mask(signed, bits, jsast::to_bigint(value))
             }
             (IntRepr::BigInt, IntRepr::BigInt) => {

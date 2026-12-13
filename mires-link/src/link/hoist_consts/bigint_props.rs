@@ -1,6 +1,11 @@
-//! Whole-program `BigInt` object property `(lo, hi)` splitting.
+//! Whole-program `BigInt` object property limb splitting (`($lo, $hi)` for 64-bit, `($l0..$l3)` for 128-bit).
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use mires_object::jir::types::{AdtKind, FieldKey, TypeKind};
+use mires_object::opts::Opts;
+
+use crate::analysis::type_escape::TypeTableKey;
 
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jsast::{
@@ -13,8 +18,8 @@ use crate::lower::js::ast_util;
 use super::exclusions::{collect_js_text_tokens_and_strings, ProgramExclusions};
 use super::tables::{disqualify_non_lowered_refs, exact_int_lit};
 use super::{
-    declare_binding, par_chunks, par_for_each_lowered_mut, LocalBindingState, LoweredEntry,
-    LoweredRow,
+    declare_binding, par_chunks, par_for_each_lowered_mut, rhs_may_be_packed_bigint_or_copy,
+    LocalBindingState, LoweredEntry, LoweredRow,
 };
 
 fn disqualify_raw_tokens<T>(text: &str, states: &mut BTreeMap<String, LocalBindingState<T>>) {
@@ -28,26 +33,101 @@ fn disqualify_raw_tokens<T>(text: &str, states: &mut BTreeMap<String, LocalBindi
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UnpackPart {
-    Lo,
-    Hi,
+    L0,
+    L1,
+    L2,
+    L3,
 }
 
-fn is_bigint_32(expr: &Expr) -> bool {
-    match expr {
-        Expr::BigInt(d) => d == "32",
-        Expr::Call(c, args) => {
-            matches!(&**c, Expr::Ident(n) if n == "BigInt")
-                && matches!(
-                    args.as_slice(),
-                    [ArgOrElem::Value(Expr::Str(s))] if s == "32"
-                )
-                || matches!(&**c, Expr::Ident(n) if n == "BigInt")
-                    && matches!(
-                        args.as_slice(),
-                        [ArgOrElem::Value(Expr::Num(n))] if *n == 32.0
-                    )
+impl UnpackPart {
+    fn is_upper_128(self) -> bool {
+        matches!(self, Self::L2 | Self::L3)
+    }
+
+    fn suffix(self, quad: bool) -> &'static str {
+        if quad {
+            match self {
+                Self::L0 => "$l0",
+                Self::L1 => "$l1",
+                Self::L2 => "$l2",
+                Self::L3 => "$l3",
+            }
+        } else {
+            match self {
+                Self::L0 => "$lo",
+                Self::L1 => "$hi",
+                Self::L2 | Self::L3 => unreachable!("64-bit split cannot use L2/L3"),
+            }
         }
-        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypedBigIntField {
+    U64,
+    I64,
+    U128,
+    I128,
+}
+
+impl TypedBigIntField {
+    fn is_quad(self) -> bool {
+        matches!(self, Self::U128 | Self::I128)
+    }
+
+    fn is_signed(self) -> bool {
+        matches!(self, Self::I64 | Self::I128)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SplitSpec {
+    quad: bool,
+    /// `Some(field)` when typed whole-program proof permits reconstructing plain BigInt reads
+    /// and unpacking plain BigInt writes; `None` for purely packed/unpacked properties.
+    typed: Option<TypedBigIntField>,
+}
+
+impl SplitSpec {
+    fn suffixes(self) -> &'static [&'static str] {
+        if self.quad {
+            &["$l0", "$l1", "$l2", "$l3"]
+        } else {
+            &["$lo", "$hi"]
+        }
+    }
+}
+
+fn match_bigint_shift_lit(expr: &Expr) -> Option<u32> {
+    let parse = |s: &str| match s {
+        "32" => Some(32),
+        "64" => Some(64),
+        "96" => Some(96),
+        _ => None,
+    };
+    match expr {
+        Expr::BigInt(d) => parse(d),
+        Expr::Call(c, args) if matches!(&**c, Expr::Ident(n) if n == "BigInt") => {
+            match args.as_slice() {
+                [ArgOrElem::Value(Expr::Str(s))] => parse(s),
+                [ArgOrElem::Value(Expr::Num(n))] => match *n {
+                    32.0 => Some(32),
+                    64.0 => Some(64),
+                    96.0 => Some(96),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn bigint_shift_expr(bits: u32, allow_bigint: bool) -> Expr {
+    if allow_bigint {
+        Expr::BigInt(bits.to_string())
+    } else {
+        jsast::to_bigint(jsast::num(f64::from(bits)))
     }
 }
 
@@ -61,17 +141,42 @@ fn extract_bigint_call_arg(expr: &Expr) -> Option<&Expr> {
     }
 }
 
-fn parse_bigint_const(expr: &Expr) -> Option<(i32, i32)> {
-    fn parse_i128(e: &Expr) -> Option<i128> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ParsedBigIntConst {
+    limbs: [i32; 4],
+    fits_64: bool,
+}
+
+fn parse_bigint_const_128(expr: &Expr) -> Option<ParsedBigIntConst> {
+    fn parse_mag_and_neg(e: &Expr) -> Option<(u128, bool)> {
         match e {
-            Expr::BigInt(s) => s.parse::<i128>().ok(),
-            Expr::Unary(UnOp::Neg, inner) => parse_i128(inner)?.checked_neg(),
+            Expr::BigInt(s) => Some((s.parse::<u128>().ok()?, false)),
+            Expr::Unary(UnOp::Neg, inner) => {
+                let (mag, neg) = parse_mag_and_neg(inner)?;
+                if neg {
+                    return None;
+                }
+                if mag == 0 {
+                    Some((0, false))
+                } else {
+                    Some((mag, true))
+                }
+            }
             Expr::Call(c, args) if matches!(&**c, Expr::Ident(n) if n == "BigInt") => {
                 match args.as_slice() {
-                    [ArgOrElem::Value(Expr::Str(s))] => s.parse::<i128>().ok(),
+                    [ArgOrElem::Value(Expr::Str(s))] => {
+                        if let Some(rest) = s.strip_prefix('-') {
+                            let mag = rest.parse::<u128>().ok()?;
+                            Some((mag, mag != 0))
+                        } else {
+                            Some((s.parse::<u128>().ok()?, false))
+                        }
+                    }
                     [ArgOrElem::Value(Expr::Num(n))] if n.is_finite() && n.fract() == 0.0 => {
-                        if *n >= (i64::MIN as f64) && *n <= (u64::MAX as f64) {
-                            Some(*n as i128)
+                        if *n >= 0.0 && *n <= (u64::MAX as f64) {
+                            Some((*n as u128, false))
+                        } else if *n < 0.0 && *n >= (i64::MIN as f64) {
+                            Some(((-*n) as u128, true))
                         } else {
                             None
                         }
@@ -82,12 +187,29 @@ fn parse_bigint_const(expr: &Expr) -> Option<(i32, i32)> {
             _ => None,
         }
     }
-    let val = parse_i128(expr)?;
-    if (i64::MIN as i128..=u64::MAX as i128).contains(&val) {
-        Some((val as i32, (val >> 32) as i32))
+    let (mag, neg) = parse_mag_and_neg(expr)?;
+    let (bits, fits_64) = if neg {
+        if mag > (1u128 << 127) {
+            return None;
+        }
+        (mag.wrapping_neg(), mag <= (1u128 << 63))
     } else {
-        None
-    }
+        (mag, mag <= u128::from(u64::MAX))
+    };
+    Some(ParsedBigIntConst {
+        limbs: [
+            bits as i32,
+            (bits >> 32) as i32,
+            (bits >> 64) as i32,
+            (bits >> 96) as i32,
+        ],
+        fits_64,
+    })
+}
+
+fn parse_bigint_const(expr: &Expr) -> Option<(i32, i32)> {
+    let parsed = parse_bigint_const_128(expr)?;
+    parsed.fits_64.then_some((parsed.limbs[0], parsed.limbs[1]))
 }
 
 fn is_pure_no_call(expr: &Expr) -> bool {
@@ -108,6 +230,19 @@ fn is_pure_no_call(expr: &Expr) -> bool {
     }
 }
 
+fn is_pure_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null => true,
+        Expr::Unary(UnOp::Neg, inner) => matches!(inner.as_ref(), Expr::Num(_) | Expr::BigInt(_)),
+        _ => false,
+    }
+}
+
 fn is_pure_obj(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(_) => true,
@@ -122,46 +257,148 @@ fn is_pure_obj(expr: &Expr) -> bool {
 fn is_unsigned_32_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Binary(BinOp::UShr, _, r) => matches!(&**r, Expr::Num(n) if *n == 0.0),
+        Expr::Binary(BinOp::BitAnd, l, r) => {
+            exact_int_lit(l).is_some_and(|v| (0..=i64::from(i32::MAX)).contains(&v))
+                || exact_int_lit(r).is_some_and(|v| (0..=i64::from(i32::MAX)).contains(&v))
+        }
         Expr::Num(n) => n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= (u32::MAX as f64),
         _ => false,
     }
 }
 
-fn check_pack_pair<'a>(shifted: &'a Expr, low: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
-    let Expr::Binary(BinOp::Shl, hi_call, shift) = shifted else {
-        return None;
-    };
-    if !is_bigint_32(shift) {
-        return None;
-    }
-    let hi_arg = extract_bigint_call_arg(hi_call)?;
-    let lo_arg = extract_bigint_call_arg(low)?;
-    if is_pure_no_call(lo_arg) && is_pure_no_call(hi_arg) && is_unsigned_32_expr(lo_arg) {
-        Some((lo_arg, hi_arg))
-    } else {
-        None
+/// Rejects expressions that are syntactically guaranteed to evaluate to a non-`BigInt` JS value
+/// (number, string, boolean, object, array, null, undefined, etc.) so typed mixed splitting can
+/// never accidentally rewrite a non-`BigInt` field on a compiler-synthesized JS object.
+fn expr_may_be_bigint(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::New(..)
+        | Expr::Arrow(..) => false,
+        Expr::Unary(UnOp::Not | UnOp::Pos | UnOp::TypeOf | UnOp::Void, _) => false,
+        Expr::Binary(
+            BinOp::StrictEq
+            | BinOp::StrictNe
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::UShr,
+            ..,
+        ) => false,
+        Expr::Binary(_, l, r)
+            if matches!(
+                l.as_ref(),
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
+            ) || matches!(
+                r.as_ref(),
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
+            ) =>
+        {
+            false
+        }
+        Expr::Call(callee, _) => match callee.as_ref() {
+            Expr::Ident(n) if matches!(n.as_str(), "Number" | "String" | "Boolean") => false,
+            Expr::Member(o, _) if matches!(o.as_ref(), Expr::Ident(n) if n == "Math") => false,
+            _ => true,
+        },
+        Expr::Seq(items) => items.last().is_some_and(expr_may_be_bigint),
+        Expr::Cond(_, t, e) => expr_may_be_bigint(t) && expr_may_be_bigint(e),
+        _ => true,
     }
 }
 
-fn extract_pack_bigint(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::Binary(BinOp::BitOr, lhs, rhs) = expr else {
+#[derive(Clone, Copy)]
+enum PackLimbs<'a> {
+    OneUnsigned(&'a Expr),
+    Two {
+        l0: &'a Expr,
+        l1: &'a Expr,
+        hi_unsigned: bool,
+    },
+    Four([&'a Expr; 4]),
+}
+
+fn extract_pack_bigint_limbs(expr: &Expr) -> Option<PackLimbs<'_>> {
+    if let Some(arg) = extract_bigint_call_arg(expr) {
+        if is_pure_no_call(arg) && is_unsigned_32_expr(arg) {
+            return Some(PackLimbs::OneUnsigned(arg));
+        }
         return None;
-    };
-    check_pack_pair(lhs, rhs).or_else(|| check_pack_pair(rhs, lhs))
+    }
+    if !matches!(expr, Expr::Binary(BinOp::BitOr, ..)) {
+        return None;
+    }
+    let mut terms: Vec<&Expr> = Vec::with_capacity(4);
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let Expr::Binary(BinOp::BitOr, l, r) = cur {
+            if terms.len() + stack.len() >= 4 {
+                return None;
+            }
+            stack.push(r);
+            stack.push(l);
+        } else {
+            terms.push(cur);
+        }
+    }
+    if terms.len() != 2 && terms.len() != 4 {
+        return None;
+    }
+    let mut slots: [Option<&Expr>; 4] = [None; 4];
+    for term in terms {
+        let (slot_idx, arg) = match term {
+            Expr::Binary(BinOp::Shl, callee_expr, shift) => {
+                let bits = match_bigint_shift_lit(shift)?;
+                let idx = match bits {
+                    32 => 1,
+                    64 => 2,
+                    96 => 3,
+                    _ => return None,
+                };
+                (idx, extract_bigint_call_arg(callee_expr)?)
+            }
+            other => (0, extract_bigint_call_arg(other)?),
+        };
+        if slots[slot_idx].is_some() || !is_pure_no_call(arg) {
+            return None;
+        }
+        slots[slot_idx] = Some(arg);
+    }
+    match slots {
+        [Some(l0), Some(l1), None, None] if is_unsigned_32_expr(l0) => Some(PackLimbs::Two {
+            l0,
+            l1,
+            hi_unsigned: is_unsigned_32_expr(l1),
+        }),
+        [Some(l0), Some(l1), Some(l2), Some(l3)]
+            if is_unsigned_32_expr(l0) && is_unsigned_32_expr(l1) && is_unsigned_32_expr(l2) =>
+        {
+            Some(PackLimbs::Four([l0, l1, l2, l3]))
+        }
+        _ => None,
+    }
 }
 
 enum PackedRhs<'a> {
-    Const,
-    Pack(&'a Expr, &'a Expr),
+    Const(ParsedBigIntConst),
+    Pack(PackLimbs<'a>),
     MemberCopy(&'a Expr),
 }
 
 fn classify_prop_rhs<'a>(expr: &'a Expr, prop: &str) -> Option<PackedRhs<'a>> {
-    if parse_bigint_const(expr).is_some() {
-        return Some(PackedRhs::Const);
+    if let Some(c) = parse_bigint_const_128(expr) {
+        return Some(PackedRhs::Const(c));
     }
-    if let Some((lo, hi)) = extract_pack_bigint(expr) {
-        return Some(PackedRhs::Pack(lo, hi));
+    if let Some(limbs) = extract_pack_bigint_limbs(expr) {
+        return Some(PackedRhs::Pack(limbs));
     }
     if let Expr::Member(obj, k) = expr {
         if k == prop && is_pure_obj(obj) {
@@ -198,10 +435,13 @@ fn match_unpack_bigint_part(expr: &Expr) -> Option<(UnpackPart, &Expr)> {
         return None;
     }
     match arg {
-        Expr::Binary(BinOp::Shr, base, shift) if is_bigint_32(shift) => {
-            Some((UnpackPart::Hi, base.as_ref()))
-        }
-        other => Some((UnpackPart::Lo, other)),
+        Expr::Binary(BinOp::Shr, base, shift) => match match_bigint_shift_lit(shift) {
+            Some(32) => Some((UnpackPart::L1, base.as_ref())),
+            Some(64) => Some((UnpackPart::L2, base.as_ref())),
+            Some(96) => Some((UnpackPart::L3, base.as_ref())),
+            _ => Some((UnpackPart::L0, arg)),
+        },
+        other => Some((UnpackPart::L0, other)),
     }
 }
 
@@ -224,6 +464,63 @@ fn to_clean_i32_expr(mut expr: Expr) -> Expr {
         }
         Expr::Binary(BinOp::BitOr, _, z) if matches!(&**z, Expr::Num(n) if *n == 0.0) => expr,
         _ => jsast::i32_wrap(expr),
+    }
+}
+
+fn unpack_bigint_var_limb(var: &str, shift: u32, allow_bigint: bool) -> Expr {
+    let shifted = if shift == 0 {
+        jsast::id(var)
+    } else {
+        jsast::binary(
+            BinOp::Shr,
+            jsast::id(var),
+            bigint_shift_expr(shift, allow_bigint),
+        )
+    };
+    jsast::call(
+        jsast::id("Number"),
+        vec![jsast::call(
+            jsast::member(jsast::id("BigInt"), "asIntN"),
+            vec![jsast::num(32.0), shifted],
+        )],
+    )
+}
+
+fn reconstruct_bigint_member(
+    obj: &Expr,
+    prop: &str,
+    field: TypedBigIntField,
+    allow_bigint: bool,
+) -> Expr {
+    let limb_u32 = |suffix: &str| {
+        jsast::to_bigint(jsast::u32_wrap(Expr::Member(
+            Box::new(obj.clone()),
+            format!("{prop}{suffix}"),
+        )))
+    };
+    let limb_top = |suffix: &str| {
+        let member = Expr::Member(Box::new(obj.clone()), format!("{prop}{suffix}"));
+        if field.is_signed() {
+            jsast::to_bigint(member)
+        } else {
+            jsast::to_bigint(jsast::u32_wrap(member))
+        }
+    };
+    let shifted = |base: Expr, bits: u32| {
+        jsast::binary(BinOp::Shl, base, bigint_shift_expr(bits, allow_bigint))
+    };
+    if field.is_quad() {
+        let hi3 = shifted(limb_top("$l3"), 96);
+        let hi2 = shifted(limb_u32("$l2"), 64);
+        let hi1 = shifted(limb_u32("$l1"), 32);
+        let lo0 = limb_u32("$l0");
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(BinOp::BitOr, jsast::binary(BinOp::BitOr, hi3, hi2), hi1),
+            lo0,
+        )
+    } else {
+        jsast::binary(BinOp::BitOr, shifted(limb_top("$hi"), 32), limb_u32("$lo"))
     }
 }
 
@@ -393,9 +690,10 @@ fn collect_fn_unpack_temps(params: &[String], body: &[Stmt]) -> BTreeMap<String,
         let Some(prop) = state.verified_read() else {
             continue;
         };
-        let lo_name = format!("{name}$lo");
-        let hi_name = format!("{name}$hi");
-        if scan.states.contains_key(&lo_name) || scan.states.contains_key(&hi_name) {
+        if ["$lo", "$hi", "$l0", "$l1", "$l2", "$l3"]
+            .iter()
+            .any(|s| scan.states.contains_key(&format!("{name}{s}")))
+        {
             continue;
         }
         result.insert(name.clone(), prop.clone());
@@ -431,6 +729,27 @@ fn is_fixed_blacklisted_prop(name: &str) -> bool {
             | mires_jsast::ptr::META
     ) || name.ends_with("$lo")
         || name.ends_with("$hi")
+        || name.ends_with("$l0")
+        || name.ends_with("$l1")
+        || name.ends_with("$l2")
+        || name.ends_with("$l3")
+}
+
+fn is_synthetic_runtime_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "s" | "cap"
+            | "pos"
+            | "end"
+            | "start"
+            | "size"
+            | "align"
+            | "template"
+            | "args"
+            | "file"
+            | "line"
+            | "col"
+    )
 }
 
 fn insert_excluded_prop_and_base(excluded: &mut BTreeSet<String>, name: &str) {
@@ -438,251 +757,795 @@ fn insert_excluded_prop_and_base(excluded: &mut BTreeSet<String>, name: &str) {
     if let Some(base) = name
         .strip_suffix("$lo")
         .or_else(|| name.strip_suffix("$hi"))
+        .or_else(|| name.strip_suffix("$l0"))
+        .or_else(|| name.strip_suffix("$l1"))
+        .or_else(|| name.strip_suffix("$l2"))
+        .or_else(|| name.strip_suffix("$l3"))
     {
         excluded.insert(base.to_owned());
     }
 }
 
-struct BigIntPropScanner<'a> {
-    base_excluded: &'a BTreeSet<String>,
-    excluded: BTreeSet<String>,
-    has_pack_write: BTreeSet<String>,
-}
-
-impl BigIntPropScanner<'_> {
-    fn exclude_prop_and_base(&mut self, name: &str) {
-        insert_excluded_prop_and_base(&mut self.excluded, name);
+/// Proves across all live `TypeTable`s which named struct/enum fields have a single unambiguous
+/// `u64`/`i64`/`u128`/`i128` type everywhere in the program (failing closed on conflicts or unions).
+fn collect_typed_bigint_fields(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+) -> BTreeMap<String, TypedBigIntField> {
+    enum FieldSlot {
+        Uniform(TypedBigIntField),
+        Conflict,
     }
 
-    fn is_excluded(&self, name: &str) -> bool {
-        self.base_excluded.contains(name) || self.excluded.contains(name)
-    }
+    let mut seen_tables: BTreeSet<TypeTableKey> = BTreeSet::new();
+    let mut fields_map: BTreeMap<String, FieldSlot> = BTreeMap::new();
 
-    fn scan_stmt(&mut self, stmt: &Stmt, temp_props: &BTreeMap<String, String>) {
-        struct S<'a, 'b, 'e> {
-            scanner: &'a mut BigIntPropScanner<'e>,
-            temp_props: &'b BTreeMap<String, String>,
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        if !seen_tables.insert(TypeTableKey::of(&interns.types)) {
+            continue;
         }
-        impl<'a, 'b, 'e> S<'a, 'b, 'e> {
-            fn temp_prop_load<'x>(&self, name: &str, rhs: &'x Expr) -> Option<&'x Expr> {
-                match rhs {
-                    Expr::Member(obj, k)
-                        if self.temp_props.get(name).is_some_and(|p| p == k)
-                            && is_pure_obj(obj) =>
-                    {
-                        Some(obj.as_ref())
-                    }
-                    _ => None,
+        let mut record = |field_name: &str, kind: Option<TypedBigIntField>| {
+            if is_fixed_blacklisted_prop(field_name) || is_synthetic_runtime_prop(field_name) {
+                return;
+            }
+            match fields_map.get_mut(field_name) {
+                Some(slot) => match (&*slot, kind) {
+                    (FieldSlot::Uniform(prev), Some(next)) if *prev == next => {}
+                    _ => *slot = FieldSlot::Conflict,
+                },
+                None => {
+                    fields_map.insert(
+                        field_name.to_owned(),
+                        match kind {
+                            Some(k) => FieldSlot::Uniform(k),
+                            None => FieldSlot::Conflict,
+                        },
+                    );
                 }
             }
-
-            fn scan_prop_rhs(&mut self, prop: &str, rhs: &Expr) {
-                match classify_prop_rhs(rhs, prop) {
-                    Some(PackedRhs::Const) => {
-                        self.scanner.has_pack_write.insert(prop.to_owned());
-                    }
-                    Some(PackedRhs::Pack(lo, hi)) => {
-                        self.scanner.has_pack_write.insert(prop.to_owned());
-                        self.visit_expr(lo);
-                        self.visit_expr(hi);
-                    }
-                    Some(PackedRhs::MemberCopy(rhs_obj)) => {
-                        self.visit_expr(rhs_obj);
-                    }
-                    None => {
-                        self.scanner.exclude_prop_and_base(prop);
-                        self.visit_expr(rhs);
+        };
+        for desc in interns.types.iter() {
+            let TypeKind::Adt { kind, .. } = &desc.kind else {
+                continue;
+            };
+            match kind {
+                AdtKind::Struct { fields, .. } => {
+                    for f in fields {
+                        if let FieldKey::Name(sym) = f.key {
+                            if let Some(fname) = interns.str(sym) {
+                                let peeled = interns.types.peeled(f.ty);
+                                let bi_kind = match interns.types.int_info(peeled) {
+                                    Some((false, 64)) => Some(TypedBigIntField::U64),
+                                    Some((true, 64)) => Some(TypedBigIntField::I64),
+                                    Some((false, 128)) => Some(TypedBigIntField::U128),
+                                    Some((true, 128)) => Some(TypedBigIntField::I128),
+                                    _ => None,
+                                };
+                                record(fname, bi_kind);
+                            }
+                        }
                     }
                 }
-            }
-        }
-
-        impl Visit for S<'_, '_, '_> {
-            fn visit_stmt(&mut self, stmt: &Stmt) {
-                match stmt {
-                    Stmt::FunctionDecl { params, body, .. } => {
-                        let inner_temps = collect_fn_unpack_temps(params, body);
-                        S {
-                            scanner: self.scanner,
-                            temp_props: &inner_temps,
-                        }
-                        .visit_stmts(body);
-                    }
-                    Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs {
-                        AssignTarget::Ident(v) => {
-                            if let Some(obj) = self.temp_prop_load(v, rhs) {
-                                self.visit_expr(obj);
-                            } else {
-                                self.visit_assign_target(lhs);
-                                self.visit_expr(rhs);
-                            }
-                        }
-                        AssignTarget::Member(lhs_obj, k) => {
-                            self.visit_expr(lhs_obj);
-                            if is_pure_obj(lhs_obj) {
-                                self.scan_prop_rhs(k, rhs);
-                            } else {
-                                self.scanner.exclude_prop_and_base(k);
-                                self.visit_expr(rhs);
-                            }
-                        }
-                        AssignTarget::Index(..) => {
-                            self.visit_assign_target(lhs);
-                            self.visit_expr(rhs);
-                        }
-                    },
-                    Stmt::Let(n, Some(rhs)) => {
-                        if let Some(obj) = self.temp_prop_load(n, rhs) {
-                            self.visit_expr(obj);
-                        } else {
-                            self.visit_expr(rhs);
-                        }
-                    }
-                    Stmt::Lets(decls) => {
-                        for (n, init) in decls {
-                            if let Some(e) = init {
-                                if let Some(obj) = self.temp_prop_load(n, e) {
-                                    self.visit_expr(obj);
-                                } else {
-                                    self.visit_expr(e);
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            if let FieldKey::Name(sym) = f.key {
+                                if let Some(fname) = interns.str(sym) {
+                                    let peeled = interns.types.peeled(f.ty);
+                                    let bi_kind = match interns.types.int_info(peeled) {
+                                        Some((false, 64)) => Some(TypedBigIntField::U64),
+                                        Some((true, 64)) => Some(TypedBigIntField::I64),
+                                        Some((false, 128)) => Some(TypedBigIntField::U128),
+                                        Some((true, 128)) => Some(TypedBigIntField::I128),
+                                        _ => None,
+                                    };
+                                    record(fname, bi_kind);
                                 }
                             }
                         }
                     }
-                    _ => walk_stmt(self, stmt),
                 }
-            }
-
-            fn visit_assign_target(&mut self, target: &AssignTarget) {
-                if let AssignTarget::Member(obj, k) = target {
-                    self.scanner.exclude_prop_and_base(k);
-                    self.visit_expr(obj);
-                    return;
-                }
-                walk_assign_target(self, target);
-            }
-
-            fn visit_expr(&mut self, expr: &Expr) {
-                if let Some((_, inner)) = match_unpack_bigint_part(expr) {
-                    match inner {
-                        Expr::Member(obj, _) if is_pure_obj(obj) => {
-                            self.visit_expr(obj);
-                            return;
-                        }
-                        Expr::Ident(v) if self.temp_props.contains_key(v) => return,
-                        _ => {}
-                    }
-                }
-                match expr {
-                    Expr::Str(s) => self.scanner.exclude_prop_and_base(s),
-                    Expr::Object(entries) => {
-                        let mut seen_keys = BTreeSet::new();
-                        for (k, val) in entries {
-                            if !seen_keys.insert(k.as_str()) {
-                                self.scanner.exclude_prop_and_base(k);
+                AdtKind::Union { fields, .. } => {
+                    for f in fields {
+                        if let FieldKey::Name(sym) = f.key {
+                            if let Some(fname) = interns.str(sym) {
+                                record(fname, None);
                             }
-                            if is_fixed_blacklisted_prop(k) || self.scanner.is_excluded(k) {
-                                self.scanner.exclude_prop_and_base(k);
-                                self.visit_expr(val);
-                                continue;
-                            }
-                            self.scan_prop_rhs(k, val);
                         }
                     }
-                    Expr::Member(obj, k) => {
-                        self.scanner.exclude_prop_and_base(k);
-                        self.visit_expr(obj);
-                    }
-                    Expr::Arrow(params, body) => match body {
-                        ArrowBody::Expr(b) => {
-                            let empty = BTreeMap::new();
-                            S {
-                                scanner: self.scanner,
-                                temp_props: &empty,
-                            }
-                            .visit_expr(b);
-                        }
-                        ArrowBody::Block(stmts) => {
-                            let inner_temps = collect_fn_unpack_temps(params, stmts);
-                            S {
-                                scanner: self.scanner,
-                                temp_props: &inner_temps,
-                            }
-                            .visit_stmts(stmts);
-                        }
-                    },
-                    _ => walk_expr(self, expr),
                 }
+                AdtKind::Opaque => {}
             }
         }
-        S {
+    }
+
+    fields_map
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            FieldSlot::Uniform(f) => Some((k, f)),
+            FieldSlot::Conflict => None,
+        })
+        .collect()
+}
+
+/// Exact mirror of `prescan_item_for_hoist_consts`'s BigInt retention condition so `run` and
+/// `run_sparse` make identical splitting decisions on every item.
+fn item_retains_for_bigint(stmt: &Stmt) -> bool {
+    struct RetainScan {
+        retained: bool,
+    }
+    impl Visit for RetainScan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.retained {
+                return;
+            }
+            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Member(_, k), rhs)) = stmt {
+                if (!is_fixed_blacklisted_prop(k)
+                    || k.ends_with("$lo")
+                    || k.ends_with("$hi")
+                    || k.ends_with("$l0")
+                    || k.ends_with("$l1")
+                    || k.ends_with("$l2")
+                    || k.ends_with("$l3"))
+                    && rhs_may_be_packed_bigint_or_copy(rhs, k)
+                {
+                    self.retained = true;
+                    return;
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.retained {
+                return;
+            }
+            match expr {
+                Expr::Object(entries) => {
+                    for (k, v) in entries {
+                        if !is_fixed_blacklisted_prop(k) && rhs_may_be_packed_bigint_or_copy(v, k) {
+                            self.retained = true;
+                            return;
+                        }
+                    }
+                }
+                Expr::Member(obj, k)
+                    if matches!(obj.as_ref(), Expr::Ident(n) if n == "BigInt") && k == "asIntN" =>
+                {
+                    self.retained = true;
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = RetainScan { retained: false };
+    scan.visit_stmt(stmt);
+    scan.retained
+}
+
+#[derive(Default)]
+struct BigIntPropStats {
+    unpack_reads: usize,
+    pack_writes: usize,
+    plain_reads: usize,
+    plain_writes: usize,
+    needs_quad: bool,
+    forbids_quad: bool,
+}
+
+struct BigIntPropScanner<'a> {
+    base_excluded: &'a BTreeSet<String>,
+    hard_excluded: BTreeSet<String>,
+    stats: BTreeMap<String, BigIntPropStats>,
+}
+
+impl BigIntPropScanner<'_> {
+    fn exclude_prop_and_base(&mut self, name: &str) {
+        insert_excluded_prop_and_base(&mut self.hard_excluded, name);
+    }
+
+    fn is_excluded(&self, name: &str) -> bool {
+        self.base_excluded.contains(name) || self.hard_excluded.contains(name)
+    }
+
+    fn entry_mut(&mut self, name: &str) -> &mut BigIntPropStats {
+        self.stats.entry(name.to_owned()).or_default()
+    }
+
+    fn scan_stmt(&mut self, stmt: &Stmt, temp_props: &BTreeMap<String, String>) {
+        let item_retained = item_retains_for_bigint(stmt);
+        BigIntPropStmtScan {
             scanner: self,
             temp_props,
+            item_retained,
+            in_hoistable_fn: false,
         }
         .visit_stmt(stmt);
     }
 }
 
+struct BigIntPropStmtScan<'a, 'b, 'e> {
+    scanner: &'a mut BigIntPropScanner<'e>,
+    temp_props: &'b BTreeMap<String, String>,
+    item_retained: bool,
+    in_hoistable_fn: bool,
+}
+
+impl BigIntPropStmtScan<'_, '_, '_> {
+    fn temp_prop_load<'x>(&self, name: &str, rhs: &'x Expr) -> Option<&'x Expr> {
+        match rhs {
+            Expr::Member(obj, k)
+                if self.temp_props.get(name).is_some_and(|p| p == k) && is_pure_obj(obj) =>
+            {
+                Some(obj.as_ref())
+            }
+            _ => None,
+        }
+    }
+
+    fn exclude_member_if_direct(&mut self, expr: &Expr) {
+        if let Expr::Member(_, k) = expr {
+            self.scanner.exclude_prop_and_base(k);
+        }
+    }
+
+    fn scan_prop_rhs(&mut self, prop: &str, rhs: &Expr, allow_plain_hoist: bool) {
+        match classify_prop_rhs(rhs, prop) {
+            Some(PackedRhs::Const(c)) => {
+                let st = self.scanner.entry_mut(prop);
+                st.pack_writes += 1;
+                if !c.fits_64 {
+                    st.needs_quad = true;
+                }
+            }
+            Some(PackedRhs::Pack(limbs)) => {
+                let st = self.scanner.entry_mut(prop);
+                st.pack_writes += 1;
+                match limbs {
+                    PackLimbs::OneUnsigned(a) => self.visit_expr(a),
+                    PackLimbs::Two {
+                        l0,
+                        l1,
+                        hi_unsigned,
+                    } => {
+                        if !hi_unsigned {
+                            st.forbids_quad = true;
+                        }
+                        self.visit_expr(l0);
+                        self.visit_expr(l1);
+                    }
+                    PackLimbs::Four(ls) => {
+                        st.needs_quad = true;
+                        for l in ls {
+                            self.visit_expr(l);
+                        }
+                    }
+                }
+            }
+            Some(PackedRhs::MemberCopy(rhs_obj)) => {
+                self.visit_expr(rhs_obj);
+            }
+            None => {
+                if self.item_retained
+                    && expr_may_be_bigint(rhs)
+                    && (allow_plain_hoist || matches!(rhs, Expr::Ident(_)))
+                {
+                    self.scanner.entry_mut(prop).plain_writes += 1;
+                } else {
+                    self.scanner.exclude_prop_and_base(prop);
+                }
+                self.visit_expr(rhs);
+            }
+        }
+    }
+
+    fn scan_object_entries(&mut self, entries: &[(String, Expr)], hoistable: bool) {
+        let mut seen_keys = BTreeSet::new();
+        for (k, val) in entries {
+            if !seen_keys.insert(k.as_str()) {
+                self.scanner.exclude_prop_and_base(k);
+            }
+            if is_fixed_blacklisted_prop(k) || self.scanner.is_excluded(k) {
+                self.scanner.exclude_prop_and_base(k);
+                self.visit_expr(val);
+                continue;
+            }
+            self.scan_prop_rhs(k, val, hoistable);
+        }
+    }
+}
+
+impl Visit for BigIntPropStmtScan<'_, '_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::FunctionDecl { params, body, .. } => {
+                let inner_temps = collect_fn_unpack_temps(params, body);
+                BigIntPropStmtScan {
+                    scanner: self.scanner,
+                    temp_props: &inner_temps,
+                    item_retained: self.item_retained,
+                    in_hoistable_fn: true,
+                }
+                .visit_stmts(body);
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs {
+                AssignTarget::Ident(v) => {
+                    if let Some(obj) = self.temp_prop_load(v, rhs) {
+                        self.visit_expr(obj);
+                    } else if let Expr::Object(entries) = rhs.as_ref() {
+                        self.scan_object_entries(entries, self.in_hoistable_fn);
+                    } else {
+                        self.visit_assign_target(lhs);
+                        self.visit_expr(rhs);
+                    }
+                }
+                AssignTarget::Member(lhs_obj, k) => {
+                    self.visit_expr(lhs_obj);
+                    if is_pure_obj(lhs_obj) {
+                        self.scan_prop_rhs(k, rhs, self.in_hoistable_fn);
+                    } else {
+                        self.scanner.exclude_prop_and_base(k);
+                        self.visit_expr(rhs);
+                    }
+                }
+                AssignTarget::Index(..) => {
+                    self.visit_assign_target(lhs);
+                    self.visit_expr(rhs);
+                }
+            },
+            Stmt::Let(n, Some(rhs)) => {
+                if let Some(obj) = self.temp_prop_load(n, rhs) {
+                    self.visit_expr(obj);
+                } else if let Expr::Object(entries) = rhs {
+                    self.scan_object_entries(entries, self.in_hoistable_fn);
+                } else {
+                    self.visit_expr(rhs);
+                }
+            }
+            Stmt::Return(Some(Expr::Object(entries))) => {
+                self.scan_object_entries(entries, self.in_hoistable_fn);
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if let Some(e) = init {
+                        if let Some(obj) = self.temp_prop_load(n, e) {
+                            self.visit_expr(obj);
+                        } else {
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if let AssignTarget::Member(obj, k) = target {
+            self.scanner.exclude_prop_and_base(k);
+            self.visit_expr(obj);
+            return;
+        }
+        walk_assign_target(self, target);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Some((part, inner)) = match_unpack_bigint_part(expr) {
+            match inner {
+                Expr::Member(obj, k) if is_pure_obj(obj) => {
+                    let st = self.scanner.entry_mut(k);
+                    st.unpack_reads += 1;
+                    if part.is_upper_128() {
+                        st.needs_quad = true;
+                    }
+                    self.visit_expr(obj);
+                    return;
+                }
+                Expr::Ident(v) => {
+                    if let Some(prop) = self.temp_props.get(v) {
+                        let st = self.scanner.entry_mut(prop);
+                        st.unpack_reads += 1;
+                        if part.is_upper_128() {
+                            st.needs_quad = true;
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match expr {
+            Expr::Str(s) => self.scanner.exclude_prop_and_base(s),
+            Expr::Object(entries) => {
+                self.scan_object_entries(entries, false);
+            }
+            Expr::Binary(op, l, r) => {
+                let numeric_only = matches!(op, BinOp::UShr)
+                    || matches!(l.as_ref(), Expr::Num(_) | Expr::Str(_) | Expr::Bool(_))
+                    || matches!(r.as_ref(), Expr::Num(_) | Expr::Str(_) | Expr::Bool(_));
+                if numeric_only {
+                    self.exclude_member_if_direct(l);
+                    self.exclude_member_if_direct(r);
+                }
+                self.visit_expr(l);
+                self.visit_expr(r);
+            }
+            Expr::Index(obj, idx) => {
+                self.exclude_member_if_direct(idx);
+                self.visit_expr(obj);
+                self.visit_expr(idx);
+            }
+            Expr::Call(callee, args) => {
+                let non_bigint_arg = match callee.as_ref() {
+                    Expr::Ident(n) if matches!(n.as_str(), "BigInt" | "Number" | "String") => true,
+                    Expr::Member(o, _) if matches!(o.as_ref(), Expr::Ident(n) if n == "Math") => {
+                        true
+                    }
+                    _ => false,
+                };
+                if non_bigint_arg {
+                    for arg in args {
+                        self.exclude_member_if_direct(arg.expr());
+                    }
+                }
+                self.visit_expr(callee);
+                for arg in args {
+                    self.visit_expr(arg.expr());
+                }
+            }
+            Expr::Member(obj, k) => {
+                if self.item_retained && is_pure_obj(obj) {
+                    self.scanner.entry_mut(k).plain_reads += 1;
+                } else {
+                    self.scanner.exclude_prop_and_base(k);
+                }
+                self.visit_expr(obj);
+            }
+            Expr::Arrow(params, body) => match body {
+                ArrowBody::Expr(b) => {
+                    let empty = BTreeMap::new();
+                    BigIntPropStmtScan {
+                        scanner: self.scanner,
+                        temp_props: &empty,
+                        item_retained: self.item_retained,
+                        in_hoistable_fn: false,
+                    }
+                    .visit_expr(b);
+                }
+                ArrowBody::Block(stmts) => {
+                    let inner_temps = collect_fn_unpack_temps(params, stmts);
+                    BigIntPropStmtScan {
+                        scanner: self.scanner,
+                        temp_props: &inner_temps,
+                        item_retained: self.item_retained,
+                        in_hoistable_fn: true,
+                    }
+                    .visit_stmts(stmts);
+                }
+            },
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+fn collect_all_idents_in_stmts(params: &[String], body: &[Stmt]) -> BTreeSet<String> {
+    struct Collector(BTreeSet<String>);
+    impl Visit for Collector {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                    self.0.insert(n.clone());
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.0.insert(n.clone());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.0.insert(binding.clone());
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.0.insert(name.clone());
+                    self.0.extend(params.iter().cloned());
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(n) = target {
+                self.0.insert(n.clone());
+            }
+            walk_assign_target(self, target);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(n) => {
+                    self.0.insert(n.clone());
+                }
+                Expr::Arrow(params, _) => {
+                    self.0.extend(params.iter().cloned());
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut c = Collector(params.iter().cloned().collect());
+    c.visit_stmts(body);
+    c.0
+}
+
 struct BigIntPropRewriter<'a> {
-    split_props: &'a BTreeSet<String>,
+    split_props: &'a BTreeMap<String, SplitSpec>,
+    allow_bigint: bool,
     temp_props: BTreeMap<String, String>,
+    used_idents: BTreeSet<String>,
+    added_temps: Vec<String>,
+    next_temp_id: usize,
     changed: bool,
 }
 
 impl BigIntPropRewriter<'_> {
+    fn alloc_temp(&mut self) -> String {
+        loop {
+            let name = format!("$bp{}", self.next_temp_id);
+            self.next_temp_id += 1;
+            if self.used_idents.insert(name.clone()) {
+                self.added_temps.push(name.clone());
+                return name;
+            }
+        }
+    }
+
+    fn visit_fn_scope(
+        &mut self,
+        params: &[String],
+        body: &mut Vec<Stmt>,
+        next_temps: BTreeMap<String, String>,
+    ) {
+        let prev_temps = std::mem::replace(&mut self.temp_props, next_temps);
+        let prev_idents = std::mem::replace(
+            &mut self.used_idents,
+            collect_all_idents_in_stmts(params, body),
+        );
+        let prev_added = std::mem::take(&mut self.added_temps);
+        let prev_id = std::mem::replace(&mut self.next_temp_id, 0);
+        self.visit_block_mut(body);
+        let new_temps = std::mem::replace(&mut self.added_temps, prev_added);
+        self.temp_props = prev_temps;
+        self.used_idents = prev_idents;
+        self.next_temp_id = prev_id;
+        if !new_temps.is_empty() {
+            let decls: Vec<(String, Option<Expr>)> =
+                new_temps.into_iter().map(|n| (n, None)).collect();
+            if let Some(Stmt::Lets(existing)) = body.first_mut() {
+                existing.extend(decls);
+            } else {
+                body.insert(0, Stmt::Lets(decls));
+            }
+        }
+    }
+
     fn with_temp_props<F: FnOnce(&mut Self)>(&mut self, next: BTreeMap<String, String>, f: F) {
         let prev = std::mem::replace(&mut self.temp_props, next);
         f(self);
         self.temp_props = prev;
     }
 
-    fn split_rhs_expr(&mut self, expr: Expr, prop: &str) -> (Expr, Expr) {
-        if let Some((lo, hi)) = parse_bigint_const(&expr) {
-            return (jsast::num(f64::from(lo)), jsast::num(f64::from(hi)));
-        }
-        if let Some((lo_ref, hi_ref)) = extract_pack_bigint(&expr) {
-            let mut lo = to_clean_i32_expr(lo_ref.clone());
-            let mut hi = to_clean_i32_expr(hi_ref.clone());
-            self.with_temp_props(BTreeMap::new(), |this| {
-                this.visit_expr_mut(&mut lo);
-                this.visit_expr_mut(&mut hi);
+    fn split_packed_or_ident_rhs(
+        &mut self,
+        expr: Expr,
+        prop: &str,
+        spec: SplitSpec,
+    ) -> Option<Vec<Expr>> {
+        if let Some(c) = parse_bigint_const_128(&expr) {
+            return Some(if spec.quad {
+                c.limbs
+                    .into_iter()
+                    .map(|v| jsast::num(f64::from(v)))
+                    .collect()
+            } else {
+                vec![
+                    jsast::num(f64::from(c.limbs[0])),
+                    jsast::num(f64::from(c.limbs[1])),
+                ]
             });
-            return (lo, hi);
+        }
+        if let Some(limbs) = extract_pack_bigint_limbs(&expr) {
+            let mut out: Vec<Expr> = match (spec.quad, limbs) {
+                (false, PackLimbs::OneUnsigned(a)) => {
+                    vec![to_clean_i32_expr(a.clone()), jsast::num(0.0)]
+                }
+                (true, PackLimbs::OneUnsigned(a)) => vec![
+                    to_clean_i32_expr(a.clone()),
+                    jsast::num(0.0),
+                    jsast::num(0.0),
+                    jsast::num(0.0),
+                ],
+                (false, PackLimbs::Two { l0, l1, .. }) => {
+                    vec![to_clean_i32_expr(l0.clone()), to_clean_i32_expr(l1.clone())]
+                }
+                (true, PackLimbs::Two { l0, l1, .. }) => vec![
+                    to_clean_i32_expr(l0.clone()),
+                    to_clean_i32_expr(l1.clone()),
+                    jsast::num(0.0),
+                    jsast::num(0.0),
+                ],
+                (true, PackLimbs::Four(ls)) => ls
+                    .into_iter()
+                    .map(|e| to_clean_i32_expr(e.clone()))
+                    .collect(),
+                (false, PackLimbs::Four(_)) => unreachable!("64-bit prop cannot have 4-limb pack"),
+            };
+            self.with_temp_props(BTreeMap::new(), |this| {
+                for limb in &mut out {
+                    this.visit_expr_mut(limb);
+                }
+            });
+            return Some(out);
         }
         if let Expr::Member(mut obj, k) = expr {
-            debug_assert_eq!(k, prop);
-            self.with_temp_props(BTreeMap::new(), |this| {
-                this.visit_expr_mut(&mut obj);
-            });
-            return (
-                Expr::Member(obj.clone(), format!("{prop}$lo")),
-                Expr::Member(obj, format!("{prop}$hi")),
+            if k == prop
+                || self
+                    .split_props
+                    .get(&k)
+                    .is_some_and(|rhs_spec| rhs_spec.quad == spec.quad && is_pure_obj(&obj))
+            {
+                self.with_temp_props(BTreeMap::new(), |this| {
+                    this.visit_expr_mut(&mut obj);
+                });
+                return Some(
+                    spec.suffixes()
+                        .iter()
+                        .map(|s| Expr::Member(obj.clone(), format!("{k}{s}")))
+                        .collect(),
+                );
+            }
+            return None;
+        }
+        if let Expr::Ident(v) = expr {
+            let shifts: &[u32] = if spec.quad {
+                &[0, 32, 64, 96]
+            } else {
+                &[0, 32]
+            };
+            return Some(
+                shifts
+                    .iter()
+                    .map(|&sh| unpack_bigint_var_limb(&v, sh, self.allow_bigint))
+                    .collect(),
             );
         }
-        unreachable!("validated split_rhs_expr must match Const, Pack, or MemberCopy");
+        None
+    }
+
+    fn unpack_temp_to_limbs(&self, tmp: &str, spec: SplitSpec) -> Vec<Expr> {
+        let shifts: &[u32] = if spec.quad {
+            &[0, 32, 64, 96]
+        } else {
+            &[0, 32]
+        };
+        shifts
+            .iter()
+            .map(|&sh| unpack_bigint_var_limb(tmp, sh, self.allow_bigint))
+            .collect()
+    }
+
+    fn expand_object_lit_with_hoists(
+        &mut self,
+        entries: Vec<(String, Expr)>,
+        out: &mut Vec<Stmt>,
+    ) -> Expr {
+        let needs_temp = |k: &str, v: &Expr| -> bool {
+            let Some(&spec) = self.split_props.get(k) else {
+                return false;
+            };
+            if parse_bigint_const_128(v).is_some()
+                || extract_pack_bigint_limbs(v).is_some()
+                || matches!(v, Expr::Ident(_))
+            {
+                return false;
+            }
+            if let Expr::Member(obj, rhs_k) = v {
+                if rhs_k == k
+                    || self
+                        .split_props
+                        .get(rhs_k)
+                        .is_some_and(|rs| rs.quad == spec.quad && is_pure_obj(obj))
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let last_hoist = entries.iter().rposition(|(k, v)| needs_temp(k, v));
+
+        let mut new_entries = Vec::with_capacity(entries.len() + 4);
+        for (idx, (k, mut v)) in entries.into_iter().enumerate() {
+            if let Some(&spec) = self.split_props.get(&k) {
+                self.changed = true;
+                if let Some(limbs) = self.split_packed_or_ident_rhs(v.clone(), &k, spec) {
+                    if last_hoist.is_some_and(|lh| idx < lh) {
+                        for (suf, limb) in spec.suffixes().iter().zip(limbs) {
+                            if is_pure_literal(&limb) {
+                                new_entries.push((format!("{k}{suf}"), limb));
+                            } else {
+                                let tmp = self.alloc_temp();
+                                out.push(Stmt::ExprStmt(jsast::assign(
+                                    AssignTarget::ident(tmp.clone()),
+                                    limb,
+                                )));
+                                new_entries.push((format!("{k}{suf}"), jsast::id(tmp)));
+                            }
+                        }
+                    } else {
+                        for (suf, limb) in spec.suffixes().iter().zip(limbs) {
+                            new_entries.push((format!("{k}{suf}"), limb));
+                        }
+                    }
+                } else {
+                    self.visit_expr_mut(&mut v);
+                    let tmp = self.alloc_temp();
+                    out.push(Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident(tmp.clone()),
+                        v,
+                    )));
+                    let limbs = self.unpack_temp_to_limbs(&tmp, spec);
+                    for (suf, limb) in spec.suffixes().iter().zip(limbs) {
+                        new_entries.push((format!("{k}{suf}"), limb));
+                    }
+                }
+            } else {
+                self.visit_expr_mut(&mut v);
+                if last_hoist.is_some_and(|lh| idx < lh) && !is_pure_literal(&v) {
+                    let tmp = self.alloc_temp();
+                    out.push(Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::ident(tmp.clone()),
+                        v,
+                    )));
+                    new_entries.push((k, jsast::id(tmp)));
+                } else {
+                    new_entries.push((k, v));
+                }
+            }
+        }
+        Expr::Object(new_entries)
     }
 
     fn split_temp_decl_init(
         &mut self,
         name: &str,
         prop: &str,
+        spec: SplitSpec,
         init: Option<Expr>,
-    ) -> [(String, Option<Expr>); 2] {
+    ) -> Vec<(String, Option<Expr>)> {
         self.changed = true;
         match init {
-            None => [(format!("{name}$lo"), None), (format!("{name}$hi"), None)],
+            None => spec
+                .suffixes()
+                .iter()
+                .map(|s| (format!("{name}{s}"), None))
+                .collect(),
             Some(Expr::Member(mut obj, _)) => {
                 self.visit_expr_mut(&mut obj);
-                [
-                    (
-                        format!("{name}$lo"),
-                        Some(Expr::Member(obj.clone(), format!("{prop}$lo"))),
-                    ),
-                    (
-                        format!("{name}$hi"),
-                        Some(Expr::Member(obj, format!("{prop}$hi"))),
-                    ),
-                ]
+                spec.suffixes()
+                    .iter()
+                    .map(|s| {
+                        (
+                            format!("{name}{s}"),
+                            Some(Expr::Member(obj.clone(), format!("{prop}{s}"))),
+                        )
+                    })
+                    .collect()
             }
             Some(_) => unreachable!("validated temp init"),
         }
@@ -692,56 +1555,107 @@ impl BigIntPropRewriter<'_> {
     /// Returns `None` if `stmt` was expanded and pushed into `out`, or `Some(stmt)` otherwise.
     fn try_expand_stmt(&mut self, stmt: Stmt, out: &mut Vec<Stmt>) -> Option<Stmt> {
         match stmt {
-            Stmt::Let(n, init)
-                if self
+            Stmt::Let(n, init) => {
+                if let Some((p, spec)) = self
                     .temp_props
                     .get(&n)
-                    .is_some_and(|p| self.split_props.contains(p)) =>
-            {
-                let p = self.temp_props[&n].clone();
-                let had_init = init.is_some();
-                let [(lo_name, lo_init), (hi_name, hi_init)] =
-                    self.split_temp_decl_init(&n, &p, init);
-                if had_init {
-                    out.push(Stmt::Let(lo_name, lo_init));
-                    out.push(Stmt::Let(hi_name, hi_init));
-                } else {
-                    out.push(Stmt::Lets(vec![(lo_name, None), (hi_name, None)]));
+                    .and_then(|p| self.split_props.get(p).map(|&s| (p.clone(), s)))
+                {
+                    let had_init = init.is_some();
+                    let decls = self.split_temp_decl_init(&n, &p, spec, init);
+                    if had_init {
+                        for (dn, di) in decls {
+                            out.push(Stmt::Let(dn, di));
+                        }
+                    } else {
+                        out.push(Stmt::Lets(decls));
+                    }
+                    return None;
                 }
-                None
+                if let Some(Expr::Object(entries)) = init {
+                    if entries
+                        .iter()
+                        .any(|(k, _)| self.split_props.contains_key(k))
+                    {
+                        let new_obj = self.expand_object_lit_with_hoists(entries, out);
+                        out.push(Stmt::Let(n, Some(new_obj)));
+                        return None;
+                    }
+                    return Some(Stmt::Let(n, Some(Expr::Object(entries))));
+                }
+                Some(Stmt::Let(n, init))
+            }
+            Stmt::Return(Some(Expr::Object(entries))) => {
+                if entries
+                    .iter()
+                    .any(|(k, _)| self.split_props.contains_key(k))
+                {
+                    let new_obj = self.expand_object_lit_with_hoists(entries, out);
+                    out.push(Stmt::Return(Some(new_obj)));
+                    return None;
+                }
+                Some(Stmt::Return(Some(Expr::Object(entries))))
             }
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match (&lhs, &*rhs) {
                 (AssignTarget::Ident(v), Expr::Member(obj, k))
                     if self.temp_props.get(v).is_some_and(|p| p == k)
-                        && self.split_props.contains(k) =>
+                        && self.split_props.contains_key(k) =>
                 {
+                    let spec = self.split_props[k];
                     let mut obj_cloned = (**obj).clone();
                     self.visit_expr_mut(&mut obj_cloned);
                     self.changed = true;
-                    out.push(Stmt::ExprStmt(jsast::assign(
-                        AssignTarget::ident(format!("{v}$lo")),
-                        Expr::Member(Box::new(obj_cloned.clone()), format!("{k}$lo")),
-                    )));
-                    out.push(Stmt::ExprStmt(jsast::assign(
-                        AssignTarget::ident(format!("{v}$hi")),
-                        Expr::Member(Box::new(obj_cloned), format!("{k}$hi")),
-                    )));
+                    for suf in spec.suffixes() {
+                        out.push(Stmt::ExprStmt(jsast::assign(
+                            AssignTarget::ident(format!("{v}{suf}")),
+                            Expr::Member(Box::new(obj_cloned.clone()), format!("{k}{suf}")),
+                        )));
+                    }
                     None
                 }
-                (AssignTarget::Member(lhs_obj, k), _) if self.split_props.contains(k) => {
+                (AssignTarget::Ident(_), Expr::Object(entries))
+                    if entries
+                        .iter()
+                        .any(|(k, _)| self.split_props.contains_key(k)) =>
+                {
+                    let Expr::Object(entries) = *rhs else {
+                        unreachable!()
+                    };
+                    let new_obj = self.expand_object_lit_with_hoists(entries, out);
+                    out.push(Stmt::ExprStmt(Expr::Assign(lhs, Box::new(new_obj))));
+                    None
+                }
+                (AssignTarget::Member(lhs_obj, k), _) if self.split_props.contains_key(k) => {
+                    let spec = self.split_props[k];
                     let mut lhs_obj = (**lhs_obj).clone();
                     self.visit_expr_mut(&mut lhs_obj);
                     let prop = k.clone();
-                    let (lo_rhs, hi_rhs) = self.split_rhs_expr(*rhs, &prop);
+                    let rhs_val = *rhs;
                     self.changed = true;
-                    out.push(Stmt::ExprStmt(jsast::assign(
-                        AssignTarget::member(lhs_obj.clone(), format!("{prop}$lo")),
-                        lo_rhs,
-                    )));
-                    out.push(Stmt::ExprStmt(jsast::assign(
-                        AssignTarget::member(lhs_obj, format!("{prop}$hi")),
-                        hi_rhs,
-                    )));
+                    let can_inline_ident = matches!(&rhs_val, Expr::Ident(v) if !ast_util::expr_mentions_ident(&lhs_obj, v));
+                    let limbs = if can_inline_ident || !matches!(&rhs_val, Expr::Ident(_)) {
+                        self.split_packed_or_ident_rhs(rhs_val.clone(), &prop, spec)
+                    } else {
+                        None
+                    };
+                    let limbs = if let Some(limbs) = limbs {
+                        limbs
+                    } else {
+                        let mut eval_rhs = rhs_val;
+                        self.visit_expr_mut(&mut eval_rhs);
+                        let tmp = self.alloc_temp();
+                        out.push(Stmt::ExprStmt(jsast::assign(
+                            AssignTarget::ident(tmp.clone()),
+                            eval_rhs,
+                        )));
+                        self.unpack_temp_to_limbs(&tmp, spec)
+                    };
+                    for (suf, limb) in spec.suffixes().iter().zip(limbs) {
+                        out.push(Stmt::ExprStmt(jsast::assign(
+                            AssignTarget::member(lhs_obj.clone(), format!("{prop}{suf}")),
+                            limb,
+                        )));
+                    }
                     None
                 }
                 _ => Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))),
@@ -768,20 +1682,19 @@ impl VisitMut for BigIntPropRewriter<'_> {
             Stmt::FunctionDecl { params, body, .. } => {
                 let inner_temps = collect_fn_unpack_temps(params, body)
                     .into_iter()
-                    .filter(|(_, p)| self.split_props.contains(p))
+                    .filter(|(_, p)| self.split_props.contains_key(p))
                     .collect();
-                self.with_temp_props(inner_temps, |this| this.visit_block_mut(body));
+                self.visit_fn_scope(params, body, inner_temps);
             }
             Stmt::Lets(decls) => {
                 let mut new_decls = Vec::with_capacity(decls.len());
                 for (n, mut init) in std::mem::take(decls) {
-                    if let Some(p) = self
+                    if let Some((p, spec)) = self
                         .temp_props
                         .get(&n)
-                        .filter(|p| self.split_props.contains(*p))
-                        .cloned()
+                        .and_then(|p| self.split_props.get(p).map(|&s| (p.clone(), s)))
                     {
-                        new_decls.extend(self.split_temp_decl_init(&n, &p, init));
+                        new_decls.extend(self.split_temp_decl_init(&n, &p, spec, init));
                     } else {
                         if let Some(e) = &mut init {
                             self.visit_expr_mut(e);
@@ -797,39 +1710,50 @@ impl VisitMut for BigIntPropRewriter<'_> {
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         if let Some((part, inner)) = match_unpack_bigint_part(expr) {
-            let suffix = match part {
-                UnpackPart::Lo => "$lo",
-                UnpackPart::Hi => "$hi",
-            };
             match inner {
-                Expr::Member(obj, k) if self.split_props.contains(k) => {
-                    let mut new_obj = (**obj).clone();
-                    self.visit_expr_mut(&mut new_obj);
-                    *expr = Expr::Member(Box::new(new_obj), format!("{k}{suffix}"));
-                    self.changed = true;
-                    return;
+                Expr::Member(obj, k) => {
+                    if let Some(&spec) = self.split_props.get(k) {
+                        let suffix = part.suffix(spec.quad);
+                        let mut new_obj = (**obj).clone();
+                        self.visit_expr_mut(&mut new_obj);
+                        *expr = Expr::Member(Box::new(new_obj), format!("{k}{suffix}"));
+                        self.changed = true;
+                        return;
+                    }
                 }
-                Expr::Ident(v)
-                    if self
-                        .temp_props
-                        .get(v)
-                        .is_some_and(|p| self.split_props.contains(p)) =>
-                {
-                    *expr = Expr::Ident(format!("{v}{suffix}"));
-                    self.changed = true;
-                    return;
+                Expr::Ident(v) => {
+                    if let Some(&spec) =
+                        self.temp_props.get(v).and_then(|p| self.split_props.get(p))
+                    {
+                        let suffix = part.suffix(spec.quad);
+                        *expr = Expr::Ident(format!("{v}{suffix}"));
+                        self.changed = true;
+                        return;
+                    }
                 }
                 _ => {}
             }
         }
         match expr {
+            Expr::Member(obj, k) if self.split_props.contains_key(k) => {
+                let spec = self.split_props[k];
+                let field = spec
+                    .typed
+                    .expect("plain read on split property requires typed field proof");
+                self.visit_expr_mut(obj);
+                *expr = reconstruct_bigint_member(obj, k, field, self.allow_bigint);
+                self.changed = true;
+            }
             Expr::Object(entries) => {
                 let mut new_entries = Vec::with_capacity(entries.len());
                 for (k, mut v) in std::mem::take(entries) {
-                    if self.split_props.contains(&k) {
-                        let (lo_expr, hi_expr) = self.split_rhs_expr(v, &k);
-                        new_entries.push((format!("{k}$lo"), lo_expr));
-                        new_entries.push((format!("{k}$hi"), hi_expr));
+                    if let Some(&spec) = self.split_props.get(&k) {
+                        let limbs = self
+                            .split_packed_or_ident_rhs(v, &k, spec)
+                            .expect("non-hoistable object literal split prop must be Const/Pack/MemberCopy/Ident");
+                        for (suf, limb) in spec.suffixes().iter().zip(limbs) {
+                            new_entries.push((format!("{k}{suf}"), limb));
+                        }
                         self.changed = true;
                     } else {
                         self.visit_expr_mut(&mut v);
@@ -844,16 +1768,22 @@ impl VisitMut for BigIntPropRewriter<'_> {
             Expr::Arrow(params, ArrowBody::Block(stmts)) => {
                 let inner_temps = collect_fn_unpack_temps(params, stmts)
                     .into_iter()
-                    .filter(|(_, p)| self.split_props.contains(p))
+                    .filter(|(_, p)| self.split_props.contains_key(p))
                     .collect();
-                self.with_temp_props(inner_temps, |this| this.visit_block_mut(stmts));
+                self.visit_fn_scope(params, stmts, inner_temps);
             }
             _ => jsast::walk_expr_mut(self, expr),
         }
     }
 }
 
-pub(super) fn split_bigint_props(lowered: &mut [LoweredRow], exclusions: &ProgramExclusions) {
+pub(super) fn split_bigint_props(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    lowered: &mut [LoweredRow],
+    exclusions: &ProgramExclusions,
+    opts: &Opts,
+) {
     let mut base_excluded: BTreeSet<String> = BTreeSet::new();
     for s in exclusions
         .raw_tokens
@@ -864,41 +1794,100 @@ pub(super) fn split_bigint_props(lowered: &mut [LoweredRow], exclusions: &Progra
         insert_excluded_prop_and_base(&mut base_excluded, s);
     }
 
-    let chunks = par_chunks(lowered.len());
-    let partials: Vec<(BTreeSet<String>, BTreeSet<String>)> = crate::par::map(&chunks, |range| {
-        let mut scanner = BigIntPropScanner {
-            base_excluded: &base_excluded,
-            excluded: BTreeSet::new(),
-            has_pack_write: BTreeSet::new(),
-        };
-        let empty = BTreeMap::new();
-        for row in &lowered[range.clone()] {
-            if let Some(item) = LoweredEntry::from_row(row).item() {
-                scanner.scan_stmt(&item.decl, &empty);
-            }
-        }
-        (scanner.excluded, scanner.has_pack_write)
-    });
+    let allow_typed_mixed = !matches!(opts.profile, Some(mires_object::opts::Profile::ReleaseSize));
+    let typed_fields = if allow_typed_mixed {
+        collect_typed_bigint_fields(table, live)
+    } else {
+        BTreeMap::new()
+    };
 
-    let mut excluded = base_excluded;
-    let mut has_pack_write: BTreeSet<String> = BTreeSet::new();
-    for (part_excl, part_writes) in partials {
-        excluded.extend(part_excl);
-        has_pack_write.extend(part_writes);
+    let chunks = par_chunks(lowered.len());
+    let partials: Vec<(BTreeSet<String>, BTreeMap<String, BigIntPropStats>)> =
+        crate::par::map(&chunks, |range| {
+            let mut scanner = BigIntPropScanner {
+                base_excluded: &base_excluded,
+                hard_excluded: BTreeSet::new(),
+                stats: BTreeMap::new(),
+            };
+            let empty = BTreeMap::new();
+            for row in &lowered[range.clone()] {
+                if let Some(item) = LoweredEntry::from_row(row).item() {
+                    scanner.scan_stmt(&item.decl, &empty);
+                }
+            }
+            (scanner.hard_excluded, scanner.stats)
+        });
+
+    let mut hard_excluded = base_excluded;
+    let mut combined_stats: BTreeMap<String, BigIntPropStats> = BTreeMap::new();
+    for (part_excl, part_stats) in partials {
+        hard_excluded.extend(part_excl);
+        for (prop, st) in part_stats {
+            let entry = combined_stats.entry(prop).or_default();
+            entry.unpack_reads += st.unpack_reads;
+            entry.pack_writes += st.pack_writes;
+            entry.plain_reads += st.plain_reads;
+            entry.plain_writes += st.plain_writes;
+            entry.needs_quad |= st.needs_quad;
+            entry.forbids_quad |= st.forbids_quad;
+        }
     }
 
-    let split_props: BTreeSet<String> = has_pack_write
-        .into_iter()
-        .filter(|p| !is_fixed_blacklisted_prop(p) && !excluded.contains(p))
-        .collect();
+    let mut split_props: BTreeMap<String, SplitSpec> = BTreeMap::new();
+    for (prop, st) in combined_stats {
+        if is_fixed_blacklisted_prop(&prop) || hard_excluded.contains(&prop) {
+            continue;
+        }
+        if st.plain_reads == 0 && st.plain_writes == 0 {
+            if st.pack_writes == 0 {
+                continue;
+            }
+            if st.needs_quad && st.forbids_quad {
+                continue;
+            }
+            split_props.insert(
+                prop,
+                SplitSpec {
+                    quad: st.needs_quad,
+                    typed: None,
+                },
+            );
+            continue;
+        }
+        if !allow_typed_mixed {
+            continue;
+        }
+        let Some(&typed) = typed_fields.get(&prop) else {
+            continue;
+        };
+        let quad = typed.is_quad();
+        if (!quad && st.needs_quad) || (quad && st.forbids_quad) {
+            continue;
+        }
+        if st.unpack_reads >= 2 && (st.unpack_reads + st.pack_writes) > st.plain_reads {
+            split_props.insert(
+                prop,
+                SplitSpec {
+                    quad,
+                    typed: Some(typed),
+                },
+            );
+        }
+    }
+
     if split_props.is_empty() {
         return;
     }
 
+    let allow_bigint = opts.ecma_target.supports_bigint_literals();
     par_for_each_lowered_mut(lowered, |item_name, item| {
         let mut rewriter = BigIntPropRewriter {
             split_props: &split_props,
+            allow_bigint,
             temp_props: BTreeMap::new(),
+            used_idents: BTreeSet::new(),
+            added_temps: Vec::new(),
+            next_temp_id: 0,
             changed: false,
         };
         rewriter.visit_stmt_mut(&mut item.decl);
@@ -2067,12 +3056,15 @@ impl ForwardTableFolder<'_> {
                         _ => None,
                     };
                     if let Some((lo, hi)) = pair {
-                        *expr = jsast::num(f64::from(match part {
-                            UnpackPart::Lo => lo,
-                            UnpackPart::Hi => hi,
-                        }));
-                        self.changed = true;
-                        return;
+                        if let Some(limb) = match part {
+                            UnpackPart::L0 => Some(lo),
+                            UnpackPart::L1 => Some(hi),
+                            UnpackPart::L2 | UnpackPart::L3 => None,
+                        } {
+                            *expr = jsast::num(f64::from(limb));
+                            self.changed = true;
+                            return;
+                        }
                     }
                 }
                 match expr {

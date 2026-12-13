@@ -2071,12 +2071,20 @@ fn is_fixed_blacklisted_bigint_prop(name: &str) -> bool {
             | mires_jsast::ptr::META
     ) || name.ends_with("$lo")
         || name.ends_with("$hi")
+        || name.ends_with("$l0")
+        || name.ends_with("$l1")
+        || name.ends_with("$l2")
+        || name.ends_with("$l3")
 }
 
 fn record_bigint_excluded(out: &mut BTreeSet<String>, name: &str) {
     if let Some(base) = name
         .strip_suffix("$lo")
         .or_else(|| name.strip_suffix("$hi"))
+        .or_else(|| name.strip_suffix("$l0"))
+        .or_else(|| name.strip_suffix("$l1"))
+        .or_else(|| name.strip_suffix("$l2"))
+        .or_else(|| name.strip_suffix("$l3"))
     {
         if !is_fixed_blacklisted_bigint_prop(base) {
             out.insert(base.to_owned());
@@ -2090,7 +2098,20 @@ fn is_fixed_bad_tag_str(s: &str) -> bool {
     matches!(s, "Ok" | "Err" | "Ready" | "Pending" | "")
 }
 
-fn rhs_may_be_packed_bigint_or_copy(expr: &Expr, prop: &str) -> bool {
+fn is_packed_bigint_bitor(expr: &Expr) -> bool {
+    match expr {
+        Expr::BigInt(_) => true,
+        Expr::Unary(jsast::UnOp::Neg, inner) => is_packed_bigint_bitor(inner),
+        Expr::Call(callee, _) => matches!(callee.as_ref(), Expr::Ident(n) if n == "BigInt"),
+        Expr::Binary(jsast::BinOp::Shl, l, _) => is_packed_bigint_bitor(l),
+        Expr::Binary(jsast::BinOp::BitOr, l, r) => {
+            is_packed_bigint_bitor(l) || is_packed_bigint_bitor(r)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn rhs_may_be_packed_bigint_or_copy(expr: &Expr, prop: &str) -> bool {
     match expr {
         Expr::BigInt(_) => true,
         Expr::Unary(jsast::UnOp::Neg, inner) => rhs_may_be_packed_bigint_or_copy(inner, prop),
@@ -2098,6 +2119,8 @@ fn rhs_may_be_packed_bigint_or_copy(expr: &Expr, prop: &str) -> bool {
         Expr::Binary(jsast::BinOp::BitOr, l, r) => {
             matches!(l.as_ref(), Expr::Binary(jsast::BinOp::Shl, ..))
                 || matches!(r.as_ref(), Expr::Binary(jsast::BinOp::Shl, ..))
+                || is_packed_bigint_bitor(l)
+                || is_packed_bigint_bitor(r)
         }
         Expr::Member(_, k) => k == prop,
         _ => false,
@@ -2254,7 +2277,11 @@ impl Visit for HoistPreScanner {
                     }
                     if (!is_fixed_blacklisted_bigint_prop(k)
                         || k.ends_with("$lo")
-                        || k.ends_with("$hi"))
+                        || k.ends_with("$hi")
+                        || k.ends_with("$l0")
+                        || k.ends_with("$l1")
+                        || k.ends_with("$l2")
+                        || k.ends_with("$l3"))
                         && rhs_may_be_packed_bigint_or_copy(rhs, k)
                     {
                         self.retain = true;
@@ -2691,7 +2718,7 @@ fn run_inner(
             .boundary_variants
             .extend(skipped.tag_bad_strings.iter().cloned());
     }
-    split_bigint_props(lowered, &exclusions);
+    split_bigint_props(table, live, lowered, &exclusions, opts);
     encode_internal_tags(lowered, &exclusions);
 
     let mut counter = 0usize;
