@@ -5385,3 +5385,121 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
         );
     }
 }
+
+#[test]
+fn compact_const_tables_promotes_small_release_speed_u8_slice_consts_to_typed_arrays() {
+    let u8_prefix = crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX;
+    let small_ok = format!("{u8_prefix}00000000000000a1");
+    let tiny_skip = format!("{u8_prefix}00000000000000a2");
+    let escaped_skip = format!("{u8_prefix}00000000000000a3");
+
+    let run_case = |profile: mires_object::opts::Profile, shadow_u8: bool| {
+        let mut table = BTreeMap::new();
+        let mut defined = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        let mut lowered = Vec::new();
+
+        if shadow_u8 {
+            defined.insert(JsName::new("Uint8Array".to_owned()));
+        }
+        for (name, bytes) in [
+            (&small_ok, vec![1u8, 2, 3, 4, 5, 6, 7, 8]),
+            (&tiny_skip, vec![9u8, 10, 11]),
+            (&escaped_skip, vec![12u8, 13, 14, 15]),
+        ] {
+            let decl = jsast::const_(
+                name,
+                jsast::array(bytes.into_iter().map(|b| Expr::Num(f64::from(b))).collect()),
+            );
+            let js_name = JsName::new(name.clone());
+            table.insert(js_name.clone(), make_link_item(name, ItemKind::Const, ""));
+            defined.insert(js_name.clone());
+            live.insert(js_name);
+            lowered.push(make_lowered_row(name, decl));
+        }
+        let use_fn = jsast::function(
+            "use_consts",
+            vec![],
+            vec![Stmt::Return(Some(jsast::array(vec![
+                Expr::Object(vec![
+                    ("$b".to_owned(), jsast::id(&small_ok)),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(8.0)),
+                ]),
+                Expr::Object(vec![
+                    ("$b".to_owned(), jsast::id(&tiny_skip)),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(3.0)),
+                ]),
+                jsast::id(&escaped_skip),
+            ])))],
+        );
+        let fn_name = JsName::new("use_consts".to_owned());
+        table.insert(
+            fn_name.clone(),
+            make_link_item("use_consts", ItemKind::Fn, ""),
+        );
+        defined.insert(fn_name.clone());
+        live.insert(fn_name);
+        lowered.push(make_lowered_row("use_consts", use_fn));
+
+        let opts = Opts {
+            profile: Some(profile),
+            ..Opts::default()
+        };
+        let exclusions = collect_program_exclusions(&table, &lowered, &live);
+        let mutated = BTreeSet::new();
+        let _ = super::tables::compact_const_tables(
+            &table,
+            &mut lowered,
+            &defined,
+            &live,
+            &exclusions,
+            &mutated,
+            &opts,
+        );
+        let find_js = |target: &str| {
+            jsast::stmt_to_string(
+                &lowered
+                    .iter()
+                    .find(|r| r.0.as_str() == target)
+                    .unwrap()
+                    .1
+                    .as_ref()
+                    .unwrap()
+                    .decl,
+            )
+        };
+        (
+            find_js(&small_ok),
+            find_js(&tiny_skip),
+            find_js(&escaped_skip),
+        )
+    };
+
+    let (ok_js, tiny_js, esc_js) = run_case(mires_object::opts::Profile::ReleaseSpeed, false);
+    assert!(
+        ok_js.contains("new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])"),
+        "ReleaseSpeed must promote >=4-byte slice-only $msb$h* consts to Uint8Array: {ok_js}"
+    );
+    assert!(
+        !tiny_js.contains("Uint8Array"),
+        "<4-byte slice const must stay plain array: {tiny_js}"
+    );
+    assert!(
+        !esc_js.contains("Uint8Array"),
+        "bare-escaping $msb$h* const must stay plain array: {esc_js}"
+    );
+
+    let (size_ok_js, _, _) = run_case(mires_object::opts::Profile::ReleaseSize, false);
+    assert!(
+        !size_ok_js.contains("Uint8Array"),
+        "ReleaseSize must not expand small slice consts with new Uint8Array(...): {size_ok_js}"
+    );
+
+    let (shadowed_ok_js, _, _) = run_case(mires_object::opts::Profile::ReleaseSpeed, true);
+    assert!(
+        !shadowed_ok_js.contains("Uint8Array"),
+        "shadowed Uint8Array binding must block typed-array promotion: {shadowed_ok_js}"
+    );
+}

@@ -2487,10 +2487,17 @@ pub(super) fn compact_const_tables(
 ) -> bool {
     let ecma_target = opts.ecma_target;
     let uint8_shadowed = defined.contains("Uint8Array");
+    let promote_small_u8_ta =
+        opts.profile == Some(mires_object::opts::Profile::ReleaseSpeed) && !uint8_shadowed;
 
-    // 1. Identify large unpooled proven-`u8` (`$msb$h*`) slice-only backing arrays (`len >= 32`)
-    //    whose every occurrence across the program is strictly `{ $b: <ident>, $o: 0, $l: <len> }`.
+    // 1. Identify unpooled proven-`u8` (`$msb$h*`) slice-only backing arrays whose every
+    //    occurrence across the program is strictly `{ $b: <ident>, $o: 0, $l: <len> }`:
+    //    - large (`len >= 32`) arrays compact to `__rt.hex_u8(...)` when smaller;
+    //    - under `ReleaseSpeed`, remaining `len >= 4` arrays wrap in `new Uint8Array([...])` so
+    //      `chunks_exact`/`array_ref`/`copy_nonoverlapping` stay monomorphic `Uint8Array` with
+    //      zero `Array:Proxy` fallback.
     let mut slice_u8_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut speed_u8_ta_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for row in lowered.iter() {
         let entry = LoweredEntry::from_row(row);
         let name = entry.name;
@@ -2517,28 +2524,50 @@ pub(super) fn compact_const_tables(
         let Stmt::Const(decl_name, Expr::Array(elems)) = &item.decl else {
             continue;
         };
-        if decl_name != name.as_str() || elems.len() < COMPACT_HEX_U8_MIN_LEN {
+        if decl_name != name.as_str() {
+            continue;
+        }
+        let min_len = if promote_small_u8_ta {
+            4
+        } else {
+            COMPACT_HEX_U8_MIN_LEN
+        };
+        if elems.len() < min_len {
             continue;
         }
         let Some(bytes) = parse_u8_array_elems(elems) else {
             continue;
         };
-        let plain_len = 2 + plain_u8_array_elems_len(&bytes);
-        let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + bytes.len() * 2;
-        if encoded_len + COMPACT_HEX_U8_MIN_SAVINGS <= plain_len {
-            slice_u8_cands.insert(name.as_str().to_owned(), bytes);
+        if bytes.len() >= COMPACT_HEX_U8_MIN_LEN {
+            let plain_len = 2 + plain_u8_array_elems_len(&bytes);
+            let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + bytes.len() * 2;
+            if encoded_len + COMPACT_HEX_U8_MIN_SAVINGS <= plain_len {
+                slice_u8_cands.insert(name.as_str().to_owned(), bytes);
+                continue;
+            }
+        }
+        if promote_small_u8_ta {
+            speed_u8_ta_cands.insert(name.as_str().to_owned(), bytes);
         }
     }
-    if !slice_u8_cands.is_empty() {
+    if !slice_u8_cands.is_empty() || !speed_u8_ta_cands.is_empty() {
         disqualify_non_lowered_refs(table, lowered, live, |keep| {
             slice_u8_cands.retain(|k, _| keep(k));
+            speed_u8_ta_cands.retain(|k, _| keep(k));
         });
         let cand_lens: BTreeMap<String, usize> = slice_u8_cands
             .iter()
+            .chain(speed_u8_ta_cands.iter())
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
         let states = verify_slice_only_const_uses(lowered, live, &cand_lens);
         slice_u8_cands.retain(|k, _| {
+            matches!(
+                states.get(k),
+                Some(SliceUseState::Active { uses, .. }) if *uses >= 1
+            )
+        });
+        speed_u8_ta_cands.retain(|k, _| {
             matches!(
                 states.get(k),
                 Some(SliceUseState::Active { uses, .. }) if *uses >= 1
@@ -2562,6 +2591,16 @@ pub(super) fn compact_const_tables(
             item.decl = Stmt::Const(name.as_str().to_owned(), init);
             item.refs = super::super::compile::refs_of(&item.decl, name);
             used_rt = true;
+            continue;
+        }
+        if let Some(bytes) = speed_u8_ta_cands.remove(name.as_str()) {
+            let elems = bytes
+                .into_iter()
+                .map(|b| jsast::num(f64::from(b)))
+                .collect();
+            let init = jsast::new(jsast::id("Uint8Array"), vec![jsast::array(elems)]);
+            item.decl = Stmt::Const(name.as_str().to_owned(), init);
+            item.refs = super::super::compile::refs_of(&item.decl, name);
             continue;
         }
         let is_top_const_or_let = match &item.decl {

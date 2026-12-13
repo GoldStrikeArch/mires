@@ -2824,6 +2824,13 @@ pub fn uninit_with_plans(
         return super::constant::flat_i64_array_zero_expr(info);
     }
     match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Array { element, length }) if *length > 0 => {
+            if let Some((ctor, _)) = super::rvalue::typed_array_ctor(table, *element) {
+                jsast::new(jsast::id(ctor), vec![jsast::num(*length as f64)])
+            } else {
+                jsast::new(jsast::id("Array"), vec![jsast::num(*length as f64)])
+            }
+        }
         Some(TypeKind::Array { length, .. }) => {
             jsast::new(jsast::id("Array"), vec![jsast::num(*length as f64)])
         }
@@ -5500,5 +5507,113 @@ mod tests {
         );
         let names: BTreeSet<JsName> = lowered.iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(names, BTreeSet::from([helper_b, helper_a]));
+    }
+
+    #[test]
+    fn uninit_with_plans_uses_typed_arrays_for_nonzero_primitive_arrays() {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let arr_u8 = TypeId(4);
+        let arr_u32 = TypeId(5);
+        let arr_empty = TypeId(6);
+        let arr_bool = TypeId(7);
+        let plain_js = |id: TypeId, int: Option<(bool, IntWidth)>| JsFacts {
+            int: int.map(|(signed, width)| mires_object::jir::types::IntFacts { signed, width }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: matches!(int, Some((false, IntWidth::W8))),
+            fields: Vec::new(),
+        };
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: plain_js(u8_ty, Some((false, IntWidth::W8))),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: plain_js(u32_ty, Some((false, IntWidth::W32))),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: plain_js(bool_ty, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr_u8,
+            name: None,
+            kind: TypeKind::Array {
+                element: u8_ty,
+                length: 64,
+            },
+            layout: LayoutFacts::sized(64, std::num::NonZeroU64::new(1).unwrap()),
+            js: plain_js(arr_u8, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr_u32,
+            name: None,
+            kind: TypeKind::Array {
+                element: u32_ty,
+                length: 16,
+            },
+            layout: LayoutFacts::sized(64, std::num::NonZeroU64::new(4).unwrap()),
+            js: plain_js(arr_u32, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr_empty,
+            name: None,
+            kind: TypeKind::Array {
+                element: u8_ty,
+                length: 0,
+            },
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: plain_js(arr_empty, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr_bool,
+            name: None,
+            kind: TypeKind::Array {
+                element: bool_ty,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+            js: plain_js(arr_bool, None),
+        });
+        assert_eq!(
+            jsast::expr_to_string(&uninit_with_plans(&interns.types, arr_u8, None, None)),
+            "new Uint8Array(64)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&uninit_with_plans(&interns.types, arr_u32, None, None)),
+            "new Uint32Array(16)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&uninit_with_plans(&interns.types, arr_empty, None, None)),
+            "new Array(0)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&uninit_with_plans(&interns.types, arr_bool, None, None)),
+            "new Array(4)"
+        );
     }
 }

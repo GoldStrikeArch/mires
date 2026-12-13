@@ -630,6 +630,9 @@ pub(super) fn fold_constants_and_switches(
         if !local_names.is_empty() && (pre.has_local_ident_slice || strip_changed) {
             changed |= elide_dead_source_slices(body, local_names);
         }
+        if !local_names.is_empty() && pre.has_local_obj_lit {
+            changed |= unwrap_single_field_read_obj_lits(body, local_names);
+        }
         changed |= fold_stmt_list_with_hint(body, local_names, Some(pre.has_int_typed_array_new));
         if pre.has_if_else {
             changed |= strip_dead_else_in_stmts(body);
@@ -1534,11 +1537,16 @@ fn is_pure_non_throwing_overwrite_rhs(
     }
 }
 
-fn analyze_dead_obj_fields(
+struct ObjFieldAudit {
+    dead_writes: BTreeSet<(String, String)>,
+    single_read_fields: BTreeMap<String, String>,
+}
+
+fn audit_obj_fields(
     body: &[Stmt],
     cands: &mut BTreeMap<String, ObjLitProps>,
     safe_no_tdz: &HashSet<String>,
-) -> BTreeSet<(String, String)> {
+) -> ObjFieldAudit {
     struct Audit<'a> {
         cands: &'a mut BTreeMap<String, ObjLitProps>,
         safe_no_tdz: &'a HashSet<String>,
@@ -1725,18 +1733,47 @@ fn analyze_dead_obj_fields(
     };
     audit.visit_stmts(body);
 
-    let mut dead = BTreeSet::new();
-    for key in audit.pure_written {
+    let mut dead_writes = BTreeSet::new();
+    for key in &audit.pure_written {
         if audit.cands.contains_key(&key.0)
-            && !audit.externally_read.contains(&key)
-            && !audit.unsafe_written.contains(&key)
-            && !(audit.self_read_written.contains(&key)
-                && audit.non_num_pure_written.contains(&key))
+            && !audit.externally_read.contains(key)
+            && !audit.unsafe_written.contains(key)
+            && !(audit.self_read_written.contains(key) && audit.non_num_pure_written.contains(key))
         {
-            dead.insert(key);
+            dead_writes.insert(key.clone());
         }
     }
-    dead
+
+    let mut written_objs: BTreeSet<&str> = BTreeSet::new();
+    for (obj, _) in audit.pure_written.iter().chain(audit.unsafe_written.iter()) {
+        written_objs.insert(obj.as_str());
+    }
+    let mut read_fields_by_obj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (obj, prop) in &audit.externally_read {
+        if audit.cands.contains_key(obj) && !written_objs.contains(obj.as_str()) {
+            read_fields_by_obj
+                .entry(obj.as_str())
+                .or_default()
+                .push(prop.as_str());
+        }
+    }
+    let mut single_read_fields = BTreeMap::new();
+    for (obj, props) in read_fields_by_obj {
+        if let [sole] = props.as_slice() {
+            if audit
+                .cands
+                .get(obj)
+                .is_some_and(|p| p.own_props.contains(*sole))
+            {
+                single_read_fields.insert(obj.to_owned(), (*sole).to_owned());
+            }
+        }
+    }
+
+    ObjFieldAudit {
+        dead_writes,
+        single_read_fields,
+    }
 }
 
 fn is_dead_obj_field_write(expr: &Expr, dead: &BTreeSet<(String, String)>) -> bool {
@@ -1800,11 +1837,129 @@ fn remove_dead_write_only_obj_fields(body: &mut Vec<Stmt>, local_names: &HashSet
     if cands.is_empty() {
         return false;
     }
-    let dead = analyze_dead_obj_fields(body, &mut cands, &safe_no_tdz);
-    if dead.is_empty() {
+    let audit = audit_obj_fields(body, &mut cands, &safe_no_tdz);
+    if audit.dead_writes.is_empty() {
         return false;
     }
-    strip_dead_obj_field_writes(body, &dead)
+    strip_dead_obj_field_writes(body, &audit.dead_writes)
+}
+
+/// Unwraps non-escaping, never-mutated local object literals (`g = { used: expr, other: 0 }`)
+/// when every read of `g` accesses the same single own property `used` and all other property
+/// initializers are strictly pure, replacing `g = { ... }` with `g = expr` and `g.used` with `g`.
+fn unwrap_single_field_read_obj_lits(body: &mut [Stmt], local_names: &HashSet<String>) -> bool {
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return false;
+    }
+    let (mut cands, safe_no_tdz) = collect_non_escaping_obj_lit_candidates(body, local_names, &rw);
+    if cands.is_empty() {
+        return false;
+    }
+    let audit = audit_obj_fields(body, &mut cands, &safe_no_tdz);
+    if audit.single_read_fields.is_empty() {
+        return false;
+    }
+
+    // Verify all dropped sibling initializers are strictly pure and non-throwing.
+    let mut approved: BTreeMap<String, String> = BTreeMap::new();
+    visit_local_blocks(body, |stmts| {
+        for stmt in stmts {
+            for (name, entries) in
+                extract_obj_lit_defs(stmt, |n| audit.single_read_fields.contains_key(n))
+            {
+                let sole = &audit.single_read_fields[name];
+                let mut found_sole = false;
+                let mut others_pure = true;
+                for (k, v) in entries {
+                    if k == sole {
+                        found_sole = true;
+                    } else if !is_pure_non_throwing_overwrite_rhs(v, name, &safe_no_tdz, &cands) {
+                        others_pure = false;
+                        break;
+                    }
+                }
+                if found_sole && others_pure {
+                    approved.insert(name.to_owned(), sole.clone());
+                }
+            }
+        }
+    });
+    if approved.is_empty() {
+        return false;
+    }
+
+    fn take_sole_field(rhs: &mut Expr, sole: &str) -> bool {
+        let Expr::Object(entries) = rhs else {
+            return false;
+        };
+        let Some(pos) = entries.iter().position(|(k, _)| k == sole) else {
+            return false;
+        };
+        let (_, val) = entries.swap_remove(pos);
+        *rhs = val;
+        true
+    }
+
+    struct Unwrapper<'a> {
+        approved: &'a BTreeMap<String, String>,
+        changed: bool,
+    }
+    impl VisitMut for Unwrapper<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => return,
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                    if let Some(sole) = self.approved.get(name.as_str()) {
+                        if take_sole_field(rhs, sole) {
+                            self.changed = true;
+                        }
+                    }
+                }
+                Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs) => {
+                    if let Some(sole) = self.approved.get(name.as_str()) {
+                        if take_sole_field(rhs, sole) {
+                            self.changed = true;
+                        }
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls {
+                        if let Some(rhs) = init {
+                            if let Some(sole) = self.approved.get(name.as_str()) {
+                                if take_sole_field(rhs, sole) {
+                                    self.changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            jsast::walk_stmt_mut(self, stmt);
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Some((obj, prop)) = static_ident_prop_expr(expr) {
+                if self.approved.get(obj).is_some_and(|sole| sole == prop) {
+                    *expr = Expr::Ident(obj.to_owned());
+                    self.changed = true;
+                    return;
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    let mut unwrapper = Unwrapper {
+        approved: &approved,
+        changed: false,
+    };
+    for stmt in body.iter_mut() {
+        unwrapper.visit_stmt_mut(stmt);
+    }
+    unwrapper.changed
 }
 
 fn is_ident_plus_one(expr: &Expr, var: &str) -> bool {
@@ -1960,50 +2115,236 @@ fn match_exit_cond(cond: &Expr) -> Option<(&str, u32)> {
     (bound <= i32::MAX as u32).then_some((idx, bound))
 }
 
-fn is_matching_break_block(stmts: &[Stmt], outer_lbl: Option<&str>) -> bool {
-    matches!(
-        stmts,
-        [Stmt::Break(b_lbl)] if b_lbl.as_deref().is_none_or(|l| Some(l) == outer_lbl)
-    )
+struct CountedLoopParts<'a> {
+    idx_var: &'a str,
+    bound: u32,
+    cond: &'a Expr,
+    fill_body: &'a [Stmt],
+    exit_tail: &'a [Stmt],
+}
+
+fn has_target_loop_transfer_or_raw(stmts: &[Stmt], outer_lbl: Option<&str>) -> bool {
+    struct Scan<'a> {
+        outer_lbl: Option<&'a str>,
+        loop_depth: usize,
+        switch_depth: usize,
+        outer_shadowed: usize,
+        found: bool,
+    }
+    impl Scan<'_> {
+        fn scan_stmts(&mut self, stmts: &[Stmt]) {
+            for s in stmts {
+                if self.found {
+                    return;
+                }
+                self.scan_stmt(s);
+            }
+        }
+        fn scan_stmt(&mut self, stmt: &Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Break(None) => {
+                    if self.loop_depth == 0 && self.switch_depth == 0 {
+                        self.found = true;
+                    }
+                }
+                Stmt::Continue(None) => {
+                    if self.loop_depth == 0 {
+                        self.found = true;
+                    }
+                }
+                Stmt::Break(Some(lbl)) | Stmt::Continue(Some(lbl)) => {
+                    if self.outer_shadowed == 0 && self.outer_lbl == Some(lbl.as_str()) {
+                        self.found = true;
+                    }
+                }
+                Stmt::Block(b) => self.scan_stmts(b),
+                Stmt::If(c, tb, eb) => {
+                    self.scan_expr(c);
+                    self.scan_stmts(tb);
+                    if let Some(e) = eb {
+                        self.scan_stmts(e);
+                    }
+                }
+                Stmt::While(c, b) => {
+                    self.scan_expr(c);
+                    self.loop_depth += 1;
+                    self.scan_stmts(b);
+                    self.loop_depth -= 1;
+                }
+                Stmt::LoopForever(b) => {
+                    self.loop_depth += 1;
+                    self.scan_stmts(b);
+                    self.loop_depth -= 1;
+                }
+                Stmt::Switch(d, cases) => {
+                    self.scan_expr(d);
+                    self.switch_depth += 1;
+                    for c in cases {
+                        for test in c.tests() {
+                            self.scan_expr(test);
+                        }
+                        self.scan_stmts(c.body());
+                    }
+                    self.switch_depth -= 1;
+                }
+                Stmt::Labeled(lbl, inner) => {
+                    let shadows = self.outer_lbl == Some(lbl.as_str());
+                    if shadows {
+                        self.outer_shadowed += 1;
+                    }
+                    self.scan_stmt(inner);
+                    if shadows {
+                        self.outer_shadowed -= 1;
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    self.scan_stmts(body);
+                    self.scan_stmts(handler);
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn scan_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            if matches!(expr, Expr::Raw(_)) {
+                self.found = true;
+                return;
+            }
+            if !matches!(expr, Expr::Arrow(..)) {
+                jsast::walk_expr(self, expr);
+            }
+        }
+    }
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            self.scan_stmt(stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            self.scan_expr(expr);
+        }
+    }
+    let mut scan = Scan {
+        outer_lbl,
+        loop_depth: 0,
+        switch_depth: 0,
+        outer_shadowed: 0,
+        found: false,
+    };
+    scan.scan_stmts(stmts);
+    scan.found
+}
+
+fn is_trivia_stmt(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Loc(_) | Stmt::Comment(_))
+}
+
+/// Matches a loop exit block that unconditionally leaves the loop without ever continuing or
+/// falling through back to the header, returning the statements to run in place of the loop
+/// (with any trailing `break` targeting this loop stripped).
+fn extract_unconditional_loop_exit<'a>(
+    stmts: &'a [Stmt],
+    outer_lbl: Option<&str>,
+) -> Option<&'a [Stmt]> {
+    let last_idx = stmts.iter().rposition(|s| !is_trivia_stmt(s))?;
+    let prefix = &stmts[..last_idx];
+    let last = &stmts[last_idx];
+    if prefix.iter().any(|s| {
+        matches!(
+            s,
+            Stmt::Let(..) | Stmt::Lets(..) | Stmt::Const(..) | Stmt::FunctionDecl { .. }
+        )
+    }) {
+        return None;
+    }
+    if has_target_loop_transfer_or_raw(prefix, outer_lbl) {
+        return None;
+    }
+    match last {
+        Stmt::Break(b_lbl) if b_lbl.as_deref().is_none_or(|l| Some(l) == outer_lbl) => Some(prefix),
+        Stmt::Return(_) | Stmt::Throw(_)
+            if !has_target_loop_transfer_or_raw(std::slice::from_ref(last), outer_lbl) =>
+        {
+            Some(&stmts[..=last_idx])
+        }
+        _ => None,
+    }
 }
 
 fn extract_loop_forever_parts<'a>(
     body: &'a [Stmt],
     outer_lbl: Option<&str>,
-) -> Option<(&'a str, u32, &'a [Stmt])> {
-    if let [Stmt::If(cond, then_b, Some(else_b))] = body {
-        if is_matching_break_block(else_b, outer_lbl) {
-            let (idx, bound) = match_continue_cond(cond)?;
-            return Some((idx, bound, then_b.as_slice()));
-        }
-        if is_matching_break_block(then_b, outer_lbl) {
-            let (idx, bound) = match_exit_cond(cond)?;
-            return Some((idx, bound, else_b.as_slice()));
+) -> Option<CountedLoopParts<'a>> {
+    let first_idx = body.iter().position(|s| !is_trivia_stmt(s))?;
+    let has_later_exec = body[first_idx + 1..].iter().any(|s| !is_trivia_stmt(s));
+    if !has_later_exec {
+        if let Stmt::If(cond, then_b, Some(else_b)) = &body[first_idx] {
+            if let Some(exit_tail) = extract_unconditional_loop_exit(else_b, outer_lbl) {
+                let (idx_var, bound) = match_continue_cond(cond)?;
+                return Some(CountedLoopParts {
+                    idx_var,
+                    bound,
+                    cond,
+                    fill_body: then_b.as_slice(),
+                    exit_tail,
+                });
+            }
+            if let Some(exit_tail) = extract_unconditional_loop_exit(then_b, outer_lbl) {
+                let (idx_var, bound) = match_exit_cond(cond)?;
+                return Some(CountedLoopParts {
+                    idx_var,
+                    bound,
+                    cond,
+                    fill_body: else_b.as_slice(),
+                    exit_tail,
+                });
+            }
         }
         return None;
     }
-    if body.len() >= 2 {
-        if let Stmt::If(exit_cond, then_b, None) = &body[0] {
-            if is_matching_break_block(then_b, outer_lbl) {
-                let (idx, bound) = match_exit_cond(exit_cond)?;
-                return Some((idx, bound, &body[1..]));
-            }
+    if let Stmt::If(exit_cond, then_b, None) = &body[first_idx] {
+        if let Some(exit_tail) = extract_unconditional_loop_exit(then_b, outer_lbl) {
+            let (idx_var, bound) = match_exit_cond(exit_cond)?;
+            return Some(CountedLoopParts {
+                idx_var,
+                bound,
+                cond: exit_cond,
+                fill_body: &body[first_idx + 1..],
+                exit_tail,
+            });
         }
     }
     None
 }
 
-fn extract_counted_loop_parts(stmt: &Stmt) -> Option<(&str, u32, &[Stmt])> {
+fn extract_counted_loop_parts(stmt: &Stmt) -> Option<CountedLoopParts<'_>> {
     match stmt {
         Stmt::While(cond, body) => {
-            let (idx, bound) = match_continue_cond(cond)?;
-            Some((idx, bound, body.as_slice()))
+            let (idx_var, bound) = match_continue_cond(cond)?;
+            Some(CountedLoopParts {
+                idx_var,
+                bound,
+                cond,
+                fill_body: body.as_slice(),
+                exit_tail: &[],
+            })
         }
         Stmt::LoopForever(body) => extract_loop_forever_parts(body, None),
         Stmt::Labeled(lbl, inner) => match inner.as_ref() {
             Stmt::While(cond, body) => {
-                let (idx, bound) = match_continue_cond(cond)?;
-                Some((idx, bound, body.as_slice()))
+                let (idx_var, bound) = match_continue_cond(cond)?;
+                Some(CountedLoopParts {
+                    idx_var,
+                    bound,
+                    cond,
+                    fill_body: body.as_slice(),
+                    exit_tail: &[],
+                })
             }
             Stmt::LoopForever(body) => extract_loop_forever_parts(body, Some(lbl.as_str())),
             _ => None,
@@ -2016,6 +2357,7 @@ fn flatten_expr_stmts(stmts: &[Stmt]) -> Option<Vec<&Expr>> {
     let mut out = Vec::new();
     for stmt in stmts {
         match stmt {
+            Stmt::Loc(_) | Stmt::Comment(_) => {}
             Stmt::ExprStmt(Expr::Seq(arms)) => out.extend(arms.iter()),
             Stmt::ExprStmt(expr) => out.push(expr),
             _ => return None,
@@ -2335,9 +2677,64 @@ struct ZeroFillCtx<'a> {
     deleted_reads: HashMap<String, usize>,
 }
 
-enum ZeroFillAction {
-    Delete,
-    SetIdx(String, u32),
+struct ZeroFillReplacement {
+    set_idx: Option<(String, u32)>,
+    exit_tail: Vec<Stmt>,
+    deleted_reads: HashMap<String, usize>,
+}
+
+fn match_zero_offset_index<'a>(
+    key: &'a Expr,
+    idx_var: &str,
+    tracker: &ZeroFillTracker,
+) -> Option<Option<&'a str>> {
+    let check_zero = |expr: &'a Expr| -> Option<Option<&'a str>> {
+        if exact_int_lit(expr) == Some(0) {
+            Some(None)
+        } else if let Expr::Ident(z) = expr {
+            (z != idx_var && tracker.known_zero.contains(z.as_str())).then_some(Some(z.as_str()))
+        } else {
+            None
+        }
+    };
+    match key {
+        Expr::Ident(k) if k == idx_var => Some(None),
+        Expr::Binary(BinOp::Add, lhs, rhs) => {
+            if matches!(lhs.as_ref(), Expr::Ident(k) if k == idx_var) {
+                check_zero(rhs)
+            } else if matches!(rhs.as_ref(), Expr::Ident(k) if k == idx_var) {
+                check_zero(lhs)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn visit_ident_reads_expr(expr: &Expr, mut f: impl FnMut(&str)) {
+    struct ReadVisit<F>(F);
+    impl<F: FnMut(&str)> Visit for ReadVisit<F> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(id) => (self.0)(id),
+                Expr::Assign(lhs, rhs) => {
+                    jsast::walk_assign_target(self, lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(id) = lhs {
+                        (self.0)(id);
+                    } else {
+                        jsast::walk_assign_target(self, lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    ReadVisit(&mut f).visit_expr(expr);
 }
 
 fn try_match_zero_fill_loop(
@@ -2346,38 +2743,43 @@ fn try_match_zero_fill_loop(
     in_try: bool,
     tracker: &ZeroFillTracker,
     ctx: &ZeroFillCtx<'_>,
-) -> Option<ZeroFillAction> {
+) -> Option<ZeroFillReplacement> {
     let stmt = &stmts[loop_idx];
-    let (idx_var, bound, body) = extract_counted_loop_parts(stmt)?;
+    let parts = extract_counted_loop_parts(stmt)?;
+    let idx_var = parts.idx_var;
+    let bound = parts.bound;
     if !tracker.known_zero.contains(idx_var) || !ZeroFillTracker::is_eligible_local(idx_var, ctx) {
         return None;
     }
-    let ops = flatten_expr_stmts(body)?;
+    let ops = flatten_expr_stmts(parts.fill_body)?;
     if ops.is_empty() {
         return None;
     }
 
     let mut idx_incremented = false;
     let mut zero_writes = 0usize;
+    let mut zero_index_locals: BTreeSet<&str> = BTreeSet::new();
     let mut secondary_counters: BTreeSet<&str> = BTreeSet::new();
 
     for op in ops {
         if let Expr::Assign(AssignTarget::Index(base, key), rhs) = op {
-            if let Expr::Ident(k) = key.as_ref() {
-                let base_matches = match base.as_ref() {
-                    Expr::Ident(arr) => {
-                        arr != idx_var && tracker.fresh_zero_ta.get(arr.as_str()) == Some(&bound)
+            let base_matches = match base.as_ref() {
+                Expr::Ident(arr) => {
+                    arr != idx_var && tracker.fresh_zero_ta.get(arr.as_str()) == Some(&bound)
+                }
+                _ => static_ident_prop_expr(base).is_some_and(|(obj, prop)| {
+                    obj != idx_var
+                        && tracker
+                            .fresh_obj_ta_field
+                            .get(&(obj.to_owned(), prop.to_owned()))
+                            == Some(&bound)
+                }),
+            };
+            if !idx_incremented && exact_int_lit(rhs) == Some(0) && base_matches {
+                if let Some(zero_local) = match_zero_offset_index(key, idx_var, tracker) {
+                    if let Some(z) = zero_local {
+                        zero_index_locals.insert(z);
                     }
-                    _ => static_ident_prop_expr(base).is_some_and(|(obj, prop)| {
-                        obj != idx_var
-                            && tracker
-                                .fresh_obj_ta_field
-                                .get(&(obj.to_owned(), prop.to_owned()))
-                                == Some(&bound)
-                    }),
-                };
-                if !idx_incremented && k == idx_var && exact_int_lit(rhs) == Some(0) && base_matches
-                {
                     zero_writes += 1;
                     continue;
                 }
@@ -2405,18 +2807,34 @@ fn try_match_zero_fill_loop(
     if zero_writes == 0 || !idx_incremented {
         return None;
     }
+    // Any local assumed to stay `0` in `arr[z + idx] = 0` must not be mutated inside the loop.
+    if zero_index_locals
+        .iter()
+        .any(|z| secondary_counters.contains(z))
+    {
+        return None;
+    }
 
-    let mut reads_in_loop: HashMap<String, usize> = HashMap::new();
-    visit_ident_reads_stmt(stmt, |name| {
-        *reads_in_loop.entry(name.to_owned()).or_default() += 1;
+    // Count reads strictly in the deleted portion (`cond` + `fill_body`), excluding `exit_tail`
+    // which stays in place and may still read `idx_var` or a secondary counter.
+    let mut deleted_reads: HashMap<String, usize> = HashMap::new();
+    visit_ident_reads_expr(parts.cond, |name| {
+        *deleted_reads.entry(name.to_owned()).or_default() += 1;
     });
+    for fill_stmt in parts.fill_body {
+        visit_ident_reads_stmt(fill_stmt, |name| {
+            *deleted_reads.entry(name.to_owned()).or_default() += 1;
+        });
+    }
 
     let is_dead_after = |var: &str| -> bool {
         let total = ctx.rw.usage.get(var).map_or(0, |u| u.reads);
-        let in_loop = reads_in_loop.get(var).copied().unwrap_or(0);
+        let in_loop = deleted_reads.get(var).copied().unwrap_or(0);
         let prior_deleted = ctx.deleted_reads.get(var).copied().unwrap_or(0);
         in_loop + prior_deleted == total
-            || (!in_try && is_killed_straight_line_after(stmts, loop_idx, var))
+            || (parts.exit_tail.is_empty()
+                && !in_try
+                && is_killed_straight_line_after(stmts, loop_idx, var))
     };
 
     for sec in secondary_counters {
@@ -2425,11 +2843,16 @@ fn try_match_zero_fill_loop(
         }
     }
 
-    if bound == 0 || is_dead_after(idx_var) {
-        Some(ZeroFillAction::Delete)
+    let set_idx = if bound == 0 || is_dead_after(idx_var) {
+        None
     } else {
-        Some(ZeroFillAction::SetIdx(idx_var.to_owned(), bound))
-    }
+        Some((idx_var.to_owned(), bound))
+    };
+    Some(ZeroFillReplacement {
+        set_idx,
+        exit_tail: parts.exit_tail.to_vec(),
+        deleted_reads,
+    })
 }
 
 fn recurse_zero_fill_stmt_children(
@@ -2475,27 +2898,21 @@ fn elide_zero_fill_loops_in_block(
     let mut changed = false;
     let mut i = 0usize;
     while i < stmts.len() {
-        if let Some(action) = try_match_zero_fill_loop(stmts, i, in_try, &tracker, ctx) {
-            visit_ident_reads_stmt(&stmts[i], |name| {
-                *ctx.deleted_reads.entry(name.to_owned()).or_default() += 1;
-            });
-            changed = true;
-            match action {
-                ZeroFillAction::Delete => {
-                    stmts.remove(i);
-                    continue;
-                }
-                ZeroFillAction::SetIdx(idx_var, bound) => {
-                    tracker.known_zero.remove(&idx_var);
-                    tracker.known_num.insert(idx_var.clone());
-                    stmts[i] = jsast::assign_stmt(
-                        AssignTarget::ident(idx_var),
-                        Expr::Num(f64::from(bound)),
-                    );
-                    i += 1;
-                    continue;
-                }
+        if let Some(repl) = try_match_zero_fill_loop(stmts, i, in_try, &tracker, ctx) {
+            for (name, cnt) in repl.deleted_reads {
+                *ctx.deleted_reads.entry(name).or_default() += cnt;
             }
+            changed = true;
+            let mut spliced = Vec::with_capacity(repl.exit_tail.len() + 1);
+            if let Some((idx_var, bound)) = repl.set_idx {
+                spliced.push(jsast::assign_stmt(
+                    AssignTarget::ident(idx_var),
+                    Expr::Num(f64::from(bound)),
+                ));
+            }
+            spliced.extend(repl.exit_tail);
+            stmts.splice(i..=i, spliced);
+            continue;
         }
         tracker.record_stmt(&stmts[i], ctx);
         changed |= recurse_zero_fill_stmt_children(&mut stmts[i], in_try, ctx);
@@ -5914,6 +6331,182 @@ mod tests {
         assert!(
             !elide_dead_source_slices(&mut aliased_body, &locals),
             "uncloned read_array slow branch may alias plain slots and must preserve `.slice()`"
+        );
+    }
+
+    #[test]
+    fn zero_fill_elision_handles_loc_zero_offset_and_return_exit_plus_single_field_unwrap() {
+        let loc = || {
+            Stmt::Loc(mires_jsast::jsast::Loc {
+                file: std::sync::Arc::from("test.rs"),
+                line: 1,
+                col: 0,
+            })
+        };
+        let locals: HashSet<String> = ["g", "t", "z", "h", "m", "n", "p"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 1. Source-mapped (`Stmt::Loc`) zero-fill loop with `z + h` index (`z = 0`) and
+        //    unconditional `Return` exit tail inside `LoopForever`, plus wrapper object unwrap.
+        let mut body = vec![
+            jsast::lets(vec![
+                ("g".into(), None),
+                ("t".into(), None),
+                ("z".into(), None),
+                ("h".into(), None),
+                ("m".into(), None),
+                ("n".into(), None),
+            ]),
+            loc(),
+            jsast::assign_stmt(
+                AssignTarget::ident("g"),
+                jsast::object_of(vec![
+                    (
+                        "array",
+                        jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)]),
+                    ),
+                    ("position", Expr::Num(0.0)),
+                ]),
+            ),
+            loc(),
+            Stmt::ExprStmt(Expr::Seq(vec![
+                jsast::assign(
+                    AssignTarget::ident("t"),
+                    jsast::member(jsast::id("g"), "array"),
+                ),
+                jsast::assign(AssignTarget::ident("z"), Expr::Num(0.0)),
+            ])),
+            jsast::assign_stmt(AssignTarget::ident("h"), Expr::Num(0.0)),
+            jsast::assign_stmt(AssignTarget::ident("m"), Expr::Num(0.0)),
+            loc(),
+            Stmt::LoopForever(vec![
+                loc(),
+                jsast::if_else(
+                    jsast::binary(BinOp::StrictNe, jsast::id("h"), Expr::Num(16.0)),
+                    vec![
+                        loc(),
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("t"),
+                                jsast::binary(BinOp::Add, jsast::id("z"), jsast::id("h")),
+                            ),
+                            Expr::Num(0.0),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("h"),
+                            jsast::binary(
+                                BinOp::UShr,
+                                jsast::binary(BinOp::Add, jsast::id("h"), Expr::Num(1.0)),
+                                Expr::Num(0.0),
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("m"),
+                            jsast::binary(
+                                BinOp::BitOr,
+                                jsast::binary(BinOp::Add, jsast::id("m"), Expr::Num(1.0)),
+                                Expr::Num(0.0),
+                            ),
+                        ),
+                    ],
+                    vec![
+                        loc(),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("n"),
+                            jsast::member(jsast::id("g"), "array"),
+                        ),
+                        Stmt::Return(Some(jsast::id("n"))),
+                    ],
+                ),
+            ]),
+        ];
+        let uninit = locals.clone();
+        fold_constants_and_switches(&mut body, &uninit, &locals);
+        let js = jsast::stmt_to_string(&jsast::function("ret_exit_zero_fill", vec![], body));
+        assert!(
+            !js.contains("for (;;)")
+                && !js.contains("position")
+                && js.contains("g = new Uint8Array(16)"),
+            "zero-fill loop with Stmt::Loc, zero offset, return exit, and wrapper object must collapse:\n{js}"
+        );
+
+        // 2. Fail closed when the zero-offset local `z` is mutated inside the loop.
+        let mut mut_zero = vec![
+            jsast::lets(vec![
+                ("t".into(), None),
+                ("z".into(), None),
+                ("h".into(), None),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("t"),
+                jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("z"), Expr::Num(0.0)),
+            jsast::assign_stmt(AssignTarget::ident("h"), Expr::Num(0.0)),
+            jsast::while_(
+                jsast::binary(BinOp::StrictNe, jsast::id("h"), Expr::Num(16.0)),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(
+                            jsast::id("t"),
+                            jsast::binary(BinOp::Add, jsast::id("z"), jsast::id("h")),
+                        ),
+                        Expr::Num(0.0),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("h"),
+                        jsast::binary(BinOp::Add, jsast::id("h"), Expr::Num(1.0)),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("z"),
+                        jsast::binary(
+                            BinOp::BitOr,
+                            jsast::binary(BinOp::Add, jsast::id("z"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("t"))),
+        ];
+        assert!(
+            !elide_fresh_typed_array_zero_fill_loops(&mut mut_zero, &locals),
+            "mutating zero-offset local `z` in loop must fail closed"
+        );
+
+        // 3. Preserve `h = 16;` when the `Return` exit tail reads the induction variable `h`.
+        let mut live_idx_exit = vec![
+            jsast::lets(vec![("t".into(), None), ("h".into(), None)]),
+            jsast::assign_stmt(
+                AssignTarget::ident("t"),
+                jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("h"), Expr::Num(0.0)),
+            Stmt::LoopForever(vec![jsast::if_else(
+                jsast::binary(BinOp::StrictNe, jsast::id("h"), Expr::Num(16.0)),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(jsast::id("t"), jsast::id("h")),
+                        Expr::Num(0.0),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("h"),
+                        jsast::binary(BinOp::Add, jsast::id("h"), Expr::Num(1.0)),
+                    ),
+                ],
+                vec![Stmt::Return(Some(jsast::id("h")))],
+            )]),
+        ];
+        assert!(elide_fresh_typed_array_zero_fill_loops(
+            &mut live_idx_exit,
+            &locals
+        ));
+        let js_live = jsast::stmt_to_string(&jsast::function("live_idx", vec![], live_idx_exit));
+        assert!(
+            !js_live.contains("for (;;)") && js_live.contains("h = 16;"),
+            "live induction variable read in exit tail must emit `h = 16;`:\n{js_live}"
         );
     }
 }

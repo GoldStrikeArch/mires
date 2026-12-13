@@ -142,13 +142,14 @@ fn has_gvn_work(func: &Func) -> bool {
     let mut std_reads = 0u8;
     let mut has_slice_view = false;
     let mut has_ptr_metadata = false;
+    let mut has_eq_ne = false;
     let mut switches = 0u8;
     let mut asserts = 0u8;
 
     for block in &func.blocks {
         if matches!(block.term, RTerm::Switch { .. }) {
             switches = switches.saturating_add(1);
-            if switches >= 2 || asserts >= 1 {
+            if switches >= 2 || asserts >= 1 || has_eq_ne {
                 return true;
             }
         }
@@ -156,7 +157,7 @@ fn has_gvn_work(func: &Func) -> bool {
             match &op.kind {
                 OpKind::Assert { .. } => {
                     asserts = 1;
-                    if switches >= 1 {
+                    if switches >= 1 || has_eq_ne {
                         return true;
                     }
                 }
@@ -172,6 +173,12 @@ fn has_gvn_work(func: &Func) -> bool {
                 OpKind::Binary { op: bin, .. }
                     if op.result.is_some() && PureBinOp::from_binary(*bin).is_some() =>
                 {
+                    if matches!(bin, BinaryOp::Eq | BinaryOp::Ne) {
+                        has_eq_ne = true;
+                        if switches >= 1 || asserts >= 1 {
+                            return true;
+                        }
+                    }
                     bin_ops += 1;
                     if bin_ops >= 2 {
                         return true;
@@ -1391,21 +1398,85 @@ impl GvnState<'_> {
         }
     }
 
+    fn scalar_const_bits(&self, func: &Func, v: ValueId) -> Option<u128> {
+        match self.def_kind(func, v) {
+            Some(OpKind::Const(ConstTree::Scalar { bits, .. })) => Some(*bits),
+            _ => None,
+        }
+    }
+
     fn record_known_value(&mut self, func: &Func, key: ValueId, bits: u128, bytes: IntBytes) {
+        self.record_known_value_depth(func, key, bits, bytes, 0);
+    }
+
+    fn record_known_value_depth(
+        &mut self,
+        func: &Func,
+        key: ValueId,
+        bits: u128,
+        bytes: IntBytes,
+        depth: u8,
+    ) {
         self.known_val.insert(key, (bits, bytes));
-        if bytes == IntBytes::B1 {
-            if let Some(OpKind::Unary {
+        if bytes != IntBytes::B1 || depth >= 2 {
+            return;
+        }
+        match self.def_kind(func, key) {
+            Some(OpKind::Unary {
                 op: UnaryOp::Not,
                 v,
                 ty,
-            }) = self.def_kind(func, key)
-            {
-                if is_bool_ty(self.table, *ty) {
-                    let inner = self.key_val(func, *v);
-                    self.known_val
-                        .insert(inner, (u128::from(bits == 0), IntBytes::B1));
+            }) if is_bool_ty(self.table, *ty) => {
+                let inner = self.key_val(func, *v);
+                self.record_known_value_depth(
+                    func,
+                    inner,
+                    u128::from(bits == 0),
+                    IntBytes::B1,
+                    depth + 1,
+                );
+            }
+            Some(OpKind::Binary {
+                op: bin @ (BinaryOp::Eq | BinaryOp::Ne),
+                l,
+                r,
+                ty,
+            }) if (*bin == BinaryOp::Eq && bits == 1) || (*bin == BinaryOp::Ne && bits == 0) => {
+                let Some(elem_bytes) = scrut_byte_width(self.table, *ty) else {
+                    return;
+                };
+                let l_val = *l;
+                let r_val = *r;
+                let (var, c_val, c_bits) = match (
+                    self.scalar_const_bits(func, l_val),
+                    self.scalar_const_bits(func, r_val),
+                ) {
+                    (None, Some(cb)) => (l_val, r_val, cb),
+                    (Some(cb), None) => (r_val, l_val, cb),
+                    _ => return,
+                };
+                let masked = mask(c_bits, elem_bytes.as_u8());
+                let var_key = self.key_val(func, var);
+                self.known_val.insert(var_key, (masked, elem_bytes));
+                self.known_val.insert(c_val, (masked, elem_bytes));
+                if var != c_val
+                    && !self.is_excluded(var)
+                    && !self.is_excluded(c_val)
+                    && func.values[var].ty == func.values[c_val].ty
+                    && func.values[var].carrier == func.values[c_val].carrier
+                {
+                    self.subst.insert(var, c_val);
+                    if var_key != var
+                        && var_key != c_val
+                        && !self.is_excluded(var_key)
+                        && func.values[var_key].ty == func.values[c_val].ty
+                        && func.values[var_key].carrier == func.values[c_val].carrier
+                    {
+                        self.subst.insert(var_key, c_val);
+                    }
                 }
             }
+            _ => {}
         }
     }
 
@@ -5029,5 +5100,99 @@ mod tests {
                 "DSE must fail closed and preserve both StoreThrough ops across barrier"
             );
         }
+    }
+
+    #[test]
+    fn gvn_propagates_dominated_eq_and_ne_scalar_constants() {
+        let table = make_table();
+
+        // 1. Switch on `Ne(x, 4)`: the false (`0`) arm dominates `return x` -> substitutes `c4`,
+        //    while the true (`1`) arm must keep `x`.
+        let mut b = builder(vec![U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let eq_bb = b.block();
+        let ne_bb = b.block();
+        let x = b.param(U32, O);
+        let c4 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+        let is_ne = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Ne,
+                l: x,
+                r: c4,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: is_ne,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::new(eq_bb, vec![]),
+                }],
+                default: BlockTarget::new(ne_bb, vec![]),
+            },
+        );
+        b.terminate(eq_bb, RTerm::Return(Some(x)));
+        b.terminate(ne_bb, RTerm::Return(Some(x)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify");
+        let changed = run(&mut func, &table, None);
+        assert!(changed, "GVN must substitute dominated Ne==false constant");
+        func.verify(&table).expect("post verify");
+        assert_eq!(func.blocks[eq_bb].term, RTerm::Return(Some(c4)));
+        assert_eq!(func.blocks[ne_bb].term, RTerm::Return(Some(x)));
+
+        // 2. Plain `Assert(Eq(x, 4), expected: true)` dominates subsequent uses of `x`.
+        let mut b2 = builder(vec![U32], U32);
+        let e2 = FuncBuilder::ENTRY;
+        let x2 = b2.param(U32, O);
+        let c4_2 = b2.op(
+            e2,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+        let is_eq = b2.op(
+            e2,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: x2,
+                r: c4_2,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b2.effect(
+            e2,
+            OpKind::Assert {
+                cond: is_eq,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: c4_2,
+                    index: x2,
+                },
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        b2.terminate(e2, RTerm::Return(Some(x2)));
+
+        let mut func2 = b2.finish();
+        func2.verify(&table).expect("pre verify");
+        assert!(run(&mut func2, &table, None));
+        func2.verify(&table).expect("post verify");
+        assert_eq!(func2.blocks[e2].term, RTerm::Return(Some(c4_2)));
     }
 }
