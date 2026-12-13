@@ -432,6 +432,25 @@ pub fn jsx_type_keyed(
     jsx_impl::jsx_type_keyed(element_type, props, key)
 }
 
+/// Creates an unkeyed multi-child React element for an arbitrary dynamic element type (`jsxs`),
+/// marking static sibling children as validated in React dev mode.
+#[inline(always)]
+#[must_use]
+pub fn jsxs_type_unkeyed(element_type: mires::JsValue, props: mires::JsObject) -> Element {
+    jsx_impl::jsxs_type(element_type, props)
+}
+
+/// Creates a keyed multi-child React element for an arbitrary dynamic element type (`jsxs`).
+#[inline(always)]
+#[must_use]
+pub fn jsxs_type_keyed(
+    element_type: mires::JsValue,
+    props: mires::JsObject,
+    key: mires::JsValue,
+) -> Element {
+    jsx_impl::jsxs_type_keyed(element_type, props, key)
+}
+
 /// Creates an unkeyed React `Fragment` element.
 #[inline(always)]
 #[must_use]

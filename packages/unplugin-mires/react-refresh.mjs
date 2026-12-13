@@ -643,10 +643,17 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
     : extractMiresComponentFactories(code);
 
   const lines = [
-    `import __miresRefreshRuntime from ${JSON.stringify(refreshRuntimeId)};`,
+    `import * as __miresRefreshNs from ${JSON.stringify(refreshRuntimeId)};`,
     "if (import.meta.hot) {",
+    "  const __miresRefreshRuntime = typeof __miresRefreshNs.register === \"function\" || typeof __miresRefreshNs.getRefreshReg === \"function\" ? __miresRefreshNs : __miresRefreshNs.default;",
+    "  const __miresDirectReg = typeof __miresRefreshRuntime?.register === \"function\" ? __miresRefreshRuntime.register.bind(__miresRefreshRuntime) : null;",
+    `  const __miresScopedReg = !__miresDirectReg && typeof __miresRefreshRuntime?.getRefreshReg === "function" ? __miresRefreshRuntime.getRefreshReg(${JSON.stringify(moduleId)}) : null;`,
+    "  const __miresPrevComps = {};",
+    "  let __miresRegisteredAny = false;",
     "  globalThis.__miresRefreshRegister = (type, id) => {",
-    "    __miresRefreshRuntime.register(type, id);",
+    "    __miresRegisteredAny = true;",
+    "    if (__miresDirectReg) __miresDirectReg(type, id);",
+    "    else if (__miresScopedReg) __miresScopedReg(type, id);",
     "  };",
   ];
 
@@ -663,14 +670,35 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
     }
     const refreshId = `${moduleId} ${exportName}`;
     lines.push(
-      `  if (typeof ${localName} === "function") __miresRefreshRuntime.register(${localName}, ${JSON.stringify(refreshId)});`
+      `  if (typeof ${localName} === "function") {`,
+      `    __miresRegisteredAny = true;`,
+      `    __miresPrevComps[${JSON.stringify(exportName)}] = ${localName};`,
+      `    if (__miresDirectReg) __miresDirectReg(${localName}, ${JSON.stringify(refreshId)});`,
+      `    else if (__miresScopedReg) __miresScopedReg(${localName}, ${JSON.stringify(exportName)});`,
+      "  }"
     );
   }
 
   lines.push(
     "  import.meta.hot.accept((__nextExports) => {",
-    "    if (__nextExports) {",
+    "    if (!__nextExports) return;",
+    "    if (typeof __miresRefreshRuntime?.performReactRefresh === \"function\") {",
     "      __miresRefreshRuntime.performReactRefresh();",
+    "    } else if (typeof __miresRefreshRuntime?.validateRefreshBoundaryAndEnqueueUpdate === \"function\") {",
+    "      const __keys = Object.keys(__miresPrevComps);",
+    "      let __prevBoundary = __miresPrevComps;",
+    "      let __nextBoundary = {};",
+    "      if (__keys.length > 0) {",
+    "        for (const __k of __keys) {",
+    "          if (__k in __nextExports) __nextBoundary[__k] = __nextExports[__k];",
+    "        }",
+    "      } else if (__miresRegisteredAny) {",
+    "        const MiresInternalBoundary = function MiresInternalBoundary() {};",
+    "        __prevBoundary = { MiresInternalBoundary };",
+    "        __nextBoundary = { MiresInternalBoundary };",
+    "      }",
+    `      const __msg = __miresRefreshRuntime.validateRefreshBoundaryAndEnqueueUpdate(${JSON.stringify(moduleId)}, __prevBoundary, __nextBoundary);`,
+    "      if (__msg && typeof import.meta.hot.invalidate === \"function\") import.meta.hot.invalidate(__msg);",
     "    }",
     "  });",
     "}",
@@ -684,13 +712,15 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
 export function buildReactRefreshPreambleScript(refreshRuntimeId) {
   return [
     '<script type="module">',
-    `import RefreshRuntime from ${JSON.stringify(refreshRuntimeId)};`,
+    `import * as __RefreshNs from ${JSON.stringify(refreshRuntimeId)};`,
+    'const RefreshRuntime = typeof __RefreshNs.injectIntoGlobalHook === "function" ? __RefreshNs : __RefreshNs.default;',
     "RefreshRuntime.injectIntoGlobalHook(window);",
     "window.$RefreshReg$ = () => {};",
     "window.$RefreshSig$ = () => (type) => type;",
     "window.__vite_plugin_react_preamble_installed__ = true;",
     "window.__miresRefreshRegister = (type, id) => {",
-    "  RefreshRuntime.register(type, id);",
+    '  if (typeof RefreshRuntime.register === "function") RefreshRuntime.register(type, id);',
+    '  else if (typeof RefreshRuntime.getRefreshReg === "function") RefreshRuntime.getRefreshReg("mires")(type, id);',
     "};",
     "</script>",
   ].join("\n");

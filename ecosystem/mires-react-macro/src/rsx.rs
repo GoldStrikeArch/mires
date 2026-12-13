@@ -1348,31 +1348,40 @@ fn expand_component_children<E: NodeExpander>(
 fn expand_component<E: NodeExpander>(comp: &ComponentElement, expander: &mut E) -> TokenStream {
     let path = &comp.path;
     let defer = expander.defer_components();
+    let many_children = comp.children.len() >= 2;
 
     match comp.key.as_ref() {
         None => {
             let built_props = expand_component_props(comp, expander);
-            if defer {
-                quote! { #path::__mires_render_boundary_unkeyed(#built_props) }
-            } else {
-                quote! { #path::__mires_render_unkeyed(#built_props) }
+            match (defer, many_children) {
+                (true, true) => {
+                    quote! { #path::__mires_render_boundary_many_unkeyed(#built_props) }
+                }
+                (true, false) => quote! { #path::__mires_render_boundary_unkeyed(#built_props) },
+                (false, true) => quote! { #path::__mires_render_many_unkeyed(#built_props) },
+                (false, false) => quote! { #path::__mires_render_unkeyed(#built_props) },
             }
         }
         Some(key) => {
             let key_ident = Ident::new("__mires_key", Span::mixed_site());
             let key_expr = expand_key_val(key, expander);
             let built_props = expand_component_props(comp, expander);
-            if defer {
-                quote! {{
-                    let #key_ident = #key_expr;
-                    #path::__mires_render_boundary_keyed(#built_props, #key_ident)
-                }}
-            } else {
-                quote! {{
-                    let #key_ident = #key_expr;
-                    #path::__mires_render_keyed(#built_props, #key_ident)
-                }}
-            }
+            let call = match (defer, many_children) {
+                (true, true) => {
+                    quote! { #path::__mires_render_boundary_many_keyed(#built_props, #key_ident) }
+                }
+                (true, false) => {
+                    quote! { #path::__mires_render_boundary_keyed(#built_props, #key_ident) }
+                }
+                (false, true) => {
+                    quote! { #path::__mires_render_many_keyed(#built_props, #key_ident) }
+                }
+                (false, false) => quote! { #path::__mires_render_keyed(#built_props, #key_ident) },
+            };
+            quote! {{
+                let #key_ident = #key_expr;
+                #call
+            }}
         }
     }
 }
@@ -2001,6 +2010,32 @@ mod tests {
         assert!(
             control_flow.contains("for item in items . iter ()"),
             "{control_flow}"
+        );
+    }
+
+    #[test]
+    fn multi_child_component_uses_many_render_path_for_jsxs() {
+        let single_child = expand_ok(r#"<Dialog><span>"Only one"</span></Dialog>"#);
+        assert!(
+            single_child.contains("__mires_render_unkeyed"),
+            "{single_child}"
+        );
+        assert!(
+            !single_child.contains("__mires_render_many_unkeyed"),
+            "{single_child}"
+        );
+
+        let many_unkeyed = expand_ok(r#"<Dialog><span>"One"</span><span>"Two"</span></Dialog>"#);
+        assert!(
+            many_unkeyed.contains("__mires_render_many_unkeyed"),
+            "{many_unkeyed}"
+        );
+
+        let many_keyed =
+            expand_ok(r#"<Dialog key="dlg"><span>"One"</span><span>"Two"</span></Dialog>"#);
+        assert!(
+            many_keyed.contains("__mires_render_many_keyed"),
+            "{many_keyed}"
         );
     }
 }

@@ -1,5 +1,6 @@
 //! Resilient recursive-descent parser for TypeScript `.d.ts` files.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::ast::{
@@ -68,7 +69,8 @@ pub fn parse_with_directives(
     references: Vec<String>,
 ) -> Result<DtsFile, ParseError> {
     let mut parser = Parser::new(tokens);
-    let items = parser.parse_items(false)?;
+    let mut items = parser.parse_items(false)?;
+    normalize_react_import_aliases(&parser.imports, &mut items);
     Ok(DtsFile {
         items,
         imports: parser.imports,
@@ -782,7 +784,9 @@ impl Parser {
 
     fn parse_heritage_type_ref(&mut self) -> Result<TsTypeRef, ParseError> {
         if self.is_ident("import") && self.peek(1).kind == TokenKind::LParen {
-            self.skip_import_type_prefix();
+            if let Some(react_ref) = self.parse_import_type_ref()? {
+                return Ok(react_ref);
+            }
             return Ok(TsTypeRef {
                 path: vec!["JsValue".to_owned()],
                 type_args: Vec::new(),
@@ -1829,7 +1833,7 @@ impl Parser {
             {
                 self.bump(); // `typeof`
                 if self.is_ident("import") && self.peek(1).kind == TokenKind::LParen {
-                    self.skip_import_type_prefix();
+                    let _ = self.parse_import_type_ref()?;
                     let _ = self.parse_optional_type_args()?;
                     self.warn(tok.span, "`typeof import(...)` degraded to `JsValue`");
                     return Ok(TsType::Unknown("typeof import(...)".to_owned()));
@@ -1849,12 +1853,7 @@ impl Parser {
             TokenKind::Ident(word)
                 if word == "import" && self.peek(1).kind == TokenKind::LParen =>
             {
-                self.skip_import_type_prefix();
-                self.warn(
-                    tok.span,
-                    "`import(...)` type expression degraded to `JsValue`",
-                );
-                Ok(TsType::Unknown("import type".to_owned()))
+                self.parse_import_type(tok.span)
             }
             TokenKind::Ident(word) => self.parse_ident_type(word.clone()),
             _ => {
@@ -2031,17 +2030,46 @@ impl Parser {
         }
     }
 
-    fn skip_import_type_prefix(&mut self) {
+    fn parse_import_type(&mut self, span: Span) -> Result<TsType, ParseError> {
+        if let Some(react_ref) = self.parse_import_type_ref()? {
+            return Ok(TsType::Reference(react_ref));
+        }
+        self.warn(span, "`import(...)` type expression degraded to `JsValue`");
+        Ok(TsType::Unknown("import type".to_owned()))
+    }
+
+    fn parse_import_type_ref(&mut self) -> Result<Option<TsTypeRef>, ParseError> {
         self.bump(); // `import`
+        let mut specifier: Option<String> = None;
         if self.at(&TokenKind::LParen) {
+            if let TokenKind::StringLit(s) = &self.peek(1).kind {
+                if matches!(self.peek(2).kind, TokenKind::RParen | TokenKind::Comma) {
+                    specifier = Some(s.clone());
+                }
+            }
             self.skip_balanced(&TokenKind::LParen, &TokenKind::RParen);
         }
+        let mut path = Vec::new();
         while self.eat(&TokenKind::Dot) {
             if matches!(self.current().kind, TokenKind::Ident(_)) {
-                self.bump();
+                if let TokenKind::Ident(seg) = self.bump().kind {
+                    path.push(seg);
+                }
             }
         }
-        let _ = self.parse_optional_type_args();
+        let type_args = self.parse_optional_type_args()?;
+        if let Some(spec) = specifier.as_deref() {
+            if is_react_type_module(spec) && !path.is_empty() {
+                let mut full_path = Vec::with_capacity(path.len() + 1);
+                full_path.push("React".to_owned());
+                full_path.extend(path);
+                return Ok(Some(TsTypeRef {
+                    path: full_path,
+                    type_args,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn skip_initializer_and_infer(&mut self) -> Option<TsType> {
@@ -2198,5 +2226,275 @@ fn append_token_summary(out: &mut String, kind: &TokenKind) {
             out.push('`');
         }
         other => out.push_str(other.describe().trim_matches('`')),
+    }
+}
+
+fn is_react_type_module(specifier: &str) -> bool {
+    matches!(
+        specifier,
+        "react" | "react/jsx-runtime" | "react/jsx-dev-runtime"
+    )
+}
+
+struct ReactImportAliases {
+    namespace_aliases: BTreeSet<String>,
+    named_aliases: BTreeMap<String, String>,
+}
+
+impl ReactImportAliases {
+    fn from_imports(imports: &[TsImport]) -> Self {
+        let mut namespace_aliases = BTreeSet::new();
+        let mut named_aliases = BTreeMap::new();
+        for imp in imports {
+            match imp {
+                TsImport::Clause {
+                    specifier,
+                    bindings,
+                    ..
+                } if is_react_type_module(specifier) => {
+                    if let Some(def) = bindings.default_binding() {
+                        if def != "React" {
+                            namespace_aliases.insert(def.to_owned());
+                        }
+                    }
+                    if let Some(ns) = bindings.namespace_binding() {
+                        if ns != "React" {
+                            namespace_aliases.insert(ns.to_owned());
+                        }
+                    }
+                    for b in bindings.named() {
+                        if b.alias != b.source_name {
+                            named_aliases.insert(b.alias.clone(), b.source_name.clone());
+                        }
+                    }
+                }
+                TsImport::EqualsRequire { alias, specifier }
+                    if is_react_type_module(specifier) && alias != "React" =>
+                {
+                    namespace_aliases.insert(alias.clone());
+                }
+                _ => {}
+            }
+        }
+        Self {
+            namespace_aliases,
+            named_aliases,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.namespace_aliases.is_empty() && self.named_aliases.is_empty()
+    }
+
+    fn rewrite_ref(&self, r: &mut TsTypeRef) {
+        if let Some(first) = r.path.first() {
+            if r.path.len() >= 2 && self.namespace_aliases.contains(first) {
+                r.path[0] = "React".to_owned();
+            } else if let Some(source_name) = self.named_aliases.get(first) {
+                r.path[0] = "React".to_owned();
+                r.path.insert(1, source_name.clone());
+            }
+        }
+        for arg in &mut r.type_args {
+            self.rewrite_type(arg);
+        }
+    }
+
+    fn rewrite_type_params(&self, params: &mut [TsTypeParam]) {
+        for tp in params {
+            if let Some(c) = &mut tp.constraint {
+                self.rewrite_type(c);
+            }
+            if let Some(d) = &mut tp.default {
+                self.rewrite_type(d);
+            }
+        }
+    }
+
+    fn rewrite_params(&self, params: &mut [TsParam]) {
+        for p in params {
+            self.rewrite_type(&mut p.ty);
+        }
+    }
+
+    fn rewrite_iface_members(&self, members: &mut [TsInterfaceMember]) {
+        for m in members {
+            match m {
+                TsInterfaceMember::Property { ty, .. } => self.rewrite_type(ty),
+                TsInterfaceMember::Method {
+                    type_params,
+                    params,
+                    return_type,
+                    ..
+                }
+                | TsInterfaceMember::CallSignature {
+                    type_params,
+                    params,
+                    return_type,
+                }
+                | TsInterfaceMember::ConstructSignature {
+                    type_params,
+                    params,
+                    return_type,
+                } => {
+                    self.rewrite_type_params(type_params);
+                    self.rewrite_params(params);
+                    if let Some(ret) = return_type {
+                        self.rewrite_type(ret);
+                    }
+                }
+                TsInterfaceMember::IndexSignature {
+                    key_type,
+                    value_type,
+                    ..
+                } => {
+                    self.rewrite_type(key_type);
+                    self.rewrite_type(value_type);
+                }
+            }
+        }
+    }
+
+    fn rewrite_class_members(&self, members: &mut [TsClassMember]) {
+        for m in members {
+            match m {
+                TsClassMember::Constructor { params, .. } => self.rewrite_params(params),
+                TsClassMember::Property { ty, .. } | TsClassMember::Getter { ty, .. } => {
+                    self.rewrite_type(ty);
+                }
+                TsClassMember::Setter { param, .. } => self.rewrite_type(&mut param.ty),
+                TsClassMember::Method {
+                    type_params,
+                    params,
+                    return_type,
+                    ..
+                } => {
+                    self.rewrite_type_params(type_params);
+                    self.rewrite_params(params);
+                    if let Some(ret) = return_type {
+                        self.rewrite_type(ret);
+                    }
+                }
+                TsClassMember::IndexSignature {
+                    key_type,
+                    value_type,
+                    ..
+                } => {
+                    self.rewrite_type(key_type);
+                    self.rewrite_type(value_type);
+                }
+            }
+        }
+    }
+
+    fn rewrite_type(&self, ty: &mut TsType) {
+        match ty {
+            TsType::Reference(r) => self.rewrite_ref(r),
+            TsType::Array(inner) | TsType::Parenthesized(inner) | TsType::KeyOf(inner) => {
+                self.rewrite_type(inner);
+            }
+            TsType::Tuple(elems) | TsType::Union(elems) | TsType::Intersection(elems) => {
+                for e in elems {
+                    self.rewrite_type(e);
+                }
+            }
+            TsType::Function {
+                type_params,
+                params,
+                return_type,
+            }
+            | TsType::Constructor {
+                type_params,
+                params,
+                return_type,
+            } => {
+                self.rewrite_type_params(type_params);
+                self.rewrite_params(params);
+                self.rewrite_type(return_type);
+            }
+            TsType::Object(members) => self.rewrite_iface_members(members),
+            TsType::TypePredicate(pred) => match pred {
+                TypePredicate::Is(inner) => self.rewrite_type(inner),
+                TypePredicate::Asserts(Some(inner)) => self.rewrite_type(inner),
+                TypePredicate::Asserts(None) => {}
+            },
+            TsType::IndexedAccess { object, index } => {
+                self.rewrite_type(object);
+                self.rewrite_type(index);
+            }
+            TsType::Conditional {
+                check,
+                extends,
+                true_ty,
+                false_ty,
+            } => {
+                self.rewrite_type(check);
+                self.rewrite_type(extends);
+                self.rewrite_type(true_ty);
+                self.rewrite_type(false_ty);
+            }
+            TsType::Mapped {
+                constraint, value, ..
+            } => {
+                self.rewrite_type(constraint);
+                self.rewrite_type(value);
+            }
+            TsType::Primitive(_)
+            | TsType::Literal(_)
+            | TsType::TemplateLiteral
+            | TsType::TypeQuery(_)
+            | TsType::This
+            | TsType::Unknown(_) => {}
+        }
+    }
+
+    fn rewrite_items(&self, items: &mut [DtsItem]) {
+        for item in items {
+            match item {
+                DtsItem::Function(f) => {
+                    self.rewrite_type_params(&mut f.type_params);
+                    self.rewrite_params(&mut f.params);
+                    if let Some(ret) = &mut f.return_type {
+                        self.rewrite_type(ret);
+                    }
+                }
+                DtsItem::Const(c) => self.rewrite_type(&mut c.ty),
+                DtsItem::Class(c) => {
+                    self.rewrite_type_params(&mut c.type_params);
+                    if let Some(ext) = &mut c.extends {
+                        self.rewrite_ref(ext);
+                    }
+                    for imp in &mut c.implements {
+                        self.rewrite_ref(imp);
+                    }
+                    self.rewrite_class_members(&mut c.members);
+                }
+                DtsItem::Interface(i) => {
+                    self.rewrite_type_params(&mut i.type_params);
+                    for ext in &mut i.extends {
+                        self.rewrite_ref(ext);
+                    }
+                    self.rewrite_iface_members(&mut i.members);
+                }
+                DtsItem::TypeAlias(t) => {
+                    self.rewrite_type_params(&mut t.type_params);
+                    self.rewrite_type(&mut t.ty);
+                }
+                DtsItem::Namespace(ns) => self.rewrite_items(&mut ns.items),
+                DtsItem::Module(m) => self.rewrite_items(&mut m.items),
+                DtsItem::Global(inner) => self.rewrite_items(inner),
+                DtsItem::Enum(_) => {}
+            }
+        }
+    }
+}
+
+/// Rewrites bundler-generated React namespace/named aliases (`import * as React$1 from "react"`,
+/// `import * as jsx from "react/jsx-runtime"`, `import { PointerEvent as ReactPointerEvent } from "react"`)
+/// to canonical `React.*` type references within the parsed file.
+fn normalize_react_import_aliases(imports: &[TsImport], items: &mut [DtsItem]) {
+    let aliases = ReactImportAliases::from_imports(imports);
+    if !aliases.is_empty() {
+        aliases.rewrite_items(items);
     }
 }

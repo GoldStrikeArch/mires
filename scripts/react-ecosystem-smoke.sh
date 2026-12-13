@@ -133,10 +133,41 @@ export declare function Subscribe<TSource, TSelected>(props: {
 }): ReturnType<React.FunctionComponent>;
 EOF
 
+cat >"$dts_dir/router_headless_motion.d.ts" <<'EOF'
+import * as React$1 from "react";
+import * as react_jsx_runtime from "react/jsx-runtime";
+
+export type ControllerProps = {
+  name: string;
+  render: (ctx: { value: string }) => import("react").ReactElement;
+};
+export declare const Controller: (props: ControllerProps) => import("react").ReactElement;
+
+export interface BrowserRouterProps {
+  basename?: string;
+  children?: React$1.ReactNode;
+}
+export declare function BrowserRouter({ basename, children }: BrowserRouterProps): React$1.JSX.Element;
+
+interface BaseHeadingComp {
+  <TTag extends React$1.ElementType = "h2">(props: {
+    as?: TTag;
+    children?: React$1.ReactNode | ((bag: { open: boolean }) => React$1.ReactElement);
+  }): React$1.JSX.Element;
+}
+interface HeadlessTitleComp extends BaseHeadingComp {}
+export declare let HeadlessTitle: HeadlessTitleComp;
+
+export declare const MotionPresence: (
+  props: React$1.PropsWithChildren<{ mode?: "sync" | "wait" }>
+) => react_jsx_runtime.JSX.Element | null;
+EOF
+
 "$cargo_mires" bindgen "$dts_dir/lucide.d.ts" --module "lucide-react" --react --include Check,ArrowRight -o "$crate_dir/src/lucide.rs"
 "$cargo_mires" bindgen "$dts_dir/radix.d.ts" --module "@radix-ui/react-dialog" --react -o "$crate_dir/src/radix.rs"
 "$cargo_mires" bindgen "$dts_dir/mui.d.ts" --module "@mui/material" --react -o "$crate_dir/src/mui.rs"
 "$cargo_mires" bindgen "$dts_dir/tanstack.d.ts" --module "@tanstack/react-table" --react -o "$crate_dir/src/tanstack.rs"
+"$cargo_mires" bindgen "$dts_dir/router_headless_motion.d.ts" --module "acme-react-kit" --react -o "$crate_dir/src/kit.rs"
 
 cat >"$crate_dir/Cargo.toml" <<EOF
 [workspace]
@@ -156,6 +187,7 @@ cp "$root/Cargo.lock" "$crate_dir/Cargo.lock"
 cat >"$crate_dir/src/lib.rs" <<'EOF'
 #![forbid(unsafe_code)]
 
+pub mod kit;
 pub mod lucide;
 pub mod mui;
 pub mod radix;
@@ -164,6 +196,7 @@ pub mod tanstack;
 use mires::prelude::*;
 use mires_react::prelude::*;
 
+use crate::kit::{BrowserRouter, HeadlessTitle, MotionPresence};
 use crate::lucide::{ArrowRight, Check};
 use crate::mui::MuiButton;
 use crate::radix::{ActivationMode, Dialog, DialogTrigger};
@@ -175,24 +208,29 @@ pub fn EcosystemShowcase(source: JsValue, cell: JsValue) -> Element {
     let btn_style = Style::new().set("gap", "8px");
 
     rsx! {
-        <Dialog
-            open={open.get()}
-            activation_mode={ActivationMode::Automatic.as_str()}
-            on_open_change={Callback::new(move |next: bool| set_open.set(next))}
-        >
-            <DialogTrigger disabled={false} on_click={move |_| set_open.set(true)}>
-                <Check color="green" stroke_width={2.0} />
-                "Open Dialog"
-            </DialogTrigger>
-            <MuiButton variant="contained" size="medium" style={btn_style} on_click={move |_| set_open.set(false)}>
-                "Confirm"
-                <ArrowRight color="white" />
-            </MuiButton>
-            <FlexRender cell={cell} />
-            <Subscribe source={source}>
-                <span>"Subscribed"</span>
-            </Subscribe>
-        </Dialog>
+        <BrowserRouter basename="/app">
+            <MotionPresence mode="wait">
+                <Dialog
+                    open={open.get()}
+                    activation_mode={ActivationMode::Automatic.as_str()}
+                    on_open_change={Callback::new(move |next: bool| set_open.set(next))}
+                >
+                    <HeadlessTitle>"Release Notes"</HeadlessTitle>
+                    <DialogTrigger disabled={false} on_click={move |_| set_open.set(true)}>
+                        <Check color="green" stroke_width={2.0} />
+                        "Open Dialog"
+                    </DialogTrigger>
+                    <MuiButton variant="contained" size="medium" style={btn_style} on_click={move |_| set_open.set(false)}>
+                        "Confirm"
+                        <ArrowRight color="white" />
+                    </MuiButton>
+                    <FlexRender cell={cell} />
+                    <Subscribe source={source}>
+                        <span>"Subscribed"</span>
+                    </Subscribe>
+                </Dialog>
+            </MotionPresence>
+        </BrowserRouter>
     }
 }
 EOF
@@ -208,7 +246,7 @@ node --input-type=module -e '
   import assert from "node:assert/strict";
   import fs from "node:fs";
   const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-  for (const dep of ["react", "lucide-react", "@radix-ui/react-dialog", "@mui/material", "@tanstack/react-table"]) {
+  for (const dep of ["react", "lucide-react", "@radix-ui/react-dialog", "@mui/material", "@tanstack/react-table", "acme-react-kit"]) {
     assert.ok(pkg.peerDependencies?.[dep], `expected peerDependency "${dep}" in ${JSON.stringify(pkg.peerDependencies)}`);
   }
   console.log("ECOSYSTEM_PEER_DEPS_OK:", Object.keys(pkg.peerDependencies).sort().join(", "));
@@ -358,6 +396,7 @@ if [ -n "$live_npm_dir" ]; then
 	echo "==> Running optional --live-npm checks in $live_npm_dir"
 	live_dir="$tmp/live-check"
 	mkdir -p "$live_dir/src"
+	extra_live_mods=""
 	(
 		cd "$live_npm_dir"
 		"$cargo_mires" bindgen lucide-react --react --include Check,ArrowRight,Search -o "$live_dir/src/lucide.rs"
@@ -365,6 +404,18 @@ if [ -n "$live_npm_dir" ]; then
 		"$cargo_mires" bindgen @radix-ui/react-tabs --react -o "$live_dir/src/radix_tabs.rs"
 		"$cargo_mires" bindgen @mui/material --react --include Button,Chip,Dialog -o "$live_dir/src/mui.rs"
 		"$cargo_mires" bindgen @tanstack/react-table --react -o "$live_dir/src/tanstack.rs"
+		if [ -d "$live_npm_dir/node_modules/react-hook-form" ]; then
+			"$cargo_mires" bindgen react-hook-form --react -o "$live_dir/src/react_hook_form.rs"
+		fi
+		if [ -d "$live_npm_dir/node_modules/react-router" ]; then
+			"$cargo_mires" bindgen react-router --react -o "$live_dir/src/react_router.rs"
+		fi
+		if [ -d "$live_npm_dir/node_modules/@headlessui/react" ]; then
+			"$cargo_mires" bindgen @headlessui/react --react -o "$live_dir/src/headlessui_react.rs"
+		fi
+		if [ -d "$live_npm_dir/node_modules/motion" ]; then
+			"$cargo_mires" bindgen motion/react --react -o "$live_dir/src/motion_react.rs"
+		fi
 	)
 	cat >"$live_dir/Cargo.toml" <<EOF
 [workspace]
@@ -387,8 +438,46 @@ pub mod radix_dialog;
 pub mod radix_tabs;
 pub mod tanstack;
 EOF
+	for opt_mod in react_hook_form react_router headlessui_react motion_react; do
+		if [ -f "$live_dir/src/${opt_mod}.rs" ]; then
+			printf 'pub mod %s;\n' "$opt_mod" >>"$live_dir/src/lib.rs"
+			extra_live_mods="$extra_live_mods $opt_mod"
+		fi
+	done
+	if [ -f "$live_dir/src/react_router.rs" ] && [ -f "$live_dir/src/headlessui_react.rs" ] && [ -f "$live_dir/src/motion_react.rs" ]; then
+		cat >>"$live_dir/src/lib.rs" <<'EOF'
+
+pub fn live_extended_rsx_smoke() -> mires_react::Element {
+    use mires_react::{rsx, Callback};
+    use crate::headlessui_react::{Dialog, DialogPanel, DialogTitle, Switch};
+    use crate::motion_react::{AnimatePresence, MotionConfig};
+    use crate::react_router::{BrowserRouter, Link, Outlet, Routes};
+
+    let on_close = Callback::new(|_: bool| {});
+    let on_toggle = Callback::new(|_: bool| {});
+    rsx! {
+        <MotionConfig reduced_motion="user">
+            <BrowserRouter basename="/app">
+                <Routes>
+                    <Link to="/settings">"Settings"</Link>
+                    <Outlet />
+                </Routes>
+                <Switch checked={true} on_change={on_toggle} />
+                <AnimatePresence mode="wait">
+                    <Dialog open={true} on_close={on_close}>
+                        <DialogPanel>
+                            <DialogTitle>"Hello Headless UI"</DialogTitle>
+                        </DialogPanel>
+                    </Dialog>
+                </AnimatePresence>
+            </BrowserRouter>
+        </MotionConfig>
+    }
+}
+EOF
+	fi
 	cargo +stable check --manifest-path "$live_dir/Cargo.toml" --target-dir "$tmp/target"
-	echo "LIVE_NPM_CHECK_OK"
+	echo "LIVE_NPM_CHECK_OK (base +${extra_live_mods:- none})"
 fi
 
 echo "=== REACT ECOSYSTEM BINDGEN SMOKE SUITE PASSED ==="

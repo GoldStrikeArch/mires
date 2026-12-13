@@ -665,6 +665,9 @@ impl IndexedProgram {
                     out.insert(rust);
                 }
                 ScopedDecl::Namespace(ns) => {
+                    if ns.scope.is_empty() {
+                        continue;
+                    }
                     let ns_key = scope_id.child_ns_key(&ns.name);
                     let rust_mod = self
                         .ns_mod_names

@@ -1131,6 +1131,8 @@ fn emit_zero_param_support(
         )
     };
 
+    let many_methods = emit_component_many_render_methods(None);
+
     quote! {
         #(#cfg_attrs)*
         #[doc(hidden)]
@@ -1221,6 +1223,8 @@ fn emit_zero_param_support(
                     key,
                 )
             }
+
+            #many_methods
 
             #[doc(hidden)]
             #[inline]
@@ -1592,6 +1596,8 @@ fn emit_props_marker_impl(
         }
     };
 
+    let many_methods = emit_component_many_render_methods(Some(props_ident));
+
     quote! {
         #(#cfg_attrs)*
         impl #fn_ident {
@@ -1690,6 +1696,8 @@ fn emit_props_marker_impl(
                 )
             }
 
+            #many_methods
+
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by keyed-list macro expansion")]
@@ -1720,6 +1728,100 @@ fn emit_props_marker_impl(
             )]
             pub fn __mires_ssr_render(props: #props_ident) -> ::mires_react::__private::SsrHtml {
                 #ssr_render_body
+            }
+        }
+    }
+}
+
+fn emit_component_many_render_methods(props_ident: Option<&Ident>) -> TokenStream {
+    if let Some(props_ident) = props_ident {
+        quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion")]
+            pub fn __mires_render_many_unkeyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
+            ) -> ::mires_react::__private::Element
+            {
+                Self::__mires_render_unkeyed(props)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion")]
+            pub fn __mires_render_many_keyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element
+            {
+                Self::__mires_render_keyed(props, key)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_many_unkeyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
+            ) -> ::mires_react::__private::Element
+            {
+                Self::__mires_render_boundary_unkeyed(props)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_many_keyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element
+            {
+                Self::__mires_render_boundary_keyed(props, key)
+            }
+        }
+    } else {
+        quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion")]
+            pub fn __mires_render_many_unkeyed(_props: ()) -> ::mires_react::__private::Element {
+                Self::__mires_render_unkeyed(_props)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion")]
+            pub fn __mires_render_many_keyed(
+                _props: (),
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element {
+                Self::__mires_render_keyed(_props, key)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_many_unkeyed(
+                _props: (),
+            ) -> ::mires_react::__private::Element {
+                Self::__mires_render_boundary_unkeyed(_props)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_many_keyed(
+                _props: (),
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element {
+                Self::__mires_render_boundary_keyed(_props, key)
             }
         }
     }

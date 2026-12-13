@@ -738,6 +738,8 @@ fn emit_extern_component(
         }
     };
 
+    let render_methods = emit_extern_render_methods(&getter_ident);
+
     Ok(quote! {
         #(#cfg_attrs)*
         #bindings_block
@@ -798,43 +800,7 @@ fn emit_extern_component(
                 }
             }
 
-            #[doc(hidden)]
-            #[inline]
-            #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_unkeyed(
-                props: ::mires_react::__private::mires::JsObject,
-            ) -> ::mires_react::__private::Element {
-                ::mires_react::__private::jsx_type_unkeyed(#getter_ident(), props)
-            }
-
-            #[doc(hidden)]
-            #[inline]
-            #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_keyed(
-                props: ::mires_react::__private::mires::JsObject,
-                key: ::mires_react::__private::mires::JsValue,
-            ) -> ::mires_react::__private::Element {
-                ::mires_react::__private::jsx_type_keyed(#getter_ident(), props, key)
-            }
-
-            #[doc(hidden)]
-            #[inline]
-            #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
-            pub fn __mires_render_boundary_unkeyed(
-                props: ::mires_react::__private::mires::JsObject,
-            ) -> ::mires_react::__private::Element {
-                Self::__mires_render_unkeyed(props)
-            }
-
-            #[doc(hidden)]
-            #[inline]
-            #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
-            pub fn __mires_render_boundary_keyed(
-                props: ::mires_react::__private::mires::JsObject,
-                key: ::mires_react::__private::mires::JsValue,
-            ) -> ::mires_react::__private::Element {
-                Self::__mires_render_keyed(props, key)
-            }
+            #render_methods
 
             #[doc(hidden)]
             #[inline]
@@ -871,6 +837,86 @@ fn emit_extern_component(
             }
         }
     })
+}
+
+fn emit_extern_render_methods(getter_ident: &Ident) -> TokenStream {
+    quote! {
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! macro expansion")]
+        pub fn __mires_render_unkeyed(
+            props: ::mires_react::__private::mires::JsObject,
+        ) -> ::mires_react::__private::Element {
+            ::mires_react::__private::jsx_type_unkeyed(#getter_ident(), props)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! macro expansion")]
+        pub fn __mires_render_keyed(
+            props: ::mires_react::__private::mires::JsObject,
+            key: ::mires_react::__private::mires::JsValue,
+        ) -> ::mires_react::__private::Element {
+            ::mires_react::__private::jsx_type_keyed(#getter_ident(), props, key)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
+        pub fn __mires_render_boundary_unkeyed(
+            props: ::mires_react::__private::mires::JsObject,
+        ) -> ::mires_react::__private::Element {
+            Self::__mires_render_unkeyed(props)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
+        pub fn __mires_render_boundary_keyed(
+            props: ::mires_react::__private::mires::JsObject,
+            key: ::mires_react::__private::mires::JsValue,
+        ) -> ::mires_react::__private::Element {
+            Self::__mires_render_keyed(props, key)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! multi-child expansion (jsxs)")]
+        pub fn __mires_render_many_unkeyed(
+            props: ::mires_react::__private::mires::JsObject,
+        ) -> ::mires_react::__private::Element {
+            ::mires_react::__private::jsxs_type_unkeyed(#getter_ident(), props)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! multi-child expansion (jsxs)")]
+        pub fn __mires_render_many_keyed(
+            props: ::mires_react::__private::mires::JsObject,
+            key: ::mires_react::__private::mires::JsValue,
+        ) -> ::mires_react::__private::Element {
+            ::mires_react::__private::jsxs_type_keyed(#getter_ident(), props, key)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+        pub fn __mires_render_boundary_many_unkeyed(
+            props: ::mires_react::__private::mires::JsObject,
+        ) -> ::mires_react::__private::Element {
+            Self::__mires_render_many_unkeyed(props)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+        pub fn __mires_render_boundary_many_keyed(
+            props: ::mires_react::__private::mires::JsObject,
+            key: ::mires_react::__private::mires::JsValue,
+        ) -> ::mires_react::__private::Element {
+            Self::__mires_render_many_keyed(props, key)
+        }
+    }
 }
 
 fn emit_required_prop_methods(

@@ -542,6 +542,7 @@ mod tests {
   "devDependencies": {{
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.0",
     "typescript": "^5.6.0",
     "vite": "^6.0.0",
     "vite-plugin-mires": {vite_plugin_json}
@@ -572,10 +573,12 @@ mod tests {
     files.insert(
         rel_path(&["vite.config.ts"]),
         r#"import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
 import miresPlugin from "vite-plugin-mires";
 
 export default defineConfig({
   plugins: [
+    react(),
     miresPlugin({
       crateDir: ".",
       reactRefresh: "auto",

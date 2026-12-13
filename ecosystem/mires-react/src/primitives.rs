@@ -123,6 +123,48 @@ impl Suspense {
 
     #[doc(hidden)]
     #[must_use]
+    pub fn __mires_render_many_unkeyed((fallback, children): (ReactNode, ReactNode)) -> Element {
+        let props = mires::js_obj2(
+            "fallback",
+            fallback.as_value(),
+            "children",
+            children.as_value(),
+        );
+        crate::__private::jsxs_type_unkeyed(raw_suspense(), props)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_render_many_keyed(
+        (fallback, children): (ReactNode, ReactNode),
+        key: JsValue,
+    ) -> Element {
+        let props = mires::js_obj2(
+            "fallback",
+            fallback.as_value(),
+            "children",
+            children.as_value(),
+        );
+        crate::__private::jsxs_type_keyed(raw_suspense(), props, key)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_render_boundary_many_unkeyed(props: (ReactNode, ReactNode)) -> Element {
+        Self::__mires_render_many_unkeyed(props)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_render_boundary_many_keyed(
+        props: (ReactNode, ReactNode),
+        key: JsValue,
+    ) -> Element {
+        Self::__mires_render_many_keyed(props, key)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
     pub fn __mires_render_keyed_cached(
         _cache: &crate::__private::ActiveKeyedList<'_>,
         key: JsValue,
@@ -330,6 +372,30 @@ impl ErrorBoundary {
     #[must_use]
     pub fn __mires_render_boundary_keyed(props: ErrorBoundaryProps, key: JsValue) -> Element {
         Self::__mires_render_keyed(props, key)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_render_many_unkeyed(props: ErrorBoundaryProps) -> Element {
+        crate::__private::jsxs_type_unkeyed(error_boundary_class(), Self::into_js_props(props))
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_render_many_keyed(props: ErrorBoundaryProps, key: JsValue) -> Element {
+        crate::__private::jsxs_type_keyed(error_boundary_class(), Self::into_js_props(props), key)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_render_boundary_many_unkeyed(props: ErrorBoundaryProps) -> Element {
+        Self::__mires_render_many_unkeyed(props)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_render_boundary_many_keyed(props: ErrorBoundaryProps, key: JsValue) -> Element {
+        Self::__mires_render_many_keyed(props, key)
     }
 
     #[doc(hidden)]

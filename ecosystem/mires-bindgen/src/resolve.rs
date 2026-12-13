@@ -94,29 +94,13 @@ pub fn resolve_entry_point_from(input: &str, cwd: &Path) -> Result<ResolvedEntry
     };
     let dt_name = to_definitely_typed_dir(&pkg_name);
 
-    for ancestor in cwd.ancestors() {
-        let nm = ancestor.join("node_modules");
-        if !nm.is_dir() {
-            continue;
-        }
-        let pkg_dir = nm.join(&pkg_name);
-        if pkg_dir.is_dir() {
-            if let Some(dts_path) = resolve_package_dir_entry(&pkg_dir, subpath.as_deref()) {
-                return Ok(ResolvedEntry {
-                    dts_path,
-                    inferred_module: Some(trimmed.to_owned()),
-                });
-            }
-        }
-        let dt_dir = nm.join("@types").join(&dt_name);
-        if dt_dir.is_dir() {
-            if let Some(dts_path) = resolve_package_dir_entry(&dt_dir, subpath.as_deref()) {
-                return Ok(ResolvedEntry {
-                    dts_path,
-                    inferred_module: Some(trimmed.to_owned()),
-                });
-            }
-        }
+    if let Some(dts_path) =
+        resolve_bare_package_dts_in_ancestors(cwd, &pkg_name, subpath.as_deref(), &dt_name)
+    {
+        return Ok(ResolvedEntry {
+            dts_path,
+            inferred_module: Some(trimmed.to_owned()),
+        });
     }
 
     Err(BindgenError::Resolve {
@@ -127,6 +111,48 @@ pub fn resolve_entry_point_from(input: &str, cwd: &Path) -> Result<ResolvedEntry
             cwd.display()
         ),
     })
+}
+
+fn resolve_bare_package_dts_in_ancestors(
+    start_dir: &Path,
+    pkg_name: &str,
+    subpath: Option<&str>,
+    dt_name: &str,
+) -> Option<PathBuf> {
+    for ancestor in start_dir.ancestors() {
+        let nm = ancestor.join("node_modules");
+        if !nm.is_dir() {
+            continue;
+        }
+        let pkg_dir = nm.join(pkg_name);
+        if pkg_dir.is_dir() {
+            if let Some(dts_path) = resolve_package_dir_entry(&pkg_dir, subpath) {
+                return Some(dts_path);
+            }
+        }
+        let dt_dir = nm.join("@types").join(dt_name);
+        if dt_dir.is_dir() {
+            if let Some(dts_path) = resolve_package_dir_entry(&dt_dir, subpath) {
+                return Some(dts_path);
+            }
+        }
+    }
+    None
+}
+
+fn is_react_core_package_specifier(specifier: &str) -> bool {
+    matches!(specifier, "react" | "react-dom")
+        || specifier.starts_with("react/")
+        || specifier.starts_with("react-dom/")
+}
+
+fn resolve_bare_reexport_dts(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
+    if is_react_core_package_specifier(specifier) || looks_like_file_path(specifier) {
+        return None;
+    }
+    let (pkg_name, subpath) = parse_bare_package_specifier(specifier)?;
+    let dt_name = to_definitely_typed_dir(&pkg_name);
+    resolve_bare_package_dts_in_ancestors(base_dir, &pkg_name, subpath.as_deref(), &dt_name)
 }
 
 fn looks_like_file_path(s: &str) -> bool {
@@ -511,6 +537,7 @@ fn load_and_merge_file(entry_path: &Path, follow_imports: bool) -> Result<DtsFil
 
     let merger = GraphMerger {
         files: &loader.files,
+        resolved_targets: &loader.resolved_targets,
     };
     let mut merged = merger.merge(&entry_canon);
     merged.warnings.extend(loader.warnings);
@@ -580,8 +607,15 @@ fn apply_single_file_export_directives(file: &mut DtsFile) {
 #[derive(Default)]
 struct GraphLoader {
     files: BTreeMap<PathBuf, DtsFile>,
+    resolved_targets: BTreeMap<(PathBuf, String), PathBuf>,
     visited: BTreeSet<PathBuf>,
     warnings: Vec<String>,
+}
+
+enum NextTarget {
+    Reference(String),
+    Relative(String),
+    BareReexport(String),
 }
 
 impl GraphLoader {
@@ -593,21 +627,58 @@ impl GraphLoader {
         let parsed = read_and_parse_dts(orig_path)?;
         let base_dir = orig_path.parent().unwrap_or_else(|| Path::new("."));
 
-        // Collect all relative targets before inserting `parsed` into `self.files`.
-        let mut next_targets: Vec<(String, bool)> = Vec::new();
+        // Local names re-exported from this file (`export { Foo }`, `export default Foo`, `export = Foo`),
+        // used to follow `import { Foo } from "pkg"; export { Foo };` without pulling in unrelated imports.
+        let mut locally_reexported: BTreeSet<String> = BTreeSet::new();
+        for exp in &parsed.exports {
+            match exp {
+                TsExportDirective::LocalNamed { bindings, .. } => {
+                    for b in bindings {
+                        locally_reexported.insert(b.source_name.clone());
+                    }
+                }
+                TsExportDirective::DefaultIdent(name) | TsExportDirective::ExportEquals(name) => {
+                    locally_reexported.insert(name.clone());
+                }
+                TsExportDirective::StarFrom { .. }
+                | TsExportDirective::NamespaceFrom { .. }
+                | TsExportDirective::NamedFrom { .. }
+                | TsExportDirective::AsNamespace(_) => {}
+            }
+        }
+
+        // Collect all relative and re-exported package targets before inserting `parsed` into `self.files`.
+        let mut next_targets: Vec<NextTarget> = Vec::new();
         for ref_path in &parsed.references {
             if !Path::new(ref_path).is_absolute() {
-                next_targets.push((ref_path.clone(), true));
+                next_targets.push(NextTarget::Reference(ref_path.clone()));
             }
         }
         for imp in &parsed.imports {
-            let spec = match imp {
-                TsImport::SideEffect { specifier }
-                | TsImport::Clause { specifier, .. }
-                | TsImport::EqualsRequire { specifier, .. } => specifier,
-            };
-            if is_relative_specifier(spec) {
-                next_targets.push((spec.clone(), false));
+            match imp {
+                TsImport::SideEffect { specifier } => {
+                    if is_relative_specifier(specifier) {
+                        next_targets.push(NextTarget::Relative(specifier.clone()));
+                    }
+                }
+                TsImport::Clause {
+                    specifier,
+                    bindings,
+                    ..
+                } => {
+                    if is_relative_specifier(specifier) {
+                        next_targets.push(NextTarget::Relative(specifier.clone()));
+                    } else if import_bindings_reexported(bindings, &locally_reexported) {
+                        next_targets.push(NextTarget::BareReexport(specifier.clone()));
+                    }
+                }
+                TsImport::EqualsRequire { alias, specifier } => {
+                    if is_relative_specifier(specifier) {
+                        next_targets.push(NextTarget::Relative(specifier.clone()));
+                    } else if locally_reexported.contains(alias) {
+                        next_targets.push(NextTarget::BareReexport(specifier.clone()));
+                    }
+                }
             }
         }
         for exp in &parsed.exports {
@@ -622,39 +693,93 @@ impl GraphLoader {
             };
             if let Some(spec) = spec {
                 if is_relative_specifier(spec) {
-                    next_targets.push((spec.clone(), false));
+                    next_targets.push(NextTarget::Relative(spec.clone()));
+                } else {
+                    next_targets.push(NextTarget::BareReexport(spec.clone()));
                 }
             }
         }
 
         self.files.insert(canon_path.to_path_buf(), parsed);
 
-        for (spec, is_ref) in next_targets {
-            if let Some(target_path) = resolve_relative_dts_in_dir(base_dir, &spec) {
-                let target_canon = canonicalize_or_normalize(&target_path);
-                self.load_recursive(&target_path, &target_canon)?;
-            } else if !spec.ends_with(".json")
-                && !spec.ends_with(".css")
-                && !spec.ends_with(".wasm")
-            {
-                let kind = if is_ref {
-                    "/// <reference path>"
-                } else {
-                    "relative import/export"
-                };
-                self.warnings.push(format!(
-                    "could not resolve {kind} `{spec}` from `{}`",
-                    orig_path.display()
-                ));
+        for target in next_targets {
+            match target {
+                NextTarget::Reference(spec) => {
+                    self.load_relative_target(orig_path, canon_path, base_dir, spec, true)?;
+                }
+                NextTarget::Relative(spec) => {
+                    self.load_relative_target(orig_path, canon_path, base_dir, spec, false)?;
+                }
+                NextTarget::BareReexport(spec) => {
+                    if let Some(target_path) = resolve_bare_reexport_dts(base_dir, &spec) {
+                        let target_canon = canonicalize_or_normalize(&target_path);
+                        self.resolved_targets
+                            .insert((canon_path.to_path_buf(), spec), target_canon.clone());
+                        self.load_recursive(&target_path, &target_canon)?;
+                    }
+                }
             }
         }
 
         Ok(())
     }
+
+    fn load_relative_target(
+        &mut self,
+        orig_path: &Path,
+        canon_path: &Path,
+        base_dir: &Path,
+        spec: String,
+        is_ref: bool,
+    ) -> Result<(), BindgenError> {
+        if let Some(target_path) = resolve_relative_dts_in_dir(base_dir, &spec) {
+            let target_canon = canonicalize_or_normalize(&target_path);
+            self.resolved_targets
+                .insert((canon_path.to_path_buf(), spec), target_canon.clone());
+            self.load_recursive(&target_path, &target_canon)?;
+        } else if !spec.ends_with(".json") && !spec.ends_with(".css") && !spec.ends_with(".wasm") {
+            let kind = if is_ref {
+                "/// <reference path>"
+            } else {
+                "relative import/export"
+            };
+            self.warnings.push(format!(
+                "could not resolve {kind} `{spec}` from `{}`",
+                orig_path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn import_bindings_reexported(
+    bindings: &crate::ast::ImportBindings,
+    locally_reexported: &BTreeSet<String>,
+) -> bool {
+    if locally_reexported.is_empty() {
+        return false;
+    }
+    if bindings
+        .default_binding()
+        .is_some_and(|n| locally_reexported.contains(n))
+    {
+        return true;
+    }
+    if bindings
+        .namespace_binding()
+        .is_some_and(|n| locally_reexported.contains(n))
+    {
+        return true;
+    }
+    bindings
+        .named()
+        .iter()
+        .any(|b| locally_reexported.contains(&b.alias))
 }
 
 struct GraphMerger<'a> {
     files: &'a BTreeMap<PathBuf, DtsFile>,
+    resolved_targets: &'a BTreeMap<(PathBuf, String), PathBuf>,
 }
 
 impl<'a> GraphMerger<'a> {
@@ -734,8 +859,18 @@ impl<'a> GraphMerger<'a> {
     }
 
     fn resolve_target(&self, from_file: &Path, specifier: &str) -> Option<PathBuf> {
+        if let Some(cached) = self
+            .resolved_targets
+            .get(&(from_file.to_path_buf(), specifier.to_owned()))
+        {
+            return self.files.contains_key(cached).then(|| cached.clone());
+        }
         let base_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
-        let found = resolve_relative_dts_in_dir(base_dir, specifier)?;
+        let found = if is_relative_specifier(specifier) {
+            resolve_relative_dts_in_dir(base_dir, specifier)?
+        } else {
+            resolve_bare_reexport_dts(base_dir, specifier)?
+        };
         let canon = canonicalize_or_normalize(&found);
         self.files.contains_key(&canon).then_some(canon)
     }

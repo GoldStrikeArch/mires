@@ -2746,4 +2746,181 @@ mod tests {
             with_react.warnings
         );
     }
+
+    #[test]
+    fn react_ecosystem_aliased_imports_let_components_and_typeof_cycles() {
+        let dts = r#"
+            import * as React$1 from "react";
+            import * as react_jsx_runtime from "react/jsx-runtime";
+            import { type PointerEvent as ReactPointerEvent } from "react";
+
+            // Pattern 1: inline `import("react").*` return types and `ReactNode | ReactNode[]`
+            export type ControllerProps = {
+                name: string;
+                disabled?: boolean;
+                render: (arg: { value: string }) => import("react").ReactElement;
+            };
+            export declare const Controller: (props: ControllerProps) => import("react").ReactElement;
+            export declare const Watch: (props: { names: string[]; children?: import("react").ReactNode }) => import("react").ReactNode | import("react").ReactNode[];
+
+            // Pattern 2: bundler-aliased `React$1` / `react_jsx_runtime` + destructured props
+            export interface BrowserRouterProps {
+                basename?: string;
+                children?: React$1.ReactNode;
+            }
+            export declare function BrowserRouter({ basename, children }: BrowserRouterProps): React$1.JSX.Element;
+            export declare const AnimatePresence: ({ mode, children }: React$1.PropsWithChildren<{ mode?: "sync" | "wait" }>) => react_jsx_runtime.JSX.Element | null;
+            export declare function handlePointer(ev: ReactPointerEvent): void;
+
+            // Pattern 3: `export declare let` + inherited call-signature interface + render-prop `children` union
+            interface BaseTitleComponent {
+                <TTag extends React$1.ElementType = "h2">(props: {
+                    as?: TTag;
+                    children?: React$1.ReactNode | ((bag: { open: boolean }) => React$1.ReactElement);
+                }): React$1.JSX.Element;
+            }
+            interface DialogTitleComponent extends BaseTitleComponent {}
+            export declare let DialogTitle: DialogTitleComponent;
+
+            // Pattern 4: self-referential `typeof` export alias + empty sibling namespace
+            declare function animateTarget(duration: number): void;
+            declare const animateTargetWithPlayback: typeof animateTarget;
+            export { animateTargetWithPlayback as animateTarget };
+            export declare namespace EmptyNs {}
+            export declare namespace LiveNs {
+                export type EasingName = "linear" | "easeIn";
+            }
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("react-patterns".to_owned()),
+                use_mires_react: true,
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("react patterns bindgen succeeds without stack overflow");
+
+        assert_valid_generated_rust(&out.code);
+        assert!(out.code.contains("pub fn Controller("), "{}", out.code);
+        assert!(out.code.contains("pub fn Watch("), "{}", out.code);
+        assert!(out.code.contains("pub fn BrowserRouter("), "{}", out.code);
+        assert!(out.code.contains("pub fn AnimatePresence("), "{}", out.code);
+        assert!(out.code.contains("pub fn DialogTitle("), "{}", out.code);
+
+        // Render-prop union `children` degrades cleanly to `Option<mires_react::ReactNode>` for `rsx!`.
+        let dialog_title = out
+            .code
+            .split("pub fn DialogTitle(")
+            .nth(1)
+            .expect("DialogTitle")
+            .split(");")
+            .next()
+            .expect("DialogTitle params");
+        assert!(
+            dialog_title.contains("children: Option<mires_react::ReactNode>,"),
+            "{dialog_title}"
+        );
+
+        // Aliased React event type normalizes through `React.PointerEvent` -> `mires_react::MouseEvent`.
+        assert!(
+            out.code
+                .contains("pub fn handle_pointer(ev: mires_react::MouseEvent);"),
+            "{}",
+            out.code
+        );
+
+        // Empty namespace must not be emitted or imported via `use super::empty_ns`.
+        assert!(
+            !out.code.contains("empty_ns"),
+            "empty namespace must not appear in sibling `use super::{{...}}`:\n{}",
+            out.code
+        );
+        assert!(out.code.contains("pub mod live_ns"), "{}", out.code);
+    }
+
+    #[test]
+    fn bare_package_reexport_resolves_node_modules_dependency() {
+        let root = make_temp_test_dir("bare-reexport");
+        let write_rel = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(p, body).expect("write test file");
+        };
+        write_rel(
+            "node_modules/inner-ui/package.json",
+            r#"{
+                "name": "inner-ui",
+                "exports": {
+                    ".": { "types": "./dist/index.d.ts" },
+                    "./extra": { "types": "./dist/extra.d.ts" }
+                }
+            }"#,
+        );
+        write_rel(
+            "node_modules/inner-ui/dist/index.d.ts",
+            r#"
+                import * as React$1 from "react";
+                export interface MotionBoxProps {
+                    animate?: boolean;
+                    children?: React$1.ReactNode;
+                }
+                export declare function MotionBox(props: MotionBoxProps): React$1.JSX.Element;
+            "#,
+        );
+        write_rel(
+            "node_modules/inner-ui/dist/extra.d.ts",
+            r#"
+                import * as React from "react";
+                export declare const ExtraBadge: React.FC<{ count: number }>;
+            "#,
+        );
+        write_rel(
+            "node_modules/wrapper-ui/package.json",
+            r#"{
+                "name": "wrapper-ui",
+                "exports": {
+                    "./react": { "types": "./dist/react.d.ts" }
+                }
+            }"#,
+        );
+        write_rel(
+            "node_modules/wrapper-ui/dist/react.d.ts",
+            r#"
+                export * from "inner-ui";
+                export { ExtraBadge } from "inner-ui/extra";
+            "#,
+        );
+
+        let entry =
+            resolve_entry_point_from("wrapper-ui/react", &root).expect("resolve wrapper-ui/react");
+        assert_eq!(entry.inferred_module.as_deref(), Some("wrapper-ui/react"));
+
+        let out = generate_from_file(
+            &entry.dts_path,
+            &BindgenOptions {
+                module: entry.inferred_module,
+                use_mires_react: true,
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("generate wrapper-ui/react bindings");
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_valid_generated_rust(&out.code);
+        assert!(
+            out.code.contains(r#"module = "wrapper-ui/react";"#),
+            "{}",
+            out.code
+        );
+        assert!(out.code.contains("pub fn MotionBox("), "{}", out.code);
+        assert!(out.code.contains("pub fn ExtraBadge("), "{}", out.code);
+        assert_eq!(out.stats.components, 2);
+    }
 }

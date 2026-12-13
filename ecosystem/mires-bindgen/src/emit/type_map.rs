@@ -22,6 +22,38 @@ use super::ts_ops::{
     strip_undefined, substitute_iface_member, substitute_type, substitute_type_ref, unwrap_parens,
 };
 
+#[derive(Clone, Copy)]
+struct TypeMapCtx<'a> {
+    scope_id: ScopeId<'a>,
+    type_params: &'a BTreeSet<String>,
+    self_name: Option<&'a str>,
+    depth: usize,
+}
+
+impl<'a> TypeMapCtx<'a> {
+    const INITIAL_DEPTH: usize = 32;
+
+    fn new(
+        scope_id: ScopeId<'a>,
+        type_params: &'a BTreeSet<String>,
+        self_name: Option<&'a str>,
+    ) -> Self {
+        Self {
+            scope_id,
+            type_params,
+            self_name,
+            depth: Self::INITIAL_DEPTH,
+        }
+    }
+
+    fn deeper(self) -> Option<Self> {
+        Some(Self {
+            depth: self.depth.checked_sub(1)?,
+            ..self
+        })
+    }
+}
+
 impl IndexedProgram {
     pub(super) fn is_nullable_return(&self, scope_id: ScopeId<'_>, rust_ty: &RustType) -> bool {
         if rust_ty.is_option() {
@@ -82,12 +114,24 @@ impl IndexedProgram {
         scope_id: ScopeId<'_>,
         type_params: &BTreeSet<String>,
         self_name: Option<&str>,
+        sink: Option<&mut EmitSink>,
+    ) -> RustType {
+        let ctx = TypeMapCtx::new(scope_id, type_params, self_name);
+        self.map_type_ctx(ty, pos, ctx, sink)
+    }
+
+    fn map_type_ctx(
+        &self,
+        ty: &TsType,
+        pos: TypePos,
+        ctx: TypeMapCtx<'_>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
+        let Some(next_ctx) = ctx.deeper() else {
+            return RustType::js_value();
+        };
         match ty {
-            TsType::Parenthesized(inner) => {
-                self.map_type(inner, pos, scope_id, type_params, self_name, sink)
-            }
+            TsType::Parenthesized(inner) => self.map_type_ctx(inner, pos, next_ctx, sink),
             TsType::Primitive(prim) => Self::map_primitive_ty(*prim, pos),
             TsType::Literal(lit) => match lit {
                 TsLiteral::String(_) => Self::map_primitive_ty(TsPrimitive::String, pos),
@@ -99,20 +143,13 @@ impl IndexedProgram {
                 let inner = if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
                     RustType::js_value()
                 } else {
-                    self.map_type(
-                        elem,
-                        TypePos::GenericArg,
-                        scope_id,
-                        type_params,
-                        self_name,
-                        sink,
-                    )
+                    self.map_type_ctx(elem, TypePos::GenericArg, next_ctx, sink)
                 };
                 RustType::JsArray(Box::new(inner))
             }
             TsType::Tuple(_) => RustType::JsArray(Box::new(RustType::js_value())),
             TsType::Object(_) => RustType::js_object(),
-            TsType::This => match self_name {
+            TsType::This => match ctx.self_name {
                 Some(_) => RustType::SelfTy,
                 None => RustType::js_value(),
             },
@@ -129,28 +166,26 @@ impl IndexedProgram {
                     if let Some(cb_ty) = self.try_map_react_callback(
                         params,
                         return_type,
-                        scope_id,
-                        type_params,
-                        self_name,
+                        next_ctx,
                         sink.as_deref_mut(),
                     ) {
                         return cb_ty;
                     }
                 }
-                self.map_function_type(params, return_type, scope_id, type_params, self_name, sink)
+                self.map_function_type(params, return_type, next_ctx, sink)
             }
             TsType::Constructor { .. } => RustType::js_value(),
-            TsType::Union(members) => {
-                self.map_union_type(members, pos, scope_id, type_params, self_name, sink)
-            }
+            TsType::Union(members) => self.map_union_type(members, pos, next_ctx, sink),
             TsType::Intersection(_) => RustType::js_value(),
             TsType::IndexedAccess { .. }
             | TsType::KeyOf(_)
             | TsType::TypeQuery(_)
             | TsType::Conditional { .. }
             | TsType::Mapped { .. } => {
-                if let Some(evaluated) = self.eval_ts_type(ty, scope_id, &mut BTreeSet::new(), 20) {
-                    return self.map_type(&evaluated, pos, scope_id, type_params, self_name, sink);
+                if let Some(evaluated) =
+                    self.eval_ts_type(ty, ctx.scope_id, &mut BTreeSet::new(), 20)
+                {
+                    return self.map_type_ctx(&evaluated, pos, next_ctx, sink);
                 }
                 if let Some(sink) = sink {
                     let msg = match ty {
@@ -183,19 +218,15 @@ impl IndexedProgram {
                     RustType::js_value()
                 }
             }
-            TsType::Reference(type_ref) => {
-                self.map_type_ref(type_ref, pos, scope_id, type_params, self_name, sink)
-            }
+            TsType::Reference(type_ref) => self.map_type_ref(type_ref, pos, next_ctx, sink),
         }
     }
 
-    pub(super) fn map_function_type(
+    fn map_function_type(
         &self,
         params: &[TsParam],
         return_type: &TsType,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: Option<&str>,
+        ctx: TypeMapCtx<'_>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
         if params.len() > 4 || params.iter().any(|p| p.kind.is_rest()) {
@@ -212,37 +243,21 @@ impl IndexedProgram {
             if p.kind.is_optional() {
                 arg_tys.push(RustType::js_value());
             } else {
-                arg_tys.push(self.map_type(
-                    &p.ty,
-                    TypePos::FnArg,
-                    scope_id,
-                    type_params,
-                    self_name,
-                    sink.as_deref_mut(),
-                ));
+                arg_tys.push(self.map_type_ctx(&p.ty, TypePos::FnArg, ctx, sink.as_deref_mut()));
             }
         }
-        let ret = self.map_type(
-            return_type,
-            TypePos::FnReturn,
-            scope_id,
-            type_params,
-            self_name,
-            sink,
-        );
+        let ret = self.map_type_ctx(return_type, TypePos::FnReturn, ctx, sink);
         RustType::JsFn {
             args: arg_tys,
             ret: Box::new(ret),
         }
     }
 
-    pub(super) fn map_union_type(
+    fn map_union_type(
         &self,
         members: &[TsType],
         pos: TypePos,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: Option<&str>,
+        ctx: TypeMapCtx<'_>,
         sink: Option<&mut EmitSink>,
     ) -> RustType {
         let mut flat = Vec::new();
@@ -273,7 +288,7 @@ impl IndexedProgram {
         );
 
         let base = if non_null.len() == 1 {
-            self.map_type(non_null[0], pos, scope_id, type_params, self_name, sink)
+            self.map_type_ctx(non_null[0], pos, ctx, sink)
         } else if non_null.iter().all(|t| {
             matches!(
                 t,
@@ -304,7 +319,7 @@ impl IndexedProgram {
             let mut first: Option<RustType> = None;
             let mut all_same = true;
             for arm in &non_null {
-                let mapped = self.map_type(arm, pos, scope_id, type_params, self_name, None);
+                let mapped = self.map_type_ctx(arm, pos, ctx, None);
                 match &first {
                     None => first = Some(mapped),
                     Some(prev) if *prev == mapped => {}
@@ -334,13 +349,11 @@ impl IndexedProgram {
         }
     }
 
-    pub(super) fn map_type_ref(
+    fn map_type_ref(
         &self,
         type_ref: &TsTypeRef,
         pos: TypePos,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: Option<&str>,
+        ctx: TypeMapCtx<'_>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
         if type_ref.path.len() == 1 {
@@ -348,7 +361,7 @@ impl IndexedProgram {
 
             // Active generic type parameter in scope.
             let sanitized_tp = sanitize_type_ident(name);
-            if type_params.contains(&sanitized_tp) && type_ref.type_args.is_empty() {
+            if ctx.type_params.contains(&sanitized_tp) && type_ref.type_args.is_empty() {
                 return RustType::GenericParam(sanitized_tp);
             }
 
@@ -367,16 +380,7 @@ impl IndexedProgram {
                     let elem = type_ref
                         .type_args
                         .first()
-                        .map(|t| {
-                            self.map_type(
-                                t,
-                                TypePos::GenericArg,
-                                scope_id,
-                                type_params,
-                                self_name,
-                                sink,
-                            )
-                        })
+                        .map(|t| self.map_type_ctx(t, TypePos::GenericArg, ctx, sink))
                         .unwrap_or_else(RustType::js_value);
                     return RustType::JsArray(Box::new(elem));
                 }
@@ -393,14 +397,7 @@ impl IndexedProgram {
                             | TsPrimitive::Undefined,
                         )) => RustType::promise(),
                         Some(inner) => {
-                            let mapped = self.map_type(
-                                inner,
-                                TypePos::GenericArg,
-                                scope_id,
-                                type_params,
-                                self_name,
-                                sink,
-                            );
+                            let mapped = self.map_type_ctx(inner, TypePos::GenericArg, ctx, sink);
                             RustType::TypedPromise(Box::new(mapped))
                         }
                     };
@@ -409,20 +406,13 @@ impl IndexedProgram {
                 "NonNullable" => {
                     if let Some(inner) = type_ref.type_args.first() {
                         let non_null = strip_nullish(inner);
-                        return self.map_type(
-                            &non_null,
-                            pos,
-                            scope_id,
-                            type_params,
-                            self_name,
-                            sink,
-                        );
+                        return self.map_type_ctx(&non_null, pos, ctx, sink);
                     }
                     return RustType::js_value();
                 }
                 "Readonly" | "Required" => {
                     if let Some(inner) = type_ref.type_args.first() {
-                        return self.map_type(inner, pos, scope_id, type_params, self_name, sink);
+                        return self.map_type_ctx(inner, pos, ctx, sink);
                     }
                     return RustType::js_object();
                 }
@@ -481,18 +471,11 @@ impl IndexedProgram {
                 "ReturnType" | "Exclude" | "Extract" => {
                     if let Some(evaluated) = self.eval_ts_type(
                         &TsType::Reference(type_ref.clone()),
-                        scope_id,
+                        ctx.scope_id,
                         &mut BTreeSet::new(),
                         20,
                     ) {
-                        return self.map_type(
-                            &evaluated,
-                            pos,
-                            scope_id,
-                            type_params,
-                            self_name,
-                            sink,
-                        );
+                        return self.map_type_ctx(&evaluated, pos, ctx, sink);
                     }
                     return RustType::js_value();
                 }
@@ -500,19 +483,14 @@ impl IndexedProgram {
             }
 
             // Local declared type in the current namespace or top-level scope.
-            if let Some(sym) = self.lookup_visible_symbol(scope_id, name) {
+            if let Some(sym) = self.lookup_visible_symbol(ctx.scope_id, name) {
                 if let Some(is_nullable) = sym.shape.string_union_nullable() {
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
                 if pos == TypePos::ReactProp {
-                    if let Some(mapped) = self.try_map_react_prop_alias(
-                        name,
-                        type_ref,
-                        scope_id,
-                        type_params,
-                        self_name,
-                        sink.as_deref_mut(),
-                    ) {
+                    if let Some(mapped) =
+                        self.try_map_react_prop_alias(name, type_ref, ctx, sink.as_deref_mut())
+                    {
                         return mapped;
                     }
                 }
@@ -523,7 +501,7 @@ impl IndexedProgram {
                 }
                 // Inside `impl Foo<T>`, a self-reference matching `Foo` (with matching arity or
                 // empty type args when non-generic) maps ergonomically to `Self`.
-                if self_name == Some(sym.rust_name.as_str())
+                if ctx.self_name == Some(sym.rust_name.as_str())
                     && sym.shape.has_no_kept_params()
                     && type_ref.type_args.is_empty()
                 {
@@ -533,9 +511,7 @@ impl IndexedProgram {
                     &sym.rust_name,
                     &sym.shape,
                     &type_ref.type_args,
-                    scope_id,
-                    type_params,
-                    self_name,
+                    ctx,
                     sink,
                 );
             }
@@ -583,9 +559,7 @@ impl IndexedProgram {
                     &qualified,
                     &sym.shape,
                     &type_ref.type_args,
-                    scope_id,
-                    type_params,
-                    self_name,
+                    ctx,
                     sink,
                 );
             }
@@ -626,13 +600,11 @@ impl IndexedProgram {
         })
     }
 
-    pub(super) fn try_map_react_callback(
+    fn try_map_react_callback(
         &self,
         params: &[TsParam],
         return_type: &TsType,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: Option<&str>,
+        ctx: TypeMapCtx<'_>,
         sink: Option<&mut EmitSink>,
     ) -> Option<RustType> {
         // Only void/undefined/any-returning 0-or-1-arg functions map to `mires_react::Callback<T>`.
@@ -649,14 +621,7 @@ impl IndexedProgram {
             [] => RustType::Unit,
             [p] => {
                 let mapped = self
-                    .map_type(
-                        &p.ty,
-                        TypePos::ReactProp,
-                        scope_id,
-                        type_params,
-                        self_name,
-                        sink,
-                    )
+                    .map_type_ctx(&p.ty, TypePos::ReactProp, ctx, sink)
                     .non_unit_or_js_value();
                 if p.kind.is_optional() {
                     mapped.option_wrap()
@@ -676,31 +641,20 @@ impl IndexedProgram {
         &self,
         name: &str,
         type_ref: &TsTypeRef,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: Option<&str>,
+        ctx: TypeMapCtx<'_>,
         sink: Option<&mut EmitSink>,
     ) -> Option<RustType> {
-        if let Some(cb_ty) =
-            self.try_inline_react_callback_alias(name, scope_id, &type_ref.type_args)
-        {
+        if let Some(cb_ty) = self.try_inline_react_callback_alias(name, ctx, &type_ref.type_args) {
             return Some(cb_ty);
         }
         if !type_ref.type_args.is_empty() {
             let evaluated = self.eval_ts_type(
                 &TsType::Reference(type_ref.clone()),
-                scope_id,
+                ctx.scope_id,
                 &mut BTreeSet::new(),
                 20,
             )?;
-            let mapped = self.map_type(
-                &evaluated,
-                TypePos::ReactProp,
-                scope_id,
-                type_params,
-                self_name,
-                sink,
-            );
+            let mapped = self.map_type_ctx(&evaluated, TypePos::ReactProp, ctx, sink);
             if mapped != RustType::js_value() {
                 return Some(mapped);
             }
@@ -711,26 +665,32 @@ impl IndexedProgram {
     fn try_inline_react_callback_alias(
         &self,
         name: &str,
-        scope_id: ScopeId<'_>,
+        ctx: TypeMapCtx<'_>,
         type_args: &[TsType],
     ) -> Option<RustType> {
-        let (_, _, alias_opt) = self.lookup_interface_or_alias(scope_id, &[name.to_owned()]);
+        let (_, _, alias_opt) = self.lookup_interface_or_alias(ctx.scope_id, &[name.to_owned()]);
         let alias = alias_opt?;
         if self
             .cyclic_aliases
-            .contains(&(scope_id.to_owned_key(), alias.name.clone()))
+            .contains(&(ctx.scope_id.to_owned_key(), alias.name.clone()))
         {
             return None;
         }
         let instantiated = instantiate_type_alias(&alias, type_args)?;
         let unwrapped = unwrap_parens(&instantiated);
         let empty = BTreeSet::new();
+        let cb_ctx = TypeMapCtx {
+            scope_id: ctx.scope_id,
+            type_params: &empty,
+            self_name: None,
+            depth: ctx.depth,
+        };
         match unwrapped {
             TsType::Function {
                 params,
                 return_type,
                 ..
-            } => self.try_map_react_callback(params, return_type, scope_id, &empty, None, None),
+            } => self.try_map_react_callback(params, return_type, cb_ctx, None),
             TsType::Reference(r) if map_mires_react_event_handler(&r.path).is_some() => {
                 self.map_react_type_ref(&r.path, TypePos::ReactProp)
             }
@@ -760,30 +720,17 @@ impl IndexedProgram {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "generic symbol reference lowering requires explicit scope and sink context"
-    )]
-    pub(super) fn build_symbol_ref(
+    fn build_symbol_ref(
         &self,
         rust_path: &str,
         shape: &SymbolShape,
         raw_args: &[TsType],
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: Option<&str>,
+        ctx: TypeMapCtx<'_>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
         let map_arg = |idx: usize| -> RustType {
             if let Some(arg) = raw_args.get(idx) {
-                self.map_type(
-                    arg,
-                    TypePos::GenericArg,
-                    scope_id,
-                    type_params,
-                    self_name,
-                    sink.as_deref_mut(),
-                )
+                self.map_type_ctx(arg, TypePos::GenericArg, ctx, sink.as_deref_mut())
             } else {
                 RustType::js_value()
             }
@@ -820,6 +767,7 @@ impl IndexedProgram {
     ) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
+        let ctx = TypeMapCtx::new(scope_id, type_params, None);
 
         for type_ref in refs {
             let resolved = if type_ref.path.len() == 1 {
@@ -830,9 +778,7 @@ impl IndexedProgram {
                             &sym.rust_name,
                             &sym.shape,
                             &type_ref.type_args,
-                            scope_id,
-                            type_params,
-                            None,
+                            ctx,
                             sink.as_deref_mut(),
                         );
                         Some(self.render_type(scope_id, &ty))
@@ -859,9 +805,7 @@ impl IndexedProgram {
                             &qualified,
                             &sym.shape,
                             &type_ref.type_args,
-                            scope_id,
-                            type_params,
-                            None,
+                            ctx,
                             sink.as_deref_mut(),
                         );
                         Some(self.render_type(scope_id, &ty))
@@ -1350,7 +1294,21 @@ impl IndexedProgram {
             return None;
         }
         match unwrap_parens(ty) {
-            TsType::TypeQuery(segments) => self.lookup_const_type(scope_id, segments),
+            TsType::TypeQuery(segments) => {
+                let key = format!("typeof:{}", segments.join("."));
+                if !visited.insert(key.clone()) {
+                    return None;
+                }
+                let result = self.lookup_const_type(scope_id, segments).and_then(|ty| {
+                    if matches!(unwrap_parens(&ty), TsType::TypeQuery(_)) {
+                        self.eval_ts_type(&ty, scope_id, visited, depth - 1)
+                    } else {
+                        Some(ty)
+                    }
+                });
+                visited.remove(&key);
+                result
+            }
             TsType::KeyOf(inner) => {
                 let keys = self.extract_object_keys(inner, scope_id, visited, depth - 1)?;
                 let lits: Vec<TsType> = keys

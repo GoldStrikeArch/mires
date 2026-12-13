@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import path from "node:path";
 
 import {
@@ -8,6 +9,7 @@ import {
 } from "./core.mjs";
 import {
   buildReactRefreshPreambleScript,
+  DEFAULT_REFRESH_RUNTIME_ID,
   extractMiresComponentFactories,
   extractReactComponentExports,
   normalizeReactRefreshOption,
@@ -17,6 +19,38 @@ import {
 } from "./react-refresh.mjs";
 
 const DEFAULT_DEBOUNCE_MS = 100;
+const VIRTUAL_BUILTIN_REFRESH_ID = "\0mires:react-refresh-runtime";
+
+function hasExternalReactRefreshPlugin(plugins) {
+  if (!Array.isArray(plugins)) {
+    return false;
+  }
+  return plugins.some(
+    (plugin) =>
+      plugin &&
+      typeof plugin.name === "string" &&
+      (plugin.name === "vite:react-refresh" ||
+        plugin.name === "vite:react-swc" ||
+        plugin.name === "vite:react-babel" ||
+        plugin.name.startsWith("vite:react-refresh"))
+  );
+}
+
+function canResolveReactRefreshRuntime(searchDirs) {
+  for (const dir of searchDirs) {
+    if (!dir) {
+      continue;
+    }
+    try {
+      const req = createRequire(path.join(path.resolve(dir), "package.json"));
+      req.resolve("react-refresh/runtime");
+      return true;
+    } catch {
+      // keep trying fallback search dirs
+    }
+  }
+  return false;
+}
 
 export {
   extractMiresComponentFactories,
@@ -46,6 +80,8 @@ export function miresPlugin(options = {}) {
 
   let isServe = false;
   let commandResolved = false;
+  let refreshProvider = "external"; // "external" | "builtin" | "none"
+  let warnedMissingRefreshProvider = false;
   let addedToWatcher = new Set();
   let devServer = null;
   let debounceTimer = null;
@@ -59,12 +95,30 @@ export function miresPlugin(options = {}) {
     if (reactRefreshMode === true) {
       return true;
     }
+    let usesReactJsx = false;
     for (const specifier of session.getExternalImports()) {
       if (REACT_JSX_RUNTIMES.has(specifier)) {
-        return true;
+        usesReactJsx = true;
+        break;
       }
     }
-    return false;
+    if (!usesReactJsx) {
+      return false;
+    }
+    if (refreshProvider === "none") {
+      if (!warnedMissingRefreshProvider) {
+        warnedMissingRefreshProvider = true;
+        const msg =
+          "[vite-plugin-mires] React JSX runtime detected, but neither `@vitejs/plugin-react` nor `react-refresh` is installed; falling back to live reload. Install `@vitejs/plugin-react` for stateful React Fast Refresh HMR.";
+        if (devServer?.config?.logger?.warn) {
+          devServer.config.logger.warn(msg);
+        } else {
+          console.warn(msg);
+        }
+      }
+      return false;
+    }
+    return true;
   }
 
   function syncServerWatcher() {
@@ -256,6 +310,30 @@ export function miresPlugin(options = {}) {
         session.setProjectRoot(config.root);
       }
       session.setProfile(config.command === "build" ? "release-speed" : "dev");
+
+      if (!isServe || reactRefreshMode === false) {
+        refreshProvider = "none";
+      } else if (!Array.isArray(config.plugins)) {
+        // Minimal unit-test configs without `plugins` preserve default external-runtime behavior.
+        refreshProvider = "external";
+      } else if (hasExternalReactRefreshPlugin(config.plugins)) {
+        refreshProvider = "external";
+      } else if (
+        refreshRuntimeId === DEFAULT_REFRESH_RUNTIME_ID &&
+        canResolveReactRefreshRuntime([
+          config.root,
+          options.projectRoot,
+          options.crateDir,
+          process.cwd(),
+        ])
+      ) {
+        refreshProvider = "builtin";
+      } else if (refreshRuntimeId !== DEFAULT_REFRESH_RUNTIME_ID) {
+        // Custom refresh runtime ID supplied explicitly by the user.
+        refreshProvider = "external";
+      } else {
+        refreshProvider = "none";
+      }
     },
 
     transformIndexHtml(html) {
@@ -289,10 +367,23 @@ export function miresPlugin(options = {}) {
     },
 
     async resolveId(source, importer) {
+      if (refreshProvider === "builtin" && source === refreshRuntimeId) {
+        return VIRTUAL_BUILTIN_REFRESH_ID;
+      }
       return session.resolveId(source, importer);
     },
 
     async load(id) {
+      if (refreshProvider === "builtin" && id === VIRTUAL_BUILTIN_REFRESH_ID) {
+        return [
+          'import RefreshRuntime from "react-refresh/runtime";',
+          "export const injectIntoGlobalHook = RefreshRuntime.injectIntoGlobalHook;",
+          "export const register = RefreshRuntime.register;",
+          "export const performReactRefresh = RefreshRuntime.performReactRefresh;",
+          "export default RefreshRuntime;",
+          "",
+        ].join("\n");
+      }
       const loaded = await session.loadModule(id);
       if (!loaded) {
         return null;

@@ -602,14 +602,16 @@ test("wrapWithReactRefresh preserves source-map line numbers, emits valid ESM, a
   const wrappedLines = wrappedDefault.split("\n");
   assert.deepEqual(wrappedLines.slice(0, originalLines.length), originalLines);
 
-  // Footer contains hoisted import, __miresRefreshRegister, component registrations, and hot.accept.
-  assert.ok(wrappedDefault.includes('import __miresRefreshRuntime from "/@react-refresh";'));
+  // Footer contains hoisted namespace import, __miresRefreshRegister, component registrations, and hot.accept.
+  assert.ok(wrappedDefault.includes('import * as __miresRefreshNs from "/@react-refresh";'));
   assert.ok(wrappedDefault.includes("globalThis.__miresRefreshRegister = (type, id) => {"));
-  assert.ok(wrappedDefault.includes('if (typeof App === "function") __miresRefreshRuntime.register(App, "/dist/app.mjs App");'));
-  assert.ok(wrappedDefault.includes('if (typeof inner === "function") __miresRefreshRuntime.register(inner, "/dist/app.mjs MyWidget");'));
+  assert.ok(wrappedDefault.includes('__miresDirectReg(App, "/dist/app.mjs App");'));
+  assert.ok(wrappedDefault.includes('__miresScopedReg(App, "App");'));
+  assert.ok(wrappedDefault.includes('__miresDirectReg(inner, "/dist/app.mjs MyWidget");'));
   assert.ok(!wrappedDefault.includes('"/dist/app.mjs add"'), "lowercase utility must not be registered");
   assert.ok(wrappedDefault.includes("import.meta.hot.accept((__nextExports) => {"));
   assert.ok(wrappedDefault.includes("__miresRefreshRuntime.performReactRefresh();"));
+  assert.ok(wrappedDefault.includes("__miresRefreshRuntime.validateRefreshBoundaryAndEnqueueUpdate("));
 
   // Verify the generated ESM actually parses and evaluates cleanly in Node (including trailing import hoisting).
   const mockRuntimePath = path.join(dir, "mock-refresh-runtime.mjs");
@@ -720,8 +722,8 @@ test("reactRefresh auto-detection, explicit true/false, and serve vs build mode 
   await autoServe.buildStart.call({});
 
   const loadedEntry = await autoServe.load(fx.entryPath);
-  assert.ok(loadedEntry.code.includes('import __miresRefreshRuntime from "/@react-refresh";'));
-  assert.ok(loadedEntry.code.includes(`__miresRefreshRuntime.register(App, ${JSON.stringify(`${fx.entryPath} App`)})`));
+  assert.ok(loadedEntry.code.includes('import * as __miresRefreshNs from "/@react-refresh";'));
+  assert.ok(loadedEntry.code.includes(`__miresDirectReg(App, ${JSON.stringify(`${fx.entryPath} App`)})`));
   assert.ok(!loadedEntry.code.includes(`${fx.entryPath} renderSsr`));
   // Source map preserved with zero line shift on original lines.
   assert.deepEqual(loadedEntry.map, fx.entryMap);
@@ -729,7 +731,7 @@ test("reactRefresh auto-detection, explicit true/false, and serve vs build mode 
   assert.equal(loadedEntry.code.split("\n")[1], "export function App() { return jsx('div', {}); }");
 
   const loadedChunk = await autoServe.load(fx.counterPath);
-  assert.ok(loadedChunk.code.includes(`__miresRefreshRuntime.register(Counter, ${JSON.stringify(`${fx.counterPath} Counter`)})`));
+  assert.ok(loadedChunk.code.includes(`__miresDirectReg(Counter, ${JSON.stringify(`${fx.counterPath} Counter`)})`));
   assert.deepEqual(loadedChunk.map, fx.counterMap);
 
   const loadedRuntime = await autoServe.load(fx.runtimePath);
@@ -815,7 +817,7 @@ test("transformIndexHtml injects React Fast Refresh preamble once and coexists w
 
   const injected = plugin.transformIndexHtml(baseHtml);
   assert.ok(injected.includes('<head lang="en">\n<script type="module">'));
-  assert.ok(injected.includes('import RefreshRuntime from "/@react-refresh";'));
+  assert.ok(injected.includes('import * as __RefreshNs from "/@react-refresh";'));
   assert.ok(injected.includes("RefreshRuntime.injectIntoGlobalHook(window);"));
   assert.ok(injected.includes("window.$RefreshReg$ = () => {};"));
   assert.ok(injected.includes("window.$RefreshSig$ = () => (type) => type;"));
@@ -840,7 +842,7 @@ test("transformIndexHtml injects React Fast Refresh preamble once and coexists w
   });
   customRuntimePlugin.configResolved({ command: "serve" });
   const customHtml = customRuntimePlugin.transformIndexHtml("<div>fragment</div>");
-  assert.ok(customHtml.startsWith('<script type="module">\nimport RefreshRuntime from "/@custom-refresh";'));
+  assert.ok(customHtml.startsWith('<script type="module">\nimport * as __RefreshNs from "/@custom-refresh";'));
   assert.ok(customHtml.endsWith("<div>fragment</div>"));
 
   // Inactive when `auto` sees non-React external_imports.
@@ -1267,6 +1269,101 @@ test("dtsShim auto-generates virtual:mires declaration shim, handles default exp
   // 7. Invalid `dtsShim` option throws a clear error.
   assert.throws(() => miresPlugin({ dtsShim: "   " }), /dtsShim/);
   assert.throws(() => miresPlugin({ dtsShim: 123 }), /dtsShim/);
+});
+
+test("wrapWithReactRefresh supports @vitejs/plugin-react v4.7+ named exports and vite.mjs gracefully falls back without a provider", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-v47-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Named-export-only `/@react-refresh` matching `@vitejs/plugin-react` v4.7+ (`export default { injectIntoGlobalHook }`).
+  const v47RuntimePath = path.join(dir, "v47-refresh.mjs");
+  fs.writeFileSync(
+    v47RuntimePath,
+    [
+      "export const state = { registrations: [], updates: [], invalidations: [] };",
+      "export function injectIntoGlobalHook() {}",
+      "export function getRefreshReg(filename) {",
+      '  return (type, id) => state.registrations.push({ type, id: `${filename} ${id}` });',
+      "}",
+      "export function validateRefreshBoundaryAndEnqueueUpdate(id, prevExports, nextExports) {",
+      "  state.updates.push({ id, prevKeys: Object.keys(prevExports), nextKeys: Object.keys(nextExports) });",
+      "  if (!('ReleaseModal' in nextExports)) return 'export removed';",
+      "  return undefined;",
+      "}",
+      "export default { injectIntoGlobalHook };",
+      "",
+    ].join("\n")
+  );
+
+  const modSource = [
+    "export function ReleaseModal() { return null; }",
+    "export function helperUtil() { return 42; }",
+  ].join("\n");
+
+  const wrapped = wrapWithReactRefresh(modSource, "/dist/modal.mjs", {
+    refreshRuntimeId: "./v47-refresh.mjs",
+  });
+  const simPath = path.join(dir, "sim-v47.mjs");
+  fs.writeFileSync(
+    simPath,
+    [
+      "let __acceptCb = null;",
+      "export const __invalidations = [];",
+      "const __mockHot = {",
+      "  accept(cb) { __acceptCb = cb; },",
+      "  invalidate(msg) { __invalidations.push(msg); },",
+      "};",
+      "export function __triggerAccept(next) { if (__acceptCb) __acceptCb(next); }",
+      wrapped.replaceAll("import.meta.hot", "__mockHot"),
+    ].join("\n")
+  );
+
+  const prevReg = globalThis.__miresRefreshRegister;
+  t.after(() => {
+    if (prevReg === undefined) delete globalThis.__miresRefreshRegister;
+    else globalThis.__miresRefreshRegister = prevReg;
+  });
+
+  const rt = await import(pathToFileURL(v47RuntimePath).href);
+  const sim = await import(pathToFileURL(simPath).href);
+  assert.deepEqual(
+    rt.state.registrations.map((r) => r.id),
+    ["/dist/modal.mjs ReleaseModal"]
+  );
+
+  // Utility functions like `helperUtil` must NOT poison Fast Refresh boundary validation.
+  sim.__triggerAccept({ ReleaseModal: () => null, helperUtil: () => 99 });
+  assert.equal(rt.state.updates.length, 1);
+  assert.deepEqual(rt.state.updates[0].prevKeys, ["ReleaseModal"]);
+  assert.deepEqual(rt.state.updates[0].nextKeys, ["ReleaseModal"]);
+  assert.deepEqual(sim.__invalidations, []);
+
+  // Removing a component export triggers `import.meta.hot.invalidate`.
+  sim.__triggerAccept({ helperUtil: () => 99 });
+  assert.deepEqual(sim.__invalidations, ["export removed"]);
+
+  // 2. Real Vite `config.plugins` array with NO React refresh plugin and NO `react-refresh` package
+  //    falls back cleanly in `reactRefresh: "auto"` instead of emitting a broken `/@react-refresh` import.
+  const fx = createFixtureDir(t);
+  const reactReport = { ...fx.report, external_imports: ["react", "react/jsx-runtime"] };
+  const warnings = [];
+  const noProvider = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactReport,
+  });
+  noProvider.configResolved({ command: "serve", root: fx.root, plugins: [{ name: "vite-plugin-mires" }] });
+  noProvider.configureServer({
+    watcher: { add() {}, on() {} },
+    moduleGraph: {},
+    ws: { send() {} },
+    config: { logger: { warn: (m) => warnings.push(m) } },
+  });
+  await noProvider.buildStart.call({});
+  const loaded = await noProvider.load(fx.entryPath);
+  assert.ok(!loaded.code.includes("/@react-refresh"), "must not import missing /@react-refresh");
+  assert.equal(noProvider.transformIndexHtml("<html><head></head></html>"), "<html><head></head></html>");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /@vitejs\/plugin-react/);
 });
 
 

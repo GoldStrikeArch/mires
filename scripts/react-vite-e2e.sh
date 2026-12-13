@@ -1758,7 +1758,7 @@ assert.equal(await plugin.resolveId("virtual:mires"), entryPath);
 
 // 4.1 Verify transformIndexHtml injects Fast Refresh preamble + window.__miresRefreshRegister
 const transformedHtml = plugin.transformIndexHtml(indexHtml);
-assert.ok(transformedHtml.includes('import RefreshRuntime from "/@react-refresh";'));
+assert.ok(transformedHtml.includes('import * as __RefreshNs from "/@react-refresh";'));
 assert.ok(transformedHtml.includes("RefreshRuntime.injectIntoGlobalHook(window);"));
 assert.ok(transformedHtml.includes("window.$RefreshReg$ = () => {};"));
 assert.ok(transformedHtml.includes("window.__miresRefreshRegister = (type, id) => {"));
@@ -1786,7 +1786,7 @@ assert.deepEqual(
   rawV1Lines,
   "Fast Refresh footer must cause ZERO source-map line shift on original Rust-compiled lines"
 );
-assert.ok(loadedV1.code.includes('import __miresRefreshRuntime from "/@react-refresh";'));
+assert.ok(loadedV1.code.includes('import * as __miresRefreshNs from "/@react-refresh";'));
 assert.ok(loadedV1.code.includes("import.meta.hot.accept((__nextExports) => {"));
 assert.ok(loadedV1.code.includes("__miresRefreshRuntime.performReactRefresh();"));
 assert.ok(loadedV1.code.includes("___mires_component$h"), "v1 footer must warm internal #[component] factories");

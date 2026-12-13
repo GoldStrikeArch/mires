@@ -14,7 +14,7 @@ use super::ident::{
 };
 use super::index::IndexedProgram;
 use super::render::EmitContext;
-use super::rust_type::TypePos;
+use super::rust_type::{MiresBuiltin, RustType, TypePos};
 use super::scope::ScopeId;
 use super::ts_ops::{
     build_type_param_subst, flatten_union, insert_or_override_member, instantiate_type_alias,
@@ -76,6 +76,7 @@ pub(super) fn is_react_element_return_type(ty: &TsType) -> bool {
     let unwrapped = unwrap_parens(ty);
     match unwrapped {
         TsType::Reference(r) => is_react_element_type_ref(r) || is_react_return_type_helper(r),
+        TsType::Array(inner) => is_react_element_return_type(inner),
         TsType::Union(members) => {
             let mut flat = Vec::new();
             flatten_union(members, &mut flat);
@@ -88,6 +89,9 @@ pub(super) fn is_react_element_return_type(ty: &TsType) -> bool {
                         saw_element = true;
                     }
                     TsType::Reference(r) if is_react_node_container_ref(r) => {
+                        saw_element = true;
+                    }
+                    TsType::Array(inner) if is_react_element_return_type(inner) => {
                         saw_element = true;
                     }
                     TsType::Primitive(
@@ -166,9 +170,6 @@ impl IndexedProgram {
         c: &TsConst,
         scope_id: ScopeId<'_>,
     ) -> Vec<DetectedReactComponent> {
-        if c.mutable {
-            return Vec::new();
-        }
         let allow_fn_shape = is_pascal_case_ident(&c.name) || c.export.is_default();
         let mut visited = BTreeSet::new();
         let Some(shape) =
@@ -351,7 +352,55 @@ impl IndexedProgram {
                             .map(|m| substitute_iface_member(m, &subst))
                             .collect()
                     };
-                    self.extract_component_from_members(&members, scope_id, allow_fn_shape, visited)
+                    let direct = self.extract_component_from_members(
+                        &members,
+                        scope_id,
+                        allow_fn_shape,
+                        visited,
+                    );
+                    if let Some(mut shape) = direct {
+                        for ext in &iface.extends {
+                            let ext_ref = if subst.is_empty() {
+                                ext.clone()
+                            } else {
+                                substitute_type_ref(ext, &subst)
+                            };
+                            if let Some(mut base) = self.extract_component_shape(
+                                &TsType::Reference(ext_ref),
+                                scope_id,
+                                allow_fn_shape,
+                                visited,
+                            ) {
+                                shape.compounds.append(&mut base.compounds);
+                            }
+                        }
+                        Some(shape)
+                    } else {
+                        let mut inherited: Option<ComponentShape> = None;
+                        for ext in &iface.extends {
+                            let ext_ref = if subst.is_empty() {
+                                ext.clone()
+                            } else {
+                                substitute_type_ref(ext, &subst)
+                            };
+                            if let Some(mut base) = self.extract_component_shape(
+                                &TsType::Reference(ext_ref),
+                                scope_id,
+                                allow_fn_shape,
+                                visited,
+                            ) {
+                                self.collect_compound_subcomponents(
+                                    &members,
+                                    scope_id,
+                                    visited,
+                                    &mut base.compounds,
+                                );
+                                inherited = Some(base);
+                                break;
+                            }
+                        }
+                        inherited
+                    }
                 } else {
                     None
                 };
@@ -1279,6 +1328,12 @@ impl<'a> EmitContext<'a> {
                     Some(&mut self.sink),
                 )
                 .non_unit_or_js_value();
+            // React `children` props commonly use render-prop unions (`ReactNode | ((bag) => ReactNode)`)
+            // or `any`/`unknown`; mapping degraded `JsValue` children to `mires_react::ReactNode` keeps
+            // `<Comp>...</Comp>` ergonomic in `rsx!` while still allowing `JsValue` via `IntoReactNode`.
+            if name == "children" {
+                mapped_ty = promote_degraded_children_to_react_node(mapped_ty);
+            }
             if optional {
                 mapped_ty = mapped_ty.option_wrap();
             }
@@ -1315,6 +1370,22 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad});\n");
         }
         true
+    }
+}
+
+fn promote_degraded_children_to_react_node(ty: RustType) -> RustType {
+    let react_node = || RustType::Named {
+        path: "mires_react::ReactNode".to_owned(),
+        args: Vec::new(),
+    };
+    match ty {
+        RustType::Mires(MiresBuiltin::JsValue) => react_node(),
+        RustType::Option(inner)
+            if matches!(inner.as_ref(), RustType::Mires(MiresBuiltin::JsValue)) =>
+        {
+            RustType::Option(Box::new(react_node()))
+        }
+        other => other,
     }
 }
 
