@@ -68,11 +68,9 @@ fn structure_with_options(
         .map_err(|err| decline(format!("structurizer: {err}")))
 }
 
+#[track_caller]
 fn decline(detail: String) -> Decline {
-    Decline::Lower(LowerDecline::Other {
-        op: OpClass::Region,
-        detail,
-    })
+    Decline::Lower(LowerDecline::other(OpClass::Region, detail))
 }
 
 /// The structurizer's graph: the function's blocks by number, then one split block per switch

@@ -87,11 +87,9 @@ use super::plan::Plan;
 pub type Res<T> = Result<T, Decline>;
 
 /// The one constructor of a lowering decline.
+#[track_caller]
 pub fn decline(op: OpClass, detail: impl Into<String>) -> Decline {
-    Decline::Lower(LowerDecline::Other {
-        op,
-        detail: detail.into(),
-    })
+    Decline::Lower(LowerDecline::other(op, detail))
 }
 
 /// The name of the trailing caller `Location` parameter (`intrinsics.rs:65`).

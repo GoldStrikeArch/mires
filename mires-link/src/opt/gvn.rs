@@ -23,7 +23,7 @@
 //! cleanup. No moved or in-place-mutated value is ever recorded or substituted, guaranteeing
 //! `Func::verify` preservation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
@@ -41,6 +41,7 @@ use crate::lower::semantic_ops;
 use mires_object::index_vec::IndexVec;
 
 use super::cfg::{mask, mask_bits, Cfg};
+use super::dynamic_witness::{self, ActualSource, EmitReadSpec, GvnShadowSite};
 use super::witness::{IntBytes, Witness};
 
 const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -261,6 +262,13 @@ pub fn run(func: &mut Func, table: &TypeTable, effects: Option<&EffectsSummaries
 /// Runs GVN, pure-load CSE, and dominated-guard propagation over `func` in place, consulting
 /// `interns` and interprocedural `effects` for read-only calls/intrinsics and recording
 /// [`Witness::BranchFold`] for any folded dominated `Switch`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "default-shadow GVN wrapper used by unit tests and direct callers"
+    )
+)]
 pub fn run_with_interns_and_effects(
     func: &mut Func,
     table: &TypeTable,
@@ -268,9 +276,37 @@ pub fn run_with_interns_and_effects(
     effects: Option<&EffectsSummaries>,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
+    run_with_dynamic_witness(
+        func,
+        table,
+        interns,
+        effects,
+        witnesses,
+        dynamic_witness::enabled(),
+    )
+}
+
+/// Runs GVN with explicit control over dynamic shadow witness emission (`MIRES_DYNAMIC_WITNESS=1`).
+pub(crate) fn run_with_dynamic_witness(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut Vec<Witness>,
+    emit_dynamic_witness: bool,
+) -> bool {
     if func.blocks.is_empty() || !has_gvn_work(func, table) {
         return false;
     }
+
+    let shadow_protected = if emit_dynamic_witness {
+        dynamic_witness::collect_shadow_protected(func, interns)
+    } else {
+        dynamic_witness::ShadowProtected::default()
+    };
+    let bool_ty = emit_dynamic_witness
+        .then(|| dynamic_witness::find_bool_ty(table))
+        .flatten();
 
     let multi_block = func.blocks.len() > 1;
     let (defs, val_flags) = scan_defs_and_flags(func);
@@ -288,87 +324,95 @@ pub fn run_with_interns_and_effects(
         known_val: ScopedDenseMap::new(n_values, multi_block),
         subst: ScopedDenseMap::new(n_values, multi_block),
         dead_stores: BTreeMap::new(),
+        emit_dynamic_witness,
+        bool_ty,
+        shadow_blocks: shadow_protected.blocks,
+        shadow_vals: shadow_protected.values,
+        shadow_checks: Vec::new(),
         changed: false,
     };
 
     if !multi_block {
         state.process_block(func, RBlockId(0), witnesses);
-        state.sweep_dead_stores(func);
-        return state.changed;
-    }
-
-    let cfg = Cfg::of(func);
-    let mut dom_children: IndexVec<RBlockId, Vec<RBlockId>> =
-        IndexVec::from_elem(Vec::new(), func.blocks.len());
-    for &bb in &cfg.doms.rpo {
-        if let Some(idom) = cfg.doms.idom[bb] {
-            dom_children[idom].push(bb);
+    } else {
+        let cfg = Cfg::of(func);
+        let mut dom_children: IndexVec<RBlockId, Vec<RBlockId>> =
+            IndexVec::from_elem(Vec::new(), func.blocks.len());
+        for &bb in &cfg.doms.rpo {
+            if let Some(idom) = cfg.doms.idom[bb] {
+                dom_children[idom].push(bb);
+            }
         }
-    }
 
-    enum Frame {
-        Enter {
-            bb: RBlockId,
-            edge_fact: Option<(ValueId, u128, IntBytes)>,
-            clear_loads: bool,
-        },
-        Exit(GvnScopeMark),
-    }
+        enum Frame {
+            Enter {
+                bb: RBlockId,
+                edge_fact: Option<(ValueId, u128, IntBytes)>,
+                clear_loads: bool,
+            },
+            Exit(GvnScopeMark),
+        }
 
-    let mut stack = Vec::with_capacity(cfg.doms.rpo.len().min(64) * 2);
-    stack.push(Frame::Enter {
-        bb: RBlockId(0),
-        edge_fact: None,
-        clear_loads: true,
-    });
+        let mut stack = Vec::with_capacity(cfg.doms.rpo.len().min(64) * 2);
+        stack.push(Frame::Enter {
+            bb: RBlockId(0),
+            edge_fact: None,
+            clear_loads: true,
+        });
 
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::Exit(mark) => state.rollback(mark),
-            Frame::Enter {
-                bb,
-                edge_fact,
-                clear_loads,
-            } => {
-                stack.push(Frame::Exit(state.mark()));
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Exit(mark) => state.rollback(mark),
+                Frame::Enter {
+                    bb,
+                    edge_fact,
+                    clear_loads,
+                } => {
+                    stack.push(Frame::Exit(state.mark()));
 
-                if clear_loads {
-                    state.clear_loads();
-                }
-                if let Some((scrut_key, bits, bytes)) = edge_fact {
-                    state.record_known_value(func, scrut_key, bits, bytes);
-                }
+                    if clear_loads {
+                        state.clear_loads();
+                    }
+                    if let Some((scrut_key, bits, bytes)) = edge_fact {
+                        state.record_known_value(func, scrut_key, bits, bytes);
+                    }
 
-                state.process_block(func, bb, witnesses);
+                    state.process_block(func, bb, witnesses);
 
-                for &child in dom_children[bb].iter().rev() {
-                    let is_single_pred = {
-                        let mut preds = cfg.reachable_preds(child);
-                        matches!(
-                            (preds.next(), preds.next()),
-                            (Some(pred), None) if pred == bb
-                        )
-                    };
-                    let is_invoke_unwind = matches!(
-                        &func.blocks[bb].term,
-                        RTerm::Invoke { normal, .. } if normal.block != child
-                    );
-                    let child_edge_fact = if is_single_pred {
-                        state.switch_edge_fact(func, bb, child)
-                    } else {
-                        None
-                    };
-                    stack.push(Frame::Enter {
-                        bb: child,
-                        edge_fact: child_edge_fact,
-                        clear_loads: !is_single_pred || is_invoke_unwind,
-                    });
+                    for &child in dom_children[bb].iter().rev() {
+                        let is_single_pred = {
+                            let mut preds = cfg.reachable_preds(child);
+                            matches!(
+                                (preds.next(), preds.next()),
+                                (Some(pred), None) if pred == bb
+                            )
+                        };
+                        let is_invoke_unwind = matches!(
+                            &func.blocks[bb].term,
+                            RTerm::Invoke { normal, .. } if normal.block != child
+                        );
+                        let child_edge_fact = if is_single_pred {
+                            state.switch_edge_fact(func, bb, child)
+                        } else {
+                            None
+                        };
+                        stack.push(Frame::Enter {
+                            bb: child,
+                            edge_fact: child_edge_fact,
+                            clear_loads: !is_single_pred || is_invoke_unwind,
+                        });
+                    }
                 }
             }
         }
     }
 
     state.sweep_dead_stores(func);
+    if !state.shadow_checks.is_empty()
+        && dynamic_witness::materialize_gvn_checks(func, table, interns, state.shadow_checks)
+    {
+        state.changed = true;
+    }
     state.changed
 }
 
@@ -876,6 +920,11 @@ struct GvnState<'a> {
     /// Intra-block overwritten `OpKind::StoreThrough` indices queued for post-walk compaction so
     /// `self.defs` op indices stay valid across the entire dominator walk.
     dead_stores: BTreeMap<RBlockId, Vec<usize>>,
+    emit_dynamic_witness: bool,
+    bool_ty: Option<TypeId>,
+    shadow_blocks: BTreeSet<RBlockId>,
+    shadow_vals: BTreeSet<ValueId>,
+    shadow_checks: Vec<GvnShadowSite>,
     changed: bool,
 }
 
@@ -1145,14 +1194,42 @@ impl GvnState<'_> {
         alias_key.and_then(|ak| self.loads.get(ak).copied())
     }
 
+    #[inline]
+    fn can_emit_gvn_shadow(&self, func: &Func, actual: ValueId, expected: ValueId) -> bool {
+        if !self.emit_dynamic_witness || actual == expected || self.bool_ty.is_none() {
+            return false;
+        }
+        let a_def = func.values[actual];
+        let e_def = func.values[expected];
+        a_def.ty == e_def.ty
+            && a_def.carrier == Carrier::Baseline
+            && e_def.carrier == Carrier::Baseline
+            && dynamic_witness::is_checkable_scalar_ty(self.table, a_def.ty)
+    }
+
     fn record_or_subst_load_with_alias(
         &mut self,
+        func: &Func,
+        bb: RBlockId,
+        idx: usize,
         key: LoadKey,
         alias_key: Option<LoadKey>,
         res: ValueId,
     ) {
         if let Some(existing) = self.lookup_load_with_alias(&key, alias_key.as_ref()) {
-            self.subst.insert(res, existing);
+            let target = self.resolve_subst(existing);
+            self.subst.insert(res, target);
+            if self.can_emit_gvn_shadow(func, res, target) {
+                self.changed = true;
+                self.shadow_checks.push(GvnShadowSite {
+                    block: bb,
+                    anchor_val: res,
+                    actual: ActualSource::Existing(res),
+                    expected: target,
+                    ty: func.values[res].ty,
+                    origin: func.blocks[bb].plain_ops[idx].origin,
+                });
+            }
             return;
         }
         self.loads.insert(key, res);
@@ -1324,6 +1401,7 @@ impl GvnState<'_> {
         pending_dead_stores: &mut PendingStores,
     ) {
         let mut forwarded = false;
+        let mut kept_shadow_read = false;
         if let Some(res) = op_result {
             let res_def = func.values[res];
             if !self.is_mutated(res) && is_cse_result_ty(self.table, res_def) {
@@ -1331,16 +1409,54 @@ impl GvnState<'_> {
                 let alias_key = self.alias_place_load_key(func, &key);
                 if let Some(existing) = self.lookup_load_with_alias(&key, alias_key.as_ref()) {
                     let target = self.resolve_subst(existing);
-                    // Rewrite in-place to `Copy(target)` so the eliminated load no longer reads
-                    // memory (preserving `pending_dead_stores` and avoiding uninit-cell reads if a
-                    // preceding overwritten store is DSE'd). Only substitute uses when
-                    // `!is_excluded(res)` so an `OpKind::Move(res)` never moves `target`.
-                    func.blocks[bb].plain_ops[idx].kind = OpKind::Copy(target);
-                    self.changed = true;
-                    if !self.is_excluded(res) {
-                        self.subst.insert(res, target);
+                    if self.can_emit_gvn_shadow(func, res, target) {
+                        let origin = func.blocks[bb].plain_ops[idx].origin;
+                        if !self.is_excluded(res) {
+                            // Keep the original `Deref(ptr)` live as `actual` while forwarding all
+                            // downstream uses to `target`. Flush `pending_dead_stores` so DSE never
+                            // drops a store observed by the kept shadow load.
+                            self.subst.insert(res, target);
+                            self.changed = true;
+                            self.shadow_checks.push(GvnShadowSite {
+                                block: bb,
+                                anchor_val: res,
+                                actual: ActualSource::Existing(res),
+                                expected: target,
+                                ty: res_def.ty,
+                                origin,
+                            });
+                        } else {
+                            let orig_kind = std::mem::replace(
+                                &mut func.blocks[bb].plain_ops[idx].kind,
+                                OpKind::Copy(target),
+                            );
+                            self.changed = true;
+                            self.shadow_checks.push(GvnShadowSite {
+                                block: bb,
+                                anchor_val: res,
+                                actual: ActualSource::EmitRead(Box::new(EmitReadSpec {
+                                    helper: None,
+                                    read_kind: orig_kind,
+                                })),
+                                expected: target,
+                                ty: res_def.ty,
+                                origin,
+                            });
+                        }
+                        kept_shadow_read = true;
+                        forwarded = true;
+                    } else {
+                        // Rewrite in-place to `Copy(target)` so the eliminated load no longer reads
+                        // memory (preserving `pending_dead_stores` and avoiding uninit-cell reads if a
+                        // preceding overwritten store is DSE'd). Only substitute uses when
+                        // `!is_excluded(res)` so an `OpKind::Move(res)` never moves `target`.
+                        func.blocks[bb].plain_ops[idx].kind = OpKind::Copy(target);
+                        self.changed = true;
+                        if !self.is_excluded(res) {
+                            self.subst.insert(res, target);
+                        }
+                        forwarded = true;
                     }
-                    forwarded = true;
                 } else if !self.is_excluded(res) {
                     self.loads.insert(key, res);
                     if let Some(ak) = alias_key {
@@ -1354,7 +1470,7 @@ impl GvnState<'_> {
                 }
             }
         }
-        if !forwarded {
+        if !forwarded || kept_shadow_read {
             self.flush_pending_dead_stores_on_deref(func, ptr, pending_dead_stores);
         }
     }
@@ -1369,6 +1485,7 @@ impl GvnState<'_> {
         pending_dead_stores: &mut PendingStores,
     ) {
         let mut forwarded = false;
+        let mut kept_shadow_read = false;
         if let Some(res) = op_result {
             let res_def = func.values[res];
             if !self.is_mutated(res) && is_cse_result_ty(self.table, res_def) {
@@ -1379,12 +1496,47 @@ impl GvnState<'_> {
                 };
                 if let Some(&existing) = self.loads.get(&key) {
                     let target = self.resolve_subst(existing);
-                    func.blocks[bb].plain_ops[idx].kind = OpKind::Copy(target);
-                    self.changed = true;
-                    if !self.is_excluded(res) {
-                        self.subst.insert(res, target);
+                    if self.can_emit_gvn_shadow(func, res, target) {
+                        let origin = func.blocks[bb].plain_ops[idx].origin;
+                        if !self.is_excluded(res) {
+                            self.subst.insert(res, target);
+                            self.changed = true;
+                            self.shadow_checks.push(GvnShadowSite {
+                                block: bb,
+                                anchor_val: res,
+                                actual: ActualSource::Existing(res),
+                                expected: target,
+                                ty: res_def.ty,
+                                origin,
+                            });
+                        } else {
+                            let orig_kind = std::mem::replace(
+                                &mut func.blocks[bb].plain_ops[idx].kind,
+                                OpKind::Copy(target),
+                            );
+                            self.changed = true;
+                            self.shadow_checks.push(GvnShadowSite {
+                                block: bb,
+                                anchor_val: res,
+                                actual: ActualSource::EmitRead(Box::new(EmitReadSpec {
+                                    helper: None,
+                                    read_kind: orig_kind,
+                                })),
+                                expected: target,
+                                ty: res_def.ty,
+                                origin,
+                            });
+                        }
+                        kept_shadow_read = true;
+                        forwarded = true;
+                    } else {
+                        func.blocks[bb].plain_ops[idx].kind = OpKind::Copy(target);
+                        self.changed = true;
+                        if !self.is_excluded(res) {
+                            self.subst.insert(res, target);
+                        }
+                        forwarded = true;
                     }
-                    forwarded = true;
                 } else if !self.is_excluded(res) {
                     self.loads.insert(key, res);
                 }
@@ -1394,7 +1546,7 @@ impl GvnState<'_> {
                     .insert(res, (PlaceRoot::Cell(cell), Vec::new()));
             }
         }
-        if !forwarded {
+        if !forwarded || kept_shadow_read {
             pending_dead_stores.clear();
         }
     }
@@ -1547,9 +1699,28 @@ impl GvnState<'_> {
         }
     }
 
-    fn record_or_subst_load(&mut self, key: LoadKey, res: ValueId) {
+    fn record_or_subst_load(
+        &mut self,
+        func: &Func,
+        bb: RBlockId,
+        idx: usize,
+        key: LoadKey,
+        res: ValueId,
+    ) {
         if let Some(&existing) = self.loads.get(&key) {
-            self.subst.insert(res, existing);
+            let target = self.resolve_subst(existing);
+            self.subst.insert(res, target);
+            if self.can_emit_gvn_shadow(func, res, target) {
+                self.changed = true;
+                self.shadow_checks.push(GvnShadowSite {
+                    block: bb,
+                    anchor_val: res,
+                    actual: ActualSource::Existing(res),
+                    expected: target,
+                    ty: func.values[res].ty,
+                    origin: func.blocks[bb].plain_ops[idx].origin,
+                });
+            }
         } else {
             self.loads.insert(key, res);
         }
@@ -1623,6 +1794,23 @@ impl GvnState<'_> {
         pending_dead_stores: &mut PendingStores,
     ) {
         let op_result = func.blocks[bb].plain_ops[idx].result;
+
+        // Leave shadow re-reads and comparisons emitted by earlier passes (LICM) untouched so
+        // GVN never deduplicates or forwards them against the hoisted value they verify.
+        if !self.shadow_vals.is_empty() && op_result.is_some_and(|r| self.shadow_vals.contains(&r))
+        {
+            match func.blocks[bb].plain_ops[idx].kind {
+                OpKind::Deref(ptr) => {
+                    self.flush_pending_dead_stores_on_deref(func, ptr, pending_dead_stores);
+                }
+                OpKind::CellLoad(_) => pending_dead_stores.clear(),
+                _ => {
+                    let op = &func.blocks[bb].plain_ops[idx];
+                    self.update_pending_dead_stores_for_other_op(func, op, pending_dead_stores);
+                }
+            }
+            return;
+        }
 
         enum SpecialOp {
             Assert { cond: ValueId, expected: bool },
@@ -1763,14 +1951,14 @@ impl GvnState<'_> {
                     ty: res_def.ty,
                 };
                 let alias_key = self.alias_place_load_key(func, &key);
-                self.record_or_subst_load_with_alias(key, alias_key, res);
+                self.record_or_subst_load_with_alias(func, bb, idx, key, alias_key, res);
             }
             OpKind::Discriminant(base) => {
                 let key = LoadKey::Discriminant {
                     base: self.key_val(func, *base),
                     ty: res_def.ty,
                 };
-                self.record_or_subst_load(key, res);
+                self.record_or_subst_load(func, bb, idx, key, res);
             }
             OpKind::Call {
                 semantic: CallSemantic::Standard(std_op),
@@ -1787,7 +1975,7 @@ impl GvnState<'_> {
                         recv,
                         ty: res_def.ty,
                     };
-                    self.record_or_subst_load(key, res);
+                    self.record_or_subst_load(func, bb, idx, key, res);
                 }
             }
             _ => {}
@@ -1929,6 +2117,9 @@ impl GvnState<'_> {
         func: &Func,
         bb: RBlockId,
     ) -> Option<(RBlockId, Vec<ValueId>, Witness)> {
+        if self.shadow_blocks.contains(&bb) {
+            return None;
+        }
         let RTerm::Switch {
             scrut,
             scrut_ty,
@@ -1969,6 +2160,9 @@ impl GvnState<'_> {
         bb: RBlockId,
         child: RBlockId,
     ) -> Option<(ValueId, u128, IntBytes)> {
+        if self.shadow_blocks.contains(&bb) {
+            return None;
+        }
         let RTerm::Switch {
             scrut,
             scrut_ty,

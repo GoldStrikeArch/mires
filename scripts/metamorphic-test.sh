@@ -8,7 +8,8 @@
 # (normal exit vs. abort) and matches each fixture's `.expected` golden file.
 #
 # Usage:
-#   scripts/metamorphic-test.sh [--fast | --full] [--profiles <csv>] [-j <N>]
+#   scripts/metamorphic-test.sh [--fast | --full] [--ablate] [--emi] [--seed <N>]
+#                               [--profiles <csv>] [-j <N>]
 #                               [--engine <node|bun|deno>] [--timeout <secs>]
 #                               [--rust-opt-level <0|1|2|3|s|z>]
 #                               [--skip-build] [--keep] [<fixture>...]
@@ -16,6 +17,9 @@
 # Options:
 #   --fast                         Run curated high-signal fixtures across all profiles (default when no fixtures given)
 #   --full                         Run every fixture in examples/core-tests/ across all profiles
+#   --ablate                       Run pass-ablation & mode-equivalence oracle (via scripts/metamorphic-emi.mjs)
+#   --emi                          Run source-level EMI perturbation oracle (via scripts/metamorphic-emi.mjs)
+#   --seed <N>                     Deterministic PRNG seed for --ablate / --emi
 #   --profiles <csv>               Comma-separated profiles to check (default: all 5)
 #                                  Valid: dev,release-size,release-speed,
 #                                         release-speed-mir-inline,llvm-wasm32
@@ -162,7 +166,7 @@ LLVM_WASM32_RUNTIME_GUARD_SKIP=(
 KNOWN_MIR_INLINE_SKIP=()
 
 usage() {
-	sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '3,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 item_in_list() {
@@ -640,6 +644,9 @@ fi
 # ---------------------------------------------------------------------------
 
 mode=""
+run_ablate=0
+run_emi=0
+emi_seed=""
 profiles_csv=""
 jobs=1
 skip_build=0
@@ -654,6 +661,26 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--full)
 		mode=full
+		shift
+		;;
+	--ablate)
+		run_ablate=1
+		shift
+		;;
+	--emi)
+		run_emi=1
+		shift
+		;;
+	--seed)
+		if [ "$#" -lt 2 ]; then
+			echo "metamorphic-test.sh: --seed requires an integer argument" >&2
+			exit 2
+		fi
+		emi_seed=$2
+		shift 2
+		;;
+	--seed=*)
+		emi_seed=${1#--seed=}
 		shift
 		;;
 	--profiles)
@@ -727,6 +754,41 @@ done
 if ! [ "$jobs" -ge 1 ] 2>/dev/null; then
 	echo "metamorphic-test.sh: --jobs must be a positive integer, got: $jobs" >&2
 	exit 2
+fi
+
+if [ "$run_ablate" -eq 1 ] || [ "$run_emi" -eq 1 ]; then
+	emi_mode="both"
+	if [ "$run_ablate" -eq 1 ] && [ "$run_emi" -eq 0 ]; then
+		emi_mode="ablate"
+	elif [ "$run_ablate" -eq 0 ] && [ "$run_emi" -eq 1 ]; then
+		emi_mode="emi"
+	fi
+	emi_args=(--mode "$emi_mode" --jobs "$jobs" --timeout "$MIRES_RUN_TIMEOUT")
+	if [ "$mode" != "full" ]; then
+		emi_args+=(--fast)
+	fi
+	if [ -n "$emi_seed" ]; then
+		emi_args+=(--seed "$emi_seed")
+	fi
+	if [ -n "$profiles_csv" ]; then
+		emi_args+=(--profiles "$profiles_csv")
+	fi
+	if [ "$skip_build" -eq 1 ]; then
+		emi_args+=(--skip-build)
+	fi
+	if [ "$keep" -eq 1 ]; then
+		emi_args+=(--keep)
+	fi
+	if [ "${#filters[@]}" -gt 0 ]; then
+		only_csv=""
+		for raw in "${filters[@]}"; do
+			fname=$(basename -- "$raw")
+			fname=${fname%.rs}
+			only_csv="${only_csv:+$only_csv,}$fname"
+		done
+		emi_args+=(--only "$only_csv")
+	fi
+	exec node "$script_dir/metamorphic-emi.mjs" "${emi_args[@]}"
 fi
 
 case "${MIRES_RUST_OPT_LEVEL:-}" in

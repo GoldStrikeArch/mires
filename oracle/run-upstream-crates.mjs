@@ -62,6 +62,7 @@ function parseArgs(argv) {
   let only = null;
   let profiles = null;
   let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
+  let compareStdout = false;
   let jobs = Math.max(1, Math.min(4, os.cpus().length));
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = path.join(
@@ -90,6 +91,10 @@ function parseArgs(argv) {
       witness = argv[++i];
     } else if (a.startsWith("--witness=")) {
       witness = a.slice("--witness=".length);
+    } else if (a === "--compare-stdout") {
+      compareStdout = true;
+    } else if (a === "--no-compare-stdout") {
+      compareStdout = false;
     } else if (a === "--jobs" && i + 1 < argv.length) {
       jobs = Number(argv[++i]);
     } else if (a.startsWith("--jobs=")) {
@@ -113,6 +118,8 @@ Options:
   --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")}
                              (default: dev for fast, dev,release-size,release-speed for full)
   --witness <0|1>            Set MIRES_WITNESS_CHECK (default: 1)
+  --compare-stdout           Capture and diff per-test stdout against native cargo test
+  --no-compare-stdout        Disable per-test stdout comparison (default)
   --jobs <N>                 Max concurrent crate workers per profile (default: ${jobs})
   --out-dir <path>           Output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
@@ -154,6 +161,7 @@ Options:
     only,
     profiles: selectedProfiles,
     witness,
+    compareStdout,
     jobs,
     outDir,
     cargoMires,
@@ -481,7 +489,7 @@ function parseCargoMiresOutput(output) {
   }
 
   const diffMatch = output.match(
-    /Differential check (PASSED|FAILED): (\d+)\/(\d+) tests matched native rustc \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
+    /Differential check (PASSED|FAILED)(?: \(\+ stdout parity\))?: (\d+)\/(\d+) tests matched native rustc \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
   );
   const diffFailedMatch = output.match(/error: differential check FAILED \((\d+) mismatch/);
 
@@ -517,6 +525,7 @@ function runCrateProfile({
   targetDir,
   profile,
   witness,
+  compareStdout,
   crateCfg,
   verbose,
 }) {
@@ -525,6 +534,7 @@ function runCrateProfile({
       "mires",
       "test",
       "--diff",
+      ...(compareStdout ? ["--compare-stdout"] : []),
       "--manifest-path",
       manifestPath,
       "--target-dir",
@@ -628,7 +638,7 @@ function renderScorecard(receipt) {
   lines.push("# Mires Upstream `crates.io` Differential Test Scorecard");
   lines.push("");
   lines.push(
-    `- **Tier**: \`${receipt.tier}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Witness**: \`${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
+    `- **Tier**: \`${receipt.tier}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Stdout Parity**: \`${receipt.compareStdout ? "on" : "off"}\` | **Witness**: \`${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
   );
   lines.push(
     `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity)**" : "**FAIL**"} — **${receipt.totals.passed} passed**, ${receipt.totals.failed} failed, ${receipt.totals.ignored} ignored across **${receipt.totals.crates} unmodified upstream crates** (${receipt.runs.length} crate×profile runs, ${receipt.totals.skippedTests} explicit skips, wall time ${formatDuration(receipt.totals.durationMs)})`,
@@ -756,7 +766,7 @@ async function main() {
   });
 
   console.log(
-    `==> Mires Upstream Crates Differential Oracle (tier=${opts.tier}, crates=${prepared.length}, profiles=${opts.profiles.join(",")}, witness=${opts.witness}, jobs=${opts.jobs})`,
+    `==> Mires Upstream Crates Differential Oracle (tier=${opts.tier}, crates=${prepared.length}, profiles=${opts.profiles.join(",")}, compare-stdout=${opts.compareStdout ? "on" : "off"}, witness=${opts.witness}, jobs=${opts.jobs})`,
   );
 
   const overallStart = Date.now();
@@ -809,6 +819,7 @@ async function main() {
       targetDir: path.join(workRoot, `target-${profile}-w0`),
       profile,
       witness: opts.witness,
+      compareStdout: opts.compareStdout,
       crateCfg: warmupItem.cfg,
       verbose: opts.verbose,
     });
@@ -828,6 +839,7 @@ async function main() {
           targetDir,
           profile,
           witness: opts.witness,
+          compareStdout: opts.compareStdout,
           crateCfg: item.cfg,
           verbose: opts.verbose,
         });
@@ -855,6 +867,7 @@ async function main() {
     timestamp: new Date().toISOString(),
     tier: opts.tier,
     profiles: opts.profiles,
+    compareStdout: opts.compareStdout,
     witnessCheck: opts.witness,
     gitSha: getGitSha(),
     rustcVersion: getRustcVersion(),

@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "mires-oracle-syn-selfhost"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "100% #![forbid(unsafe_code)] syn + prettyplease self-hosting suite over mires's own source tree"
+
+[dependencies]
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "parsing", "printing", "full", "extra-traits", "visit"] }
+prettyplease = "0.2"

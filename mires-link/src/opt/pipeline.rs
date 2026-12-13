@@ -77,6 +77,7 @@ enum PipelineMode {
     /// end, and validates witnesses.
     Full {
         inject_fault: bool,
+        dynamic_witness: bool,
         max_pea_rounds: usize,
     },
     /// Lightweight scratch probe (`plan::abi_flat`): single PEA round, skips GVN, range, and
@@ -98,6 +99,16 @@ impl PipelineMode {
             self,
             Self::Full {
                 inject_fault: true,
+                ..
+            }
+        )
+    }
+
+    const fn dynamic_witness(self) -> bool {
+        matches!(
+            self,
+            Self::Full {
+                dynamic_witness: true,
                 ..
             }
         )
@@ -298,9 +309,16 @@ fn run_licm_and_gvn<T: PipelineTarget>(
     stats: &mut OptStats,
     any_changed: &mut bool,
 ) -> Result<(T, bool), Decline> {
+    let emit_dw = cx.mode.dynamic_witness();
     let (next, licm_changed) = target.run_step(cx, JirPass::Licm, any_changed, |func| {
         let changed = crate::profile::time("opt.licm", || {
-            super::licm::run(func, cx.table, Some(cx.interns), cx.effects)
+            super::licm::run_with_dynamic_witness(
+                func,
+                cx.table,
+                Some(cx.interns),
+                cx.effects,
+                emit_dw,
+            )
         });
         if changed {
             PassResult::Changed(true)
@@ -315,12 +333,13 @@ fn run_licm_and_gvn<T: PipelineTarget>(
         any_changed,
         |func, witnesses| {
             let changed = crate::profile::time("opt.gvn", || {
-                super::gvn::run_with_interns_and_effects(
+                super::gvn::run_with_dynamic_witness(
                     func,
                     cx.table,
                     Some(cx.interns),
                     cx.effects,
                     witnesses,
+                    emit_dw,
                 )
             });
             if changed {
@@ -394,6 +413,7 @@ pub fn optimize_with_facts_and_effects(
         effects,
         mode: PipelineMode::Full {
             inject_fault: true,
+            dynamic_witness: super::dynamic_witness::enabled(),
             max_pea_rounds: 3,
         },
     };
@@ -421,6 +441,7 @@ pub fn optimize_verified_with_facts_and_effects<S>(
         effects,
         mode: PipelineMode::Full {
             inject_fault: true,
+            dynamic_witness: super::dynamic_witness::enabled(),
             max_pea_rounds: 3,
         },
     };
@@ -445,6 +466,7 @@ pub fn optimize_for_probe(
         effects: None,
         mode: PipelineMode::Full {
             inject_fault: false,
+            dynamic_witness: false,
             max_pea_rounds: 3,
         },
     };
@@ -648,14 +670,22 @@ fn run<T: PipelineTarget>(
     }
 
     if cx.mode.runs_gvn_and_range() && passes.ssa_range() {
+        let mut bce_shadows = Vec::new();
+        let emit_bce_shadows = cx.mode.dynamic_witness();
         let (epoch, range) = WitnessedTarget::begin(target).run_step(
             cx,
             JirPass::Range,
             &mut any_changed,
             |func, witnesses| {
                 let range = crate::profile::time("opt.range", || {
-                    range::run_with_interns_facts_and_effects(
-                        func, table, interns, cx.facts, cx.effects, witnesses,
+                    range::run_with_dynamic_witnesses(
+                        func,
+                        table,
+                        interns,
+                        cx.facts,
+                        cx.effects,
+                        witnesses,
+                        emit_bce_shadows.then_some(&mut bce_shadows),
                     )
                 });
                 if range.changed() {
@@ -666,8 +696,27 @@ fn run<T: PipelineTarget>(
             },
         )?;
         // `BoundsRemoved` witnesses name blocks and values of the function as `range` left it;
-        // `finish_and_check` must consume `epoch` by move before cleanup DCE can renumber `target`.
+        // `finish_and_check` must consume `epoch` by move before shadow-check block splitting or
+        // cleanup DCE can renumber `target`.
         target = epoch.finish_and_check(cx, stats)?;
+        if !bce_shadows.is_empty() {
+            let (next, _) = target.run_step(cx, JirPass::Range, &mut any_changed, |func| {
+                let emitted = crate::profile::time("opt.dynamic_witness.bce", || {
+                    super::dynamic_witness::materialize_bce_checks(
+                        func,
+                        table,
+                        Some(interns),
+                        &bce_shadows,
+                    )
+                });
+                if emitted {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            })?;
+            target = next;
+        }
         if range.changed() {
             pea_clean = false;
             promote_clean = false;

@@ -26,6 +26,7 @@ use crate::lower::semantic_ops;
 use mires_runtime::rt_helper::EffectMask;
 
 use super::cfg::Cfg;
+use super::dynamic_witness::{self, ClonedHelper, LicmShadowSite};
 use super::gvn::{
     is_cse_result_ty, is_pure_str_to_bytes_cast, is_safe_ref_place, may_mutate_memory,
     normalize_place_path, peeled_desc, places_provably_disjoint, scan_defs_and_flags, DefsTable,
@@ -71,11 +72,30 @@ impl LoopEffects {
 
 /// Hoists provably loop-invariant, pure or read-only operations out of natural loops into loop
 /// preheaders. Returns `true` iff any op was moved.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "default-shadow LICM wrapper used by unit tests and direct callers"
+    )
+)]
 pub fn run(
     func: &mut Func,
     table: &TypeTable,
     interns: Option<&Interns>,
     effects: Option<&EffectsSummaries>,
+) -> bool {
+    run_with_dynamic_witness(func, table, interns, effects, dynamic_witness::enabled())
+}
+
+/// Runs LICM with explicit control over dynamic shadow witness emission
+/// (`MIRES_DYNAMIC_WITNESS=1`).
+pub(crate) fn run_with_dynamic_witness(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    emit_dynamic_witness: bool,
 ) -> bool {
     if func.blocks.len() <= 1 {
         return false;
@@ -118,6 +138,9 @@ pub fn run(
 
     let mut changed = false;
     let mut hoisted_moved_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let emit_shadows = emit_dynamic_witness && dynamic_witness::find_bool_ty(table).is_some();
+    let mut all_shadows: Vec<LicmShadowSite> = Vec::new();
+    let mut shadow_seq = 0usize;
 
     for loop_idx in 0..loops.len() {
         let header = loops[loop_idx].0;
@@ -147,6 +170,7 @@ pub fn run(
         let mut hoisted_sites: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
         let mut hoisted_ops: Vec<Op> = Vec::new();
         let mut pending_consts: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+        let mut loop_new_shadows: Vec<(RBlockId, usize, LicmShadowSite)> = Vec::new();
 
         for &bb in &rpo_loop_blocks {
             let guar_limit = guaranteed_ops.get(&bb).copied().unwrap_or(0);
@@ -204,6 +228,21 @@ pub fn run(
                     continue;
                 }
 
+                if emit_shadows {
+                    if let Some(site) = build_licm_shadow_site(
+                        func,
+                        table,
+                        bb,
+                        op,
+                        res,
+                        &pending_consts,
+                        shadow_seq,
+                    ) {
+                        loop_new_shadows.push((bb, op_idx, site));
+                        shadow_seq += 1;
+                    }
+                }
+
                 for &(c_bb, c_idx, c_val) in &pending_consts {
                     if hoisted_sites.insert((c_bb, c_idx)) {
                         hoisted_ops.push(func.blocks[c_bb].plain_ops[c_idx].clone());
@@ -229,6 +268,12 @@ pub fn run(
         for &(bb, _) in &hoisted_sites {
             touched_blocks.insert(bb);
         }
+        commit_loop_shadow_sites(
+            &touched_blocks,
+            &hoisted_sites,
+            &mut all_shadows,
+            loop_new_shadows,
+        );
         for &bb in &touched_blocks {
             let mut keep_idx = 0usize;
             func.blocks[bb].plain_ops.retain(|_| {
@@ -308,7 +353,101 @@ pub fn run(
         }
     }
 
+    if !all_shadows.is_empty()
+        && dynamic_witness::materialize_licm_checks(func, table, interns, all_shadows)
+    {
+        changed = true;
+    }
+
     changed
+}
+
+fn build_licm_shadow_site(
+    func: &Func,
+    table: &TypeTable,
+    bb: RBlockId,
+    op: &Op,
+    res: ValueId,
+    pending_consts: &[(RBlockId, usize, ValueId)],
+    seq: usize,
+) -> Option<LicmShadowSite> {
+    if !is_shadow_checked_licm_read(op) {
+        return None;
+    }
+    let res_def = func.values[res];
+    if res_def.carrier != Carrier::Baseline
+        || !dynamic_witness::is_checkable_scalar_ty(table, res_def.ty)
+    {
+        return None;
+    }
+    let helper = if let OpKind::Deref(ptr) = op.kind {
+        pending_consts
+            .iter()
+            .find(|&&(_, _, v)| v == ptr)
+            .and_then(|&(b_bb, b_idx, b_val)| {
+                let b_op = &func.blocks[b_bb].plain_ops[b_idx];
+                matches!(b_op.kind, OpKind::BorrowView { .. }).then(|| ClonedHelper {
+                    orig_val: b_val,
+                    kind: b_op.kind.clone(),
+                    ty: func.values[b_val].ty,
+                    origin: b_op.origin,
+                })
+            })
+    } else {
+        None
+    };
+    Some(LicmShadowSite {
+        block: bb,
+        insert_at: 0,
+        seq,
+        hoisted_val: res,
+        helper,
+        read_kind: op.kind.clone(),
+        ty: res_def.ty,
+        origin: op.origin,
+    })
+}
+
+fn commit_loop_shadow_sites(
+    touched_blocks: &BTreeSet<RBlockId>,
+    hoisted_sites: &BTreeSet<(RBlockId, usize)>,
+    all_shadows: &mut Vec<LicmShadowSite>,
+    loop_new_shadows: Vec<(RBlockId, usize, LicmShadowSite)>,
+) {
+    for site in all_shadows.iter_mut() {
+        if touched_blocks.contains(&site.block) {
+            let removed_before = hoisted_sites
+                .range((site.block, 0)..(site.block, site.insert_at))
+                .count();
+            site.insert_at -= removed_before;
+        }
+    }
+    for (orig_bb, orig_idx, mut site) in loop_new_shadows {
+        let removed_before = hoisted_sites
+            .range((orig_bb, 0)..(orig_bb, orig_idx))
+            .count();
+        site.insert_at = orig_idx - removed_before;
+        all_shadows.push(site);
+    }
+}
+
+fn is_shadow_checked_licm_read(op: &Op) -> bool {
+    match &op.kind {
+        OpKind::Deref(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        } => true,
+        OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            args,
+            ..
+        } => args.len() == 1 && StdReadOp::from_standard(*std_op).is_some(),
+        _ => false,
+    }
 }
 
 fn find_preheader(

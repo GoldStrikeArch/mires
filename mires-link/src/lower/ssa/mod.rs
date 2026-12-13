@@ -377,11 +377,9 @@ fn ensure_addressable_cells(
     demote_locals
 }
 
+#[track_caller]
 fn decline(op: OpClass, detail: impl Into<String>) -> Decline {
-    Decline::Lower(LowerDecline::Other {
-        op,
-        detail: detail.into(),
-    })
+    Decline::Lower(LowerDecline::other(op, detail))
 }
 
 // -------------------------------------------------------------------------------------------

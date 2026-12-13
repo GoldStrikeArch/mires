@@ -34,12 +34,22 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DEFAULT_MANIFEST = path.join(__dirname, "rustc-ui-upstream", "manifest.json");
 const VALID_PROFILES = ["dev", "release", "release-size", "release-speed"];
+const VALID_REF_TARGETS = ["native", "wasm32-wasip1", "i686"];
+const WASI_RUNNER = path.join(REPO_ROOT, "scripts", "wasi-runner.mjs");
+
+function refTargetTriple(refTarget) {
+  if (refTarget === "wasm32-wasip1") return "wasm32-wasip1";
+  if (refTarget === "i686") return "i686-unknown-linux-gnu";
+  return null;
+}
 
 function parseArgs(argv) {
   let tier = "fast";
   let only = null;
   let profiles = null;
   let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
+  let compareStdout = true;
+  let refTarget = "native";
   let jobs = Math.max(1, Math.min(4, os.cpus().length));
   let shardSize = 30;
   let miresRoot = process.env.MIRES_ROOT ? path.resolve(process.env.MIRES_ROOT) : REPO_ROOT;
@@ -68,6 +78,14 @@ function parseArgs(argv) {
       witness = argv[++i];
     } else if (a.startsWith("--witness=")) {
       witness = a.slice("--witness=".length);
+    } else if (a === "--compare-stdout") {
+      compareStdout = true;
+    } else if (a === "--no-compare-stdout") {
+      compareStdout = false;
+    } else if (a === "--ref-target" && i + 1 < argv.length) {
+      refTarget = argv[++i].trim();
+    } else if (a.startsWith("--ref-target=")) {
+      refTarget = a.slice("--ref-target=".length).trim();
     } else if (a === "--jobs" && i + 1 < argv.length) {
       jobs = Number(argv[++i]);
     } else if (a.startsWith("--jobs=")) {
@@ -109,6 +127,9 @@ Options:
   --profiles <p1,p2,...>     Profiles: ${VALID_PROFILES.join(", ")}
                              (default: dev for fast; dev,release-size,release-speed for full)
   --witness <0|1>            Set MIRES_WITNESS_CHECK (default: 1)
+  --compare-stdout           Compare per-test stdout against reference oracle (default: enabled)
+  --no-compare-stdout        Disable per-test stdout comparison
+  --ref-target <target>      Reference oracle target: ${VALID_REF_TARGETS.join("|")} (default: native)
   --jobs <N>                 Max concurrent shard workers per profile (default: ${jobs})
   --shard-size <N>           Tests bundled per shard binary (default: ${shardSize})
   --mires-root <path>        Mires checkout/bundle root (default: $MIRES_ROOT or repo root)
@@ -116,7 +137,7 @@ Options:
   --cache-dir <path>         Upstream source cache dir (default: target/oracle-work/rustc-ui-upstream-cache)
   --out-dir <path>           Output directory (default: build/oracle)
   --manifest <path>          Manifest JSON path (default: oracle/rustc-ui-upstream/manifest.json)
-  --native-only              Run native 'cargo test' only (for curation validation)
+  --native-only              Run reference 'cargo test' only (for curation validation)
   -v, --verbose              Stream full cargo-mires output for every shard
 `);
       process.exit(0);
@@ -130,6 +151,11 @@ Options:
   }
   if (witness !== "0" && witness !== "1") {
     throw new Error(`Invalid --witness '${witness}'; expected '0' or '1'`);
+  }
+  if (!VALID_REF_TARGETS.includes(refTarget)) {
+    throw new Error(
+      `Invalid --ref-target '${refTarget}'; expected one of: ${VALID_REF_TARGETS.join(", ")}`,
+    );
   }
   if (!Number.isInteger(jobs) || jobs < 1) {
     throw new Error(`Invalid --jobs '${jobs}'; expected a positive integer`);
@@ -162,6 +188,8 @@ Options:
     only,
     profiles: selectedProfiles,
     witness,
+    compareStdout,
+    refTarget,
     jobs,
     shardSize,
     miresRoot,
@@ -451,7 +479,7 @@ function parseCargoMiresOutput(output) {
   }
 
   const diffMatch = output.match(
-    /Differential check (PASSED|FAILED): (\d+)\/(\d+) tests matched native rustc \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
+    /Differential check (PASSED|FAILED)(?: \(\+ stdout parity\))?: (\d+)\/(\d+) tests matched native rustc \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
   );
   const diffFailedMatch = output.match(/differential check FAILED \((\d+) mismatch\(es\)\)/);
 
@@ -460,7 +488,7 @@ function parseCargoMiresOutput(output) {
     failedTests.push(m[1]);
   }
   const mismatches = [];
-  for (const m of output.matchAll(/^\s+([^\s]+::[^\s]+:\s+native=[^\n]+)$/gm)) {
+  for (const m of output.matchAll(/^\s+([^\s]+::[^\s]+:\s+(?:native=|stdout mismatch)[^\n]*)$/gm)) {
     mismatches.push(m[1].trim());
   }
 
@@ -491,109 +519,642 @@ function parseCargoMiresOutput(output) {
   };
 }
 
-function runShard({
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
+function flushCapturedStdout(map, name, buf) {
+  while (buf.length > 0 && buf[buf.length - 1] === "") {
+    buf.pop();
+  }
+  if (buf.length > 0) {
+    map.set(name, buf.join("\n"));
+  }
+  buf.length = 0;
+}
+
+function parseSingleTestLine(trimmed) {
+  if (!trimmed.startsWith("test ")) return null;
+  const rest = trimmed.slice(5);
+  const sep = rest.lastIndexOf(" ... ");
+  if (sep === -1) return null;
+  const lhs = rest.slice(0, sep);
+  const rhs = rest.slice(sep + 5);
+  const isShouldPanic = lhs.endsWith(" - should panic");
+  const name = (isShouldPanic ? lhs.slice(0, -" - should panic".length) : lhs).trim();
+  const validName = name.length > 0 && !/\s/.test(name);
+  let outcome = null;
+  if (rhs === "ok" || (validName && rhs.endsWith("ok"))) outcome = "ok";
+  else if (rhs === "FAILED" || (validName && rhs.endsWith("FAILED"))) outcome = "FAILED";
+  else if (rhs === "ignored" || rhs.startsWith("ignored,") || (validName && rhs.endsWith("ignored"))) {
+    outcome = "ignored";
+  }
+  if (!outcome) return null;
+  return { name, outcome, isShouldPanic };
+}
+
+function parseMiresLibtestOutput(stdout) {
+  const outcomes = new Map();
+  const testStdout = new Map();
+  let inTestBody = false;
+  const pending = [];
+  for (const rawLine of stdout.split("\n")) {
+    const noCr = stripAnsi(rawLine).replace(/\r$/, "");
+    const trimmed = noCr.trim();
+    if (/^running \d+ tests?$/.test(trimmed)) {
+      inTestBody = true;
+      pending.length = 0;
+      continue;
+    }
+    if (trimmed === "failures:" || trimmed === "successes:") {
+      inTestBody = false;
+      pending.length = 0;
+      continue;
+    }
+    if (trimmed.startsWith("test result: ")) {
+      inTestBody = false;
+      pending.length = 0;
+      continue;
+    }
+    const parsed = parseSingleTestLine(trimmed);
+    if (parsed) {
+      outcomes.set(parsed.name, parsed.outcome);
+      if (inTestBody) {
+        flushCapturedStdout(testStdout, parsed.name, pending);
+      }
+      continue;
+    }
+    if (inTestBody) {
+      pending.push(noCr);
+    }
+  }
+  return { outcomes, testStdout };
+}
+
+function parseRefLibtestOutput(stdout) {
+  const outcomes = new Map();
+  const shouldPanicIgnored = new Set();
+  const testStdout = new Map();
+  let state = "running"; // "running" | "outputs" | "summary"
+  let activeName = null;
+  const activeLines = [];
+  let pendingTrappedTest = null;
+
+  const lines = stdout.split("\n");
+  for (const rawLine of lines) {
+    const noCr = stripAnsi(rawLine).replace(/\r$/, "");
+    const trimmed = noCr.trim();
+    if (/^running \d+ tests?$/.test(trimmed)) {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = "running";
+      continue;
+    }
+    if (trimmed.startsWith("test result: ")) {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = "summary";
+      continue;
+    }
+    if (trimmed === "successes:" || trimmed === "failures:") {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = state === "running" ? "outputs" : "summary";
+      continue;
+    }
+    if (state === "running") {
+      const parsed = parseSingleTestLine(trimmed);
+      if (parsed) {
+        outcomes.set(parsed.name, parsed.outcome);
+        if (parsed.isShouldPanic && parsed.outcome === "ignored") {
+          shouldPanicIgnored.add(parsed.name);
+        }
+      } else {
+        const trapped = trimmed.match(/^test\s+([^\s]+)(?:\s+-\s+should panic)?\s+\.\.\.\s*/);
+        if (trapped) {
+          pendingTrappedTest = trapped[1];
+        }
+      }
+    } else if (state === "outputs") {
+      const hdr = trimmed.match(/^---- (.+) stdout ----$/);
+      if (hdr) {
+        if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+        activeName = hdr[1].trim();
+        activeLines.length = 0;
+      } else if (activeName) {
+        activeLines.push(noCr);
+      }
+    }
+  }
+  if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+  return { outcomes, shouldPanicIgnored, testStdout, pendingTrappedTest };
+}
+
+function stripNativePanicHook(text) {
+  if (!text || !text.includes("panicked at ")) return text;
+  const lines = text.split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (/^thread '[^']+'(?:\s+\(\d+\))? panicked at .+:$/.test(lines[i])) {
+      if (out.length > 0 && out[out.length - 1] === "") {
+        out.pop();
+      }
+      i++;
+      if (i < lines.length) {
+        const isAssertion = /^assertion\b.*failed/.test(lines[i]);
+        i++;
+        if (isAssertion) {
+          while (i < lines.length && /^(?:\s+(?:left|right):|  )/.test(lines[i])) {
+            i++;
+          }
+        }
+      }
+      if (
+        i < lines.length &&
+        /^note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace$/.test(
+          lines[i],
+        )
+      ) {
+        i++;
+      }
+      if (i < lines.length && lines[i] === "stack backtrace:") {
+        i++;
+        while (
+          i < lines.length &&
+          (/^   *\d+:/.test(lines[i]) ||
+            /^\s+at /.test(lines[i]) ||
+            /^note: Some details are omitted, run with `RUST_BACKTRACE=full`/.test(lines[i]))
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  while (out.length > 0 && out[0] === "") out.shift();
+  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  return out.join("\n");
+}
+
+function formatStdoutDiff(refOut, miresOut) {
+  const refLines = refOut ? refOut.split("\n") : [];
+  const miresLines = miresOut ? miresOut.split("\n") : [];
+  const maxLen = Math.max(refLines.length, miresLines.length);
+  const out = [];
+  for (let i = 0; i < maxLen && out.length < 30; i++) {
+    if (refLines[i] === miresLines[i]) continue;
+    if (refLines[i] !== undefined) out.push(`    -ref  [${i + 1}]: ${refLines[i]}`);
+    if (miresLines[i] !== undefined) out.push(`    +mires[${i + 1}]: ${miresLines[i]}`);
+  }
+  return out.join("\n");
+}
+
+function testUsesUnwind(srcPath, testName) {
+  if (!srcPath || !fs.existsSync(srcPath)) return false;
+  const src = fs.readFileSync(srcPath, "utf8");
+  const modPart = testName.includes("::") ? testName.split("::")[0] : null;
+  if (modPart) {
+    const modStart = src.indexOf(`pub mod ${modPart} {`);
+    if (modStart !== -1) {
+      let depth = 0;
+      let started = false;
+      let end = src.length;
+      for (let i = modStart; i < src.length; i++) {
+        if (src[i] === "{") {
+          depth++;
+          started = true;
+        } else if (src[i] === "}") {
+          depth--;
+          if (started && depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      const modBody = src.slice(modStart, end);
+      return /\b(?:catch_unwind|resume_unwind|should_panic)\b|\/\/@\s*needs-unwind\b/.test(modBody);
+    }
+  }
+  return /\b(?:catch_unwind|resume_unwind|should_panic)\b|\/\/@\s*needs-unwind\b/.test(src);
+}
+
+function execAsync(cmd, args, { cwd = REPO_ROOT, env, streamVerbose = false } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => {
+      const s = d.toString();
+      stdout += s;
+      if (streamVerbose) process.stdout.write(s);
+    });
+    child.stderr.on("data", (d) => {
+      const s = d.toString();
+      stderr += s;
+      if (streamVerbose) process.stderr.write(s);
+    });
+    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+  });
+}
+
+async function runRefTargetShard({
+  manifestPath,
+  targetDir,
+  profile,
+  shard,
+  refTarget,
+  compareStdout,
+  verbose,
+}) {
+  const triple = refTargetTriple(refTarget);
+  const env = { ...process.env, CARGO_TERM_COLOR: "never", CARGO_NET_OFFLINE: "true" };
+  delete env.CARGO_INCREMENTAL;
+  delete env.RUSTUP_TOOLCHAIN;
+  delete env.RUSTC_WRAPPER;
+
+  const buildArgs = [
+    "test",
+    "--no-run",
+    ...(triple ? ["--target", triple] : []),
+    "--manifest-path",
+    manifestPath,
+    "--target-dir",
+    targetDir,
+    "--test",
+    shard.name,
+    "--message-format=json-render-diagnostics",
+  ];
+  if (profile !== "dev") buildArgs.push("--release");
+
+  const buildRes = await execAsync("cargo", buildArgs, { env, streamVerbose: false });
+  if (buildRes.code !== 0) {
+    return {
+      ok: false,
+      exitCode: buildRes.code,
+      error: `cargo test --no-run${triple ? ` --target ${triple}` : ""} failed:\n${buildRes.stderr}`,
+      outcomes: new Map(),
+      shouldPanicIgnored: new Set(),
+      wasiAbortedTests: new Set(),
+      testStdout: new Map(),
+      combined: `${buildRes.stdout}\n${buildRes.stderr}`,
+    };
+  }
+
+  let exePath = null;
+  let srcPath = null;
+  for (const line of buildRes.stdout.split("\n")) {
+    if (!line.trim().startsWith("{")) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg.reason === "compiler-artifact" && msg.profile?.test && msg.executable) {
+        exePath = msg.executable;
+        srcPath = msg.target?.src_path ?? null;
+      }
+    } catch {
+      // ignore non-JSON lines
+    }
+  }
+  if (!exePath) {
+    return {
+      ok: false,
+      exitCode: 1,
+      error: `No compiled ${triple} test executable found for shard ${shard.name}`,
+      outcomes: new Map(),
+      shouldPanicIgnored: new Set(),
+      wasiAbortedTests: new Set(),
+      testStdout: new Map(),
+      combined: buildRes.stderr,
+    };
+  }
+
+  const outcomes = new Map();
+  const shouldPanicIgnored = new Set();
+  const wasiAbortedTests = new Set();
+  const testStdout = new Map();
+  const skippedSoFar = [];
+  let combined = "";
+  let finalExitCode = 0;
+
+  for (let attempt = 0; attempt <= shard.tests.length; attempt++) {
+    const harnessArgs = ["--test-threads=1"];
+    if (compareStdout) harnessArgs.push("--show-output");
+    for (const s of skippedSoFar) {
+      harnessArgs.push("--skip", s);
+    }
+    const runCmd = refTarget === "wasm32-wasip1" ? process.execPath : exePath;
+    const runArgs =
+      refTarget === "wasm32-wasip1" ? [WASI_RUNNER, exePath, ...harnessArgs] : harnessArgs;
+    const runRes = await execAsync(runCmd, runArgs, { env, streamVerbose: verbose });
+    combined += `${runRes.stdout}\n${runRes.stderr}`;
+    const parsed = parseRefLibtestOutput(runRes.stdout);
+    for (const [k, v] of parsed.outcomes) outcomes.set(k, v);
+    for (const k of parsed.shouldPanicIgnored) shouldPanicIgnored.add(k);
+    for (const [k, v] of parsed.testStdout) testStdout.set(k, v);
+    finalExitCode = runRes.code;
+
+    if (runRes.code === 0) {
+      break;
+    }
+    const isWasiTrap =
+      refTarget === "wasm32-wasip1" &&
+      parsed.pendingTrappedTest &&
+      /WebAssembly trap: unreachable/.test(runRes.stderr);
+    if (isWasiTrap && !skippedSoFar.includes(parsed.pendingTrappedTest)) {
+      const trapped = parsed.pendingTrappedTest;
+      if (testUsesUnwind(srcPath, trapped)) {
+        wasiAbortedTests.add(trapped);
+        skippedSoFar.push(trapped);
+        continue;
+      }
+    }
+    break;
+  }
+
+  return {
+    ok: finalExitCode === 0,
+    exitCode: finalExitCode,
+    outcomes,
+    shouldPanicIgnored,
+    wasiAbortedTests,
+    testStdout,
+    combined,
+  };
+}
+
+async function runShard({
   cargoMires,
   miresRoot,
   manifestPath,
   targetDir,
   profile,
   witness,
+  compareStdout,
+  refTarget,
   shard,
   nativeOnly,
   verbose,
 }) {
-  return new Promise((resolve) => {
-    let cmd;
-    let args;
-    const env = { ...process.env };
-    delete env.CARGO_INCREMENTAL;
-    env.CARGO_NET_OFFLINE = "true";
+  const started = Date.now();
+  const env = { ...process.env };
+  delete env.CARGO_INCREMENTAL;
+  env.CARGO_NET_OFFLINE = "true";
 
-    if (nativeOnly) {
-      cmd = "cargo";
-      args = [
-        "test",
-        "--manifest-path",
-        manifestPath,
-        "--target-dir",
-        targetDir,
-        "--test",
-        shard.name,
-      ];
-      if (profile !== "dev") {
-        args.push("--release");
+  if (nativeOnly && refTarget !== "native") {
+    const refRes = await runRefTargetShard({
+      manifestPath,
+      targetDir,
+      profile,
+      shard,
+      refTarget,
+      compareStdout,
+      verbose,
+    });
+    const durationMs = Date.now() - started;
+    let passed = 0;
+    let failed = 0;
+    let ignored = 0;
+    for (const o of refRes.outcomes.values()) {
+      if (o === "ok") passed++;
+      else if (o === "FAILED") failed++;
+      else if (o === "ignored") ignored++;
+    }
+    const wasiAbortSkipped = refRes.shouldPanicIgnored.size + refRes.wasiAbortedTests.size;
+    const expected = shard.tests.length;
+    const ok = refRes.ok && failed === 0 && passed + wasiAbortSkipped === expected;
+    if (!ok && !verbose) {
+      process.stderr.write(`\n--- FAILURE LOG: ${shard.name} [${profile}/${refTarget}] ---\n`);
+      process.stderr.write(refRes.error ?? refRes.combined);
+      process.stderr.write(`\n--- END FAILURE LOG ---\n`);
+    }
+    return {
+      shard: shard.name,
+      edition: shard.edition,
+      solo: shard.solo,
+      categories: [...new Set(shard.tests.map((t) => t.category))].sort(),
+      expected,
+      profile,
+      ok,
+      exitCode: refRes.exitCode,
+      durationMs,
+      passed,
+      failed,
+      ignored,
+      wasiAbortSkipped,
+      diffMatched: true,
+      diffTotal: expected,
+      failedTests: [],
+      mismatches: [],
+      ...(ok ? {} : { errorTail: (refRes.error ?? refRes.combined).slice(-2000) }),
+    };
+  }
+
+  if (!nativeOnly && (refTarget !== "native" || compareStdout)) {
+    // 1. Run Mires (without --diff)
+    const miresArgs = [
+      "mires",
+      "test",
+      "--manifest-path",
+      manifestPath,
+      "--target-dir",
+      targetDir,
+      "--mires-root",
+      miresRoot,
+      "--test",
+      shard.name,
+    ];
+    if (profile !== "dev") miresArgs.push("--profile", profile);
+    const miresEnv = { ...env, MIRES_WITNESS_CHECK: witness };
+    const miresExec = await execAsync(cargoMires, miresArgs, {
+      env: miresEnv,
+      streamVerbose: verbose,
+    });
+    const miresParsed = parseMiresLibtestOutput(miresExec.stdout);
+
+    // 2. Run reference target (native, wasm32-wasip1, or i686)
+    const refRes = await runRefTargetShard({
+      manifestPath,
+      targetDir: `${targetDir}-ref-${refTarget}`,
+      profile,
+      shard,
+      refTarget,
+      compareStdout,
+      verbose,
+    });
+
+    const durationMs = Date.now() - started;
+    const mismatches = [];
+    const failedTests = [];
+    let passed = 0;
+    let failed = 0;
+    let ignored = 0;
+    let wasiAbortSkipped = 0;
+
+    for (const [name, miresOutcome] of miresParsed.outcomes) {
+      if (miresOutcome === "ok") passed++;
+      else if (miresOutcome === "FAILED") {
+        failed++;
+        failedTests.push(name);
+      } else if (miresOutcome === "ignored") ignored++;
+
+      if (refTarget === "wasm32-wasip1" && refRes.shouldPanicIgnored.has(name)) {
+        if (miresOutcome === "ok") {
+          wasiAbortSkipped++;
+        } else {
+          mismatches.push(`${shard.name}::${name}: wasi_should_panic=ignored vs mires=${miresOutcome}`);
+        }
+        continue;
       }
-    } else {
-      cmd = cargoMires;
-      args = [
-        "mires",
-        "test",
-        "--diff",
-        "--manifest-path",
-        manifestPath,
-        "--target-dir",
-        targetDir,
-        "--mires-root",
-        miresRoot,
-        "--test",
-        shard.name,
-      ];
-      if (profile !== "dev") {
-        args.push("--profile", profile);
+      if (refTarget === "wasm32-wasip1" && refRes.wasiAbortedTests.has(name)) {
+        if (miresOutcome === "ok") {
+          wasiAbortSkipped++;
+        } else {
+          mismatches.push(`${shard.name}::${name}: wasi_unwind_abort vs mires=${miresOutcome}`);
+        }
+        continue;
       }
-      env.MIRES_WITNESS_CHECK = witness;
+
+      const refOutcome = refRes.outcomes.get(name);
+      if (!refOutcome) {
+        mismatches.push(`${shard.name}::${name}: ${refTarget}=MISSING vs mires=${miresOutcome}`);
+      } else if (refOutcome !== miresOutcome) {
+        mismatches.push(`${shard.name}::${name}: ${refTarget}=${refOutcome} vs mires=${miresOutcome}`);
+      } else if (compareStdout && miresOutcome === "ok") {
+        const rawRefOut = refRes.testStdout.get(name) ?? "";
+        const miresOut = miresParsed.testStdout.get(name) ?? "";
+        const refOut = rawRefOut === miresOut ? rawRefOut : stripNativePanicHook(rawRefOut);
+        if (refOut !== miresOut) {
+          mismatches.push(
+            `${shard.name}::${name}: stdout mismatch:\n${formatStdoutDiff(refOut, miresOut)}`,
+          );
+        }
+      }
     }
 
-    const started = Date.now();
-    const child = spawn(cmd, args, { cwd: REPO_ROOT, env });
-    let stdout = "";
-    let stderr = "";
-
-    child.stdout.on("data", (d) => {
-      const s = d.toString();
-      stdout += s;
-      if (verbose) process.stdout.write(s);
-    });
-    child.stderr.on("data", (d) => {
-      const s = d.toString();
-      stderr += s;
-      if (verbose) process.stderr.write(s);
-    });
-
-    child.on("close", (code) => {
-      const durationMs = Date.now() - started;
-      const combined = `${stdout}\n${stderr}`;
-      const parsed = parseCargoMiresOutput(combined);
-      const expected = shard.tests.length;
-      const ok = nativeOnly
-        ? code === 0 && parsed.failed === 0 && parsed.passed === expected
-        : code === 0 &&
-          parsed.failed === 0 &&
-          parsed.diffMatched &&
-          parsed.passed === expected;
-
-      if (!ok && !verbose) {
-        process.stderr.write(`\n--- FAILURE LOG: ${shard.name} [${profile}] ---\n`);
-        if (stdout) process.stderr.write(stdout);
-        if (stderr) process.stderr.write(stderr);
-        process.stderr.write(`--- END FAILURE LOG ---\n`);
+    for (const [name, refOutcome] of refRes.outcomes) {
+      if (!miresParsed.outcomes.has(name)) {
+        mismatches.push(`${shard.name}::${name}: ${refTarget}=${refOutcome} vs mires=MISSING`);
       }
+    }
 
-      resolve({
-        shard: shard.name,
-        edition: shard.edition,
-        solo: shard.solo,
-        categories: [...new Set(shard.tests.map((t) => t.category))].sort(),
-        expected,
-        profile,
-        ok,
-        exitCode: code ?? 1,
-        durationMs,
-        ...parsed,
-        ...(ok ? {} : { errorTail: combined.slice(-2000) }),
-      });
-    });
-  });
+    if (!refRes.ok && refRes.error) {
+      mismatches.push(refRes.error);
+    }
+
+    const expected = shard.tests.length;
+    const diffMatched = mismatches.length === 0 && refRes.ok;
+    const ok =
+      miresExec.code === 0 &&
+      failed === 0 &&
+      diffMatched &&
+      passed === expected;
+
+    const combined = `${miresExec.stdout}\n${miresExec.stderr}\n${refRes.combined}`;
+    if (!ok && !verbose) {
+      process.stderr.write(`\n--- FAILURE LOG: ${shard.name} [${profile}/${refTarget}] ---\n`);
+      if (mismatches.length > 0) {
+        process.stderr.write(`Mismatches (${mismatches.length}):\n  ${mismatches.join("\n  ")}\n`);
+      }
+      process.stderr.write(combined.slice(-3000));
+      process.stderr.write(`\n--- END FAILURE LOG ---\n`);
+    }
+
+    return {
+      shard: shard.name,
+      edition: shard.edition,
+      solo: shard.solo,
+      categories: [...new Set(shard.tests.map((t) => t.category))].sort(),
+      expected,
+      profile,
+      ok,
+      exitCode: ok ? 0 : miresExec.code || refRes.exitCode || 1,
+      durationMs,
+      passed,
+      failed,
+      ignored,
+      wasiAbortSkipped,
+      diffMatched,
+      diffTotal: miresParsed.outcomes.size,
+      failedTests: [...new Set(failedTests)],
+      mismatches,
+      ...(ok ? {} : { errorTail: (mismatches.join("\n") || combined).slice(-2000) }),
+    };
+  }
+
+  // Native reference target path (`cargo test` or `cargo-mires test --diff [--compare-stdout]`)
+  let cmd;
+  let args;
+  if (nativeOnly) {
+    cmd = "cargo";
+    args = [
+      "test",
+      "--manifest-path",
+      manifestPath,
+      "--target-dir",
+      targetDir,
+      "--test",
+      shard.name,
+    ];
+    if (profile !== "dev") {
+      args.push("--release");
+    }
+  } else {
+    cmd = cargoMires;
+    args = [
+      "mires",
+      "test",
+      "--diff",
+      ...(compareStdout ? ["--compare-stdout"] : []),
+      "--manifest-path",
+      manifestPath,
+      "--target-dir",
+      targetDir,
+      "--mires-root",
+      miresRoot,
+      "--test",
+      shard.name,
+    ];
+    if (profile !== "dev") {
+      args.push("--profile", profile);
+    }
+    env.MIRES_WITNESS_CHECK = witness;
+  }
+
+  const execRes = await execAsync(cmd, args, { env, streamVerbose: verbose });
+  const durationMs = Date.now() - started;
+  const combined = `${execRes.stdout}\n${execRes.stderr}`;
+  const parsed = parseCargoMiresOutput(combined);
+  const expected = shard.tests.length;
+  const ok = nativeOnly
+    ? execRes.code === 0 && parsed.failed === 0 && parsed.passed === expected
+    : execRes.code === 0 &&
+      parsed.failed === 0 &&
+      parsed.diffMatched &&
+      parsed.passed === expected;
+
+  if (!ok && !verbose) {
+    process.stderr.write(`\n--- FAILURE LOG: ${shard.name} [${profile}] ---\n`);
+    if (execRes.stdout) process.stderr.write(execRes.stdout);
+    if (execRes.stderr) process.stderr.write(execRes.stderr);
+    process.stderr.write(`--- END FAILURE LOG ---\n`);
+  }
+
+  return {
+    shard: shard.name,
+    edition: shard.edition,
+    solo: shard.solo,
+    categories: [...new Set(shard.tests.map((t) => t.category))].sort(),
+    expected,
+    profile,
+    ok,
+    exitCode: execRes.code,
+    durationMs,
+    wasiAbortSkipped: 0,
+    ...parsed,
+    ...(ok ? {} : { errorTail: combined.slice(-2000) }),
+  };
 }
 
 function formatDuration(ms) {
@@ -605,7 +1166,7 @@ function renderScorecard(receipt) {
   lines.push("# Mires Upstream `rustc/tests/ui` & `miri/tests/pass` Differential Scorecard");
   lines.push("");
   lines.push(
-    `- **Upstream**: \`rust-lang/rust@${receipt.rustcCommit.slice(0, 12)}\` (\`${receipt.rustcToolchain}\`) | **Tier**: \`${receipt.tier}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Witness**: \`${receipt.witnessCheck}\` | **Mires Commit**: \`${receipt.gitSha}\``,
+    `- **Upstream**: \`rust-lang/rust@${receipt.rustcCommit.slice(0, 12)}\` (\`${receipt.rustcToolchain}\`) | **Tier**: \`${receipt.tier}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Ref Target**: \`${receipt.refTarget}\` | **Stdout Parity**: \`${receipt.compareStdout ? "on" : "off"}\` | **Witness**: \`${receipt.witnessCheck}\` | **Mires Commit**: \`${receipt.gitSha}\``,
   );
   lines.push(
     `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity)**" : "**FAIL**"} — **${receipt.totals.passed} passed**, ${receipt.totals.failed} failed, ${receipt.totals.ignored} ignored across **${receipt.totals.uniqueTests} unmodified upstream tests** (${receipt.totals.rustcUiTests} \`tests/ui\` + ${receipt.totals.miriPassTests} \`miri/tests/pass\`, ${receipt.totals.shards} shards, ${receipt.totals.skippedTests} manifest skips / ${receipt.totals.discoveredBugs} discovered bugs, wall time ${formatDuration(receipt.totals.durationMs)})`,
@@ -683,7 +1244,7 @@ async function main() {
   const miriPassCount = selectedTests.filter((t) => t.source === "miri-pass").length;
 
   console.log(
-    `==> Mires Upstream rustc-ui & miri-pass Differential Oracle (tier=${opts.tier}, tests=${selectedTests.length} [${rustcUiCount} tests/ui + ${miriPassCount} miri/pass], shards=${shards.length}, profiles=${opts.profiles.join(",")}, witness=${opts.witness}, jobs=${opts.jobs}${opts.nativeOnly ? ", NATIVE-ONLY" : ""})`,
+    `==> Mires Upstream rustc-ui & miri-pass Differential Oracle (tier=${opts.tier}, tests=${selectedTests.length} [${rustcUiCount} tests/ui + ${miriPassCount} miri/pass], shards=${shards.length}, profiles=${opts.profiles.join(",")}, ref=${opts.refTarget}, compare-stdout=${opts.compareStdout ? "on" : "off"}, witness=${opts.witness}, jobs=${opts.jobs}${opts.nativeOnly ? ", NATIVE-ONLY" : ""})`,
   );
 
   const overallStart = Date.now();
@@ -700,9 +1261,10 @@ async function main() {
 
     const logResult = (r) => {
       const tag = r.ok ? "PASS" : "FAIL";
-      const diffStr = opts.nativeOnly ? "native" : r.diffMatched ? "OK" : "MISMATCH";
+      const diffStr = opts.nativeOnly ? opts.refTarget : r.diffMatched ? "OK" : "MISMATCH";
+      const wasiNote = r.wasiAbortSkipped ? `, wasi-abort-skip=${r.wasiAbortSkipped}` : "";
       console.log(
-        `  [${profile}] ${tag.padEnd(4)} ${r.shard.padEnd(36)} ${String(r.passed).padStart(3)}/${String(r.expected).padEnd(3)} passed, ${r.failed} failed (diff=${diffStr}, ${formatDuration(r.durationMs)})`,
+        `  [${profile}] ${tag.padEnd(4)} ${r.shard.padEnd(36)} ${String(r.passed).padStart(3)}/${String(r.expected).padEnd(3)} passed, ${r.failed} failed (diff=${diffStr}${wasiNote}, ${formatDuration(r.durationMs)})`,
       );
     };
 
@@ -713,6 +1275,8 @@ async function main() {
       targetDir: path.join(workRoot, `target-${profile}-w0`),
       profile,
       witness: opts.witness,
+      compareStdout: opts.compareStdout,
+      refTarget: opts.refTarget,
       shard: warmupShard,
       nativeOnly: opts.nativeOnly,
       verbose: opts.verbose,
@@ -733,6 +1297,8 @@ async function main() {
           targetDir,
           profile,
           witness: opts.witness,
+          compareStdout: opts.compareStdout,
+          refTarget: opts.refTarget,
           shard,
           nativeOnly: opts.nativeOnly,
           verbose: opts.verbose,
@@ -771,6 +1337,8 @@ async function main() {
     rustcToolchain: manifest.rustcToolchain,
     tier: opts.tier,
     profiles: opts.profiles,
+    refTarget: opts.refTarget,
+    compareStdout: opts.compareStdout,
     witnessCheck: opts.witness,
     nativeOnly: opts.nativeOnly,
     gitSha: getGitSha(),
@@ -786,6 +1354,7 @@ async function main() {
       passed: runs.reduce((s, r) => s + r.passed, 0),
       failed: runs.reduce((s, r) => s + r.failed, 0),
       ignored: runs.reduce((s, r) => s + r.ignored, 0),
+      wasiAbortSkipped: runs.reduce((s, r) => s + (r.wasiAbortSkipped ?? 0), 0),
       skippedTests: Object.keys(manifest.skippedTests ?? {}).length,
       discoveredBugs: (manifest.discoveredBugs ?? []).length,
       durationMs: Date.now() - overallStart,

@@ -114,6 +114,7 @@ pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescript
 }
 
 use super::cfg::Cfg;
+use super::dynamic_witness::{self, BceShadowSite};
 use super::witness::{
     ArenaIndexSource, BoundsFact, CmpOp, IntBytes, LocalVecRoot, SentinelGuard, SubOffset, Witness,
 };
@@ -144,7 +145,7 @@ impl RangeStats {
 /// serves the unit and corpus tests, whose functions carry no intern table.
 #[cfg(test)]
 pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> RangeStats {
-    run_impl(func, table, None, None, None, witnesses)
+    run_impl(func, table, None, None, None, witnesses, None)
 }
 
 /// Test helper running the pass with explicit [`ProgramBoundsFacts`].
@@ -155,7 +156,7 @@ pub fn run_with_facts(
     arena_facts: &ProgramBoundsFacts,
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
-    run_impl(func, table, None, Some(arena_facts), None, witnesses)
+    run_impl(func, table, None, Some(arena_facts), None, witnesses, None)
 }
 
 /// Runs the pass over `func` in place with `interns` and optional whole-program
@@ -171,7 +172,15 @@ pub fn run_with_interns_and_facts(
     arena_facts: Option<&ProgramBoundsFacts>,
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
-    run_impl(func, table, Some(interns), arena_facts, None, witnesses)
+    run_impl(
+        func,
+        table,
+        Some(interns),
+        arena_facts,
+        None,
+        witnesses,
+        None,
+    )
 }
 
 /// Runs the pass over `func` in place with `interns`, optional whole-program
@@ -184,7 +193,37 @@ pub fn run_with_interns_facts_and_effects(
     effects: Option<&EffectsSummaries>,
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
-    run_impl(func, table, Some(interns), arena_facts, effects, witnesses)
+    run_impl(
+        func,
+        table,
+        Some(interns),
+        arena_facts,
+        effects,
+        witnesses,
+        None,
+    )
+}
+
+/// Runs the range pass, optionally recording eliminated `BoundsCheck` sites for post-witness
+/// dynamic shadow check materialization (`MIRES_DYNAMIC_WITNESS=1`).
+pub(crate) fn run_with_dynamic_witnesses(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut Vec<Witness>,
+    bce_shadows: Option<&mut Vec<BceShadowSite>>,
+) -> RangeStats {
+    run_impl(
+        func,
+        table,
+        Some(interns),
+        arena_facts,
+        effects,
+        witnesses,
+        bce_shadows,
+    )
 }
 
 /// Computes the set of unsigned 32-bit (`u32`/`usize`) SSA values in `func` whose mathematical
@@ -295,6 +334,7 @@ fn run_impl(
     arena_facts: Option<&ProgramBoundsFacts>,
     effects: Option<&EffectsSummaries>,
     witnesses: &mut Vec<Witness>,
+    bce_shadows: Option<&mut Vec<BceShadowSite>>,
 ) -> RangeStats {
     let mut any_bounds_assert = false;
     let mut any_int_cmp = false;
@@ -369,6 +409,8 @@ fn run_impl(
     // a guard op or disconnects a block needed by `witness::check_all`.
     let protected = ProtectedBoundsInfo::collect(&verified_witnesses, func, table, &analysis);
     let deleted_only_assert_conds = collect_deleted_only_assert_conds(func, &deleted);
+    let shadow_protected = (bce_shadows.is_some() || dynamic_witness::enabled())
+        .then(|| dynamic_witness::collect_shadow_protected(func, interns));
 
     // Phase 2: Fold aligned-prefix comparisons, interval/peel-decided integer comparisons,
     // boolean `Not` over folded comparisons, and statically-decided `RTerm::Switch` terminators
@@ -403,6 +445,9 @@ fn run_impl(
                 if protected.is_value_protected(result, analysis.canon(result))
                     || (!deleted_only_assert_conds.is_empty()
                         && deleted_only_assert_conds.contains(&result))
+                    || shadow_protected
+                        .as_ref()
+                        .is_some_and(|sp| sp.values.contains(&result))
                 {
                     continue;
                 }
@@ -462,6 +507,9 @@ fn run_impl(
         {
             if (any_int_switch || !folded_bools.is_empty() || cases.is_empty())
                 && !protected.switch_touches_guard(cases, default)
+                && !shadow_protected
+                    .as_ref()
+                    .is_some_and(|sp| sp.blocks.contains(&block_id))
             {
                 if let Some((taken, witness, from_folded_bool)) = analysis.try_fold_switch(
                     func,
@@ -523,7 +571,7 @@ fn run_impl(
 
     if !deleted.is_empty() {
         witnesses.extend(verified_witnesses);
-        apply_bounds_deletions(func, &deleted);
+        apply_bounds_deletions(func, &deleted, bce_shadows);
         stats.asserts_removed = deleted.len() as u32;
     }
     stats
@@ -591,7 +639,11 @@ fn prove_bounds_deletions(
     (deleted, verified_witnesses)
 }
 
-fn apply_bounds_deletions(func: &mut Func, deleted: &BTreeSet<OpSite>) {
+fn apply_bounds_deletions(
+    func: &mut Func,
+    deleted: &BTreeSet<OpSite>,
+    mut bce_shadows: Option<&mut Vec<BceShadowSite>>,
+) {
     for (block_id, block) in func.blocks.iter_enumerated_mut() {
         let lo_site = OpSite {
             block: block_id,
@@ -611,18 +663,65 @@ fn apply_bounds_deletions(func: &mut Func, deleted: &BTreeSet<OpSite>) {
                 index: invoke_idx,
             });
         let mut index = 0usize;
-        block.plain_ops.retain(|_| {
+        let mut kept_so_far = 0usize;
+        block.plain_ops.retain(|op| {
             let keep = !deleted.contains(&OpSite {
                 block: block_id,
                 index,
             });
             index += 1;
+            if keep {
+                kept_so_far += 1;
+            } else if let Some(out) = bce_shadows.as_deref_mut() {
+                if let OpKind::Assert {
+                    cond,
+                    expected: true,
+                    msg:
+                        RAssertMessage::BoundsCheck {
+                            index: idx_val,
+                            length: len_val,
+                        },
+                    ..
+                } = &op.kind
+                {
+                    out.push(BceShadowSite {
+                        block: block_id,
+                        insert_at: kept_so_far,
+                        cond: *cond,
+                        index: *idx_val,
+                        length: *len_val,
+                        origin: op.origin,
+                    });
+                }
+            }
             keep
         });
         if invoke_removed {
-            if let RTerm::Invoke { normal, .. } =
+            if let RTerm::Invoke { op, normal, .. } =
                 std::mem::replace(&mut block.term, RTerm::Unreachable)
             {
+                if let Some(out) = bce_shadows.as_deref_mut() {
+                    if let OpKind::Assert {
+                        cond,
+                        expected: true,
+                        msg:
+                            RAssertMessage::BoundsCheck {
+                                index: idx_val,
+                                length: len_val,
+                            },
+                        ..
+                    } = &op.kind
+                    {
+                        out.push(BceShadowSite {
+                            block: block_id,
+                            insert_at: block.plain_ops.len(),
+                            cond: *cond,
+                            index: *idx_val,
+                            length: *len_val,
+                            origin: op.origin,
+                        });
+                    }
+                }
                 block.term = RTerm::Goto(normal);
             }
         }

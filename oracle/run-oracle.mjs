@@ -40,6 +40,15 @@ const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
 const PROFILE_ALIASES = {
   release: "release-speed",
 };
+const VALID_REF_TARGETS = ["native", "wasm32-wasip1", "i686"];
+const WASI_RUNNER = path.join(REPO_ROOT, "scripts", "wasi-runner.mjs");
+const DEFAULT_COMPARE_STDOUT_SUITES = new Set(["rustc-ui"]);
+
+function refTargetTriple(refTarget) {
+  if (refTarget === "wasm32-wasip1") return "wasm32-wasip1";
+  if (refTarget === "i686") return "i686-unknown-linux-gnu";
+  return null;
+}
 
 function normalizeProfile(raw) {
   return PROFILE_ALIASES[raw] ?? raw;
@@ -170,6 +179,8 @@ function parseArgs(argv) {
   let tier = "fast";
   let only = null;
   let profiles = null;
+  let compareStdout = null; // null => suite default (on for rustc-ui, off for others)
+  let refTarget = "native";
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = path.join(
     MIRES_ROOT,
@@ -193,10 +204,22 @@ function parseArgs(argv) {
       profiles = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a.startsWith("--profiles=")) {
       profiles = a.slice("--profiles=".length).split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (a === "--compare-stdout") {
+      compareStdout = true;
+    } else if (a === "--no-compare-stdout") {
+      compareStdout = false;
+    } else if (a === "--ref-target" && i + 1 < argv.length) {
+      refTarget = argv[++i].trim();
+    } else if (a.startsWith("--ref-target=")) {
+      refTarget = a.slice("--ref-target=".length).trim();
     } else if (a === "--out-dir" && i + 1 < argv.length) {
       outDir = path.resolve(argv[++i]);
+    } else if (a.startsWith("--out-dir=")) {
+      outDir = path.resolve(a.slice("--out-dir=".length));
     } else if (a === "--cargo-mires" && i + 1 < argv.length) {
       cargoMires = path.resolve(argv[++i]);
+    } else if (a.startsWith("--cargo-mires=")) {
+      cargoMires = path.resolve(a.slice("--cargo-mires=".length));
     } else if (a === "--verbose" || a === "-v") {
       verbose = true;
     } else if (a === "--help" || a === "-h") {
@@ -206,6 +229,10 @@ Options:
   --tier <fast|full>         Oracle tier (default: fast)
   --only <s1,s2,...>         Subset of suites: ${ALL_SUITES.join(",")}
   --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")}
+  --compare-stdout           Compare per-test stdout against reference oracle for all suites
+                             (default: enabled for rustc-ui, opt-in for other suites)
+  --no-compare-stdout        Disable per-test stdout comparison for all suites
+  --ref-target <target>      Reference oracle target: ${VALID_REF_TARGETS.join("|")} (default: native)
   --out-dir <path>           Output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
   -v, --verbose              Stream full cargo-mires output
@@ -218,6 +245,11 @@ Options:
 
   if (tier !== "fast" && tier !== "full") {
     throw new Error(`Invalid --tier '${tier}'; expected 'fast' or 'full'`);
+  }
+  if (!VALID_REF_TARGETS.includes(refTarget)) {
+    throw new Error(
+      `Invalid --ref-target '${refTarget}'; expected one of: ${VALID_REF_TARGETS.join(", ")}`,
+    );
   }
   const selectedSuites = only ?? ALL_SUITES;
   for (const s of selectedSuites) {
@@ -244,6 +276,8 @@ Options:
     tier,
     suites: selectedSuites,
     profiles: selectedProfiles,
+    compareStdout,
+    refTarget,
     outDir,
     cargoMires,
     verbose,
@@ -811,7 +845,7 @@ impl RngCore for XorShiftRng {
   return { randDir, xorshiftDir };
 }
 
-function generateCoretestsHarness(workDir, sysroot, tier, profile) {
+function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "native") {
   const skiplist = JSON.parse(
     fs.readFileSync(path.join(__dirname, "coretests", "skiplist.json"), "utf8"),
   );
@@ -1146,8 +1180,12 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
   if (tier === "full" || includeFmtRootInFast) activeModPrefixes.add("fmt");
   if (tier === "full" || includeNumRootInFast) activeModPrefixes.add("num");
 
+  const is32BitRef = refTarget === "wasm32-wasip1" || refTarget === "i686";
+  const baseSkippedTests = Object.entries(skiplist.skipped_tests)
+    .filter(([, reason]) => !(is32BitRef && String(reason).includes("32-bit-only")))
+    .map(([name]) => name);
   const allSkippedTests = [
-    ...Object.keys(skiplist.skipped_tests),
+    ...baseSkippedTests,
     ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
     ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
   ];
@@ -1177,7 +1215,7 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
   };
 }
 
-function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
+function generateAlloctestsHarness(workDir, sysroot, tier, profile, refTarget = "native") {
   const skiplist = JSON.parse(
     fs.readFileSync(path.join(__dirname, "alloctests", "skiplist.json"), "utf8"),
   );
@@ -1321,8 +1359,12 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
     }
   }
 
+  const is32BitRef = refTarget === "wasm32-wasip1" || refTarget === "i686";
+  const baseSkippedTests = Object.entries(skiplist.skipped_tests)
+    .filter(([, reason]) => !(is32BitRef && String(reason).includes("32-bit-only")))
+    .map(([name]) => name);
   const allSkippedTests = [
-    ...Object.keys(skiplist.skipped_tests),
+    ...baseSkippedTests,
     ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
     ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
   ];
@@ -1929,7 +1971,7 @@ function parseCargoMiresOutput(output) {
   }
 
   const diffMatch = output.match(
-    /Differential check (PASSED|FAILED): (\d+)\/(\d+) tests matched native rustc \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
+    /Differential check (PASSED|FAILED)(?: \(\+ stdout parity\))?: (\d+)\/(\d+) tests matched native rustc \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
   );
   const diffFailedMatch = output.match(/error: differential check FAILED \((\d+) mismatch/);
 
@@ -1959,19 +2001,602 @@ function parseCargoMiresOutput(output) {
   };
 }
 
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
+function flushCapturedStdout(map, key, buf) {
+  while (buf.length > 0 && buf[buf.length - 1] === "") {
+    buf.pop();
+  }
+  if (buf.length > 0) {
+    map.set(key, buf.join("\n"));
+  }
+  buf.length = 0;
+}
+
+function parseSingleTestLine(trimmed) {
+  if (!trimmed.startsWith("test ")) return null;
+  const rest = trimmed.slice(5);
+  const sep = rest.lastIndexOf(" ... ");
+  if (sep === -1) return null;
+  const lhs = rest.slice(0, sep);
+  const rhs = rest.slice(sep + 5);
+  const isShouldPanic = lhs.endsWith(" - should panic");
+  const name = (isShouldPanic ? lhs.slice(0, -" - should panic".length) : lhs).trim();
+  const validName = name.length > 0 && !/\s/.test(name);
+  let outcome = null;
+  let ignoreReason = "";
+  if (rhs === "ok" || (validName && rhs.endsWith("ok"))) outcome = "ok";
+  else if (rhs === "FAILED" || (validName && rhs.endsWith("FAILED"))) outcome = "FAILED";
+  else if (rhs === "ignored" || rhs.startsWith("ignored,") || (validName && rhs.endsWith("ignored"))) {
+    outcome = "ignored";
+    if (rhs.startsWith("ignored,")) {
+      ignoreReason = rhs.slice("ignored,".length).trim();
+    }
+  }
+  if (!outcome) return null;
+  return { name, outcome, isShouldPanic, ignoreReason };
+}
+
+function normalizeBinKey(name) {
+  return name.replace(/-/g, "_");
+}
+
+function parseMiresMultiBinaryOutput(stdout) {
+  const outcomes = new Map(); // `${binKey}::${name}` -> outcome
+  const testStdout = new Map();
+  const binaries = [];
+  let currentBin = "default";
+  let inTestBody = false;
+  const pending = [];
+
+  for (const rawLine of stdout.split("\n")) {
+    const noCr = stripAnsi(rawLine).replace(/\r$/, "");
+    const trimmed = noCr.trim();
+    const runMatch = trimmed.match(/^Running (?:unittests|tests|bin) ([^\s(]+)/);
+    if (runMatch) {
+      currentBin = normalizeBinKey(runMatch[1]);
+      inTestBody = false;
+      pending.length = 0;
+      continue;
+    }
+    if (/^running \d+ tests?$/.test(trimmed)) {
+      inTestBody = true;
+      pending.length = 0;
+      continue;
+    }
+    if (trimmed === "failures:" || trimmed === "successes:") {
+      inTestBody = false;
+      pending.length = 0;
+      continue;
+    }
+    const resMatch = trimmed.match(
+      /^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out/,
+    );
+    if (resMatch) {
+      inTestBody = false;
+      pending.length = 0;
+      binaries.push({
+        name: currentBin,
+        status: resMatch[1],
+        passed: Number(resMatch[2]),
+        failed: Number(resMatch[3]),
+        ignored: Number(resMatch[4]),
+        filteredOut: Number(resMatch[5]),
+      });
+      continue;
+    }
+    const parsed = parseSingleTestLine(trimmed);
+    if (parsed) {
+      const key = `${currentBin}::${parsed.name}`;
+      outcomes.set(key, parsed.outcome);
+      if (inTestBody) {
+        flushCapturedStdout(testStdout, key, pending);
+      }
+      continue;
+    }
+    if (inTestBody) {
+      pending.push(noCr);
+    }
+  }
+  return { outcomes, testStdout, binaries };
+}
+
+function parseRefSingleBinaryOutput(stdout) {
+  const outcomes = new Map();
+  const shouldPanicIgnored = new Set();
+  const testStdout = new Map();
+  let state = "running";
+  let activeName = null;
+  const activeLines = [];
+  let pendingTrappedTest = null;
+
+  for (const rawLine of stdout.split("\n")) {
+    const noCr = stripAnsi(rawLine).replace(/\r$/, "");
+    const trimmed = noCr.trim();
+    if (/^running \d+ tests?$/.test(trimmed)) {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = "running";
+      continue;
+    }
+    if (trimmed.startsWith("test result: ")) {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = "summary";
+      continue;
+    }
+    if (trimmed === "successes:" || trimmed === "failures:") {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = state === "running" ? "outputs" : "summary";
+      continue;
+    }
+    if (state === "running") {
+      const parsed = parseSingleTestLine(trimmed);
+      if (parsed) {
+        outcomes.set(parsed.name, parsed.outcome);
+        if (
+          parsed.outcome === "ignored" &&
+          (parsed.isShouldPanic || /unwind/i.test(parsed.ignoreReason))
+        ) {
+          shouldPanicIgnored.add(parsed.name);
+        }
+      } else {
+        const trapped = trimmed.match(/^test\s+([^\s]+)(?:\s+-\s+should panic)?\s+\.\.\.\s*/);
+        if (trapped) {
+          pendingTrappedTest = trapped[1];
+        }
+      }
+    } else if (state === "outputs") {
+      const hdr = trimmed.match(/^---- (.+) stdout ----$/);
+      if (hdr) {
+        if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+        activeName = hdr[1].trim();
+        activeLines.length = 0;
+      } else if (activeName) {
+        activeLines.push(noCr);
+      }
+    }
+  }
+  if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+  return { outcomes, shouldPanicIgnored, testStdout, pendingTrappedTest };
+}
+
+function extractRustFnBody(src, fnName) {
+  const re = new RegExp(`\\bfn\\s+${fnName}\\b[^{]*\\{`);
+  const m = re.exec(src);
+  if (!m) return null;
+  let depth = 0;
+  let started = false;
+  for (let i = m.index + m[0].length - 1; i < src.length; i++) {
+    if (src[i] === "{") {
+      depth++;
+      started = true;
+    } else if (src[i] === "}") {
+      depth--;
+      if (started && depth === 0) {
+        return src.slice(m.index, i + 1);
+      }
+    }
+  }
+  return src.slice(m.index);
+}
+
+function candidateSourceFilesForTest(srcPath, testName) {
+  const candidates = [];
+  if (srcPath) {
+    const dir = path.dirname(srcPath);
+    const parts = testName.split("::");
+    const mods = parts.slice(0, -1);
+    for (let len = mods.length; len >= 1; len--) {
+      const prefix = mods.slice(0, len);
+      candidates.push(path.join(dir, ...prefix.slice(0, -1), `${prefix[prefix.length - 1]}.rs`));
+      candidates.push(path.join(dir, ...prefix, "mod.rs"));
+      candidates.push(path.join(dir, ...prefix, "tests.rs"));
+    }
+    candidates.push(srcPath);
+  }
+  return [...new Set(candidates)];
+}
+
+function testGatedOnUnwind(srcPath, testName) {
+  const parts = testName.split("::");
+  const leaf = parts[parts.length - 1];
+  const mods = parts.slice(0, -1);
+  const itemRes = [
+    new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:unsafe\\s+)?(?:async\\s+)?fn\\s+${leaf}\\b`),
+    ...mods.map((m) => new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${m}\\b`)),
+  ];
+  for (const file of candidateSourceFilesForTest(srcPath, testName)) {
+    if (!fs.existsSync(file)) continue;
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (!itemRes.some((re) => re.test(lines[i]))) continue;
+      // Inspect attribute lines immediately preceding this fn/mod item.
+      const attrs = [];
+      for (let j = i - 1; j >= Math.max(0, i - 12); j--) {
+        const t = lines[j].trim();
+        if (t.startsWith("#[") || t.startsWith("///") || t === "") {
+          attrs.push(t);
+        } else {
+          break;
+        }
+      }
+      const attrText = attrs.join("\n");
+      if (/not\(panic\s*=\s*"abort"\)|panic\s*=\s*"unwind"/.test(attrText)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function testUsesUnwind(srcPath, testName) {
+  const leaf = testName.includes("::") ? testName.slice(testName.lastIndexOf("::") + 2) : testName;
+  for (const file of candidateSourceFilesForTest(srcPath, testName)) {
+    if (!fs.existsSync(file)) continue;
+    const src = fs.readFileSync(file, "utf8");
+    const body = extractRustFnBody(src, leaf);
+    if (body) {
+      if (/\b(?:catch_unwind|resume_unwind)\b/.test(body)) return true;
+      for (const callMatch of body.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/g)) {
+        const callee = callMatch[1];
+        if (callee === leaf) continue;
+        const calleeBody = extractRustFnBody(src, callee);
+        if (calleeBody && /\b(?:catch_unwind|resume_unwind)\b/.test(calleeBody)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function stripNativePanicHook(text) {
+  if (!text || !text.includes("panicked at ")) return text;
+  const lines = text.split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (/^thread '[^']+'(?:\s+\(\d+\))? panicked at .+:$/.test(lines[i])) {
+      if (out.length > 0 && out[out.length - 1] === "") {
+        out.pop();
+      }
+      i++;
+      if (i < lines.length) {
+        const isAssertion = /^assertion\b.*failed/.test(lines[i]);
+        i++;
+        if (isAssertion) {
+          while (i < lines.length && /^(?:\s+(?:left|right):|  )/.test(lines[i])) {
+            i++;
+          }
+        }
+      }
+      if (
+        i < lines.length &&
+        /^note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace$/.test(
+          lines[i],
+        )
+      ) {
+        i++;
+      }
+      if (i < lines.length && lines[i] === "stack backtrace:") {
+        i++;
+        while (
+          i < lines.length &&
+          (/^   *\d+:/.test(lines[i]) ||
+            /^\s+at /.test(lines[i]) ||
+            /^note: Some details are omitted, run with `RUST_BACKTRACE=full`/.test(lines[i]))
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  while (out.length > 0 && out[0] === "") out.shift();
+  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  return out.join("\n");
+}
+
+function formatStdoutDiff(refOut, miresOut) {
+  const refLines = refOut ? refOut.split("\n") : [];
+  const miresLines = miresOut ? miresOut.split("\n") : [];
+  const maxLen = Math.max(refLines.length, miresLines.length);
+  const out = [];
+  for (let i = 0; i < maxLen && out.length < 30; i++) {
+    if (refLines[i] === miresLines[i]) continue;
+    if (refLines[i] !== undefined) out.push(`    -ref  [${i + 1}]: ${refLines[i]}`);
+    if (miresLines[i] !== undefined) out.push(`    +mires[${i + 1}]: ${miresLines[i]}`);
+  }
+  return out.join("\n");
+}
+
+function runCargoMiresVsRefTarget({
+  cargoMires,
+  manifestPath,
+  targetDir,
+  profile,
+  refTarget,
+  compareStdout,
+  extraCargoArgs = [],
+  harnessArgs = [],
+  verbose = false,
+}) {
+  const started = Date.now();
+  const triple = refTargetTriple(refTarget);
+  const env = { ...process.env };
+  delete env.CARGO_INCREMENTAL;
+  env.MIRES_WITNESS_CHECK = env.MIRES_WITNESS_CHECK ?? "1";
+  env.OVERRIDE_SEED = env.OVERRIDE_SEED ?? "42";
+
+  // 1. Run Mires (without --diff)
+  const miresArgs = [
+    "mires",
+    "test",
+    "--manifest-path",
+    manifestPath,
+    "--target-dir",
+    targetDir,
+    "--mires-root",
+    MIRES_ROOT,
+  ];
+  if (profile === "release-size" || profile === "release-speed") {
+    miresArgs.push("--profile", profile);
+  }
+  miresArgs.push(...extraCargoArgs);
+  if (harnessArgs.length > 0) {
+    miresArgs.push("--", ...harnessArgs);
+  }
+
+  const miresRes = spawnSync(cargoMires, miresArgs, {
+    cwd: REPO_ROOT,
+    env,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (verbose || miresRes.status !== 0) {
+    if (miresRes.stdout) process.stdout.write(miresRes.stdout);
+    if (miresRes.stderr) process.stderr.write(miresRes.stderr);
+  }
+  const miresParsed = parseMiresMultiBinaryOutput(miresRes.stdout ?? "");
+
+  // 2. Compile & run 32-bit reference target
+  const refEnv = { ...process.env, CARGO_TERM_COLOR: "never", OVERRIDE_SEED: env.OVERRIDE_SEED };
+  delete refEnv.CARGO_INCREMENTAL;
+  delete refEnv.RUSTUP_TOOLCHAIN;
+  delete refEnv.RUSTC_WRAPPER;
+
+  const refBuildArgs = [
+    "test",
+    "--no-run",
+    ...(triple ? ["--target", triple] : []),
+    "--manifest-path",
+    manifestPath,
+    "--target-dir",
+    `${targetDir}-ref-${refTarget}`,
+    "--color=never",
+    "--message-format=json-render-diagnostics",
+  ];
+  if (profile === "release-size" || profile === "release-speed") {
+    refBuildArgs.push("--release");
+  }
+  refBuildArgs.push(...extraCargoArgs);
+
+  const buildRes = spawnSync("cargo", refBuildArgs, {
+    cwd: REPO_ROOT,
+    env: refEnv,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (buildRes.status !== 0) {
+    if (buildRes.stderr) process.stderr.write(buildRes.stderr);
+    return {
+      ok: false,
+      exitCode: buildRes.status ?? 1,
+      durationMs: Date.now() - started,
+      binaries: miresParsed.binaries,
+      passed: 0,
+      failed: 1,
+      ignored: 0,
+      wasiAbortSkipped: 0,
+      diffMatched: false,
+      diffTotal: miresParsed.outcomes.size,
+    };
+  }
+
+  const refBins = [];
+  for (const line of (buildRes.stdout ?? "").split("\n")) {
+    if (!line.trim().startsWith("{")) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg.reason === "compiler-artifact" && msg.profile?.test && msg.executable) {
+        const targetName = msg.target?.name ?? path.basename(msg.executable);
+        refBins.push({
+          binKey: normalizeBinKey(targetName),
+          executable: msg.executable,
+          srcPath: msg.target?.src_path ?? null,
+        });
+      }
+    } catch {
+      // ignore non-JSON lines
+    }
+  }
+
+  const refOutcomes = new Map();
+  const refStdout = new Map();
+  const refShouldPanicIgnored = new Set();
+  const refWasiAborted = new Set();
+  let refAllOk = true;
+  const mismatches = [];
+
+  for (const bin of refBins) {
+    const skippedSoFar = [];
+    let binOk = false;
+    for (let attempt = 0; attempt < 256; attempt++) {
+      const runHarnessArgs = ["--test-threads=1", ...harnessArgs];
+      if (compareStdout) runHarnessArgs.push("--show-output");
+      for (const s of skippedSoFar) {
+        runHarnessArgs.push("--skip", s);
+      }
+      const cmd = refTarget === "wasm32-wasip1" ? process.execPath : bin.executable;
+      const args =
+        refTarget === "wasm32-wasip1"
+          ? [WASI_RUNNER, bin.executable, ...runHarnessArgs]
+          : runHarnessArgs;
+      const runRes = spawnSync(cmd, args, {
+        cwd: REPO_ROOT,
+        env: refEnv,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 180_000,
+      });
+      if (verbose) {
+        if (runRes.stdout) process.stdout.write(runRes.stdout);
+        if (runRes.stderr) process.stderr.write(runRes.stderr);
+      }
+      const parsed = parseRefSingleBinaryOutput(runRes.stdout ?? "");
+      for (const [t, o] of parsed.outcomes) refOutcomes.set(`${bin.binKey}::${t}`, o);
+      for (const [t, s] of parsed.testStdout) refStdout.set(`${bin.binKey}::${t}`, s);
+      for (const t of parsed.shouldPanicIgnored) refShouldPanicIgnored.add(`${bin.binKey}::${t}`);
+
+      if (runRes.status === 0) {
+        binOk = true;
+        break;
+      }
+      const isWasiTrap =
+        refTarget === "wasm32-wasip1" &&
+        parsed.pendingTrappedTest &&
+        /WebAssembly trap: unreachable/.test(runRes.stderr ?? "");
+      if (isWasiTrap && !skippedSoFar.includes(parsed.pendingTrappedTest)) {
+        const trapped = parsed.pendingTrappedTest;
+        if (testUsesUnwind(bin.srcPath, trapped)) {
+          refWasiAborted.add(`${bin.binKey}::${trapped}`);
+          skippedSoFar.push(trapped);
+          continue;
+        }
+      }
+      mismatches.push(
+        `  ${bin.binKey}: reference ${refTarget} exited with ${runRes.status}: ${(runRes.stderr ?? "").slice(0, 400)}`,
+      );
+      break;
+    }
+    if (!binOk) refAllOk = false;
+  }
+
+  const refBinsByKey = new Map();
+  for (const bin of refBins) {
+    refBinsByKey.set(bin.binKey, bin);
+  }
+
+  let passed = 0;
+  let failed = 0;
+  let ignored = 0;
+  let wasiAbortSkipped = 0;
+
+  for (const [key, miresOutcome] of miresParsed.outcomes) {
+    if (miresOutcome === "ok") passed++;
+    else if (miresOutcome === "FAILED") failed++;
+    else if (miresOutcome === "ignored") ignored++;
+
+    if (refTarget === "wasm32-wasip1" && (refShouldPanicIgnored.has(key) || refWasiAborted.has(key))) {
+      if (miresOutcome === "ok") {
+        wasiAbortSkipped++;
+      } else {
+        mismatches.push(`  ${key}: wasi_abort_skip vs mires=${miresOutcome}`);
+      }
+      continue;
+    }
+    const refOutcome = refOutcomes.get(key);
+    if (!refOutcome) {
+      const sep = key.indexOf("::");
+      const binKey = sep !== -1 ? key.slice(0, sep) : "";
+      const testName = sep !== -1 ? key.slice(sep + 2) : key;
+      const binMeta = refBinsByKey.get(binKey);
+      if (
+        refTarget === "wasm32-wasip1" &&
+        miresOutcome === "ok" &&
+        binMeta &&
+        testGatedOnUnwind(binMeta.srcPath, testName)
+      ) {
+        wasiAbortSkipped++;
+        continue;
+      }
+      mismatches.push(`  ${key}: ${refTarget}=MISSING vs mires=${miresOutcome}`);
+    } else if (refOutcome !== miresOutcome) {
+      mismatches.push(`  ${key}: ${refTarget}=${refOutcome} vs mires=${miresOutcome}`);
+    } else if (compareStdout && miresOutcome === "ok") {
+      const rawRo = refStdout.get(key) ?? "";
+      const mo = miresParsed.testStdout.get(key) ?? "";
+      const ro = rawRo === mo ? rawRo : stripNativePanicHook(rawRo);
+      if (ro !== mo) {
+        mismatches.push(`  ${key}: stdout mismatch:\n${formatStdoutDiff(ro, mo)}`);
+      }
+    }
+  }
+
+  for (const [key, refOutcome] of refOutcomes) {
+    if (!miresParsed.outcomes.has(key)) {
+      mismatches.push(`  ${key}: ${refTarget}=${refOutcome} vs mires=MISSING`);
+    }
+  }
+
+  if (mismatches.length > 0) {
+    process.stderr.write(
+      `error: differential check vs ${refTarget} FAILED (${mismatches.length} mismatch(es)):\n${mismatches.slice(0, 40).join("\n")}\n`,
+    );
+  }
+
+  const diffMatched = refAllOk && mismatches.length === 0;
+  const ok = miresRes.status === 0 && failed === 0 && diffMatched;
+  return {
+    ok,
+    exitCode: ok ? 0 : miresRes.status || 1,
+    durationMs: Date.now() - started,
+    binaries: miresParsed.binaries,
+    passed,
+    failed,
+    ignored,
+    wasiAbortSkipped,
+    diffMatched,
+    diffTotal: miresParsed.outcomes.size,
+  };
+}
+
 function runCargoMiresDiff({
   cargoMires,
   manifestPath,
   targetDir,
   profile,
+  compareStdout = false,
+  refTarget = "native",
   extraCargoArgs = [],
   harnessArgs = [],
   verbose = false,
 }) {
+  if (refTarget !== "native" || compareStdout) {
+    return runCargoMiresVsRefTarget({
+      cargoMires,
+      manifestPath,
+      targetDir,
+      profile,
+      refTarget,
+      compareStdout,
+      extraCargoArgs,
+      harnessArgs,
+      verbose,
+    });
+  }
+
   const args = [
     "mires",
     "test",
     "--diff",
+    ...(compareStdout ? ["--compare-stdout"] : []),
     "--manifest-path",
     manifestPath,
     "--target-dir",
@@ -2014,6 +2639,7 @@ function runCargoMiresDiff({
     ok,
     exitCode: res.status ?? 1,
     durationMs,
+    wasiAbortSkipped: 0,
     ...parsed,
   };
 }
@@ -2027,7 +2653,7 @@ function renderScorecard(receipt) {
   lines.push(`# Mires Continuous Differential Oracle Scorecard`);
   lines.push("");
   lines.push(
-    `- **Tier**: \`${receipt.tier}\` | **Witness**: \`${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
+    `- **Tier**: \`${receipt.tier}\` | **Ref Target**: \`${receipt.refTarget}\` | **Compare Stdout**: \`${receipt.compareStdout}\` | **Witness**: \`${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
   );
   lines.push(
     `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity)**" : "**FAIL**"} — **${receipt.totals.passed} passed**, ${receipt.totals.failed} failed, ${receipt.totals.ignored} ignored across ${receipt.runs.length} suite×profile runs (${formatDuration(receipt.totals.durationMs)})`,
@@ -2099,8 +2725,10 @@ function main() {
   const overallStart = Date.now();
 
   const witnessEnv = process.env.MIRES_WITNESS_CHECK ?? "1";
+  const compareStdoutDesc =
+    opts.compareStdout === null ? "suite-default (rustc-ui=on)" : opts.compareStdout ? "on" : "off";
   console.log(
-    `==> Mires Differential Oracle (tier=${opts.tier}, suites=${opts.suites.join(",")}, profiles=${opts.profiles.join(",")}, witness=${witnessEnv})`,
+    `==> Mires Differential Oracle (tier=${opts.tier}, suites=${opts.suites.join(",")}, profiles=${opts.profiles.join(",")}, ref=${opts.refTarget}, compare-stdout=${compareStdoutDesc}, witness=${witnessEnv})`,
   );
 
   // Generate per-profile upstream harnesses lazily inside the loop.
@@ -2109,8 +2737,14 @@ function main() {
       let res;
       let skippedModulesCount = 0;
       let skippedTestsCount = 0;
+      const suiteCompareStdout =
+        opts.compareStdout !== null
+          ? opts.compareStdout
+          : DEFAULT_COMPARE_STDOUT_SUITES.has(suite);
 
-      console.log(`  -> [${profile}] ${suite} ...`);
+      console.log(
+        `  -> [${profile}] ${suite} (ref=${opts.refTarget}, stdout=${suiteCompareStdout ? "on" : "off"}) ...`,
+      );
 
       if (suite === "rustc-ui") {
         res = runCargoMiresDiff({
@@ -2118,6 +2752,8 @@ function main() {
           manifestPath: path.join(__dirname, "rustc-ui", "Cargo.toml"),
           targetDir: path.join(workDir, `target-rustc-ui-${profile}`),
           profile,
+          compareStdout: suiteCompareStdout,
+          refTarget: opts.refTarget,
           extraCargoArgs: ["--tests"],
           verbose: opts.verbose,
         });
@@ -2127,6 +2763,7 @@ function main() {
           sysroot,
           opts.tier,
           profile,
+          opts.refTarget,
         );
         const harnessArgs = [];
         for (const t of coretestsHarness.skipTests) {
@@ -2139,6 +2776,8 @@ function main() {
           manifestPath: coretestsHarness.manifestPath,
           targetDir: path.join(workDir, `target-coretests-${opts.tier}-${profile}`),
           profile,
+          compareStdout: suiteCompareStdout,
+          refTarget: opts.refTarget,
           extraCargoArgs: ["--tests"],
           harnessArgs,
           verbose: opts.verbose,
@@ -2149,6 +2788,7 @@ function main() {
           sysroot,
           opts.tier,
           profile,
+          opts.refTarget,
         );
         const harnessArgs = [];
         for (const t of alloctestsHarness.skipTests) {
@@ -2161,6 +2801,8 @@ function main() {
           manifestPath: alloctestsHarness.manifestPath,
           targetDir: path.join(workDir, `target-alloctests-${opts.tier}-${profile}`),
           profile,
+          compareStdout: suiteCompareStdout,
+          refTarget: opts.refTarget,
           extraCargoArgs: ["--tests"],
           harnessArgs,
           verbose: opts.verbose,
@@ -2183,6 +2825,8 @@ function main() {
           manifestPath: allocInternalHarness.manifestPath,
           targetDir: path.join(workDir, `target-alloc-internal-${opts.tier}-${profile}`),
           profile,
+          compareStdout: suiteCompareStdout,
+          refTarget: opts.refTarget,
           extraCargoArgs: ["--tests"],
           harnessArgs,
           verbose: opts.verbose,
@@ -2205,6 +2849,8 @@ function main() {
           manifestPath: stdTestsHarness.manifestPath,
           targetDir: path.join(workDir, `target-std-tests-${opts.tier}-${profile}`),
           profile,
+          compareStdout: suiteCompareStdout,
+          refTarget: opts.refTarget,
           extraCargoArgs: ["--tests"],
           harnessArgs,
           verbose: opts.verbose,
@@ -2220,18 +2866,22 @@ function main() {
           manifestPath: path.join(__dirname, "crates", "Cargo.toml"),
           targetDir: path.join(workDir, `target-crates-${profile}`),
           profile,
+          compareStdout: suiteCompareStdout,
+          refTarget: opts.refTarget,
           extraCargoArgs,
           verbose: opts.verbose,
         });
       }
 
+      const wasiNote = res.wasiAbortSkipped ? `, wasi-abort-skip=${res.wasiAbortSkipped}` : "";
       console.log(
-        `     ${res.ok ? "PASS" : "FAIL"}: ${res.passed} passed, ${res.failed} failed, ${res.ignored} ignored (diff=${res.diffMatched ? "OK" : "MISMATCH"}, ${formatDuration(res.durationMs)})`,
+        `     ${res.ok ? "PASS" : "FAIL"}: ${res.passed} passed, ${res.failed} failed, ${res.ignored} ignored (diff=${res.diffMatched ? "OK" : "MISMATCH"}${wasiNote}, ${formatDuration(res.durationMs)})`,
       );
 
       runs.push({
         suite,
         profile,
+        compareStdout: suiteCompareStdout,
         skippedModulesCount,
         skippedTestsCount,
         ...res,
@@ -2244,6 +2894,8 @@ function main() {
     schemaVersion: 1,
     timestamp: new Date().toISOString(),
     tier: opts.tier,
+    refTarget: opts.refTarget,
+    compareStdout: compareStdoutDesc,
     witnessCheck: witnessEnv,
     gitSha: getGitSha(),
     rustcVersion: getRustcVersion(),
@@ -2253,6 +2905,7 @@ function main() {
       passed: runs.reduce((acc, r) => acc + r.passed, 0),
       failed: runs.reduce((acc, r) => acc + r.failed, 0),
       ignored: runs.reduce((acc, r) => acc + r.ignored, 0),
+      wasiAbortSkipped: runs.reduce((acc, r) => acc + (r.wasiAbortSkipped ?? 0), 0),
       durationMs: Date.now() - overallStart,
     },
     runs,

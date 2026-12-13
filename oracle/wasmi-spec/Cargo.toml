@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "mires-oracle-wasmi-spec"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "100% #![forbid(unsafe_code)] WebAssembly Core Spec Conformance Suite executed inside pure-Rust wasmi for Mires differential verification"
+
+[dependencies]
+wasm-encoder = "0.264.0"
+wasmi = { version = "1.1.0", default-features = false, features = ["std", "prefer-btree-collections"] }

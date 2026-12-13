@@ -38,6 +38,14 @@ const PROFILE_ALIASES = {
   release: "release-speed",
 };
 const VALID_ENGINES = ["node", "bun", "deno"];
+const VALID_REF_TARGETS = ["native", "wasm32-wasip1", "i686"];
+const WASI_RUNNER = path.join(REPO_ROOT, "scripts", "wasi-runner.mjs");
+
+function refTargetTriple(refTarget) {
+  if (refTarget === "wasm32-wasip1") return "wasm32-wasip1";
+  if (refTarget === "i686") return "i686-unknown-linux-gnu";
+  return null;
+}
 
 function normalizeProfile(raw) {
   return PROFILE_ALIASES[raw] ?? raw;
@@ -48,6 +56,8 @@ function parseArgs(argv) {
   let enginesArg = "node";
   let requireEngines = [];
   let pollutedProto = true;
+  let compareStdout = false;
+  let refTarget = "native";
   let extraSkips = [];
   let skiplistPath = DEFAULT_SKIPLIST_PATH;
   let useSkiplist = true;
@@ -76,6 +86,14 @@ function parseArgs(argv) {
       pollutedProto = true;
     } else if (a === "--no-polluted-proto") {
       pollutedProto = false;
+    } else if (a === "--compare-stdout") {
+      compareStdout = true;
+    } else if (a === "--no-compare-stdout") {
+      compareStdout = false;
+    } else if (a === "--ref-target" && i + 1 < argv.length) {
+      refTarget = argv[++i].trim();
+    } else if (a.startsWith("--ref-target=")) {
+      refTarget = a.slice("--ref-target=".length).trim();
     } else if (a === "--skip" && i + 1 < argv.length) {
       extraSkips.push(...argv[++i].split(",").map((s) => s.trim()).filter(Boolean));
     } else if (a.startsWith("--skip=")) {
@@ -117,6 +135,9 @@ Options:
   --require-engines <csv>    Fail if any listed engine is not installed
   --polluted-proto           Run polluted Object.prototype realm check (default: enabled)
   --no-polluted-proto        Skip polluted Object.prototype realm check
+  --compare-stdout           Capture and diff per-test stdout between reference and JS runs
+  --no-compare-stdout        Disable per-test stdout comparison
+  --ref-target <target>      Reference oracle target: ${VALID_REF_TARGETS.join("|")} (default: native)
   --skip <name[,name...]>    Additional test name(s) to skip (repeatable)
   --skiplist <path>          Path to skiplist JSON (default: oracle/adversarial-safe/skiplist.json)
   --no-skiplist              Ignore skiplist.json (run every test)
@@ -135,6 +156,11 @@ Options:
 
   if (witness !== "0" && witness !== "1") {
     throw new Error(`Invalid --witness '${witness}'; expected '0' or '1'`);
+  }
+  if (!VALID_REF_TARGETS.includes(refTarget)) {
+    throw new Error(
+      `Invalid --ref-target '${refTarget}'; expected one of: ${VALID_REF_TARGETS.join(", ")}`,
+    );
   }
 
   const selectedProfiles = [];
@@ -187,6 +213,8 @@ Options:
     requestedEngines,
     requireEngines,
     pollutedProto,
+    compareStdout,
+    refTarget,
     extraSkips,
     skiplistPath,
     useSkiplist,
@@ -375,54 +403,235 @@ function skipsForTargetProfile(skipEntries, targetName, profile) {
   return matched;
 }
 
-function parseLibtestResults(stdout, targetName) {
-  const outcomes = new Map(); // testName -> "ok" | "FAILED" | "ignored"
-  const re = /^test\s+([^\s]+)\s+\.\.\.\s+(ok|FAILED|ignored)(?:\s|$)/;
-  for (const line of stdout.split(/\r?\n/)) {
-    const m = line.match(re);
-    if (m) {
-      outcomes.set(m[1], m[2]);
-    }
-  }
-  return { targetName, outcomes };
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
 }
 
-function parseNativeCargoTestOutput(stdout, stderr) {
-  const byTarget = new Map(); // targetName -> Map<testName, outcome>
-  const combined = `${stdout}\n${stderr}`;
-  let currentTarget = null;
-  const runHeaderRe = /^\s*Running\s+(?:unittests|tests\/([^\s]+)\.rs|[^\s]+)\s+\(([^)]+)\)/;
-  const runTestsPathRe = /^\s*Running\s+tests\/([^\s]+)\.rs\b/;
-  const runUnittestsRe = /^\s*Running\s+unittests\s+/;
-  const testLineRe = /^test\s+([^\s]+)\s+\.\.\.\s+(ok|FAILED|ignored)(?:\s|$)/;
+function flushCapturedStdout(map, name, buf) {
+  while (buf.length > 0 && buf[buf.length - 1] === "") {
+    buf.pop();
+  }
+  if (buf.length > 0) {
+    map.set(name, buf.join("\n"));
+  }
+  buf.length = 0;
+}
 
-  // Note: Cargo prints `Running tests/foo.rs (...)` on stderr and `test bar ... ok` on stdout!
-  // So parsing per-target cleanly is most reliable if we run each target or parse stdout/stderr per target.
-  // Keeping this helper for single-target native runs!
-  for (const line of combined.split(/\r?\n/)) {
-    const tm = line.match(runTestsPathRe);
-    if (tm) {
-      currentTarget = tm[1];
-      if (!byTarget.has(currentTarget)) byTarget.set(currentTarget, new Map());
+function parseSingleTestLine(trimmed) {
+  if (!trimmed.startsWith("test ")) return null;
+  const rest = trimmed.slice(5);
+  const sep = rest.lastIndexOf(" ... ");
+  if (sep === -1) return null;
+  const lhs = rest.slice(0, sep);
+  const rhs = rest.slice(sep + 5);
+  const isShouldPanic = lhs.endsWith(" - should panic");
+  const name = (isShouldPanic ? lhs.slice(0, -" - should panic".length) : lhs).trim();
+  const validName = name.length > 0 && !/\s/.test(name);
+  let outcome = null;
+  if (rhs === "ok" || (validName && rhs.endsWith("ok"))) outcome = "ok";
+  else if (rhs === "FAILED" || (validName && rhs.endsWith("FAILED"))) outcome = "FAILED";
+  else if (rhs === "ignored" || rhs.startsWith("ignored,") || (validName && rhs.endsWith("ignored"))) {
+    outcome = "ignored";
+  }
+  if (!outcome) return null;
+  return { name, outcome, isShouldPanic };
+}
+
+function parseMiresLibtestResults(stdout, targetName) {
+  const outcomes = new Map();
+  const testStdout = new Map();
+  let inTestBody = false;
+  const pending = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const noCr = stripAnsi(rawLine).replace(/\r$/, "");
+    const trimmed = noCr.trim();
+    if (/^running \d+ tests?$/.test(trimmed)) {
+      inTestBody = true;
+      pending.length = 0;
       continue;
     }
-    if (runUnittestsRe.test(line)) {
-      currentTarget = "__lib__";
+    if (trimmed === "failures:" || trimmed === "successes:") {
+      inTestBody = false;
+      pending.length = 0;
       continue;
     }
-    const hm = line.match(runHeaderRe);
-    if (hm && hm[1]) {
-      currentTarget = hm[1];
-      if (!byTarget.has(currentTarget)) byTarget.set(currentTarget, new Map());
+    if (trimmed.startsWith("test result: ")) {
+      inTestBody = false;
+      pending.length = 0;
       continue;
     }
-    const lm = line.match(testLineRe);
-    if (lm && currentTarget && currentTarget !== "__lib__") {
-      if (!byTarget.has(currentTarget)) byTarget.set(currentTarget, new Map());
-      byTarget.get(currentTarget).set(lm[1], lm[2]);
+    const parsed = parseSingleTestLine(trimmed);
+    if (parsed) {
+      outcomes.set(parsed.name, parsed.outcome);
+      if (inTestBody) {
+        flushCapturedStdout(testStdout, parsed.name, pending);
+      }
+      continue;
+    }
+    if (inTestBody) {
+      pending.push(noCr);
     }
   }
-  return byTarget;
+  return { targetName, outcomes, testStdout };
+}
+
+function parseRefLibtestResults(stdout, targetName) {
+  const outcomes = new Map();
+  const shouldPanicIgnored = new Set();
+  const testStdout = new Map();
+  let state = "running"; // "running" | "outputs" | "summary"
+  let activeName = null;
+  const activeLines = [];
+  let pendingTrappedTest = null;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const noCr = stripAnsi(rawLine).replace(/\r$/, "");
+    const trimmed = noCr.trim();
+    if (/^running \d+ tests?$/.test(trimmed)) {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = "running";
+      continue;
+    }
+    if (trimmed.startsWith("test result: ")) {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = "summary";
+      continue;
+    }
+    if (trimmed === "successes:" || trimmed === "failures:") {
+      if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+      activeName = null;
+      state = state === "running" ? "outputs" : "summary";
+      continue;
+    }
+    if (state === "running") {
+      const parsed = parseSingleTestLine(trimmed);
+      if (parsed) {
+        outcomes.set(parsed.name, parsed.outcome);
+        if (parsed.isShouldPanic && parsed.outcome === "ignored") {
+          shouldPanicIgnored.add(parsed.name);
+        }
+      } else {
+        const trapped = trimmed.match(/^test\s+([^\s]+)(?:\s+-\s+should panic)?\s+\.\.\.\s*/);
+        if (trapped) {
+          pendingTrappedTest = trapped[1];
+        }
+      }
+    } else if (state === "outputs") {
+      const hdr = trimmed.match(/^---- (.+) stdout ----$/);
+      if (hdr) {
+        if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+        activeName = hdr[1].trim();
+        activeLines.length = 0;
+      } else if (activeName) {
+        activeLines.push(noCr);
+      }
+    }
+  }
+  if (activeName) flushCapturedStdout(testStdout, activeName, activeLines);
+  return { targetName, outcomes, shouldPanicIgnored, testStdout, pendingTrappedTest };
+}
+
+function stripNativePanicHook(text) {
+  if (!text || !text.includes("panicked at ")) return text;
+  const lines = text.split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (/^thread '[^']+'(?:\s+\(\d+\))? panicked at .+:$/.test(lines[i])) {
+      if (out.length > 0 && out[out.length - 1] === "") {
+        out.pop();
+      }
+      i++;
+      if (i < lines.length) {
+        const isAssertion = /^assertion\b.*failed/.test(lines[i]);
+        i++;
+        if (isAssertion) {
+          while (i < lines.length && /^(?:\s+(?:left|right):|  )/.test(lines[i])) {
+            i++;
+          }
+        }
+      }
+      if (
+        i < lines.length &&
+        /^note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace$/.test(
+          lines[i],
+        )
+      ) {
+        i++;
+      }
+      if (i < lines.length && lines[i] === "stack backtrace:") {
+        i++;
+        while (
+          i < lines.length &&
+          (/^   *\d+:/.test(lines[i]) ||
+            /^\s+at /.test(lines[i]) ||
+            /^note: Some details are omitted, run with `RUST_BACKTRACE=full`/.test(lines[i]))
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  while (out.length > 0 && out[0] === "") out.shift();
+  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  return out.join("\n");
+}
+
+function formatStdoutDiff(refOut, miresOut) {
+  const refLines = refOut ? refOut.split("\n") : [];
+  const miresLines = miresOut ? miresOut.split("\n") : [];
+  const maxLen = Math.max(refLines.length, miresLines.length);
+  const out = [];
+  for (let i = 0; i < maxLen && out.length < 30; i++) {
+    if (refLines[i] === miresLines[i]) continue;
+    if (refLines[i] !== undefined) out.push(`  -ref  [${i + 1}]: ${refLines[i]}`);
+    if (miresLines[i] !== undefined) out.push(`  +mires[${i + 1}]: ${miresLines[i]}`);
+  }
+  return out.join("\n");
+}
+
+function extractRustFnBody(src, fnName) {
+  const re = new RegExp(`\\bfn\\s+${fnName}\\b[^{]*\\{`);
+  const m = re.exec(src);
+  if (!m) return null;
+  let depth = 0;
+  let started = false;
+  for (let i = m.index + m[0].length - 1; i < src.length; i++) {
+    if (src[i] === "{") {
+      depth++;
+      started = true;
+    } else if (src[i] === "}") {
+      depth--;
+      if (started && depth === 0) {
+        return src.slice(m.index, i + 1);
+      }
+    }
+  }
+  return src.slice(m.index);
+}
+
+function testUsesUnwind(srcPath, testName) {
+  if (!srcPath || !fs.existsSync(srcPath)) return false;
+  const src = fs.readFileSync(srcPath, "utf8");
+  const leaf = testName.includes("::") ? testName.slice(testName.lastIndexOf("::") + 2) : testName;
+  const body = extractRustFnBody(src, leaf);
+  if (!body) return false;
+  if (/\b(?:catch_unwind|resume_unwind)\b/.test(body)) return true;
+  // Also check 1-hop helper functions defined in the same file called by this test.
+  for (const callMatch of body.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/g)) {
+    const callee = callMatch[1];
+    if (callee === leaf) continue;
+    const calleeBody = extractRustFnBody(src, callee);
+    if (calleeBody && /\b(?:catch_unwind|resume_unwind)\b/.test(calleeBody)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function discoverTestTargets(only) {
@@ -441,60 +650,188 @@ function discoverTestTargets(only) {
   return targets;
 }
 
-function runNativeBaseline(channel, targets, release, verbose) {
+function runRefBaseline(channel, targets, release, refTarget, compareStdout, verbose) {
   const started = Date.now();
   const mode = release ? "release" : "dev";
-  const targetDir = path.join(WORK_DIR, "native-target");
+  const triple = refTargetTriple(refTarget);
+  const targetDir = path.join(WORK_DIR, refTarget === "native" ? "native-target" : `ref-${refTarget}-target`);
   const outcomesByTarget = new Map();
+  const stdoutByTarget = new Map();
+  const shouldPanicIgnoredByTarget = new Map();
+  const wasiAbortedByTarget = new Map();
   let totalPassed = 0;
   let totalFailed = 0;
   let totalIgnored = 0;
+  let totalWasiAbortSkipped = 0;
+
+  const env = { ...process.env, CARGO_TERM_COLOR: "never" };
+  delete env.RUSTUP_TOOLCHAIN;
+  delete env.RUSTC_WRAPPER;
 
   for (const target of targets) {
-    const args = [
+    if (refTarget === "native") {
+      const args = [
+        `+${channel}`,
+        "test",
+        "--manifest-path",
+        MANIFEST_PATH,
+        "--target-dir",
+        targetDir,
+        "--color=never",
+        "--test",
+        target,
+      ];
+      if (release) args.push("--release");
+      args.push("--", "--test-threads=1");
+      if (compareStdout) args.push("--show-output");
+
+      const res = spawnSync("cargo", args, { cwd: REPO_ROOT, encoding: "utf8", env });
+      if (verbose) {
+        if (res.stdout) process.stdout.write(res.stdout);
+        if (res.stderr) process.stderr.write(res.stderr);
+      }
+      const parsed = parseRefLibtestResults(res.stdout || "", target);
+      outcomesByTarget.set(target, parsed.outcomes);
+      stdoutByTarget.set(target, parsed.testStdout);
+      shouldPanicIgnoredByTarget.set(target, new Set());
+      wasiAbortedByTarget.set(target, new Set());
+      for (const outcome of parsed.outcomes.values()) {
+        if (outcome === "ok") totalPassed++;
+        else if (outcome === "FAILED") totalFailed++;
+        else if (outcome === "ignored") totalIgnored++;
+      }
+      if (res.status !== 0 || totalFailed > 0) {
+        throw new Error(
+          `Native rustc (${mode}) failed for target '${target}' (exit ${res.status}):\n${res.stdout}\n${res.stderr}`,
+        );
+      }
+      continue;
+    }
+
+    // 32-bit reference target (`wasm32-wasip1` or `i686-unknown-linux-gnu`)
+    const buildArgs = [
       `+${channel}`,
       "test",
+      "--no-run",
+      "--target",
+      triple,
       "--manifest-path",
       MANIFEST_PATH,
       "--target-dir",
       targetDir,
       "--color=never",
+      "--message-format=json-render-diagnostics",
       "--test",
       target,
     ];
-    if (release) args.push("--release");
-    args.push("--", "--test-threads=1");
+    if (release) buildArgs.push("--release");
 
-    const env = { ...process.env, CARGO_TERM_COLOR: "never" };
-    delete env.RUSTUP_TOOLCHAIN;
-    delete env.RUSTC_WRAPPER;
-
-    const res = spawnSync("cargo", args, { cwd: REPO_ROOT, encoding: "utf8", env });
-    if (verbose) {
-      if (res.stdout) process.stdout.write(res.stdout);
-      if (res.stderr) process.stderr.write(res.stderr);
+    const buildRes = spawnSync("cargo", buildArgs, { cwd: REPO_ROOT, encoding: "utf8", env });
+    if (buildRes.status !== 0) {
+      throw new Error(
+        `Reference rustc (${refTarget}/${mode}) build failed for target '${target}' (exit ${buildRes.status}):\n${buildRes.stderr}`,
+      );
     }
-    const parsed = parseLibtestResults(res.stdout || "", target);
-    outcomesByTarget.set(target, parsed.outcomes);
-    for (const outcome of parsed.outcomes.values()) {
+
+    let exePath = null;
+    let srcPath = path.join(SUITE_DIR, "tests", `${target}.rs`);
+    for (const line of (buildRes.stdout || "").split(/\r?\n/)) {
+      if (!line.trim().startsWith("{")) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.reason === "compiler-artifact" && msg.profile?.test && msg.executable) {
+          exePath = msg.executable;
+          if (msg.target?.src_path) srcPath = msg.target.src_path;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!exePath) {
+      throw new Error(`No compiled ${triple} test executable found for target '${target}'`);
+    }
+
+    const outcomes = new Map();
+    const testStdout = new Map();
+    const shouldPanicIgnored = new Set();
+    const wasiAborted = new Set();
+    const skippedSoFar = [];
+    let finalRes = null;
+
+    for (let attempt = 0; attempt < 256; attempt++) {
+      const harnessArgs = ["--test-threads=1"];
+      if (compareStdout) harnessArgs.push("--show-output");
+      for (const s of skippedSoFar) {
+        harnessArgs.push("--skip", s);
+      }
+      const runCmd = refTarget === "wasm32-wasip1" ? process.execPath : exePath;
+      const runArgs =
+        refTarget === "wasm32-wasip1" ? [WASI_RUNNER, exePath, ...harnessArgs] : harnessArgs;
+      const res = spawnSync(runCmd, runArgs, {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env,
+        timeout: 120_000,
+      });
+      finalRes = res;
+      if (verbose) {
+        if (res.stdout) process.stdout.write(res.stdout);
+        if (res.stderr) process.stderr.write(res.stderr);
+      }
+      const parsed = parseRefLibtestResults(res.stdout || "", target);
+      for (const [k, v] of parsed.outcomes) outcomes.set(k, v);
+      for (const [k, v] of parsed.testStdout) testStdout.set(k, v);
+      for (const k of parsed.shouldPanicIgnored) shouldPanicIgnored.add(k);
+
+      if (res.status === 0) break;
+      const isWasiTrap =
+        refTarget === "wasm32-wasip1" &&
+        parsed.pendingTrappedTest &&
+        /WebAssembly trap: unreachable/.test(res.stderr || "");
+      if (isWasiTrap && !skippedSoFar.includes(parsed.pendingTrappedTest)) {
+        const trapped = parsed.pendingTrappedTest;
+        if (testUsesUnwind(srcPath, trapped)) {
+          wasiAborted.add(trapped);
+          outcomes.set(trapped, "wasi-abort");
+          skippedSoFar.push(trapped);
+          continue;
+        }
+      }
+      throw new Error(
+        `Reference ${refTarget} (${mode}) failed for target '${target}' (exit ${res.status}):\n${res.stdout}\n${res.stderr}`,
+      );
+    }
+
+    if (!finalRes || finalRes.status !== 0) {
+      throw new Error(
+        `Reference ${refTarget} (${mode}) did not complete cleanly for target '${target}'`,
+      );
+    }
+
+    outcomesByTarget.set(target, outcomes);
+    stdoutByTarget.set(target, testStdout);
+    shouldPanicIgnoredByTarget.set(target, shouldPanicIgnored);
+    wasiAbortedByTarget.set(target, wasiAborted);
+    for (const [name, outcome] of outcomes.entries()) {
       if (outcome === "ok") totalPassed++;
       else if (outcome === "FAILED") totalFailed++;
+      else if (outcome === "wasi-abort" || shouldPanicIgnored.has(name)) totalWasiAbortSkipped++;
       else if (outcome === "ignored") totalIgnored++;
-    }
-    if (res.status !== 0 || totalFailed > 0) {
-      throw new Error(
-        `Native rustc (${mode}) failed for target '${target}' (exit ${res.status}):\n${res.stdout}\n${res.stderr}`,
-      );
     }
   }
 
   return {
     mode,
+    refTarget,
     durationMs: Date.now() - started,
     passed: totalPassed,
     failed: totalFailed,
     ignored: totalIgnored,
+    wasiAbortSkipped: totalWasiAbortSkipped,
     outcomesByTarget,
+    stdoutByTarget,
+    shouldPanicIgnoredByTarget,
+    wasiAbortedByTarget,
   };
 }
 
@@ -639,6 +976,8 @@ function executeEngineRealm({
   nativeBaseline,
   skipEntries,
   polluted,
+  compareStdout,
+  refTarget,
   verbose,
 }) {
   const started = Date.now();
@@ -649,6 +988,7 @@ function executeEngineRealm({
   let failed = 0;
   let ignored = 0;
   let skipped = 0;
+  let wasiAbortSkipped = 0;
   const failures = [];
   const skippedTests = [];
   const perTarget = {};
@@ -679,13 +1019,18 @@ function executeEngineRealm({
       if (stderr) process.stderr.write(stderr);
     }
 
-    const parsed = parseLibtestResults(stdout, bin.targetName);
+    const parsed = parseMiresLibtestResults(stdout, bin.targetName);
     const nativeMap = nativeBaseline.outcomesByTarget.get(bin.targetName) ?? new Map();
+    const refStdoutMap = nativeBaseline.stdoutByTarget.get(bin.targetName) ?? new Map();
+    const shouldPanicIgnored =
+      nativeBaseline.shouldPanicIgnoredByTarget.get(bin.targetName) ?? new Set();
+    const wasiAborted = nativeBaseline.wasiAbortedByTarget.get(bin.targetName) ?? new Set();
 
     let tPassed = 0;
     let tFailed = 0;
     let tIgnored = 0;
     let tSkipped = 0;
+    let tWasiAbortSkipped = 0;
 
     for (const [testName, nativeOutcome] of nativeMap.entries()) {
       const matchedSkip = targetSkips.find(
@@ -704,6 +1049,10 @@ function executeEngineRealm({
       }
 
       const miresOutcome = parsed.outcomes.get(testName);
+      const isWasiAbortRef =
+        refTarget === "wasm32-wasip1" &&
+        (shouldPanicIgnored.has(testName) || wasiAborted.has(testName));
+
       if (!miresOutcome) {
         tFailed++;
         failed++;
@@ -718,6 +1067,26 @@ function executeEngineRealm({
           stderrSnippet: stderr.slice(0, 800),
           stdoutSnippet: stdout.slice(-800),
         });
+      } else if (isWasiAbortRef) {
+        if (miresOutcome === "ok") {
+          tPassed++;
+          passed++;
+          tWasiAbortSkipped++;
+          wasiAbortSkipped++;
+        } else {
+          tFailed++;
+          failed++;
+          failures.push({
+            target: bin.targetName,
+            test: testName,
+            kind: "mismatch",
+            native: nativeOutcome,
+            mires: miresOutcome,
+            exitCode: res.status,
+            stderrSnippet: stderr.slice(0, 800),
+            stdoutSnippet: extractFailureDetails(stdout, testName),
+          });
+        }
       } else if (miresOutcome !== nativeOutcome) {
         tFailed++;
         failed++;
@@ -732,6 +1101,25 @@ function executeEngineRealm({
           stdoutSnippet: extractFailureDetails(stdout, testName),
         });
       } else if (miresOutcome === "ok") {
+        if (compareStdout) {
+          const rawRefOut = refStdoutMap.get(testName) ?? "";
+          const miresOut = parsed.testStdout.get(testName) ?? "";
+          const refOut = rawRefOut === miresOut ? rawRefOut : stripNativePanicHook(rawRefOut);
+          if (refOut !== miresOut) {
+            tFailed++;
+            failed++;
+            failures.push({
+              target: bin.targetName,
+              test: testName,
+              kind: "stdout-mismatch",
+              native: nativeOutcome,
+              mires: miresOutcome,
+              exitCode: res.status,
+              stdoutSnippet: formatStdoutDiff(refOut, miresOut),
+            });
+            continue;
+          }
+        }
         tPassed++;
         passed++;
       } else if (miresOutcome === "ignored") {
@@ -769,6 +1157,7 @@ function executeEngineRealm({
       failed: tFailed,
       ignored: tIgnored,
       skipped: tSkipped,
+      wasiAbortSkipped: tWasiAbortSkipped,
       exitCode: res.status,
     };
   }
@@ -783,6 +1172,7 @@ function executeEngineRealm({
     failed,
     ignored,
     skipped,
+    wasiAbortSkipped,
     ok: failed === 0,
     perTarget,
     skippedTests,
@@ -805,7 +1195,8 @@ function renderScorecard(receipt) {
   lines.push(`- **Rustc**: \`${receipt.rustcVersion}\``);
   lines.push(`- **\`#![forbid(unsafe_code)]\` Verified**: ${receipt.forbidUnsafeFiles.length}/${receipt.forbidUnsafeFiles.length} files`);
   lines.push(`- **Witness Replay (\`MIRES_WITNESS_CHECK\`)**: \`${receipt.witnessCheck}\``);
-  lines.push(`- **Native Baseline**: ${receipt.native.dev ? `dev=${receipt.native.dev.passed} passed` : ""}${receipt.native.dev && receipt.native.release ? ", " : ""}${receipt.native.release ? `release=${receipt.native.release.passed} passed` : ""}`);
+  lines.push(`- **Reference Target**: \`${receipt.refTarget}\` | **Stdout Parity**: \`${receipt.compareStdout ? "on" : "off"}\``);
+  lines.push(`- **Reference Baseline**: ${receipt.native.dev ? `dev=${receipt.native.dev.passed} passed` : ""}${receipt.native.dev && receipt.native.release ? ", " : ""}${receipt.native.release ? `release=${receipt.native.release.passed} passed` : ""}`);
   lines.push(`- **Overall Status**: **${receipt.ok ? "PASS" : "FAIL"}**`);
   lines.push("");
   lines.push("## Matrix Results");
@@ -895,24 +1286,27 @@ function main() {
     `    Engines:  ${activeEngines.map((e) => `${e.name} (${e.version})`).join(", ")}${skippedEngines.length ? ` [skipped: ${skippedEngines.map((e) => e.name).join(", ")}]` : ""}`,
   );
   console.log(`    Polluted Object.prototype realm check: ${opts.pollutedProto ? "ON" : "OFF"}`);
+  console.log(`    Reference Target: ${opts.refTarget} | Compare Stdout: ${opts.compareStdout ? "ON" : "OFF"}`);
 
-  // 1) Native Rust oracle baseline(s)
+  // 1) Reference Rust oracle baseline(s)
   const needNativeDev = opts.profiles.includes("dev");
   const needNativeRel = opts.profiles.some((p) => p !== "dev");
   const native = { dev: null, release: null };
 
   if (needNativeDev) {
-    console.log("==> Running native rustc baseline (dev)...");
-    native.dev = runNativeBaseline(channel, targets, false, opts.verbose);
+    console.log(`==> Running ${opts.refTarget} reference baseline (dev)...`);
+    native.dev = runRefBaseline(channel, targets, false, opts.refTarget, opts.compareStdout, opts.verbose);
+    const wasiNote = native.dev.wasiAbortSkipped ? `, ${native.dev.wasiAbortSkipped} wasi-abort skipped` : "";
     console.log(
-      `    Native dev: ${native.dev.passed} passed, ${native.dev.failed} failed (${(native.dev.durationMs / 1000).toFixed(2)}s)`,
+      `    Ref ${opts.refTarget} dev: ${native.dev.passed} passed, ${native.dev.failed} failed${wasiNote} (${(native.dev.durationMs / 1000).toFixed(2)}s)`,
     );
   }
   if (needNativeRel) {
-    console.log("==> Running native rustc baseline (release)...");
-    native.release = runNativeBaseline(channel, targets, true, opts.verbose);
+    console.log(`==> Running ${opts.refTarget} reference baseline (release)...`);
+    native.release = runRefBaseline(channel, targets, true, opts.refTarget, opts.compareStdout, opts.verbose);
+    const wasiNote = native.release.wasiAbortSkipped ? `, ${native.release.wasiAbortSkipped} wasi-abort skipped` : "";
     console.log(
-      `    Native release: ${native.release.passed} passed, ${native.release.failed} failed (${(native.release.durationMs / 1000).toFixed(2)}s)`,
+      `    Ref ${opts.refTarget} release: ${native.release.passed} passed, ${native.release.failed} failed${wasiNote} (${(native.release.durationMs / 1000).toFixed(2)}s)`,
     );
   }
 
@@ -941,6 +1335,8 @@ function main() {
         nativeBaseline,
         skipEntries,
         polluted: false,
+        compareStdout: opts.compareStdout,
+        refTarget: opts.refTarget,
         verbose: opts.verbose,
       });
       runs.push(cleanRun);
@@ -956,6 +1352,8 @@ function main() {
           nativeBaseline,
           skipEntries,
           polluted: true,
+          compareStdout: opts.compareStdout,
+          refTarget: opts.refTarget,
           verbose: opts.verbose,
         });
         runs.push(pollutedRun);
@@ -975,6 +1373,8 @@ function main() {
     gitSha,
     rustcVersion,
     witnessCheck: opts.witness,
+    refTarget: opts.refTarget,
+    compareStdout: opts.compareStdout,
     forbidUnsafeFiles,
     targets,
     profiles: opts.profiles,

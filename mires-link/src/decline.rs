@@ -263,16 +263,90 @@ impl OpClass {
     }
 }
 
+/// Source location in `mires-link` where a lowering decline originated.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DeclineSite {
+    pub file: &'static str,
+    pub line: u32,
+}
+
+impl DeclineSite {
+    #[track_caller]
+    pub const fn caller() -> Self {
+        let loc = std::panic::Location::caller();
+        Self {
+            file: loc.file(),
+            line: loc.line(),
+        }
+    }
+
+    pub fn normalized_file(&self) -> String {
+        normalize_site_file(self.file)
+    }
+}
+
+impl fmt::Display for DeclineSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.normalized_file(), self.line)
+    }
+}
+
+fn normalize_site_file(file: &str) -> String {
+    let posix = file.replace('\\', "/");
+    let stripped = if let Some((_, tail)) = posix.rsplit_once("mires-link/src/") {
+        tail
+    } else if let Some((_, tail)) = posix.rsplit_once("/src/") {
+        tail
+    } else if let Some(tail) = posix.strip_prefix("src/") {
+        tail
+    } else {
+        posix.as_str()
+    };
+    stripped.trim_start_matches("./").to_owned()
+}
+
 /// Lowering decline reasons.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum LowerDecline {
-    Other { op: OpClass, detail: String },
+    Other {
+        op: OpClass,
+        detail: String,
+    },
+    AtSite {
+        op: OpClass,
+        site: DeclineSite,
+        detail: String,
+    },
 }
 
 impl LowerDecline {
+    #[track_caller]
+    pub fn other(op: OpClass, detail: impl Into<String>) -> Self {
+        Self::AtSite {
+            op,
+            site: DeclineSite::caller(),
+            detail: detail.into(),
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Other { op, .. } => op.lower_code(),
+            Self::Other { op, .. } | Self::AtSite { op, .. } => op.lower_code(),
+        }
+    }
+
+    pub fn site_id(&self) -> String {
+        match self {
+            Self::Other { op, .. } => op.lower_code().to_owned(),
+            Self::AtSite { op, site, .. } => format!("{}@{site}", op.lower_code()),
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn site(&self) -> Option<DeclineSite> {
+        match self {
+            Self::Other { .. } => None,
+            Self::AtSite { site, .. } => Some(*site),
         }
     }
 
@@ -289,10 +363,33 @@ impl LowerDecline {
     }
 }
 
+impl fmt::Debug for LowerDecline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Other { op, detail } => f
+                .debug_struct("Other")
+                .field("op", op)
+                .field("detail", detail)
+                .finish(),
+            Self::AtSite { op, detail, .. } => {
+                let site_id = self.site_id();
+                f.debug_struct("Other")
+                    .field("op", op)
+                    .field("detail", detail)
+                    .finish()?;
+                write!(f, " [{site_id}]")
+            }
+        }
+    }
+}
+
 impl fmt::Display for LowerDecline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Other { op, detail } => write!(f, "{}: {detail}", op.as_str()),
+            Self::AtSite { op, detail, .. } => {
+                write!(f, "{}: {detail} [{}]", op.as_str(), self.site_id())
+            }
         }
     }
 }
@@ -302,6 +399,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[track_caller]
+    fn wrapped_decline(op: OpClass, detail: &str) -> Decline {
+        Decline::Lower(LowerDecline::other(op, detail))
+    }
 
     #[test]
     fn codes_are_unique() {
@@ -324,5 +426,75 @@ mod tests {
             );
         }
         assert!(catalog.len() >= 64, "catalog has {} entries", catalog.len());
+    }
+
+    #[test]
+    fn track_caller_captures_exact_caller_file_and_line() {
+        let direct_line = line!() + 1;
+        let direct = LowerDecline::other(OpClass::Cast, "bad cast");
+        let direct_site = direct.site().expect("AtSite captures caller");
+        assert_eq!(direct_site.normalized_file(), "decline.rs");
+        assert_eq!(direct_site.line, direct_line);
+        let expected_direct_id = format!("lower.jir-cast@decline.rs:{direct_line}");
+        assert_eq!(direct.code(), "lower.jir-cast");
+        assert_eq!(direct.site_id(), expected_direct_id);
+        assert_eq!(
+            direct.to_string(),
+            format!("cast: bad cast [{expected_direct_id}]")
+        );
+        assert!(format!("{direct:?}").ends_with(&format!("[{expected_direct_id}]")));
+
+        let wrapped_line = line!() + 1;
+        let wrapped = wrapped_decline(OpClass::Intrinsic, "missing intrinsic");
+        let Decline::Lower(inner) = &wrapped else {
+            panic!("expected Decline::Lower");
+        };
+        let wrapped_site = inner.site().expect("wrapper preserves caller");
+        assert_eq!(wrapped_site.normalized_file(), "decline.rs");
+        assert_eq!(wrapped_site.line, wrapped_line);
+        let expected_wrapped_id = format!("lower.jir-intrinsic@decline.rs:{wrapped_line}");
+        assert_eq!(inner.site_id(), expected_wrapped_id);
+        assert_eq!(
+            wrapped.to_string(),
+            format!("intrinsic: missing intrinsic [{expected_wrapped_id}]")
+        );
+        assert!(format!("{wrapped:?}").contains(&format!("[{expected_wrapped_id}]")));
+    }
+
+    #[test]
+    fn normalize_site_file_produces_deterministic_posix_paths() {
+        assert_eq!(
+            normalize_site_file("mires-link/src/lower/js/ptr/cast.rs"),
+            "lower/js/ptr/cast.rs"
+        );
+        assert_eq!(
+            normalize_site_file(r"mires-link\src\lower\js\ptr\cast.rs"),
+            "lower/js/ptr/cast.rs"
+        );
+        assert_eq!(
+            normalize_site_file("/Users/dev/mires/mires-link/src/lower/js/intrinsics/mem.rs"),
+            "lower/js/intrinsics/mem.rs"
+        );
+        assert_eq!(
+            normalize_site_file(r"C:\repo\mires\mires-link\src\lower\ssa\mod.rs"),
+            "lower/ssa/mod.rs"
+        );
+        assert_eq!(normalize_site_file("src/decline.rs"), "decline.rs");
+        assert_eq!(normalize_site_file(r"src\decline.rs"), "decline.rs");
+        assert_eq!(
+            normalize_site_file("./src/lower/structure.rs"),
+            "lower/structure.rs"
+        );
+    }
+
+    #[test]
+    fn unlocated_other_uses_code_as_site_id() {
+        let decline = LowerDecline::Other {
+            op: OpClass::Place,
+            detail: "unsupported place".to_owned(),
+        };
+        assert_eq!(decline.site(), None);
+        assert_eq!(decline.site_id(), "lower.jir-place");
+        assert_eq!(decline.to_string(), "place: unsupported place");
     }
 }
