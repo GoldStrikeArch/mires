@@ -597,11 +597,26 @@ mod tests {
         // Combined post-SROA body exercising zero-offset, slot-deref, sfp, dead write, and unbox.
         let mut body = vec![
             jsast::lets(vec![
+                ("b".to_owned(), None),
+                ("q".to_owned(), None),
                 ("slot".to_owned(), None),
                 ("s".to_owned(), None),
                 ("dead".to_owned(), None),
                 ("cell".to_owned(), Some(jsast::array(Vec::new()))),
             ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("b"),
+                jsast::array(vec![
+                    jsast::num(1.0),
+                    jsast::num(2.0),
+                    jsast::num(3.0),
+                    jsast::num(4.0),
+                ]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("q"),
+                ptr::slot(jsast::id("b"), jsast::num(0.0)),
+            ),
             jsast::assign_stmt(
                 AssignTarget::ident("slot"),
                 ptr::slot(
@@ -611,7 +626,7 @@ mod tests {
             ),
             jsast::assign_stmt(
                 AssignTarget::ident("s"),
-                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("p"), jsast::num(4.0)]),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("q"), jsast::num(4.0)]),
             ),
             jsast::assign_stmt(AssignTarget::ident("dead"), jsast::num(99.0)),
             jsast::assign_stmt(

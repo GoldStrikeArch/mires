@@ -58,13 +58,26 @@ impl<'a> JsCx<'a> {
                         return Ok(tag);
                     }
                 }
-                return Ok(value::discriminant_literal(table, peeled, 0, discr_repr));
+                return Ok(value::discriminant_literal_for(
+                    table,
+                    peeled,
+                    0,
+                    Some(discr_ty),
+                    discr_repr,
+                ));
             }
             if as_tag {
                 return Ok(value::tag_expr(repr, value));
             }
-            return value::discriminant_number(table, self.interns, peeled, value, discr_repr)
-                .ok_or_else(|| decline(OpClass::Rvalue, "discriminant of a non-enum"));
+            return value::discriminant_number_for(
+                table,
+                self.interns,
+                peeled,
+                value,
+                Some(discr_ty),
+                discr_repr,
+            )
+            .ok_or_else(|| decline(OpClass::Rvalue, "discriminant of a non-enum"));
         }
         let variants = table.variants(peeled);
         // A layout with one possible variant (`Variants::Single`) has no tag in the value; the
@@ -100,8 +113,12 @@ impl<'a> JsCx<'a> {
                     return Ok(tag);
                 }
             }
-            return Ok(value::discriminant_literal(
-                table, peeled, index, discr_repr,
+            return Ok(value::discriminant_literal_for(
+                table,
+                peeled,
+                index,
+                Some(discr_ty),
+                discr_repr,
             ));
         }
         if variants.is_empty() {
@@ -110,8 +127,15 @@ impl<'a> JsCx<'a> {
         if as_tag {
             return Ok(value::tag_expr(repr, value));
         }
-        value::discriminant_number(table, self.interns, peeled, value, discr_repr)
-            .ok_or_else(|| decline(OpClass::Rvalue, "discriminant of a non-enum"))
+        value::discriminant_number_for(
+            table,
+            self.interns,
+            peeled,
+            value,
+            Some(discr_ty),
+            discr_repr,
+        )
+        .ok_or_else(|| decline(OpClass::Rvalue, "discriminant of a non-enum"))
     }
 
     /// Whether a type is uninhabited (`!` or an enum with no variants), shallowly.

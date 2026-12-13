@@ -152,7 +152,7 @@ pub(crate) fn outline_large_switch_arms(
                     removed_from_parent: &mut removed_from_parent,
                 };
 
-                visit_blocks_for_switches(body, None, false, &mut ctx);
+                visit_blocks_for_switches(body, None, false, false, &mut ctx);
 
                 if !removed_from_parent.is_empty() {
                     strip_removed_locals_from_decls(body, &removed_from_parent);
@@ -187,6 +187,7 @@ fn visit_blocks_for_switches(
     stmts: &mut [Stmt],
     enclosing_label: Option<&str>,
     in_loop: bool,
+    in_try: bool,
     ctx: &mut OutlineCtx<'_>,
 ) {
     for i in 0..stmts.len() {
@@ -201,6 +202,7 @@ fn visit_blocks_for_switches(
                 enclosing_label,
                 trailing_throw_var.as_deref(),
                 in_loop,
+                in_try,
                 ctx,
             );
             continue;
@@ -209,26 +211,26 @@ fn visit_blocks_for_switches(
             Stmt::Labeled(lbl, inner) => {
                 let lbl_name = lbl.clone();
                 if let Stmt::Block(inner_stmts) = inner.as_mut() {
-                    visit_blocks_for_switches(inner_stmts, Some(&lbl_name), in_loop, ctx);
+                    visit_blocks_for_switches(inner_stmts, Some(&lbl_name), in_loop, in_try, ctx);
                 } else if let Stmt::Switch(_, cases) = inner.as_mut() {
-                    outline_switch_cases(cases, Some(&lbl_name), None, in_loop, ctx);
+                    outline_switch_cases(cases, Some(&lbl_name), None, in_loop, in_try, ctx);
                 } else if let Stmt::While(_, b) | Stmt::LoopForever(b) = inner.as_mut() {
-                    visit_blocks_for_switches(b, None, true, ctx);
+                    visit_blocks_for_switches(b, None, true, in_try, ctx);
                 }
             }
-            Stmt::Block(inner) => visit_blocks_for_switches(inner, None, in_loop, ctx),
+            Stmt::Block(inner) => visit_blocks_for_switches(inner, None, in_loop, in_try, ctx),
             Stmt::If(_, tb, eb) => {
-                visit_blocks_for_switches(tb, None, in_loop, ctx);
+                visit_blocks_for_switches(tb, None, in_loop, in_try, ctx);
                 if let Some(e) = eb {
-                    visit_blocks_for_switches(e, None, in_loop, ctx);
+                    visit_blocks_for_switches(e, None, in_loop, in_try, ctx);
                 }
             }
             Stmt::While(_, b) | Stmt::LoopForever(b) => {
-                visit_blocks_for_switches(b, None, true, ctx);
+                visit_blocks_for_switches(b, None, true, in_try, ctx);
             }
             Stmt::TryCatch { body, handler, .. } => {
-                visit_blocks_for_switches(body, None, in_loop, ctx);
-                visit_blocks_for_switches(handler, None, in_loop, ctx);
+                visit_blocks_for_switches(body, None, in_loop, true, ctx);
+                visit_blocks_for_switches(handler, None, in_loop, in_try, ctx);
             }
             _ => {}
         }
@@ -488,11 +490,60 @@ fn rewrite_arm_exits(
     }
 }
 
+fn collect_closure_captured_idents(stmts: &[Stmt]) -> HashSet<String> {
+    struct CaptureCollector {
+        in_nested: bool,
+        out: HashSet<String>,
+    }
+    impl jsast::Visit for CaptureCollector {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::FunctionDecl { .. } = stmt {
+                let prev = self.in_nested;
+                self.in_nested = true;
+                jsast::walk_stmt(self, stmt);
+                self.in_nested = prev;
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Arrow(..) = expr {
+                let prev = self.in_nested;
+                self.in_nested = true;
+                jsast::walk_expr(self, expr);
+                self.in_nested = prev;
+                return;
+            }
+            if self.in_nested {
+                if let Expr::Ident(name) = expr {
+                    self.out.insert(name.clone());
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.in_nested {
+                if let AssignTarget::Ident(name) = target {
+                    self.out.insert(name.clone());
+                }
+            }
+            jsast::walk_assign_target(self, target);
+        }
+    }
+    let mut collector = CaptureCollector {
+        in_nested: false,
+        out: HashSet::new(),
+    };
+    collector.visit_stmts(stmts);
+    collector.out
+}
+
 fn outline_switch_cases(
     cases: &mut [jsast::SwitchCase],
     enclosing_label: Option<&str>,
     trailing_throw_var: Option<&str>,
     in_loop: bool,
+    in_try: bool,
     ctx: &mut OutlineCtx<'_>,
 ) {
     let total_cases = cases.len();
@@ -562,6 +613,19 @@ fn outline_switch_cases(
                 exclusive_locals.insert(name.clone());
             }
         }
+        // Inside a loop, a parent `uninit_local` can only move into helper-local `exclusive_locals`
+        // if it is NOT live-in at arm entry (every path writes it before reading) and NOT captured
+        // by a closure/nested function; otherwise moving it resets loop-carried state each call.
+        if in_loop && !exclusive_locals.is_empty() {
+            let cand_set: HashSet<String> = exclusive_locals.iter().cloned().collect();
+            let tracked = VarIndex::from_set(&cand_set);
+            let mut live_in_arm = LiveBitSet::new(tracked.len());
+            walk_stmts_live_backward(case.body(), &mut live_in_arm, &tracked, false);
+            let captured = collect_closure_captured_idents(case.body());
+            exclusive_locals.retain(|name| {
+                !tracked.contains_in_slice(live_in_arm.words(), name) && !captured.contains(name)
+            });
+        }
         let heavy = if in_loop {
             exclusive_locals.len() >= MIN_LOOP_ARM_EXCLUSIVE_LOCALS
                 || (total_cases >= MIN_CASES_FOR_TRY_OUTLINE
@@ -605,6 +669,12 @@ fn outline_switch_cases(
             })
             .cloned()
             .collect();
+
+        // Inside `try { ... }`, a throw inside the outlined helper skips the parent's write-back
+        // assignment (`rv = $ol(...)`), so the `catch` handler would observe stale parent locals.
+        if in_try && !non_excl_writes.is_empty() {
+            continue;
+        }
 
         // Allow writing the trailing unwind throw variable `k` inside Mode A arms: `k` becomes a
         // helper-local variable thrown directly on `break;`.
@@ -3714,5 +3784,100 @@ mod tests {
             "large pure constant table run must not be outlined (got {} helpers)",
             hoisted.len()
         );
+    }
+
+    #[test]
+    fn try_wrapped_switch_and_loop_carried_uninit_local_are_not_unsoundly_outlined() {
+        // 1. Switch inside `try { ... } catch (err) { return ret; }` where case 1 mutates parent
+        //    local `ret`: outlining would lose `ret` write-backs if a later statement throws!
+        let mut decls: Vec<(String, Option<Expr>)> =
+            (0..90).map(|i| (format!("v{i}"), None)).collect();
+        decls.push(("ret".to_owned(), Some(jsast::num(0.0))));
+        let mut try_cases = vec![jsast::SwitchCase::single(
+            jsast::num(1.0),
+            mk_try_arm(14, 30),
+        )];
+        for c in 2..7 {
+            try_cases.push(jsast::SwitchCase::single(
+                jsast::num(c as f64),
+                vec![
+                    jsast::assign_stmt(AssignTarget::ident("ret"), jsast::num(c as f64)),
+                    Stmt::Break(None),
+                ],
+            ));
+        }
+        let mut try_wrapped = Stmt::FunctionDecl {
+            name: "try_dispatch".to_owned(),
+            params: vec!["tag".to_owned(), "x".to_owned()],
+            body: vec![
+                jsast::lets(decls.clone()),
+                Stmt::TryCatch {
+                    body: vec![Stmt::Switch(jsast::id("tag"), try_cases)],
+                    binding: "err".to_owned(),
+                    handler: vec![Stmt::Return(Some(jsast::id("ret")))],
+                },
+                Stmt::Return(Some(jsast::id("ret"))),
+            ],
+        };
+        let mut hoisted_try = BTreeMap::new();
+        outline_large_switch_arms(&mut try_wrapped, "try_dispatch", &mut hoisted_try);
+        assert!(
+            hoisted_try.is_empty(),
+            "switch arm mutating parent locals inside try must not be outlined (got {} helpers)",
+            hoisted_try.len()
+        );
+
+        // 2. Loop-nested switch where `v30` is an `uninit_local` read before write across iterations
+        //    (`if (x) { v30 = 42; } else { ret = v30; }`): `v30` is live-in and must NOT be
+        //    moved into helper-local `exclusive_locals`!
+        let mut arm_stmts = vec![Stmt::If(
+            jsast::id("x"),
+            vec![jsast::assign_stmt(
+                AssignTarget::ident("v30"),
+                jsast::num(42.0),
+            )],
+            Some(vec![jsast::assign_stmt(
+                AssignTarget::ident("ret"),
+                jsast::id("v30"),
+            )]),
+        )];
+        arm_stmts.extend(mk_try_arm(14, 31));
+        let mut loop_cases = vec![jsast::SwitchCase::single(jsast::num(1.0), arm_stmts)];
+        for c in 2..7 {
+            loop_cases.push(jsast::SwitchCase::single(
+                jsast::num(c as f64),
+                vec![
+                    jsast::assign_stmt(AssignTarget::ident("ret"), jsast::num(c as f64)),
+                    Stmt::Break(None),
+                ],
+            ));
+        }
+        let mut loop_fn = Stmt::FunctionDecl {
+            name: "loop_carried".to_owned(),
+            params: vec!["tag".to_owned(), "x".to_owned(), "cond".to_owned()],
+            body: vec![
+                jsast::lets(decls),
+                Stmt::While(
+                    jsast::id("cond"),
+                    vec![Stmt::Switch(jsast::id("tag"), loop_cases)],
+                ),
+                Stmt::Return(Some(jsast::id("ret"))),
+            ],
+        };
+        let mut hoisted_loop = BTreeMap::new();
+        outline_large_switch_arms(&mut loop_fn, "loop_carried", &mut hoisted_loop);
+        let parent_js = jsast::stmt_to_string(&loop_fn);
+        assert!(
+            parent_js.contains("v30"),
+            "loop-carried uninit local v30 must stay in parent scope:\n{parent_js}"
+        );
+        for helper_expr in hoisted_loop.values() {
+            let hjs = jsast::expr_to_string(helper_expr);
+            assert!(
+                !hjs.contains("let v30") && !hjs.contains(", v30"),
+                "loop-carried uninit local v30 must never be localized in helper:\n{hjs}"
+            );
+        }
+        verify_outlined(&loop_fn, &hoisted_loop);
     }
 }

@@ -110,6 +110,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   if (
     typeof p === "object" && p !== null &&
     p.$b !== undefined && p.$pr === undefined && p.$f === undefined &&
+    p.$bo === undefined && p.$ps === undefined &&
     typeof p.$o === "number"
   ) {
     let buf = p.$b;
@@ -136,7 +137,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           else buf = held;
         }
       }
-      if (ok) {
+      if (ok && (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined)) {
         const align = _has_dangling && Array.isArray(buf) && buf.length === 0 ? globalThis.__rt._dangling_of.get(buf) : undefined;
         if (align !== undefined) {
           const res = (align + byteOff) >>> 0;
@@ -174,7 +175,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       }
     }
   }
-  let buf, off, fieldKey, inBytes, step, flatMul = 1, fDeref = false, fKey, fOff;
+  let buf, off, fieldKey, inBytes, step, flatMul = 1, fDeref = false, fKey, fOff, parentSize = p.$ps;
   if (globalThis.__rt._bv !== null) {
     const u = globalThis.__rt._bv.addr_unwrap(p, size);
     if (typeof u === "number") return mask !== undefined ? (u & mask) : (u >>> 0);
@@ -186,6 +187,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
     fDeref = !!u.f;
     fKey = u.fk;
     fOff = u.fOff;
+    if (u.ps !== undefined && (parentSize === undefined || u.ps > parentSize)) parentSize = u.ps;
     step = u.es !== undefined
       ? u.es
       : u.evEs !== undefined
@@ -194,11 +196,12 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   } else {
     globalThis.__rt._named(p, "addr");
     buf = p.$b;
-    off = typeof p.$o === "number" ? p.$o : 0;
-    const key = typeof p.$o === "number" ? undefined : p.$o;
+    const hasBo = p.$bo !== undefined;
+    off = hasBo ? p.$bo : (typeof p.$o === "number" ? p.$o : 0);
+    const key = hasBo || typeof p.$o !== "number" ? p.$o : undefined;
     fieldKey = key;
-    inBytes = p.$s !== undefined;
-    fDeref = p.$f !== undefined && p.$s === undefined && p.$w === undefined;
+    inBytes = hasBo || p.$s !== undefined;
+    fDeref = !hasBo && p.$f !== undefined && p.$s === undefined && p.$w === undefined;
     fKey = p.$o;
     let es = p.$s !== undefined ? p.$s : p.$es;
     let w = p.$w;
@@ -287,10 +290,33 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       }
       if (globalThis.__rt._field_view_of !== null) {
         const fvo = globalThis.__rt._field_view_of.get(buf);
-        if (fvo !== undefined && off === 0 && !inBytes) {
-          buf = fvo.obj;
-          fieldKey = fvo.key;
-          continue;
+        if (fvo !== undefined) {
+          if (fvo.ps !== undefined && (parentSize === undefined || fvo.ps > parentSize)) {
+            parentSize = fvo.ps;
+          }
+          if (fvo.bo !== undefined) {
+            off = (inBytes ? off : off * (es !== undefined ? es : size)) + fvo.bo;
+            inBytes = true;
+            buf = fvo.obj;
+            fieldKey = fvo.key;
+            fDeref = false;
+            continue;
+          }
+          if (fvo.f) {
+            fDeref = true;
+            fKey = fvo.key;
+            fOff = inBytes ? off : off * (es !== undefined ? es : size);
+            off = 0;
+            inBytes = true;
+            buf = fvo.obj;
+            fieldKey = fvo.key;
+            continue;
+          }
+          if (inBytes || off === 0) {
+            buf = fvo.obj;
+            fieldKey = fvo.key;
+            continue;
+          }
         }
       }
       if (globalThis.__rt._pod_view_of !== null) {
@@ -368,14 +394,30 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   if (fieldKey === undefined && _has_boxed && typeof key === "object" && key !== null && globalThis.__rt._boxed.has(key)) {
     const held = key[0];
     if (held !== null && typeof held === "object") key = held;
-  } else if (fieldKey !== undefined && typeof key === "object" && key !== null && globalThis.__rt._boxes !== null) {
-    const slot = globalThis.__rt._boxes.get(key);
-    if (slot !== undefined && slot.$b[slot.$o] === key && !(_has_boxed && globalThis.__rt._boxed.has(slot.$b))) {
-      const block = globalThis.__rt._blk_get(slot.$b);
-      return globalThis.__rt._addr_resolve(slot, block !== undefined ? block.es : size, mask);
-    }
   }
   const byteOff = inBytes ? off : off * step;
+  if (typeof key === "object" && key !== null && globalThis.__rt._boxes !== null) {
+    const slot = globalThis.__rt._boxes.get(key);
+    if (
+      slot !== undefined &&
+      slot.$b !== key &&
+      slot.$b[slot.$o] === key &&
+      !(_has_boxed && globalThis.__rt._boxed.has(slot.$b))
+    ) {
+      const block = globalThis.__rt._blk_get(slot.$b);
+      const parentStep = block !== undefined
+        ? block.es
+        : (slot.$es !== undefined ? slot.$es : (parentSize !== undefined ? parentSize : size));
+      const parentRes = globalThis.__rt._addr_resolve(slot, parentStep, mask);
+      if (parentRes !== null) {
+        const total = (parentRes + byteOff) >>> 0;
+        return mask !== undefined ? (total & mask) : total;
+      }
+      const r = globalThis.__rt._addr_res;
+      r.o += byteOff;
+      return null;
+    }
+  }
   const align = _has_dangling && key.length === 0 ? globalThis.__rt._dangling_of.get(key) : undefined;
   if (align !== undefined) {
     const res = (align + byteOff) >>> 0;
@@ -385,7 +427,10 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   const r = globalThis.__rt._addr_res;
   r.k = key;
   r.o = byteOff;
-  r.e = step * flatMul;
+  let mintEs = step * flatMul;
+  if (parentSize !== undefined && parentSize > mintEs) mintEs = parentSize;
+  if (fieldKey !== undefined && byteOff + step > mintEs) mintEs = byteOff + step;
+  r.e = mintEs;
   return null;
 };
 
@@ -396,6 +441,7 @@ globalThis.__rt.ptr_align_mask = (p, size, mask) => {
   if (
     typeof p === "object" && p !== null &&
     p.$pr === undefined && p.$f === undefined &&
+    p.$bo === undefined && p.$ps === undefined &&
     p.$s === undefined && p.$es === undefined && p.$w === undefined
   ) {
     const buf = p.$b, off = p.$o;
@@ -403,6 +449,7 @@ globalThis.__rt.ptr_align_mask = (p, size, mask) => {
       typeof off === "number" &&
       typeof buf === "object" && buf !== null &&
       (!_has_views || buf[globalThis.__rt._view_sym] === undefined) &&
+      (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined) &&
       (!Array.isArray(buf) ||
         (!(_has_dangling && buf.length === 0) &&
           !(_has_boxed && buf.length === 1 && globalThis.__rt._boxed.has(buf))))
@@ -421,6 +468,7 @@ globalThis.__rt.addr = (p, size) => {
   if (
     typeof p === "object" && p !== null &&
     p.$pr === undefined && p.$f === undefined &&
+    p.$bo === undefined && p.$ps === undefined &&
     p.$s === undefined && p.$es === undefined && p.$w === undefined
   ) {
     const buf = p.$b, off = p.$o;
@@ -446,7 +494,7 @@ globalThis.__rt.addr = (p, size) => {
             k = undefined;
           }
         }
-        if (k !== undefined) {
+        if (k !== undefined && (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(k) === undefined)) {
           key = k;
           byteOff = off * size;
           mintEs = size;
@@ -484,6 +532,7 @@ globalThis.__rt.addr_diff = (a, b, es) => {
     a.$b === b.$b && a.$s === b.$s && a.$es === b.$es &&
     a.$w === undefined && b.$w === undefined &&
     a.$f === undefined && b.$f === undefined &&
+    a.$bo === undefined && b.$bo === undefined &&
     a.$pr === undefined && b.$pr === undefined &&
     a.$pv === undefined && b.$pv === undefined
   ) {
@@ -627,10 +676,7 @@ globalThis.__rt.resolve_addr = (() => {
         const u = entry.unreg;
         entry.unreg = undefined;
         if (u >= 0) globalThis.__rt._addrFree[u].push(entry.base);
-        else {
-          const sp = -u;
-          for (let off = 0; off < sp; off += 4096) globalThis.__rt._addrFree[12].push(entry.base + off);
-        }
+        else _addr_free_large(entry.base, -u);
       }
       return addr;
     }
@@ -670,6 +716,84 @@ globalThis.__rt.resolve_addr = (() => {
 })();
 
 globalThis.__rt._addrFree = Array.from({ length: 13 }, () => []);
+let _addr_large_free = null;
+function _addr_free_large(base, span) {
+  if (span <= 0) return;
+  if (base + span === globalThis.__rt._addrNext) {
+    globalThis.__rt._addrNext = base;
+    if (_addr_large_free !== null) {
+      while (_addr_large_free.length > 0) {
+        const last = _addr_large_free[_addr_large_free.length - 1];
+        if (last[0] + last[1] === globalThis.__rt._addrNext) {
+          globalThis.__rt._addrNext = last[0];
+          _addr_large_free.pop();
+        } else {
+          break;
+        }
+      }
+    }
+    return;
+  }
+  if (_addr_large_free === null) {
+    _addr_large_free = [[base, span]];
+    return;
+  }
+  let lo = 0;
+  let hi = _addr_large_free.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (_addr_large_free[mid][0] < base) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0) {
+    const prev = _addr_large_free[lo - 1];
+    if (prev[0] + prev[1] === base) {
+      prev[1] += span;
+      if (lo < _addr_large_free.length && prev[0] + prev[1] === _addr_large_free[lo][0]) {
+        prev[1] += _addr_large_free[lo][1];
+        _addr_large_free.splice(lo, 1);
+      }
+      if (prev[0] + prev[1] === globalThis.__rt._addrNext) {
+        globalThis.__rt._addrNext = prev[0];
+        _addr_large_free.pop();
+      }
+      return;
+    }
+  }
+  if (lo < _addr_large_free.length && base + span === _addr_large_free[lo][0]) {
+    _addr_large_free[lo][0] = base;
+    _addr_large_free[lo][1] += span;
+    return;
+  }
+  _addr_large_free.splice(lo, 0, [base, span]);
+}
+function _addr_alloc_large(span) {
+  if (_addr_large_free === null || _addr_large_free.length === 0) return undefined;
+  let bestIdx = -1;
+  let bestSpan = 0;
+  for (let i = 0; i < _addr_large_free.length; i++) {
+    const cur = _addr_large_free[i];
+    if (cur[1] === span) {
+      const base = cur[0];
+      _addr_large_free.splice(i, 1);
+      return base;
+    }
+    if (cur[1] > span && (bestIdx === -1 || cur[1] < bestSpan)) {
+      bestIdx = i;
+      bestSpan = cur[1];
+    }
+  }
+  if (bestIdx === -1) return undefined;
+  const hit = _addr_large_free[bestIdx];
+  const base = hit[0];
+  hit[0] += span;
+  hit[1] -= span;
+  if (hit[1] === 4096) {
+    _addr_large_free.splice(bestIdx, 1);
+    globalThis.__rt._addrFree[12].push(hit[0]);
+  }
+  return base;
+}
 globalThis.__rt._addrHeap = new WeakMap();
 let _has_minted_addrs = false;
 globalThis.__rt._addrGone = typeof FinalizationRegistry === "function"
@@ -696,9 +820,7 @@ globalThis.__rt._addrGone = typeof FinalizationRegistry === "function"
           globalThis.__rt._live_addrs.large.delete(held.base);
         }
       }
-      for (let off = 0; off < held.span; off += 4096) {
-        globalThis.__rt._addrFree[12].push(held.base + off);
-      }
+      _addr_free_large(held.base, held.span);
     }
   })
   : undefined;
@@ -722,25 +844,27 @@ globalThis.__rt._addr_mint = (key, es) => {
   let base;
   if (bytes > 4096) {
     span = Math.ceil(bytes / 4096) * 4096;
-    base = globalThis.__rt._addrNext;
-    while (base % 4096 !== 0) {
-      let j = 4;
-      while (j + 1 < 12 && base % (1 << (j + 1)) === 0) j++;
-      free[j].push(base);
-      base += 1 << j;
-    }
-    const zst = globalThis.__rt._zst_addr;
-    if (base <= zst && base + span > zst) {
-      while (base < zst) {
-        free[12].push(base);
-        base += 4096;
+    base = _addr_alloc_large(span);
+    if (base === undefined) {
+      base = globalThis.__rt._addrNext;
+      while (base % 4096 !== 0) {
+        let j = 4;
+        while (j + 1 < 12 && base % (1 << (j + 1)) === 0) j++;
+        free[j].push(base);
+        base += 1 << j;
       }
-      base = zst + 4096;
+      const zst = globalThis.__rt._zst_addr;
+      if (base <= zst && base + span > zst) {
+        const gap = zst - base;
+        if (gap === 4096) free[12].push(base);
+        else if (gap > 4096) _addr_free_large(base, gap);
+        base = zst + 4096;
+      }
+      if (base + span > 4294967296) {
+        throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
+      }
+      globalThis.__rt._addrNext = base + span;
     }
-    if (base + span > 4294967296) {
-      throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
-    }
-    globalThis.__rt._addrNext = base + span;
   } else {
     while (k < 12 && (1 << k) < bytes) k++;
     span = 1 << k;
@@ -762,9 +886,10 @@ globalThis.__rt._addr_mint = (key, es) => {
     }
   }
   globalThis.__rt._addrs.set(key, base);
+  _has_minted_addrs = true;
+  globalThis.__rt._addr_on_grow = globalThis.__rt._addr_release;
   let registered = false;
   if (block !== undefined) {
-    _has_minted_addrs = true;
     globalThis.__rt._addrHeap.set(key, span > 4096 ? -span : k);
   } else if (globalThis.__rt._addrGone !== undefined) {
     // When `resolve_addr` is inactive, defer FinalizationRegistry registration
@@ -817,10 +942,7 @@ globalThis.__rt._addr_mint = (key, es) => {
               const u = e.unreg;
               e.unreg = undefined;
               if (u >= 0) free[u].push(b);
-              else {
-                const sp = -u;
-                for (let off = 0; off < sp; off += 4096) free[12].push(b + off);
-              }
+              else _addr_free_large(b, -u);
             }
           }
         }
@@ -838,6 +960,8 @@ globalThis.__rt._addr_mint = (key, es) => {
   return base;
 };
 
+globalThis.__rt._addr_on_grow = null;
+
 // _addr_release(buf, bytes): gives a heap block's granule back. `dealloc` calls
 // it without `bytes`; `realloc` calls it with the new size, and it acts only if
 // the block grew past its granule/span: the block then takes a base at its new
@@ -847,10 +971,25 @@ globalThis.__rt._addr_mint = (key, es) => {
 globalThis.__rt._addr_release = (buf, bytes) => {
   if (!_has_minted_addrs) return;
   const meta = globalThis.__rt._addrHeap.get(buf);
-  if (meta === undefined) return;
+  if (meta === undefined) {
+    if (bytes !== undefined) {
+      const base = globalThis.__rt._addrs.get(buf);
+      if (base !== undefined) {
+        if (globalThis.__rt._live_addrs !== null) {
+          const entry = globalThis.__rt._live_addrs.byBase.get(base);
+          if (entry !== undefined && entry.block === undefined) {
+            globalThis.__rt._live_addrs.byBase.delete(base);
+            if (entry.span > 4096) globalThis.__rt._live_addrs.large.delete(base);
+          }
+        }
+        globalThis.__rt._addrs.delete(buf);
+      }
+    }
+    return;
+  }
   const span = meta < 0 ? -meta : (1 << meta);
   const base = globalThis.__rt._addrs.get(buf);
-  if (bytes !== undefined && bytes <= span) {
+  if (bytes !== undefined && bytes >= 0 && bytes <= span) {
     if (globalThis.__rt._live_addrs !== null && base !== undefined) {
       const entry = globalThis.__rt._live_addrs.byBase.get(base);
       if (entry !== undefined) entry.end = base + (bytes > 0 ? bytes : 1);
@@ -865,9 +1004,7 @@ globalThis.__rt._addr_release = (buf, bytes) => {
   if (meta >= 0) {
     globalThis.__rt._addrFree[meta].push(base);
   } else {
-    for (let off = 0; off < span; off += 4096) {
-      globalThis.__rt._addrFree[12].push(base + off);
-    }
+    _addr_free_large(base, span);
   }
   if (bytes !== undefined) globalThis.__rt._addrs.delete(buf);
 };

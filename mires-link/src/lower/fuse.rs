@@ -1866,9 +1866,8 @@ impl<'a> Planner<'a> {
         if let OpKind::Intrinsic { name, args, .. } = &op.kind {
             let name_str = self.interns.str(*name).unwrap_or("");
             if name_str == "copy_nonoverlapping" && args.len() == 3 {
-                if args[1] == value
-                    && args[0] != value
-                    && args[2] != value
+                if ((args[1] == value && args[0] != value && args[2] != value)
+                    || (args[0] == value && args[1] != value && args[2] != value))
                     && self.is_copy_dst_byte_slice_view_chain(value)
                 {
                     return false;
@@ -3082,19 +3081,33 @@ fn is_reserved_global(name: &str) -> bool {
             | "Array"
             | "ArrayBuffer"
             | "BigInt"
+            | "BigInt64Array"
+            | "BigUint64Array"
             | "Boolean"
             | "CompressionStream"
             | "DataView"
             | "DecompressionStream"
             | "Error"
+            | "Float32Array"
+            | "Float64Array"
             | "Infinity"
+            | "Int16Array"
+            | "Int32Array"
+            | "Int8Array"
+            | "Map"
             | "Math"
             | "NaN"
             | "Number"
             | "Object"
+            | "Set"
             | "String"
             | "Symbol"
+            | "Uint16Array"
+            | "Uint32Array"
             | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "WeakMap"
+            | "WeakSet"
             | "arguments"
             | "bb"
             | "console"

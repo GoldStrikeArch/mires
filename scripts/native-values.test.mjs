@@ -1063,7 +1063,7 @@ test("Phase 1B monomorphic TypedArray helpers, packed zeroed arrays, 32-elem cop
     assert.equal(withCap.len, 0);
     assert.throws(
       () => rt[`nv_with_cap_${suffix}`](maxElems + 1, maxElems),
-      (e) => rt.is_abort(e) && /capacity overflow/.test(e.message),
+      (e) => rt.is_panic(e) && !rt.is_abort(e) && /capacity overflow/.test(e.message),
     );
 
     const emptyZ = rt[`nv_zeroed_${suffix}`](0, maxElems);
@@ -1077,7 +1077,7 @@ test("Phase 1B monomorphic TypedArray helpers, packed zeroed arrays, 32-elem cop
     assert.deepEqual(Array.from(zeroed.buf), [0, 0, 0, 0, 0]);
     assert.throws(
       () => rt[`nv_zeroed_${suffix}`](maxElems + 1, maxElems),
-      (e) => rt.is_abort(e) && /capacity overflow/.test(e.message),
+      (e) => rt.is_panic(e) && !rt.is_abort(e) && /capacity overflow/.test(e.message),
     );
 
     // Grow from empty -> minCap -> 2 * minCap
@@ -1091,7 +1091,7 @@ test("Phase 1B monomorphic TypedArray helpers, packed zeroed arrays, 32-elem cop
     for (let i = 0; i < minCap; i++) assert.equal(vg.buf[i], i + 1);
     assert.throws(
       () => rt[`nv_grow_${suffix}`](vg, minCap, vg.buf.length),
-      (e) => rt.is_abort(e) && /capacity overflow/.test(e.message),
+      (e) => rt.is_panic(e) && !rt.is_abort(e) && /capacity overflow/.test(e.message),
     );
 
     // Reserve amortized + exact + no-op when already large enough
@@ -1108,7 +1108,7 @@ test("Phase 1B monomorphic TypedArray helpers, packed zeroed arrays, 32-elem cop
     assert.equal(vr.buf[0], 7);
     assert.throws(
       () => rt[`nv_reserve_${suffix}`](vr, maxElems, 1, minCap, false, maxElems),
-      (e) => rt.is_abort(e) && /capacity overflow/.test(e.message),
+      (e) => rt.is_panic(e) && !rt.is_abort(e) && /capacity overflow/.test(e.message),
     );
   }
 
@@ -2946,4 +2946,139 @@ test("Wave 1A: MIRES-021 large alloc_zeroed (160 MiB) succeeds cleanly across re
   const pShrunk = rt.realloc(p129, M, 1, 64);
   assert.equal(pShrunk.$b.length, 64);
   rt.dealloc(pShrunk, 64, 1);
+});
+
+test("NativeVec/NativeString capacity overflow panics under unwind mode, aborts in no_std, and try_reserve catches OOM", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const makeRt = () => {
+    const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+    vm.runInContext(shimSource, ctx);
+    return ctx.__rt;
+  };
+  // Unwind mode (full shim has `_unwind_panic = true`): catchable via `js_catch_unwind`.
+  const rtLocal = makeRt();
+  for (const fn of [
+    () => rtLocal.nv_with_cap_arr(0xffffffff, 4, 0x1fffffff),
+    () => rtLocal.nv_reserve_arr({ buf: [], len: 0 }, 0, 0xffffffff, 4, false, 0x1fffffff),
+    () => rtLocal.nstr_with_cap(0xffffffff),
+    () => rtLocal.nstr_reserve({ s: "a", cap: 1 }, 0xffffffff),
+    () => rtLocal.nstr_repeat("a", 0xffffffff),
+    () => rtLocal.nstr_repeat("a", 0x3fffffff), // triggers V8 Invalid string length RangeError -> catchable panic
+  ]) {
+    const res = rtLocal.js_catch_unwind(fn, 0);
+    assert.equal(res.ok, false);
+    assert.equal(rtLocal.is_panic(res.error), true);
+    assert.equal(rtLocal.is_abort(res.error), false);
+    assert.match(res.error.message, /capacity overflow/);
+  }
+
+  // Abort / `#![no_std]` mode (`_unwind_panic = null`): throws uncatchable abort.
+  const rtAbort = makeRt();
+  rtAbort._unwind_panic = null;
+  for (const fn of [
+    () => rtAbort.nv_with_cap_u8(0xffffffff, 0x7fffffff),
+    () => rtAbort.nstr_with_cap(0xffffffff),
+    () => rtAbort.nstr_repeat("a", 0xffffffff),
+  ]) {
+    assert.throws(fn, (e) => rtAbort.is_abort(e) && /capacity overflow/.test(e.message));
+  }
+
+  // `nv_try_reserve_ta` and `nv_try_reserve_arr` catch OOM/invalid-length `RangeError` and return `false`.
+  // `0x100000000000` (17.6T elements) exceeds V8/JSC/SM max TypedArray length immediately without allocating.
+  const vTa = { buf: rtLocal._nv_et(7), len: 0 };
+  assert.equal(rtLocal.nv_try_reserve_ta(vTa, 0, 0x100000000000, 4, true, 7, 0x100000000000), false);
+  const vArr = { buf: rtLocal._nv_ea(4), len: 0 };
+  // Array length >= 2^32 triggers RangeError in `new Array(next)` when `maxElems` allows it.
+  assert.equal(rtLocal.nv_try_reserve_arr(vArr, 0, 0x100000000, 4, true, 0x100000000), false);
+});
+
+test("compare_bytes same-buffer Int8Array unsigned order, slice_sort_str _boxes on NativeVec, and host async unwind/abort safety", async () => {
+  // 7a. `compare_bytes` same-buffer `Int8Array` compares unsigned bytes (`0x80` = -128 > `0x7f` = 127).
+  const i8 = new Int8Array([-128, 127, -1, 0]);
+  assert.ok(rt.compare_bytes({ $b: i8, $o: 0 }, { $b: i8, $o: 1 }, 1) > 0);
+  assert.ok(rt.compare_bytes({ $b: i8, $o: 1 }, { $b: i8, $o: 0 }, 1) < 0);
+  assert.ok(rt.compare_bytes({ $b: i8, $o: 2 }, { $b: i8, $o: 3 }, 1) > 0);
+  assert.equal(rt.compare_bytes({ $b: i8, $o: 0 }, { $b: i8, $o: 0 }, 4), 0);
+
+  // 7b. `slice_sort_str` updates `_boxes` on non-block `NativeVec<String>` across len=2, <=16, and >16.
+  for (const n of [2, 6, 20]) {
+    const items = Array.from({ length: n }, (_, i) => ({
+      s: String(n - i).padStart(2, "0"),
+      cap: 2,
+    }));
+    for (let i = 0; i < n; i++) {
+      rt._boxes.set(items[i], { $b: items, $o: i, $es: 12 });
+    }
+    rt.slice_sort_str(items, 0, n, true);
+    for (let i = 0; i < n; i++) {
+      assert.equal(items[i].s, String(i + 1).padStart(2, "0"));
+      const slot = rt._boxes.get(items[i]);
+      assert.equal(slot.$b, items);
+      assert.equal(slot.$o, i);
+      assert.equal(slot.$es, 12);
+    }
+  }
+
+  // 7c. `host_spawn` saves/restores unwind depth in `try/finally` and skips `drop` on `is_abort`.
+  const ukey = Symbol.for("mires.unwind-state.v1");
+  const prevUst = globalThis[ukey];
+  try {
+    globalThis[ukey] = { d: 3 };
+    let spawnDrops = 0;
+    assert.throws(
+      () =>
+        rt.host_spawn(
+          { tag: "fut" },
+          () => {
+            globalThis[ukey].d = 9;
+            throw new Error("panic-like");
+          },
+          () => {
+            spawnDrops++;
+          },
+        ),
+      /panic-like/,
+    );
+    assert.equal(spawnDrops, 1);
+    assert.equal(globalThis[ukey].d, 3);
+
+    let abortDrops = 0;
+    assert.throws(
+      () =>
+        rt.host_spawn(
+          { tag: "fut" },
+          () => {
+            rt.js_abort("fatal in spawn");
+          },
+          () => {
+            abortDrops++;
+          },
+        ),
+      (e) => rt.is_abort(e),
+    );
+    assert.equal(abortDrops, 0, "host_spawn must not run Drop on compiler abort");
+    assert.equal(globalThis[ukey].d, 3);
+
+    // 7d. `host_future_promise` skips `drop` on `is_abort` and restores lazily created unwind state.
+    delete globalThis[ukey];
+    let promiseAbortDrops = 0;
+    await assert.rejects(
+      rt.host_future_promise(
+        { tag: "pfut" },
+        () => {
+          globalThis[ukey] = { d: 5 };
+          rt.js_abort("fatal in promise");
+        },
+        () => {
+          promiseAbortDrops++;
+        },
+      ),
+      (e) => rt.is_abort(e),
+    );
+    assert.equal(promiseAbortDrops, 0, "host_future_promise must not run Drop on compiler abort");
+    assert.equal(globalThis[ukey].d, 0, "lazily created unwind state must be restored to 0");
+  } finally {
+    if (prevUst === undefined) delete globalThis[ukey];
+    else globalThis[ukey] = prevUst;
+  }
 });

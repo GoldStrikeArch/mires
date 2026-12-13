@@ -171,6 +171,38 @@ fn exact_bigint_lit(expr: &Expr) -> Option<i128> {
     }
 }
 
+/// Returns `true` iff `expr` is proven to evaluate to a JS `Number` (never `BigInt`, `String`,
+/// `Object`, or `undefined`), so unary/binary bitwise ops on it cannot evaluate to `BigInt`.
+fn is_proven_number_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_) | Expr::Unary(UnOp::Pos, _) | Expr::Binary(BinOp::UShr, _, _) => true,
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => is_proven_number_expr(inner),
+        Expr::Binary(
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem,
+            l,
+            r,
+        ) => is_proven_number_expr(l) || is_proven_number_expr(r),
+        Expr::Binary(BinOp::Add, l, r) => is_proven_number_expr(l) && is_proven_number_expr(r),
+        Expr::Cond(_, t, e) => is_proven_number_expr(t) && is_proven_number_expr(e),
+        Expr::Call(callee, args) => {
+            math_member(callee).is_some()
+                || number_bigint_as_n(expr).is_some()
+                || matches!(callee.as_ref(), Expr::Ident(name) if name == "Number")
+                || (matches!(args.as_slice(), [ArgOrElem::Value(_)])
+                    && matches!(callee.as_ref(), Expr::Member(_, m) if m == "charCodeAt"))
+        }
+        _ => false,
+    }
+}
+
 pub(in super::super) fn is_already_i32_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Num(n) => {
@@ -189,12 +221,12 @@ pub(in super::super) fn is_already_i32_expr(expr: &Expr) -> bool {
             }
             _ => false,
         },
-        Expr::Unary(UnOp::BitNot, _) => true,
+        Expr::Unary(UnOp::BitNot, inner) => is_proven_number_expr(inner),
         Expr::Binary(
             BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
-            _,
-            _,
-        ) => true,
+            l,
+            r,
+        ) => is_proven_number_expr(l) || is_proven_number_expr(r),
         Expr::Binary(BinOp::UShr, _, r) => exact_u32(r).is_some_and(|k| (k & 31) >= 1),
         Expr::Cond(_, t, e) => is_already_i32_expr(t) && is_already_i32_expr(e),
         Expr::Call(callee, args) => {
@@ -256,12 +288,13 @@ pub(super) fn is_guaranteed_int_expr(expr: &Expr) -> bool {
                 && *n >= -2147483648.0
                 && *n <= 4294967295.0
         }
-        Expr::Unary(UnOp::BitNot, _) => true,
+        Expr::Unary(UnOp::BitNot, inner) => is_proven_number_expr(inner),
         Expr::Binary(
-            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr,
-            _,
-            _,
-        ) => true,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            l,
+            r,
+        ) => is_proven_number_expr(l) || is_proven_number_expr(r),
+        Expr::Binary(BinOp::UShr, _, _) => true,
         Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
             (is_already_i32_expr(l) || matches!(l.as_ref(), Expr::Binary(BinOp::UShr, _, _)))
                 && (is_already_i32_expr(r) || matches!(r.as_ref(), Expr::Binary(BinOp::UShr, _, _)))
@@ -279,18 +312,19 @@ pub(super) fn is_guaranteed_int_expr(expr: &Expr) -> bool {
 }
 
 /// Returns `true` iff `expr` inside `arr[0 + expr]` / `arr[expr + 0]` (or `(0 + expr) >>> 0` /
-/// `(0 + expr) | 0`) is a numeric index expression (rejecting string/bool/object/arbitrary-call
-/// expressions where `0 + expr` would coerce differently).
+/// `(0 + expr) | 0`) is proven to be a non-`-0.0` JS `Number` expression (rejecting arbitrary
+/// `Ident`/`Member`/string/BigInt/bool/object expressions where `0 + expr` coerces differently).
 fn is_numeric_index_subexpr(expr: &Expr) -> bool {
     if is_guaranteed_int_expr(expr) {
         return true;
     }
     match expr {
-        Expr::Ident(_) | Expr::Member(_, _) => true,
+        Expr::Num(n) => n.is_finite() && !(*n == 0.0 && n.is_sign_negative()),
         Expr::Unary(UnOp::Neg, inner) => is_numeric_index_subexpr(inner),
         Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => {
             is_numeric_index_subexpr(l) && is_numeric_index_subexpr(r)
         }
+        Expr::Cond(_, t, e) => is_numeric_index_subexpr(t) && is_numeric_index_subexpr(e),
         Expr::Call(callee, args) => {
             math_member(callee).is_some()
                 || (matches!(args.as_slice(), [ArgOrElem::Value(_)])
@@ -595,7 +629,10 @@ fn fold_call(callee: &mut Expr, args: &mut [ArgOrElem]) -> Option<Expr> {
     if m == "slice" {
         if let [ArgOrElem::Value(arg0), ArgOrElem::Value(arg1)] = args {
             if let Expr::Ident(recv_id) = recv.as_ref() {
-                if is_pure_index_expr(arg0) && is_full_tail_slice_end(arg1, recv_id, arg0) {
+                if is_pure_index_expr(arg0)
+                    && is_proven_u32_int(arg0)
+                    && is_full_tail_slice_end(arg1, recv_id, arg0)
+                {
                     let arg0_owned = std::mem::replace(arg0, Expr::Undefined);
                     return Some(jsast::method_call(
                         Expr::Ident(recv_id.clone()),
@@ -1634,7 +1671,18 @@ fn simplify_typed_array_store_ushr(
     if exact_i32(zero) != Some(0) {
         return false;
     }
-    if is_already_i32_expr(inner) || matches!(inner.as_ref(), Expr::Ident(_)) {
+    if is_already_i32_expr(inner)
+        || matches!(
+            inner.as_ref(),
+            Expr::Ident(_)
+                | Expr::Unary(UnOp::BitNot, _)
+                | Expr::Binary(
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+                    _,
+                    _
+                )
+        )
+    {
         **rhs = (**inner).clone();
     } else {
         let mut coerced = Expr::Binary(BinOp::BitOr, inner.clone(), Box::new(Expr::Num(0.0)));
@@ -2033,10 +2081,12 @@ mod tests {
         );
         assert!(!fold_expr(&mut impure_idx));
 
-        // 2. `0 + x >>> 0`, `x - 0 >>> 0`, `0 + x | 0`, `x - 0 | 0`.
+        // 2. `0 + (x | 0) >>> 0`, `(x | 0) - 0 >>> 0`, `0 + (x >>> 0) | 0`.
+        let x_i32 = jsast::binary(BinOp::BitOr, jsast::id("x"), Expr::Num(0.0));
+        let x_u32 = jsast::binary(BinOp::UShr, jsast::id("x"), Expr::Num(0.0));
         let mut add0_ushr = jsast::binary(
             BinOp::UShr,
-            jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+            jsast::binary(BinOp::Add, Expr::Num(0.0), x_i32.clone()),
             Expr::Num(0.0),
         );
         assert!(fold_expr(&mut add0_ushr));
@@ -2044,7 +2094,7 @@ mod tests {
 
         let mut sub0_ushr = jsast::binary(
             BinOp::UShr,
-            jsast::binary(BinOp::Sub, jsast::id("x"), Expr::Num(0.0)),
+            jsast::binary(BinOp::Sub, x_i32, Expr::Num(0.0)),
             Expr::Num(0.0),
         );
         assert!(fold_expr(&mut sub0_ushr));
@@ -2052,7 +2102,7 @@ mod tests {
 
         let mut add0_or = jsast::binary(
             BinOp::BitOr,
-            jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+            jsast::binary(BinOp::Add, Expr::Num(0.0), x_u32),
             Expr::Num(0.0),
         );
         assert!(fold_expr(&mut add0_or));
@@ -2067,8 +2117,58 @@ mod tests {
         assert!(fold_expr(&mut str_cc));
         assert_eq!(str_cc, Expr::Num(43.0));
 
-        // 4. `d.slice(k, k + (d.length - k >>> 0) >>> 0)` -> `d.slice(k)`.
+        // 4. `d.slice(k >>> 0, (k >>> 0) + (d.length - (k >>> 0) >>> 0) >>> 0)` -> `d.slice(k >>> 0)`.
+        let k_u32 = jsast::binary(BinOp::UShr, jsast::id("k"), Expr::Num(0.0));
         let tail_end = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(
+                BinOp::Add,
+                k_u32.clone(),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(jsast::id("d"), "length"),
+                        k_u32.clone(),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ),
+            Expr::Num(0.0),
+        );
+        let mut tail_slice = jsast::method_call(jsast::id("d"), "slice", vec![k_u32, tail_end]);
+        assert!(fold_expr(&mut tail_slice));
+        assert_eq!(jsast::expr_to_string(&tail_slice), "d.slice(k >>> 0)");
+    }
+
+    #[test]
+    fn does_not_fold_unproven_numeric_or_bigint_bitwise() {
+        // Unknown `Ident` / `Member` may be string, NaN, undefined, or BigInt -> must NOT fold.
+        let mut unk_add_ushr = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+            Expr::Num(0.0),
+        );
+        assert!(!fold_expr(&mut unk_add_ushr));
+
+        let mut unk_mem_or = jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::Add,
+                Expr::Num(0.0),
+                jsast::member(jsast::id("p"), "$o"),
+            ),
+            Expr::Num(0.0),
+        );
+        assert!(!fold_expr(&mut unk_mem_or));
+
+        let mut unk_idx = jsast::index(
+            jsast::id("arr"),
+            jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("x")),
+        );
+        assert!(!fold_expr(&mut unk_idx));
+
+        let unk_tail_end = jsast::binary(
             BinOp::UShr,
             jsast::binary(
                 BinOp::Add,
@@ -2085,10 +2185,48 @@ mod tests {
             ),
             Expr::Num(0.0),
         );
-        let mut tail_slice =
-            jsast::method_call(jsast::id("d"), "slice", vec![jsast::id("k"), tail_end]);
-        assert!(fold_expr(&mut tail_slice));
-        assert_eq!(jsast::expr_to_string(&tail_slice), "d.slice(k)");
+        let mut unk_tail_slice =
+            jsast::method_call(jsast::id("d"), "slice", vec![jsast::id("k"), unk_tail_end]);
+        assert!(!fold_expr(&mut unk_tail_slice));
+
+        // Unproven bitwise ops could operate on BigInt -> NOT proven i32/int.
+        for expr in [
+            Expr::Unary(UnOp::BitNot, Box::new(jsast::id("a"))),
+            jsast::binary(BinOp::BitAnd, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::BitOr, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::BitXor, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::Shl, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::Shr, jsast::id("a"), jsast::id("b")),
+        ] {
+            assert!(
+                !is_already_i32_expr(&expr),
+                "unproven bitwise must not be i32: {}",
+                jsast::expr_to_string(&expr)
+            );
+            assert!(
+                !is_guaranteed_int_expr(&expr),
+                "unproven bitwise must not be guaranteed int: {}",
+                jsast::expr_to_string(&expr)
+            );
+        }
+
+        // Proven numeric bitwise ops stay classified as i32/int.
+        for expr in [
+            Expr::Unary(
+                UnOp::BitNot,
+                Box::new(jsast::binary(BinOp::UShr, jsast::id("a"), Expr::Num(0.0))),
+            ),
+            jsast::binary(BinOp::BitAnd, jsast::id("a"), Expr::Num(255.0)),
+            jsast::binary(BinOp::BitOr, jsast::id("a"), Expr::Num(0.0)),
+            jsast::binary(
+                BinOp::BitXor,
+                jsast::binary(BinOp::UShr, jsast::id("a"), Expr::Num(0.0)),
+                jsast::id("b"),
+            ),
+        ] {
+            assert!(is_already_i32_expr(&expr));
+            assert!(is_guaranteed_int_expr(&expr));
+        }
     }
 
     #[test]

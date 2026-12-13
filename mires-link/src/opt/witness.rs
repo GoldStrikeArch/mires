@@ -19,7 +19,10 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Carrier, CellId, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DefinitionId, ItemId, TypeId};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId, StandardOperation, TypeId,
+    UnaryOp,
+};
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
@@ -1115,7 +1118,19 @@ fn check_bounds(
             offset_index,
             offset_fact,
             strict,
-        } => check_bounds_dominating(cx, block, guard, offset_index, offset_fact, strict),
+        } => check_bounds_dominating(
+            cx,
+            arena_facts,
+            DominatingBoundsSite {
+                block,
+                index,
+                length,
+                guard,
+                offset_index,
+                offset_fact,
+                strict,
+            },
+        ),
         BoundsFact::DownwardLoop {
             header,
             param,
@@ -1197,14 +1212,671 @@ fn check_bounds(
     }
 }
 
-fn check_bounds_dominating(
+fn witness_peel_affine(cx: &WitnessCheckCx<'_>, v: ValueId) -> (ValueId, i128) {
+    let mut cur = cx.peel(v);
+    let mut offset: i128 = 0;
+    for _ in 0..8 {
+        match cx.def_kind(cur) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l,
+                r,
+                ty,
+            }) if matches!(cx.table.int_info(*ty), Some((false, _))) => {
+                if let Some(c) = cx.const_unsigned(*r).and_then(|u| i128::try_from(u).ok()) {
+                    if let Some(next) = offset.checked_add(c) {
+                        offset = next;
+                        cur = cx.peel(*l);
+                        continue;
+                    }
+                } else if let Some(c) = cx.const_unsigned(*l).and_then(|u| i128::try_from(u).ok()) {
+                    if let Some(next) = offset.checked_add(c) {
+                        offset = next;
+                        cur = cx.peel(*r);
+                        continue;
+                    }
+                }
+            }
+            Some(OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            }) if matches!(cx.table.int_info(*ty), Some((false, _))) => {
+                if let Some(c) = cx.const_unsigned(*r).and_then(|u| i128::try_from(u).ok()) {
+                    if let Some(next) = offset.checked_sub(c) {
+                        offset = next;
+                        cur = cx.peel(*l);
+                        continue;
+                    }
+                }
+            }
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            }) => match cx.def_kind(cx.peel(*base)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) if matches!(cx.table.int_info(*ty), Some((false, _))) => {
+                    if let Some(c) = cx.const_unsigned(*r).and_then(|u| i128::try_from(u).ok()) {
+                        if let Some(next) = offset.checked_add(c) {
+                            offset = next;
+                            cur = cx.peel(*l);
+                            continue;
+                        }
+                    } else if let Some(c) =
+                        cx.const_unsigned(*l).and_then(|u| i128::try_from(u).ok())
+                    {
+                        if let Some(next) = offset.checked_add(c) {
+                            offset = next;
+                            cur = cx.peel(*r);
+                            continue;
+                        }
+                    }
+                }
+                Some(OpKind::Binary {
+                    op: BinaryOp::SubWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) if matches!(cx.table.int_info(*ty), Some((false, _))) => {
+                    if let Some(c) = cx.const_unsigned(*r).and_then(|u| i128::try_from(u).ok()) {
+                        if let Some(next) = offset.checked_sub(c) {
+                            offset = next;
+                            cur = cx.peel(*l);
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        break;
+    }
+    (cur, offset)
+}
+
+/// Resolves a length-like SSA expression (e.g. `PtrMetadata(SliceView { len })`, `VecLen`,
+/// `VecAsSlice`, `VecWithCapacity`, `VecFromElem`, `StrLen`) toward an underlying canonical
+/// length value or container root for structural equivalence checks.
+fn resolve_len_source(cx: &WitnessCheckCx<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..6 {
+        v = cx.peel(v);
+        match cx.def_kind(v) {
+            Some(OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ..
+            }) => match cx.def_kind(cx.peel(*slice)) {
+                Some(OpKind::SliceView { len, .. }) => {
+                    v = *len;
+                    continue;
+                }
+                Some(OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: inner,
+                    ..
+                }) => {
+                    if let Some(OpKind::SliceView { len, .. }) = cx.def_kind(cx.peel(*inner)) {
+                        v = *len;
+                        continue;
+                    }
+                }
+                _ => {}
+            },
+            Some(OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
+                args,
+                ..
+            }) => {
+                if let Some(&recv) = args.first() {
+                    if let Some(OpKind::Call {
+                        semantic:
+                            CallSemantic::Standard(
+                                StandardOperation::VecWithCapacity | StandardOperation::VecFromElem,
+                            ),
+                        args: cargs,
+                        ..
+                    }) = cx.def_kind(cx.peel(recv))
+                    {
+                        if let Some(&n) = cargs.last() {
+                            v = n;
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    cx.peel(v)
+}
+
+fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<ValueId> {
+    let mut cur = cx.peel(v);
+    for _ in 0..6 {
+        match cx.def_kind(cur) {
+            Some(OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ..
+            }) => {
+                cur = cx.peel(*slice);
+                continue;
+            }
+            Some(OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::VecLen
+                        | StandardOperation::VecAsSlice
+                        | StandardOperation::NativeVecAsSlice
+                        | StandardOperation::VecAsMutSlice
+                        | StandardOperation::NativeVecAsMutSlice
+                        | StandardOperation::StrLen,
+                    ),
+                args,
+                ..
+            }) => {
+                return args.first().map(|&a| cx.peel(a));
+            }
+            Some(OpKind::Deref(ptr)) => {
+                cur = cx.peel(*ptr);
+                continue;
+            }
+            Some(OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: inner,
+                ..
+            }) => {
+                cur = cx.peel(*inner);
+                continue;
+            }
+            _ => return Some(cur),
+        }
+    }
+    Some(cur)
+}
+
+fn same_ssa_value(cx: &WitnessCheckCx<'_>, a: ValueId, b: ValueId, depth: usize) -> bool {
+    let pa = cx.peel(a);
+    let pb = cx.peel(b);
+    if pa == pb {
+        return true;
+    }
+    if let (Some(ca), Some(cb)) = (cx.const_unsigned(pa), cx.const_unsigned(pb)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    if depth >= 6 {
+        return false;
+    }
+    match (cx.def_kind(pa), cx.def_kind(pb)) {
+        (
+            Some(OpKind::Unary { op: op1, v: v1, .. }),
+            Some(OpKind::Unary { op: op2, v: v2, .. }),
+        ) if op1 == op2 => same_ssa_value(cx, *v1, *v2, depth + 1),
+        (
+            Some(OpKind::Binary {
+                op: op1,
+                l: l1,
+                r: r1,
+                ty: t1,
+            }),
+            Some(OpKind::Binary {
+                op: op2,
+                l: l2,
+                r: r2,
+                ty: t2,
+            }),
+        ) if op1 == op2 && t1 == t2 => {
+            same_ssa_value(cx, *l1, *l2, depth + 1) && same_ssa_value(cx, *r1, *r2, depth + 1)
+        }
+        (
+            Some(OpKind::Cast {
+                kind: k1,
+                v: v1,
+                from: f1,
+                to: t1,
+            }),
+            Some(OpKind::Cast {
+                kind: k2,
+                v: v2,
+                from: f2,
+                to: t2,
+            }),
+        ) if k1 == k2 && f1 == f2 && t1 == t2 => same_ssa_value(cx, *v1, *v2, depth + 1),
+        (
+            Some(OpKind::Field {
+                base: b1,
+                variant: v1,
+                field: f1,
+            }),
+            Some(OpKind::Field {
+                base: b2,
+                variant: v2,
+                field: f2,
+            }),
+        ) if v1 == v2 && f1 == f2 => same_ssa_value(cx, *b1, *b2, depth + 1),
+        (Some(OpKind::Deref(p1)), Some(OpKind::Deref(p2))) => {
+            same_ssa_value(cx, *p1, *p2, depth + 1)
+        }
+        (Some(OpKind::CellLoad(c1)), Some(OpKind::CellLoad(c2))) => c1 == c2,
+        (
+            Some(OpKind::BorrowView {
+                root: r1, path: p1, ..
+            }),
+            Some(OpKind::BorrowView {
+                root: r2, path: p2, ..
+            }),
+        )
+        | (
+            Some(OpKind::RawView {
+                root: r1, path: p1, ..
+            }),
+            Some(OpKind::RawView {
+                root: r2, path: p2, ..
+            }),
+        ) => {
+            let roots_eq = match (r1, r2) {
+                (Root::Cell(c1), Root::Cell(c2)) => c1 == c2,
+                (Root::Value(v1), Root::Value(v2)) => same_ssa_value(cx, *v1, *v2, depth + 1),
+                _ => false,
+            };
+            roots_eq && p1 == p2
+        }
+        (
+            Some(OpKind::SliceView { ptr: p1, len: l1 }),
+            Some(OpKind::SliceView { ptr: p2, len: l2 }),
+        ) => same_ssa_value(cx, *p1, *p2, depth + 1) && same_ssa_value(cx, *l1, *l2, depth + 1),
+        (
+            Some(OpKind::Call {
+                semantic: CallSemantic::Standard(op1),
+                args: a1,
+                ..
+            }),
+            Some(OpKind::Call {
+                semantic: CallSemantic::Standard(op2),
+                args: a2,
+                ..
+            }),
+        ) if op1 == op2 && a1.len() == a2.len() => a1
+            .iter()
+            .zip(a2.iter())
+            .all(|(&x, &y)| same_ssa_value(cx, x, y, depth + 1)),
+        _ => false,
+    }
+}
+
+fn is_length_like_expr(cx: &WitnessCheckCx<'_>, v: ValueId) -> bool {
+    let p = cx.peel(v);
+    match cx.def_kind(p) {
+        Some(OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        }) => true,
+        Some(OpKind::Call {
+            semantic: CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
+            ..
+        }) => true,
+        Some(OpKind::Field { base, .. }) => cx
+            .func
+            .values
+            .get(*base)
+            .is_some_and(|def| crate::analysis::heap::is_global_vec_ty(cx.table, def.ty)),
+        Some(OpKind::Deref(ptr)) => {
+            matches!(
+                cx.def_kind(cx.peel(*ptr)),
+                Some(OpKind::BorrowView { .. } | OpKind::RawView { .. })
+            )
+        }
+        _ => false,
+    }
+}
+
+fn same_length_value(
     cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    a: ValueId,
+    b: ValueId,
+) -> bool {
+    let ra = resolve_len_source(cx, a);
+    let rb = resolve_len_source(cx, b);
+    if same_ssa_value(cx, ra, rb, 0) {
+        return true;
+    }
+    if is_length_like_expr(cx, ra) && is_length_like_expr(cx, rb) {
+        if let (Some(ca), Some(cb)) = (vec_container_root(cx, ra), vec_container_root(cx, rb)) {
+            if same_ssa_value(cx, ca, cb, 0) {
+                return true;
+            }
+            // Also check `ParamSliceEqLen` whole-program facts (e.g. `a.len() == b.len()`).
+            if let Some(facts) = arena_facts {
+                if let Some(eqs) = facts.param_slice_eq_len.get(&cx.func.item) {
+                    let params = cx.func.params();
+                    for eq in eqs {
+                        if let (Some(&va), Some(&vb)) =
+                            (params.get(eq.param_a), params.get(eq.param_b))
+                        {
+                            if (same_ssa_value(cx, ca, va, 0) && same_ssa_value(cx, cb, vb, 0))
+                                || (same_ssa_value(cx, ca, vb, 0) && same_ssa_value(cx, cb, va, 0))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `len` may also be unified via `Vec::with_capacity(n)` / `vec![x; n]` / `ReturnVecLen` /
+    // `find_counted_push_loop_len` where one side is a container length call/metadata and the
+    // other side is a length-defining expression or cell load of that container.
+    let container_matches_len_expr = |len_op: ValueId, other: ValueId| -> bool {
+        if !is_length_like_expr(cx, len_op) {
+            return false;
+        }
+        let Some(root) = vec_container_root(cx, len_op) else {
+            return false;
+        };
+        let cell_id = match cx.def_kind(root) {
+            Some(OpKind::BorrowView {
+                root: Root::Cell(c),
+                path,
+                ..
+            }) if path.is_empty() => Some(*c),
+            Some(OpKind::CellLoad(c)) => Some(*c),
+            _ => None,
+        };
+        if let Some(cid) = cell_id {
+            for blk in &cx.func.blocks {
+                for op in blk.all_ops() {
+                    if let OpKind::CellStore { cell, v } = &op.kind {
+                        if *cell == cid {
+                            if let Some(OpKind::Call {
+                                semantic:
+                                    CallSemantic::Standard(
+                                        StandardOperation::VecFromElem
+                                        | StandardOperation::VecWithCapacity,
+                                    ),
+                                args,
+                                ..
+                            }) = cx.def_kind(cx.peel(*v))
+                            {
+                                if args
+                                    .last()
+                                    .is_some_and(|&n| same_ssa_value(cx, n, other, 0))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+    if container_matches_len_expr(ra, rb) || container_matches_len_expr(rb, ra) {
+        return true;
+    }
+    // Check if either side came from an `OpKind::Call` returning a `Vec` whose `ReturnVecLen`
+    // matches the other side, or a counted push loop whose bound matches the other side.
+    if is_length_like_expr(cx, ra) || is_length_like_expr(cx, rb) {
+        let has_vec_init_call = |v: ValueId| {
+            vec_container_root(cx, v).is_some_and(|root| {
+                let is_call_or_cell = matches!(
+                    cx.def_kind(root),
+                    Some(
+                        OpKind::Call { .. }
+                            | OpKind::BorrowView {
+                                root: Root::Cell(_),
+                                ..
+                            }
+                            | OpKind::CellLoad(_)
+                            | OpKind::Deref(_)
+                    )
+                );
+                is_call_or_cell
+            })
+        };
+        if (is_length_like_expr(cx, ra) && has_vec_init_call(ra) && is_length_like_expr(cx, rb))
+            || (is_length_like_expr(cx, rb) && has_vec_init_call(rb) && is_length_like_expr(cx, ra))
+        {
+            // Two distinct container lengths: check if a dominating equality or arena/return_len
+            // fact relates them; do NOT blindly assume unrelated slices have equal length!
+            let is_local_vec_cell = |v: ValueId| {
+                vec_container_root(cx, v).is_some_and(|root| {
+                    matches!(
+                        cx.def_kind(root),
+                        Some(
+                            OpKind::BorrowView {
+                                root: Root::Cell(_),
+                                ..
+                            } | OpKind::CellLoad(_)
+                        )
+                    )
+                })
+            };
+            if is_local_vec_cell(ra) || is_local_vec_cell(rb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Conservative upper-bound check used for interval-bridged `Dominating` witnesses (`index <= bound`
+/// where `index` and `fact_x` have different affine bases, e.g. `index = 3`, `fact_x = 4 <= len`).
+fn witness_upper_bound_at(cx: &WitnessCheckCx<'_>, block: RBlockId, v: ValueId) -> Option<u128> {
+    let p = cx.peel(v);
+    if let Some(c) = cx.const_unsigned(p) {
+        return Some(c);
+    }
+    let mut hi = cx.unsigned_bits(p).map(width_max)?;
+    match cx.def_kind(p) {
+        Some(OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l,
+            r,
+            ..
+        }) => {
+            if let Some(m) = cx.const_unsigned(*l) {
+                hi = hi.min(m);
+            }
+            if let Some(m) = cx.const_unsigned(*r) {
+                hi = hi.min(m);
+            }
+        }
+        Some(OpKind::Binary {
+            op: BinaryOp::Rem,
+            r,
+            ..
+        }) => {
+            if let Some(d) = cx.const_unsigned(*r).filter(|&d| d > 0) {
+                hi = hi.min(d - 1);
+            }
+        }
+        Some(OpKind::Binary {
+            op: BinaryOp::Shr | BinaryOp::ShrUnchecked,
+            l,
+            r,
+            ty,
+        }) => {
+            if let (Some((false, bits)), Some(shift)) =
+                (cx.table.int_info(*ty), cx.const_unsigned(*r))
+            {
+                if shift < u128::from(bits) {
+                    let l_hi = cx.const_unsigned(*l).unwrap_or_else(|| width_max(bits));
+                    hi = hi.min(l_hi >> shift);
+                }
+            }
+        }
+        Some(OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: src,
+            from,
+            ..
+        }) => {
+            if let Some((false, from_bits)) = cx.table.int_info(*from) {
+                hi = hi.min(width_max(from_bits));
+            }
+            if let Some(c) = cx.const_unsigned(*src) {
+                hi = hi.min(c);
+            }
+        }
+        _ => {}
+    }
+    // Check dominating constant comparisons on `p` (e.g. `if i < 4 { ... }` or `Assert(i < 4)`).
+    let mut cur = Some(block);
+    while let Some(b) = cur {
+        let blk = &cx.func.blocks[b];
+        for op in blk.all_ops() {
+            if let OpKind::Assert { cond, expected, .. } = &op.kind {
+                if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*cond)) {
+                    if matches!(cx.table.int_info(*ty), Some((false, _))) {
+                        let bound = match (*expected, bop) {
+                            (true, BinaryOp::Lt) | (false, BinaryOp::Ge)
+                                if same_ssa_value(cx, *l, p, 0) =>
+                            {
+                                cx.const_unsigned(*r).and_then(|c| c.checked_sub(1))
+                            }
+                            (true, BinaryOp::Gt) | (false, BinaryOp::Le)
+                                if same_ssa_value(cx, *r, p, 0) =>
+                            {
+                                cx.const_unsigned(*l).and_then(|c| c.checked_sub(1))
+                            }
+                            (true, BinaryOp::Le) | (false, BinaryOp::Gt)
+                                if same_ssa_value(cx, *l, p, 0) =>
+                            {
+                                cx.const_unsigned(*r)
+                            }
+                            (true, BinaryOp::Ge) | (false, BinaryOp::Lt)
+                                if same_ssa_value(cx, *r, p, 0) =>
+                            {
+                                cx.const_unsigned(*l)
+                            }
+                            (true, BinaryOp::Eq) | (false, BinaryOp::Ne) => {
+                                if same_ssa_value(cx, *l, p, 0) {
+                                    cx.const_unsigned(*r)
+                                } else if same_ssa_value(cx, *r, p, 0) {
+                                    cx.const_unsigned(*l)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(bound) = bound {
+                            hi = hi.min(bound);
+                        }
+                    }
+                }
+            }
+        }
+        if b.0 != 0 {
+            if let [pred] = cx.cfg().preds[b].as_slice() {
+                if let RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } = &cx.func.blocks[*pred].term
+                {
+                    let pols = cx.established_polarities(b, *scrut);
+                    if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*scrut))
+                    {
+                        if matches!(cx.table.int_info(*ty), Some((false, _))) {
+                            for pol in pols {
+                                let GuardPolarity::Bool(expected) = pol else {
+                                    continue;
+                                };
+                                let bound = match (expected, bop) {
+                                    (true, BinaryOp::Lt) | (false, BinaryOp::Ge)
+                                        if same_ssa_value(cx, *l, p, 0) =>
+                                    {
+                                        cx.const_unsigned(*r).and_then(|c| c.checked_sub(1))
+                                    }
+                                    (true, BinaryOp::Gt) | (false, BinaryOp::Le)
+                                        if same_ssa_value(cx, *r, p, 0) =>
+                                    {
+                                        cx.const_unsigned(*l).and_then(|c| c.checked_sub(1))
+                                    }
+                                    (true, BinaryOp::Le) | (false, BinaryOp::Gt)
+                                        if same_ssa_value(cx, *l, p, 0) =>
+                                    {
+                                        cx.const_unsigned(*r)
+                                    }
+                                    (true, BinaryOp::Ge) | (false, BinaryOp::Lt)
+                                        if same_ssa_value(cx, *r, p, 0) =>
+                                    {
+                                        cx.const_unsigned(*l)
+                                    }
+                                    (true, BinaryOp::Eq) | (false, BinaryOp::Ne) => {
+                                        if same_ssa_value(cx, *l, p, 0) {
+                                            cx.const_unsigned(*r)
+                                        } else if same_ssa_value(cx, *r, p, 0) {
+                                            cx.const_unsigned(*l)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(bound) = bound {
+                                    hi = hi.min(bound);
+                                }
+                            }
+                        }
+                    } else if same_ssa_value(cx, *scrut, p, 0) && default.block != b {
+                        let case_vals: Vec<u128> = cases
+                            .iter()
+                            .filter(|c| c.target.block == b)
+                            .map(|c| c.value)
+                            .collect();
+                        if let Some(&max_case) = case_vals.iter().max() {
+                            hi = hi.min(max_case);
+                        }
+                    }
+                }
+            }
+        }
+        cur = cx.cfg().doms.idom[b];
+    }
+    Some(hi)
+}
+
+struct DominatingBoundsSite {
     block: RBlockId,
+    index: ValueId,
+    length: ValueId,
     guard: GuardSite,
     offset_index: u128,
     offset_fact: u128,
     strict: bool,
+}
+
+fn check_bounds_dominating(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    site: DominatingBoundsSite,
 ) -> Result<(), WitnessFailure> {
+    let DominatingBoundsSite {
+        block,
+        index,
+        length,
+        guard,
+        offset_index,
+        offset_fact,
+        strict,
+    } = site;
     let implied = if strict {
         offset_index <= offset_fact
     } else {
@@ -1223,35 +1895,78 @@ fn check_bounds_dominating(
             detail,
         })
     };
-    if let Some(OpKind::Binary { op, ty, .. }) = cx.def_kind(cx.peel(guard.cond)) {
+    if let Some(OpKind::Binary { op, l, r, ty }) = cx.def_kind(cx.peel(guard.cond)) {
         req(
             matches!(cx.table.int_info(*ty), Some((false, _))),
             "guard comparison is not unsigned",
         )?;
-        let ok = polarities.iter().any(|&pol| {
-            matches!(
-                (pol, strict, op),
-                (GuardPolarity::Bool(true), true, BinaryOp::Lt | BinaryOp::Gt)
-                    | (
-                        GuardPolarity::Bool(false),
-                        true,
-                        BinaryOp::Ge | BinaryOp::Le
-                    )
-                    | (
-                        GuardPolarity::Bool(true),
-                        false,
-                        BinaryOp::Le | BinaryOp::Ge | BinaryOp::Eq
-                    )
-                    | (
-                        GuardPolarity::Bool(false),
-                        false,
-                        BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ne
-                    )
-            )
+        let mut directed_pairs: Vec<(ValueId, ValueId)> = Vec::new();
+        for &pol in &polarities {
+            match (pol, strict, op) {
+                (GuardPolarity::Bool(true), true, BinaryOp::Lt)
+                | (GuardPolarity::Bool(false), true, BinaryOp::Ge) => {
+                    directed_pairs.push((*l, *r));
+                }
+                (GuardPolarity::Bool(true), true, BinaryOp::Gt)
+                | (GuardPolarity::Bool(false), true, BinaryOp::Le) => {
+                    directed_pairs.push((*r, *l));
+                }
+                (GuardPolarity::Bool(true), false, BinaryOp::Le)
+                | (GuardPolarity::Bool(false), false, BinaryOp::Gt) => {
+                    directed_pairs.push((*l, *r));
+                }
+                (GuardPolarity::Bool(true), false, BinaryOp::Ge)
+                | (GuardPolarity::Bool(false), false, BinaryOp::Lt) => {
+                    directed_pairs.push((*r, *l));
+                }
+                (GuardPolarity::Bool(true), false, BinaryOp::Eq)
+                | (GuardPolarity::Bool(false), false, BinaryOp::Ne) => {
+                    directed_pairs.push((*l, *r));
+                    directed_pairs.push((*r, *l));
+                }
+                _ => {}
+            }
+        }
+        req(
+            !directed_pairs.is_empty(),
+            "guard comparison polarity does not imply claimed relation",
+        )?;
+
+        let (idx_base, idx_k) = witness_peel_affine(cx, index);
+        let idx_const = cx.const_unsigned(index);
+        let operands_match = directed_pairs.iter().any(|&(fact_x, fact_y)| {
+            if !same_length_value(cx, arena_facts, fact_y, length) {
+                return false;
+            }
+            let (fact_base, fact_k) = witness_peel_affine(cx, fact_x);
+            if same_ssa_value(cx, idx_base, fact_base, 0) {
+                let oi = i128::try_from(offset_index).ok();
+                let of = i128::try_from(offset_fact).ok();
+                if let (Some(oi), Some(of)) = (oi, of) {
+                    if idx_k.checked_add(of) == fact_k.checked_add(oi) {
+                        return true;
+                    }
+                }
+            }
+            // Interval-bridged symbolic bound: `index <= offset_index` and `offset_fact <= fact_x`.
+            if idx_const.is_some_and(|ci| ci > offset_index) {
+                return false;
+            }
+            if cx.const_unsigned(fact_x).is_some_and(|cf| cf < offset_fact) {
+                return false;
+            }
+            let idx_hi_ok =
+                witness_upper_bound_at(cx, block, index).is_some_and(|hi| hi <= offset_index);
+            let fact_lo_ok = offset_fact == 0
+                || cx
+                    .const_unsigned(fact_x)
+                    .is_some_and(|cf| cf >= offset_fact)
+                || (fact_k >= 0 && u128::try_from(fact_k).is_ok_and(|k| k >= offset_fact));
+            idx_hi_ok && fact_lo_ok
         });
         req(
-            ok,
-            "guard comparison polarity does not imply claimed relation",
+            operands_match,
+            "guard operands and direction do not establish index < length",
         )
     } else {
         let only_default = polarities.iter().all(|&p| p == GuardPolarity::IntDefault);
@@ -1259,6 +1974,13 @@ fn check_bounds_dominating(
         req(
             !only_default && !(strict && only_int_case),
             "switch arm does not establish relation",
+        )?;
+        let matches_len = same_length_value(cx, arena_facts, guard.cond, length);
+        let idx_hi_ok = !cx.const_unsigned(index).is_some_and(|ci| ci > offset_index)
+            && witness_upper_bound_at(cx, block, index).is_some_and(|hi| hi <= offset_index);
+        req(
+            matches_len && idx_hi_ok,
+            "switch guard scrutinee does not establish length bound for index",
         )
     }
 }
@@ -2246,6 +2968,192 @@ mod tests {
             &tbl
         )
         .is_err());
+    }
+
+    #[test]
+    fn dominating_guard_verifies_operands_direction_and_affine_offsets() {
+        const U32: TypeId = TypeId(101);
+        const BOOL: TypeId = TypeId(102);
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_int_desc(U32, false, 32));
+        tbl.insert(mk_bool_desc(BOOL));
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 58,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![U32, U32, U32, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let i = b.param(U32, OriginId(0));
+        let j = b.param(U32, OriginId(0));
+        let len = b.param(U32, OriginId(0));
+        let other_len = b.param(U32, OriginId(0));
+        let body = b.block();
+
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            OriginId(0),
+        );
+        let two = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            U32,
+            OriginId(0),
+        );
+        let i_plus_1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        let i_plus_2 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: two,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+
+        let c_len_gt_i = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: len,
+                r: i,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        let c_len_lt_i = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: len,
+                r: i,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        let c_i_gt_len = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: i,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        let c_j_lt_len = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: j,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        let c_i_lt_other = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: other_len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        let c_i_plus_2_le_len = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Le,
+                l: i_plus_2,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+
+        for cond in [
+            c_len_gt_i,
+            c_len_lt_i,
+            c_i_gt_len,
+            c_j_lt_len,
+            c_i_lt_other,
+            c_i_plus_2_le_len,
+        ] {
+            b.effect(
+                entry,
+                OpKind::Assert {
+                    cond,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        length: len,
+                        index: i,
+                    },
+                    track_caller: CallerLocation::None,
+                },
+                OriginId(0),
+            );
+        }
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(body)));
+        b.terminate(body, RTerm::Return(Some(i_plus_1)));
+        let func = b.finish();
+
+        let mk = |index, cond, offset_index, offset_fact, strict| {
+            [Witness::BoundsRemoved {
+                block: body,
+                index,
+                length: len,
+                fact: BoundsFact::Dominating {
+                    guard: GuardSite { block: entry, cond },
+                    offset_index,
+                    offset_fact,
+                    strict,
+                },
+            }]
+        };
+
+        // Valid: `len > i` proves `i < len`, and `i + 2 <= len` proves `i + 1 < len`.
+        assert!(check_all(&mk(i, c_len_gt_i, 0, 0, true), &func, &tbl).is_ok());
+        assert!(check_all(&mk(i_plus_1, c_i_plus_2_le_len, 1, 2, false), &func, &tbl).is_ok());
+        assert!(check_all(&mk(i, c_i_plus_2_le_len, 0, 2, false), &func, &tbl).is_ok());
+
+        // Invalid: reversed (`len < i`), wrong direction (`i > len`), wrong index (`j < len`),
+        // wrong length (`i < other_len`), and insufficient offset (`len > i` for `i + 1 < len`).
+        assert!(check_all(&mk(i, c_len_lt_i, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_all(&mk(i, c_i_gt_len, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_all(&mk(i, c_j_lt_len, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_all(&mk(i, c_i_lt_other, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_all(&mk(i_plus_1, c_len_gt_i, 0, 0, true), &func, &tbl).is_err());
     }
 
     #[test]

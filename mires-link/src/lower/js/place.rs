@@ -67,6 +67,24 @@ pub struct FieldPlaceMeta {
     /// [`JsCx::raw_view`] emits `__rt.field_ptr` and keeps the container recoverable across
     /// `byte_sub(offset)` (`Arc::from_raw`, `Rc::from_raw`, `container_of`).
     pub parent_slot: Option<(Expr, FieldKey, u64)>,
+    /// Rust layout byte offset of this field within its enclosing container.
+    pub field_offset: u64,
+    /// Byte size of the enclosing container type (used to size synthetic address granules for
+    /// structs larger than the 16-byte minimum granule).
+    pub parent_size: u64,
+    /// Whether this field was projected by numeric tuple index (`$o: 0/1/...`), where numeric
+    /// indexing would otherwise be misinterpreted as array stride.
+    pub is_tuple_idx: bool,
+    /// Whether an offset-0 indirect field belongs to a non-transparent struct/tuple that needs an
+    /// explicit `$bo: 0` tag so `addr()` resolves against the parent container instead of
+    /// dereferencing `$f: 1`.
+    pub parent_needs_bo0: bool,
+}
+
+impl FieldPlaceMeta {
+    const fn needs_addr_meta(&self) -> bool {
+        self.field_offset > 0 || self.parent_size > 16 || self.is_tuple_idx || self.parent_needs_bo0
+    }
 }
 
 /// Exhaustive algebraic metadata describing how a walked place was reached.
@@ -207,6 +225,24 @@ struct WalkState {
     meta: PlaceMeta,
 }
 
+fn field_descriptors(
+    table: &TypeTable,
+    parent_ty: TypeId,
+    variant: Option<u32>,
+) -> Option<&[mires_object::jir::types::FieldDescriptor]> {
+    table.get(parent_ty).and_then(|d| match &d.kind {
+        TypeKind::Adt { kind, .. } => match kind {
+            mires_object::jir::types::AdtKind::Struct { fields, .. }
+            | mires_object::jir::types::AdtKind::Union { fields, .. } => Some(fields.as_slice()),
+            mires_object::jir::types::AdtKind::Enum { variants, .. } => variants
+                .get(variant.unwrap_or(0) as usize)
+                .map(|v| v.fields.as_slice()),
+            mires_object::jir::types::AdtKind::Opaque => None,
+        },
+        _ => Some(d.js.fields.as_slice()),
+    })
+}
+
 impl<'a> JsCx<'a> {
     /// The place a root names, before any projection: an SSA value's storage or a cell.
     pub fn root_place(&mut self, root: &Root) -> Res<(JsPlace, TypeId)> {
@@ -289,6 +325,10 @@ impl<'a> JsCx<'a> {
 
     /// The place walk (`place.rs::walk_place`).
     pub fn walk_place(&mut self, root: &Root, path: &[Proj]) -> Res<Walk> {
+        self.walk_place_with(root, path, false)
+    }
+
+    fn walk_place_with(&mut self, root: &Root, path: &[Proj], track_addr: bool) -> Res<Walk> {
         // `js-str=bytes`: one byte of a byte view held as its string (or `{ buf, off, len }`
         // byte-string subslice) is that string's code unit.
         if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
@@ -393,6 +433,7 @@ impl<'a> JsCx<'a> {
         for (step, proj) in path.iter().enumerate().skip(start_step) {
             let prev_meta = std::mem::take(&mut state.meta);
             let carried = std::mem::replace(&mut state.carry, DerefCarry::None);
+            let has_more = step + 1 < path.len();
 
             match proj {
                 Proj::Deref => self.step_deref(root, step, &mut state)?,
@@ -400,14 +441,11 @@ impl<'a> JsCx<'a> {
                     field,
                     ty: field_ty,
                 } => self.step_field(
-                    *field,
-                    *field_ty,
-                    carried,
-                    prev_meta,
-                    step + 1 < path.len(),
-                    &mut state,
+                    *field, *field_ty, carried, prev_meta, has_more, track_addr, &mut state,
                 )?,
-                Proj::Index(index) => self.step_index(root, step, *index, carried, &mut state)?,
+                Proj::Index(index) => self.step_index(
+                    root, step, *index, carried, has_more, track_addr, &mut state,
+                )?,
                 Proj::ConstantIndex {
                     offset: idx_offset,
                     from_end,
@@ -418,6 +456,8 @@ impl<'a> JsCx<'a> {
                     *idx_offset,
                     *from_end,
                     carried,
+                    has_more,
+                    track_addr,
                     &mut state,
                 )?,
                 Proj::Subslice { from, to, from_end } => {
@@ -691,6 +731,10 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "projection step threads walk cursor and address-tracking flag"
+    )]
     fn step_field(
         &mut self,
         field: u32,
@@ -698,6 +742,7 @@ impl<'a> JsCx<'a> {
         carried: DerefCarry,
         prev_meta: PlaceMeta,
         has_more: bool,
+        track_addr: bool,
         state: &mut WalkState,
     ) -> Res<()> {
         let table = self.table;
@@ -714,23 +759,9 @@ impl<'a> JsCx<'a> {
         // `offset: 0`, which is exact for the lone non-ZST field but loses the real byte offset of
         // a trailing ZST field (e.g. `struct S { head: u32, tail: () }` where `tail` is at +4).
         let field_offset = if matches!(key, FieldKey::Transparent) && table.is_zst(field_ty) {
-            table
-                .get(state.ty)
-                .and_then(|d| match &d.kind {
-                    TypeKind::Adt { kind, .. } => match kind {
-                        mires_object::jir::types::AdtKind::Struct { fields, .. }
-                        | mires_object::jir::types::AdtKind::Union { fields, .. } => {
-                            fields.get(field as usize).map(|f| f.offset)
-                        }
-                        mires_object::jir::types::AdtKind::Enum { variants, .. } => variants
-                            .get(state.variant.unwrap_or(0) as usize)?
-                            .fields
-                            .get(field as usize)
-                            .map(|f| f.offset),
-                        mires_object::jir::types::AdtKind::Opaque => None,
-                    },
-                    _ => d.js.fields.get(field as usize).map(|f| f.offset),
-                })
+            field_descriptors(table, state.ty, state.variant)
+                .and_then(|fs| fs.get(field as usize))
+                .map(|f| f.offset)
                 .unwrap_or(field_offset)
         } else {
             field_offset
@@ -859,6 +890,10 @@ impl<'a> JsCx<'a> {
                     smi_u32: false,
                     owned_slot: true,
                     parent_slot: None,
+                    field_offset,
+                    parent_size,
+                    is_tuple_idx: false,
+                    parent_needs_bo0: false,
                 });
             }
         } else if state.variant.is_none()
@@ -868,6 +903,16 @@ impl<'a> JsCx<'a> {
             self.step_pod_flat_field(field, field_ty, state)?;
             return Ok(());
         } else {
+            let parent_peeled = table.peeled(state.ty);
+            let parent_size = table
+                .get(parent_peeled)
+                .and_then(|d| d.layout.size())
+                .unwrap_or(0);
+            let is_tuple_idx = matches!(key, FieldKey::Index(_));
+            let slot_parent = match &state.current {
+                JsPlace::Slot { pointer, .. } => Some(pointer.clone()),
+                _ => None,
+            };
             let parent_slot = match &state.current {
                 JsPlace::Slot { pointer, .. } if field_offset > 0 => {
                     Some((pointer.clone(), key, field_offset))
@@ -878,7 +923,7 @@ impl<'a> JsCx<'a> {
             let is_union_agg_step = has_more
                 && table.is_indirect(field_ty)
                 && matches!(
-                    value::kind(table, table.peeled(state.ty)),
+                    value::kind(table, parent_peeled),
                     Some(TypeKind::Adt {
                         kind: mires_object::jir::types::AdtKind::Union { .. },
                         ..
@@ -897,15 +942,40 @@ impl<'a> JsCx<'a> {
                     ShimHelper::UnionField,
                     vec![base, key_expr, Expr::Bool(is_arr)],
                 ))
+            } else if track_addr
+                && has_more
+                && table.is_indirect(field_ty)
+                && self.flat_i64_array_info(field_ty).is_none()
+            {
+                let key_expr = field_key_expr(self.interns, key);
+                let mut args = vec![
+                    base,
+                    key_expr,
+                    jsast::num(field_offset as f64),
+                    jsast::num(parent_size as f64),
+                ];
+                if let Some(ps) = slot_parent.filter(|e| matches!(e, Expr::Ident(_))) {
+                    args.push(ps);
+                }
+                JsPlace::Var(shim_call(ShimHelper::TrackField, args))
             } else {
                 JsPlace::Var(field_expr(self.interns, base, key))
             };
             let owned_slot = !is_union_agg_step;
+            let parent_needs_bo0 = field_offset == 0
+                && owned_slot
+                && table.is_indirect(field_ty)
+                && field_descriptors(table, parent_peeled, state.variant)
+                    .is_some_and(|fs| fs.len() == 1 || fs.iter().any(|f| f.offset > 0));
             state.meta = if owned_slot || is_smi || parent_slot.is_some() {
                 PlaceMeta::Field(FieldPlaceMeta {
                     smi_u32: is_smi,
                     owned_slot,
                     parent_slot,
+                    field_offset,
+                    parent_size,
+                    is_tuple_idx,
+                    parent_needs_bo0,
                 })
             } else {
                 PlaceMeta::Plain
@@ -1124,12 +1194,18 @@ impl<'a> JsCx<'a> {
         super::ptr::sequenced(setup, shifted)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "index step threads walk cursor and address-tracking flag"
+    )]
     fn step_index(
         &mut self,
         root: &Root,
         step: usize,
         index: mires_jir_ssa::repr::ValueId,
         carried: DerefCarry,
+        has_more: bool,
+        track_addr: bool,
         state: &mut WalkState,
     ) -> Res<()> {
         let element = self.element_ty(state.ty)?;
@@ -1180,12 +1256,29 @@ impl<'a> JsCx<'a> {
                     }
                 }
             };
+            if track_addr && has_more && self.table.is_indirect(element) {
+                let next = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+                state.current = match next {
+                    JsPlace::Var(Expr::Index(base, idx)) => {
+                        let elem_size = value::size_of(self.table, element).unwrap_or(1);
+                        JsPlace::Var(shim_call(
+                            ShimHelper::TrackElem,
+                            vec![*base, *idx, jsast::num(elem_size as f64)],
+                        ))
+                    }
+                    other => other,
+                };
+            }
         }
         state.ty = element;
         state.variant = None;
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constant-index step threads walk cursor and address-tracking flag"
+    )]
     fn step_constant_index(
         &mut self,
         root: &Root,
@@ -1193,6 +1286,8 @@ impl<'a> JsCx<'a> {
         idx_offset: u64,
         from_end: bool,
         carried: DerefCarry,
+        has_more: bool,
+        track_addr: bool,
         state: &mut WalkState,
     ) -> Res<()> {
         let element = self.element_ty(state.ty)?;
@@ -1288,6 +1383,19 @@ impl<'a> JsCx<'a> {
                     }
                 }
             };
+            if track_addr && has_more && self.table.is_indirect(element) {
+                let next = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+                state.current = match next {
+                    JsPlace::Var(Expr::Index(base, idx)) => {
+                        let elem_size = value::size_of(self.table, element).unwrap_or(1);
+                        JsPlace::Var(shim_call(
+                            ShimHelper::TrackElem,
+                            vec![*base, *idx, jsast::num(elem_size as f64)],
+                        ))
+                    }
+                    other => other,
+                };
+            }
         }
         state.ty = element;
         state.variant = None;
@@ -2194,7 +2302,8 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        let walk = self.walk_place(root, path)?;
+        let track_addr = self.borrow_view_may_observe_addr(root, path, mutable);
+        let walk = self.walk_place_with(root, path, track_addr)?;
         if value::is_str(self.table, walk.ty) {
             return Ok(match (walk.meta, mutable) {
                 (
@@ -2339,6 +2448,9 @@ impl<'a> JsCx<'a> {
             ));
         }
         if self.table.is_indirect(walk.ty) {
+            if track_addr && !self.is_byte_slice_ref_ty(walk.ty) {
+                return Ok(self.track_indirect_addr_place(walk.place, walk.ty, walk.meta));
+            }
             let value = self.read_place(&walk.place);
             if self.needs_byte_slice_ref() {
                 if let Some(TypeKind::Slice(element)) =
@@ -2359,7 +2471,87 @@ impl<'a> JsCx<'a> {
             }
             return Ok(value);
         }
-        self.slot_of(walk.place, walk.ty)
+        let slot = self.slot_of(walk.place, walk.ty)?;
+        if track_addr {
+            if let PlaceMeta::Field(f) = &walk.meta {
+                if f.needs_addr_meta() {
+                    return Ok(attach_field_addr_meta(slot, f));
+                }
+            }
+        }
+        Ok(slot)
+    }
+
+    fn is_byte_slice_ref_ty(&self, ty: TypeId) -> bool {
+        self.needs_byte_slice_ref()
+            && matches!(
+                value::kind(self.table, self.table.peeled(ty)),
+                Some(TypeKind::Slice(element))
+                    if matches!(
+                        value::kind(self.table, self.table.peeled(*element)),
+                        Some(TypeKind::Integer {
+                            width: mires_object::jir::types::IntWidth::W8,
+                            ..
+                        })
+                    )
+            )
+    }
+
+    fn track_indirect_addr_place(&mut self, place: JsPlace, ty: TypeId, meta: PlaceMeta) -> Expr {
+        if self.flat_i64_array_info(ty).is_some() {
+            return self.read_place(&place);
+        }
+        match meta {
+            PlaceMeta::Field(f) => {
+                let (base, key) = match place {
+                    JsPlace::Var(Expr::Member(base, name)) => (*base, jsast::string(name)),
+                    JsPlace::Var(Expr::Index(base, key)) => (*base, *key),
+                    other => return self.read_place(&other),
+                };
+                let mut args = vec![
+                    base,
+                    key,
+                    jsast::num(f.field_offset as f64),
+                    jsast::num(f.parent_size as f64),
+                ];
+                if let Some((ps, _, _)) = f
+                    .parent_slot
+                    .filter(|(e, _, _)| matches!(e, Expr::Ident(_)))
+                {
+                    args.push(ps);
+                }
+                shim_call(ShimHelper::TrackField, args)
+            }
+            PlaceMeta::Plain => match place {
+                JsPlace::Var(Expr::Index(base, idx)) => {
+                    let elem_size = value::size_of(self.table, ty).unwrap_or(1);
+                    shim_call(
+                        ShimHelper::TrackElem,
+                        vec![*base, *idx, jsast::num(elem_size as f64)],
+                    )
+                }
+                JsPlace::Slot {
+                    pointer,
+                    access: SlotAccess::IndirectAggregate,
+                } => {
+                    let elem_size = value::size_of(self.table, ty).unwrap_or(1);
+                    let (setup, slot) = self.reread(pointer, &[BUF, OFF]);
+                    super::ptr::sequenced(
+                        setup,
+                        shim_call(
+                            ShimHelper::TrackElem,
+                            vec![
+                                ptr::slot_buf(slot.clone()),
+                                ptr::slot_off(slot),
+                                jsast::num(elem_size as f64),
+                            ],
+                        ),
+                    )
+                }
+                other => self.read_place(&other),
+            },
+            _ => self.read_place(&place),
+        }
     }
 
     /// Detects `&raw const agg.field` / `&agg.field as *const Leaf` where `agg` is a zero-padding
@@ -2596,7 +2788,8 @@ impl<'a> JsCx<'a> {
         if let Some(view) = self.try_pod_elem_field_raw_view(result, root, path)? {
             return Ok(view);
         }
-        let walk = self.walk_place(root, path)?;
+        let track_addr = result.is_some_and(|r| self.view_may_observe_addr(&[r]));
+        let walk = self.walk_place_with(root, path, track_addr)?;
         if value::is_str(self.table, walk.ty) {
             return Ok(match (walk.meta, mutable) {
                 (
@@ -2729,17 +2922,32 @@ impl<'a> JsCx<'a> {
                     ));
                 }
             }
-            PlaceMeta::Field(FieldPlaceMeta {
-                owned_slot: true, ..
-            }) if self.table.is_indirect(walk.ty) => match walk.place {
-                JsPlace::Var(Expr::Member(base, name)) => {
-                    return Ok(ptr::owned_field_slot(*base, jsast::string(name)));
-                }
-                JsPlace::Var(Expr::Index(base, key)) => {
-                    return Ok(ptr::owned_field_slot(*base, *key));
-                }
-                place => return self.slot_of(place, walk.ty),
-            },
+            PlaceMeta::Field(
+                f @ FieldPlaceMeta {
+                    owned_slot: true, ..
+                },
+            ) if self.table.is_indirect(walk.ty) => {
+                let slot = match walk.place {
+                    JsPlace::Var(Expr::Member(base, name)) => {
+                        ptr::owned_field_slot(*base, jsast::string(name))
+                    }
+                    JsPlace::Var(Expr::Index(base, key)) => ptr::owned_field_slot(*base, *key),
+                    place => self.slot_of(place, walk.ty)?,
+                };
+                return Ok(if track_addr && f.needs_addr_meta() {
+                    attach_field_addr_meta(slot, &f)
+                } else {
+                    slot
+                });
+            }
+            PlaceMeta::Field(f) => {
+                let slot = self.slot_of(walk.place, walk.ty)?;
+                return Ok(if track_addr && f.needs_addr_meta() {
+                    attach_field_addr_meta(slot, &f)
+                } else {
+                    slot
+                });
+            }
             _ => {}
         }
         self.slot_of(walk.place, walk.ty)
@@ -3013,6 +3221,35 @@ impl<'a> JsCx<'a> {
         );
         let coerced = jsast::new(jsast::id(elem.ta_ctor()), vec![r.clone()]);
         super::ptr::sequenced(setup, jsast::cond(is_view, r, coerced))
+    }
+}
+
+fn field_key_expr(interns: &mires_object::jir::interns::Interns, key: FieldKey) -> Expr {
+    match key {
+        FieldKey::Name(id) => jsast::string(interns.str(id).unwrap_or("").to_owned()),
+        FieldKey::Index(i) => jsast::num(f64::from(i)),
+        FieldKey::Transparent => jsast::string(String::new()),
+    }
+}
+
+fn attach_field_addr_meta(slot: Expr, f: &FieldPlaceMeta) -> Expr {
+    match slot {
+        Expr::Object(mut entries)
+            if entries.iter().any(|(k, _)| k == BUF) && entries.iter().any(|(k, _)| k == OFF) =>
+        {
+            entries.push((
+                ptr::PtrProp::ByteOff.as_str().to_owned(),
+                jsast::num(f.field_offset as f64),
+            ));
+            if f.parent_size > 16 {
+                entries.push((
+                    ptr::PtrProp::PrefixStride.as_str().to_owned(),
+                    jsast::num(f.parent_size as f64),
+                ));
+            }
+            Expr::Object(entries)
+        }
+        other => other,
     }
 }
 
@@ -3395,5 +3632,335 @@ mod tests {
                 "must fall back to bare write_array:\n{store_slow}"
             );
         }
+    }
+
+    fn addr_observing_test_interns() -> Interns {
+        let mut interns = Interns::new();
+        let sym_s = interns.intern_str("Big");
+        let sym_a = interns.intern_str("a");
+        let sym_b = interns.intern_str("b");
+        let sym_c = interns.intern_str("c");
+        let sym_d = interns.intern_str("d");
+
+        const T_U32: TypeId = TypeId(201);
+        const T_U64: TypeId = TypeId(202);
+        const T_USIZE: TypeId = TypeId(203);
+        const T_BIG: TypeId = TypeId(204);
+        const T_REF_BIG: TypeId = TypeId(205);
+        const T_REF_U32: TypeId = TypeId(206);
+        const T_ARR_BIG: TypeId = TypeId(207);
+        const T_REF_ARR: TypeId = TypeId(208);
+
+        let mk =
+            |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool, pf: Option<PointerForm>| {
+                let int = match &kind {
+                    TypeKind::Integer { signed, width } => Some(IntFacts {
+                        signed: *signed,
+                        width: *width,
+                    }),
+                    _ => None,
+                };
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind,
+                    layout: LayoutFacts::sized(
+                        size,
+                        std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap(),
+                    ),
+                    js: JsFacts {
+                        int,
+                        is_indirect,
+                        needs_clone: is_indirect,
+                        crosses_transparent_union: false,
+                        transparent: None,
+                        peeled: id,
+                        unsized_tail: None,
+                        enum_repr: None,
+                        pointer_form: pf,
+                        byte_element: false,
+                        fields: Vec::new(),
+                    },
+                }
+            };
+
+        interns.intern_type(mk(
+            T_U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_U64,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            8,
+            false,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_USIZE,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        let fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(sym_a),
+                ty: T_U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(sym_b),
+                ty: T_U32,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(sym_c),
+                ty: T_U64,
+                offset: 8,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(sym_d),
+                ty: T_U32,
+                offset: 16,
+            },
+        ];
+        let mut big_desc = mk(
+            T_BIG,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 204,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: sym_s,
+                    fields: fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            24,
+            true,
+            None,
+        );
+        big_desc.js.fields = fields;
+        interns.intern_type(big_desc);
+        interns.intern_type(mk(
+            T_REF_BIG,
+            TypeKind::Reference {
+                pointee: T_BIG,
+                mutable: false,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.intern_type(mk(
+            T_REF_U32,
+            TypeKind::Reference {
+                pointee: T_U32,
+                mutable: false,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_ARR_BIG,
+            TypeKind::Array {
+                element: T_BIG,
+                length: 3,
+            },
+            72,
+            true,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_REF_ARR,
+            TypeKind::Reference {
+                pointee: T_ARR_BIG,
+                mutable: false,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns
+    }
+
+    #[test]
+    fn addr_observing_field_and_array_views_attach_offsets_and_track_while_local_deref_stays_plain()
+    {
+        use mires_object::jir::semantic::CastKind;
+
+        const T_U32: TypeId = TypeId(201);
+        const T_USIZE: TypeId = TypeId(203);
+        const T_REF_BIG: TypeId = TypeId(205);
+        const T_REF_U32: TypeId = TypeId(206);
+        const T_REF_ARR: TypeId = TypeId(208);
+
+        let interns = addr_observing_test_interns();
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let path_d = vec![
+            Proj::Deref,
+            Proj::Field {
+                field: 3,
+                ty: T_U32,
+            },
+        ];
+        let path_b = vec![
+            Proj::Deref,
+            Proj::Field {
+                field: 1,
+                ty: T_U32,
+            },
+        ];
+        let path_elem1 = vec![
+            Proj::Deref,
+            Proj::ConstantIndex {
+                offset: 1,
+                min_length: 3,
+                from_end: false,
+            },
+        ];
+
+        // v1 = &(*s).d -> PtrToInt (addr observed: must attach `$bo: 16, $ps: 24`)
+        // v3 = &(*s).b -> Deref only (local deref: must stay plain without `$bo`)
+        // v5 = &(*arr)[1] -> PtrToInt (addr observed: must emit `__rt._track_elem(..., 1, 24)`)
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 778,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_REF_BIG, T_REF_ARR],
+                result: T_USIZE,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(T_REF_BIG),
+                vdef(T_REF_ARR),
+                vdef(T_REF_U32),
+                vdef(T_USIZE),
+                vdef(T_REF_U32),
+                vdef(T_U32),
+                vdef(T_REF_BIG),
+                vdef(T_USIZE),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_d.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(2),
+                            from: T_REF_U32,
+                            to: T_USIZE,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(4),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_b.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(ValueId(5), OriginId(0), OpKind::Deref(ValueId(4))),
+                    Op::value(
+                        ValueId(6),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(1)),
+                            path: path_elem1.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(7),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(6),
+                            from: T_REF_BIG,
+                            to: T_USIZE,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(3))),
+            }]),
+        };
+
+        let opts = crate::opts::Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("addr_meta_test"), None);
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::default(),
+        );
+
+        let d_js = jsast::expr_to_string(
+            &cx.borrow_view(&Root::Value(ValueId(0)), &path_d, false)
+                .expect("borrow d"),
+        );
+        assert!(
+            d_js.contains("$bo: 16") && d_js.contains("$ps: 24"),
+            "addr-observing field borrow must carry $bo and $ps: {d_js}"
+        );
+
+        let b_js = jsast::expr_to_string(
+            &cx.borrow_view(&Root::Value(ValueId(0)), &path_b, false)
+                .expect("borrow b"),
+        );
+        assert!(
+            !b_js.contains("$bo") && !b_js.contains("$ps"),
+            "local-deref-only field borrow must stay plain: {b_js}"
+        );
+
+        let elem_js = jsast::expr_to_string(
+            &cx.borrow_view(&Root::Value(ValueId(1)), &path_elem1, false)
+                .expect("borrow elem 1"),
+        );
+        assert!(
+            elem_js.contains("__rt._track_elem(") && elem_js.contains(", 1, 24)"),
+            "addr-observing indirect array borrow must emit _track_elem: {elem_js}"
+        );
     }
 }

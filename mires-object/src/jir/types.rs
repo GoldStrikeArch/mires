@@ -2787,6 +2787,41 @@ impl TypeTable {
         let check = |id: TypeId| self.require(id, "type definition").map(|_| ());
         let check_fields =
             |fields: &[FieldDescriptor]| fields.iter().try_for_each(|field| check(field.ty));
+        let check_unique_field_names =
+            |fields: &[FieldDescriptor], context: &str| -> Result<(), VerifyError> {
+                if fields.len() <= 1 {
+                    return Ok(());
+                }
+                if fields.len() <= 16 {
+                    for (i, field) in fields.iter().enumerate() {
+                        let FieldKey::Name(name) = field.key else {
+                            continue;
+                        };
+                        if fields[i + 1..]
+                            .iter()
+                            .any(|other| other.key == FieldKey::Name(name))
+                        {
+                            return Err(VerifyError::new(format!(
+                                "late-IR {context} has duplicate field name StrId({})",
+                                name.0
+                            )));
+                        }
+                    }
+                    return Ok(());
+                }
+                let mut seen = BTreeSet::new();
+                for field in fields {
+                    if let FieldKey::Name(name) = field.key {
+                        if !seen.insert(name) {
+                            return Err(VerifyError::new(format!(
+                                "late-IR {context} has duplicate field name StrId({})",
+                                name.0
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            };
         match &descriptor.kind {
             TypeKind::Tuple(elements) => elements.iter().try_for_each(|id| check(*id))?,
             TypeKind::Array { element, .. }
@@ -2803,7 +2838,11 @@ impl TypeTable {
             } => {
                 args.iter().try_for_each(|id| check(*id))?;
                 match kind {
-                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    AdtKind::Struct { fields, .. } => {
+                        check_fields(fields)?;
+                        check_unique_field_names(fields, "struct")?;
+                    }
+                    AdtKind::Union { fields, .. } => {
                         check_fields(fields)?;
                     }
                     AdtKind::Enum {
@@ -2814,6 +2853,7 @@ impl TypeTable {
                     } => {
                         for variant in variants {
                             check_fields(&variant.fields)?;
+                            check_unique_field_names(&variant.fields, "enum variant")?;
                         }
                         if let Some(ok_idx) = *result_ok_variant {
                             if (ok_idx as usize) >= variants.len() {
@@ -3681,5 +3721,130 @@ mod tests {
         assert!(table.specialized_enum_reprs.is_none());
         assert!(table.is_primitive_enum(TypeId(2)));
         assert!(!table.is_primitive_enum(TypeId(3)));
+    }
+
+    #[test]
+    fn verify_descriptor_rejects_duplicate_named_field_keys_in_struct_and_enum_variant() {
+        let def = DefinitionId {
+            crate_id: 1,
+            local_hash: 42,
+        };
+        let make_field = |key: FieldKey, offset: u64| FieldDescriptor {
+            key,
+            ty: TypeId(1),
+            offset,
+        };
+
+        // Struct with distinct names and transparent fields verifies.
+        let mut ok_struct = TypeTable::new();
+        ok_struct.insert(descriptor(1, TypeKind::Bool, 1));
+        ok_struct.insert(descriptor(
+            2,
+            TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![
+                        make_field(FieldKey::Name(StrId(1)), 0),
+                        make_field(FieldKey::Name(StrId(2)), 1),
+                        make_field(FieldKey::Transparent, 2),
+                        make_field(FieldKey::Transparent, 2),
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            2,
+        ));
+        ok_struct.verify().expect("unique struct field keys verify");
+
+        // Struct with duplicate `FieldKey::Name` is rejected (both small <=16 and large >16 paths).
+        for count in [2usize, 20usize] {
+            let mut dup_struct = TypeTable::new();
+            dup_struct.insert(descriptor(1, TypeKind::Bool, 1));
+            let mut fields: Vec<FieldDescriptor> = (0..count - 1)
+                .map(|i| make_field(FieldKey::Name(StrId(i as u32 + 1)), i as u64))
+                .collect();
+            fields.push(make_field(FieldKey::Name(StrId(1)), count as u64));
+            dup_struct.insert(descriptor(
+                2,
+                TypeKind::Adt {
+                    def,
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: StrId(0),
+                        fields,
+                    },
+                    meta: AdtMeta::default(),
+                },
+                2,
+            ));
+            let err = dup_struct
+                .verify()
+                .expect_err("duplicate struct field name must fail verify");
+            assert!(err.to_string().contains("duplicate field name"), "{err}");
+        }
+
+        // Enum sharing field names across DIFFERENT variants verifies; duplicate within ONE fails.
+        let mut ok_enum = TypeTable::new();
+        ok_enum.insert(descriptor(1, TypeKind::Bool, 1));
+        ok_enum.insert(descriptor(
+            2,
+            TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: StrId(10),
+                            fields: vec![make_field(FieldKey::Name(StrId(1)), 0)],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(11),
+                            fields: vec![make_field(FieldKey::Name(StrId(1)), 0)],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            2,
+        ));
+        ok_enum
+            .verify()
+            .expect("shared field names across distinct enum variants verify");
+
+        let mut dup_enum = TypeTable::new();
+        dup_enum.insert(descriptor(1, TypeKind::Bool, 1));
+        dup_enum.insert(descriptor(
+            2,
+            TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![VariantDescriptor {
+                        name: StrId(10),
+                        fields: vec![
+                            make_field(FieldKey::Name(StrId(7)), 0),
+                            make_field(FieldKey::Name(StrId(7)), 1),
+                        ],
+                        logical_discr: 0,
+                    }],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            2,
+        ));
+        let err = dup_enum
+            .verify()
+            .expect_err("duplicate enum variant field name must fail verify");
+        assert!(err.to_string().contains("duplicate field name"), "{err}");
     }
 }

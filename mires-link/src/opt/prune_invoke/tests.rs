@@ -3520,12 +3520,12 @@ fn monomorphic_typed_array_nv_helpers_prune_with_witness_parity() {
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
         let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(
-            stats.modified, 1,
-            "monomorphic TypedArray helper `{sym}` must prune"
+            stats.modified, 0,
+            "monomorphic TypedArray helper `{sym}` can unwind on capacity overflow and must keep cleanup edges"
         );
         assert_eq!(
             stats.witnesses_failed, 0,
-            "witness must accept monomorphic TypedArray helper `{sym}`"
+            "witness must agree with preserved cleanup edge for `{sym}`"
         );
     }
 }

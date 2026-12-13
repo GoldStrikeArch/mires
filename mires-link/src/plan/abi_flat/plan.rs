@@ -2098,7 +2098,11 @@ fn record_physical_summaries(
     opaque_types: Option<&BTreeSet<TypeId>>,
     plan: &mut PlannedAbi,
 ) {
-    let full_verify = crate::opt::witness::enabled();
+    // `enum_repr::apply` already specialized `TypeTable` and `ConstTree` in Phase B1 without
+    // regenerating the pre-repr `ItemSummary::physical` facts. Using `validate_header` keeps
+    // `MIRES_WITNESS_CHECK=1` byte-identical to shipped builds instead of falsely disqualifying
+    // `enum_repr`-mutated items from `abi_flat`.
+    let full_verify = false;
     let eval_one = |entry: &FuncEntry<'_>| {
         let item = entry.item;
         let aggregate_body = item

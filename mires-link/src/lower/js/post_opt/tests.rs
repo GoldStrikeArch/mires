@@ -156,6 +156,7 @@ fn folds_proven_nonneg_ushr_zero_and_safe_zero_add() {
                 ("xr".to_owned(), None),
                 ("xr_neg".to_owned(), None),
                 ("idx".to_owned(), None),
+                ("idx_unk".to_owned(), None),
                 ("z_int".to_owned(), None),
                 ("z_str".to_owned(), None),
             ]),
@@ -216,9 +217,20 @@ fn folds_proven_nonneg_ushr_zero_and_safe_zero_add() {
                     Box::new(ushr0(jsast::id("b"))),
                 )),
             ),
-            // `arr[0 + i]` -> `arr[i]`
+            // `arr[0 + (i >>> 0)]` -> `arr[i >>> 0]`; `arr[0 + i]` stays un-folded (unproven ident).
             jsast::assign_stmt(
                 jsast::AssignTarget::ident("idx"),
+                jsast::index(
+                    jsast::id("arr"),
+                    Expr::Binary(
+                        BinOp::Add,
+                        Box::new(Expr::Num(0.0)),
+                        Box::new(ushr0(jsast::id("i"))),
+                    ),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("idx_unk"),
                 jsast::index(
                     jsast::id("arr"),
                     Expr::Binary(
@@ -257,6 +269,7 @@ fn folds_proven_nonneg_ushr_zero_and_safe_zero_add() {
                 jsast::id("xr"),
                 jsast::id("xr_neg"),
                 jsast::id("idx"),
+                jsast::id("idx_unk"),
                 jsast::id("z_int"),
                 jsast::id("z_str"),
             ]))),
@@ -285,8 +298,12 @@ fn folds_proven_nonneg_ushr_zero_and_safe_zero_add() {
         "expected possibly-negative xor >>> 0 preserved: {printed}"
     );
     assert!(
-        printed.contains("idx = arr[i];"),
-        "expected arr[0 + i] folded to arr[i]: {printed}"
+        printed.contains("idx = arr[i >>> 0];"),
+        "expected arr[0 + (i >>> 0)] folded to arr[i >>> 0]: {printed}"
+    );
+    assert!(
+        printed.contains("idx_unk = arr[0 + i];"),
+        "arr[0 + arbitrary ident] must NOT fold: {printed}"
     );
     assert!(
         printed.contains("z_int = a & 31;"),

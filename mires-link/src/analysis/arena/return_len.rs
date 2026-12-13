@@ -466,7 +466,10 @@ impl<'a> ReturnVecLenCx<'a> {
 
     /// Matches a two-way conditional return guarded by a `bool` entry parameter (`fflate::h_map`).
     fn match_cond_bool_return(&self, returns: &[(RBlockId, ReturnVecLen)]) -> Option<ReturnVecLen> {
-        for b in &self.func.blocks {
+        for (bid, b) in self.func.blocks.iter_enumerated() {
+            if !self.doms.is_reachable(bid) {
+                continue;
+            }
             let RTerm::Switch {
                 scrut,
                 cases,
@@ -507,17 +510,68 @@ impl<'a> ReturnVecLenCx<'a> {
                 }] => (fb.block, tb.block),
                 _ => continue,
             };
-            if false_blk == true_blk {
+            if false_blk == true_blk
+                || bid == true_blk
+                || bid == false_blk
+                || !self.doms.dominates(bid, true_blk)
+                || !self.doms.dominates(bid, false_blk)
+            {
                 continue;
             }
-            let mut when_true = None;
-            let mut when_false = None;
+            let reachable_from = |start: RBlockId| -> BTreeSet<RBlockId> {
+                let mut seen = BTreeSet::new();
+                let mut stack = vec![start];
+                while let Some(cur) = stack.pop() {
+                    if !seen.insert(cur) {
+                        continue;
+                    }
+                    for succ in self.func.blocks[cur].term.successors() {
+                        if !seen.contains(&succ) {
+                            stack.push(succ);
+                        }
+                    }
+                }
+                seen
+            };
+            let reach_true = reachable_from(true_blk);
+            let reach_false = reachable_from(false_blk);
+            if reach_true.contains(&false_blk) || reach_false.contains(&true_blk) {
+                continue;
+            }
+            let mut when_true: Option<ReturnVecLen> = None;
+            let mut when_false: Option<ReturnVecLen> = None;
+            let mut all_exclusive = true;
             for (rb, len_s) in returns {
-                if self.doms.dominates(true_blk, *rb) {
+                let in_true = reach_true.contains(rb);
+                let in_false = reach_false.contains(rb);
+                if in_true == in_false {
+                    all_exclusive = false;
+                    break;
+                }
+                if in_true {
+                    if !self.doms.dominates(true_blk, *rb) || self.doms.dominates(false_blk, *rb) {
+                        all_exclusive = false;
+                        break;
+                    }
+                    if when_true.as_ref().is_some_and(|prev| prev != len_s) {
+                        all_exclusive = false;
+                        break;
+                    }
                     when_true = Some(len_s.clone());
-                } else if self.doms.dominates(false_blk, *rb) {
+                } else {
+                    if !self.doms.dominates(false_blk, *rb) || self.doms.dominates(true_blk, *rb) {
+                        all_exclusive = false;
+                        break;
+                    }
+                    if when_false.as_ref().is_some_and(|prev| prev != len_s) {
+                        all_exclusive = false;
+                        break;
+                    }
                     when_false = Some(len_s.clone());
                 }
+            }
+            if !all_exclusive {
+                continue;
             }
             if let (Some(wt), Some(wf)) = (when_true, when_false) {
                 return Some(ReturnVecLen::CondBoolParam {

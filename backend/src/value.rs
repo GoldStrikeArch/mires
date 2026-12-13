@@ -249,7 +249,7 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(IntWi
     }
     // Without an integer `repr` the discriminants are the compiler's own numbering, and a variant
     // is spelled by name instead.
-    def.repr().int?;
+    let int_repr = def.repr().int?;
     let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok()?;
     match layout.variants {
         Variants::Multiple {
@@ -262,6 +262,17 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(IntWi
             };
             let width = IntWidth::from_bits(integer.size().bits() as u32)?;
             Some((width, signed))
+        }
+        Variants::Single { .. } if def.variants().len() == 1 && !layout.is_zst() => {
+            // A 1-variant fieldless `#[repr(int)]` enum (e.g. `#[repr(u8)] enum One { A = 42 }`)
+            // is laid out as `Variants::Single` with `int_repr`'s non-zero integer size rather
+            // than `Variants::Multiple`; represent it directly as its discriminant number.
+            let (size, signed) = match int_repr {
+                rustc_abi::IntegerType::Fixed(integer, signed) => (integer.size(), signed),
+                rustc_abi::IntegerType::Pointer(signed) => (tcx.data_layout.pointer_size(), signed),
+            };
+            let width = IntWidth::from_bits(size.bits() as u32)?;
+            (layout.size == size).then_some((width, signed))
         }
         _ => None,
     }
@@ -521,7 +532,7 @@ pub(crate) fn needs_clone<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         ty::Adt(def, _) => !def.is_box(),
         ty::Tuple(tys) => !tys.is_empty(),
         ty::Array(..) => true,
-        ty::Closure(..) => true,
+        ty::Closure(..) | ty::CoroutineClosure(..) => true,
         _ => false,
     }
 }
@@ -568,7 +579,9 @@ pub(crate) fn field_key<'tcx>(
                 namer.adt_field_name(def.did(), def.is_enum(), variant_def(*def, variant), field);
             Some(FieldKey::Name(interns.intern_str(&name)))
         }
-        ty::Tuple(_) | ty::Closure(..) => Some(FieldKey::Index(field.as_u32())),
+        ty::Tuple(_) | ty::Closure(..) | ty::CoroutineClosure(..) => {
+            Some(FieldKey::Index(field.as_u32()))
+        }
         ty::Coroutine(def_id, args) => {
             coroutine_field_key(tcx, interns, *def_id, args, variant, field)
         }

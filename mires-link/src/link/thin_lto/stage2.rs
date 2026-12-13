@@ -639,8 +639,10 @@ impl EffectiveHeapState {
             || (heap.native_vec_enabled && !self.locked_native_modes.1)
     }
 
-    fn refresh_from_partition_facts(
+    fn refresh_from_partition_facts<F: std::borrow::Borrow<Func>>(
         &mut self,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
         plan: &ThinLtoPlan,
         repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
         opts: &Opts,
@@ -670,9 +672,17 @@ impl EffectiveHeapState {
             self.heap.native_string_enabled &= self.locked_native_modes.0;
             self.heap.native_vec_enabled &= self.locked_native_modes.1;
         }
-        if self.byte_views.mode() != ByteViewMode::RawByteDerefs {
-            self.heap.smi_u32_fields = plan.enum_repr.smi_u32_fields.clone();
-        }
+        self.heap.smi_u32_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
+            || plan.enum_repr.smi_u32_fields.is_empty()
+        {
+            BTreeSet::new()
+        } else {
+            crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+                table,
+                funcs,
+                &plan.enum_repr.smi_u32_fields,
+            )
+        };
         self.plain_box_only = solved.analysis.plain_box_only;
         self.has_int_to_ptr = solved.analysis.has_int_to_ptr;
     }
@@ -922,6 +932,16 @@ fn run_thin_lto_misses(
     }
 
     let mut eff_heap = EffectiveHeapState::from_plan(plan);
+    if eff_heap.byte_views.mode() != ByteViewMode::RawByteDerefs
+        && !plan.enum_repr.smi_u32_fields.is_empty()
+        && !built_funcs.is_empty()
+    {
+        eff_heap.heap.smi_u32_fields = crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+            table,
+            &built_funcs,
+            &plan.enum_repr.smi_u32_fields,
+        );
+    }
 
     // Whole-program B1 #1: `plan::native_types` (`Box`/`BTreeMap`/`HashMap`) before Phase O so
     // committed `repr.bodies` are excluded from Phase O inlining and refresh `HeapPlan` before
@@ -943,7 +963,7 @@ fn run_thin_lto_misses(
             crate::plan::native_types::plan_and_commit(table, &built_funcs, &repr_live, &repr_cx)
         });
         if !outcome.bodies.is_empty() {
-            eff_heap.refresh_from_partition_facts(plan, &outcome.bodies, opts);
+            eff_heap.refresh_from_partition_facts(table, &built_funcs, plan, &outcome.bodies, opts);
         }
         outcome
     } else {
@@ -1135,6 +1155,18 @@ fn run_thin_lto_misses(
             };
         }
     }
+    if !run_whole_program_b1
+        && eff_heap.byte_views.mode() != ByteViewMode::RawByteDerefs
+        && !plan.enum_repr.smi_u32_fields.is_empty()
+        && (!part_pre_abi.is_empty() || !extra_pre_abi.is_empty())
+    {
+        let all_refs = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
+        eff_heap.heap.smi_u32_fields = crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+            table,
+            &all_refs,
+            &plan.enum_repr.smi_u32_fields,
+        );
+    }
 
     let passes = PassConfig::from_opts(opts);
     // Whole-program B1 #2b: `FlatI64ArrayPlan` over post-O functions before `abi_flat` so
@@ -1293,8 +1325,7 @@ fn run_thin_lto_misses(
     // Skip disk persistence whenever region-scoped `fat_str` mutates global vtables/adapters,
     // post-O `prune_invoke` saw a witness failure, or post-O `byte_views`/`HeapPlan`/`ErasedCastFacts`
     // diverged on link-facade-observable flags from Stage 1's warm-hit plan.
-    let post_o_facade_changed = eff_heap.byte_views.raw_byte_derefs()
-        != plan.byte_views.raw_byte_derefs()
+    let post_o_facade_changed = eff_heap.byte_views.mode() != plan.byte_views.mode()
         || eff_heap.heap.typed_heap_mode != plan.heap.typed_heap_mode
         || eff_heap.heap.native_vec_enabled != plan.heap.native_vec_enabled
         || eff_heap.heap.native_string_enabled != plan.heap.native_string_enabled
@@ -1305,6 +1336,9 @@ fn run_thin_lto_misses(
         || eff_heap.heap.boxed_defs != plan.heap.boxed_defs
         || eff_heap.heap.boxed_non_adt_keys != plan.heap.boxed_non_adt_keys
         || eff_heap.heap.packed_arr_vec_types != plan.heap.packed_arr_vec_types
+        || eff_heap.heap.smi_u32_fields != plan.heap.smi_u32_fields
+        || eff_heap.plain_box_only != plan.plain_box_only
+        || eff_heap.has_int_to_ptr != plan.has_int_to_ptr
         || erased_cast_changed;
     let skip_disk_persist =
         fat_region.is_enabled() || post_o_witnesses_failed > 0 || post_o_facade_changed;

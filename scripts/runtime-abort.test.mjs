@@ -108,3 +108,71 @@ test('separate ESM runtime instances share the same abort registry', async () =>
   assert.equal(second.is_abort(abort), true);
   assert.equal(first.is_abort(errorOf(() => second.js_abort('other'))), true);
 });
+
+test('is_abort detects JS engine stack overflows without misclassifying ordinary RangeErrors or running Drops', () => {
+  const ctx = vm.createContext({ TextEncoder, TextDecoder });
+  vm.runInContext(source, ctx);
+  const rt = ctx.__rt;
+
+  const CtxRangeError = vm.runInContext('RangeError', ctx);
+  const CtxError = vm.runInContext('Error', ctx);
+
+  // V8, JSC/Bun (trailing period), and SpiderMonkey stack-overflow RangeErrors.
+  assert.equal(rt.is_abort(new CtxRangeError('Maximum call stack size exceeded')), true);
+  assert.equal(rt.is_abort(new CtxRangeError('Maximum call stack size exceeded.')), true);
+  assert.equal(rt.is_abort(new CtxRangeError('too much recursion')), true);
+
+  // Non-stack RangeErrors must NOT be misclassified as aborts.
+  assert.equal(rt.is_abort(new CtxRangeError('Invalid array length')), false);
+  assert.equal(rt.is_abort(new CtxRangeError('Invalid typed array length: -1')), false);
+  assert.equal(rt.is_abort(new CtxRangeError('toFixed() digits argument must be between 0 and 100')), false);
+  assert.equal(rt.is_abort(new CtxError('Maximum call stack size exceeded')), false);
+
+  // Subclass of RangeError or getter-based message cannot spoof a native stack-overflow RangeError.
+  class SubRangeError extends CtxRangeError {}
+  assert.equal(rt.is_abort(new SubRangeError('Maximum call stack size exceeded')), false);
+  const getterErr = new CtxRangeError('other');
+  let getterRan = false;
+  Object.defineProperty(getterErr, 'message', {
+    get() {
+      getterRan = true;
+      return 'Maximum call stack size exceeded';
+    },
+    configurable: true,
+  });
+  assert.equal(rt.is_abort(getterErr), false);
+  assert.equal(getterRan, false);
+
+  // Real JS recursion stack overflow across unwinding frames must never be caught by `js_catch_unwind`
+  // and must never run cleanup `Drop` handlers even at the exact stack-exhaustion boundary.
+  const result = vm.runInContext(
+    `(() => {
+      let maxDrops = 0;
+      for (let pad = 0; pad < 24; pad++) {
+        let drops = 0;
+        let caughtByCatchUnwind = false;
+        const recurse = (n) => {
+          try {
+            return recurse(n + 1) + 1;
+          } catch (e) {
+            if (__rt.is_abort(e)) throw e;
+            drops++;
+            throw e;
+          }
+        };
+        const padCall = (k) => (k > 0 ? padCall(k - 1) + 1 : recurse(0));
+        try {
+          const r = __rt.js_catch_unwind(() => padCall(pad), 0);
+          if (!r.ok) caughtByCatchUnwind = true;
+        } catch (e) {
+          if (!__rt.is_abort(e)) throw new Error('expected stack overflow to satisfy is_abort');
+        }
+        if (caughtByCatchUnwind) throw new Error('js_catch_unwind must rethrow stack overflow');
+        if (drops > maxDrops) maxDrops = drops;
+      }
+      return maxDrops;
+    })()`,
+    ctx,
+  );
+  assert.equal(result, 0);
+});

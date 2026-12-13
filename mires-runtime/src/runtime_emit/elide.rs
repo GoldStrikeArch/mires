@@ -147,7 +147,11 @@ impl ElisionPlan {
                 }
                 TableKeepRule::BoxesTable => {
                     table.kept_by.iter().any(|name| has(name))
-                        || (has("tail_ref") && !elide_tail_ref_boxes)
+                        || ((has("tail_ref")
+                            || has("_track_elem")
+                            || has("_track_field")
+                            || has("array_ref"))
+                            && !elide_tail_ref_boxes)
                         || (has("tail_slice") && !elide_rc)
                 }
             };

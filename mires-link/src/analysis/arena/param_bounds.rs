@@ -807,6 +807,7 @@ impl CountedPushLoopCx<'_> {
 
     fn verify_single_exit_and_post_uses(
         &self,
+        init_blk: RBlockId,
         header: RBlockId,
         true_blk: RBlockId,
         false_blk: RBlockId,
@@ -817,7 +818,7 @@ impl CountedPushLoopCx<'_> {
             if lb == header || !visited.insert(lb) {
                 continue;
             }
-            if lb == false_blk {
+            if lb == false_blk || !self.doms.dominates(header, lb) {
                 return false;
             }
             match self.func.blocks[lb].term {
@@ -829,6 +830,24 @@ impl CountedPushLoopCx<'_> {
                             stack.push(s);
                         }
                     }
+                }
+            }
+        }
+        // Reject counted push loops nested inside an outer loop when `cid` was initialized
+        // outside that outer loop: if `header` is reachable from `false_blk` without passing
+        // through `init_blk`, the inner loop can execute more than once without resetting `v`.
+        let mut post_seen = BTreeSet::new();
+        let mut post_stack = vec![false_blk];
+        while let Some(cur) = post_stack.pop() {
+            if cur == header {
+                return false;
+            }
+            if cur == init_blk || !post_seen.insert(cur) {
+                continue;
+            }
+            for s in self.func.blocks[cur].term.successors() {
+                if !post_seen.contains(&s) {
+                    post_stack.push(s);
                 }
             }
         }
@@ -899,7 +918,7 @@ pub(super) fn find_counted_push_loop_details(
             if has_backedge {
                 let (iv_c, bound_val, true_blk, false_blk) =
                     cx.match_counted_loop_header(cur, init_blk, push_blk, &preds[h_idx])?;
-                if !cx.verify_single_exit_and_post_uses(cur, true_blk, false_blk) {
+                if !cx.verify_single_exit_and_post_uses(init_blk, cur, true_blk, false_blk) {
                     return None;
                 }
                 return Some((push_blk, push_oi, iv_c, bound_val));

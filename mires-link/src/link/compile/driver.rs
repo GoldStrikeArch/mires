@@ -7305,10 +7305,14 @@ fn lower_all_streaming(
         for spill in lcx.plan.spill_names() {
             known_globals.insert(spill.as_str());
         }
+        let sentinel_err = lcx.plan.sentinel_err_name().map(JsName::as_str);
+        if let Some(se) = sentinel_err {
+            known_globals.insert(se);
+        }
         crate::lower::js::verify_ast::VerifyConfig {
             spills: lcx.plan.spill_names(),
             spills_exact: true,
-            sentinel_err: lcx.plan.sentinel_err_name().map(JsName::as_str),
+            sentinel_err,
             known_globals,
         }
     });
@@ -8954,10 +8958,14 @@ fn prepare_commits(
         for spill in plan.spill_names() {
             known_globals.insert(spill.as_str());
         }
+        let sentinel_err = plan.sentinel_err_name().map(JsName::as_str);
+        if let Some(se) = sentinel_err {
+            known_globals.insert(se);
+        }
         crate::lower::js::verify_ast::VerifyConfig {
             spills: plan.spill_names(),
             spills_exact: true,
-            sentinel_err: plan.sentinel_err_name().map(JsName::as_str),
+            sentinel_err,
             known_globals,
         }
     });
@@ -9110,10 +9118,14 @@ fn prepare_commits_sparse(
             for spill in plan.spill_names() {
                 known_globals.insert(spill.as_str());
             }
+            let sentinel_err = plan.sentinel_err_name().map(JsName::as_str);
+            if let Some(se) = sentinel_err {
+                known_globals.insert(se);
+            }
             crate::lower::js::verify_ast::VerifyConfig {
                 spills: plan.spill_names(),
                 spills_exact: true,
-                sentinel_err: plan.sentinel_err_name().map(JsName::as_str),
+                sentinel_err,
                 known_globals,
             }
         });
@@ -9303,6 +9315,18 @@ fn prepare_apply(
     let mut decl = lowered.decl;
     let mut names = lowered.names;
     crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
+    if let Some(cfg) = verify_cfg {
+        if opts.minify.is_enabled() {
+            if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&decl, cfg) {
+                let message = format!(
+                    "internal error: JS-AST invariant verification failed for `{}` after local minification: {}",
+                    item.name,
+                    crate::lower::js::verify_ast::format_errors(&errors),
+                );
+                return Err((message, Decline::Proof(ProofDecline::Witness)));
+            }
+        }
+    }
     // What the item costs minified, measured only when lane telemetry is requested so ordinary
     // links skip cloning, local-shortening, and compact-printing every item a second time.
     let bytes_min = if opts.needs_lane_telemetry() {

@@ -31,7 +31,9 @@
 //! [`NameStyle::Mangled`] (`-Cllvm-args=js-names=mangled`) restores the spike's raw v0 symbols,
 //! which is useful for telling a naming bug apart from a lowering bug.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::export::{
     parse_export_schema, ExportSchemaWire, EXPORT_SCHEMA_CONST_NAME, FROM_JS_SCHEMA_CONST_NAME,
@@ -282,16 +284,29 @@ impl<'tcx> Namer<'tcx> {
     /// would otherwise overwrite the tag with its own value, which is a silent wrong answer rather
     /// than a rejection. Structs are escaped the same way so that one field name has one spelling
     /// wherever it appears.
+    ///
+    /// When escaping or sanitization causes two fields within the same variant to map to the same
+    /// raw JavaScript identifier (for example `α` and `β`, `TAG` and `TAG_`, or `class` and
+    /// `_class`), colliding fields are deterministically disambiguated with `$f<field_idx>` while
+    /// leaving unique raw names and unique unmodified literal names untouched.
     pub(crate) fn field_name(variant: &ty::VariantDef, field: FieldIdx) -> String {
-        let name = variant.fields[field].name;
-        let name = name.as_str();
-        if name.starts_with(|c: char| c.is_ascii_digit()) {
-            format!("_{name}")
-        } else if name == crate::value::TAG {
-            format!("{name}_")
-        } else {
-            ident::sanitize_ident(name)
+        let target_raw = raw_field_name(variant.fields[field].name.as_str());
+        if variant.fields.len() <= 1 {
+            return target_raw.into_owned();
         }
+        if !target_raw.contains('$')
+            && variant.fields.iter_enumerated().all(|(idx, other)| {
+                idx == field || raw_field_name(other.name.as_str()) != target_raw
+            })
+        {
+            return target_raw.into_owned();
+        }
+        let names: Vec<&str> = variant
+            .fields
+            .iter()
+            .map(|field_def| field_def.name.as_str())
+            .collect();
+        resolve_field_name(&names, field.as_usize())
     }
 
     /// Returns the cached unified export/codec schema for `def_id`, evaluating the inherent consts
@@ -525,6 +540,88 @@ pub(crate) fn has_derived_from_js(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     find_inherent_const(tcx, def_id, FROM_JS_SCHEMA_CONST_NAME).is_some()
 }
 
+/// Raw unsuffixed JS property candidate for one Rust field name.
+fn raw_field_name(name: &str) -> Cow<'_, str> {
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        Cow::Owned(format!("_{name}"))
+    } else if name == crate::value::TAG {
+        Cow::Owned(format!("{name}_"))
+    } else if ident::is_plain_ident(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(ident::sanitize_ident(name))
+    }
+}
+
+/// Resolves every field in a struct or enum variant to a unique, valid, deterministic JS
+/// identifier distinct from [`crate::value::TAG`].
+fn resolve_variant_field_names(names: &[&str]) -> Vec<String> {
+    let bases: Vec<Cow<'_, str>> = names.iter().map(|name| raw_field_name(name)).collect();
+    let mut base_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut literal_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (name, base) in names.iter().zip(bases.iter()) {
+        *base_counts.entry(base.as_ref()).or_insert(0) += 1;
+        if base.as_ref() == *name {
+            *literal_counts.entry(base.as_ref()).or_insert(0) += 1;
+        }
+    }
+
+    let mut assigned: Vec<Option<String>> = vec![None; names.len()];
+    let mut claimed: BTreeSet<String> = BTreeSet::new();
+    claimed.insert(crate::value::TAG.to_owned());
+
+    for (idx, (name, base)) in names.iter().zip(bases.iter()).enumerate() {
+        let keep_base = base_counts[base.as_ref()] == 1
+            || (base.as_ref() == *name && literal_counts.get(base.as_ref()) == Some(&1));
+        if keep_base && claimed.insert(base.as_ref().to_owned()) {
+            assigned[idx] = Some(base.as_ref().to_owned());
+        }
+    }
+
+    for (idx, slot) in assigned.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        let base = bases[idx].as_ref();
+        let mut candidate = format!("{base}$f{idx}");
+        if claimed.contains(&candidate) {
+            let mut suffix = 0usize;
+            loop {
+                candidate = format!("{base}$f{idx}_{suffix}");
+                if !claimed.contains(&candidate) {
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        claimed.insert(candidate.clone());
+        *slot = Some(candidate);
+    }
+
+    assigned
+        .into_iter()
+        .map(|name| name.expect("invariant: every field assigned a unique JS name"))
+        .collect()
+}
+
+/// Resolves the field name at `field_idx` within `names`, matching [`Namer::field_name`]'s fast
+/// path and full disambiguator.
+fn resolve_field_name(names: &[&str], field_idx: usize) -> String {
+    let target_raw = raw_field_name(names[field_idx]);
+    if names.len() <= 1 {
+        return target_raw.into_owned();
+    }
+    if !target_raw.contains('$')
+        && names
+            .iter()
+            .enumerate()
+            .all(|(idx, other)| idx == field_idx || raw_field_name(other) != target_raw)
+    {
+        return target_raw.into_owned();
+    }
+    resolve_variant_field_names(names).swap_remove(field_idx)
+}
+
 /// Whether `name` is safe to use as an unquoted internal JS property identifier on a Rust struct
 /// or enum object without risking syntax errors or clobbering the enum discriminant key `"TAG"`.
 fn is_safe_internal_field_name(name: &str) -> bool {
@@ -698,5 +795,73 @@ mod tests {
         assert!(!is_safe_internal_field_name("0leading"));
         assert!(!is_safe_internal_field_name("class"));
         assert!(!is_safe_internal_field_name("default"));
+    }
+
+    #[test]
+    fn field_names_preserve_unique_defaults_and_disambiguate_collisions() {
+        let resolve_all = |names: &[&str]| -> Vec<String> {
+            let full = resolve_variant_field_names(names);
+            let fast: Vec<String> = (0..names.len())
+                .map(|idx| resolve_field_name(names, idx))
+                .collect();
+            assert_eq!(
+                fast, full,
+                "fast path and full resolver disagreed for {names:?}"
+            );
+            let unique: BTreeSet<&str> = full.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique.len(),
+                names.len(),
+                "collision in {names:?} -> {full:?}"
+            );
+            for ident in &full {
+                assert!(
+                    ident::is_plain_ident(ident),
+                    "invalid ident `{ident}` for {names:?}"
+                );
+                assert_ne!(ident, crate::value::TAG, "clobbered TAG for {names:?}");
+            }
+            full
+        };
+
+        // Non-colliding fields retain their exact existing names.
+        assert_eq!(resolve_all(&["x", "y"]), vec!["x", "y"]);
+        assert_eq!(resolve_all(&["0", "1"]), vec!["_0", "_1"]);
+        assert_eq!(resolve_all(&["TAG"]), vec!["TAG_"]);
+        assert_eq!(resolve_all(&["class"]), vec!["_class"]);
+        assert_eq!(resolve_all(&["α"]), vec!["_"]);
+
+        // Colliding Unicode fields become distinct valid JS identifiers.
+        assert_eq!(resolve_all(&["α", "β"]), vec!["_$f0", "_$f1"]);
+        assert_eq!(resolve_all(&["α", "β", "γ"]), vec!["_$f0", "_$f1", "_$f2"]);
+
+        // `TAG` vs `TAG_` keeps literal `TAG_` intact and disambiguates `TAG`.
+        assert_eq!(resolve_all(&["TAG", "TAG_"]), vec!["TAG_$f0", "TAG_"]);
+        assert_eq!(resolve_all(&["TAG_", "TAG"]), vec!["TAG_", "TAG_$f1"]);
+
+        // Reserved words colliding with `_<word>` keep literal `_<word>` and disambiguate the keyword.
+        assert_eq!(
+            resolve_all(&["class", "_class"]),
+            vec!["_class$f0", "_class"]
+        );
+        assert_eq!(
+            resolve_all(&["_class", "class"]),
+            vec!["_class", "_class$f1"]
+        );
+        assert_eq!(
+            resolve_all(&["default", "_default", "typeof", "_typeof"]),
+            vec!["_default$f0", "_default", "_typeof$f2", "_typeof"]
+        );
+
+        // Mixed ASCII/Unicode collision keeps literal `a_b`.
+        assert_eq!(
+            resolve_all(&["aαb", "a_b", "aβb"]),
+            vec!["a_b$f0", "a_b", "a_b$f2"]
+        );
+
+        // Adversarial inputs with `$` or duplicate strings still produce unique valid identifiers.
+        let adv = resolve_all(&["α", "_$f0", "β"]);
+        assert_eq!(adv[1], "_$f0");
+        assert_eq!(resolve_all(&["foo", "foo"]), vec!["foo$f0", "foo$f1"]);
     }
 }

@@ -139,6 +139,12 @@ impl<T: ?Sized> UnwindSafe for crate::sync::Mutex<T> {}
 impl<T: ?Sized> RefUnwindSafe for crate::sync::Mutex<T> {}
 impl<T: ?Sized> UnwindSafe for crate::sync::RwLock<T> {}
 impl<T: ?Sized> RefUnwindSafe for crate::sync::RwLock<T> {}
+impl UnwindSafe for crate::sync::Once {}
+impl RefUnwindSafe for crate::sync::Once {}
+impl<T: UnwindSafe> UnwindSafe for crate::sync::OnceLock<T> {}
+impl<T: RefUnwindSafe + UnwindSafe> RefUnwindSafe for crate::sync::OnceLock<T> {}
+impl<T: UnwindSafe, F: UnwindSafe> UnwindSafe for crate::sync::LazyLock<T, F> {}
+impl<T: RefUnwindSafe + UnwindSafe, F: UnwindSafe> RefUnwindSafe for crate::sync::LazyLock<T, F> {}
 impl<K, V, S> UnwindSafe for crate::collections::HashMap<K, V, S>
 where
     K: UnwindSafe,

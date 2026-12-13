@@ -525,6 +525,15 @@ pub fn call_effect_mask(
     args: &[crate::jir::repr::ValueId],
 ) -> Option<EffectMask> {
     let effects = standard_effect_mask(operation)?;
+    if operation == StandardOperation::FormatArgsToString {
+        let is_fmt_kernel = args.len() == 1
+            && args.first().copied().is_some_and(|v| {
+                func.values
+                    .get(v)
+                    .is_some_and(|def| def.carrier == crate::jir::repr::Carrier::FmtKernel)
+            });
+        return is_fmt_kernel.then_some(effects);
+    }
     if operation == StandardOperation::BTreeMapClone {
         let types = types?;
         let map_val = *args.first()?;

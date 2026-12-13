@@ -80,6 +80,7 @@
   "enabled_submodules": {
     "fmt": [
       "builders",
+      "float",
       "num"
     ],
     "num": [
@@ -121,7 +122,6 @@
   "skipped_modules": {
     "const_ptr": "Raw pointer provenance / const pointer casts beyond JS memory model",
     "error": "Depends on unstable error_generic_member_access / Provider API not enabled in mires-std",
-    "fmt::float": "Requires f16/f128 / float formatting internals",
     "intrinsics": "Tests target-specific LLVM/hardware intrinsics (SIMD, exact_div, etc.)",
     "num::clamp_magnitude": "Uses unstable feature `clamp_magnitude` not listed in coretests/tests/lib.rs",
     "num::dec2flt": "Uses extern C / float internals and f16/f128",

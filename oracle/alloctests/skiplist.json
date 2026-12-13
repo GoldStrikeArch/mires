@@ -17,6 +17,7 @@
     "num",
     "rc",
     "string",
+    "sync",
     "task"
   ],
   "enabled_modules": [
@@ -36,6 +37,7 @@
     "sort",
     "str",
     "string",
+    "sync",
     "task",
     "vec",
     "vec_deque"
@@ -46,25 +48,30 @@
     "c_str": "Requires std::os (not in mires-std)",
     "c_str2": "Links external C strlen (not provided by js-runtime=inline)",
     "heap": "Overaligned allocation requests (> 16B) fail on JS runtime heap",
-    "sync": "Requires std::sync::mpsc (not in mires-std)",
     "thin_box": "Compiles cleanly (4/16 ZST tests pass), but remaining 12/16 pack a 4B vtable header + differently-sized payload in one heap block (mixed-width retype guard) or require 64B alignment (>16B granule)"
   },
   "compile_skipped_tests": {
     "rc::into_from_weak_raw": "Compile-time refusal: Weak::into_raw casts RcInner<Box<&str>> ptr to Box<&str> ptr (`alloc/src/rc.rs:3446`)",
     "rc::test_into_from_raw_unsized": "Compile-time refusal: Rc::<str>::from_raw casts str ptr to RcInner<str> ptr (`alloc/src/rc.rs:1753`)",
-    "rc::test_into_from_weak_raw_unsized": "Compile-time refusal: Weak::<str>::from_raw casts str ptr to RcInner<str> ptr (`alloc/src/rc.rs:3544`)"
+    "rc::test_into_from_weak_raw_unsized": "Compile-time refusal: Weak::<str>::from_raw casts str ptr to RcInner<str> ptr (`alloc/src/rc.rs:3544`)",
+    "sync::into_from_weak_raw": "Compile-time refusal: Weak::into_raw casts ArcInner<Box<&str>> ptr to Box<&str> ptr (`alloc/src/sync.rs:3194`)",
+    "sync::test_into_from_raw_unsized": "Compile-time refusal: Arc::<str>::from_raw casts str ptr to ArcInner<str> ptr (`alloc/src/sync.rs:1916`)",
+    "sync::test_into_from_weak_raw_unsized": "Compile-time refusal: Weak::<str>::from_raw/into_raw casts str ptr to/from ArcInner<str> ptr (`alloc/src/sync.rs:3194,3291,3298`)"
   },
   "release_skipped_modules": {},
   "skipped_tests": {
     "rc::eq_unsized_slice": "Calls Rc::from_raw on dangling ZST slice pointer with no provenance (`addr` guard)",
     "str::utf8_char_counts": "Exceeds timeout under JS execution (exhaustive UTF-8 char count sweep)",
+    "sync::arc_doesnt_leak_allocator": "Arc::new_zeroed_slice_in casts custom Allocator zeroed byte buffer (filled with 0) to ArcInner<[MaybeUninit<usize>]> and writes .strong onto byte 0",
+    "sync::arc_drop_dereferenceable_race": "Spawns an OS thread via std::thread::spawn (single-threaded JS target)",
+    "sync::into_inner": "Spawns OS threads via std::thread::spawn (single-threaded JS target)",
+    "sync::manually_share_arc": "Spawns an OS thread via std::thread::spawn (single-threaded JS target)",
+    "sync::test_weak_count_locked": "Spawns an OS thread via std::thread::spawn (single-threaded JS target)",
     "vec::extract_if_consumed_panic": "Attempts recursive Mutex lock on single-threaded mires-std target",
     "vec::test_from_iter_specialization_with_iterator_adapters": "Asserts cross-type in-place Vec::from_iter buffer reuse (disabled by 0014-same-type-in-place-collect.patch)",
     "vec::test_in_place_specialization_step_up_down": "Asserts cross-type in-place Vec::from_iter buffer reuse (disabled by 0014-same-type-in-place-collect.patch)"
   },
   "release_skipped_tests": {
-    "slice::test_in_place_iterator_specialization": "Release NativeVec converts Box<[i32]> JS Array into Int32Array via nv_from_raw_ta, changing pointer identity (passes in dev)",
-    "slice::test_overflow_does_not_cause_segfault": "Release NativeVec reports capacity overflow via uncatchable __rt.js_abort rather than unwind panic (passes in dev)",
-    "slice::test_overflow_does_not_cause_segfault_managed": "Release NativeVec reports capacity overflow via uncatchable __rt.js_abort rather than unwind panic (passes in dev)"
+    "slice::test_in_place_iterator_specialization": "Release NativeVec converts Box<[i32]> JS Array into Int32Array via nv_from_raw_ta, changing pointer identity (passes in dev)"
   }
 }

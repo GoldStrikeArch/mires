@@ -407,6 +407,26 @@ const TAIL_REF_BOXES_READERS: &[&str] = &[
 /// Every `table_member` and `kept_by` entry is verified against `runtime/shim.js` by unit tests.
 const ELIDABLE_TABLES: &[ElidableTable] = &[
     ElidableTable {
+        table_member: "_addr_on_grow",
+        kept_by: &["_addr_mint"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_unwind_panic",
+        kept_by: &[
+            "is_panic",
+            "js_panic_error",
+            "js_catch_unwind",
+            "unwind_enter",
+            "unwind_exit",
+            "js_unwind_depth",
+            "js_set_unwind_depth",
+        ],
+        rule: TableKeepRule::DirectPresent,
+        replace_with_null: true,
+    },
+    ElidableTable {
         table_member: "_blocks",
         kept_by: &[
             "_register",

@@ -4,7 +4,7 @@
   "rustcToolchain": "nightly-2026-07-27",
   "upstreamRepo": "https://github.com/rust-lang/rust.git",
   "fastTierCount": 114,
-  "fullTierCount": 1069,
+  "fullTierCount": 1072,
   "categoryCounts": {
     "array-slice-vec": 46,
     "associated-consts": 20,
@@ -20,7 +20,7 @@
     "enum": 17,
     "enum-discriminant": 11,
     "for-loop-while": 46,
-    "functions-closures": 27,
+    "functions-closures": 28,
     "generic-associated-types": 7,
     "generics": 33,
     "impl-trait": 18,
@@ -30,7 +30,7 @@
     "loops": 3,
     "match": 29,
     "mir": 32,
-    "miri-pass": 80,
+    "miri-pass": 82,
     "nll": 17,
     "or-patterns": 16,
     "panics": 2,
@@ -541,6 +541,15 @@
       "tier": "fast"
     },
     {
+      "id": "miri_pass_mpsc",
+      "path": "src/tools/miri/tests/pass/mpsc.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "b940fa572f1406e0468cf4247fe2b57cf2316df4823bd26283ff2a27406e2d52",
+      "tier": "full"
+    },
+    {
       "id": "miri_pass_multi_arg_closure",
       "path": "src/tools/miri/tests/pass/multi_arg_closure.rs",
       "category": "miri-pass",
@@ -620,6 +629,15 @@
       "source": "miri-pass",
       "edition": "2021",
       "sha256": "382c26aa39adbe41f35a597be3197b8a5b043cc08375ecf96b4dc840403d0b31",
+      "tier": "full"
+    },
+    {
+      "id": "miri_pass_sendable_class",
+      "path": "src/tools/miri/tests/pass/sendable-class.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "c63987d3203e6d7cfd7a756fdef1344cdbf500dad5861d9ad136485e3af737c7",
       "tier": "full"
     },
     {
@@ -5549,6 +5567,15 @@
       "tier": "full"
     },
     {
+      "id": "functions_closures_closure_bounds_can_capture_chan",
+      "path": "tests/ui/functions-closures/closure-bounds-can-capture-chan.rs",
+      "category": "functions-closures",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "bcbb9f8d2f5902f805c2b9aea0543914dea2047c1b260d3abd90f19c55c30d2e",
+      "tier": "full"
+    },
+    {
       "id": "functions_closures_closure_to_fn_coercion_expected_types",
       "path": "tests/ui/functions-closures/closure_to_fn_coercion-expected-types.rs",
       "category": "functions-closures",
@@ -9698,33 +9725,17 @@
       ],
       "reason": "BUG-UPSTREAM-008: Release NativeString optimization reports String::capacity() == len() instead of RawVec growth capacity"
     },
-    "src/tools/miri/tests/pass/mpsc.rs": {
-      "kind": "stdlib-gap",
-      "api": "std::sync::mpsc",
-      "reason": "mires-std missing std::sync::mpsc (error[E0432]: unresolved import `std::sync::mpsc`)"
-    },
     "src/tools/miri/tests/pass/reentrant-println.rs": {
       "kind": "harness-or-allocator",
       "reason": "Reentrant println! inside Display::fmt bypasses native libtest stdout capture and interleaves with parallel native test output lines."
     },
-    "src/tools/miri/tests/pass/sendable-class.rs": {
-      "kind": "stdlib-gap",
-      "api": "std::sync::mpsc",
-      "reason": "mires-std missing std::sync::mpsc (error[E0432]: unresolved import `std::sync::mpsc`)"
-    },
     "src/tools/miri/tests/pass/shims/io.rs": {
-      "kind": "stdlib-gap",
-      "api": "std::io::IsTerminal",
-      "reason": "mires-std missing std::io::IsTerminal (error[E0432]: unresolved import `std::io::IsTerminal`)"
+      "kind": "harness-or-allocator",
+      "reason": "Compiles cleanly (std::io::IsTerminal is implemented), but explicitly calls panic!(\"unsupported OS\") unless cfg!(unix) || cfg!(windows) (Mires targets target_os = \"unknown\")."
     },
     "src/tools/miri/tests/pass/tls/tls_macro_drop_single_thread.rs": {
       "kind": "harness-or-allocator",
       "reason": "Native multi-threaded libtest runs thread_local! Drop on worker thread exit outside stdout capture, corrupting native test-line parsing."
-    },
-    "tests/ui/functions-closures/closure-bounds-can-capture-chan.rs": {
-      "kind": "stdlib-gap",
-      "api": "std::sync::mpsc",
-      "reason": "mires-std missing std::sync::mpsc (error[E0432]: unresolved import `std::sync::mpsc`)"
     }
   },
   "discoveredBugs": [

@@ -134,9 +134,7 @@ jobs:
 
       - name: build the sysroot
         if: steps.nightly.outputs.bump == 'yes'
-        env:
-          JS_EXTRA_ARGS: ""
-        run: bash scripts/build_sysroot.sh
+        run: ./target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --mires-root .
 
       - name: cargo tests
         if: steps.nightly.outputs.bump == 'yes'
@@ -190,7 +188,7 @@ jobs:
           Green on the new nightly, in this order:
 
           - \`scripts/build.sh\`, the backend, release
-          - \`scripts/build_sysroot.sh\`, \`core\` and \`alloc\` compiled by it
+          - \`cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --mires-root .\`, \`core\`, \`alloc\`, and \`std\` compiled by it
           - \`cargo test --workspace\`
           - \`scripts/test.sh --require-core\`
           - \`scripts/check.sh\`

@@ -347,9 +347,9 @@ test('tight synchronous loop of 10,000,000 ptr_align_mask calls does zero mintin
   assert.ok(elapsedMs < 5_000, `10M ptr_align_mask took ${elapsedMs} ms`)
 })
 
-test('chunk_slice accepts uninitialized POD Vec spare capacity and rejects indirect heap blocks', () => {
+test('chunk_slice supports arbitrary JS Array chunks (including non-scalar/indirect) and fails closed on invalid buffers', () => {
   const rt = runtime()
-  // Uninitialized POD byte heap block (`Vec<u8>::with_capacity(64)` spare capacity, all `undefined`).
+  // 1. Uninitialized POD byte heap block (`Vec<u8>::with_capacity(64)` spare capacity, all `undefined`).
   const raw = rt.alloc(64, 1)
   const cs = rt.chunk_slice({ $b: raw.$b, $o: 16, $w: 16 }, 3, 16)
   assert.equal(cs.$l, 3)
@@ -357,13 +357,85 @@ test('chunk_slice accepts uninitialized POD Vec spare capacity and rejects indir
   assert.equal(raw.$b[16], 1)
   assert.equal(raw.$b[31], 16)
 
-  // Heap block carrying indirect (cloneable) elements must still refuse chunk granularity.
+  // 2. Indirect/non-scalar JS Array chunks (`String`, `&str`, structs, `(i32, String)` tuples, `Option`).
+  const s0 = { s: 'aa', cap: 2 }
+  const s1 = { s: 'bb', cap: 2 }
+  const s2 = { s: 'cc', cap: 2 }
+  const s3 = { s: 'dd', cap: 2 }
   const ind = rt.alloc(32, 8)
   const indBlock = rt._blk_get(ind.$b)
   indBlock.cl = (x) => ({ ...x })
+  indBlock.es = 8
+  rt._put(ind.$b, 0, s0, true)
+  rt._put(ind.$b, 1, s1, true)
+  rt._put(ind.$b, 2, s2, true)
+  rt._put(ind.$b, 3, s3, true)
+  const ics = rt.chunk_slice({ $b: ind.$b, $o: 0, $w: 2 }, 2, 2)
+  assert.equal(ics.$l, 2)
+  assert.equal(ics.$b[0][0], s0)
+  assert.equal(ics.$b[0][1], s1)
+  assert.equal(ics.$b[1][0], s2)
+  assert.equal(ics.$b[1][1], s3)
+
+  // Mutating an element through the chunk view aliases storage and updates `_boxes`.
+  const sFresh = { s: 'zz', cap: 2 }
+  ics.$b[0][1] = sFresh
+  assert.equal(ind.$b[1], sFresh)
+  assert.equal(rt._boxes.get(sFresh).$b, ind.$b)
+  assert.equal(rt._boxes.get(sFresh).$o, 1)
+
+  // Whole-chunk swap through `read_array` + `write_array` + `overwrite` preserves `_boxes` and overlap safety.
+  const snap0 = rt.read_array({ $b: ics.$b, $o: 0 }, 2)
+  const snap1 = rt.read_array({ $b: ics.$b, $o: 1 }, 2)
+  rt.write_array({ $b: ics.$b, $o: 0 }, snap1)
+  rt.overwrite(ics.$b[1], snap0)
+  assert.deepEqual([ind.$b[0], ind.$b[1], ind.$b[2], ind.$b[3]], [s2, s3, s0, sFresh])
+  assert.equal(rt._boxes.get(s2).$o, 0)
+  assert.equal(rt._boxes.get(s3).$o, 1)
+  assert.equal(rt._boxes.get(s0).$o, 2)
+  assert.equal(rt._boxes.get(sFresh).$o, 3)
+
+  // Tuples `(i32, String)` and `&str` plain JS arrays work via `as_chunks` / `as_chunks_mut` / `array_windows`.
+  const pairs = [[1, { s: 'one', cap: 3 }], [2, { s: 'two', cap: 3 }], [3, { s: 'three', cap: 5 }]]
+  const pcs = rt.chunk_slice({ $b: pairs, $o: 0, $w: 2 }, 1, 2)
+  assert.equal(pcs.$b[0][0][0], 1)
+  assert.equal(pcs.$b[0][1][1].s, 'two')
+  // Overlapping window copy (`win1 = win0`) moves cleanly without clobbering.
+  const w0 = rt._element_view(pairs, 0, 2)
+  const w1 = rt._element_view(pairs, 1, 2)
+  rt.overwrite(w1, w0)
+  assert.deepEqual(pairs.map((p) => p[0]), [1, 1, 2])
+
+  // References `&T` pointing to another buffer must NOT have their `_boxes` clobbered when stored in a ref slice.
+  const otherBuf = [{ k: 10 }, { k: 20 }]
+  rt._track_elem(otherBuf, 0, 4)
+  const refArr = [otherBuf[0], otherBuf[1]]
+  const rcs = rt.chunk_slice({ $b: refArr, $o: 0, $w: 2 }, 1, 2)
+  rcs.$b[0][1] = otherBuf[0]
+  assert.equal(rt._boxes.get(otherBuf[0]).$b, otherBuf)
+  assert.equal(rt._boxes.get(otherBuf[0]).$o, 0)
+
+  // Fail-closed guards remain active: scaled `$s`, mismatched `$w`, OOB, non-array, freed.
   assert.throws(
-    () => rt.chunk_slice({ $b: ind.$b, $o: 0, $w: 2 }, 2, 2),
+    () => rt.chunk_slice({ $b: ind.$b, $o: 0, $s: 8, $w: 2 }, 1, 2),
     /holds no \[E; 2\] elements/,
+  )
+  assert.throws(
+    () => rt.chunk_slice({ $b: ind.$b, $o: 0, $w: 3 }, 1, 2),
+    /holds no \[E; 2\] elements/,
+  )
+  assert.throws(
+    () => rt.chunk_slice({ $b: pairs, $o: 0, $w: 2 }, 2, 2),
+    /holds no \[E; 2\] elements/,
+  )
+  assert.throws(
+    () => rt.chunk_slice({ $b: { notArr: true }, $o: 0, $w: 2 }, 1, 2),
+    /holds no \[E; 2\] elements/,
+  )
+  rt.dealloc(ind, 32, 8)
+  assert.throws(
+    () => rt.chunk_slice({ $b: ind.$b, $o: 0, $w: 2 }, 1, 2),
+    /freed/,
   )
 })
 
@@ -568,4 +640,161 @@ test('_live_addrs uses WeakRef without 512-slot eviction and _addrGone reclaims 
     ctx2.__rt.addr({ $b: [i], $o: 0 }, 4)
   }
   assert.equal(liveHeld.length, 20, 'with resolve_addr active, small non-heap mints register immediately')
+})
+
+test('Bug 1a/1b/1c/1d: struct field offsets, Rc identity-by-route, array strides, in-place growth, and >4KiB reuse', () => {
+  for (const enableBv of [false, true]) {
+    const rt = runtime()
+    if (!enableBv) rt._bv = null
+
+    // 1a. Struct field offsets (`&s.b - &s.a == 4, 8, 16`), large struct >16B granule, tuples, and nested fields.
+    const s = { a: 1, b: 2, c: 3n, d: 4 }
+    const pa = { $b: s, $o: 'a', $bo: 0, $ps: 24 }
+    const pb = { $b: s, $o: 'b', $bo: 4, $ps: 24 }
+    const pc = { $b: s, $o: 'c', $bo: 8, $ps: 24 }
+    const pd = { $b: s, $o: 'd', $bo: 16, $ps: 24 }
+    const aa = rt.addr(pa, 4)
+    const ab = rt.addr(pb, 4)
+    const ac = rt.addr(pc, 8)
+    const ad = rt.addr(pd, 4)
+    assert.equal((ab - aa) >>> 0, 4)
+    assert.equal((ac - aa) >>> 0, 8)
+    assert.equal((ad - aa) >>> 0, 16)
+    assert.equal(rt.addr_diff(pb, pa, 4), 4)
+    assert.equal(rt.addr_diff(pd, pa, 4), 16)
+    assert.equal(rt.ptr_cmp(pa, pb, 4), -1)
+    assert.equal(rt.ptr_cmp(pd, pc, 4), 1)
+    // Neighbor object minted immediately after must NOT collide with `s.d` (+16) because `$ps: 24` reserved 32B.
+    const neighbor = { x: 9 }
+    const aNeighbor = rt.addr(neighbor, 4)
+    assert.ok(aNeighbor >= aa + 32 || aNeighbor + 16 <= aa, `neighbor ${aNeighbor} overlapped struct [${aa}, ${aa + 24})`)
+
+    // Reordered tuple `(u8, u64)` where field 1 is at offset 0 and field 0 is at offset 8.
+    const tup = [7, 42n]
+    const pt1 = { $b: tup, $o: 1, $bo: 0 }
+    const pt0 = { $b: tup, $o: 0, $bo: 8 }
+    assert.equal((rt.addr(pt0, 1) - rt.addr(pt1, 8)) >>> 0, 8)
+    assert.equal(rt.ptr_cmp(pt1, pt0, 1), -1)
+
+    // Nested struct `Outer { head: u64, inner: Inner { x: u32, y: u32 } }` via `_track_field`.
+    const outer = { head: 0n, inner: { x: 1, y: 2 } }
+    const innerRef = rt._track_field(outer, 'inner', 8, 16)
+    assert.equal(innerRef, outer.inner)
+    const py = { $b: innerRef, $o: 'y', $bo: 4 }
+    assert.equal((rt.addr(py, 4) - rt.addr(outer, 16)) >>> 0, 12)
+    assert.equal((rt.addr(py, 4) - rt.addr(innerRef, 8)) >>> 0, 4)
+    assert.equal((rt.addr(innerRef, 8) - rt.addr(outer, 16)) >>> 0, 8)
+
+    // 1b. `Rc` identity-by-route (`p as usize === p as *const u8 as usize === (&*rc) as usize`).
+    // Indirect aggregate `Rc<MyStruct>`:
+    const rcAggBuf = rt.alloc(24, 8)
+    const rcAggInner = { strong: { _0: 1 }, weak: { _0: 1 }, value: { v: 99 } }
+    rt._put(rcAggBuf.$b, 0, rcAggInner, true)
+    const pAgg = rt.field_ptr(rcAggBuf, 'value', 1, 8)
+    const pAggU8 = rt.scale(pAgg, 8)
+    const pAggErased = rt.erase(pAgg, 8)
+    const aAgg1 = rt.addr(pAgg, 8)
+    const aAgg2 = rt.addr(pAggU8, 1)
+    const aAgg3 = rt.addr(rcAggInner.value, 8)
+    const aAgg4 = rt.addr(pAggErased, 1)
+    assert.equal(aAgg1, aAgg2, `Rc<Agg> direct vs *const u8 mismatch (bv=${enableBv})`)
+    assert.equal(aAgg1, aAgg3, `Rc<Agg> direct vs &*rc mismatch (bv=${enableBv})`)
+    assert.equal(aAgg1, aAgg4, `Rc<Agg> direct vs *const () mismatch (bv=${enableBv})`)
+    assert.equal((aAgg1 - rt.addr(rcAggBuf, 24)) >>> 0, 8)
+    assert.equal(rt.ptr_eq(pAgg, pAggU8), true)
+    assert.equal(rt.ptr_eq(pAgg, aAgg1), true)
+    assert.equal(rt.ptr_eq(pAggU8, aAgg1), true)
+    // Round-trip `Rc::from_raw` via `byte_sub(8)` + `unproject_field`.
+    assert.equal(rt.unproject_field(rt.offset(pAggU8, -8, 1), ['value', 8]), rcAggBuf)
+
+    // Primitive scalar `Rc<i32>` and 1-byte `Rc<u8>`:
+    const rcPrimBuf = rt.alloc(16, 4)
+    const rcPrimInner = { strong: { _0: 1 }, weak: { _0: 1 }, value: 123 }
+    rt._put(rcPrimBuf.$b, 0, rcPrimInner, true)
+    const pPrim = rt.field_ptr(rcPrimBuf, 'value', 0, 8)
+    const pPrimU8 = enableBv ? rt.scale_scalar(pPrim, 4, 'i32', false) : rt.scale(pPrim, 4)
+    assert.equal(rt.addr(pPrim, 4), rt.addr(pPrimU8, 1), `Rc<i32> direct vs *const u8 (bv=${enableBv})`)
+    assert.equal((rt.addr(pPrim, 4) - rt.addr(rcPrimBuf, 16)) >>> 0, 8)
+    assert.equal(rt.unproject_field(rt.offset(pPrimU8, -8, 1), ['value', 8]), rcPrimBuf)
+
+    const rcByteBuf = rt.alloc(12, 4)
+    const rcByteInner = { strong: { _0: 1 }, weak: { _0: 1 }, value: 7 }
+    rt._put(rcByteBuf.$b, 0, rcByteInner, true)
+    const pByte = rt.field_ptr(rcByteBuf, 'value', 2, 8)
+    assert.equal((rt.addr(pByte, 1) - rt.addr(rcByteBuf, 12)) >>> 0, 8)
+    assert.equal(rt.unproject_field(rt.offset(pByte, -8, 1), ['value', 8]), rcByteBuf)
+
+    // 1c. Array element stride (`[S; 3]`, `[[u32; 3]; 4]`, `Vec<[u16; 4]>`) via `_track_elem` and `array_ref`.
+    const structs = [{ a: 1, b: 2 }, { a: 3, b: 4 }, { a: 5, b: 6 }]
+    const st0 = rt._track_elem(structs, 0, 16)
+    const st1 = rt._track_elem(structs, 1, 16)
+    const st2 = rt._track_elem(structs, 2, 16)
+    assert.equal((rt.addr(st1, 16) - rt.addr(st0, 16)) >>> 0, 16)
+    assert.equal((rt.addr(st2, 16) - rt.addr(st0, 16)) >>> 0, 32)
+    assert.equal((rt.addr({ $b: st1, $o: 'b', $bo: 4 }, 4) - rt.addr({ $b: st0, $o: 'a', $bo: 0 }, 4)) >>> 0, 20)
+
+    const mat = [new Uint32Array([1, 2, 3]), new Uint32Array([4, 5, 6]), new Uint32Array([7, 8, 9]), new Uint32Array([10, 11, 12])]
+    const row0 = rt._track_elem(mat, 0, 12)
+    const row1 = rt._track_elem(mat, 1, 12)
+    assert.equal((rt.addr(row1, 12) - rt.addr(row0, 12)) >>> 0, 12)
+    assert.equal((rt.addr({ $b: row1, $o: 2 }, 4) - rt.addr({ $b: row0, $o: 0 }, 4)) >>> 0, 20)
+
+    // `array_ref` (used by `Vec<[u16; 4]>::iter()` / `get()`) tracks elements in `_boxes`.
+    const nvec = { buf: [new Uint16Array([1, 2, 3, 4]), new Uint16Array([5, 6, 7, 8])], len: 2 }
+    const v0 = rt.array_ref({ $b: nvec.buf, $o: 0 }, 4, 2)
+    const v1 = rt.array_ref({ $b: nvec.buf, $o: 1 }, 4, 2)
+    assert.equal((rt.addr(v1, 8) - rt.addr(v0, 8)) >>> 0, 8)
+
+    // In-place growth on Tier-A `t_realloc_arr` and NativeVec `_grow_arr` releases old minted span so no collision occurs.
+    const taBuf = { $b: [1, 2], $o: 0 }
+    const taAddr0 = rt.addr(taBuf, 4)
+    const other = [9, 9]
+    const otherAddr = rt.addr({ $b: other, $o: 0 }, 4)
+    rt.t_realloc_arr(taBuf, 1024)
+    const taAddr1 = rt.addr(taBuf, 4)
+    assert.notEqual(taAddr1, taAddr0)
+    assert.ok(taAddr1 >= otherAddr + 16 || taAddr1 + 4096 <= otherAddr)
+
+    const nvGrow = { buf: [1, 2], len: 2 }
+    const nvAddr0 = rt.addr({ $b: nvGrow.buf, $o: 0 }, 4)
+    const nvOther = [3, 4]
+    const nvOtherAddr = rt.addr({ $b: nvOther, $o: 0 }, 4)
+    rt.nv_reserve_arr(nvGrow, 2, 2048, 4, true, 100000)
+    const nvAddr1 = rt.addr({ $b: nvGrow.buf, $o: 0 }, 4)
+    assert.notEqual(nvAddr1, nvAddr0)
+    assert.ok(nvAddr1 >= nvOtherAddr + 16 || nvAddr1 + 8192 <= nvOtherAddr)
+  }
+
+  // 1d. Large-span (>4 KiB) reuse, coalescing, and splitting: 10,000 x 1 MiB alloc/observe/free NEVER exhausts 32-bit space!
+  const rt = runtime()
+  const ONE_MIB = 1024 * 1024
+  // First pin a live small block AFTER a 1 MiB block so `_addrNext` cannot simply rewind.
+  const firstBig = rt.alloc(ONE_MIB, 1)
+  const firstBigAddr = rt.addr(firstBig, 1)
+  const pin = rt.alloc(64, 1)
+  rt.addr(pin, 1)
+  const highWater = rt._addrNext
+  rt.dealloc(firstBig, ONE_MIB, 1)
+
+  for (let i = 0; i < 10_000; i++) {
+    const p = rt.alloc(ONE_MIB, 1)
+    const a = rt.addr(p, 1)
+    assert.equal(a, firstBigAddr, `iteration ${i} must reuse the freed 1 MiB span`)
+    rt.dealloc(p, ONE_MIB, 1)
+  }
+  assert.equal(rt._addrNext, highWater, '10,000 1 MiB alloc/free cycles must not bump _addrNext')
+
+  // Split 1 MiB into two 512 KiB allocations, free both in reverse order, coalesce back into 1 MiB.
+  const halfA = rt.alloc(ONE_MIB / 2, 1)
+  const halfB = rt.alloc(ONE_MIB / 2, 1)
+  const aHalfA = rt.addr(halfA, 1)
+  const aHalfB = rt.addr(halfB, 1)
+  assert.equal(aHalfA, firstBigAddr)
+  assert.equal(aHalfB, firstBigAddr + ONE_MIB / 2)
+  rt.dealloc(halfB, ONE_MIB / 2, 1)
+  rt.dealloc(halfA, ONE_MIB / 2, 1)
+  const coalesced = rt.alloc(ONE_MIB, 1)
+  assert.equal(rt.addr(coalesced, 1), firstBigAddr, 'adjacent freed halves must coalesce back into 1 MiB')
+  rt.dealloc(coalesced, ONE_MIB, 1)
+  rt.dealloc(pin, 64, 1)
 })

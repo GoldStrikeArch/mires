@@ -574,8 +574,20 @@ impl<'a> JsCx<'a> {
                     let discr_repr = table.int_repr(result_ty);
                     return Ok(jsast::cond(
                         jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
-                        value::discriminant_literal(table, shape.ty, shape.err_variant, discr_repr),
-                        value::discriminant_literal(table, shape.ty, shape.ok_variant, discr_repr),
+                        value::discriminant_literal_for(
+                            table,
+                            shape.ty,
+                            shape.err_variant,
+                            Some(result_ty),
+                            discr_repr,
+                        ),
+                        value::discriminant_literal_for(
+                            table,
+                            shape.ty,
+                            shape.ok_variant,
+                            Some(result_ty),
+                            discr_repr,
+                        ),
                     ));
                 }
                 Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
@@ -603,8 +615,20 @@ impl<'a> JsCx<'a> {
                     let discr_repr = table.int_repr(result_ty);
                     return Ok(jsast::cond(
                         jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
-                        value::discriminant_literal(table, shape_ty, none_variant, discr_repr),
-                        value::discriminant_literal(table, shape_ty, some_variant, discr_repr),
+                        value::discriminant_literal_for(
+                            table,
+                            shape_ty,
+                            none_variant,
+                            Some(result_ty),
+                            discr_repr,
+                        ),
+                        value::discriminant_literal_for(
+                            table,
+                            shape_ty,
+                            some_variant,
+                            Some(result_ty),
+                            discr_repr,
+                        ),
                     ));
                 }
                 _ => {}
@@ -617,10 +641,20 @@ impl<'a> JsCx<'a> {
                 return Ok(or_expr);
             }
             let discr_repr = table.int_repr(result_ty);
-            let none_lit =
-                value::discriminant_literal(table, info.enum_ty, info.none_variant, discr_repr);
-            let some_lit =
-                value::discriminant_literal(table, info.enum_ty, info.some_variant, discr_repr);
+            let none_lit = value::discriminant_literal_for(
+                table,
+                info.enum_ty,
+                info.none_variant,
+                Some(result_ty),
+                discr_repr,
+            );
+            let some_lit = value::discriminant_literal_for(
+                table,
+                info.enum_ty,
+                info.some_variant,
+                Some(result_ty),
+                discr_repr,
+            );
             if let Some(v) = super::super::i64_pair::const_i32(&or_expr) {
                 return Ok(if v == 0 { none_lit } else { some_lit });
             }

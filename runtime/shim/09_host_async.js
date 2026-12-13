@@ -80,6 +80,10 @@ globalThis.__rt.host_add = (left, right) => {
 
 globalThis.__rt.host_is_error = (value) => value instanceof Error;
 
+globalThis.__rt.host_bad_read = () => {
+  throw new TypeError("host value does not match its Rust representation");
+};
+
 globalThis.__rt.host_local_waker = (f) => ({
   data: f,
   vtable: ((target) => {
@@ -117,15 +121,27 @@ globalThis.__rt.host_spawn = (future, poll, drop) => {
     if (state.done || state.polling) return;
     state.scheduled = false;
     state.polling = true;
+    const ukey = Symbol.for("mires.unwind-state.v1");
+    const ust0 = globalThis[ukey];
+    const savedUnwind = ust0 ? ust0.d : 0;
     try {
       if (poll(state, waker)) finish();
     } catch (error) {
+      const ust = globalThis[ukey];
+      if (ust) ust.d = savedUnwind;
+      if (globalThis.__rt.is_abort(error)) {
+        state.done = true;
+        state.future = undefined;
+        throw error;
+      }
       // A thrown poll is terminal too. Release the pinned future before propagating the host
       // error. `finish` is idempotent, so a throwing drop reached from the ready path is not run
       // twice here.
       finish();
       throw error;
     } finally {
+      const ust = globalThis[ukey];
+      if (ust) ust.d = savedUnwind;
       state.polling = false;
     }
   };
@@ -157,8 +173,8 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
       state.scheduled = false;
       state.polling = true;
       const ukey = Symbol.for("mires.unwind-state.v1");
-      const ust = globalThis[ukey];
-      const savedUnwind = ust ? ust.d : 0;
+      const ust0 = globalThis[ukey];
+      const savedUnwind = ust0 ? ust0.d : 0;
       try {
         const settled = poll(state, waker);
         if (settled.TAG !== "Ready") return;
@@ -166,18 +182,27 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
         finish();
         (result.TAG === "Ok" ? resolve : reject)(result._0);
       } catch (error) {
+        const ust = globalThis[ukey];
         if (ust) ust.d = savedUnwind;
+        if (globalThis.__rt.is_abort(error)) {
+          state.done = true;
+          state.future = undefined;
+          reject(error);
+          return;
+        }
         // Promise executors turn throws into rejections, but first release the Rust future. This
         // keeps captured values from leaking and preserves drop-before-settle ordering.
         try {
           finish();
         } catch (dropError) {
-          if (ust) ust.d = savedUnwind;
+          const ust2 = globalThis[ukey];
+          if (ust2) ust2.d = savedUnwind;
           reject(dropError);
           return;
         }
         reject(error);
       } finally {
+        const ust = globalThis[ukey];
         if (ust) ust.d = savedUnwind;
         state.polling = false;
       }
@@ -475,15 +500,25 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
   if (!changed) return;
   const boxes = globalThis.__rt._boxes;
   if (boxes !== null) {
+    let es;
+    for (let i = 0; i < len; i++) {
+      const val = buf[off + i];
+      if (val !== null && typeof val === "object") {
+        const prev = boxes.get(val);
+        if (prev !== undefined && prev.$b === buf && prev.$es !== undefined) {
+          es = prev.$es;
+          break;
+        }
+      }
+    }
     for (let i = 0; i < len; i++) {
       const val = a[i];
       buf[off + i] = val;
       if (val !== null && typeof val === "object") {
-        const prev = boxes.get(val);
         boxes.set(
           val,
-          prev !== undefined && prev.$b === buf && prev.$es !== undefined
-            ? { $b: buf, $o: off + i, $es: prev.$es }
+          es !== undefined
+            ? { $b: buf, $o: off + i, $es: es }
             : { $b: buf, $o: off + i },
         );
       }
@@ -587,11 +622,24 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
     const v0 = buf[off];
     const v1 = buf[off + 1];
     if (v1.s < v0.s) {
+      const boxes = globalThis.__rt._boxes;
+      let es;
+      if (boxes !== null) {
+        const p0 = boxes.get(v0);
+        if (p0 !== undefined && p0.$b === buf && p0.$es !== undefined) {
+          es = p0.$es;
+        } else {
+          const p1 = boxes.get(v1);
+          if (p1 !== undefined && p1.$b === buf && p1.$es !== undefined) {
+            es = p1.$es;
+          }
+        }
+      }
       buf[off] = v1;
       buf[off + 1] = v0;
-      if (globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined) {
-        globalThis.__rt._boxes.set(v1, { $b: buf, $o: off });
-        globalThis.__rt._boxes.set(v0, { $b: buf, $o: off + 1 });
+      if (boxes !== null) {
+        boxes.set(v1, es !== undefined ? { $b: buf, $o: off, $es: es } : { $b: buf, $o: off });
+        boxes.set(v0, es !== undefined ? { $b: buf, $o: off + 1, $es: es } : { $b: buf, $o: off + 1 });
       }
     }
     return;
@@ -599,11 +647,27 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
   if (len <= 16) {
     const end = off + len;
     let changed = false;
+    let es;
+    const boxes = globalThis.__rt._boxes;
     for (let i = off + 1; i < end; i++) {
       const v = buf[i];
       const sv = v.s;
       if (sv < buf[i - 1].s) {
-        changed = true;
+        if (!changed) {
+          changed = true;
+          if (boxes !== null) {
+            for (let m = off; m < end; m++) {
+              const mv = buf[m];
+              if (mv !== null && typeof mv === "object") {
+                const prev = boxes.get(mv);
+                if (prev !== undefined && prev.$b === buf && prev.$es !== undefined) {
+                  es = prev.$es;
+                  break;
+                }
+              }
+            }
+          }
+        }
         let j = i - 1;
         buf[j + 1] = buf[j];
         j--;
@@ -614,11 +678,16 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
         buf[j + 1] = v;
       }
     }
-    if (changed && globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined) {
+    if (changed && boxes !== null) {
       for (let i = 0; i < len; i++) {
         const val = buf[off + i];
         if (val !== null && typeof val === "object") {
-          globalThis.__rt._boxes.set(val, { $b: buf, $o: off + i });
+          boxes.set(
+            val,
+            es !== undefined
+              ? { $b: buf, $o: off + i, $es: es }
+              : { $b: buf, $o: off + i },
+          );
         }
       }
     }
@@ -682,12 +751,29 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
     b = t;
   }
   if (!changed) return;
-  if (globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined) {
+  if (globalThis.__rt._boxes !== null) {
+    const boxes = globalThis.__rt._boxes;
+    let es;
+    for (let i = 0; i < len; i++) {
+      const val = buf[off + i];
+      if (val !== null && typeof val === "object") {
+        const prev = boxes.get(val);
+        if (prev !== undefined && prev.$b === buf && prev.$es !== undefined) {
+          es = prev.$es;
+          break;
+        }
+      }
+    }
     for (let i = 0; i < len; i++) {
       const val = a[i];
       buf[off + i] = val;
       if (val !== null && typeof val === "object") {
-        globalThis.__rt._boxes.set(val, { $b: buf, $o: off + i });
+        boxes.set(
+          val,
+          es !== undefined
+            ? { $b: buf, $o: off + i, $es: es }
+            : { $b: buf, $o: off + i },
+        );
       }
     }
   } else {

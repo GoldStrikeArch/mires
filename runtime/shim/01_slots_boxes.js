@@ -121,6 +121,49 @@ globalThis.__rt.box = (value) => {
   return slot;
 };
 
+globalThis.__rt._track_elem = (buf, idx, es) => {
+  const v = buf[idx];
+  if (
+    v !== null && typeof v === "object" &&
+    globalThis.__rt._boxes !== null &&
+    !(_has_boxed && globalThis.__rt._boxed.has(buf))
+  ) {
+    const cur = globalThis.__rt._boxes.get(v);
+    if (cur === undefined || cur.$b[cur.$o] !== v) {
+      globalThis.__rt._boxes.set(v, es > 1 ? { $b: buf, $o: idx, $es: es } : { $b: buf, $o: idx });
+    } else if (cur.$b === buf && cur.$o === idx && cur.$es === undefined && cur.$s === undefined && es > 1) {
+      globalThis.__rt._boxes.set(v, { $b: buf, $o: idx, $es: es });
+    }
+  }
+  return v;
+};
+
+globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
+  const v = typeof key === "string" && !Object.prototype.hasOwnProperty.call(obj, key) ? undefined : obj[key];
+  if (obj !== null && typeof obj === "object" && globalThis.__rt._boxes !== null) {
+    if (parent !== undefined && parent !== null && typeof parent === "object" && parent.$b !== undefined) {
+      const pcur = globalThis.__rt._boxes.get(obj);
+      if (pcur === undefined || pcur.$b[pcur.$o] !== obj) {
+        globalThis.__rt._boxes.set(obj, parent);
+      }
+    }
+    if (v !== null && typeof v === "object") {
+      const cur = globalThis.__rt._boxes.get(v);
+      if (
+        cur === undefined ||
+        cur.$b[cur.$o] !== v ||
+        (cur.$b === obj && cur.$o === key && cur.$bo === undefined)
+      ) {
+        const slot = ps !== undefined && ps > 16
+          ? { $b: obj, $o: key, $f: 1, $bo: bo, $ps: ps }
+          : { $b: obj, $o: key, $f: 1, $bo: bo };
+        globalThis.__rt._boxes.set(v, slot);
+      }
+    }
+  }
+  return v;
+};
+
 // A pointer projected into a non-zero-sized field at layout offset zero. The
 // slot keeps the original containing pointer and its element size because the
 // two pointers have the same address even though their JavaScript places and

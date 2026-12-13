@@ -88,6 +88,28 @@ globalThis.__rt.array_ref = (p, n, es) => {
         const ev = globalThis.__rt._element_view_of.get(held);
         if (ev !== undefined && ev.es === undefined) ev.es = es;
       }
+      if (
+        held !== null && typeof held === "object" &&
+        globalThis.__rt._boxes !== null &&
+        p.$b !== null && typeof p.$b === "object" &&
+        typeof p.$o === "number" &&
+        !(_has_boxed && globalThis.__rt._boxed.has(p.$b))
+      ) {
+        const totalEs = es !== undefined ? n * es : undefined;
+        const cur = globalThis.__rt._boxes.get(held);
+        if (cur === undefined || cur.$b[cur.$o] !== held) {
+          globalThis.__rt._boxes.set(
+            held,
+            totalEs !== undefined && totalEs > 1 ? { $b: p.$b, $o: p.$o, $es: totalEs } : { $b: p.$b, $o: p.$o },
+          );
+        } else if (
+          cur.$b === p.$b && cur.$o === p.$o &&
+          cur.$es === undefined && cur.$s === undefined &&
+          totalEs !== undefined && totalEs > 1
+        ) {
+          globalThis.__rt._boxes.set(held, { $b: p.$b, $o: p.$o, $es: totalEs });
+        }
+      }
       return held;
     }
   }
@@ -183,7 +205,7 @@ globalThis.__rt._element_view = (buf, off, n, es) => {
         if (typeof prop === "string") {
           const idx = parseIdx(prop);
           if (idx >= 0 && idx < n) {
-            buf[off + idx] = value;
+            _ev_store_elem(buf, off + idx, value);
             return true;
           }
         }
@@ -221,17 +243,54 @@ globalThis.__rt._element_view = (buf, off, n, es) => {
       Object.defineProperty(view, i, {
         get: () => buf[off + i],
         set: (value) => {
-          buf[off + i] = value;
+          _ev_store_elem(buf, off + i, value);
         },
         enumerable: true,
         configurable: true,
       });
     }
   }
-  globalThis.__rt._element_view_of.set(view, { buf, off, n, es });
+  globalThis.__rt._element_view_of.set(view, {
+    buf,
+    off,
+    n,
+    es,
+    set: (values) => _ev_write_slice(buf, off, n, values),
+  });
   views.set(key, view);
   return view;
 };
+function _ev_store_elem(buf, at, val) {
+  const prev = buf[at];
+  buf[at] = val;
+  if (val !== null && typeof val === "object" && globalThis.__rt._boxes !== null) {
+    const boxes = globalThis.__rt._boxes;
+    const existing = boxes.get(val);
+    if (existing !== undefined && existing.$b === buf) {
+      boxes.set(val, existing.$es !== undefined ? { $b: buf, $o: at, $es: existing.$es } : { $b: buf, $o: at });
+    } else if (existing === undefined) {
+      const prevBox = prev !== null && typeof prev === "object" ? boxes.get(prev) : undefined;
+      if (prevBox !== undefined && prevBox.$b === buf) {
+        boxes.set(val, prevBox.$es !== undefined ? { $b: buf, $o: at, $es: prevBox.$es } : { $b: buf, $o: at });
+      } else {
+        const blk = globalThis.__rt._blk_get(buf);
+        if (blk !== undefined && blk.cl !== undefined) {
+          boxes.set(val, blk.es > 1 ? { $b: buf, $o: at, $es: blk.es } : { $b: buf, $o: at });
+        }
+      }
+    }
+  }
+}
+function _ev_write_slice(buf, at, n, value) {
+  const ev = globalThis.__rt._element_view_of !== null && value !== null && typeof value === "object"
+    ? globalThis.__rt._element_view_of.get(value)
+    : undefined;
+  if (ev !== undefined && ev.buf === buf && at > ev.off) {
+    for (let k = n - 1; k >= 0; k--) _ev_store_elem(buf, at + k, value[k]);
+  } else {
+    for (let k = 0; k < n; k++) _ev_store_elem(buf, at + k, value[k]);
+  }
+}
 
 // write_array(p, values): stores `values` element by element at `p`, the write
 // half of read_array. Element by element, never a rebind: the elements live in
@@ -252,7 +311,11 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
       if (globalThis.__rt._element_view_of !== null) {
         const ev = globalThis.__rt._element_view_of.get(old);
         if (ev !== undefined) {
-          for (let i = 0; i < ev.n; i++) ev.buf[ev.off + i] = values[i];
+          if (ev.set !== undefined) {
+            ev.set(values);
+          } else {
+            for (let i = 0; i < ev.n; i++) ev.buf[ev.off + i] = values[i];
+          }
           return;
         }
       }
@@ -374,127 +437,110 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
     }
     const isTyped = ArrayBuffer.isView(srcBuf) && !(srcBuf instanceof DataView);
     const isArr = !isTyped && Array.isArray(srcBuf);
-    if ((isTyped || isArr) && typeof baseOff === "number" && baseOff >= 0 && baseOff + len * width <= srcBuf.length) {
+    const srcBlk = isArr ? globalThis.__rt._blk_get(srcBuf) : undefined;
+    const arrValid = isArr && (srcBlk === undefined || srcBlk.typed === undefined || srcBlk.typed === srcBuf);
+    if ((isTyped || arrValid) && typeof baseOff === "number" && baseOff >= 0 && baseOff + len * width <= srcBuf.length) {
       if (len === 0 && !isTyped && srcBuf.length === 0) {
         return { $b: srcBuf, $o: baseOff, $l: 0 };
       }
-      const sample = len > 0 ? srcBuf[baseOff] : srcBuf[0];
-      let isScalar = isTyped || len === 0 ||
-        typeof sample === "number" || typeof sample === "bigint" || typeof sample === "boolean" ||
-        (ArrayBuffer.isView(sample) && !(sample instanceof DataView)) ||
-        (globalThis.__rt._chunk_view_of !== null && globalThis.__rt._chunk_view_of.has(srcBuf)) ||
-        (Array.isArray(sample) && (sample.length === 0 || typeof sample[0] === "number" || typeof sample[0] === "bigint" || typeof sample[0] === "boolean"));
-      if (!isScalar && sample === undefined) {
-        const blk = globalThis.__rt._blk_get(srcBuf);
-        isScalar = blk === undefined || blk.cl === undefined;
+      if (globalThis.__rt._chunk_views === null) globalThis.__rt._chunk_views = new WeakMap();
+      if (globalThis.__rt._chunk_view_of === null) globalThis.__rt._chunk_view_of = new WeakMap();
+      let byKey = globalThis.__rt._chunk_views.get(srcBuf);
+      if (byKey === undefined) {
+        byKey = new Map();
+        globalThis.__rt._chunk_views.set(srcBuf, byKey);
       }
-      if (isScalar) {
-        if (globalThis.__rt._chunk_views === null) globalThis.__rt._chunk_views = new WeakMap();
-        if (globalThis.__rt._chunk_view_of === null) globalThis.__rt._chunk_view_of = new WeakMap();
-        let byKey = globalThis.__rt._chunk_views.get(srcBuf);
-        if (byKey === undefined) {
-          byKey = new Map();
-          globalThis.__rt._chunk_views.set(srcBuf, byKey);
-        }
-        const key = width < 65536 ? baseOff * 65536 + width : baseOff + ":" + width;
-        let view = byKey.get(key);
-        if (view === undefined) {
-          const parseIdx = globalThis.__rt._parse_idx;
-          const vs = globalThis.__rt._view_sym;
-          _has_views = true;
-          if (isTyped) {
-            const elemCache = new Map();
-            const es = srcBuf.BYTES_PER_ELEMENT;
-            view = new Proxy([], {
-              get(_t, prop, receiver) {
-                if (prop === vs) return 1;
-                if (prop === "length") return Math.floor(Math.max(0, srcBuf.length - baseOff) / width);
-                if (typeof prop === "string") {
-                  const idx = parseIdx(prop);
-                  if (idx >= 0) {
-                    let sub = elemCache.get(idx);
-                    if (sub === undefined) {
-                      const at = baseOff + idx * width;
-                      sub = _tag_view(srcBuf.subarray(at, at + width));
-                      if (globalThis.__rt._element_view_of === null) {
-                        globalThis.__rt._element_view_of = new WeakMap();
-                      }
-                      globalThis.__rt._element_view_of.set(sub, { buf: srcBuf, off: at, n: width, es });
-                      elemCache.set(idx, sub);
-                    }
-                    return sub;
-                  }
-                }
-                return Reflect.get(_t, prop, receiver);
-              },
-              set(_t, prop, value, receiver) {
-                if (typeof prop === "string") {
-                  const idx = parseIdx(prop);
-                  if (idx >= 0) {
-                    srcBuf.set(value, baseOff + idx * width);
-                    return true;
-                  }
-                }
-                return Reflect.set(_t, prop, value, receiver);
-              },
-              has(_t, prop) {
-                if (typeof prop === "string") {
-                  const idx = parseIdx(prop);
-                  if (idx >= 0) {
-                    return baseOff + (idx + 1) * width <= srcBuf.length;
-                  }
-                }
-                return Reflect.has(_t, prop);
-              },
-            });
-            globalThis.__rt._chunk_view_of.set(view, { buf: srcBuf, off: baseOff, width, es });
-          } else {
-            view = new Proxy([], {
-              get(_t, prop, receiver) {
-                if (prop === vs) return 1;
-                if (prop === "length") return Math.floor(Math.max(0, srcBuf.length - baseOff) / width);
-                if (typeof prop === "string") {
-                  const idx = parseIdx(prop);
-                  if (idx >= 0) {
-                    return globalThis.__rt._element_view(srcBuf, baseOff + idx * width, width);
-                  }
-                }
-                return Reflect.get(_t, prop, receiver);
-              },
-              set(_t, prop, value, receiver) {
-                if (typeof prop === "string") {
-                  const idx = parseIdx(prop);
-                  if (idx >= 0) {
+      const key = width < 65536 ? baseOff * 65536 + width : baseOff + ":" + width;
+      let view = byKey.get(key);
+      if (view === undefined) {
+        const parseIdx = globalThis.__rt._parse_idx;
+        const vs = globalThis.__rt._view_sym;
+        _has_views = true;
+        if (isTyped) {
+          const elemCache = new Map();
+          const es = srcBuf.BYTES_PER_ELEMENT;
+          view = new Proxy([], {
+            get(_t, prop, receiver) {
+              if (prop === vs) return 1;
+              if (prop === "length") return Math.floor(Math.max(0, srcBuf.length - baseOff) / width);
+              if (typeof prop === "string") {
+                const idx = parseIdx(prop);
+                if (idx >= 0) {
+                  let sub = elemCache.get(idx);
+                  if (sub === undefined) {
                     const at = baseOff + idx * width;
-                    const ev = globalThis.__rt._element_view_of !== null && value !== null && typeof value === "object"
-                      ? globalThis.__rt._element_view_of.get(value)
-                      : undefined;
-                    if (ev !== undefined && ev.buf === srcBuf && at > ev.off) {
-                      for (let k = width - 1; k >= 0; k--) srcBuf[at + k] = value[k];
-                    } else {
-                      for (let k = 0; k < width; k++) srcBuf[at + k] = value[k];
+                    sub = _tag_view(srcBuf.subarray(at, at + width));
+                    if (globalThis.__rt._element_view_of === null) {
+                      globalThis.__rt._element_view_of = new WeakMap();
                     }
-                    return true;
+                    globalThis.__rt._element_view_of.set(sub, { buf: srcBuf, off: at, n: width, es });
+                    elemCache.set(idx, sub);
                   }
+                  return sub;
                 }
-                return Reflect.set(_t, prop, value, receiver);
-              },
-              has(_t, prop) {
-                if (typeof prop === "string") {
-                  const idx = parseIdx(prop);
-                  if (idx >= 0) {
-                    return baseOff + (idx + 1) * width <= srcBuf.length;
-                  }
+              }
+              return Reflect.get(_t, prop, receiver);
+            },
+            set(_t, prop, value, receiver) {
+              if (typeof prop === "string") {
+                const idx = parseIdx(prop);
+                if (idx >= 0) {
+                  srcBuf.set(value, baseOff + idx * width);
+                  return true;
                 }
-                return Reflect.has(_t, prop);
-              },
-            });
-            globalThis.__rt._chunk_view_of.set(view, { buf: srcBuf, off: baseOff, width });
-          }
-          byKey.set(key, view);
+              }
+              return Reflect.set(_t, prop, value, receiver);
+            },
+            has(_t, prop) {
+              if (typeof prop === "string") {
+                const idx = parseIdx(prop);
+                if (idx >= 0) {
+                  return baseOff + (idx + 1) * width <= srcBuf.length;
+                }
+              }
+              return Reflect.has(_t, prop);
+            },
+          });
+          globalThis.__rt._chunk_view_of.set(view, { buf: srcBuf, off: baseOff, width, es });
+        } else {
+          const elemEs = srcBlk !== undefined && srcBlk.es > 0 ? srcBlk.es : undefined;
+          view = new Proxy([], {
+            get(_t, prop, receiver) {
+              if (prop === vs) return 1;
+              if (prop === "length") return Math.floor(Math.max(0, srcBuf.length - baseOff) / width);
+              if (typeof prop === "string") {
+                const idx = parseIdx(prop);
+                if (idx >= 0) {
+                  return globalThis.__rt._element_view(srcBuf, baseOff + idx * width, width, elemEs);
+                }
+              }
+              return Reflect.get(_t, prop, receiver);
+            },
+            set(_t, prop, value, receiver) {
+              if (typeof prop === "string") {
+                const idx = parseIdx(prop);
+                if (idx >= 0) {
+                  _ev_write_slice(srcBuf, baseOff + idx * width, width, value);
+                  return true;
+                }
+              }
+              return Reflect.set(_t, prop, value, receiver);
+            },
+            has(_t, prop) {
+              if (typeof prop === "string") {
+                const idx = parseIdx(prop);
+                if (idx >= 0) {
+                  return baseOff + (idx + 1) * width <= srcBuf.length;
+                }
+              }
+              return Reflect.has(_t, prop);
+            },
+          });
+          globalThis.__rt._chunk_view_of.set(view, elemEs !== undefined ? { buf: srcBuf, off: baseOff, width, es: elemEs } : { buf: srcBuf, off: baseOff, width });
         }
-        return { $b: view, $o: 0, $l: len };
+        byKey.set(key, view);
       }
+      return { $b: view, $o: 0, $l: len };
     }
   }
   throw __rt.abort_error(new Error(
@@ -590,6 +636,11 @@ globalThis.__rt.erase = (p, size, kind) => {
   if (p.$pr !== undefined) {
     out.$pr = p.$pr;
     out.$ps = p.$ps;
+  } else if (p.$ps !== undefined) {
+    out.$ps = p.$ps;
+  }
+  if (p.$bo !== undefined) {
+    out.$bo = p.$bo;
   }
   if (p.$pv !== undefined) {
     out.$pv = p.$pv;
@@ -630,14 +681,13 @@ globalThis.__rt.erase_indirect = (p, size) => {
             : p;
           globalThis.__rt._boxes.set(v, slot);
         } else if (
-          size !== undefined &&
-          size > 1 &&
           cur.$b === p.$b &&
           cur.$o === p.$o &&
-          cur.$es === undefined &&
-          cur.$s === undefined
+          cur.$s === undefined &&
+          ((size !== undefined && size > 1 && cur.$es === undefined) ||
+            (p.$bo !== undefined && cur.$bo === undefined))
         ) {
-          globalThis.__rt._boxes.set(v, globalThis.__rt.erase(cur, size));
+          globalThis.__rt._boxes.set(v, size !== undefined && size > 1 ? globalThis.__rt.erase(p, size) : p);
         }
       }
       return v;
@@ -778,8 +828,8 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
     if (globalThis.__rt._fm_of === null) globalThis.__rt._fm_of = new WeakMap();
     globalThis.__rt._fm_of.set(p.$b, fm);
   }
-  if (typeof p.$o === "string" || p.$f === 1) {
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $s: size };
+  if (typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined) {
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $s: size };
   }
   return { $b: p.$b, $o: p.$o * size, $s: size };
 };
@@ -851,7 +901,7 @@ globalThis.__rt._byte_store = (buf, elem, lane, parts, byte) => {
 };
 let _fbuf_w = null;
 
-globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps) => {
+globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps, bo) => {
   if (_has_byte_views && buf !== null && typeof buf === "object") {
     const inner = globalThis.__rt._byte_view_of.get(buf);
     if (inner !== undefined) buf = inner.buf;
@@ -890,7 +940,16 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps) => {
     cacheKey = tag + ":p:" + top.$o + ":" + ps;
   }
   let view = views.get(cacheKey);
-  if (view !== undefined) return view;
+  if (view !== undefined) {
+    if (bo !== undefined || ps !== undefined) {
+      const info = globalThis.__rt._byte_view_of.get(view);
+      if (info !== undefined) {
+        if (bo !== undefined && info.bo === undefined) info.bo = bo;
+        if (ps !== undefined && (info.ps === undefined || ps > info.ps)) info.ps = ps;
+      }
+    }
+    return view;
+  }
   const single = key !== undefined;
   if (!single && pr === undefined && globalThis.__rt._is_le && ArrayBuffer.isView(buf)
       && !(buf instanceof DataView) && buf.BYTES_PER_ELEMENT === size) {
@@ -970,6 +1029,8 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps) => {
   const info = pr === undefined
     ? { buf, size, kind, signed, key }
     : { buf, size, kind, signed, key, pr, ps };
+  if (bo !== undefined) info.bo = bo;
+  if (ps !== undefined && info.ps === undefined) info.ps = ps;
   globalThis.__rt._byte_view_of.set(view, info);
   _has_byte_views = true;
   return view;
@@ -984,12 +1045,15 @@ globalThis.__rt._unwrap_view = (p) => {
     if (p.$ps !== undefined) outerPs = p.$ps;
     p = p.$pr;
   }
-  const f = p.$f !== undefined && p.$s === undefined && p.$w === undefined;
-  const fk = f ? p.$o : undefined;
+  let hasBo = p.$bo !== undefined;
+  let f = !hasBo && p.$f !== undefined && p.$s === undefined && p.$w === undefined;
+  let fk = f ? p.$o : undefined;
+  let fOff;
+  let ps = p.$ps;
   let buf = p.$b;
-  let off = typeof p.$o === "number" ? p.$o : 0;
-  let key = typeof p.$o === "number" ? undefined : p.$o;
-  let inBytes = p.$s !== undefined;
+  let off = hasBo ? p.$bo : (typeof p.$o === "number" ? p.$o : 0);
+  let key = hasBo || typeof p.$o !== "number" ? p.$o : undefined;
+  let inBytes = hasBo || p.$s !== undefined;
   let es = p.$s !== undefined ? p.$s : (p.$es !== undefined ? p.$es : outerPs);
   let w = p.$w;
   let evEs;
@@ -1078,10 +1142,32 @@ globalThis.__rt._unwrap_view = (p) => {
     }
     if (globalThis.__rt._field_view_of !== null) {
       const fvo = globalThis.__rt._field_view_of.get(buf);
-      if (fvo !== undefined && off === 0 && !inBytes) {
-        buf = fvo.obj;
-        key = fvo.key;
-        continue;
+      if (fvo !== undefined) {
+        if (fvo.ps !== undefined && (ps === undefined || fvo.ps > ps)) ps = fvo.ps;
+        if (fvo.bo !== undefined) {
+          off = (inBytes ? off : off * (es !== undefined ? es : 1)) + fvo.bo;
+          inBytes = true;
+          hasBo = true;
+          f = false;
+          buf = fvo.obj;
+          key = fvo.key;
+          continue;
+        }
+        if (fvo.f) {
+          f = true;
+          fk = fvo.key;
+          fOff = inBytes ? off : off * (es !== undefined ? es : 1);
+          off = 0;
+          inBytes = true;
+          buf = fvo.obj;
+          key = fvo.key;
+          continue;
+        }
+        if (inBytes || off === 0) {
+          buf = fvo.obj;
+          key = fvo.key;
+          continue;
+        }
       }
     }
     if (globalThis.__rt._pod_view_of !== null) {
@@ -1135,6 +1221,11 @@ globalThis.__rt._unwrap_view = (p) => {
           fOff: base.f ? off : undefined,
         };
       }
+      if (bv.bo !== undefined) {
+        off += bv.bo;
+        hasBo = true;
+      }
+      if (bv.ps !== undefined && (ps === undefined || bv.ps > ps)) ps = bv.ps;
       inBytes = true;
       es = bv.size;
       if (bv.key !== undefined) key = bv.key;
@@ -1177,7 +1268,7 @@ globalThis.__rt._unwrap_view = (p) => {
     }
     break;
   }
-  return { buf, off, key, inBytes, es, w, evEs, flatMul, f, fk };
+  return { buf, off, key, inBytes, es, w, evEs, flatMul, f, fk, fOff, ps, hasBo };
 };
 
 // Normalizes byte-granular pointers (scaled non-scalar slots, `_byte_view`,
@@ -1437,7 +1528,7 @@ globalThis.__rt._bv_enable = (() => {
         if (bv.signed !== signed) {
           buf = globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
             ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
-            : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps);
+            : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps, bv.bo);
         }
         return { $b: buf, $o: p.$o, $l: len };
       }
@@ -1458,7 +1549,7 @@ globalThis.__rt._bv_enable = (() => {
           }
           return { $b: p.$b, $o: typeof p.$o === "number" ? p.$o * p.$es : 0, $l: 0 };
         }
-        const single = typeof p.$o !== "number" || p.$pr !== undefined;
+        const single = typeof p.$o !== "number" || p.$pr !== undefined || p.$bo !== undefined;
         const boff = single ? 0 : p.$o * p.$es;
         if (len > 0) {
           const cap = single ? p.$es : p.$b.length * p.$es;
@@ -1470,7 +1561,7 @@ globalThis.__rt._bv_enable = (() => {
           }
         }
         const view = globalThis.__rt._byte_view(
-          p.$b, p.$es, p.$sk, signed, single ? p.$o : undefined, p.$pr, p.$ps !== undefined ? p.$ps : p.$es,
+          p.$b, p.$es, p.$sk, signed, single ? p.$o : undefined, p.$pr, p.$ps !== undefined ? p.$ps : p.$es, p.$bo,
         );
         return { $b: view, $o: boff, $l: len };
       }
@@ -1492,7 +1583,7 @@ globalThis.__rt._bv_enable = (() => {
           return {
             $b: globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
               ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
-              : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps),
+              : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps, bv.bo),
             $o: p.$o,
             $l: p.$l,
           };
@@ -1582,6 +1673,7 @@ globalThis.__rt._bv_enable = (() => {
           right.$pr === undefined &&
           typeof left.$b !== "number" &&
           a.$s === b.$s &&
+          (left.$o === right.$o || (a.$bo === undefined && b.$bo === undefined)) &&
           !(_has_byte_views && globalThis.__rt._byte_view_of.has(left.$b))
         ) {
           return left.$o === right.$o;
@@ -1596,17 +1688,44 @@ globalThis.__rt._bv_enable = (() => {
         if (ba !== undefined) return ba === num;
         if (u.buf !== null && typeof u.buf === "object") {
           let ub = u.buf;
+          let uOff = u.off;
+          let uInB = u.inBytes;
+          let uStep = uInB ? 1 : (u.es !== undefined ? u.es : (u.evEs !== undefined ? u.evEs : 1));
+          const flatMul = u.flatMul || 1;
+          if (u.f && typeof ub === "object" && ub !== null && Object.prototype.hasOwnProperty.call(ub, u.fk)) {
+            const held = ub[u.fk];
+            if (held !== null && typeof held === "object") {
+              ub = held;
+              uOff = u.fOff !== undefined ? u.fOff : 0;
+            }
+          }
           if (_has_boxed && globalThis.__rt._boxed.has(ub) && ub[0] !== null && typeof ub[0] === "object") {
             ub = ub[0];
+          }
+          while (typeof ub === "object" && ub !== null && globalThis.__rt._boxes !== null) {
+            const slot = globalThis.__rt._boxes.get(ub);
+            if (slot === undefined || slot.$b === ub || slot.$b[slot.$o] !== ub || (_has_boxed && globalThis.__rt._boxed.has(slot.$b))) break;
+            const curBytes = uInB ? uOff : (uOff * uStep) / flatMul;
+            if (slot.$bo !== undefined) {
+              uOff = curBytes + slot.$bo;
+              uStep = 1;
+              uInB = true;
+            } else {
+              const sBlk = globalThis.__rt._blk_get(slot.$b);
+              const sStep = slot.$s !== undefined ? 1 : (sBlk !== undefined ? sBlk.es : (slot.$es !== undefined ? slot.$es : 1));
+              uOff = curBytes + (typeof slot.$o === "number" ? slot.$o * sStep : 0);
+              uStep = 1;
+              uInB = true;
+            }
+            ub = slot.$b;
           }
           const base = globalThis.__rt._addrs.get(ub);
           if (base !== undefined) {
             const blk = globalThis.__rt._blk_get(ub);
-            const step = u.inBytes
+            const effStep = uInB
               ? 1
               : (u.es !== undefined ? u.es : (u.evEs !== undefined ? u.evEs : (blk !== undefined ? blk.es : 1)));
-            const flatMul = u.flatMul || 1;
-            return ((base + (u.off * step) / flatMul) >>> 0) === num;
+            return ((base + (uInB ? uOff : (uOff * effStep) / flatMul)) >>> 0) === num;
           }
         }
         return false;
@@ -1686,7 +1805,65 @@ globalThis.__rt._bv_enable = (() => {
         }
         return false;
       }
-      if (lu.buf !== ru.buf || lu.key !== ru.key) {
+      if (lu.buf !== ru.buf && globalThis.__rt._boxes !== null) {
+        if (_has_boxed && typeof lu.buf === "object" && lu.buf !== null && globalThis.__rt._boxed.has(lu.buf) && lu.buf[0] !== null && typeof lu.buf[0] === "object") {
+          lu.buf = lu.buf[0];
+        }
+        if (_has_boxed && typeof ru.buf === "object" && ru.buf !== null && globalThis.__rt._boxed.has(ru.buf) && ru.buf[0] !== null && typeof ru.buf[0] === "object") {
+          ru.buf = ru.buf[0];
+        }
+        if (lu.buf !== ru.buf) {
+          while (typeof lu.buf === "object" && lu.buf !== null) {
+            const slot = globalThis.__rt._boxes.get(lu.buf);
+            if (slot === undefined || slot.$b === lu.buf || slot.$b[slot.$o] !== lu.buf || (_has_boxed && globalThis.__rt._boxed.has(slot.$b))) break;
+            const lBlk = globalThis.__rt._blk_get(lu.buf);
+            const lStep = lu.inBytes ? 1 : (lu.es !== undefined ? lu.es : (lu.evEs !== undefined ? lu.evEs : (lBlk !== undefined ? lBlk.es : (ArrayBuffer.isView(lu.buf) && lu.buf.BYTES_PER_ELEMENT ? lu.buf.BYTES_PER_ELEMENT : 1))));
+            const curBytes = lu.inBytes ? lu.off : (lu.off * lStep) / (lu.flatMul || 1);
+            if (slot.$bo !== undefined) {
+              lu.off = curBytes + slot.$bo;
+              lu.key = slot.$o;
+            } else {
+              const sBlk = globalThis.__rt._blk_get(slot.$b);
+              const sStep = slot.$s !== undefined ? 1 : (sBlk !== undefined ? sBlk.es : (slot.$es !== undefined ? slot.$es : 1));
+              lu.off = curBytes + (typeof slot.$o === "number" ? slot.$o * sStep : 0);
+              lu.key = undefined;
+            }
+            lu.inBytes = true;
+            lu.hasBo = true;
+            lu.flatMul = 1;
+            lu.es = undefined;
+            lu.evEs = undefined;
+            lu.buf = slot.$b;
+            if (lu.buf === ru.buf) break;
+          }
+        }
+        if (lu.buf !== ru.buf) {
+          while (typeof ru.buf === "object" && ru.buf !== null) {
+            const slot = globalThis.__rt._boxes.get(ru.buf);
+            if (slot === undefined || slot.$b === ru.buf || slot.$b[slot.$o] !== ru.buf || (_has_boxed && globalThis.__rt._boxed.has(slot.$b))) break;
+            const rBlk = globalThis.__rt._blk_get(ru.buf);
+            const rStep = ru.inBytes ? 1 : (ru.es !== undefined ? ru.es : (ru.evEs !== undefined ? ru.evEs : (rBlk !== undefined ? rBlk.es : (ArrayBuffer.isView(ru.buf) && ru.buf.BYTES_PER_ELEMENT ? ru.buf.BYTES_PER_ELEMENT : 1))));
+            const curBytes = ru.inBytes ? ru.off : (ru.off * rStep) / (ru.flatMul || 1);
+            if (slot.$bo !== undefined) {
+              ru.off = curBytes + slot.$bo;
+              ru.key = slot.$o;
+            } else {
+              const sBlk = globalThis.__rt._blk_get(slot.$b);
+              const sStep = slot.$s !== undefined ? 1 : (sBlk !== undefined ? sBlk.es : (slot.$es !== undefined ? slot.$es : 1));
+              ru.off = curBytes + (typeof slot.$o === "number" ? slot.$o * sStep : 0);
+              ru.key = undefined;
+            }
+            ru.inBytes = true;
+            ru.hasBo = true;
+            ru.flatMul = 1;
+            ru.es = undefined;
+            ru.evEs = undefined;
+            ru.buf = slot.$b;
+            if (lu.buf === ru.buf) break;
+          }
+        }
+      }
+      if (lu.buf !== ru.buf || (lu.key !== ru.key && !(lu.hasBo && ru.hasBo) && !(lu.hasBo && ru.key === undefined) && !(ru.hasBo && lu.key === undefined))) {
         if (a.$f !== undefined && !lu.inBytes && a.$w === undefined && a.$b !== null && typeof a.$b === "object" &&
             ru.key === undefined && !ru.inBytes && ru.off === 0 && _has_boxed && globalThis.__rt._boxed.has(ru.buf) &&
             Object.prototype.hasOwnProperty.call(a.$b, a.$o) && a.$b[a.$o] === ru.buf[0]) {
@@ -1719,6 +1896,10 @@ globalThis.__rt._bv_enable = (() => {
       }
       const lFlat = lu.flatMul || 1;
       const rFlat = ru.flatMul || 1;
+      if (lu.key !== undefined && lu.key === ru.key) {
+        if (lu.hasBo && !ru.hasBo && !ru.inBytes && ru.off === 0 && a.$s === undefined) return true;
+        if (ru.hasBo && !lu.hasBo && !lu.inBytes && lu.off === 0 && b.$s === undefined) return true;
+      }
       if (lu.inBytes && ru.inBytes) return (lu.off >>> 0) === (ru.off >>> 0);
       if (!lu.inBytes && !ru.inBytes) return lu.off * rFlat === ru.off * lFlat;
       if (lu.inBytes) {
@@ -1839,9 +2020,11 @@ globalThis.__rt._bv_enable = (() => {
             return p.$pv;
           }
           if (bv.key !== undefined && p.$o === 0) {
-            return bv.pr !== undefined
-              ? { $b: bv.buf, $o: bv.key, $pr: bv.pr, $ps: bv.ps }
-              : { $b: bv.buf, $o: bv.key };
+            if (bv.pr !== undefined) return { $b: bv.buf, $o: bv.key, $pr: bv.pr, $ps: bv.ps };
+            const out = { $b: bv.buf, $o: bv.key };
+            if (bv.bo !== undefined) out.$bo = bv.bo;
+            if (bv.ps !== undefined) out.$ps = bv.ps;
+            return out;
           }
           if (bv.key === undefined && p.$o % size === 0) return { $b: bv.buf, $o: p.$o / size };
         }
@@ -1905,7 +2088,7 @@ globalThis.__rt._bv_enable = (() => {
           if (bv.signed !== signed) {
             const view = globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
               ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
-              : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps);
+              : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps, bv.bo);
             return p.$pv !== undefined ? { $b: view, $o: p.$o, $pv: p.$pv, $po: p.$po } : { $b: view, $o: p.$o };
           }
           return p;
@@ -1955,9 +2138,11 @@ globalThis.__rt._bv_enable = (() => {
               "mires: byte offset " + p.$o + " leaves its scalar field",
             ));
           }
-          return bv.pr !== undefined
-            ? { $b: bv.buf, $o: bv.key, $pr: bv.pr, $ps: bv.ps }
-            : { $b: bv.buf, $o: bv.key };
+          if (bv.pr !== undefined) return { $b: bv.buf, $o: bv.key, $pr: bv.pr, $ps: bv.ps };
+          const out = { $b: bv.buf, $o: bv.key };
+          if (bv.bo !== undefined) out.$bo = bv.bo;
+          if (bv.ps !== undefined) out.$ps = bv.ps;
+          return out;
         }
         if (p.$o % size !== 0) {
           throw __rt.abort_error(new Error(
@@ -1982,18 +2167,21 @@ globalThis.__rt._bv_enable = (() => {
             const off = p.$o * scalar.size + scalar.phase;
             const ibv = _has_byte_views ? globalThis.__rt._byte_view_of.get(scalar.buf) : undefined;
             if (ibv !== undefined && ibv.signed !== signed) {
-              return { $b: globalThis.__rt._byte_view(ibv.buf, ibv.size, ibv.kind, signed, ibv.key, ibv.pr, ibv.ps), $o: off };
+              return { $b: globalThis.__rt._byte_view(ibv.buf, ibv.size, ibv.kind, signed, ibv.key, ibv.pr, ibv.ps, ibv.bo), $o: off };
             }
             return { $b: scalar.buf, $o: off };
           }
         }
         if (p.$sk !== undefined) {
-          const single = typeof p.$o !== "number" || p.$pr !== undefined;
+          const single = typeof p.$o !== "number" || p.$pr !== undefined || p.$bo !== undefined;
           const view = globalThis.__rt._byte_view(
-            p.$b, p.$es, p.$sk, signed, single ? p.$o : undefined, p.$pr, p.$ps !== undefined ? p.$ps : p.$es,
+            p.$b, p.$es, p.$sk, signed, single ? p.$o : undefined, p.$pr, p.$ps !== undefined ? p.$ps : p.$es, p.$bo,
           );
           if (p.$pr !== undefined) return { $b: view, $o: 0, $pv: p, $po: 0 };
           return { $b: view, $o: single ? 0 : p.$o * p.$es };
+        }
+        if (typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined) {
+          return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $s: p.$es };
         }
         return { $b: p.$b, $o: typeof p.$o === "number" ? p.$o * p.$es : 0, $s: p.$es };
       }
@@ -2143,8 +2331,8 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
       return { $b: scalar.buf, $o: p.$o * size + scalar.phase };
     }
   }
-  if (typeof p.$o !== "number" || p.$f === 1) {
-    return { $b: globalThis.__rt._byte_view(p.$b, size, kind, !!signed, p.$o), $o: 0 };
+  if (typeof p.$o !== "number" || p.$f === 1 || p.$bo !== undefined) {
+    return { $b: globalThis.__rt._byte_view(p.$b, size, kind, !!signed, p.$o, undefined, p.$ps, p.$bo), $o: 0 };
   }
   return { $b: globalThis.__rt._byte_view(p.$b, size, kind, !!signed), $o: p.$o * size };
 };
@@ -2165,7 +2353,7 @@ globalThis.__rt.byte_sign = (p, signed) => {
       if (bv !== undefined && bv.signed !== signed) {
         const view = globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
           ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
-          : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps);
+          : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps, bv.bo);
         if (p.$l !== undefined) return { $b: view, $o: p.$o, $l: p.$l };
         return p.$pv !== undefined ? { $b: view, $o: p.$o, $pv: p.$pv, $po: p.$po } : { $b: view, $o: p.$o };
       }

@@ -4954,7 +4954,7 @@ fn a_reference_read_out_of_a_place_is_a_raw_pointer_to_its_pointee() {
     );
     assert_eq!(
         js,
-        "function f($v0, $v1, $v2, $v3) {\n  let $cell = [];\n  same(__rt.box($v0.r), __rt.box($v1));\n  same(__rt.box($v2[1]), { $b: $v0, $o: \"r\" });\n  $cell[0] = $v1;\n  same(__rt.box($cell[0]), $v3);\n}\n"
+        "function f($v0, $v1, $v2, $v3) {\n  let $cell = [];\n  same(__rt.box($v0.r), __rt.box($v1));\n  same(__rt.box(__rt._track_elem($v2, 1, 8)), { $b: $v0, $o: \"r\" });\n  $cell[0] = $v1;\n  same(__rt.box($cell[0]), $v3);\n}\n"
     );
 }
 

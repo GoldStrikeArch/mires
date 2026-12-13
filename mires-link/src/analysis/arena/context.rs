@@ -152,8 +152,6 @@ pub(super) struct FuncArenaContext {
     /// Which arena field (scalar field or element of a `Vec<Idx>` field) an SSA value was loaded
     /// from.
     pub loaded_from: IndexVec<ValueId, Option<FieldLoadOrigin>>,
-    /// Which `(elem_def, ArenaHandle)` an SSA value is a pre-push length of (after push completes).
-    pub pre_push_valid: IndexVec<ValueId, Option<(DefinitionId, ArenaHandle)>>,
     /// Direct calls returning a value that might be a `ReturnArenaIndex`.
     pub call_ret_arenas: IndexVec<ValueId, Option<CallRetArenaEntry>>,
     /// Local worklist `Vec<T>` cell (like `todo: Vec<(JsValue, usize)>` in `nested`) whose popped
@@ -208,7 +206,6 @@ pub(super) struct ArenaContextBuilder<'a> {
     field_ref_arena: IndexVec<ValueId, Option<(DefinitionId, u32, ArenaHandle)>>,
     inner_vec_slice_arena: IndexVec<ValueId, Option<(DefinitionId, u32, ArenaHandle)>>,
     loaded_from: IndexVec<ValueId, Option<FieldLoadOrigin>>,
-    pre_push_valid: IndexVec<ValueId, Option<(DefinitionId, ArenaHandle)>>,
     call_ret_arenas: IndexVec<ValueId, Option<CallRetArenaEntry>>,
     arenas_per_def: BTreeMap<DefinitionId, BTreeSet<ArenaHandle>>,
     len_of_arena_defs: IndexVec<ValueId, Option<ArenaLenDef>>,
@@ -319,7 +316,6 @@ impl<'a> ArenaContextBuilder<'a> {
             field_ref_arena: IndexVec::from_elem(None, n),
             inner_vec_slice_arena: IndexVec::from_elem(None, n),
             loaded_from: IndexVec::from_elem(None, n),
-            pre_push_valid: IndexVec::from_elem(None, n),
             call_ret_arenas: IndexVec::from_fn(n, |_| None),
             arenas_per_def: BTreeMap::new(),
             len_of_arena_defs: IndexVec::from_elem(None, n),
@@ -1410,10 +1406,6 @@ impl<'a> ArenaContextBuilder<'a> {
                 return;
             };
             let pre_len = last_len_read.remove(&(def, handle));
-            if let Some(pl) = pre_len {
-                let cpl = self.canon[pl];
-                self.pre_push_valid[cpl] = Some((def, handle));
-            }
             let post_ok =
                 matches!(handle, ArenaHandle::VecCell(c) if local_post_check_cells.contains(&c));
             // Inspect the pushed `Elem` value: must be either `Aggregate` or a pure `ctor_summaries` call!
@@ -1643,7 +1635,6 @@ impl<'a> ArenaContextBuilder<'a> {
             push_sites: self.push_sites,
             counted_push_ivs: self.counted_push_ivs,
             loaded_from: self.loaded_from,
-            pre_push_valid: self.pre_push_valid,
             call_ret_arenas: self.call_ret_arenas,
             worklist_field_pushes: self.worklist_field_pushes,
             worklist_popped: self.worklist_popped,
@@ -2084,11 +2075,6 @@ impl ValueClassifier<'_> {
                 return ValueArenaClass::AlwaysValid;
             }
         }
-        if let Some((pd, ph)) = self.ctx.pre_push_valid[cv] {
-            if pd == self.elem_def && ph == self.handle {
-                return ValueArenaClass::AlwaysValid;
-            }
-        }
         if let Some(len_def) = self.ctx.len_of_arena_defs[cv] {
             if len_def.elem_def == self.elem_def && len_def.handle == self.handle {
                 let dom_lt = |a: (RBlockId, usize), b: (RBlockId, usize)| {
@@ -2336,9 +2322,7 @@ impl ValueClassifier<'_> {
                                     | StandardOperation::NativeVecAsSlice
                                     | StandardOperation::VecAsMutSlice
                                     | StandardOperation::NativeVecAsMutSlice
-                                    | StandardOperation::VecLen
-                                    | StandardOperation::VecIndex
-                                    | StandardOperation::VecIndexMut,
+                                    | StandardOperation::VecLen,
                                 ),
                             ..
                         }

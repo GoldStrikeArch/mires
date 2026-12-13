@@ -813,33 +813,6 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
-        if self.has_i128_limbs {
-            let dst_is_i128 =
-                matches!(copy.dst, CopyOperand::Value(v) if self.is_i128_limbs_value(v));
-            let temp_from_i128 = matches!(copy.dst, CopyOperand::Temp(_))
-                && matches!(copy.src, CopyOperand::Value(v) if self.is_i128_limbs_value(v));
-            if dst_is_i128 || temp_from_i128 {
-                let dst_base = self.copy_operand_name(copy.dst)?;
-                let dst = super::i128_limbs::limb_names(&dst_base);
-                let mut limb_stmts = Vec::new();
-                let src_limbs = match copy.src {
-                    CopyOperand::Value(v) => self.limbs_of_stmts(&mut limb_stmts, v)?,
-                    CopyOperand::Temp(_) => {
-                        let src_base = self.copy_operand_name(copy.src)?;
-                        let [s0, s1, s2, s3] = super::i128_limbs::limb_names(&src_base);
-                        [jsast::id(s0), jsast::id(s1), jsast::id(s2), jsast::id(s3)]
-                    }
-                };
-                super::i128_limbs::emit_assign_limbs(
-                    self,
-                    &mut limb_stmts,
-                    [&dst[0], &dst[1], &dst[2], &dst[3]],
-                    src_limbs,
-                );
-                out.extend(limb_stmts);
-                return Ok(());
-            }
-        }
         self.ensure_virtual_carriers();
         if self.state.has_special_values() && self.try_emit_edge_copy_special(copy, out)? {
             return Ok(());

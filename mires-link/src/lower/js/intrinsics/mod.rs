@@ -1308,7 +1308,8 @@ mod unwrap_slice_view_tests {
             ByteViewPlan::raw_byte_derefs_plan(),
         );
         assert!(
-            js_raw_opaque.contains("__rt.copy_nonoverlapping($v1, $v4, $v2)"),
+            js_raw_opaque.contains("__rt.slice_from_parts(")
+                && !js_raw_opaque.contains("__rt.copy_nonoverlapping($v1, $v0, $v2)"),
             "RawByteDerefs must NOT unwrap opaque *const u8 SliceView:\n{js_raw_opaque}"
         );
     }

@@ -368,8 +368,8 @@ fn match_slot_def(target: &str, rhs: &Expr) -> Option<SlotDef> {
     })
 }
 
-fn is_readonly_slot_callee(callee: &Expr) -> bool {
-    ast_util::is_panic_callee(callee)
+fn is_readonly_slot_callee(callee: &Expr, allow_panic: bool) -> bool {
+    (allow_panic && ast_util::is_panic_callee(callee))
         || ast_util::is_pure_math_callee(callee)
         || matches!(
             ast_util::rt_shim_member(callee),
@@ -391,6 +391,7 @@ struct SlotClobberFinder<'a> {
     dep_props: &'a [String],
     forbid_calls: bool,
     visit_arrow_exprs: bool,
+    in_try: bool,
 }
 
 impl SlotClobberFinder<'_> {
@@ -404,16 +405,22 @@ impl SlotClobberFinder<'_> {
         self.dep_props.iter().any(|p| p == prop)
     }
 
+    #[inline]
+    fn index_key_clobbers_prop(&self, key: &Expr) -> bool {
+        match key {
+            Expr::Str(prop) => self.is_dep_prop(prop),
+            _ => !self.dep_props.is_empty(),
+        }
+    }
+
     fn closure_expr_clobbers_prop_or_call(&self, expr: &Expr) -> bool {
         jsast::any_expr(expr, |e| match e {
             Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
                 AssignTarget::Member(_, prop) => self.is_dep_prop(prop),
-                AssignTarget::Index(_, key) => {
-                    matches!(key.as_ref(), Expr::Str(prop) if self.is_dep_prop(prop))
-                }
+                AssignTarget::Index(_, key) => self.index_key_clobbers_prop(key),
                 AssignTarget::Ident(_) => false,
             },
-            Expr::Call(c, _) => self.forbid_calls && !is_readonly_slot_callee(c),
+            Expr::Call(c, _) => self.forbid_calls && !is_readonly_slot_callee(c, false),
             Expr::New(..) => self.forbid_calls,
             _ => false,
         })
@@ -459,7 +466,11 @@ impl TryVisit for SlotClobberFinder<'_> {
                 if self.is_dep(binding) {
                     return ControlFlow::Break(());
                 }
-                self.visit_stmts(body)?;
+                let prev_try = self.in_try;
+                self.in_try = true;
+                let res = self.visit_stmts(body);
+                self.in_try = prev_try;
+                res?;
                 self.visit_stmts(handler)
             }
             Stmt::FunctionDecl { name, .. } => {
@@ -521,7 +532,7 @@ impl TryVisit for SlotClobberFinder<'_> {
                         self.visit_expr(obj)?;
                     }
                     AssignTarget::Index(obj, key) => {
-                        if matches!(key.as_ref(), Expr::Str(prop) if self.is_dep_prop(prop)) {
+                        if self.index_key_clobbers_prop(key) {
                             return ControlFlow::Break(());
                         }
                         self.visit_expr(obj)?;
@@ -531,7 +542,7 @@ impl TryVisit for SlotClobberFinder<'_> {
                 self.visit_expr(rhs)
             }
             Expr::Call(c, _) => {
-                if self.forbid_calls && !is_readonly_slot_callee(c) {
+                if self.forbid_calls && !is_readonly_slot_callee(c, !self.in_try) {
                     return ControlFlow::Break(());
                 }
                 try_walk_expr(self, expr)
@@ -552,12 +563,14 @@ fn expr_clobbers_slot(
     deps: &[String],
     dep_props: &[String],
     forbid_calls: bool,
+    in_try: bool,
 ) -> bool {
     SlotClobberFinder {
         deps,
         dep_props,
         forbid_calls,
         visit_arrow_exprs: true,
+        in_try,
     }
     .visit_expr(expr)
     .is_break()
@@ -568,12 +581,14 @@ fn stmt_clobbers_slot(
     deps: &[String],
     dep_props: &[String],
     forbid_calls: bool,
+    in_try: bool,
 ) -> bool {
     SlotClobberFinder {
         deps,
         dep_props,
         forbid_calls,
         visit_arrow_exprs: false,
+        in_try,
     }
     .visit_stmt(stmt)
     .is_break()
@@ -598,30 +613,40 @@ fn stmts_clobber_before_known_last(
     deps: &[String],
     dep_props: &[String],
     forbid_calls: bool,
+    in_try: bool,
 ) -> bool {
     if stmts[..last_idx]
         .iter()
-        .any(|s| stmt_clobbers_slot(s, deps, dep_props, forbid_calls))
+        .any(|s| stmt_clobbers_slot(s, deps, dep_props, forbid_calls, in_try))
     {
         return true;
     }
     match &stmts[last_idx] {
         Stmt::If(cond, then_b, else_b) => {
-            expr_clobbers_slot(cond, deps, dep_props, forbid_calls)
-                || stmts_clobber_before_last_use(then_b, target, deps, dep_props, forbid_calls)
+            expr_clobbers_slot(cond, deps, dep_props, forbid_calls, in_try)
+                || stmts_clobber_before_last_use(
+                    then_b,
+                    target,
+                    deps,
+                    dep_props,
+                    forbid_calls,
+                    in_try,
+                )
                 || else_b.as_ref().is_some_and(|eb| {
-                    stmts_clobber_before_last_use(eb, target, deps, dep_props, forbid_calls)
+                    stmts_clobber_before_last_use(eb, target, deps, dep_props, forbid_calls, in_try)
                 })
         }
-        Stmt::Block(b) => stmts_clobber_before_last_use(b, target, deps, dep_props, forbid_calls),
+        Stmt::Block(b) => {
+            stmts_clobber_before_last_use(b, target, deps, dep_props, forbid_calls, in_try)
+        }
         Stmt::Labeled(_, inner) if matches!(inner.as_ref(), Stmt::Block(_)) => {
             let Stmt::Block(b) = inner.as_ref() else {
                 unreachable!()
             };
-            stmts_clobber_before_last_use(b, target, deps, dep_props, forbid_calls)
+            stmts_clobber_before_last_use(b, target, deps, dep_props, forbid_calls, in_try)
         }
         Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(_), rhs)) => {
-            expr_clobbers_slot(rhs, deps, dep_props, forbid_calls)
+            expr_clobbers_slot(rhs, deps, dep_props, forbid_calls, in_try)
         }
         Stmt::ExprStmt(Expr::Seq(items)) => {
             let Some(last_item) = items
@@ -632,22 +657,22 @@ fn stmts_clobber_before_known_last(
             };
             if items[..last_item]
                 .iter()
-                .any(|e| expr_clobbers_slot(e, deps, dep_props, forbid_calls))
+                .any(|e| expr_clobbers_slot(e, deps, dep_props, forbid_calls, in_try))
             {
                 return true;
             }
             match &items[last_item] {
                 Expr::Assign(AssignTarget::Ident(_), rhs) => {
-                    expr_clobbers_slot(rhs, deps, dep_props, forbid_calls)
+                    expr_clobbers_slot(rhs, deps, dep_props, forbid_calls, in_try)
                 }
-                other => expr_clobbers_slot(other, deps, dep_props, forbid_calls),
+                other => expr_clobbers_slot(other, deps, dep_props, forbid_calls, in_try),
             }
         }
         Stmt::Let(_, Some(rhs))
         | Stmt::Const(_, rhs)
         | Stmt::Return(Some(rhs))
-        | Stmt::Throw(rhs) => expr_clobbers_slot(rhs, deps, dep_props, forbid_calls),
-        other => stmt_clobbers_slot(other, deps, dep_props, forbid_calls),
+        | Stmt::Throw(rhs) => expr_clobbers_slot(rhs, deps, dep_props, forbid_calls, in_try),
+        other => stmt_clobbers_slot(other, deps, dep_props, forbid_calls, in_try),
     }
 }
 
@@ -657,11 +682,20 @@ fn stmts_clobber_before_last_use(
     deps: &[String],
     dep_props: &[String],
     forbid_calls: bool,
+    in_try: bool,
 ) -> bool {
     let Some(last_idx) = stmts.iter().rposition(|s| stmt_mentions_local(s, target)) else {
         return false;
     };
-    stmts_clobber_before_known_last(stmts, last_idx, target, deps, dep_props, forbid_calls)
+    stmts_clobber_before_known_last(
+        stmts,
+        last_idx,
+        target,
+        deps,
+        dep_props,
+        forbid_calls,
+        in_try,
+    )
 }
 
 fn match_slot_prop_read(expr: &Expr) -> Option<(&str, bool)> {
@@ -873,7 +907,12 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
         }
 
         let mut changed = false;
-        ast_util::visit_local_blocks_mut(body, false, |stmts| {
+        fn fold_slot_derefs_in_stmts(
+            stmts: &mut Vec<Stmt>,
+            eligible: &HashMap<&str, (usize, usize)>,
+            in_try: bool,
+            changed: &mut bool,
+        ) {
             let mut i = 0;
             while i < stmts.len() {
                 let matched = match &stmts[i] {
@@ -920,6 +959,7 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
                             &def.deps,
                             &def.dep_props,
                             def.forbid_calls,
+                            in_try,
                         )
                     {
                         let mut rep = SlotReplacer {
@@ -931,13 +971,53 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
                             rep.visit_stmt_mut(s);
                         }
                         stmts.remove(i);
-                        changed = true;
+                        *changed = true;
                         continue;
                     }
                 }
                 i += 1;
             }
-        });
+            for stmt in stmts.iter_mut() {
+                match stmt {
+                    Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                        fold_slot_derefs_in_stmts(b, eligible, in_try, changed);
+                    }
+                    Stmt::If(_, tb, eb) => {
+                        fold_slot_derefs_in_stmts(tb, eligible, in_try, changed);
+                        if let Some(eb) = eb {
+                            fold_slot_derefs_in_stmts(eb, eligible, in_try, changed);
+                        }
+                    }
+                    Stmt::Switch(_, cases) => {
+                        for case in cases {
+                            fold_slot_derefs_in_stmts(case.body_mut(), eligible, in_try, changed);
+                        }
+                    }
+                    Stmt::Labeled(_, inner) => {
+                        if let Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) =
+                            inner.as_mut()
+                        {
+                            fold_slot_derefs_in_stmts(b, eligible, in_try, changed);
+                        } else if let Stmt::Switch(_, cases) = inner.as_mut() {
+                            for case in cases {
+                                fold_slot_derefs_in_stmts(
+                                    case.body_mut(),
+                                    eligible,
+                                    in_try,
+                                    changed,
+                                );
+                            }
+                        }
+                    }
+                    Stmt::TryCatch { body, handler, .. } => {
+                        fold_slot_derefs_in_stmts(body, eligible, true, changed);
+                        fold_slot_derefs_in_stmts(handler, eligible, in_try, changed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fold_slot_derefs_in_stmts(body, &eligible, false, &mut changed);
         if !changed {
             break;
         }
@@ -968,8 +1048,150 @@ fn is_pure_len_expr(expr: &Expr) -> bool {
     }
 }
 
+fn is_proven_fresh_non_refuse_buf(
+    expr: &Expr,
+    prior_defs: &HashMap<String, Expr>,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match expr {
+        Expr::Array(_) => true,
+        Expr::New(ctor, _) => matches!(
+            ctor.as_ref(),
+            Expr::Ident(name)
+                if matches!(
+                    name.as_str(),
+                    "Array"
+                        | "Int8Array"
+                        | "Uint8Array"
+                        | "Uint8ClampedArray"
+                        | "Int16Array"
+                        | "Uint16Array"
+                        | "Int32Array"
+                        | "Uint32Array"
+                        | "Float32Array"
+                        | "Float64Array"
+                        | "BigInt64Array"
+                        | "BigUint64Array"
+                )
+        ),
+        Expr::Member(obj, prop) if prop == "buf" => matches!(
+            ast_util::rt_shim_call(obj),
+            Some((
+                ShimHelper::NvWithCapU8
+                    | ShimHelper::NvWithCapI8
+                    | ShimHelper::NvWithCapU16
+                    | ShimHelper::NvWithCapI16
+                    | ShimHelper::NvWithCapU32
+                    | ShimHelper::NvWithCapI32
+                    | ShimHelper::NvWithCapF32
+                    | ShimHelper::NvWithCapF64
+                    | ShimHelper::NvZeroedU8
+                    | ShimHelper::NvZeroedI8
+                    | ShimHelper::NvZeroedU16
+                    | ShimHelper::NvZeroedI16
+                    | ShimHelper::NvZeroedU32
+                    | ShimHelper::NvZeroedI32
+                    | ShimHelper::NvZeroedF32
+                    | ShimHelper::NvZeroedF64,
+                _
+            ))
+        ),
+        Expr::Ident(name) => prior_defs
+            .get(name)
+            .is_some_and(|def| is_proven_fresh_non_refuse_buf(def, prior_defs, depth + 1)),
+        _ => false,
+    }
+}
+
+fn is_proven_numeric_off(expr: &Expr, prior_defs: &HashMap<String, Expr>, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match expr {
+        Expr::Num(n) => n.is_finite(),
+        Expr::Binary(BinOp::UShr, _, _) => true,
+        Expr::Binary(
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr,
+            l,
+            r,
+        ) => {
+            is_proven_numeric_off(l, prior_defs, depth + 1)
+                && is_proven_numeric_off(r, prior_defs, depth + 1)
+        }
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => {
+            is_proven_numeric_off(inner, prior_defs, depth + 1)
+        }
+        Expr::Cond(_, t, e) => {
+            is_proven_numeric_off(t, prior_defs, depth + 1)
+                && is_proven_numeric_off(e, prior_defs, depth + 1)
+        }
+        Expr::Ident(name) => prior_defs
+            .get(name)
+            .is_some_and(|def| is_proven_numeric_off(def, prior_defs, depth + 1)),
+        _ => ast_util::math_call(expr).is_some(),
+    }
+}
+
+/// Proves `p` in `__rt.sfp(p, len)` is a direct non-refuse numeric-offset slot (never a
+/// string-keyed field slot `{ $b: obj, $o: "x" }`, raw address/number, or `_unscale_refuse_of`
+/// view) so eliding `__rt.sfp` to `p` preserves exact runtime behavior.
+fn is_proven_numeric_slot(
+    p: &Expr,
+    len: &Expr,
+    prior_defs: &HashMap<String, Expr>,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match p {
+        Expr::Object(entries) => {
+            let mut buf_expr = None;
+            let mut off_expr = None;
+            for (k, v) in entries {
+                if k == ptr::BUF {
+                    buf_expr = Some(v);
+                } else if k == ptr::OFF {
+                    off_expr = Some(v);
+                } else if k == ptr::SCALE {
+                    return false;
+                }
+            }
+            let (Some(buf), Some(off)) = (buf_expr, off_expr) else {
+                return false;
+            };
+            let off_ok = is_proven_numeric_off(off, prior_defs, depth + 1);
+            let buf_ok = is_proven_fresh_non_refuse_buf(buf, prior_defs, depth + 1)
+                || (ast_util::is_pos_zero(len)
+                    && matches!(buf, Expr::Array(_) | Expr::Object(_) | Expr::New(..)));
+            off_ok && buf_ok
+        }
+        Expr::Cond(_, t, e) => {
+            is_proven_numeric_slot(t, len, prior_defs, depth + 1)
+                && is_proven_numeric_slot(e, len, prior_defs, depth + 1)
+        }
+        Expr::Ident(name) => prior_defs
+            .get(name)
+            .is_some_and(|def| is_proven_numeric_slot(def, len, prior_defs, depth + 1)),
+        _ => false,
+    }
+}
+
 /// Eliminates `__rt.sfp(ptr, len)` allocations on single-assignment locals whose only uses are
-/// element dereferences `v.$b[v.$o ...]`.
+/// element dereferences `v.$b[v.$o ...]` and whose pointer operand `ptr` is proven to be a
+/// non-refuse numeric-offset slot.
 pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
     struct SfpScan<'a> {
         usage: HashMap<&'a str, (usize, usize, usize, usize)>,
@@ -1062,44 +1284,135 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
     if scan.has_raw {
         return;
     }
-    let deref_only: HashSet<&str> = scan
+    let deref_only: HashSet<String> = scan
         .usage
         .into_iter()
         .filter(|(_, (w, sfp, _idx, other))| *w == 1 && *sfp == 1 && *other == 0)
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.to_owned())
         .collect();
     if deref_only.is_empty() {
         return;
     }
 
-    struct Rewriter<'a>(&'a HashSet<&'a str>);
-    impl VisitMut for Rewriter<'_> {
-        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-            let target_rhs = match stmt {
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs))
-                    if self.0.contains(n.as_str()) =>
-                {
-                    Some(rhs.as_mut())
-                }
-                Stmt::Let(name, Some(init)) if self.0.contains(name.as_str()) => Some(init),
-                Stmt::FunctionDecl { .. } => return,
-                _ => None,
-            };
-            if let Some(rhs) = target_rhs {
-                if let Some((ShimHelper::Sfp, [ArgOrElem::Value(p), ArgOrElem::Value(len)])) =
-                    ast_util::rt_shim_call(rhs)
-                {
-                    if jsast::is_droppable(len) || is_pure_len_expr(len) {
-                        *rhs = p.clone();
+    // Track write counts across the whole function so we only trust single-assignment local
+    // definitions that strictly precede the `__rt.sfp` site in the same lexical scope.
+    let mut write_counts: HashMap<String, usize> = HashMap::new();
+    let write_scan =
+        ast_util::visit_local_writes_stmts_with(body, WriteScanMode::ALL, |name, kind, _| {
+            if !matches!(kind, LocalWrite::LetUninit) {
+                *write_counts.entry(name.to_owned()).or_default() += 1;
+            }
+        });
+    if write_scan.has_raw {
+        return;
+    }
+
+    fn rewrite_stmts(
+        stmts: &mut [Stmt],
+        deref_only: &HashSet<String>,
+        write_counts: &HashMap<String, usize>,
+        inherited_defs: &HashMap<String, Expr>,
+    ) {
+        let mut prior_defs = inherited_defs.clone();
+        for stmt in stmts.iter_mut() {
+            let mut single_def: Option<(String, Expr)> = None;
+            let mut handled = false;
+            match stmt {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
+                    if deref_only.contains(n.as_str()) {
+                        if let Some((
+                            ShimHelper::Sfp,
+                            [ArgOrElem::Value(p), ArgOrElem::Value(len)],
+                        )) = ast_util::rt_shim_call(rhs)
+                        {
+                            if (jsast::is_droppable(len) || is_pure_len_expr(len))
+                                && is_proven_numeric_slot(p, len, &prior_defs, 0)
+                            {
+                                **rhs = p.clone();
+                            }
+                        }
+                        handled = true;
+                    } else if write_counts.get(n.as_str()).copied() == Some(1) {
+                        single_def = Some((n.clone(), (**rhs).clone()));
                     }
                 }
-                return;
+                Stmt::Let(name, Some(init)) | Stmt::Const(name, init) => {
+                    if deref_only.contains(name.as_str()) {
+                        if let Some((
+                            ShimHelper::Sfp,
+                            [ArgOrElem::Value(p), ArgOrElem::Value(len)],
+                        )) = ast_util::rt_shim_call(init)
+                        {
+                            if (jsast::is_droppable(len) || is_pure_len_expr(len))
+                                && is_proven_numeric_slot(p, len, &prior_defs, 0)
+                            {
+                                *init = p.clone();
+                            }
+                        }
+                        handled = true;
+                    } else if write_counts.get(name.as_str()).copied() == Some(1) {
+                        single_def = Some((name.clone(), init.clone()));
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls.iter() {
+                        if let Some(init) = init {
+                            if write_counts.get(name.as_str()).copied() == Some(1) {
+                                prior_defs.insert(name.clone(), init.clone());
+                            }
+                        }
+                    }
+                    handled = true;
+                }
+                Stmt::FunctionDecl { .. } => {
+                    handled = true;
+                }
+                _ => {}
             }
-            walk_stmt_mut(self, stmt);
+            if let Some((k, v)) = single_def {
+                prior_defs.insert(k, v);
+            }
+            if handled {
+                continue;
+            }
+            match stmt {
+                Stmt::Block(b) => rewrite_stmts(b, deref_only, write_counts, &prior_defs),
+                Stmt::If(_, tb, eb) => {
+                    rewrite_stmts(tb, deref_only, write_counts, &prior_defs);
+                    if let Some(eb) = eb {
+                        rewrite_stmts(eb, deref_only, write_counts, &prior_defs);
+                    }
+                }
+                Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                    rewrite_stmts(b, deref_only, write_counts, &prior_defs);
+                }
+                Stmt::Switch(_, cases) => {
+                    for case in cases {
+                        rewrite_stmts(case.body_mut(), deref_only, write_counts, &prior_defs);
+                    }
+                }
+                Stmt::Labeled(_, inner) => match inner.as_mut() {
+                    Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                        rewrite_stmts(b, deref_only, write_counts, &prior_defs);
+                    }
+                    Stmt::Switch(_, cases) => {
+                        for case in cases {
+                            rewrite_stmts(case.body_mut(), deref_only, write_counts, &prior_defs);
+                        }
+                    }
+                    _ => {}
+                },
+                Stmt::TryCatch { body, handler, .. } => {
+                    rewrite_stmts(body, deref_only, write_counts, &prior_defs);
+                    rewrite_stmts(handler, deref_only, write_counts, &prior_defs);
+                }
+                _ => {}
+            }
         }
-        fn visit_expr_mut(&mut self, _: &mut Expr) {}
     }
-    Rewriter(&deref_only).visit_stmts_mut(body);
+
+    let empty_defs = HashMap::new();
+    rewrite_stmts(body, &deref_only, &write_counts, &empty_defs);
 }
 
 #[cfg(test)]
@@ -1133,16 +1446,29 @@ mod tests {
             jsast::binary(BinOp::Add, ptr::slot_off(jsast::id("p")), jsast::id("i")),
         );
         let slot_deref = |slot: &str| ptr::slot_element(jsast::id(slot));
-        let locals: HashSet<String> = ["slot", "s", "out"]
+        let locals: HashSet<String> = ["b", "q", "slot", "s", "out"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         let mut body = vec![
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("b"),
+                jsast::array(vec![
+                    jsast::num(1.0),
+                    jsast::num(2.0),
+                    jsast::num(3.0),
+                    jsast::num(4.0),
+                ]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("q"),
+                ptr::slot(jsast::id("b"), jsast::num(0.0)),
+            ),
             jsast::assign_stmt(jsast::AssignTarget::ident("slot"), slot_obj.clone()),
             jsast::assign_stmt(jsast::AssignTarget::ident("out"), slot_deref("slot")),
             jsast::assign_stmt(
                 jsast::AssignTarget::ident("s"),
-                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("p"), jsast::num(4.0)]),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("q"), jsast::num(4.0)]),
             ),
             Stmt::Return(Some(jsast::binary(
                 BinOp::Add,
@@ -1323,6 +1649,127 @@ mod tests {
         assert!(
             jsast::stmt_to_string(&Stmt::Block(lhs_mut)).contains("o ="),
             "LHS compound mutation of o.$o must block folding"
+        );
+    }
+
+    #[test]
+    fn fold_sfp_rejects_unproven_or_non_numeric_slots_and_guards_dynamic_writes_and_try_panic() {
+        let locals: HashSet<String> = ["q", "s", "l", "f", "j"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let sfp_deref_ret = || {
+            Stmt::Return(Some(jsast::index(
+                ptr::slot_buf(jsast::id("s")),
+                jsast::binary(BinOp::Add, ptr::slot_off(jsast::id("s")), jsast::id("i")),
+            )))
+        };
+
+        // 1. Unknown param `p` must NOT fold `__rt.sfp(p, 4)` (could be string field slot, raw addr, or scaled view).
+        let mut unknown_p = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("s"),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("p"), jsast::num(4.0)]),
+            ),
+            sfp_deref_ret(),
+        ];
+        fold_sfp_deref_only(&mut unknown_p, &locals);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(unknown_p)).contains("__rt.sfp"),
+            "unknown param must not fold __rt.sfp"
+        );
+
+        // 2. String-keyed field slot `{ $b: obj, $o: "x" }` must NOT fold.
+        let mut str_field_slot = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("q"),
+                ptr::slot(jsast::id("obj"), jsast::string("x")),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("s"),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("q"), jsast::num(1.0)]),
+            ),
+            sfp_deref_ret(),
+        ];
+        fold_sfp_deref_only(&mut str_field_slot, &locals);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(str_field_slot)).contains("__rt.sfp"),
+            "string-keyed field slot must not fold __rt.sfp"
+        );
+
+        // 3. Raw numeric address `q = 4096` must NOT fold.
+        let mut raw_addr = vec![
+            jsast::assign_stmt(AssignTarget::ident("q"), jsast::num(4096.0)),
+            jsast::assign_stmt(
+                AssignTarget::ident("s"),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("q"), jsast::num(1.0)]),
+            ),
+            sfp_deref_ret(),
+        ];
+        fold_sfp_deref_only(&mut raw_addr, &locals);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(raw_addr)).contains("__rt.sfp"),
+            "raw numeric address must not fold __rt.sfp"
+        );
+
+        // 4. Non-fresh buffer `{ $b: raw_view.$b, $o: 0 }` could be an unscale-refuse view -> must NOT fold.
+        let mut non_fresh = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("q"),
+                ptr::slot(ptr::slot_buf(jsast::id("raw_view")), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("s"),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("q"), jsast::num(4.0)]),
+            ),
+            sfp_deref_ret(),
+        ];
+        fold_sfp_deref_only(&mut non_fresh, &locals);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(non_fresh)).contains("__rt.sfp"),
+            "non-fresh buffer slot must not fold __rt.sfp"
+        );
+
+        // 5. Dynamic `other[k] = nb` can alias `.buf` -> blocks `fold_offset_slot_derefs`.
+        let mut dyn_index_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("l"),
+                ptr::slot(jsast::member(jsast::id("a"), "buf"), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("other"), jsast::id("k")),
+                jsast::id("nb"),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("f"), ptr::slot_buf(jsast::id("l"))),
+            jsast::assign_stmt(AssignTarget::ident("j"), ptr::slot_off(jsast::id("l"))),
+        ];
+        fold_offset_slot_derefs(&mut dyn_index_body, &locals);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(dyn_index_body)).contains("l ="),
+            "dynamic index write must block folding a.buf"
+        );
+
+        // 6. Panic callee inside `Stmt::TryCatch { body }` can unwind to a catch handler -> blocks folding.
+        let mut try_panic_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("l"),
+                ptr::slot(jsast::member(jsast::id("a"), "buf"), jsast::num(0.0)),
+            ),
+            Stmt::TryCatch {
+                body: vec![Stmt::ExprStmt(jsast::call(
+                    jsast::id("core$panicking$panic"),
+                    vec![jsast::id("a")],
+                ))],
+                binding: "e".to_owned(),
+                handler: vec![],
+            },
+            jsast::assign_stmt(AssignTarget::ident("f"), ptr::slot_buf(jsast::id("l"))),
+            jsast::assign_stmt(AssignTarget::ident("j"), ptr::slot_off(jsast::id("l"))),
+        ];
+        fold_offset_slot_derefs(&mut try_panic_body, &locals);
+        assert!(
+            jsast::stmt_to_string(&Stmt::Block(try_panic_body)).contains("l ="),
+            "panic callee inside try must block folding a.buf"
         );
     }
 }

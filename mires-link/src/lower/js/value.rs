@@ -163,10 +163,17 @@ pub fn mask_ty(table: &TypeTable, ty: TypeId, value: Expr) -> Expr {
 /// Reinterprets the low `bits` bits of a raw bit pattern as an integer of that signedness
 /// (`value.rs:923-929`).
 pub fn resign(signed: bool, bits: u32, raw: u128) -> i128 {
-    if signed && bits < 128 && bits > 0 && (raw >> (bits - 1)) & 1 == 1 {
-        (raw as i128).wrapping_sub(1i128 << bits)
+    let masked = if bits == 0 {
+        0
+    } else if bits < 128 {
+        raw & ((1u128 << bits) - 1)
     } else {
-        raw as i128
+        raw
+    };
+    if signed && bits < 128 && bits > 0 && (masked >> (bits - 1)) & 1 == 1 {
+        (masked as i128).wrapping_sub(1i128 << bits)
+    } else {
+        masked as i128
     }
 }
 
@@ -214,22 +221,50 @@ pub fn enum_variants(table: &TypeTable, ty: TypeId) -> &[VariantDescriptor] {
 
 /// The discriminant of one variant, as the literal the value model spells it with
 /// (`value.rs:340-352`). The representation follows the enum's own repr for a `Number` enum and
-/// `discr_repr` (the discriminant type MIR reads) otherwise.
-pub fn discriminant_literal(
+/// `discr_ty` (when provided) / `discr_repr` otherwise.
+pub fn discriminant_literal_for(
     table: &TypeTable,
     ty: TypeId,
     variant: u32,
+    discr_ty: Option<TypeId>,
     discr_repr: IntRepr,
 ) -> Expr {
     let peeled = table.peeled(ty);
     let Some(logical_discr) = table.logical_discriminant(peeled, variant) else {
         return jsast::num(0);
     };
-    let repr = match table.enum_repr(peeled) {
-        Some(EnumRepr::Number { width, .. }) => width.int_repr(),
-        _ => discr_repr,
-    };
-    signed_literal(repr, logical_discr)
+    match table.enum_repr(peeled) {
+        Some(EnumRepr::Number { width, signed }) => match width.int_repr() {
+            IntRepr::BigInt => {
+                wide_int_literal(signed, width.bits(), width.truncate(logical_discr as u128))
+            }
+            IntRepr::Number => {
+                jsast::num(resign(signed, width.bits(), logical_discr as u128) as f64)
+            }
+        },
+        _ => {
+            if discr_repr == IntRepr::BigInt {
+                if let Some((signed, bits)) = discr_ty.and_then(|dty| table.int_info(dty)) {
+                    let mask = if bits >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << bits) - 1
+                    };
+                    return wide_int_literal(signed, bits, (logical_discr as u128) & mask);
+                }
+            }
+            signed_literal(discr_repr, logical_discr)
+        }
+    }
+}
+
+pub fn discriminant_literal(
+    table: &TypeTable,
+    ty: TypeId,
+    variant: u32,
+    discr_repr: IntRepr,
+) -> Expr {
+    discriminant_literal_for(table, ty, variant, None, discr_repr)
 }
 
 /// The private module-scope sentinel expression (`$sn`) for [`EnumRepr::SentinelNiche`].
@@ -796,11 +831,12 @@ fn field_key_name(interns: &Interns, key: FieldKey) -> Option<String> {
 
 /// The **number** an enum value's discriminant is (`value.rs:422-460`): a chain
 /// `t === "A" ? 0 : t === "B" ? 1 : 2` for a tagged enum. `None` when `ty` is not an enum.
-pub fn discriminant_number(
+pub fn discriminant_number_for(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     value: Expr,
+    discr_ty: Option<TypeId>,
     discr_repr: IntRepr,
 ) -> Option<Expr> {
     let peeled = table.peeled(ty);
@@ -815,8 +851,8 @@ pub fn discriminant_number(
         let none_expr = niche_none_expr(table, repr)?;
         return Some(jsast::cond(
             jsast::binary(BinOp::StrictEq, value, none_expr),
-            discriminant_literal(table, peeled, none_variant, discr_repr),
-            discriminant_literal(table, peeled, some_variant, discr_repr),
+            discriminant_literal_for(table, peeled, none_variant, discr_ty, discr_repr),
+            discriminant_literal_for(table, peeled, some_variant, discr_ty, discr_repr),
         ));
     }
     let variants = table.variants(peeled);
@@ -831,12 +867,12 @@ pub fn discriminant_number(
         return Some(tag);
     }
     let last = variants.len().checked_sub(1)?;
-    let mut number = discriminant_literal(table, peeled, last as u32, discr_repr);
+    let mut number = discriminant_literal_for(table, peeled, last as u32, discr_ty, discr_repr);
     for index in (0..last).rev() {
         let vt = variant_tag(table, interns, peeled, index as u32)?;
         number = jsast::cond(
             jsast::binary(BinOp::StrictEq, tag.clone(), vt),
-            discriminant_literal(table, peeled, index as u32, discr_repr),
+            discriminant_literal_for(table, peeled, index as u32, discr_ty, discr_repr),
             number,
         );
     }
@@ -5615,5 +5651,129 @@ mod tests {
             jsast::expr_to_string(&uninit_with_plans(&interns.types, arr_bool, None, None)),
             "new Array(4)"
         );
+    }
+
+    #[test]
+    fn repr_u128_and_i128_discriminant_literals_and_resign_mask_preserve_high_bit() {
+        let mut interns = Interns::new();
+        let sym_a = interns.intern_str("A");
+        let sym_b = interns.intern_str("B");
+        let sym_c = interns.intern_str("C");
+
+        let make_enum = |id: TypeId, def_hash: u64, signed: bool, discrs: [i128; 3]| {
+            let variants = vec![
+                VariantDescriptor {
+                    name: sym_a,
+                    fields: Vec::new(),
+                    logical_discr: discrs[0],
+                },
+                VariantDescriptor {
+                    name: sym_b,
+                    fields: Vec::new(),
+                    logical_discr: discrs[1],
+                },
+                VariantDescriptor {
+                    name: sym_c,
+                    fields: Vec::new(),
+                    logical_discr: discrs[2],
+                },
+            ];
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: def_hash,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Enum {
+                        variants,
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W128),
+                        result_ok_variant: None,
+                        tag_key: None,
+                    },
+                    meta: mires_object::jir::types::AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: Some(mires_object::jir::types::WireEnumRepr::Number {
+                        width: IntWidth::W128,
+                        signed,
+                    }),
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+
+        let u128_enum = TypeId(701);
+        let i128_enum = TypeId(702);
+        interns.intern_type(make_enum(
+            u128_enum,
+            701,
+            false,
+            [0, (1u128 << 127) as i128, u128::MAX as i128],
+        ));
+        interns.intern_type(make_enum(i128_enum, 702, true, [i128::MIN, -1, i128::MAX]));
+
+        assert_eq!(
+            jsast::expr_to_string(&discriminant_literal(
+                &interns.types,
+                u128_enum,
+                0,
+                IntRepr::BigInt
+            )),
+            "0n"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&discriminant_literal(
+                &interns.types,
+                u128_enum,
+                1,
+                IntRepr::BigInt
+            )),
+            "170141183460469231731687303715884105728n"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&discriminant_literal(
+                &interns.types,
+                u128_enum,
+                2,
+                IntRepr::BigInt
+            )),
+            "340282366920938463463374607431768211455n"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&discriminant_literal(
+                &interns.types,
+                i128_enum,
+                0,
+                IntRepr::BigInt
+            )),
+            "-170141183460469231731687303715884105728n"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&discriminant_literal(
+                &interns.types,
+                i128_enum,
+                1,
+                IntRepr::BigInt
+            )),
+            "-1n"
+        );
+
+        // `resign` masks high sign-extended bits for narrower widths.
+        assert_eq!(resign(false, 64, (-1i128) as u128), u64::MAX as i128);
+        assert_eq!(resign(true, 8, (-1i128) as u128), -1);
+        assert_eq!(resign(false, 8, (-1i128) as u128), 255);
     }
 }

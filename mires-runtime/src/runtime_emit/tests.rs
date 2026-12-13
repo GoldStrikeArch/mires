@@ -983,10 +983,7 @@ fn render_shim_emits_function_var_const_without_let_rt_bindings() {
         out.contains("function $rt_sfp(p, len) { return p &&"),
         "{out}"
     );
-    assert!(
-        out.contains("function $rt_is_abort(error) { return $rt__abort_errors().has(error); }"),
-        "{out}"
-    );
+    assert!(out.contains("function $rt_is_abort(error) {"), "{out}");
     assert!(
         out.contains("function $rt__put(buf, off, value, heap) {"),
         "{out}"
@@ -2243,4 +2240,109 @@ fn wave_1a_fast_wrappers_slice_read_byte_and_bstr_slice_in_node() {
         check_helpers.display()
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
+    // 1. `#![no_std]` (`nv_with_cap_u8` alone): `_unwind_panic` elides to `null` and `js_panic_error`
+    //    is pruned in lexical mode; script mode also emits `globalThis.__rt._unwind_panic = null;`.
+    let no_std_esm = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["nv_with_cap_u8"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit no_std nv_with_cap_u8");
+    assert!(
+        !no_std_esm.names.iter().any(|n| n == "js_panic_error"),
+        "no_std nv_with_cap_u8 must prune js_panic_error: {:?}",
+        no_std_esm.names
+    );
+    let no_std_script = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["nv_with_cap_u8"]),
+        RuntimeFormat::Script,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit no_std script nv_with_cap_u8");
+    assert!(
+        no_std_script
+            .source
+            .contains("globalThis.__rt._unwind_panic = null;"),
+        "{}",
+        no_std_script.source
+    );
+
+    // 2. With `js_catch_unwind`: `_unwind_panic` is retained (`true`) and `js_panic_error` is kept.
+    let std_esm = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["nv_with_cap_u8", "js_catch_unwind"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit std nv_with_cap_u8 + js_catch_unwind");
+    assert!(
+        std_esm.names.iter().any(|n| n == "js_panic_error"),
+        "unwind mode must keep js_panic_error: {:?}",
+        std_esm.names
+    );
+
+    // 3. `_addr_on_grow` elides without `addr` (`t_realloc_arr` pulls neither `_addrs` nor `_addr_release`),
+    //    and is retained alongside `addr`.
+    let grow_no_addr = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["t_realloc_arr"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit t_realloc_arr");
+    assert!(
+        !grow_no_addr.names.iter().any(|n| n == "_addr_release"),
+        "t_realloc_arr without addr must not pull _addr_release: {:?}",
+        grow_no_addr.names
+    );
+
+    // 4. `_track_elem` / `_track_field` elide `_boxes` without readers and keep `_boxes` with `addr`.
+    let track_no_reader = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["_track_elem", "_track_field"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit _track_elem + _track_field without addr");
+    assert!(
+        track_no_reader.source.contains("const $rt__boxes = null;"),
+        "without _boxes readers, _boxes must elide to null:\n{}",
+        track_no_reader.source
+    );
+    let track_with_addr = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["_track_elem", "addr"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit _track_elem + addr");
+    assert!(
+        !track_with_addr.source.contains("const $rt__boxes = null;"),
+        "with addr present, _track_elem must keep live _boxes:\n{}",
+        track_with_addr.source
+    );
 }

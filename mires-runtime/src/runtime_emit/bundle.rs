@@ -515,7 +515,7 @@ fn render_shim(
     box_sym_mode: BoxSymMode,
 ) -> String {
     match mode {
-        ShimMode::Script => render_script_shim(index, names, box_sym_mode),
+        ShimMode::Script => render_script_shim(index, names, needed, direct, box_sym_mode),
         ShimMode::Lexical(format) => render_lexical_shim(
             index,
             names,
@@ -528,13 +528,22 @@ fn render_shim(
     }
 }
 
-fn render_script_shim(index: &ShimIndex, names: &[String], box_sym_mode: BoxSymMode) -> String {
+fn render_script_shim(
+    index: &ShimIndex,
+    names: &[String],
+    needed: &BTreeSet<String>,
+    direct: &BTreeSet<String>,
+    box_sym_mode: BoxSymMode,
+) -> String {
+    let plan = ElisionPlan::from_needed(direct, needed, box_sym_mode);
     let mut lines = Vec::with_capacity(names.len() + 3);
     lines.push("// The subset of runtime/shim.js this program reaches. Generated; do not edit.");
     lines.push("globalThis.__rt = globalThis.__rt || {};");
     for name in names {
         if box_sym_mode == BoxSymMode::FastDirect && name == "_fast_sym" {
             lines.push("globalThis.__rt._fast_sym = true;");
+        } else if name == "_unwind_panic" && plan.replacement("_unwind_panic").is_some() {
+            lines.push("globalThis.__rt._unwind_panic = null;");
         } else {
             lines.push(index.members[name].as_str());
         }

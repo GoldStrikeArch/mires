@@ -1,7 +1,7 @@
 //! Integer, `i64`/`u64` pair, bit-manipulation, and floating-point intrinsic lowerings.
 
 use crate::jir::decline::OpClass;
-use mires_jsast::jsast::{self, BinOp, Expr};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_object::jir::semantic::BinaryOp;
 use mires_object::jir::types::{IntRepr, TypeId};
 use mires_runtime::rt_helper::ShimHelper;
@@ -988,7 +988,7 @@ impl Intrinsic<'_, '_> {
             "ceil" => math(self, "ceil", 1)?,
             "trunc" => math(self, "trunc", 1)?,
             "fabs" => math(self, "abs", 1)?,
-            "powi" => math(self, "pow", 2)?,
+            "powi" => self.powi(is_f32)?,
             "pow" => self.powf()?,
             "exp2" => jsast::call(
                 jsast::member(jsast::id("Math"), "pow"),
@@ -1044,6 +1044,7 @@ impl Intrinsic<'_, '_> {
                 | "trunc"
                 | "round"
                 | "fabs"
+                | "powi"
                 | "copysign"
                 | "fma"
                 | "fmuladd"
@@ -1187,6 +1188,75 @@ impl Intrinsic<'_, '_> {
         ];
         let slow = jsast::call(jsast::arrow_block(Vec::new(), slow_body), Vec::new());
         Ok(jsast::cond(both_non_nan, fast, slow))
+    }
+
+    /// Exact integer-exponentiation (`powif32` / `powif64`) matching LLVM's `__powisf2` /
+    /// `__powidf2` repeated-squaring algorithm, avoiding engine-divergent `Math.pow` rounding and
+    /// signed `i32::MIN` negation overflow.
+    fn powi(&mut self, is_f32: bool) -> Res<Expr> {
+        let base = self.arg(0)?;
+        let exp = self.arg(1)?;
+        let pa = jsast::id("$pa");
+        let pb = jsast::id("$pb");
+        let pn = jsast::id("$pn");
+        let pr = jsast::id("$pr");
+        let maybe_fround = |e: Expr| {
+            if is_f32 {
+                jsast::call(jsast::member(jsast::id("Math"), "fround"), vec![e])
+            } else {
+                e
+            }
+        };
+        let mut body = Vec::with_capacity(6);
+        if is_f32 {
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("$pa"),
+                maybe_fround(pa.clone()),
+            ));
+        }
+        body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("$pb"),
+            jsast::binary(BinOp::BitOr, pb.clone(), jsast::num(0)),
+        ));
+        body.push(jsast::const_(
+            "$pn",
+            jsast::binary(BinOp::Lt, pb.clone(), jsast::num(0)),
+        ));
+        body.push(jsast::let_("$pr", jsast::num(1)));
+        body.push(Stmt::LoopForever(vec![
+            jsast::if_(
+                jsast::binary(BinOp::BitAnd, pb.clone(), jsast::num(1)),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("$pr"),
+                    maybe_fround(jsast::binary(BinOp::Mul, pr.clone(), pa.clone())),
+                )],
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("$pb"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(BinOp::Div, pb.clone(), jsast::num(2)),
+                    jsast::num(0),
+                ),
+            ),
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, pb, jsast::num(0)),
+                vec![Stmt::Break(None)],
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("$pa"),
+                maybe_fround(jsast::binary(BinOp::Mul, pa.clone(), pa)),
+            ),
+        ]));
+        body.push(jsast::ret(jsast::cond(
+            pn,
+            maybe_fround(jsast::binary(BinOp::Div, jsast::num(1), pr.clone())),
+            pr,
+        )));
+        Ok(jsast::call(
+            jsast::arrow_block(vec!["$pa".to_owned(), "$pb".to_owned()], body),
+            vec![base, exp],
+        ))
     }
 
     /// `float_to_int_unchecked`: the truncation toward zero, at the destination's width.

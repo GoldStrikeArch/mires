@@ -13,6 +13,7 @@ use crate::lower::js::ast_util::{
 };
 use crate::lower::js::loop_opt::util::{
     extract_iter0_then_body_mut, is_pure_char_callee, loop_guaranteed_iter0_body,
+    prop_name_written, DYNAMIC_PROP_WRITE_WILDCARD,
 };
 
 use super::alias::{
@@ -42,7 +43,6 @@ struct FusedLoopScan<'a> {
     in_try_any: bool,
     in_try_body: bool,
     in_throw: bool,
-    in_panic_call_args: bool,
     in_raw_array_ternary: bool,
     // Collected borrowed results (converted to owned `String` at most once per unique key).
     assigned_in_loop: HashSet<&'a str>,
@@ -77,7 +77,6 @@ impl<'a> FusedLoopScan<'a> {
             in_try_any: false,
             in_try_body: false,
             in_throw: false,
-            in_panic_call_args: false,
             in_raw_array_ternary: false,
             assigned_in_loop: HashSet::new(),
             assigned_in_loop_closure: HashSet::new(),
@@ -218,10 +217,14 @@ impl<'a> FusedLoopScan<'a> {
                 }
             }
             Stmt::Throw(e) => {
-                let prev = self.in_throw;
-                self.in_throw = true;
-                self.scan_expr(e);
-                self.in_throw = prev;
+                if self.in_try_body {
+                    self.scan_expr(e);
+                } else {
+                    let prev = self.in_throw;
+                    self.in_throw = true;
+                    self.scan_expr(e);
+                    self.in_throw = prev;
+                }
             }
             Stmt::If(c, a, b) => {
                 self.scan_expr(c);
@@ -312,55 +315,59 @@ impl<'a> FusedLoopScan<'a> {
             _ => {}
         }
         let is_panic = is_panic_callee(callee);
-        if !self.in_throw && !self.in_panic_call_args && !is_panic {
-            let pure_math_or_char = is_pure_math_callee(callee) || is_pure_char_callee(callee);
-            let has_spread = args.iter().any(|a| a.as_value().is_none());
-            if !self.has_non_panic && (!pure_math_or_char || has_spread) {
-                self.has_non_panic = true;
-            }
-            if !self.in_raw_array_ternary
-                && (!self.has_mutating_call_all
-                    || (self.mut_nondiv_active && !self.has_mutating_call))
-            {
-                let is_readonly_rt =
-                    matches!(shim, Some(ShimHelper::Unwindow | ShimHelper::ArrayRef));
-                let is_pure_array_check = matches!(
-                    callee,
-                    Expr::Member(obj, prop)
-                        if (prop == "isView"
-                            && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
-                            && !self.local_names.contains("ArrayBuffer"))
-                            || (prop == "isArray"
-                                && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
-                                && !self.local_names.contains("Array"))
-                );
-                let is_readonly_user = matches!(
-                    callee,
-                    Expr::Ident(name)
-                        if !self.local_names.contains(name)
-                            && self
-                                .readonly_callees
-                                .is_some_and(|ro| ro.contains(name.as_str()))
-                );
-                if has_spread
-                    || (!pure_math_or_char
-                        && !is_readonly_rt
-                        && !is_pure_array_check
-                        && !is_readonly_user)
+        let has_spread = args.iter().any(|a| a.as_value().is_none());
+        if !self.in_throw {
+            if is_panic {
+                if self.in_try_body || has_spread {
+                    self.has_non_panic = true;
+                    if !self.in_raw_array_ternary {
+                        self.note_mutating_call();
+                    }
+                }
+            } else {
+                let pure_math_or_char = is_pure_math_callee(callee) || is_pure_char_callee(callee);
+                if !self.has_non_panic && (!pure_math_or_char || has_spread) {
+                    self.has_non_panic = true;
+                }
+                if !self.in_raw_array_ternary
+                    && (!self.has_mutating_call_all
+                        || (self.mut_nondiv_active && !self.has_mutating_call))
                 {
-                    self.note_mutating_call();
+                    let is_readonly_rt =
+                        matches!(shim, Some(ShimHelper::Unwindow | ShimHelper::ArrayRef));
+                    let is_pure_array_check = matches!(
+                        callee,
+                        Expr::Member(obj, prop)
+                            if (prop == "isView"
+                                && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                                && !self.local_names.contains("ArrayBuffer"))
+                                || (prop == "isArray"
+                                    && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
+                                    && !self.local_names.contains("Array"))
+                    );
+                    let is_readonly_user = matches!(
+                        callee,
+                        Expr::Ident(name)
+                            if !self.local_names.contains(name)
+                                && self
+                                    .readonly_callees
+                                    .is_some_and(|ro| ro.contains(name.as_str()))
+                    );
+                    if has_spread
+                        || (!pure_math_or_char
+                            && !is_readonly_rt
+                            && !is_pure_array_check
+                            && !is_readonly_user)
+                    {
+                        self.note_mutating_call();
+                    }
                 }
             }
-        }
-        let prev_panic = self.in_panic_call_args;
-        if is_panic {
-            self.in_panic_call_args = true;
         }
         self.scan_expr(callee);
         for a in args {
             self.scan_expr(a.expr());
         }
-        self.in_panic_call_args = prev_panic;
     }
 
     fn scan_expr(&mut self, expr: &'a Expr) {
@@ -378,7 +385,7 @@ impl<'a> FusedLoopScan<'a> {
             | Expr::Null
             | Expr::Ident(_) => {}
             Expr::Raw(_) => {
-                if !self.in_throw && !self.in_panic_call_args {
+                if !self.in_throw {
                     self.has_non_panic = true;
                     if !self.in_raw_array_ternary {
                         self.note_mutating_call();
@@ -452,6 +459,9 @@ impl<'a> FusedLoopScan<'a> {
                                 self.props_written_in_loop
                                     .insert((id.as_str(), prop.as_str()));
                             }
+                        } else {
+                            self.any_prop_name_written
+                                .insert(DYNAMIC_PROP_WRITE_WILDCARD);
                         }
                         self.scan_assign_target(lhs);
                     }
@@ -494,7 +504,7 @@ impl<'a> FusedLoopScan<'a> {
             }
             Expr::Call(callee, args) => self.scan_call_expr(callee, args),
             Expr::New(callee, args) => {
-                if !self.in_throw && !self.in_panic_call_args {
+                if !self.in_throw {
                     self.has_non_panic = true;
                     if !self.in_raw_array_ternary {
                         self.note_mutating_call();
@@ -749,7 +759,7 @@ fn hoist_loop_field_props(
                         | "Number"
                         | "Reflect"
                 ) || scanned.analysis.assigned_in_loop.contains(&obj)
-                    || scanned.analysis.any_prop_name_written.contains(&prop)
+                    || prop_name_written(&scanned.analysis.any_prop_name_written, &prop)
                     || !scanned.analysis.loop_non_null.contains(&obj)
                 {
                     return None;
@@ -840,8 +850,10 @@ fn find_hoistable_props(
         if !is_slice_prop(&prop) || analysis.assigned_in_loop.contains(&obj) {
             continue;
         }
-        if analysis.any_prop_name_written.contains(&prop)
-            && cx.escaped_locals.contains(&obj)
+        if (analysis
+            .any_prop_name_written
+            .contains(DYNAMIC_PROP_WRITE_WILDCARD)
+            || (analysis.any_prop_name_written.contains(&prop) && cx.escaped_locals.contains(&obj)))
             && !cx.immutable_slices.contains(&obj)
         {
             continue;
@@ -1148,20 +1160,9 @@ pub(super) fn is_guaranteed_non_null_rhs_in(expr: &Expr, state: &LicmState) -> b
             is_guaranteed_non_null_rhs_in(t, state) && is_guaranteed_non_null_rhs_in(e, state)
         }
         Expr::Call(callee, _) => match callee.as_ref() {
-            Expr::Ident(n) => {
-                n.contains("_deref$")
-                    || n.contains("_deref_mut$")
-                    || n.contains("_as_slice$")
-                    || n.contains("_as_mut_slice$")
-                    || n.contains("_index$")
-                    || n.contains("_index_mut$")
-                    || n.contains("$deref$")
-                    || n.contains("$deref_mut$")
-                    || n.contains("$as_slice$")
-                    || n.contains("$as_mut_slice$")
-                    || n.strip_prefix("$rt_")
-                        .is_some_and(is_non_null_rt_method_name)
-            }
+            Expr::Ident(n) => n
+                .strip_prefix("$rt_")
+                .is_some_and(is_non_null_rt_method_name),
             _ => rt_shim_member(callee).is_some_and(is_non_null_rt_helper),
         },
         _ => false,
@@ -1608,5 +1609,97 @@ mod fused_scan_tests {
         assert!(!fused
             .field_prop_reads
             .contains_key(&("a".to_owned(), "div_field".to_owned())));
+    }
+
+    #[test]
+    fn non_null_rejects_callee_name_substrings_and_scan_guards_dynamic_writes_and_try_panic() {
+        let state = LicmState::default();
+        for name in ["foo_deref$", "bar_as_slice$", "baz_index$"] {
+            assert!(
+                !is_guaranteed_non_null_rhs_in(&jsast::call(jsast::id(name), vec![]), &state),
+                "callee name substring heuristic must not classify {name} as non-null"
+            );
+        }
+        assert!(is_guaranteed_non_null_rhs_in(
+            &jsast::call(
+                jsast::member(jsast::id("__rt"), "sfp"),
+                vec![jsast::id("p"), jsast::num(4.0)],
+            ),
+            &state,
+        ));
+
+        let local_names: HashSet<String> = ["a", "i", "k", "other", "e"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 1. Dynamic `other[k] = 1` writes wildcard `"*"` and blocks named property hoisting.
+        let dyn_loop = jsast::while_(
+            jsast::binary(
+                BinOp::Lt,
+                jsast::id("i"),
+                jsast::member(jsast::id("a"), "count"),
+            ),
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::index(jsast::id("other"), jsast::id("k")),
+                    jsast::num(1.0),
+                ),
+                jsast::expr_stmt(jsast::member(jsast::id("a"), "count")),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                ),
+            ],
+        );
+        let dyn_stmts = vec![dyn_loop];
+        let dyn_scan = scan_loop(&dyn_stmts, 0, &local_names, None, &state);
+        let mut ref_any_writes = HashSet::new();
+        collect_any_prop_name_writes_stmts(
+            dyn_stmts[0].as_loop().unwrap().body,
+            &mut ref_any_writes,
+        );
+        assert!(ref_any_writes.contains(DYNAMIC_PROP_WRITE_WILDCARD));
+        assert_eq!(dyn_scan.analysis.any_prop_name_written, ref_any_writes);
+        assert!(
+            prop_name_written(&dyn_scan.analysis.any_prop_name_written, "count"),
+            "wildcard dynamic write must match any named property"
+        );
+
+        // 2. Panic callee inside `try` is catchable -> counts as both non-panic and mutating call.
+        let try_panic_loop = jsast::while_(
+            jsast::id("i"),
+            vec![Stmt::TryCatch {
+                body: vec![jsast::expr_stmt(jsast::call(
+                    jsast::id("core$panicking$panic"),
+                    vec![jsast::id("a")],
+                ))],
+                binding: "e".to_owned(),
+                handler: vec![],
+            }],
+        );
+        let try_stmts = vec![try_panic_loop];
+        let try_body = try_stmts[0].as_loop().unwrap().body;
+        let try_scan = scan_loop(&try_stmts, 0, &local_names, None, &state);
+        assert!(stmts_have_non_panic_call(try_body));
+        assert!(stmts_have_mutating_call(try_body, &local_names, None, true));
+        assert!(try_scan.analysis.has_non_panic);
+        assert!(try_scan.analysis.has_mutating_call);
+
+        // 3. Panic callee outside `try` with mutating arg call still visits args.
+        let arg_mut_loop = jsast::while_(
+            jsast::id("i"),
+            vec![jsast::expr_stmt(jsast::call(
+                jsast::id("core$panicking$panic"),
+                vec![jsast::call(jsast::id("mut_arg"), vec![])],
+            ))],
+        );
+        let arg_stmts = vec![arg_mut_loop];
+        let arg_body = arg_stmts[0].as_loop().unwrap().body;
+        let arg_scan = scan_loop(&arg_stmts, 0, &local_names, None, &state);
+        assert!(stmts_have_non_panic_call(arg_body));
+        assert!(stmts_have_mutating_call(arg_body, &local_names, None, true));
+        assert!(arg_scan.analysis.has_non_panic);
+        assert!(arg_scan.analysis.has_mutating_call);
     }
 }

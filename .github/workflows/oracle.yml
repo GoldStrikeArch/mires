@@ -26,6 +26,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -77,6 +78,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -157,6 +159,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
 

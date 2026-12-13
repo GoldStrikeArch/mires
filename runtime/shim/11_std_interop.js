@@ -1,4 +1,5 @@
 // Std-support helpers. Append below, do not reorder.
+globalThis.__rt._unwind_panic = true;
 globalThis.__rt.js_eprint_str = (s) => console.error(s);
 globalThis.__rt._panic_errors = () => {
   const key = Symbol.for("mires.panic-errors.v1");
@@ -168,6 +169,22 @@ globalThis.__rt.box_new = (val, drop) => {
     const reg = globalThis.__rt._drop_fr();
     if (reg !== null) reg.register(cell, { f: drop, p: val }, cell);
   }
+  return cell;
+};
+globalThis.__rt.box_replace = (cell, val, drop) => {
+  if (!cell || typeof cell.$b !== "number" || cell.$b !== 0) {
+    return globalThis.__rt.box_new(val, drop);
+  }
+  const reg = globalThis.__rt._drop_fr();
+  const old_d = cell.$d;
+  const old_v = cell.$v;
+  if (reg !== null && old_d !== undefined) reg.unregister(cell);
+  cell.$v = val;
+  cell.$d = drop;
+  if (drop !== undefined && reg !== null) {
+    reg.register(cell, { f: drop, p: val }, cell);
+  }
+  if (old_d !== undefined) old_d(old_v);
   return cell;
 };
 globalThis.__rt.box_ref = (cell, fn) => {

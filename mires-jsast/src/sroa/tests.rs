@@ -1598,3 +1598,120 @@ fn sroa_candidate_prescan_is_exact() {
     ];
     assert!(has_sroa_candidates(&alias_body));
 }
+
+#[test]
+fn forward_stable_aliases_guards_loop_writes_and_closure_captures() {
+    // 1. Source `cur` written inside loop: `saved = cur` on iteration 1 MUST NOT be forwarded to
+    //    `cur` (which changes on subsequent iterations before `return saved`).
+    let loop_decl = Stmt::FunctionDecl {
+        name: "save_first".to_owned(),
+        params: vec!["c".to_owned()],
+        body: vec![
+            Stmt::Lets(vec![
+                ("cur".to_owned(), None),
+                ("saved".to_owned(), None),
+                ("first".to_owned(), Some(jsast::boolean(true))),
+            ]),
+            Stmt::While(
+                jsast::id("c"),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("cur"),
+                        jsast::call(jsast::id("next"), vec![]),
+                    ),
+                    Stmt::If(
+                        jsast::id("first"),
+                        vec![
+                            jsast::assign_stmt(AssignTarget::ident("saved"), jsast::id("cur")),
+                            jsast::assign_stmt(AssignTarget::ident("first"), jsast::boolean(false)),
+                        ],
+                        None,
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("saved"))),
+        ],
+    };
+    let loop_out = forward_stable_aliases(loop_decl).to_string();
+    assert!(
+        loop_out.contains("saved = cur;") && loop_out.contains("return saved;"),
+        "loop-written source `cur` must not be forwarded past loop mutations:\n{loop_out}"
+    );
+
+    // 2. Closure-captured `a` (`f = () => a; a = b; return f();`) must not be forwarded/deleted.
+    let closure_decl = Stmt::FunctionDecl {
+        name: "capture".to_owned(),
+        params: vec!["b".to_owned()],
+        body: vec![
+            Stmt::Lets(vec![("a".to_owned(), None), ("f".to_owned(), None)]),
+            jsast::assign_stmt(
+                AssignTarget::ident("f"),
+                Expr::Arrow(Vec::new(), jsast::ArrowBody::Expr(Box::new(jsast::id("a")))),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::id("b")),
+            Stmt::Return(Some(jsast::call(jsast::id("f"), vec![]))),
+        ],
+    };
+    let closure_out = forward_stable_aliases(closure_decl).to_string();
+    assert!(
+        closure_out.contains("a = b;") && closure_out.contains("() => a"),
+        "closure-captured local must not be forwarded or deleted:\n{closure_out}"
+    );
+}
+
+#[test]
+fn pointer_eq_sroa_blocks_across_calls_closures_and_dynamic_index_writes() {
+    let mk_ptr = |name: &str, off: f64| {
+        jsast::assign_stmt(
+            AssignTarget::ident(name),
+            jsast::object(vec![
+                ("$b".to_owned(), jsast::member(jsast::id("v"), "buf")),
+                ("$o".to_owned(), jsast::num(off)),
+            ]),
+        )
+    };
+    let check_blocked = |label: &str, mutator: Stmt| {
+        let printed = split(
+            &["cursor", "end"],
+            &["v", "k", "nb"],
+            vec![
+                mk_ptr("cursor", 0.0),
+                mutator,
+                mk_ptr("end", 0.0),
+                Stmt::Return(Some(jsast::rt_call(
+                    "ptr_eq",
+                    vec![jsast::id("cursor"), jsast::id("end")],
+                ))),
+            ],
+        );
+        assert!(
+            printed.contains("__rt.ptr_eq("),
+            "{label} must preserve __rt.ptr_eq buffer comparison:\n{printed}"
+        );
+    };
+
+    check_blocked(
+        "intervening call grow(v)",
+        Stmt::ExprStmt(jsast::call(jsast::id("grow"), vec![jsast::id("v")])),
+    );
+    check_blocked(
+        "dynamic index write v[k] = nb",
+        jsast::assign_stmt(
+            AssignTarget::index(jsast::id("v"), jsast::id("k")),
+            jsast::id("nb"),
+        ),
+    );
+    check_blocked(
+        "arrow closure mutating v.buf",
+        Stmt::ExprStmt(jsast::call(
+            Expr::Arrow(
+                Vec::new(),
+                jsast::ArrowBody::Block(vec![jsast::assign_stmt(
+                    AssignTarget::member(jsast::id("v"), "buf"),
+                    jsast::id("nb"),
+                )]),
+            ),
+            vec![],
+        )),
+    );
+}

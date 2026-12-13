@@ -563,8 +563,9 @@ impl From<&OsStr> for Arc<OsStr> {
     #[inline]
     fn from(s: &OsStr) -> Arc<OsStr> {
         let arc: Arc<str> = Arc::from(&s.inner);
-        // SAFETY: `OsStr` is `#[repr(transparent)]` over `str`.
-        unsafe { Arc::from_raw(Arc::into_raw(arc) as *const OsStr) }
+        // SAFETY: `OsStr` is `#[repr(transparent)]` over `str`, `ArcInner<T>` is `#[repr(C)]`,
+        // and `Arc<T>` holds only `NonNull<ArcInner<T>>` plus ZST marker/allocator fields.
+        unsafe { crate::mem::transmute::<Arc<str>, Arc<OsStr>>(arc) }
     }
 }
 
@@ -586,8 +587,9 @@ impl From<&OsStr> for Rc<OsStr> {
     #[inline]
     fn from(s: &OsStr) -> Rc<OsStr> {
         let rc: Rc<str> = Rc::from(&s.inner);
-        // SAFETY: `OsStr` is `#[repr(transparent)]` over `str`.
-        unsafe { Rc::from_raw(Rc::into_raw(rc) as *const OsStr) }
+        // SAFETY: `OsStr` is `#[repr(transparent)]` over `str`, `RcInner<T>` is `#[repr(C)]`,
+        // and `Rc<T>` holds only `NonNull<RcInner<T>>` plus ZST marker/allocator fields.
+        unsafe { crate::mem::transmute::<Rc<str>, Rc<OsStr>>(rc) }
     }
 }
 

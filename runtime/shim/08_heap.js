@@ -1036,16 +1036,22 @@ globalThis.__rt.t_realloc_ta_checked = (p, old_cap, new_cap, k) => {
 };
 
 globalThis.__rt.t_realloc_arr = (p, new_cap) => {
-  p.$b.length = new_cap;
-  return { $b: p.$b, $o: 0 };
+  const b = p.$b;
+  const old_len = b.length;
+  b.length = new_cap;
+  if (globalThis.__rt._addr_on_grow !== null && new_cap > old_len) globalThis.__rt._addr_on_grow(b, -1);
+  return { $b: b, $o: 0 };
 };
 
 globalThis.__rt.t_realloc_arr_checked = (p, old_cap, new_cap, es) => {
-  if (globalThis.__rt._blk_get(p.$b) !== undefined) {
+  const b = p.$b;
+  if (globalThis.__rt._blk_get(b) !== undefined) {
     return globalThis.__rt.realloc(p, old_cap * es, 1, new_cap * es);
   }
-  p.$b.length = new_cap;
-  return { $b: p.$b, $o: 0 };
+  const old_len = b.length;
+  b.length = new_cap;
+  if (globalThis.__rt._addr_on_grow !== null && new_cap > old_len) globalThis.__rt._addr_on_grow(b, -1);
+  return { $b: b, $o: 0 };
 };
 
 globalThis.__rt.t_dealloc_maybe = (p) => {

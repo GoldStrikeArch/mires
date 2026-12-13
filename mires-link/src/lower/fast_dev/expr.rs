@@ -113,6 +113,8 @@ enum PlaceRawMeta {
     Field {
         parent_slot: Option<(String, FieldKey, u64)>,
         owned_slot: bool,
+        field_offset: u64,
+        parent_size: u64,
     },
 }
 
@@ -216,6 +218,7 @@ fn walk_place_meta(
             }
             Projection::Field { field, ty } => {
                 let fd = table.field(cur_ty, cur_variant, field)?;
+                let parent_size = value::size_of(table, table.peeled(cur_ty)).unwrap_or(0);
                 let was_downcast = cur_variant.is_some();
                 cur_ty = ty;
                 cur_variant = None;
@@ -246,6 +249,8 @@ fn walk_place_meta(
                         meta = PlaceRawMeta::Field {
                             parent_slot,
                             owned_slot: true,
+                            field_offset: fd.offset,
+                            parent_size,
                         };
                     }
                     FieldKey::Index(i) => {
@@ -268,6 +273,8 @@ fn walk_place_meta(
                         meta = PlaceRawMeta::Field {
                             parent_slot,
                             owned_slot: true,
+                            field_offset: fd.offset,
+                            parent_size,
                         };
                     }
                 }
@@ -509,7 +516,7 @@ pub(super) fn emit_borrow_place(
     if table.is_zst(place.ty) {
         return Some("undefined".to_owned());
     }
-    let js_place = walk_place(em, indent, place)?;
+    let (js_place, meta) = walk_place_meta(em, indent, place)?;
     match js_place {
         JsPlace::ThinStr(expr) => (!mutable).then_some(expr),
         JsPlace::FatStr {
@@ -550,17 +557,65 @@ pub(super) fn emit_borrow_place(
         JsPlace::Unit => Some("undefined".to_owned()),
         other => {
             if table.is_indirect(place.ty) {
+                if let PlaceRawMeta::Field {
+                    parent_slot,
+                    field_offset,
+                    parent_size,
+                    ..
+                } = meta
+                {
+                    if field_offset > 0 || parent_slot.is_some() {
+                        match other {
+                            JsPlace::Prop { base, key } => {
+                                em.record_rt();
+                                let mut key_expr = String::new();
+                                write_quoted_host_str(&mut key_expr, &key);
+                                return Some(match parent_slot {
+                                    Some((ps, _, _)) => format!(
+                                        "__rt._track_field({base}, {key_expr}, {field_offset}, {parent_size}, {ps})"
+                                    ),
+                                    None => format!(
+                                        "__rt._track_field({base}, {key_expr}, {field_offset}, {parent_size})"
+                                    ),
+                                });
+                            }
+                            JsPlace::Index { base, idx } => {
+                                em.record_rt();
+                                return Some(match parent_slot {
+                                    Some((ps, _, _)) => format!(
+                                        "__rt._track_field({base}, {idx}, {field_offset}, {parent_size}, {ps})"
+                                    ),
+                                    None => format!(
+                                        "__rt._track_field({base}, {idx}, {field_offset}, {parent_size})"
+                                    ),
+                                });
+                            }
+                            other => return read_js_place(em, indent, &other),
+                        }
+                    }
+                }
                 return read_js_place(em, indent, &other);
             }
             // Direct (non-indirect) place -> Slot `{ $b, $o }`.
             match other {
                 JsPlace::BoxedLocal(name) => Some(format!("{{ $b: {name}, $o: 0 }}")),
                 JsPlace::Prop { base, key } => {
-                    let mut out = String::with_capacity(base.len() + key.len() + 20);
+                    let mut out = String::with_capacity(base.len() + key.len() + 44);
                     out.push_str("{ $b: ");
                     out.push_str(&base);
                     out.push_str(", $o: ");
                     write_quoted_host_str(&mut out, &key);
+                    if let PlaceRawMeta::Field {
+                        field_offset,
+                        parent_size,
+                        ..
+                    } = meta
+                    {
+                        if field_offset > 0 {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, ", $bo: {field_offset}, $ps: {parent_size}");
+                        }
+                    }
                     out.push_str(" }");
                     Some(out)
                 }
@@ -652,19 +707,33 @@ pub(super) fn emit_raw_ptr_place(
                     ))
                 }
                 PlaceRawMeta::Field {
-                    owned_slot: true, ..
+                    owned_slot: true,
+                    field_offset,
+                    parent_size,
+                    ..
                 } if table.is_indirect(place.ty) => match other {
                     JsPlace::Prop { base, key } => {
-                        let mut out = String::with_capacity(base.len() + key.len() + 26);
+                        let mut out = String::with_capacity(base.len() + key.len() + 48);
                         out.push_str("{ $b: ");
                         out.push_str(&base);
                         out.push_str(", $o: ");
                         write_quoted_host_str(&mut out, &key);
-                        out.push_str(", $f: 1 }");
+                        out.push_str(", $f: 1");
+                        if field_offset > 0 {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, ", $bo: {field_offset}, $ps: {parent_size}");
+                        }
+                        out.push_str(" }");
                         Some(out)
                     }
                     JsPlace::Index { base, idx } => {
-                        Some(format!("{{ $b: {base}, $o: {idx}, $f: 1 }}"))
+                        if field_offset > 0 {
+                            Some(format!(
+                                "{{ $b: {base}, $o: {idx}, $f: 1, $bo: {field_offset}, $ps: {parent_size} }}"
+                            ))
+                        } else {
+                            Some(format!("{{ $b: {base}, $o: {idx}, $f: 1 }}"))
+                        }
                     }
                     _ => None,
                 },

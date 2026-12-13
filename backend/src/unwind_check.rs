@@ -7,7 +7,12 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use mires_marker_abi::block::PREFIX as BLOCK_PREFIX;
+use mires_marker_abi::descriptor::PREFIX as EXTERN_PREFIX;
+use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX, MAP_PREFIX};
 use rustc_data_structures::fx::FxHashSet;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
     self, BasicBlock, Body, Local, SourceScope, TerminatorKind, UnwindAction, UnwindTerminateReason,
@@ -115,7 +120,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
     for (block, data) in body.basic_blocks.iter_enumerated() {
         let terminator = data.terminator();
         let span = terminator.source_info.span;
-        if ends_in_abi_terminate(&terminator.kind) {
+        if ends_in_abi_terminate(tcx, &terminator.kind) {
             if let Some((callee, call)) =
                 inlined_nounwind_frame(tcx, instance, body, terminator.source_info.scope)
                     .filter(|_| held.across(block))
@@ -242,6 +247,11 @@ fn callee_may_pass_host_exception<'tcx>(
                 return Some(UnwindHazard::DynamicDrop);
             }
             InstanceKind::Item(def_id) => {
+                match marker_section_unwind(tcx, def_id) {
+                    MarkerUnwind::MayThrow => return Some(UnwindHazard::HostExceptionEscape),
+                    MarkerUnwind::NonThrowing => continue,
+                    MarkerUnwind::NotMarker => {}
+                }
                 if tcx.is_foreign_item(def_id) {
                     if is_sysroot_crate(tcx, def_id.krate) {
                         continue;
@@ -263,7 +273,7 @@ fn callee_may_pass_host_exception<'tcx>(
         let body = tcx.instance_mir(inst.def);
         for data in body.basic_blocks.iter() {
             let term = data.terminator();
-            if ends_in_abi_terminate(&term.kind) {
+            if ends_in_abi_terminate(tcx, &term.kind) {
                 return Some(UnwindHazard::HostExceptionEscape);
             }
             match &term.kind {
@@ -295,6 +305,11 @@ fn callee_may_pass_host_exception<'tcx>(
                     let ty::FnDef(callee_def, callee_args) = *callee_ty.kind() else {
                         return Some(UnwindHazard::IndirectCall);
                     };
+                    match marker_section_unwind(tcx, callee_def) {
+                        MarkerUnwind::MayThrow => return Some(UnwindHazard::HostExceptionEscape),
+                        MarkerUnwind::NonThrowing => continue,
+                        MarkerUnwind::NotMarker => {}
+                    }
                     if tcx.is_foreign_item(callee_def) {
                         if is_sysroot_crate(tcx, callee_def.krate) {
                             continue;
@@ -371,8 +386,19 @@ impl<'a, 'tcx> HeldDrops<'a, 'tcx> {
                 target: Some(target),
                 destination,
                 ..
-            } => Some((*target, Some(destination.local))),
-            TerminatorKind::Drop { target, .. } => Some((*target, None)),
+            } => Some((
+                *target,
+                // Only exclude the destination local when the call writes the whole local
+                // (uninitialized before the call); projected destinations like `(*_1).f = f()`
+                // or `_1.f = f()` mean `_1` is already live and must stay in held drops.
+                destination
+                    .projection
+                    .is_empty()
+                    .then_some(destination.local),
+            )),
+            TerminatorKind::Drop { target, .. } | TerminatorKind::Assert { target, .. } => {
+                Some((*target, None))
+            }
             _ => None,
         };
         match returns_to {
@@ -400,18 +426,145 @@ impl<'a, 'tcx> HeldDrops<'a, 'tcx> {
     }
 }
 
+/// Whether `msg` is an optional arithmetic overflow assert that MIR -> JIR encoding drops into a
+/// plain `Goto` when `-Coverflow-checks=off` (`backend/src/jir/encode/mir.rs`).
+fn is_dropped_overflow_assert(tcx: TyCtxt<'_>, msg: &mir::AssertMessage<'_>) -> bool {
+    !tcx.sess.overflow_checks()
+        && matches!(
+            msg,
+            mir::AssertKind::Overflow(
+                mir::BinOp::Add
+                    | mir::BinOp::Sub
+                    | mir::BinOp::Mul
+                    | mir::BinOp::Shl
+                    | mir::BinOp::Shr,
+                _,
+                _,
+            )
+        )
+}
+
 /// Whether a terminator can end a cleanup path in `UnwindTerminate(Abi)`: rustc's mark of a frame
-/// that cannot unwind. An `Assert` is left out: its unwind is a Rust panic, which aborts in this
-/// backend and never carries a host exception.
-fn ends_in_abi_terminate(kind: &mir::TerminatorKind<'_>) -> bool {
+/// that cannot unwind.
+///
+/// Under `-Cpanic=unwind` + `mires-std`, `TerminatorKind::Assert` unwinds via `core::panicking::*`
+/// (a catchable panic exception rather than an abort), so an `Assert` with
+/// `UnwindAction::Terminate(Abi)` can cross a non-unwinding boundary unless `-Coverflow-checks=off`
+/// drops it into a plain `Goto` during encoding.
+fn ends_in_abi_terminate(tcx: TyCtxt<'_>, kind: &mir::TerminatorKind<'_>) -> bool {
     match kind {
         TerminatorKind::UnwindTerminate(UnwindTerminateReason::Abi) => true,
-        TerminatorKind::Assert { .. } => false,
+        TerminatorKind::Assert { msg, unwind, .. } => {
+            matches!(unwind, UnwindAction::Terminate(UnwindTerminateReason::Abi))
+                && !is_dropped_overflow_assert(tcx, msg)
+        }
         kind => matches!(
             kind.unwind(),
             Some(UnwindAction::Terminate(UnwindTerminateReason::Abi))
         ),
     }
+}
+
+/// Unwind behavior of a `#[link_section]` host marker function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MarkerUnwind {
+    /// Not a host/JS/extern/map marker function; inspect its Rust MIR body normally.
+    NotMarker,
+    /// Compiler-lowered host marker whose JS emission cannot throw a host exception.
+    NonThrowing,
+    /// Compiler-lowered `mires.js.*`, `mires.ext.*`, or potentially throwing `mires.host.*` marker.
+    MayThrow,
+}
+
+fn classify_marker_section(section: &str) -> MarkerUnwind {
+    if section.starts_with(BLOCK_PREFIX) || section.starts_with(EXTERN_PREFIX) {
+        return MarkerUnwind::MayThrow;
+    }
+    if let Some(rest) = section.strip_prefix(HOST_PREFIX) {
+        return match HostIntrinsic::from_host_marker(rest) {
+            Some(
+                HostIntrinsic::Undefined
+                | HostIntrinsic::Null
+                | HostIntrinsic::IsUndefined
+                | HostIntrinsic::IsNull
+                | HostIntrinsic::Truthy
+                | HostIntrinsic::StrictEq
+                | HostIntrinsic::IsBoolean
+                | HostIntrinsic::IsNumber
+                | HostIntrinsic::IsBigInt
+                | HostIntrinsic::IsString
+                | HostIntrinsic::IsFunction
+                | HostIntrinsic::IsObject
+                | HostIntrinsic::IsError
+                | HostIntrinsic::IsInteger
+                | HostIntrinsic::Erase
+                | HostIntrinsic::ObjLit
+                | HostIntrinsic::ArrLit
+                | HostIntrinsic::VecArr
+                | HostIntrinsic::Callback0
+                | HostIntrinsic::Callback1
+                | HostIntrinsic::Callback2
+                | HostIntrinsic::Callback3
+                | HostIntrinsic::Callback4
+                | HostIntrinsic::CallbackMut
+                | HostIntrinsic::CallbackOnce
+                | HostIntrinsic::CallbackDisposable
+                | HostIntrinsic::BoxNew
+                | HostIntrinsic::BoxAlive
+                | HostIntrinsic::RawToJs
+                | HostIntrinsic::RawFromJs
+                | HostIntrinsic::Map(_),
+            ) => MarkerUnwind::NonThrowing,
+            Some(
+                HostIntrinsic::Add
+                | HostIntrinsic::BigIntRange
+                | HostIntrinsic::Read
+                | HostIntrinsic::BadRead
+                | HostIntrinsic::Invoke
+                | HostIntrinsic::Construct
+                | HostIntrinsic::Try
+                | HostIntrinsic::Throw
+                | HostIntrinsic::Abort
+                | HostIntrinsic::Uint8ArrayFromBytes
+                | HostIntrinsic::Uint8ArrayLength
+                | HostIntrinsic::Uint8ArrayIntoBytes
+                | HostIntrinsic::SlotGet
+                | HostIntrinsic::SlotSet
+                | HostIntrinsic::PropGet
+                | HostIntrinsic::PropSet
+                | HostIntrinsic::CallbackScoped
+                | HostIntrinsic::CallbackScopedMut
+                | HostIntrinsic::CallbackScopedOnce
+                | HostIntrinsic::Settled
+                | HostIntrinsic::Task
+                | HostIntrinsic::Spawn
+                | HostIntrinsic::FuturePromise
+                | HostIntrinsic::BoxRef
+                | HostIntrinsic::BoxMut
+                | HostIntrinsic::BoxVal
+                | HostIntrinsic::BoxTake
+                | HostIntrinsic::BoxDrop
+                | HostIntrinsic::Init
+                | HostIntrinsic::Once
+                | HostIntrinsic::ImportChunk,
+            )
+            | None => MarkerUnwind::MayThrow,
+        };
+    }
+    if section.starts_with(MAP_PREFIX) {
+        return MarkerUnwind::NonThrowing;
+    }
+    MarkerUnwind::NotMarker
+}
+
+fn marker_section_unwind(tcx: TyCtxt<'_>, def_id: DefId) -> MarkerUnwind {
+    if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+        return MarkerUnwind::NotMarker;
+    }
+    let Some(section) = tcx.codegen_fn_attrs(def_id).link_section else {
+        return MarkerUnwind::NotMarker;
+    };
+    classify_marker_section(section.as_str())
 }
 
 /// The outermost function inlined at `scope` whose ABI cannot unwind, with the span of the call
@@ -492,5 +645,49 @@ mod tests {
         let unique: std::collections::BTreeSet<&str> =
             rendered.iter().map(String::as_str).collect();
         assert_eq!(unique.len(), all.len());
+    }
+
+    #[test]
+    fn marker_section_classification_flags_js_ext_and_throwing_host_ops() {
+        for throwing in [
+            "mires.js.1.0.throw new Error('boom')",
+            "mires.ext.3.c-.-.0,3.foo",
+            "mires.ext.3.cf.-.0,10.JSON.parse",
+            "mires.host.throw",
+            "mires.host.badread",
+            "mires.host.invoke",
+            "mires.host.construct",
+            "mires.host.propget",
+            "mires.host.propset",
+            "mires.host.callbackscoped",
+            "mires.host.unknown_future_marker",
+        ] {
+            assert_eq!(
+                classify_marker_section(throwing),
+                MarkerUnwind::MayThrow,
+                "{throwing}"
+            );
+        }
+        for pure in [
+            "mires.host.undefined",
+            "mires.host.null",
+            "mires.host.isundefined",
+            "mires.host.erase",
+            "mires.host.rawtojs",
+            "mires.map.new",
+        ] {
+            assert_eq!(
+                classify_marker_section(pure),
+                MarkerUnwind::NonThrowing,
+                "{pure}"
+            );
+        }
+        for non_marker in ["", ".text", "mires.export.v1", "mires.export.out.v1"] {
+            assert_eq!(
+                classify_marker_section(non_marker),
+                MarkerUnwind::NotMarker,
+                "{non_marker}"
+            );
+        }
     }
 }

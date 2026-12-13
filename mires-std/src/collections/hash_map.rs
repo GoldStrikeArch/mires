@@ -742,17 +742,31 @@ impl<K, V, S> HashMap<K, V, S> {
         }
     }
 
-    /// Clears the map, returning all key-value pairs as an iterator.
+    /// Clears the map, returning all key-value pairs as an iterator while keeping the allocated
+    /// backing storage for reuse.
     #[inline]
     pub fn drain(&mut self) -> Drain<'_, K, V> {
-        let slots = mem::take(&mut self.slots);
         let remaining = self.len;
-        self.len = 0;
-        self.tombstones = 0;
+        let old_slots = if remaining == 0 {
+            if self.tombstones > 0 {
+                for slot in &mut self.slots {
+                    *slot = Slot::Empty;
+                }
+                self.tombstones = 0;
+            }
+            Vec::new()
+        } else {
+            let cap = self.slots.len();
+            let mut empty = Vec::with_capacity(cap);
+            empty.resize_with(cap, || Slot::Empty);
+            self.len = 0;
+            self.tombstones = 0;
+            mem::replace(&mut self.slots, empty)
+        };
         Drain {
-            inner: slots.into_iter(),
+            inner: old_slots.into_iter(),
             remaining,
-            _marker: crate::marker::PhantomData,
+            _marker: core_crate::marker::PhantomData,
         }
     }
 
@@ -1740,12 +1754,13 @@ impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
 
 /// A draining iterator over the entries of a [`HashMap`].
 ///
-/// Owns the taken slot buffer so leaking the iterator (`mem::forget(map.drain())`)
-/// still leaves the source `HashMap` completely empty and valid.
+/// Swaps the map's backing slots with a same-capacity empty slot table up front so the map is
+/// immediately empty (safe even if `Drain` is leaked via `mem::forget` or a destructor panics)
+/// while preserving its allocated capacity.
 pub struct Drain<'a, K: 'a, V: 'a> {
-    inner: crate::vec::IntoIter<Slot<K, V>>,
+    inner: alloc_crate::vec::IntoIter<Slot<K, V>>,
     remaining: usize,
-    _marker: crate::marker::PhantomData<&'a mut (K, V)>,
+    _marker: core_crate::marker::PhantomData<&'a mut Slot<K, V>>,
 }
 
 impl<K, V> Drain<'_, K, V> {
@@ -1762,6 +1777,9 @@ impl<K, V> Iterator for Drain<'_, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<(K, V)> {
+        if self.remaining == 0 {
+            return None;
+        }
         for slot in self.inner.by_ref() {
             if let Slot::Occupied { key, value, .. } = slot {
                 self.remaining -= 1;
@@ -1794,13 +1812,6 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Drain<'_, K, V> {
                 _ => None,
             }))
             .finish()
-    }
-}
-
-impl<K, V> Drop for Drain<'_, K, V> {
-    fn drop(&mut self) {
-        // Explicitly drain remaining occupied entries before freeing the backing Vec.
-        for _ in self.inner.by_ref() {}
     }
 }
 

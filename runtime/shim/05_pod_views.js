@@ -309,7 +309,7 @@ globalThis.__rt._fm_of = null;
 globalThis.__rt._field_views = null;
 globalThis.__rt._field_view_of = null;
 
-globalThis.__rt._field_view = (obj, key) => {
+globalThis.__rt._field_view = (obj, key, bo, f, ps) => {
   if (globalThis.__rt._field_views === null) globalThis.__rt._field_views = new WeakMap();
   if (globalThis.__rt._field_view_of === null) globalThis.__rt._field_view_of = new WeakMap();
   let byKey = globalThis.__rt._field_views.get(obj);
@@ -318,7 +318,15 @@ globalThis.__rt._field_view = (obj, key) => {
     globalThis.__rt._field_views.set(obj, byKey);
   }
   let view = byKey.get(key);
-  if (view !== undefined) return view;
+  if (view !== undefined) {
+    const info = globalThis.__rt._field_view_of.get(view);
+    if (info !== undefined) {
+      if (bo !== undefined && info.bo === undefined) info.bo = bo;
+      if (f && !info.f) info.f = true;
+      if (ps !== undefined && (info.ps === undefined || ps > info.ps)) info.ps = ps;
+    }
+    return view;
+  }
   view = _tag_view(new Array(1));
   Object.defineProperty(view, 0, {
     get: () => (typeof key === "string" && !Object.prototype.hasOwnProperty.call(obj, key) ? undefined : obj[key]),
@@ -329,7 +337,11 @@ globalThis.__rt._field_view = (obj, key) => {
     configurable: true,
   });
   byKey.set(key, view);
-  globalThis.__rt._field_view_of.set(view, { obj, key });
+  const info = { obj, key };
+  if (bo !== undefined) info.bo = bo;
+  if (f) info.f = true;
+  if (ps !== undefined) info.ps = ps;
+  globalThis.__rt._field_view_of.set(view, info);
   return view;
 };
 
@@ -345,12 +357,12 @@ globalThis.__rt.field_ptr = (parent, key, mode, offset) => {
     return (parent.$b + (typeof parent.$o === "number" ? parent.$o : 0) + offset) >>> 0;
   }
   const obj = parent.$b[parent.$o];
-  if (obj !== null && typeof obj === "object") {
+  if (obj !== null && typeof obj === "object" && globalThis.__rt._boxes !== null) {
     globalThis.__rt._boxes.set(obj, parent);
   }
   if (mode === 1) {
-    const out = { $b: obj, $o: key, $f: 1 };
-    if (obj !== null && typeof obj === "object") {
+    const out = { $b: obj, $o: key, $f: 1, $bo: offset };
+    if (obj !== null && typeof obj === "object" && globalThis.__rt._boxes !== null) {
       const val = typeof key === "string" && !Object.prototype.hasOwnProperty.call(obj, key) ? undefined : obj[key];
       if (val !== null && typeof val === "object") {
         globalThis.__rt._boxes.set(val, out);
@@ -359,9 +371,9 @@ globalThis.__rt.field_ptr = (parent, key, mode, offset) => {
     return out;
   }
   if (mode === 2 && obj !== null && typeof obj === "object") {
-    return { $b: globalThis.__rt._field_view(obj, key), $o: 0 };
+    return { $b: globalThis.__rt._field_view(obj, key, offset, false), $o: 0 };
   }
-  return { $b: obj, $o: key };
+  return { $b: obj, $o: key, $bo: offset };
 };
 
 globalThis.__rt._extract_field_back = (p) => {

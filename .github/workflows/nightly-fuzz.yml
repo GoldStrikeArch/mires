@@ -20,6 +20,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   MIRES_WITNESS_CHECK: "1"
+  MIRES_WITNESS_STRICT: "1"
 
 jobs:
   nightly-fuzz:
@@ -61,8 +62,8 @@ jobs:
           echo "Rotating fuzz seed window: --seed $start_seed (count=$FUZZ_SEEDS, run_number=$RUN_NUMBER)"
           bash scripts/fuzz/run.sh "$FUZZ_SEEDS" --seed "$start_seed" --all-profiles --mir-inline --include-large-enums --max-shrinks-per-family 1 -j 4
 
-      - name: Run fixed AST regression anchor (20 seeds from seed 0 with flag-matrix)
-        run: bash scripts/fuzz/run.sh 20 --ast --seed 0 --all-profiles --flag-matrix --max-shrinks-per-family 1 -j 4
+      - name: Run fixed AST regression anchor (20 seeds from seed 0 with flag-matrix and pass verification)
+        run: bash scripts/fuzz/run.sh 20 --ast --seed 0 --all-profiles --flag-matrix --verify-passes --max-shrinks-per-family 1 -j 4
 
       - name: Run rotating no_std AST differential fuzzer (100 seeds with flag-matrix)
         env:
@@ -72,13 +73,24 @@ jobs:
           echo "Rotating no_std AST seed window: --seed $start_seed (count=100, run_number=$RUN_NUMBER)"
           bash scripts/fuzz/run.sh 100 --ast --seed "$start_seed" --all-profiles --flag-matrix --max-shrinks-per-family 1 -j 4
 
-      - name: Run rotating std AST differential fuzzer (50 seeds)
+      - name: Run rotating std AST differential fuzzer (50 seeds with flag-matrix)
         env:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           start_seed=$(( (RUN_NUMBER % 500) * 50 ))
           echo "Rotating std AST seed window: --seed $start_seed (count=50, run_number=$RUN_NUMBER)"
-          bash scripts/fuzz/run.sh 50 --std-ast --seed "$start_seed" --all-profiles --max-shrinks-per-family 1 -j 4
+          bash scripts/fuzz/run.sh 50 --std-ast --seed "$start_seed" --all-profiles --flag-matrix --max-shrinks-per-family 1 -j 4
+
+      - name: Run shipped-config smoke (no witness, fast_dev + release-fast)
+        run: |
+          env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
+            ./target/release/cargo-mires test \
+            --manifest-path oracle/adversarial-safe/Cargo.toml \
+            --diff --profile dev --mires-root "$PWD"
+          env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
+            ./target/release/cargo-mires test \
+            --manifest-path oracle/adversarial-safe/Cargo.toml \
+            --diff --profile release-fast --mires-root "$PWD"
 
       - name: Upload failure logs and shrunk repros
         if: failure()

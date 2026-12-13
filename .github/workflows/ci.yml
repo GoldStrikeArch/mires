@@ -113,6 +113,9 @@ jobs:
     needs: compiler-build
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -150,6 +153,9 @@ jobs:
     needs: compiler-build
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -180,6 +186,8 @@ jobs:
     needs: compiler-build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      MIRES_WITNESS_CHECK: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -206,6 +214,9 @@ jobs:
     needs: compiler-build
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -227,7 +238,7 @@ jobs:
       - name: Cross-profile metamorphic oracle (fast)
         run: bash scripts/metamorphic-test.sh --fast --skip-build -j 4
       - name: Differential fuzz smoke check (Node)
-        run: bash scripts/fuzz/run.sh --ci-smoke --no-shrink -j 4
+        run: bash scripts/fuzz/run.sh --ci-smoke --verify-passes --no-shrink -j 4
       - name: Grammar-directed no_std AST differential fuzz smoke (Node)
         run: bash scripts/fuzz/run.sh 12 --ast --all-profiles --no-shrink -j 4
       - name: Grammar-directed std AST differential fuzz smoke (Node)
@@ -249,6 +260,9 @@ jobs:
     needs: compiler-build
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -266,21 +280,57 @@ jobs:
           tar -xf compiler-bundle.tar
           rm -f compiler-bundle.tar
       - run: npm ci --ignore-scripts
-      - name: Run continuous differential oracle (fast tier)
-        run: node oracle/run-oracle.mjs --tier fast
+      - name: Run continuous differential oracle (fast tier, dev + release-speed)
+        run: node oracle/run-oracle.mjs --tier fast --profiles dev,release-speed
       - name: Run JS-Rust FFI, multi-chunk ESM & TypeScript differential suite (fast tier)
         run: node oracle/run-js-ffi.mjs --tier fast --require-tsc
-      - name: Run unmodified upstream crates.io differential oracle (fast tier)
-        run: node oracle/run-upstream-crates.mjs --tier fast
+      - name: Run unmodified upstream crates.io differential oracle (fast tier, dev + release-speed)
+        run: node oracle/run-upstream-crates.mjs --tier fast --profiles dev,release-speed
       - name: Run adversarial safe-Rust & polluted-prototype differential suite (Node)
         run: node oracle/run-adversarial-safe.mjs --profiles dev,release-speed --engines node
-      - name: Run upstream rustc/tests/ui & miri/tests/pass differential oracle (fast tier)
-        run: node oracle/run-rustc-ui-upstream.mjs --tier fast
+      - name: Run upstream rustc/tests/ui & miri/tests/pass differential oracle (fast tier, dev + release-speed)
+        run: node oracle/run-rustc-ui-upstream.mjs --tier fast --profiles dev,release-speed
+
+  shipped-config-smoke:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: shipped-config-smoke
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - name: Run shipped-config smoke (fast_dev without witness)
+        run: |
+          env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
+            ./target/release/cargo-mires test \
+            --manifest-path oracle/adversarial-safe/Cargo.toml \
+            --diff --profile dev --mires-root "$PWD"
+      - name: Run shipped-config smoke (release-fast without witness)
+        run: |
+          env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
+            ./target/release/cargo-mires test \
+            --manifest-path oracle/adversarial-safe/Cargo.toml \
+            --diff --profile release-fast --mires-root "$PWD"
 
   compiler-e2e:
     needs: compiler-build
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -31,12 +31,12 @@ use crate::descriptor::{Descriptor, ObservationFact};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{Func, OpKind, Proj, RCallee, RTerm, ValueId};
+use crate::jir::repr::{CellId, Func, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
     CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId, StandardOperation,
     TypeId,
 };
-use crate::jir::types::{TypeKind, TypeTable};
+use crate::jir::types::{AllocatorIdentity, TypeKind, TypeTable};
 use crate::lower::semantic_ops;
 
 /// Whether the caller's world can observe a call to the function.
@@ -640,6 +640,7 @@ struct EffectScanCx<'a> {
     types: Option<&'a TypeTable>,
     func: &'a Func,
     local_ptrs: &'a IndexVec<ValueId, bool>,
+    local_vals: &'a IndexVec<ValueId, bool>,
     summaries: &'a IndexVec<FuncIdx, Option<Summary>>,
 }
 
@@ -661,6 +662,9 @@ impl<'a> EffectScanCx<'a> {
                 semantic_ops::call_effect_mask(*operation, self.types, self.func, result, args)
             {
                 return CallKind::Registry(*operation, mask);
+            }
+            if *operation == StandardOperation::FormatArgsToString {
+                return CallKind::Opaque;
             }
         }
         if matches!(semantic, CallSemantic::GlobalAllocator) {
@@ -715,60 +719,237 @@ impl LocalPtrState {
     }
 }
 
-/// Computes which SSA values are proven pointers into this frame's own storage: a `Deref`-free
-/// borrow of a local value or cell, propagated through `Copy`/`Move`/`Cast`/`SliceView`/`Offset`
-/// and block-parameter joins (logical AND). A read or store through such a pointer touches nothing
-/// caller-visible.
-fn compute_local_ptrs(func: &Func) -> IndexVec<ValueId, bool> {
-    let mut locals: IndexVec<ValueId, LocalPtrState> =
-        IndexVec::from_elem(LocalPtrState::Unvisited, func.values.len());
-    for &param in func.params() {
-        locals[param] = LocalPtrState::Escaping;
+/// Four-state lattice for local-object provenance inside one function frame.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum LocalValState {
+    Unvisited,
+    DeepLocal,
+    ShallowLocal,
+    Escaping,
+}
+
+impl LocalValState {
+    fn join(&mut self, incoming: Self) -> bool {
+        let next = (*self).max(incoming);
+        if next != *self {
+            *self = next;
+            true
+        } else {
+            false
+        }
     }
+}
+
+fn is_scalar_non_aliasable(ty: Option<TypeId>, types: Option<&TypeTable>) -> bool {
+    let (Some(ty), Some(types)) = (ty, types) else {
+        return false;
+    };
+    let Some(desc) = types.get(types.peeled(ty)) else {
+        return false;
+    };
+    desc.layout.is_zst()
+        || matches!(
+            desc.kind,
+            TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float { .. }
+        )
+}
+
+/// Computes which SSA values are proven pointers into this frame's own storage (`local_ptrs`) and
+/// which SSA object values own frame-private storage (`local_vals`) so `Deref`, `StoreThrough`,
+/// `SetField`, and `SetDiscriminant` distinguish local assembly from caller-visible mutations.
+fn compute_local_storage(
+    func: &Func,
+    types: Option<&TypeTable>,
+) -> (IndexVec<ValueId, bool>, IndexVec<ValueId, bool>) {
+    let mut local_ptrs: IndexVec<ValueId, LocalPtrState> =
+        IndexVec::from_elem(LocalPtrState::Unvisited, func.values.len());
+    let mut local_vals: IndexVec<ValueId, LocalValState> =
+        IndexVec::from_elem(LocalValState::Unvisited, func.values.len());
+    let mut local_cells: IndexVec<CellId, LocalValState> =
+        IndexVec::from_elem(LocalValState::Unvisited, func.cells.len());
+    let mut mut_borrowed_cells: IndexVec<CellId, bool> =
+        IndexVec::from_elem(false, func.cells.len());
+    let mut mut_borrowed_vals: IndexVec<ValueId, bool> =
+        IndexVec::from_elem(false, func.values.len());
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root,
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView { root, .. } => match *root {
+                    Root::Cell(c) => mut_borrowed_cells[c] = true,
+                    Root::Value(v) => mut_borrowed_vals[v] = true,
+                },
+                _ => {}
+            }
+        }
+    }
+
+    for &param in func.params() {
+        local_ptrs[param] = LocalPtrState::Escaping;
+        local_vals[param] = if is_scalar_non_aliasable(func.ty(param), types) {
+            LocalValState::DeepLocal
+        } else {
+            LocalValState::Escaping
+        };
+    }
+
     loop {
         let mut changed = false;
         for block in &func.blocks {
             for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellAlloc(cell) => {
+                        changed |= local_cells[*cell].join(LocalValState::DeepLocal);
+                    }
+                    OpKind::CellStore { cell, v } => {
+                        changed |= local_cells[*cell].join(local_vals[*v]);
+                    }
+                    OpKind::SetField { base, v, .. } => {
+                        if matches!(
+                            local_vals[*v],
+                            LocalValState::ShallowLocal | LocalValState::Escaping
+                        ) {
+                            changed |= local_vals[*base].join(LocalValState::ShallowLocal);
+                        }
+                    }
+                    OpKind::StoreThrough { ptr, v }
+                        if local_ptrs[*ptr] == LocalPtrState::Local
+                            && matches!(
+                                local_vals[*v],
+                                LocalValState::ShallowLocal | LocalValState::Escaping
+                            ) =>
+                    {
+                        let incoming = local_vals[*v];
+                        for (cell, &borrowed) in mut_borrowed_cells.iter_enumerated() {
+                            if borrowed {
+                                changed |= local_cells[cell].join(incoming);
+                            }
+                        }
+                        for (val, &borrowed) in mut_borrowed_vals.iter_enumerated() {
+                            if borrowed {
+                                changed |= local_vals[val].join(LocalValState::ShallowLocal);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
                 let Some(result) = op.result else {
                     continue;
                 };
-                let incoming = match &op.kind {
+                let ptr_incoming = match &op.kind {
                     OpKind::Copy(v)
                     | OpKind::Move(v)
                     | OpKind::Cast { v, .. }
-                    | OpKind::SliceView { ptr: v, .. } => {
-                        if locals[*v] == LocalPtrState::Local {
-                            LocalPtrState::Local
-                        } else {
-                            LocalPtrState::Escaping
-                        }
-                    }
-                    OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+                    | OpKind::SliceView { ptr: v, .. } => local_ptrs[*v],
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
                         if path.iter().any(|proj| matches!(proj, Proj::Deref)) {
                             LocalPtrState::Escaping
                         } else {
-                            LocalPtrState::Local
+                            match *root {
+                                Root::Cell(c) => {
+                                    if path.is_empty() {
+                                        LocalPtrState::Local
+                                    } else {
+                                        match local_cells[c] {
+                                            LocalValState::Unvisited => LocalPtrState::Unvisited,
+                                            LocalValState::DeepLocal
+                                            | LocalValState::ShallowLocal => LocalPtrState::Local,
+                                            LocalValState::Escaping => LocalPtrState::Escaping,
+                                        }
+                                    }
+                                }
+                                Root::Value(v) => match local_vals[v] {
+                                    LocalValState::Unvisited => LocalPtrState::Unvisited,
+                                    LocalValState::DeepLocal | LocalValState::ShallowLocal => {
+                                        LocalPtrState::Local
+                                    }
+                                    LocalValState::Escaping => LocalPtrState::Escaping,
+                                },
+                            }
                         }
                     }
                     OpKind::Binary {
                         op: crate::jir::semantic::BinaryOp::Offset,
                         l,
                         ..
-                    } => {
-                        if locals[*l] == LocalPtrState::Local {
-                            LocalPtrState::Local
-                        } else {
-                            LocalPtrState::Escaping
-                        }
-                    }
+                    } => local_ptrs[*l],
                     _ => LocalPtrState::Escaping,
                 };
-                changed |= locals[result].join(incoming);
+                changed |= local_ptrs[result].join(ptr_incoming);
+
+                let val_incoming = if is_scalar_non_aliasable(func.ty(result), types) {
+                    LocalValState::DeepLocal
+                } else {
+                    match &op.kind {
+                        OpKind::Aggregate { fields, .. } => {
+                            if fields.iter().any(|f| {
+                                matches!(
+                                    local_vals[*f],
+                                    LocalValState::ShallowLocal | LocalValState::Escaping
+                                )
+                            }) {
+                                LocalValState::ShallowLocal
+                            } else {
+                                LocalValState::DeepLocal
+                            }
+                        }
+                        OpKind::Repeat { v, .. } => {
+                            if matches!(
+                                local_vals[*v],
+                                LocalValState::ShallowLocal | LocalValState::Escaping
+                            ) {
+                                LocalValState::ShallowLocal
+                            } else {
+                                LocalValState::DeepLocal
+                            }
+                        }
+                        OpKind::Const(tree) => {
+                            if const_has_static_global(tree) {
+                                LocalValState::Escaping
+                            } else {
+                                LocalValState::DeepLocal
+                            }
+                        }
+                        OpKind::Copy(v) => {
+                            if types.is_some_and(|t| {
+                                func.ty(result).is_some_and(|ty| t.needs_clone(ty))
+                            }) {
+                                LocalValState::DeepLocal
+                            } else {
+                                local_vals[*v]
+                            }
+                        }
+                        OpKind::Move(v) => local_vals[*v],
+                        OpKind::Deref(ptr) => match local_ptrs[*ptr] {
+                            LocalPtrState::Unvisited => LocalValState::Unvisited,
+                            LocalPtrState::Local => LocalValState::ShallowLocal,
+                            LocalPtrState::Escaping => LocalValState::Escaping,
+                        },
+                        OpKind::CellLoad(cell) => local_cells[*cell],
+                        OpKind::Field { base, .. } => match local_vals[*base] {
+                            LocalValState::Unvisited => LocalValState::Unvisited,
+                            LocalValState::DeepLocal => LocalValState::DeepLocal,
+                            LocalValState::ShallowLocal | LocalValState::Escaping => {
+                                LocalValState::Escaping
+                            }
+                        },
+                        _ => LocalValState::Escaping,
+                    }
+                };
+                changed |= local_vals[result].join(val_incoming);
             }
             for (target, args) in block.term.edges() {
                 for (&param, &arg) in func.blocks[target].params.iter().zip(args) {
-                    let incoming = locals[arg];
-                    changed |= locals[param].join(incoming);
+                    let ptr_in = local_ptrs[arg];
+                    let val_in = local_vals[arg];
+                    changed |= local_ptrs[param].join(ptr_in);
+                    changed |= local_vals[param].join(val_in);
                 }
             }
         }
@@ -776,10 +957,22 @@ fn compute_local_ptrs(func: &Func) -> IndexVec<ValueId, bool> {
             break;
         }
     }
-    locals
-        .into_iter()
-        .map(|state| state == LocalPtrState::Local)
-        .collect()
+
+    (
+        local_ptrs
+            .into_iter()
+            .map(|state| state == LocalPtrState::Local)
+            .collect(),
+        local_vals
+            .into_iter()
+            .map(|state| {
+                matches!(
+                    state,
+                    LocalValState::DeepLocal | LocalValState::ShallowLocal
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The summary of one function, given `summaries` (finished components plus this component's
@@ -788,13 +981,14 @@ fn summarize(cx: &Cx<'_>, idx: FuncIdx, summaries: &IndexVec<FuncIdx, Option<Sum
     let func = cx.program.func(idx);
     let interns = cx.interns[idx];
     let types = interns.map(|interns| &interns.types);
-    let local_ptrs = compute_local_ptrs(func);
+    let (local_ptrs, local_vals) = compute_local_storage(func, types);
     let scan = EffectScanCx {
         cx,
         interns,
         types,
         func,
         local_ptrs: &local_ptrs,
+        local_vals: &local_vals,
         summaries,
     };
     let mut facts = Facts {
@@ -833,6 +1027,11 @@ impl Facts {
             }
             OpKind::StoreThrough { ptr, .. } => {
                 if !scan.local_ptrs[*ptr] {
+                    self.purity(Purity::Effect);
+                }
+            }
+            OpKind::SetDiscriminant { base, .. } | OpKind::SetField { base, .. } => {
+                if !scan.local_vals[*base] {
                     self.purity(Purity::Effect);
                 }
             }
@@ -1086,24 +1285,32 @@ fn registry_drop_may_unwind(
     let Some(desc) = types.get(types.peeled(pointee)) else {
         return true;
     };
-    let inner_ty = match &desc.kind {
-        TypeKind::Adt { args, .. } => {
-            if matches!(
-                operation,
-                StandardOperation::BTreeMapClear
-                    | StandardOperation::BTreeMapDrop
-                    | StandardOperation::BTreeMapIntoIterDrop
-            ) {
-                args.get(1).copied()
-            } else {
-                args.first().copied()
-            }
-        }
-        _ => None,
+    if matches!(
+        desc.allocator(),
+        AllocatorIdentity::Custom | AllocatorIdentity::Unknown
+    ) {
+        return true;
+    }
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return true;
     };
-    inner_ty
-        .and_then(|ty| types.get(ty))
-        .is_none_or(|d| d.layout.needs_drop())
+    let arg_may_drop = |ty: TypeId| types.get(ty).is_none_or(|d| d.layout.needs_drop());
+    if matches!(
+        operation,
+        StandardOperation::BTreeMapClear
+            | StandardOperation::BTreeMapDrop
+            | StandardOperation::BTreeMapIntoIterDrop
+    ) {
+        if args.len() < 2 {
+            return true;
+        }
+        args.iter().copied().any(arg_may_drop)
+    } else {
+        if args.is_empty() {
+            return true;
+        }
+        args.iter().copied().any(arg_may_drop)
+    }
 }
 
 #[cfg(test)]
@@ -2512,6 +2719,303 @@ mod tests {
                     "op={op:?} custom_alloc={custom_alloc}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn format_args_to_string_requires_fmt_kernel_carrier_for_purity() {
+        let mut prog = Prog::new();
+        let sym = prog.intern("alloc_fmt_format");
+
+        // Non-FmtKernel `FormatArgsToString` can invoke arbitrary user Display/Debug formatters
+        // (mutable Cell/RefCell or panics) and MUST be opaque (`Effect`, `may_unwind = true`).
+        let mut b_plain = FuncBuilder::new(id(1), sig(1));
+        let arg_plain = b_plain.param(TY, O);
+        let res_plain = b_plain.op(
+            FuncBuilder::ENTRY,
+            call(
+                sym,
+                CallSemantic::Standard(StandardOperation::FormatArgsToString),
+                vec![arg_plain],
+            ),
+            TY,
+            O,
+        );
+        b_plain.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res_plain)));
+        prog.add("plain_fmt", b_plain.finish());
+
+        // Committed `Carrier::FmtKernel` `FormatArgsToString` lowers to infallible JS concat.
+        let mut b_kernel = FuncBuilder::new(id(2), sig(1));
+        let arg_kernel = b_kernel.param(TY, O);
+        let res_kernel = b_kernel.op(
+            FuncBuilder::ENTRY,
+            call(
+                sym,
+                CallSemantic::Standard(StandardOperation::FormatArgsToString),
+                vec![arg_kernel],
+            ),
+            TY,
+            O,
+        );
+        b_kernel.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res_kernel)));
+        let mut f_kernel = b_kernel.finish();
+        f_kernel.values[arg_kernel].carrier = crate::jir::repr::Carrier::FmtKernel;
+        prog.add("kernel_fmt", f_kernel);
+
+        let summaries = prog.compute();
+        assert_eq!(
+            summaries
+                .get(&JsName::new("plain_fmt".to_owned()))
+                .expect("summarized")
+                .as_summary(),
+            Summary::top(),
+            "non-FmtKernel FormatArgsToString must be opaque"
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "kernel_fmt").expect("usable"),
+            Summary {
+                purity: Purity::Read,
+                may_unwind: false,
+                may_abort: false,
+            }
+        );
+    }
+
+    #[test]
+    fn set_discriminant_and_set_field_distinguish_local_from_escaping_storage() {
+        // 1. `*r = Variant` via `BorrowView { root: Value(r), path: [Deref] }` + `Deref` + `SetDiscriminant`.
+        let mut b_disc = FuncBuilder::new(id(1), sig(1));
+        let r = b_disc.param(TY, O);
+        let view = b_disc.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(r),
+                path: vec![Proj::Deref],
+                mutable: true,
+            },
+            TY,
+            O,
+        );
+        let base = b_disc.op(FuncBuilder::ENTRY, OpKind::Deref(view), TY, O);
+        b_disc.effect(
+            FuncBuilder::ENTRY,
+            OpKind::SetDiscriminant { base, variant: 1 },
+            O,
+        );
+        b_disc.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        // 2. `(*r).f = v` via `Deref(r)` + `SetField`.
+        let mut b_field = FuncBuilder::new(id(2), sig(2));
+        let r2 = b_field.param(TY, O);
+        let v2 = b_field.param(TY, O);
+        let base2 = b_field.op(FuncBuilder::ENTRY, OpKind::Deref(r2), TY, O);
+        b_field.effect(
+            FuncBuilder::ENTRY,
+            OpKind::SetField {
+                base: base2,
+                variant: None,
+                field: 0,
+                v: v2,
+            },
+            O,
+        );
+        b_field.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        // 3. Pure local aggregate assembly (`Aggregate` + `SetField` + `SetDiscriminant`).
+        let mut b_local = FuncBuilder::new(id(3), sig(1));
+        let p3 = b_local.param(TY, O);
+        let c3 = b_local.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), TY, O);
+        let agg = b_local.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![c3],
+            },
+            TY,
+            O,
+        );
+        b_local.effect(
+            FuncBuilder::ENTRY,
+            OpKind::SetField {
+                base: agg,
+                variant: None,
+                field: 0,
+                v: p3,
+            },
+            O,
+        );
+        b_local.effect(
+            FuncBuilder::ENTRY,
+            OpKind::SetDiscriminant {
+                base: agg,
+                variant: 1,
+            },
+            O,
+        );
+        b_local.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg)));
+
+        let mut prog = Prog::new();
+        prog.add("mut_enum_ref", b_disc.finish());
+        prog.add("mut_struct_ref", b_field.finish());
+        prog.add("local_assembly", b_local.finish());
+        let summaries = prog.compute();
+        assert_eq!(
+            Prog::summary(&summaries, "mut_enum_ref")
+                .expect("summarized")
+                .purity,
+            Purity::Effect
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "mut_struct_ref")
+                .expect("summarized")
+                .purity,
+            Purity::Effect
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "local_assembly")
+                .expect("summarized")
+                .purity,
+            Purity::Const
+        );
+    }
+
+    #[test]
+    fn btreemap_drop_checks_key_value_and_allocator_for_unwind() {
+        let make_ty = |id: TypeId, kind: TypeKind, needs_drop: bool| {
+            let mut layout = LayoutFacts::sized(4, std::num::NonZeroU64::MIN);
+            if needs_drop {
+                layout.drop = mires_object::jir::types::DropKind::Structural;
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout,
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+        let plain = TypeId(20);
+        let drop_ty = TypeId(21);
+        let map_ty = TypeId(22);
+        let ref_ty = TypeId(23);
+
+        let run = |op: StandardOperation, args: Vec<TypeId>, custom_alloc: bool| {
+            let mut prog = Prog::new();
+            prog.interns.types.insert(make_ty(
+                plain,
+                TypeKind::Integer {
+                    signed: true,
+                    width: mires_object::jir::types::IntWidth::W32,
+                },
+                false,
+            ));
+            prog.interns.types.insert(make_ty(
+                drop_ty,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 60,
+                    },
+                    args: Vec::new(),
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: mires_object::jir::types::AdtMeta::default(),
+                },
+                true,
+            ));
+            let mut meta = mires_object::jir::types::AdtMeta::default();
+            if custom_alloc {
+                meta.allocator = AllocatorIdentity::Custom;
+            }
+            prog.interns.types.insert(make_ty(
+                map_ty,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 61,
+                    },
+                    args,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: mires_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta,
+                },
+                true,
+            ));
+            prog.interns.types.insert(make_ty(
+                ref_ty,
+                TypeKind::Reference {
+                    pointee: map_ty,
+                    mutable: true,
+                },
+                false,
+            ));
+            let mut b = FuncBuilder::new(
+                id(1),
+                Signature {
+                    arguments: vec![ref_ty],
+                    result: TY,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let p = b.param(ref_ty, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                call(StrId(0), CallSemantic::Standard(op), vec![p]),
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.add("f", b.finish());
+            let summaries = prog.compute();
+            summaries
+                .get(&JsName::new("f".to_owned()))
+                .expect("summarized")
+                .as_summary()
+                .may_unwind
+        };
+
+        for op in [
+            StandardOperation::BTreeMapClear,
+            StandardOperation::BTreeMapDrop,
+            StandardOperation::BTreeMapIntoIterDrop,
+        ] {
+            assert!(
+                !run(op, vec![plain, plain], false),
+                "{op:?} on BTreeMap<i32, i32> cannot unwind"
+            );
+            assert!(
+                run(op, vec![drop_ty, plain], false),
+                "{op:?} on BTreeMap<DropKey, i32> may unwind"
+            );
+            assert!(
+                run(op, vec![plain, drop_ty], false),
+                "{op:?} on BTreeMap<i32, DropVal> may unwind"
+            );
+            assert!(
+                run(op, vec![plain, plain, drop_ty], false),
+                "{op:?} with Drop allocator arg may unwind"
+            );
+            assert!(
+                run(op, vec![plain, plain], true),
+                "{op:?} with Custom allocator metadata may unwind"
+            );
         }
     }
 }

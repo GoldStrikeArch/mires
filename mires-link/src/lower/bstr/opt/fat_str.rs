@@ -864,18 +864,66 @@ fn fold_nstr_as_str_temps(
     changed
 }
 
+fn expr_may_mutate_src(
+    expr: &Expr,
+    base_ident: &str,
+    src_prop: Option<&str>,
+    allow_outer_call: bool,
+) -> bool {
+    if allow_outer_call {
+        if let Expr::Call(callee, args) = expr {
+            return expr_may_mutate_src(callee, base_ident, src_prop, false)
+                || args
+                    .iter()
+                    .any(|a| expr_may_mutate_src(a.expr(), base_ident, src_prop, false));
+        }
+    }
+    let prop_matches = |p: &str| p == "s" || src_prop == Some(p);
+    jsast::any_expr(expr, |e| match e {
+        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
+            AssignTarget::Ident(n) => n == base_ident,
+            AssignTarget::Member(_, p) => prop_matches(p),
+            AssignTarget::Index(_, key) => match key.as_ref() {
+                Expr::Str(p) => prop_matches(p),
+                _ => true,
+            },
+        },
+        Expr::Call(..) | Expr::New(..) | Expr::Raw(_) => true,
+        _ => false,
+    })
+}
+
 fn stmt_mutates_src_before_use(stmt: &Stmt, src: &Expr) -> bool {
-    let base_ident = match src {
-        Expr::Ident(n) => n.as_str(),
-        Expr::Member(obj, _) => match obj.as_ref() {
-            Expr::Ident(n) => n.as_str(),
+    let (base_ident, src_prop) = match src {
+        Expr::Ident(n) => (n.as_str(), None),
+        Expr::Member(obj, prop) => match obj.as_ref() {
+            Expr::Ident(n) => (n.as_str(), Some(prop.as_str())),
             _ => return true,
         },
         _ => return true,
     };
     match stmt {
-        Stmt::Const(name, _) | Stmt::Let(name, _) => name == base_ident,
-        Stmt::ExprStmt(_) | Stmt::Return(_) => false,
+        Stmt::Const(name, init) | Stmt::Let(name, Some(init)) => {
+            name == base_ident || expr_may_mutate_src(init, base_ident, src_prop, true)
+        }
+        Stmt::Let(name, None) => name == base_ident,
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+            let lhs_mutates = match lhs {
+                AssignTarget::Ident(_) => false,
+                AssignTarget::Member(obj, _) => {
+                    expr_may_mutate_src(obj, base_ident, src_prop, false)
+                }
+                AssignTarget::Index(obj, key) => {
+                    expr_may_mutate_src(obj, base_ident, src_prop, false)
+                        || expr_may_mutate_src(key, base_ident, src_prop, false)
+                }
+            };
+            lhs_mutates || expr_may_mutate_src(rhs, base_ident, src_prop, true)
+        }
+        Stmt::ExprStmt(expr) | Stmt::Return(Some(expr)) => {
+            expr_may_mutate_src(expr, base_ident, src_prop, true)
+        }
+        Stmt::Return(None) => false,
         _ => true,
     }
 }
@@ -1276,4 +1324,104 @@ fn fold_encode_utf8_const_char(
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ctx() -> FatStrOptCtx {
+        let mut ctx = FatStrOptCtx::default();
+        ctx.fn_roles
+            .insert("as_str".to_owned(), FatStrFnRole::NstrAsStr);
+        ctx.fn_roles
+            .insert("push_str".to_owned(), FatStrFnRole::NstrPushStr);
+        ctx.fn_roles
+            .insert("str_eq".to_owned(), FatStrFnRole::StrEq);
+        ctx
+    }
+
+    #[test]
+    fn stmt_mutates_src_before_use_scans_expr_stmt_and_return_subexpressions() {
+        let src = jsast::id("src");
+        let assign_src_s = jsast::assign(
+            AssignTarget::member(jsast::id("src"), "s"),
+            jsast::string("x"),
+        );
+
+        // Mutating comma subexpression inside ExprStmt call arg -> MUST return true.
+        let mut_expr_stmt = Stmt::ExprStmt(jsast::call(
+            jsast::id("push_str"),
+            vec![
+                Expr::Seq(vec![assign_src_s.clone(), jsast::id("dst")]),
+                jsast::id("t"),
+            ],
+        ));
+        assert!(stmt_mutates_src_before_use(&mut_expr_stmt, &src));
+
+        // Nested call inside ExprStmt arg -> MUST return true.
+        let call_arg_stmt = Stmt::ExprStmt(jsast::call(
+            jsast::id("push_str"),
+            vec![
+                jsast::call(jsast::id("mutate"), vec![jsast::id("src")]),
+                jsast::id("t"),
+            ],
+        ));
+        assert!(stmt_mutates_src_before_use(&call_arg_stmt, &src));
+
+        // Mutating comma subexpression inside Return -> MUST return true.
+        let mut_ret_stmt = Stmt::Return(Some(jsast::call(
+            jsast::id("str_eq"),
+            vec![
+                Expr::Seq(vec![assign_src_s, jsast::id("other")]),
+                jsast::id("t"),
+            ],
+        )));
+        assert!(stmt_mutates_src_before_use(&mut_ret_stmt, &src));
+
+        // Pure consumer call `push_str(dst, t)` -> returns false and folds cleanly.
+        let pure_stmt = Stmt::ExprStmt(jsast::call(
+            jsast::id("push_str"),
+            vec![jsast::id("dst"), jsast::id("t")],
+        ));
+        assert!(!stmt_mutates_src_before_use(&pure_stmt, &src));
+
+        let ctx = mk_ctx();
+        let shadowed = BTreeSet::new();
+        let params = BTreeSet::from(["src".to_owned(), "dst".to_owned(), "other".to_owned()]);
+
+        let mut blocked = vec![
+            jsast::let_(
+                "t",
+                jsast::call(jsast::id("as_str"), vec![jsast::id("src")]),
+            ),
+            mut_expr_stmt,
+        ];
+        let blocked_uses = tally_ident_mentions(&blocked);
+        assert!(!fold_nstr_as_str_temps(
+            &mut blocked,
+            &ctx,
+            &shadowed,
+            &params,
+            &blocked_uses,
+        ));
+
+        let mut allowed = vec![
+            jsast::let_(
+                "t",
+                jsast::call(jsast::id("as_str"), vec![jsast::id("src")]),
+            ),
+            pure_stmt,
+        ];
+        let allowed_uses = tally_ident_mentions(&allowed);
+        assert!(fold_nstr_as_str_temps(
+            &mut allowed,
+            &ctx,
+            &shadowed,
+            &params,
+            &allowed_uses,
+        ));
+        let printed = jsast::stmt_to_string(&Stmt::Block(allowed));
+        assert!(printed.contains("dst.s += src.s;"), "{printed}");
+    }
 }

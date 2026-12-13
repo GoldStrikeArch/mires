@@ -231,7 +231,7 @@ impl NumEnv {
                 Some(&VarNumState::Num(k)) => Some(k),
                 _ => None,
             },
-            Expr::Num(_) | Expr::Unary(UnOp::Neg, _) => Some(if let Some(v) = exact_i32(expr) {
+            Expr::Num(_) => Some(if let Some(v) = exact_i32(expr) {
                 if v >= 0 {
                     NumKind::NonNegI31
                 } else {
@@ -242,7 +242,20 @@ impl NumEnv {
             } else {
                 NumKind::Numeric
             }),
-            Expr::Unary(UnOp::BitNot, _) => Some(NumKind::I32),
+            Expr::Unary(UnOp::Neg, inner) => {
+                if let Some(v) = exact_i32(expr) {
+                    Some(if v >= 0 {
+                        NumKind::NonNegI31
+                    } else {
+                        NumKind::I32
+                    })
+                } else if exact_u32(expr).is_some() {
+                    Some(NumKind::U32)
+                } else {
+                    self.classify_expr(inner).map(|_| NumKind::Numeric)
+                }
+            }
+            Expr::Unary(UnOp::BitNot, inner) => self.classify_expr(inner).map(|_| NumKind::I32),
             Expr::Unary(UnOp::Pos, _) => Some(NumKind::Numeric),
             Expr::Binary(BinOp::UShr, _, r) => {
                 Some(if exact_u32(r).is_some_and(|k| (k & 31) >= 1) {
@@ -251,23 +264,38 @@ impl NumEnv {
                     NumKind::U32
                 })
             }
-            Expr::Binary(BinOp::BitAnd, l, r) => Some(
-                if self.is_nonneg_i31_expr(l) || self.is_nonneg_i31_expr(r) {
-                    NumKind::NonNegI31
+            Expr::Binary(BinOp::BitAnd, l, r) => {
+                if self.classify_expr(l).is_none() && self.classify_expr(r).is_none() {
+                    None
                 } else {
-                    NumKind::I32
-                },
-            ),
-            Expr::Binary(BinOp::BitOr | BinOp::BitXor, l, r) => Some(
-                if self.is_nonneg_i31_expr(l) && self.is_nonneg_i31_expr(r) {
-                    NumKind::NonNegI31
+                    Some(
+                        if self.is_nonneg_i31_expr(l) || self.is_nonneg_i31_expr(r) {
+                            NumKind::NonNegI31
+                        } else {
+                            NumKind::I32
+                        },
+                    )
+                }
+            }
+            Expr::Binary(BinOp::BitOr | BinOp::BitXor, l, r) => {
+                if self.classify_expr(l).is_none() && self.classify_expr(r).is_none() {
+                    None
                 } else {
-                    NumKind::I32
-                },
-            ),
-            Expr::Binary(BinOp::Shl | BinOp::Shr, _, _) => Some(NumKind::I32),
-            Expr::Binary(BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, _, _) => {
-                Some(NumKind::Numeric)
+                    Some(
+                        if self.is_nonneg_i31_expr(l) && self.is_nonneg_i31_expr(r) {
+                            NumKind::NonNegI31
+                        } else {
+                            NumKind::I32
+                        },
+                    )
+                }
+            }
+            Expr::Binary(BinOp::Shl | BinOp::Shr, l, r) => (self.classify_expr(l).is_some()
+                || self.classify_expr(r).is_some())
+            .then_some(NumKind::I32),
+            Expr::Binary(BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => {
+                (self.classify_expr(l).is_some() || self.classify_expr(r).is_some())
+                    .then_some(NumKind::Numeric)
             }
             Expr::Binary(BinOp::Add, l, r)
                 if self.classify_expr(l).is_some() && self.classify_expr(r).is_some() =>
@@ -2613,6 +2641,56 @@ mod tests {
         assert!(
             js.contains("lbl_if: switch (x)") && js.contains("switch (y)"),
             "both direct labeled `if` and nested labeled block chain must lower to switch:\n{js}"
+        );
+    }
+
+    #[test]
+    fn bigint_bitwise_and_unary_neg_are_not_classified_as_numeric_for_luts() {
+        let env = NumEnv::default();
+        for expr in [
+            Expr::Unary(UnOp::BitNot, Box::new(jsast::id("a"))),
+            Expr::Unary(UnOp::Neg, Box::new(jsast::id("a"))),
+            jsast::binary(BinOp::BitAnd, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::BitOr, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::BitXor, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::Shl, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::Shr, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::Sub, jsast::id("a"), jsast::id("b")),
+            jsast::binary(BinOp::Mul, jsast::id("a"), jsast::id("b")),
+        ] {
+            assert_eq!(
+                env.classify_expr(&expr),
+                None,
+                "potentially-BigInt op must not classify as numeric: {}",
+                jsast::expr_to_string(&expr)
+            );
+        }
+        assert_eq!(
+            env.classify_expr(&jsast::binary(BinOp::BitOr, jsast::id("a"), Expr::Num(0.0))),
+            Some(NumKind::I32)
+        );
+        assert_eq!(
+            env.classify_expr(&jsast::binary(
+                BinOp::BitAnd,
+                jsast::id("a"),
+                Expr::Num(255.0)
+            )),
+            Some(NumKind::NonNegI31)
+        );
+
+        let mut body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("b"),
+                jsast::binary(BinOp::BitAnd, jsast::id("a"), jsast::id("mask")),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("r"), make_six_byte_or_chain("b")),
+        ];
+        lower_dense_ascii_luts(&mut body);
+        let js =
+            jsast::stmt_to_string(&jsast::function("f", vec!["a".into(), "mask".into()], body));
+        assert!(
+            js.contains("r = b === 40") && !js.contains("Uint8Array"),
+            "unknown-operand bitwise value could be BigInt and must not lower to LUT:\n{js}"
         );
     }
 }

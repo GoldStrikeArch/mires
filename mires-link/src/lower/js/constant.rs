@@ -410,8 +410,14 @@ impl<'a> JsCx<'a> {
                 ..
             } => {
                 if let Some(EnumRepr::Number { width, signed }) = table.enum_repr(ty) {
-                    let discr = value::resign(signed, width.bits(), bits);
-                    return Ok(value::signed_literal(width.int_repr(), discr));
+                    return Ok(match width.int_repr() {
+                        mires_object::jir::types::IntRepr::BigInt => {
+                            value::wide_int_literal(signed, width.bits(), width.truncate(bits))
+                        }
+                        mires_object::jir::types::IntRepr::Number => {
+                            jsast::num(value::resign(signed, width.bits(), bits) as f64)
+                        }
+                    });
                 }
                 // A direct tag: the variant whose tag these bits are, fieldless.
                 if let EnumTagLayout::Direct(width) = tag_layout {

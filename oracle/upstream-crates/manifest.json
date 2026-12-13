@@ -1292,15 +1292,15 @@
       "tests": [
         "slab"
       ],
-      "notes": "release-size & release-speed skipped due to MIRES-ECO-025 (infinite loop miscompile in slab@0.4.12 even without serde; passes 100% in dev).",
+      "notes": "Lib and tests/slab.rs pass across dev, release-size, and release-speed (3 expected-substring capacity-overflow panic tests skipped in release pending js_panic_error payload forwarding).",
       "skippedTests": {
         "double_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
         "invalid_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch."
       },
       "releaseSkippedTests": {
-        "reserve_does_panic_with_capacity_overflow": "Native-value Vec helper nv_reserve_arr calls uncatchable js_abort(\"capacity overflow\") in release profiles, which mires-test intentionally does not treat as a catchable #[should_panic] (passes in dev).",
-        "reserve_does_panic_with_capacity_overflow_bytes": "Native-value Vec helper nv_reserve_arr calls uncatchable js_abort(\"capacity overflow\") in release profiles, which mires-test intentionally does not treat as a catchable #[should_panic] (passes in dev).",
-        "reserve_exact_does_panic_with_capacity_overflow": "Native-value Vec helper nv_reserve_arr calls uncatchable js_abort(\"capacity overflow\") in release profiles, which mires-test intentionally does not treat as a catchable #[should_panic] (passes in dev)."
+        "reserve_does_panic_with_capacity_overflow": "Release NativeVec _cap_overflow unwinds via __rt.js_panic_error(\"capacity overflow\") with fallback panic payload \"panicked\" instead of carrying \"capacity overflow\" for #[should_panic(expected = \"capacity overflow\")] (passes in dev).",
+        "reserve_does_panic_with_capacity_overflow_bytes": "Release NativeVec _cap_overflow unwinds via __rt.js_panic_error(\"capacity overflow\") with fallback panic payload \"panicked\" instead of carrying \"capacity overflow\" for #[should_panic(expected = \"capacity overflow\")] (passes in dev).",
+        "reserve_exact_does_panic_with_capacity_overflow": "Release NativeVec _cap_overflow unwinds via __rt.js_panic_error(\"capacity overflow\") with fallback panic payload \"panicked\" instead of carrying \"capacity overflow\" for #[should_panic(expected = \"capacity overflow\")] (passes in dev)."
       }
     },
     {

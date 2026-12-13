@@ -816,7 +816,10 @@ fn historical_shape<'a>(obj: &'a ObjectLocalUse<'a>) -> Option<&'a [&'a str]> {
 struct BufWriteSummary<'a> {
     writes: BTreeMap<&'a str, usize>,
     written_in_loop: BTreeSet<&'a str>,
-    mutated_props: BTreeSet<(&'a str, &'a str)>,
+    mutated_prop_names: BTreeSet<&'a str>,
+    has_dynamic_index_write: bool,
+    has_call: bool,
+    has_raw: bool,
 }
 
 impl<'a> BufWriteSummary<'a> {
@@ -835,14 +838,16 @@ impl<'a> BufWriteSummary<'a> {
             fn note_lhs(&mut self, lhs: &'a AssignTarget) {
                 match lhs {
                     AssignTarget::Ident(n) => self.note_var_write(n.as_str()),
-                    AssignTarget::Member(obj, prop) => {
-                        if let Expr::Ident(root) = obj.as_ref() {
-                            self.summary
-                                .mutated_props
-                                .insert((root.as_str(), prop.as_str()));
+                    AssignTarget::Member(_, prop) => {
+                        self.summary.mutated_prop_names.insert(prop.as_str());
+                    }
+                    AssignTarget::Index(_, key) => {
+                        if let Expr::Str(prop) = key.as_ref() {
+                            self.summary.mutated_prop_names.insert(prop.as_str());
+                        } else {
+                            self.summary.has_dynamic_index_write = true;
                         }
                     }
-                    AssignTarget::Index(..) => {}
                 }
             }
         }
@@ -881,7 +886,12 @@ impl<'a> BufWriteSummary<'a> {
                         self.visit_stmts(body);
                         self.loop_depth -= 1;
                     }
-                    Stmt::FunctionDecl { .. } => {}
+                    Stmt::FunctionDecl { name, body, .. } => {
+                        self.note_var_write(name.as_str());
+                        self.loop_depth += 1;
+                        self.visit_stmts(body);
+                        self.loop_depth -= 1;
+                    }
                     _ => walk_stmt_ref(self, stmt),
                 }
             }
@@ -892,7 +902,26 @@ impl<'a> BufWriteSummary<'a> {
                         self.visit_assign_target(lhs);
                         self.visit_expr(rhs);
                     }
-                    Expr::Arrow(_, _) => {}
+                    Expr::Call(callee, args) => {
+                        if pointer_eq_args(callee, args).is_none() {
+                            self.summary.has_call = true;
+                        }
+                        walk_expr_ref(self, expr);
+                    }
+                    Expr::New(..) => {
+                        self.summary.has_call = true;
+                        walk_expr_ref(self, expr);
+                    }
+                    Expr::Arrow(_, _) => {
+                        self.loop_depth += 1;
+                        walk_expr_ref(self, expr);
+                        self.loop_depth -= 1;
+                    }
+                    Expr::Raw(_) => {
+                        self.summary.has_raw = true;
+                        self.summary.has_call = true;
+                        self.summary.has_dynamic_index_write = true;
+                    }
                     _ => walk_expr_ref(self, expr),
                 }
             }
@@ -917,6 +946,9 @@ fn pointer_eq_buffers_safe<'a>(
     uses: &[LocalUse<'a>],
     summary: &BufWriteSummary<'a>,
 ) -> bool {
+    if summary.has_raw {
+        return false;
+    }
     let in_component = |peer: &str| {
         index
             .get(peer)
@@ -942,9 +974,14 @@ fn pointer_eq_buffers_safe<'a>(
                 return false;
             }
             if let Some(prop) = key.1 {
-                if summary.mutated_props.contains(&(key.0, prop)) {
+                if summary.has_call
+                    || summary.has_dynamic_index_write
+                    || summary.mutated_prop_names.contains(prop)
+                {
                     return false;
                 }
+            } else if summary.has_call && index.get(key.0).is_none() {
+                return false;
             }
             match external_buf {
                 None => external_buf = Some(key),

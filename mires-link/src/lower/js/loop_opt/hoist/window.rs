@@ -15,7 +15,7 @@ use crate::lower::js::ast_util::{
     expr_has_side_effect, expr_mentions_ident, is_panic_callee, is_pure_math_callee, rt_shim_call,
     rt_shim_member, stmts_definitely_diverge, TypedArrayKind, WriteScanMode,
 };
-use crate::lower::js::loop_opt::util::is_pure_char_callee;
+use crate::lower::js::loop_opt::util::{is_pure_char_callee, prop_name_written};
 
 use super::props::is_hoistable_field_prop;
 use super::{static_prop_access, HoistPropsCx, LoopHoistAnalysis};
@@ -282,6 +282,7 @@ pub(super) struct MutatingCallFinder<'a> {
     local_names: &'a HashSet<String>,
     readonly_callees: Option<&'a BTreeSet<JsName>>,
     skip_diverging: bool,
+    in_try_body: bool,
 }
 
 impl TryVisit for MutatingCallFinder<'_> {
@@ -300,14 +301,24 @@ impl TryVisit for MutatingCallFinder<'_> {
     }
     fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
         match stmt {
-            Stmt::Throw(_) | Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
+            Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
+            Stmt::Throw(e) => {
+                if self.in_try_body {
+                    self.visit_expr(e)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
             Stmt::TryCatch { body, handler, .. } => {
-                // A `throw` inside `try` can be caught and resume the enclosing loop, so do not
-                // treat diverging statements inside `try` as exiting the loop.
-                let prev = self.skip_diverging;
+                // A `throw` or panic inside `try` can be caught and resume the enclosing loop, so
+                // do not treat diverging statements or panic calls inside `try` as exiting the loop.
+                let prev_skip = self.skip_diverging;
+                let prev_try = self.in_try_body;
                 self.skip_diverging = false;
+                self.in_try_body = true;
                 let res = self.visit_stmts(body);
-                self.skip_diverging = prev;
+                self.skip_diverging = prev_skip;
+                self.in_try_body = prev_try;
                 res?;
                 self.visit_stmts(handler)
             }
@@ -335,6 +346,15 @@ impl TryVisit for MutatingCallFinder<'_> {
             Expr::Arrow(..) => ControlFlow::Continue(()),
             Expr::Call(callee, args) => {
                 if is_panic_callee(callee) {
+                    if self.in_try_body {
+                        return ControlFlow::Break(());
+                    }
+                    for a in args {
+                        let Some(ae) = a.as_value() else {
+                            return ControlFlow::Break(());
+                        };
+                        self.visit_expr(ae)?;
+                    }
                     return ControlFlow::Continue(());
                 }
                 let is_readonly_rt = matches!(
@@ -389,6 +409,7 @@ pub(super) fn expr_has_mutating_call(
         local_names,
         readonly_callees,
         skip_diverging: true,
+        in_try_body: false,
     }
     .visit_expr(expr)
     .is_break()
@@ -404,6 +425,7 @@ pub(super) fn stmts_have_mutating_call(
         local_names,
         readonly_callees,
         skip_diverging,
+        in_try_body: false,
     }
     .visit_stmts(stmts)
     .is_break()
@@ -559,7 +581,7 @@ pub(super) fn resolve_window_expr_target(
         return aliases.get(p).cloned();
     }
     let (obj_e, prop) = static_prop_access(arg)?;
-    if !is_hoistable_field_prop(prop) || any_prop_name_written.contains(prop) {
+    if !is_hoistable_field_prop(prop) || prop_name_written(any_prop_name_written, prop) {
         return None;
     }
     if let Expr::Ident(obj) = obj_e {
@@ -579,7 +601,7 @@ pub(super) fn resolve_window_expr_target(
         return None;
     };
     if is_hoistable_field_prop(prop1)
-        && !any_prop_name_written.contains(prop1)
+        && !prop_name_written(any_prop_name_written, prop1)
         && is_hoistable_window_base(root, assigned_in_loop, local_names)
     {
         return Some(WindowTarget::Field2(
@@ -1181,15 +1203,9 @@ pub(super) fn hoist_loop_window_ops(
 ) {
     if analysis.has_mutating_call
         || cx.fn_has_raw
-        || analysis
-            .any_prop_name_written
-            .contains(mires_jsast::ptr::BUF)
-        || analysis
-            .any_prop_name_written
-            .contains(mires_jsast::ptr::OFF)
-        || analysis
-            .any_prop_name_written
-            .contains(mires_jsast::ptr::WINDOW)
+        || prop_name_written(&analysis.any_prop_name_written, mires_jsast::ptr::BUF)
+        || prop_name_written(&analysis.any_prop_name_written, mires_jsast::ptr::OFF)
+        || prop_name_written(&analysis.any_prop_name_written, mires_jsast::ptr::WINDOW)
     {
         return;
     }

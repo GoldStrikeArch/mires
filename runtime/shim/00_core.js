@@ -46,7 +46,26 @@ globalThis.__rt.abort_error = (error) => {
   return error;
 };
 
-globalThis.__rt.is_abort = (error) => __rt._abort_errors().has(error);
+globalThis.__rt.is_abort = (error) => {
+  if (error !== null && typeof error === "object") {
+    try {
+      if (error instanceof RangeError && Object.getPrototypeOf(error) === RangeError.prototype) {
+        const d = Object.getOwnPropertyDescriptor(error, "message");
+        const m = d !== undefined && Object.prototype.hasOwnProperty.call(d, "value") ? d.value : undefined;
+        if (
+          m === "Maximum call stack size exceeded" ||
+          m === "Maximum call stack size exceeded." ||
+          m === "too much recursion"
+        ) {
+          return true;
+        }
+      }
+    } catch (ex) {
+      if (ex instanceof RangeError) return true;
+    }
+  }
+  return __rt._abort_errors().has(error);
+};
 
 // ---------------------------------------------------------------------------
 // Numerics (S1-M2). Append below, do not reorder.
@@ -128,7 +147,11 @@ globalThis.__rt.overwrite = (target, value) => {
     if (globalThis.__rt._element_view_of !== null) {
       const ev = globalThis.__rt._element_view_of.get(target);
       if (ev !== undefined) {
-        for (let i = 0; i < ev.n; i++) ev.buf[ev.off + i] = value[i];
+        if (ev.set !== undefined) {
+          ev.set(value);
+        } else {
+          for (let i = 0; i < ev.n; i++) ev.buf[ev.off + i] = value[i];
+        }
         return target;
       }
     }

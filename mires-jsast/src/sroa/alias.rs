@@ -163,6 +163,8 @@ impl<'a> AliasList<'a> {
 const FLAG_LOCAL: u8 = 1 << 0;
 const FLAG_PARAM: u8 = 1 << 1;
 const FLAG_SHADOWED: u8 = 1 << 2;
+const FLAG_WRITTEN_IN_LOOP: u8 = 1 << 3;
+const FLAG_CAPTURED: u8 = 1 << 4;
 
 #[derive(Default)]
 struct LocalAliasInfo<'a> {
@@ -187,12 +189,25 @@ impl LocalAliasInfo<'_> {
     const fn is_shadowed(&self) -> bool {
         (self.flags & FLAG_SHADOWED) != 0
     }
+
+    #[inline]
+    const fn is_written_in_loop(&self) -> bool {
+        (self.flags & FLAG_WRITTEN_IN_LOOP) != 0
+    }
+
+    #[inline]
+    const fn is_captured(&self) -> bool {
+        (self.flags & FLAG_CAPTURED) != 0
+    }
 }
 
 struct AliasFacts<'a, 'b> {
     index: &'b LocalIndex<'a>,
     infos: Vec<LocalAliasInfo<'a>>,
     member_writes: BTreeSet<&'a str>,
+    has_dynamic_index_write: bool,
+    loop_depth: u32,
+    closure_depth: u32,
     any_local_alias: bool,
     has_split_literal_write: bool,
     opaque: bool,
@@ -308,7 +323,11 @@ fn resolve_single_write_aliases<'a>(
                 ResolveState::Visiting | ResolveState::Unresolvable => break,
             }
             let info = &facts.infos[cur as usize];
-            if !info.is_local() || info.is_shadowed() || info.whole_writes != 1 {
+            if !info.is_local()
+                || info.is_shadowed()
+                || info.is_captured()
+                || info.whole_writes != 1
+            {
                 break;
             }
             let AliasList::One(source) = info.aliases else {
@@ -354,7 +373,10 @@ fn resolve_single_write_aliases<'a>(
                 let AliasTarget::Field(Some(root_id), field) = canonical else {
                     return true;
                 };
-                if !stable_roots[root_id as usize] || facts.member_writes.contains(field) {
+                if !stable_roots[root_id as usize]
+                    || facts.has_dynamic_index_write
+                    || facts.member_writes.contains(field)
+                {
                     return false;
                 }
                 let fs = field_shapes.get_or_insert_with(|| {
@@ -446,6 +468,9 @@ fn compute_alias_plan(
         index: &index,
         infos,
         member_writes: BTreeSet::new(),
+        has_dynamic_index_write: false,
+        loop_depth: 0,
+        closure_depth: 0,
         any_local_alias: false,
         has_split_literal_write: false,
         opaque: false,
@@ -472,16 +497,19 @@ fn compute_alias_plan(
     let mut stable_values = vec![false; n];
     let mut cand_ids: Vec<u32> = Vec::new();
     for (idx, info) in facts.infos.iter().enumerate() {
-        if info.is_shadowed() {
+        if info.is_shadowed() || info.is_captured() {
             continue;
         }
         if info.is_local() && info.whole_writes == 1 {
-            if info.literal_writes == 1 {
-                stable_roots[idx] = true;
+            if !info.is_written_in_loop() {
+                if info.literal_writes == 1 {
+                    stable_roots[idx] = true;
+                }
+                if info.aliases.is_empty() {
+                    stable_values[idx] = true;
+                }
             }
-            if info.aliases.is_empty() {
-                stable_values[idx] = true;
-            } else if matches!(info.aliases, AliasList::One(_)) {
+            if matches!(info.aliases, AliasList::One(_)) {
                 cand_ids.push(idx as u32);
             }
         }
@@ -820,6 +848,7 @@ fn forward_copy_components<'a>(
     for (id, info) in facts.infos.iter().enumerate() {
         if info.is_local()
             && !info.is_shadowed()
+            && !info.is_captured()
             && info.whole_writes > 0
             && info.whole_writes as usize == info.aliases.len()
             && info
@@ -960,7 +989,20 @@ impl<'a> VisitRef<'a> for AliasFacts<'a, '_> {
                         self.infos[id as usize].flags |= FLAG_SHADOWED;
                     }
                 }
+                self.closure_depth += 1;
                 self.visit_stmts(body);
+                self.closure_depth -= 1;
+            }
+            Stmt::While(test, body) => {
+                self.loop_depth += 1;
+                self.visit_expr(test);
+                self.visit_stmts(body);
+                self.loop_depth -= 1;
+            }
+            Stmt::LoopForever(body) => {
+                self.loop_depth += 1;
+                self.visit_stmts(body);
+                self.loop_depth -= 1;
             }
             Stmt::TryCatch {
                 body,
@@ -979,15 +1021,26 @@ impl<'a> VisitRef<'a> for AliasFacts<'a, '_> {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
+            Expr::Ident(name) => {
+                if self.closure_depth > 0 {
+                    if let Some(id) = self.index.get(name.as_str()) {
+                        self.infos[id as usize].flags |= FLAG_CAPTURED;
+                    }
+                }
+            }
             Expr::Assign(target, value) => {
                 match target {
                     AssignTarget::Ident(root) => note_binding(root.as_str(), value, true, self),
-                    AssignTarget::Member(object, field) => {
-                        if is_fixed_path(object) {
+                    AssignTarget::Member(_, field) => {
+                        self.member_writes.insert(field.as_str());
+                    }
+                    AssignTarget::Index(_, key) => {
+                        if let Expr::Str(field) = key.as_ref() {
                             self.member_writes.insert(field.as_str());
+                        } else {
+                            self.has_dynamic_index_write = true;
                         }
                     }
-                    AssignTarget::Index(..) => {}
                 }
                 walk_expr_ref(self, expr);
             }
@@ -995,15 +1048,26 @@ impl<'a> VisitRef<'a> for AliasFacts<'a, '_> {
                 match target {
                     AssignTarget::Ident(root) => {
                         if let Some(id) = self.index.get(root.as_str()) {
-                            self.infos[id as usize].whole_writes += 1;
+                            let info = &mut self.infos[id as usize];
+                            info.whole_writes += 1;
+                            if self.loop_depth > 0 {
+                                info.flags |= FLAG_WRITTEN_IN_LOOP;
+                            }
+                            if self.closure_depth > 0 {
+                                info.flags |= FLAG_CAPTURED;
+                            }
                         }
                     }
-                    AssignTarget::Member(object, field) => {
-                        if is_fixed_path(object) {
+                    AssignTarget::Member(_, field) => {
+                        self.member_writes.insert(field.as_str());
+                    }
+                    AssignTarget::Index(_, key) => {
+                        if let Expr::Str(field) = key.as_ref() {
                             self.member_writes.insert(field.as_str());
+                        } else {
+                            self.has_dynamic_index_write = true;
                         }
                     }
-                    AssignTarget::Index(..) => {}
                 }
                 walk_expr_ref(self, expr);
             }
@@ -1013,7 +1077,9 @@ impl<'a> VisitRef<'a> for AliasFacts<'a, '_> {
                         self.infos[id as usize].flags |= FLAG_SHADOWED;
                     }
                 }
+                self.closure_depth += 1;
                 walk_expr_ref(self, expr);
+                self.closure_depth -= 1;
             }
             Expr::Raw(_) => self.opaque = true,
             _ => walk_expr_ref(self, expr),
@@ -1033,6 +1099,12 @@ fn note_binding<'a>(
     };
     let info = &mut facts.infos[id as usize];
     info.whole_writes += 1;
+    if facts.loop_depth > 0 {
+        info.flags |= FLAG_WRITTEN_IN_LOOP;
+    }
+    if facts.closure_depth > 0 {
+        info.flags |= FLAG_CAPTURED;
+    }
     if matches!(value, Expr::Object(_)) {
         info.literal_writes += 1;
     }

@@ -10,7 +10,7 @@ use structurizer::{CaseId, Label, Region, Scrut, SelId, SwitchArm, Test, TmpId};
 
 use crate::lower::plan::{self, BlockPayload, RScrut};
 
-use super::super::value::{self, resign};
+use super::super::value;
 use super::super::{decline, shim_call, JsCx, Res};
 use super::{
     label_name, maybe_labeled_loop, prefixed_u32, sel_name, spill_name_of, tmp_name, Emitter,
@@ -419,17 +419,12 @@ impl Emitter<'_, '_> {
             let before = out.len();
             let (value, _) = self.scrutinee(scrut)?;
             let variants = value::enum_variants(self.cx.table, enum_ty);
-            let (signed, bits) = self
-                .cx
-                .table
-                .int_info(scrut_repr.ty())
-                .unwrap_or((false, 128));
             let none_d = variants
                 .get(none_variant as usize)
-                .map(|v| resign(signed, bits, v.logical_discr as u128));
+                .map(|v| self.encoded_variant_discr(scrut_repr.ty(), v));
             let some_d = variants
                 .get(some_variant as usize)
-                .map(|v| resign(signed, bits, v.logical_discr as u128));
+                .map(|v| self.encoded_variant_discr(scrut_repr.ty(), v));
             let mut seen_none = false;
             let mut seen_some = false;
             let mut used_value = false;
@@ -439,11 +434,10 @@ impl Emitter<'_, '_> {
                 let mut has_none = false;
                 let mut has_some = false;
                 for v in arm.values {
-                    let d = self.cx.case_value(scrut_repr.ty(), v);
-                    if Some(d) == none_d {
+                    if Some(v) == none_d {
                         has_none = true;
                     }
-                    if Some(d) == some_d {
+                    if Some(v) == some_d {
                         has_some = true;
                     }
                 }
@@ -729,14 +723,36 @@ impl Emitter<'_, '_> {
         }
     }
 
-    /// The variants of a tag scrutinee's enum whose discriminant `keep` accepts, as an `||`
+    /// Monotonic bias-encoded `u128` discriminant matching structurizer `Test` bounds for both
+    /// signed and unsigned widths, including `#[repr(u128)]` discriminants >= `2^127`.
+    fn encoded_variant_discr(
+        &self,
+        scrut_ty: TypeId,
+        variant: &mires_object::jir::types::VariantDescriptor,
+    ) -> u128 {
+        let bits = self
+            .cx
+            .table
+            .int_info(scrut_ty)
+            .map_or(128, |(_, bits)| bits);
+        let raw = if bits == 0 {
+            0
+        } else if bits < 128 {
+            (variant.logical_discr as u128) & ((1u128 << bits) - 1)
+        } else {
+            variant.logical_discr as u128
+        };
+        plan::encode(self.cx.table, scrut_ty, raw)
+    }
+
+    /// The variants of a tag scrutinee's enum whose encoded discriminant `keep` accepts, as an `||`
     /// chain of equalities (or, negated, an `&&` chain of inequalities).
     fn tag_chain(
         &self,
         value: Expr,
         enum_ty: TypeId,
         scrut_ty: TypeId,
-        keep: impl Fn(i128) -> bool,
+        keep: impl Fn(u128) -> bool,
         negated: bool,
     ) -> Expr {
         let (op, join) = if negated {
@@ -745,10 +761,9 @@ impl Emitter<'_, '_> {
             (BinOp::StrictEq, BinOp::Or)
         };
         let variants = value::enum_variants(self.cx.table, enum_ty);
-        let (signed, bits) = self.cx.table.int_info(scrut_ty).unwrap_or((false, 128));
         let mut tests: Vec<Expr> = Vec::new();
         for (index, variant) in variants.iter().enumerate() {
-            let discr = resign(signed, bits, variant.logical_discr as u128);
+            let discr = self.encoded_variant_discr(scrut_ty, variant);
             if !keep(discr) {
                 continue;
             }
@@ -774,25 +789,21 @@ impl Emitter<'_, '_> {
         {
             if !matches!(test, Test::IsTrue) {
                 let variants = value::enum_variants(self.cx.table, enum_ty);
-                let (signed, bits) = self.cx.table.int_info(ty).unwrap_or((false, 128));
                 let none_d = variants
                     .get(none_variant as usize)
-                    .map(|v| resign(signed, bits, v.logical_discr as u128));
+                    .map(|v| self.encoded_variant_discr(ty, v));
                 let some_d = variants
                     .get(some_variant as usize)
-                    .map(|v| resign(signed, bits, v.logical_discr as u128));
-                let bound = |v: u128| self.cx.case_value(ty, v);
-                let matches_d = |d: Option<i128>| -> bool {
+                    .map(|v| self.encoded_variant_discr(ty, v));
+                let matches_d = |d: Option<u128>| -> bool {
                     let Some(d) = d else {
                         return false;
                     };
                     match test {
-                        Test::Eq(v) => d == bound(v),
-                        Test::Lt(v) => d > bound(v),
-                        Test::Le(v) => d >= bound(v),
-                        Test::InRange(range) => {
-                            d >= bound(range.lo()) && d <= bound(range.hi_inclusive())
-                        }
+                        Test::Eq(v) => d == v,
+                        Test::Lt(v) => d > v,
+                        Test::Le(v) => d >= v,
+                        Test::InRange(range) => d >= range.lo() && d <= range.hi_inclusive(),
                         Test::IsTrue => false,
                     }
                 };
@@ -822,19 +833,16 @@ impl Emitter<'_, '_> {
         | ScrutRepr::SentinelNiche { enum_ty, .. }
         | ScrutRepr::NullNicheI64 { enum_ty, .. } = scrut
         {
-            let bound = |v: u128| self.cx.case_value(ty, v);
             match test {
                 Test::Eq(_) | Test::IsTrue => {}
                 Test::Lt(v) => {
-                    let bound = bound(v);
-                    return self.tag_chain(value, enum_ty, ty, |d| d > bound, negated);
+                    return self.tag_chain(value, enum_ty, ty, |d| d > v, negated);
                 }
                 Test::Le(v) => {
-                    let bound = bound(v);
-                    return self.tag_chain(value, enum_ty, ty, |d| d >= bound, negated);
+                    return self.tag_chain(value, enum_ty, ty, |d| d >= v, negated);
                 }
                 Test::InRange(range) => {
-                    let (low, high) = (bound(range.lo()), bound(range.hi_inclusive()));
+                    let (low, high) = (range.lo(), range.hi_inclusive());
                     return self.tag_chain(value, enum_ty, ty, |d| d >= low && d <= high, negated);
                 }
             }

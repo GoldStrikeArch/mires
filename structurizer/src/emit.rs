@@ -492,7 +492,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
         mut pc: BlockId,
         stack: &mut Vec<Scope>,
         ft: Ft,
-        mut depth: u32,
+        depth: u32,
     ) -> Result<Emitted, EmitAbort> {
         let mut emitted = Emitted::fallthrough(Vec::new());
         loop {
@@ -589,12 +589,11 @@ impl<'a, S, C> Emitter<'a, S, C> {
                 new_scopes[0]
             };
 
-            let after_depth = next_depth(depth)?;
             if !self.heads_a_loop(outer_block) {
                 pc = outer_block;
-                depth = after_depth;
                 continue;
             }
+            let after_depth = next_depth(depth)?;
             let after = self.compile_block(outer_block, stack, ft, after_depth)?;
             emitted.append(after);
             return Ok(emitted);
@@ -1014,5 +1013,50 @@ mod tests {
         assert_eq!(Flow::FallsThrough.then(Flow::Diverges), Flow::Diverges);
         assert_eq!(Flow::Diverges.then(Flow::FallsThrough), Flow::Diverges);
         assert_eq!(Flow::Diverges.then(Flow::Diverges), Flow::Diverges);
+    }
+
+    #[test]
+    fn sequential_diamonds_beyond_max_depth_do_not_abort_too_deep() {
+        // 300 sequential `if (c) { ... } else { ... }` diamonds exceed `MAX_DEPTH` (256) in count
+        // yet have constant nesting depth, so structuring must NOT fall back to `EmitAbort::TooDeep`.
+        let count = (MAX_DEPTH as usize) + 44;
+        let mut blocks = Vec::with_capacity(count * 3 + 1);
+        for i in 0..count {
+            let base = (i * 3) as u32;
+            let then_b = BlockId(base + 1);
+            let else_b = BlockId(base + 2);
+            let join_b = BlockId(base + 3);
+            blocks.push(crate::Block {
+                stmts: (),
+                term: crate::Term::Cond {
+                    on: base,
+                    then_: then_b,
+                    else_: else_b,
+                },
+            });
+            blocks.push(crate::Block {
+                stmts: (),
+                term: crate::Term::Goto(join_b),
+            });
+            blocks.push(crate::Block {
+                stmts: (),
+                term: crate::Term::Goto(join_b),
+            });
+        }
+        blocks.push(crate::Block {
+            stmts: (),
+            term: crate::Term::Return,
+        });
+        let cfg = crate::Cfg {
+            entry: BlockId(0),
+            blocks,
+        };
+        let opts = crate::Options::default();
+        let structured = crate::structure(cfg, &opts).expect("sequential diamonds must structure");
+        assert_eq!(
+            structured.stats.dispatch,
+            crate::DispatchStats::None,
+            "sequential diamonds must stay structured without falling back to TooDeep dispatch"
+        );
     }
 }

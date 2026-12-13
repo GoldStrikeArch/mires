@@ -83,12 +83,38 @@ pub(super) fn is_pure_char_callee(callee: &Expr) -> bool {
     )
 }
 
-struct NonPanicCallFinder;
+/// Sentinel inserted into `any_prop_name_written` sets whenever a dynamic `obj[key] = ...`
+/// assignment (where `key` is not a string literal) could mutate any named property.
+pub(super) const DYNAMIC_PROP_WRITE_WILDCARD: &str = "*";
+
+#[inline]
+pub(super) fn prop_name_written(written: &HashSet<String>, prop: &str) -> bool {
+    written.contains(DYNAMIC_PROP_WRITE_WILDCARD) || written.contains(prop)
+}
+
+struct NonPanicCallFinder {
+    in_try_body: bool,
+}
 impl TryVisit for NonPanicCallFinder {
     type Break = ();
     fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
         match stmt {
-            Stmt::Throw(_) | Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
+            Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
+            Stmt::Throw(e) => {
+                if self.in_try_body {
+                    self.visit_expr(e)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                let prev = self.in_try_body;
+                self.in_try_body = true;
+                let res = self.visit_stmts(body);
+                self.in_try_body = prev;
+                res?;
+                self.visit_stmts(handler)
+            }
             _ => jsast::try_walk_stmt(self, stmt),
         }
     }
@@ -98,6 +124,15 @@ impl TryVisit for NonPanicCallFinder {
             Expr::Arrow(..) => ControlFlow::Continue(()),
             Expr::Call(callee, args) => {
                 if is_panic_callee(callee) {
+                    if self.in_try_body {
+                        return ControlFlow::Break(());
+                    }
+                    for a in args {
+                        let Some(ae) = a.as_value() else {
+                            return ControlFlow::Break(());
+                        };
+                        self.visit_expr(ae)?;
+                    }
                     return ControlFlow::Continue(());
                 }
                 if !is_pure_math_callee(callee) && !is_pure_char_callee(callee) {
@@ -117,11 +152,15 @@ impl TryVisit for NonPanicCallFinder {
 }
 
 pub(super) fn expr_has_non_panic_call(expr: &Expr) -> bool {
-    NonPanicCallFinder.visit_expr(expr).is_break()
+    NonPanicCallFinder { in_try_body: false }
+        .visit_expr(expr)
+        .is_break()
 }
 
 pub(super) fn stmts_have_non_panic_call(stmts: &[Stmt]) -> bool {
-    NonPanicCallFinder.visit_stmts(stmts).is_break()
+    NonPanicCallFinder { in_try_body: false }
+        .visit_stmts(stmts)
+        .is_break()
 }
 
 struct AnyPropNameWriteCollector<'a>(&'a mut HashSet<String>);
@@ -143,6 +182,8 @@ impl Visit for AnyPropNameWriteCollector<'_> {
                 AssignTarget::Index(_, key) => {
                     if let Expr::Str(prop) = key.as_ref() {
                         self.0.insert(prop.clone());
+                    } else {
+                        self.0.insert(DYNAMIC_PROP_WRITE_WILDCARD.to_owned());
                     }
                 }
                 AssignTarget::Ident(_) => {}

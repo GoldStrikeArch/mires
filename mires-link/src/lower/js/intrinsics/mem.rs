@@ -949,7 +949,14 @@ impl Intrinsic<'_, '_> {
                     let repr = self
                         .result_ty
                         .map_or(IntRepr::Number, |result| table.int_repr(result));
-                    match value::discriminant_number(table, self.cx.interns, ty, read, repr) {
+                    match value::discriminant_number_for(
+                        table,
+                        self.cx.interns,
+                        ty,
+                        read,
+                        self.result_ty,
+                        repr,
+                    ) {
                         Some(number) => Outcome::Value(number),
                         None => Outcome::Value(jsast::num(0)),
                     }

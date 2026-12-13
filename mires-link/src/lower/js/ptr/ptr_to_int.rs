@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mires_jir_ssa::repr::{Dominators, Func, Op, OpKind, RBlockId, RTerm, ValueId};
+use mires_jir_ssa::repr::{Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, UnOp};
 use mires_jsast::ptr::{self, PtrProp};
 use mires_object::index_vec::IndexVec;
@@ -13,7 +13,7 @@ use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::ast_util::{is_one_num, is_zero_num};
 use super::super::value::{self, size_of};
-use super::super::{match_shim_member, shim_call};
+use super::super::{match_shim_member, shim_call, JsCx};
 use super::duplicable;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1680,4 +1680,133 @@ pub(in super::super) fn analyze_ptr_to_int(
     }
 
     out
+}
+
+impl<'a> JsCx<'a> {
+    /// Whether any `BorrowView` / `RawView` result in `seeds` may reach an address-observing
+    /// operation (`PtrToInt`, `Transmute`, pointer comparison, offset/slice construction, or
+    /// escaping into a call/return/aggregate/store) rather than being consumed only by local reads,
+    /// writes, metadata queries, or no-op drops.
+    pub(in super::super) fn view_may_observe_addr(&mut self, seeds: &[ValueId]) -> bool {
+        if seeds.is_empty() {
+            return false;
+        }
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        let mut worklist: Vec<ValueId> = Vec::with_capacity(seeds.len());
+        let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+        for &seed in seeds {
+            if visited.insert(seed) {
+                worklist.push(seed);
+            }
+        }
+        while let Some(cur) = worklist.pop() {
+            for site in idx.uses_of(env.func, cur) {
+                match site {
+                    super::use_index::PtrUseSite::EdgeArg(param) => {
+                        if visited.insert(param) {
+                            worklist.push(param);
+                        }
+                    }
+                    super::use_index::PtrUseSite::Escape => return true,
+                    super::use_index::PtrUseSite::Op(op) => match &op.kind {
+                        OpKind::Deref(ptr) if *ptr == cur => {}
+                        OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {}
+                        OpKind::Discriminant(base) if *base == cur => {}
+                        OpKind::SetDiscriminant { base, .. } if *base == cur => {}
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v,
+                            ..
+                        } if *v == cur => {}
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == cur => {
+                            if let Some(res) = op.result {
+                                if visited.insert(res) {
+                                    worklist.push(res);
+                                }
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(u),
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(u),
+                            ..
+                        } if *u == cur => {
+                            if let Some(res) = op.result {
+                                if visited.insert(res) {
+                                    worklist.push(res);
+                                }
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                            v,
+                            ..
+                        } if *v == cur => {
+                            if let Some(res) = op.result {
+                                if visited.insert(res) {
+                                    worklist.push(res);
+                                }
+                            }
+                        }
+                        OpKind::SliceView { ptr, .. } if *ptr == cur => {
+                            if let Some(res) = op.result {
+                                if visited.insert(res) {
+                                    worklist.push(res);
+                                }
+                            }
+                        }
+                        OpKind::Binary {
+                            op: mires_object::jir::semantic::BinaryOp::Offset,
+                            l,
+                            ..
+                        } if *l == cur => {
+                            if let Some(res) = op.result {
+                                if visited.insert(res) {
+                                    worklist.push(res);
+                                }
+                            }
+                        }
+                        _ => return true,
+                    },
+                }
+            }
+        }
+        false
+    }
+
+    pub(in super::super) fn borrow_view_may_observe_addr(
+        &mut self,
+        root: &Root,
+        path: &[Proj],
+        mutable: bool,
+    ) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let mut seeds = Vec::new();
+        for block in &self.env.func.blocks {
+            for op in block.all_ops() {
+                if let Some(res) = op.result {
+                    if matches!(
+                        &op.kind,
+                        OpKind::BorrowView {
+                            root: r,
+                            path: p,
+                            mutable: m,
+                        } if r == root && p.as_slice() == path && *m == mutable
+                    ) {
+                        seeds.push(res);
+                    }
+                }
+            }
+        }
+        self.view_may_observe_addr(&seeds)
+    }
 }

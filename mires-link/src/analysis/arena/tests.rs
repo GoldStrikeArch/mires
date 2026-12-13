@@ -946,3 +946,611 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
         "mutated SSA NativeVec with in-place push must NOT be summarized as Const(0)"
     );
 }
+
+#[test]
+fn cond_bool_return_declines_when_true_branch_falls_into_false_return() {
+    let const_u32 = |b: &mut FuncBuilder, blk, val: u32| {
+        b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(val),
+                bytes: 4,
+            }),
+            U32,
+            NO_ORIGIN,
+        )
+    };
+    // Regression for `if cond { if other { return vec![0; 20]; } } vec![0; 10]`:
+    // `false_blk` is reachable from `true_blk`, so `cond == true` does NOT guarantee len 20!
+    let interns = make_arena_interns();
+    let fn_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 99,
+            local_hash: 401,
+        },
+        instantiation: 0,
+    };
+    let sig = Signature {
+        arguments: vec![BOOL, BOOL],
+        result: VEC_U32,
+        abi: AbiSignature::default(),
+    };
+    let mut b = FuncBuilder::new(fn_id, sig.clone());
+    let cond = b.param(BOOL, NO_ORIGIN);
+    let other = b.param(BOOL, NO_ORIGIN);
+    let true_blk = b.block();
+    let ret20_blk = b.block();
+    let false_blk = b.block();
+    b.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, false_blk)],
+            default: BlockTarget::bare(true_blk),
+        },
+    );
+    b.terminate(
+        true_blk,
+        RTerm::Switch {
+            scrut: other,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, false_blk)],
+            default: BlockTarget::bare(ret20_blk),
+        },
+    );
+    let c20 = const_u32(&mut b, ret20_blk, 20);
+    let v20 = std_call_op(
+        &mut b,
+        ret20_blk,
+        StandardOperation::NativeVecFromElemZeroed,
+        vec![c20],
+        Some(VEC_U32),
+    )
+    .expect("v20");
+    b.terminate(ret20_blk, RTerm::Return(Some(v20)));
+
+    let c10 = const_u32(&mut b, false_blk, 10);
+    let v10 = std_call_op(
+        &mut b,
+        false_blk,
+        StandardOperation::NativeVecFromElemZeroed,
+        vec![c10],
+        Some(VEC_U32),
+    )
+    .expect("v10");
+    b.terminate(false_blk, RTerm::Return(Some(v10)));
+
+    let fname = JsName::new("nested_if_vec".to_owned());
+    let mut table = BTreeMap::new();
+    table.insert(
+        fname.clone(),
+        make_link_item("nested_if_vec", fn_id, true, interns, sig),
+    );
+    let mut funcs = BTreeMap::new();
+    funcs.insert(fname.clone(), Ok(b.finish()));
+    let live: BTreeSet<JsName> = [fname].into_iter().collect();
+
+    let facts = analyze(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &live,
+        &Opts::default(),
+        &HeapPlan::default(),
+    );
+    assert!(
+        !facts.return_vec_len.contains_key(&fn_id),
+        "must decline CondBoolParam when true branch can fall through into false_blk: {:?}",
+        facts.return_vec_len.get(&fn_id)
+    );
+}
+
+#[test]
+fn pre_push_len_requires_push_dominance_and_post_assert_rejects_intervening_vec_index() {
+    let interns = make_arena_interns();
+
+    // 1. Undominated pre-push length:
+    //    `let id = arena.len(); if cond { arena.push(Node { prev: 0, next_z: 0 }); }
+    //     else { arena[0].prev = id; }` -> `id` is OOB in the `else` branch and must disqualify `prev`!
+    let undom_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 99,
+            local_hash: 402,
+        },
+        instantiation: 0,
+    };
+    let undom_sig = Signature {
+        arguments: vec![BOOL],
+        result: UNIT,
+        abi: AbiSignature::default(),
+    };
+    let mut b = FuncBuilder::new(undom_id, undom_sig.clone());
+    let cond = b.param(BOOL, NO_ORIGIN);
+    let entry = FuncBuilder::ENTRY;
+    let then_b = b.block();
+    let else_b = b.block();
+    let join_b = b.block();
+
+    let const_u32 = |b: &mut FuncBuilder, blk, val: u32| {
+        b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(val),
+                bytes: 4,
+            }),
+            U32,
+            NO_ORIGIN,
+        )
+    };
+    let cell = b.cell(VEC_NODE, false, NO_ORIGIN);
+    b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+    let empty = std_call_op(
+        &mut b,
+        entry,
+        StandardOperation::VecNew,
+        vec![],
+        Some(VEC_NODE),
+    )
+    .expect("empty");
+    b.effect(entry, OpKind::CellStore { cell, v: empty }, NO_ORIGIN);
+    let z0 = const_u32(&mut b, entry, 0);
+    let n0 = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: NODE,
+            variant: 0,
+            active_field: None,
+            fields: vec![z0, z0],
+        },
+        NODE,
+        NO_ORIGIN,
+    );
+    let vref0 = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        REF_MUT_VEC_NODE,
+        NO_ORIGIN,
+    );
+    std_call_op(
+        &mut b,
+        entry,
+        StandardOperation::VecPush,
+        vec![vref0, n0],
+        None,
+    );
+    let id_val = std_call_op(
+        &mut b,
+        entry,
+        StandardOperation::VecLen,
+        vec![vref0],
+        Some(U32),
+    )
+    .expect("len");
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, else_b)],
+            default: BlockTarget::bare(then_b),
+        },
+    );
+
+    // `then_b` pushes (making `id_val` valid ONLY on `then_b`, NOT on `else_b`!).
+    let vref_t = b.op(
+        then_b,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        REF_MUT_VEC_NODE,
+        NO_ORIGIN,
+    );
+    let nt = b.op(
+        then_b,
+        OpKind::Aggregate {
+            ty: NODE,
+            variant: 0,
+            active_field: None,
+            fields: vec![id_val, z0],
+        },
+        NODE,
+        NO_ORIGIN,
+    );
+    std_call_op(
+        &mut b,
+        then_b,
+        StandardOperation::VecPush,
+        vec![vref_t, nt],
+        None,
+    );
+    b.terminate(then_b, RTerm::Goto(BlockTarget::bare(join_b)));
+
+    // `else_b` writes `id_val` into `arena[0].prev` WITHOUT pushing!
+    let vref_e = b.op(
+        else_b,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        REF_MUT_VEC_NODE,
+        NO_ORIGIN,
+    );
+    let fref_e = b.op(
+        else_b,
+        OpKind::BorrowView {
+            root: Root::Value(vref_e),
+            path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+            mutable: true,
+        },
+        REF_MUT_U32,
+        NO_ORIGIN,
+    );
+    let elem_e = std_call_op(
+        &mut b,
+        else_b,
+        StandardOperation::VecIndexMut,
+        vec![vref_e, z0],
+        Some(RAW_NODE),
+    )
+    .expect("idx");
+    let _ = fref_e;
+    let prev_ref = b.op(
+        else_b,
+        OpKind::BorrowView {
+            root: Root::Value(elem_e),
+            path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+            mutable: true,
+        },
+        REF_MUT_U32,
+        NO_ORIGIN,
+    );
+    b.effect(
+        else_b,
+        OpKind::StoreThrough {
+            ptr: prev_ref,
+            v: id_val,
+        },
+        NO_ORIGIN,
+    );
+    b.terminate(else_b, RTerm::Goto(BlockTarget::bare(join_b)));
+    b.terminate(join_b, RTerm::Return(None));
+
+    // 2. Unchecked write followed by an intervening `VecIndex` BEFORE the post-assert!
+    let post_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 99,
+            local_hash: 403,
+        },
+        instantiation: 0,
+    };
+    let post_sig = Signature {
+        arguments: vec![U32],
+        result: UNIT,
+        abi: AbiSignature::default(),
+    };
+    let mut b2 = FuncBuilder::new(post_id, post_sig.clone());
+    let unk = b2.param(U32, NO_ORIGIN);
+    let e2 = FuncBuilder::ENTRY;
+    let cell2 = b2.cell(VEC_NODE, false, NO_ORIGIN);
+    b2.effect(e2, OpKind::CellAlloc(cell2), NO_ORIGIN);
+    let empty2 = std_call_op(
+        &mut b2,
+        e2,
+        StandardOperation::VecNew,
+        vec![],
+        Some(VEC_NODE),
+    )
+    .expect("empty2");
+    b2.effect(
+        e2,
+        OpKind::CellStore {
+            cell: cell2,
+            v: empty2,
+        },
+        NO_ORIGIN,
+    );
+    let z2 = const_u32(&mut b2, e2, 0);
+    let vref2 = b2.op(
+        e2,
+        OpKind::BorrowView {
+            root: Root::Cell(cell2),
+            path: Vec::new(),
+            mutable: true,
+        },
+        REF_MUT_VEC_NODE,
+        NO_ORIGIN,
+    );
+    let n2 = b2.op(
+        e2,
+        OpKind::Aggregate {
+            ty: NODE,
+            variant: 0,
+            active_field: None,
+            fields: vec![unk, z2],
+        },
+        NODE,
+        NO_ORIGIN,
+    );
+    // Push node containing unvalidated `unk` into `prev`.
+    std_call_op(
+        &mut b2,
+        e2,
+        StandardOperation::VecPush,
+        vec![vref2, n2],
+        None,
+    );
+    // Intervening `VecIndex` read of `arena[0]` BEFORE the post-assert on `unk`!
+    let _intervening_read = std_call_op(
+        &mut b2,
+        e2,
+        StandardOperation::VecIndex,
+        vec![vref2, z2],
+        Some(RAW_NODE),
+    );
+    // Post-assert `unk < arena.len()` comes TOO LATE (after the read)!
+    let _late_check = std_call_op(
+        &mut b2,
+        e2,
+        StandardOperation::VecIndex,
+        vec![vref2, unk],
+        Some(RAW_NODE),
+    );
+    b2.terminate(e2, RTerm::Return(None));
+
+    let n_undom = JsName::new("undom_pre_push".to_owned());
+    let n_post = JsName::new("intervening_vec_index".to_owned());
+    let mut table = BTreeMap::new();
+    table.insert(
+        n_undom.clone(),
+        make_link_item("undom_pre_push", undom_id, true, interns.clone(), undom_sig),
+    );
+    table.insert(
+        n_post.clone(),
+        make_link_item("intervening_vec_index", post_id, true, interns, post_sig),
+    );
+
+    // Check case 1 independently.
+    let mut f1 = BTreeMap::new();
+    f1.insert(n_undom.clone(), Ok(b.finish()));
+    let facts1 = analyze(
+        &table,
+        &f1,
+        &BTreeMap::new(),
+        &[n_undom].into_iter().collect(),
+        &Opts::default(),
+        &HeapPlan::default(),
+    );
+    assert!(
+        facts1
+            .arenas
+            .get(&NODE_DEF)
+            .and_then(|inv| inv.fields.get(&0))
+            .is_none(),
+        "undominated pre-push length must NOT prove field 0 AlwaysValid: {:?}",
+        facts1.arenas.get(&NODE_DEF)
+    );
+
+    // Check case 2 independently.
+    let mut f2 = BTreeMap::new();
+    f2.insert(n_post.clone(), Ok(b2.finish()));
+    let facts2 = analyze(
+        &table,
+        &f2,
+        &BTreeMap::new(),
+        &[n_post].into_iter().collect(),
+        &Opts::default(),
+        &HeapPlan::default(),
+    );
+    assert!(
+        facts2
+            .arenas
+            .get(&NODE_DEF)
+            .and_then(|inv| inv.fields.get(&0))
+            .is_none(),
+        "intervening VecIndex before post-assert must NOT prove field 0 AlwaysValid: {:?}",
+        facts2.arenas.get(&NODE_DEF)
+    );
+}
+
+#[test]
+fn nested_counted_push_loop_does_not_prove_param_slice_eq_len() {
+    // Regression for:
+    //   let mut v = Vec::new();
+    //   for _ in 0..2 { for i in 0..s.len() { v.push(i); } }
+    // `v.len()` is `2 * s.len()`, NOT `s.len()`!
+    let interns = make_arena_interns();
+    let fn_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 99,
+            local_hash: 404,
+        },
+        instantiation: 0,
+    };
+    let sig = Signature {
+        arguments: vec![REF_SLICE_NODE],
+        result: VEC_U32,
+        abi: AbiSignature::default(),
+    };
+    let mut b = FuncBuilder::new(fn_id, sig);
+    let s = b.param(REF_SLICE_NODE, NO_ORIGIN);
+    let entry = FuncBuilder::ENTRY;
+    let outer_hdr = b.block();
+    let outer_body = b.block();
+    let inner_hdr = b.block();
+    let inner_body = b.block();
+    let inner_exit = b.block();
+    let outer_exit = b.block();
+
+    let const_u32 = |b: &mut FuncBuilder, blk, val: u32| {
+        b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(val),
+                bytes: 4,
+            }),
+            U32,
+            NO_ORIGIN,
+        )
+    };
+    let cell = b.cell(VEC_U32, false, NO_ORIGIN);
+    b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+    let empty = std_call_op(
+        &mut b,
+        entry,
+        StandardOperation::VecNew,
+        vec![],
+        Some(VEC_U32),
+    )
+    .expect("empty");
+    b.effect(entry, OpKind::CellStore { cell, v: empty }, NO_ORIGIN);
+    let slen = b.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: s,
+            ty: REF_SLICE_NODE,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let c0 = const_u32(&mut b, entry, 0);
+    let c1 = const_u32(&mut b, entry, 1);
+    let c2 = const_u32(&mut b, entry, 2);
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(outer_hdr, vec![c0])));
+
+    // Outer loop: `outer_i < 2`
+    let outer_i = b.block_param(outer_hdr, U32, NO_ORIGIN);
+    let outer_cond = b.op(
+        outer_hdr,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: outer_i,
+            r: c2,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        outer_hdr,
+        RTerm::Switch {
+            scrut: outer_cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, outer_exit)],
+            default: BlockTarget::bare(outer_body),
+        },
+    );
+    b.terminate(
+        outer_body,
+        RTerm::Goto(BlockTarget::new(inner_hdr, vec![c0])),
+    );
+
+    // Inner loop: `i < s.len() { v.push(i); }`
+    let inner_i = b.block_param(inner_hdr, U32, NO_ORIGIN);
+    let inner_cond = b.op(
+        inner_hdr,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: inner_i,
+            r: slen,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        inner_hdr,
+        RTerm::Switch {
+            scrut: inner_cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, inner_exit)],
+            default: BlockTarget::bare(inner_body),
+        },
+    );
+    let vref = b.op(
+        inner_body,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        REF_MUT_VEC_U32,
+        NO_ORIGIN,
+    );
+    std_call_op(
+        &mut b,
+        inner_body,
+        StandardOperation::VecPush,
+        vec![vref, inner_i],
+        None,
+    );
+    let next_inner = b.op(
+        inner_body,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: inner_i,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        inner_body,
+        RTerm::Goto(BlockTarget::new(inner_hdr, vec![next_inner])),
+    );
+
+    let next_outer = b.op(
+        inner_exit,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: outer_i,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        inner_exit,
+        RTerm::Goto(BlockTarget::new(outer_hdr, vec![next_outer])),
+    );
+    let out = b.op(outer_exit, OpKind::CellLoad(cell), VEC_U32, NO_ORIGIN);
+    b.terminate(outer_exit, RTerm::Return(Some(out)));
+
+    let func = b.finish();
+    let doms = mires_jir_ssa::repr::Dominators::of(&func);
+    let mut defs = vec![None; func.values.len()];
+    for (bid, blk) in func.blocks.iter_enumerated() {
+        for (oi, op) in blk.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                defs[res.0 as usize] = Some((bid, oi));
+            }
+        }
+    }
+    let canon: Vec<ValueId> = (0..func.values.len()).map(|i| ValueId(i as u32)).collect();
+    let mut cell_borrows = BTreeMap::new();
+    cell_borrows.insert(vref, cell);
+
+    assert!(
+        find_counted_push_loop_len(
+            &func,
+            &interns.types,
+            &doms,
+            &defs,
+            &canon,
+            cell,
+            &cell_borrows,
+        )
+        .is_none(),
+        "nested counted push loop over outer-initialized Vec must NOT prove v.len() == s.len()"
+    );
+}
