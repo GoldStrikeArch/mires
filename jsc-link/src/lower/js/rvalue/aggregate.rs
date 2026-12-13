@@ -326,7 +326,7 @@ impl<'a> JsCx<'a> {
         is_constant: bool,
     ) -> Expr {
         if self.opts.is_optimized()
-            && matches!(count, 2 | 4 | 8)
+            && (matches!(count, 2 | 4 | 8) || (count == 16 && self.has_i128_limbs))
             && matches!(
                 value::kind(self.table, self.table.peeled(element_ty)),
                 Some(TypeKind::Integer {
@@ -704,6 +704,40 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Folds `[x; 16]` / `[x, x, ..., x]` -> `u128`/`i128` transmutes into
+    /// `Math.imul(x & 255, 0x01010101)` across all four signed-`Int32` limbs.
+    pub(in super::super) fn try_fold_byte_splat_to_i128_limbs(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<Option<[Expr; 4]>> {
+        if !self.is_i128_ty(to_ty) || !is_byte_array_of_len(self.table, from_ty, 16) {
+            return Ok(None);
+        }
+        let Some(splat_src) = self.extract_byte_splat_source(operand, 16) else {
+            return Ok(None);
+        };
+        match splat_src {
+            ByteSplatSource::Const(byte) => {
+                let lane = u32::from(byte).wrapping_mul(0x0101_0101) as i32;
+                let lit = jsast::num(f64::from(lane));
+                Ok(Some([lit.clone(), lit.clone(), lit.clone(), lit]))
+            }
+            ByteSplatSource::Value(v) => {
+                let x = self.expr_of(v)?;
+                let byte = jsast::binary(jsast::BinOp::BitAnd, x, jsast::num(255));
+                let splat = jsast::call(
+                    jsast::member(jsast::id("Math"), "imul"),
+                    vec![byte, jsast::num(f64::from(0x0101_0101u32))],
+                );
+                let lane = super::super::i64_pair::materialize(self, stmts, splat);
+                Ok(Some([lane.clone(), lane.clone(), lane.clone(), lane]))
+            }
+        }
+    }
+
     /// Folds `[x; 2]` -> `u16`/`i16` and `[x; 4]` -> `u32`/`i32` transmutes from an SSA `ValueId`.
     pub(in super::super) fn try_fold_byte_splat_to_int(
         &mut self,
@@ -1010,10 +1044,11 @@ impl<'a> JsCx<'a> {
                         to,
                         ..
                     } if matches!(table.int_info(*to), Some((_, b)) if b == target_bits)
-                        && ((target_bits == 64 && self.is_i64_ty(*to))
-                            || (target_bits != 64
-                                && !self.is_inline(*cast_src)
-                                && self.has_unique_plan_name(*cast_src))) => {}
+                        && match target_bits {
+                            64 => self.is_i64_ty(*to),
+                            128 => op.result.is_some_and(|r| self.is_i128_limbs_value(r)),
+                            _ => !self.is_inline(*cast_src) && self.has_unique_plan_name(*cast_src),
+                        } => {}
                     OpKind::Intrinsic { name, .. }
                         if matches!(
                             self.interns.str(*name),
@@ -1021,7 +1056,11 @@ impl<'a> JsCx<'a> {
                         ) && op.result.is_some_and(|r| {
                             let rt = self.func.values[r].ty;
                             matches!(table.int_info(rt), Some((_, b)) if b == target_bits)
-                                && (target_bits != 64 || self.is_i64_ty(rt))
+                                && match target_bits {
+                                    64 => self.is_i64_ty(rt),
+                                    128 => self.is_i128_limbs_value(r),
+                                    _ => true,
+                                }
                         }) => {}
                     OpKind::Drop {
                         glue: rcgjs_object::jir::semantic::DropGlue::None,

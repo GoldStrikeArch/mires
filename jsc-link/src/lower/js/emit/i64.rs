@@ -54,23 +54,23 @@ impl<'a> JsCx<'a> {
             {
                 return Ok(Some(Vec::new()));
             }
+            if let Some(&(lhs_idx, rhs_idx, is_unsigned)) = pa.flat_ptr_diffs.get(&res) {
+                return self
+                    .emit_flat_ptr_diff(res, lhs_idx, rhs_idx, is_unsigned)
+                    .map(Some);
+            }
+            if let Some(&(bin_op, lhs_idx, rhs_idx)) = pa.flat_ptr_cmps.get(&res) {
+                return self
+                    .emit_flat_ptr_cmp(res, bin_op, lhs_idx, rhs_idx)
+                    .map(Some);
+            }
+            if let Some(&src_root) = pa.flat_pack_transfers.get(&res) {
+                return self
+                    .emit_pack_pair_array_to_interleaved(res, src_root)
+                    .map(Some);
+            }
             if pa.elem_ptrs.contains_key(&res) {
-                if let Some(init) = pa.dyn_ptr_inits.get(&res).copied() {
-                    let idx_expr = match init {
-                        super::super::i64_pair::DynElemPtrInit::FromIndexValue(iv) => {
-                            self.expr_of(iv)?
-                        }
-                        super::super::i64_pair::DynElemPtrInit::FromCapturedPtr(pv) => {
-                            jsast::id(self.captured_pair_elem_var(pv)?)
-                        }
-                    };
-                    let dst = self.captured_pair_elem_var(res)?;
-                    return Ok(Some(vec![jsast::assign_stmt(
-                        jsast::AssignTarget::ident(dst),
-                        idx_expr,
-                    )]));
-                }
-                return Ok(Some(Vec::new()));
+                return self.try_emit_dyn_elem_ptr_init(res);
             }
             if let Some(info) = pa
                 .get(super::super::i64_pair::PairArrayRoot::Value(res))
@@ -83,6 +83,28 @@ impl<'a> JsCx<'a> {
                         res,
                     )
                     .map(Some);
+            }
+            if let OpKind::Aggregate {
+                ty,
+                variant,
+                active_field,
+                fields,
+            } = &op.kind
+            {
+                let has_dead_field = fields
+                    .iter()
+                    .any(|f| pa.whole_ptrs.contains_key(f) || pa.flat_meta_slices.contains_key(f));
+                if has_dead_field {
+                    return self
+                        .emit_pair_array_dead_field_aggregate(
+                            res,
+                            *ty,
+                            *variant,
+                            *active_field,
+                            fields,
+                        )
+                        .map(Some);
+                }
             }
             if let OpKind::Deref(ptr) = &op.kind {
                 if let Some(&elem_ptr) = self.pair_arrays().elem_ptrs.get(ptr) {
@@ -101,6 +123,15 @@ impl<'a> JsCx<'a> {
                             let stmts = self.emit_pair_array_elem_write(elem_ptr, args[1])?;
                             return self
                                 .bind_scalar_result(res, stmts, jsast::undefined(), false)
+                                .map(Some);
+                        }
+                        let pa = self.pair_arrays();
+                        if pa.dead_wrappers.contains(&args[0])
+                            && (pa.flat_meta_slices.contains_key(&args[1])
+                                || pa.whole_ptrs.contains_key(&args[1]))
+                        {
+                            return self
+                                .bind_scalar_result(res, Vec::new(), jsast::undefined(), false)
                                 .map(Some);
                         }
                     }
@@ -155,6 +186,10 @@ impl<'a> JsCx<'a> {
             }
             return Ok(None);
         }
+        self.try_pair_array_effect_op_stmts(op)
+    }
+
+    fn try_pair_array_effect_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         match &op.kind {
             OpKind::CellAlloc(cell) => {
                 if let Some(info) = self
@@ -163,21 +198,34 @@ impl<'a> JsCx<'a> {
                     .cloned()
                 {
                     if !info.skip_alloc_init {
-                        if let super::super::i64_pair::PairArrayStorage::TypedArrays {
-                            lo_arr,
-                            hi_arr,
-                        } = &info.storage
-                        {
-                            let alloc = || {
-                                jsast::new(
-                                    jsast::id("Int32Array"),
-                                    vec![jsast::num(info.len as f64)],
-                                )
-                            };
-                            return Ok(Some(vec![
-                                jsast::assign_stmt(jsast::AssignTarget::ident(lo_arr), alloc()),
-                                jsast::assign_stmt(jsast::AssignTarget::ident(hi_arr), alloc()),
-                            ]));
+                        match &info.storage {
+                            super::super::i64_pair::PairArrayStorage::ScalarSlots { .. } => {}
+                            super::super::i64_pair::PairArrayStorage::TypedArrays {
+                                lo_arr,
+                                hi_arr,
+                            } => {
+                                let alloc = || {
+                                    jsast::new(
+                                        jsast::id("Int32Array"),
+                                        vec![jsast::num(info.len as f64)],
+                                    )
+                                };
+                                return Ok(Some(vec![
+                                    jsast::assign_stmt(jsast::AssignTarget::ident(lo_arr), alloc()),
+                                    jsast::assign_stmt(jsast::AssignTarget::ident(hi_arr), alloc()),
+                                ]));
+                            }
+                            super::super::i64_pair::PairArrayStorage::InterleavedTypedArray {
+                                arr,
+                            } => {
+                                return Ok(Some(vec![jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(arr),
+                                    jsast::new(
+                                        jsast::id("Int32Array"),
+                                        vec![jsast::num((info.len * 2) as f64)],
+                                    ),
+                                )]));
+                            }
                         }
                     }
                     return Ok(Some(Vec::new()));
@@ -195,6 +243,16 @@ impl<'a> JsCx<'a> {
                             *v,
                         )
                         .map(Some);
+                }
+                let pa = self.pair_arrays();
+                if pa.flat_meta_slices.contains_key(v) || pa.whole_ptrs.contains_key(v) {
+                    return Ok(Some(Vec::new()));
+                }
+            }
+            OpKind::SetField { v, .. } => {
+                let pa = self.pair_arrays();
+                if pa.flat_meta_slices.contains_key(v) || pa.whole_ptrs.contains_key(v) {
+                    return Ok(Some(Vec::new()));
                 }
             }
             OpKind::StoreThrough { ptr, v } => {
@@ -223,12 +281,25 @@ impl<'a> JsCx<'a> {
                             .map(Some);
                     }
                 }
+                let pa = self.pair_arrays();
+                if pa.dead_wrappers.contains(ptr)
+                    && (pa.flat_meta_slices.contains_key(v) || pa.whole_ptrs.contains_key(v))
+                {
+                    return Ok(Some(Vec::new()));
+                }
             }
             OpKind::Intrinsic { name, args, .. }
                 if args.len() == 2 && self.interns.str(*name) == Some("write_via_move") =>
             {
                 if let Some(&elem_ptr) = self.pair_arrays().elem_ptrs.get(&args[0]) {
                     return self.emit_pair_array_elem_write(elem_ptr, args[1]).map(Some);
+                }
+                let pa = self.pair_arrays();
+                if pa.dead_wrappers.contains(&args[0])
+                    && (pa.flat_meta_slices.contains_key(&args[1])
+                        || pa.whole_ptrs.contains_key(&args[1]))
+                {
+                    return Ok(Some(Vec::new()));
                 }
             }
             OpKind::Intrinsic { name, args, .. }
@@ -241,6 +312,219 @@ impl<'a> JsCx<'a> {
             _ => {}
         }
         Ok(None)
+    }
+
+    fn try_emit_dyn_elem_ptr_init(&mut self, res: ValueId) -> Res<Option<Vec<Stmt>>> {
+        let Some(init) = self.pair_arrays().dyn_ptr_inits.get(&res).copied() else {
+            return Ok(Some(Vec::new()));
+        };
+        if matches!(init, super::super::i64_pair::DynElemPtrInit::NormalOp) {
+            return Ok(None);
+        }
+        let idx_expr = match init {
+            super::super::i64_pair::DynElemPtrInit::Const(k) => jsast::num(k as f64),
+            super::super::i64_pair::DynElemPtrInit::FromIndexValue(iv) => self.expr_of(iv)?,
+            super::super::i64_pair::DynElemPtrInit::FromCapturedPtr(pv) => {
+                jsast::id(self.captured_pair_elem_var(pv)?)
+            }
+            super::super::i64_pair::DynElemPtrInit::Offset { base, delta } => {
+                let base_expr = self.pair_array_elem_index_expr(base)?;
+                let delta_expr = self.expr_of(delta)?;
+                super::super::value::simplify_i32_wrap(jsast::binary(
+                    jsast::BinOp::Add,
+                    base_expr,
+                    delta_expr,
+                ))
+            }
+            super::super::i64_pair::DynElemPtrInit::NormalOp => unreachable!(),
+        };
+        if self.is_inline(res) {
+            let mut stmts = Vec::new();
+            let cached = if expr_reads_heap(&idx_expr) {
+                let (bind, tmp) = self.temp(idx_expr);
+                stmts.push(bind);
+                tmp
+            } else {
+                idx_expr
+            };
+            self.cache_expr(res, cached);
+            return Ok(Some(stmts));
+        }
+        let dst = self.captured_pair_elem_var(res)?;
+        Ok(Some(vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(dst),
+            idx_expr,
+        )]))
+    }
+
+    fn emit_flat_ptr_diff(
+        &mut self,
+        res: ValueId,
+        lhs_idx: super::super::i64_pair::PairArrayElemIndex,
+        rhs_idx: super::super::i64_pair::PairArrayElemIndex,
+        is_unsigned: bool,
+    ) -> Res<Vec<Stmt>> {
+        let lhs = self.pair_array_elem_index_expr(lhs_idx)?;
+        let rhs = self.pair_array_elem_index_expr(rhs_idx)?;
+        let diff = jsast::binary(jsast::BinOp::Sub, lhs, rhs);
+        let expr = if !is_unsigned || self.is_int32_only(res) || self.is_smi_i31_u32(res) {
+            super::super::value::simplify_i32_wrap(diff)
+        } else {
+            super::super::value::simplify_u32_wrap(diff)
+        };
+        self.bind_scalar_result(res, Vec::new(), expr, false)
+    }
+
+    fn emit_flat_ptr_cmp(
+        &mut self,
+        res: ValueId,
+        bin_op: BinaryOp,
+        lhs_idx: super::super::i64_pair::PairArrayElemIndex,
+        rhs_idx: super::super::i64_pair::PairArrayElemIndex,
+    ) -> Res<Vec<Stmt>> {
+        let lhs = self.pair_array_elem_index_expr(lhs_idx)?;
+        let rhs = self.pair_array_elem_index_expr(rhs_idx)?;
+        let js_op = match bin_op {
+            BinaryOp::Eq => jsast::BinOp::StrictEq,
+            BinaryOp::Ne => jsast::BinOp::StrictNe,
+            BinaryOp::Lt => jsast::BinOp::Lt,
+            BinaryOp::Le => jsast::BinOp::Le,
+            BinaryOp::Gt => jsast::BinOp::Gt,
+            BinaryOp::Ge => jsast::BinOp::Ge,
+            _ => {
+                return Err(decline(
+                    OpClass::Rvalue,
+                    "unsupported flat pointer comparison operator",
+                ));
+            }
+        };
+        let expr = jsast::binary(js_op, lhs, rhs);
+        self.bind_scalar_result(res, Vec::new(), expr, false)
+    }
+
+    fn emit_pack_pair_array_to_interleaved(
+        &mut self,
+        res: ValueId,
+        src_root: super::super::i64_pair::PairArrayRoot,
+    ) -> Res<Vec<Stmt>> {
+        use super::super::i64_pair::{PairArrayStorage as Storage, ResolvedPairArrayInfo as Info};
+        let src = self.pair_arrays().resolve(src_root).ok_or_else(|| {
+            decline(
+                OpClass::Place,
+                "missing pair-array source for flat pack transfer",
+            )
+        })?;
+        match src {
+            Info::Local(local) => match &local.storage {
+                Storage::ScalarSlots { slots } => {
+                    let mut lanes = Vec::with_capacity(local.len * 2);
+                    for k in 0..local.len {
+                        match slots.get(&k) {
+                            Some((lo_name, hi_name)) => {
+                                lanes.push(jsast::id(lo_name));
+                                lanes.push(jsast::id(hi_name));
+                            }
+                            None => {
+                                lanes.push(jsast::num(0.0));
+                                lanes.push(jsast::num(0.0));
+                            }
+                        }
+                    }
+                    let expr = jsast::new(jsast::id("Int32Array"), vec![jsast::array(lanes)]);
+                    self.bind_scalar_result(res, Vec::new(), expr, false)
+                }
+                Storage::TypedArrays { lo_arr, hi_arr } => {
+                    let alloc = jsast::new(
+                        jsast::id("Int32Array"),
+                        vec![jsast::num((local.len * 2) as f64)],
+                    );
+                    if !self.is_inline(res) {
+                        if let Some(name) = self.name_of(res).map(str::to_owned) {
+                            let mut stmts = vec![jsast::assign_stmt(
+                                jsast::AssignTarget::ident(name.clone()),
+                                alloc,
+                            )];
+                            super::super::i64_pair::emit_pack_typed_arrays_to_interleaved(
+                                self,
+                                &mut stmts,
+                                jsast::id(name),
+                                local.len,
+                                lo_arr,
+                                hi_arr,
+                            );
+                            return Ok(stmts);
+                        }
+                    }
+                    let mut stmts = Vec::new();
+                    let (bind, tmp) = self.temp(alloc);
+                    stmts.push(bind);
+                    super::super::i64_pair::emit_pack_typed_arrays_to_interleaved(
+                        self,
+                        &mut stmts,
+                        tmp.clone(),
+                        local.len,
+                        lo_arr,
+                        hi_arr,
+                    );
+                    self.bind_scalar_result(res, stmts, tmp, false)
+                }
+                Storage::InterleavedTypedArray { arr } => {
+                    if self.pair_arrays().flat_pack_move_ok.contains(&res) {
+                        self.bind_scalar_result(res, Vec::new(), jsast::id(arr), false)
+                    } else {
+                        let slice_expr = jsast::method_call(jsast::id(arr), "slice", Vec::new());
+                        if self.is_inline(res) {
+                            // Eagerly snapshot at `res`'s def site so a later mutation of `arr`
+                            // before `res`'s inlined use site cannot corrupt the copied value.
+                            let (bind, tmp) = self.temp(slice_expr);
+                            self.bind_scalar_result(res, vec![bind], tmp, false)
+                        } else {
+                            self.bind_scalar_result(res, Vec::new(), slice_expr, false)
+                        }
+                    }
+                }
+            },
+            Info::InterleavedInt32(flat) => {
+                let arr = self.flat_ref_arr_expr(flat.backing)?;
+                let cloned = jsast::method_call(arr, "slice", Vec::new());
+                self.bind_scalar_result(res, Vec::new(), cloned, false)
+            }
+        }
+    }
+
+    fn emit_pair_array_dead_field_aggregate(
+        &mut self,
+        res: ValueId,
+        ty: TypeId,
+        variant: u32,
+        active_field: Option<u32>,
+        fields: &[ValueId],
+    ) -> Res<Vec<Stmt>> {
+        let data_ty = fields.first().map(|field| self.ty_of(*field)).transpose()?;
+        let mut values = Vec::with_capacity(fields.len());
+        for (fi, &field) in fields.iter().enumerate() {
+            let dead = {
+                let pa = self.pair_arrays();
+                pa.whole_ptrs.contains_key(&field) || pa.flat_meta_slices.contains_key(&field)
+            };
+            if dead {
+                values.push(jsast::undefined());
+            } else {
+                let expr = self.expr_of(field)?;
+                if variant == 0
+                    && active_field.is_none()
+                    && self.is_smi_u32_field(ty, fi as u32)
+                    && !self.is_strict_i32_u32(field)
+                {
+                    values.push(JsCx::smi_i32_store(expr));
+                } else {
+                    values.push(expr);
+                }
+            }
+        }
+        let expr = self.aggregate(ty, variant, active_field, values, data_ty)?;
+        let expr = super::super::value::strip_zst_struct_fields(self.table, self.interns, ty, expr);
+        self.bind_scalar_result(res, Vec::new(), expr, false)
     }
 
     fn captured_pair_elem_var(&self, v: ValueId) -> Res<String> {
@@ -328,32 +612,49 @@ impl<'a> JsCx<'a> {
                         jsast::index(jsast::id(hi_arr), idx),
                     )
                 }
+                super::super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => self
+                    .emit_interleaved_elem_read_pair(&mut stmts, jsast::id(arr), elem_ptr.index)?,
             },
             super::super::i64_pair::ResolvedPairArrayInfo::InterleavedInt32(flat) => {
                 let arr = self.flat_ref_arr_expr(flat.backing)?;
-                let arr = super::super::i64_pair::materialize(self, &mut stmts, arr);
-                match elem_ptr.index {
-                    super::super::i64_pair::PairArrayElemIndex::Const(k) => (
-                        jsast::i32_wrap(jsast::index(arr.clone(), jsast::num((2 * k) as f64))),
-                        jsast::i32_wrap(jsast::index(arr, jsast::num((2 * k + 1) as f64))),
-                    ),
-                    super::super::i64_pair::PairArrayElemIndex::InlineDynamic(_)
-                    | super::super::i64_pair::PairArrayElemIndex::CapturedDynamic(_) => {
-                        let idx = self.pair_array_elem_index_expr(elem_ptr.index)?;
-                        let off_expr = jsast::binary(jsast::BinOp::Shl, idx, jsast::num(1.0));
-                        let (bind_off, off) = self.temp(off_expr);
-                        stmts.push(bind_off);
-                        let lo = jsast::i32_wrap(jsast::index(arr.clone(), off.clone()));
-                        let hi = jsast::i32_wrap(jsast::index(
-                            arr,
-                            jsast::binary(jsast::BinOp::BitOr, off, jsast::num(1.0)),
-                        ));
-                        (lo, hi)
-                    }
-                }
+                self.emit_interleaved_elem_read_pair(&mut stmts, arr, elem_ptr.index)?
             }
         };
+        if self.is_bigint_native(res) {
+            let signed = super::super::i64_pair::i64_signedness(self.table, self.ty_of(res)?)
+                .unwrap_or(false);
+            let packed = super::super::i64_pair::pack_bigint(signed, pair.0, pair.1);
+            return self.bind_scalar_result(res, stmts, packed, false);
+        }
         self.bind_i64_pair_result(res, stmts, pair)
+    }
+
+    fn emit_interleaved_elem_read_pair(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        arr: Expr,
+        index: super::super::i64_pair::PairArrayElemIndex,
+    ) -> Res<(Expr, Expr)> {
+        let arr = super::super::i64_pair::materialize(self, stmts, arr);
+        Ok(match index {
+            super::super::i64_pair::PairArrayElemIndex::Const(k) => (
+                jsast::i32_wrap(jsast::index(arr.clone(), jsast::num((2 * k) as f64))),
+                jsast::i32_wrap(jsast::index(arr, jsast::num((2 * k + 1) as f64))),
+            ),
+            super::super::i64_pair::PairArrayElemIndex::InlineDynamic(_)
+            | super::super::i64_pair::PairArrayElemIndex::CapturedDynamic(_) => {
+                let idx = self.pair_array_elem_index_expr(index)?;
+                let off_expr = jsast::binary(jsast::BinOp::Shl, idx, jsast::num(1.0));
+                let (bind_off, off) = self.temp(off_expr);
+                stmts.push(bind_off);
+                let lo = jsast::i32_wrap(jsast::index(arr.clone(), off.clone()));
+                let hi = jsast::i32_wrap(jsast::index(
+                    arr,
+                    jsast::binary(jsast::BinOp::BitOr, off, jsast::num(1.0)),
+                ));
+                (lo, hi)
+            }
+        })
     }
 
     fn emit_pair_array_elem_write(
@@ -365,8 +666,14 @@ impl<'a> JsCx<'a> {
             .pair_arrays()
             .resolve(elem_ptr.root)
             .ok_or_else(|| decline(OpClass::Place, "missing pair-array root metadata"))?;
-        let (lo, hi) = self.pair_of(val)?;
         let mut stmts = Vec::new();
+        let (lo, hi) = if self.is_bigint_native(val) {
+            let expr = self.expr_of(val)?;
+            let mat = super::super::i64_pair::materialize(self, &mut stmts, expr);
+            super::super::i64_pair::unpack_bigint_exprs(mat)
+        } else {
+            self.pair_of(val)?
+        };
         match &info {
             super::super::i64_pair::ResolvedPairArrayInfo::Local(local) => match &local.storage {
                 super::super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
@@ -395,6 +702,20 @@ impl<'a> JsCx<'a> {
                         lo_arr,
                         hi_arr,
                         idx,
+                        (lo, hi),
+                    );
+                }
+                super::super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => {
+                    let (const_idx, dyn_idx) = match elem_ptr.index {
+                        super::super::i64_pair::PairArrayElemIndex::Const(k) => (Some(k), None),
+                        other => (None, Some(self.pair_array_elem_index_expr(other)?)),
+                    };
+                    super::super::i64_pair::emit_assign_interleaved_pair(
+                        self,
+                        &mut stmts,
+                        jsast::id(arr),
+                        const_idx,
+                        dyn_idx,
                         (lo, hi),
                     );
                 }
@@ -441,6 +762,12 @@ impl<'a> JsCx<'a> {
                                 self, stmts, src, local.len, lo_arr, hi_arr,
                             );
                         }
+                        super::super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => {
+                            stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(arr),
+                                jsast::method_call(src, "slice", Vec::new()),
+                            ));
+                        }
                     }
                 } else {
                     match &local.storage {
@@ -455,6 +782,11 @@ impl<'a> JsCx<'a> {
                         } => {
                             super::super::i64_pair::emit_unpack_bigint_array_to_typed_arrays(
                                 self, stmts, src, local.len, lo_arr, hi_arr,
+                            );
+                        }
+                        super::super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => {
+                            super::super::i64_pair::emit_unpack_bigint_array_to_interleaved(
+                                self, stmts, src, local.len, arr,
                             );
                         }
                     }
@@ -545,6 +877,50 @@ impl<'a> JsCx<'a> {
                         stmts.push(jsast::assign_stmt(
                             jsast::AssignTarget::ident(hi_arr),
                             jsast::id(dst_hi),
+                        ));
+                    }
+                }
+                super::super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => {
+                    let self_ref = elem_pairs.iter().any(|(lo, hi)| {
+                        super::super::ast_util::expr_mentions_ident(lo, arr)
+                            || super::super::ast_util::expr_mentions_ident(hi, arr)
+                    });
+                    let dst_arr = if self_ref {
+                        self.alloc_temp()
+                    } else {
+                        arr.clone()
+                    };
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(&dst_arr),
+                        jsast::new(
+                            jsast::id("Int32Array"),
+                            vec![jsast::num((local.len * 2) as f64)],
+                        ),
+                    ));
+                    for (k, (lo, hi)) in elem_pairs.into_iter().enumerate() {
+                        if super::super::i64_pair::const_i32(&lo) != Some(0) {
+                            stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::index(
+                                    jsast::id(&dst_arr),
+                                    jsast::num((2 * k) as f64),
+                                ),
+                                lo,
+                            ));
+                        }
+                        if super::super::i64_pair::const_i32(&hi) != Some(0) {
+                            stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::index(
+                                    jsast::id(&dst_arr),
+                                    jsast::num((2 * k + 1) as f64),
+                                ),
+                                hi,
+                            ));
+                        }
+                    }
+                    if self_ref {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(arr),
+                            jsast::id(dst_arr),
                         ));
                     }
                 }
@@ -640,7 +1016,10 @@ impl<'a> JsCx<'a> {
                             self, &mut stmts, assigns,
                         );
                     }
-                    (Storage::ScalarSlots { slots: s_slots }, Storage::TypedArrays { .. }) => {
+                    (
+                        Storage::ScalarSlots { slots: s_slots },
+                        Storage::TypedArrays { .. } | Storage::InterleavedTypedArray { .. },
+                    ) => {
                         let mut elem_pairs = Vec::with_capacity(d_local.len);
                         for k in 0..d_local.len {
                             let pair = match s_slots.get(&k) {
@@ -650,6 +1029,68 @@ impl<'a> JsCx<'a> {
                             elem_pairs.push(pair);
                         }
                         self.emit_pair_array_elems(&mut stmts, dst, elem_pairs)?;
+                    }
+                    (
+                        Storage::TypedArrays {
+                            lo_arr: s_lo,
+                            hi_arr: s_hi,
+                        },
+                        Storage::InterleavedTypedArray { arr: d_arr },
+                    ) => {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(d_arr),
+                            jsast::new(
+                                jsast::id("Int32Array"),
+                                vec![jsast::num((d_local.len * 2) as f64)],
+                            ),
+                        ));
+                        super::super::i64_pair::emit_pack_typed_arrays_to_interleaved(
+                            self,
+                            &mut stmts,
+                            jsast::id(d_arr),
+                            d_local.len,
+                            s_lo,
+                            s_hi,
+                        );
+                    }
+                    (
+                        Storage::InterleavedTypedArray { arr: s_arr },
+                        Storage::InterleavedTypedArray { arr: d_arr },
+                    ) => {
+                        if s_arr == d_arr {
+                            return Ok(stmts);
+                        }
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(d_arr),
+                            jsast::method_call(jsast::id(s_arr), "slice", Vec::new()),
+                        ));
+                    }
+                    (
+                        Storage::InterleavedTypedArray { arr: s_arr },
+                        Storage::TypedArrays {
+                            lo_arr: d_lo,
+                            hi_arr: d_hi,
+                        },
+                    ) => {
+                        super::super::i64_pair::emit_unpack_interleaved_to_typed_arrays(
+                            self,
+                            &mut stmts,
+                            jsast::id(s_arr),
+                            d_local.len,
+                            d_lo,
+                            d_hi,
+                        );
+                    }
+                    (
+                        Storage::InterleavedTypedArray { arr: s_arr },
+                        Storage::ScalarSlots { slots: d_slots },
+                    ) => {
+                        super::super::i64_pair::emit_unpack_interleaved_to_slots(
+                            self,
+                            &mut stmts,
+                            jsast::id(s_arr),
+                            d_slots,
+                        );
                     }
                 }
             }
@@ -670,6 +1111,12 @@ impl<'a> JsCx<'a> {
                             lo_arr,
                             hi_arr,
                         );
+                    }
+                    Storage::InterleavedTypedArray { arr: d_arr } => {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(d_arr),
+                            jsast::method_call(src_arr, "slice", Vec::new()),
+                        ));
                     }
                 }
             }
@@ -696,6 +1143,16 @@ impl<'a> JsCx<'a> {
                         super::super::i64_pair::emit_pack_typed_arrays_to_interleaved(
                             self, &mut stmts, dst_arr, d_flat.len, s_lo, s_hi,
                         );
+                    }
+                    Storage::InterleavedTypedArray { arr: s_arr } => {
+                        let src_arr = jsast::id(s_arr);
+                        if !(dst_arr == src_arr && super::super::i64_pair::is_trivial(&dst_arr)) {
+                            stmts.push(jsast::expr_stmt(jsast::method_call(
+                                dst_arr,
+                                "set",
+                                vec![src_arr],
+                            )));
+                        }
                     }
                 }
             }
@@ -768,6 +1225,25 @@ impl<'a> JsCx<'a> {
                     super::super::i64_pair::PairArrayRoot::FlatRef(flat_key),
                 )
             }
+            OpKind::Intrinsic { name, args, .. }
+                if args.len() == 1
+                    && self.interns.str(*name) == Some("read_via_copy")
+                    && self.pair_arrays().whole_ptrs.contains_key(&args[0]) =>
+            {
+                let src_root = self.pair_arrays().whole_ptrs[&args[0]];
+                self.emit_pair_array_transfer(info, src_root)
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if args.len() == 1
+                    && self.interns.str(*name) == Some("read_via_copy")
+                    && self.pair_arrays().flat_whole_ptrs.contains_key(&args[0]) =>
+            {
+                let flat_key = self.pair_arrays().flat_whole_ptrs[&args[0]];
+                self.emit_pair_array_transfer(
+                    info,
+                    super::super::i64_pair::PairArrayRoot::FlatRef(flat_key),
+                )
+            }
             OpKind::Cast {
                 kind: CastKind::Transmute,
                 v,
@@ -825,82 +1301,7 @@ impl<'a> JsCx<'a> {
                 }
             }
             OpKind::Repeat { v, count } if *count as usize == len => {
-                let (mut el_lo, mut el_hi) = self.pair_of(*v)?;
-                match info {
-                    super::super::i64_pair::ResolvedPairArrayInfo::Local(local) => {
-                        match &local.storage {
-                            super::super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
-                                if slots.len() > 1 {
-                                    el_lo = super::super::i64_pair::materialize(
-                                        self, &mut stmts, el_lo,
-                                    );
-                                    el_hi = super::super::i64_pair::materialize(
-                                        self, &mut stmts, el_hi,
-                                    );
-                                }
-                                let mut assigns = Vec::with_capacity(slots.len() * 2);
-                                for (lo_name, hi_name) in slots.values() {
-                                    assigns.push((lo_name.clone(), el_lo.clone()));
-                                    assigns.push((hi_name.clone(), el_hi.clone()));
-                                }
-                                super::super::i64_pair::emit_parallel_scalar_assigns(
-                                    self, &mut stmts, assigns,
-                                );
-                            }
-                            super::super::i64_pair::PairArrayStorage::TypedArrays {
-                                lo_arr,
-                                hi_arr,
-                            } => {
-                                if super::super::ast_util::expr_mentions_ident(&el_lo, lo_arr)
-                                    || super::super::ast_util::expr_mentions_ident(&el_lo, hi_arr)
-                                {
-                                    let (bind, tmp) = self.temp(el_lo);
-                                    stmts.push(bind);
-                                    el_lo = tmp;
-                                }
-                                if super::super::ast_util::expr_mentions_ident(&el_hi, lo_arr)
-                                    || super::super::ast_util::expr_mentions_ident(&el_hi, hi_arr)
-                                {
-                                    let (bind, tmp) = self.temp(el_hi);
-                                    stmts.push(bind);
-                                    el_hi = tmp;
-                                }
-                                let alloc = || {
-                                    jsast::new(
-                                        jsast::id("Int32Array"),
-                                        vec![jsast::num(local.len as f64)],
-                                    )
-                                };
-                                stmts.push(jsast::assign_stmt(
-                                    jsast::AssignTarget::ident(lo_arr),
-                                    alloc(),
-                                ));
-                                stmts.push(jsast::assign_stmt(
-                                    jsast::AssignTarget::ident(hi_arr),
-                                    alloc(),
-                                ));
-                                if super::super::i64_pair::const_i32(&el_lo) != Some(0) {
-                                    stmts.push(jsast::expr_stmt(jsast::call(
-                                        jsast::member(jsast::id(lo_arr), "fill"),
-                                        vec![el_lo],
-                                    )));
-                                }
-                                if super::super::i64_pair::const_i32(&el_hi) != Some(0) {
-                                    stmts.push(jsast::expr_stmt(jsast::call(
-                                        jsast::member(jsast::id(hi_arr), "fill"),
-                                        vec![el_hi],
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                    super::super::i64_pair::ResolvedPairArrayInfo::InterleavedInt32(flat) => {
-                        let dst_arr = self.flat_ref_arr_expr(flat.backing)?;
-                        super::super::i64_pair::emit_pack_repeat_to_interleaved(
-                            self, &mut stmts, dst_arr, flat.len, el_lo, el_hi,
-                        );
-                    }
-                }
+                self.emit_pair_array_repeat(&mut stmts, info, *v)?;
                 Ok(stmts)
             }
             OpKind::Aggregate { fields, .. } if fields.len() == len => {
@@ -944,6 +1345,109 @@ impl<'a> JsCx<'a> {
                 Ok(stmts)
             }
         }
+    }
+
+    fn emit_pair_array_repeat(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        info: &super::super::i64_pair::ResolvedPairArrayInfo,
+        v: ValueId,
+    ) -> Res<()> {
+        let (mut el_lo, mut el_hi) = self.pair_of(v)?;
+        match info {
+            super::super::i64_pair::ResolvedPairArrayInfo::Local(local) => match &local.storage {
+                super::super::i64_pair::PairArrayStorage::ScalarSlots { slots } => {
+                    if slots.len() > 1 {
+                        el_lo = super::super::i64_pair::materialize(self, stmts, el_lo);
+                        el_hi = super::super::i64_pair::materialize(self, stmts, el_hi);
+                    }
+                    let mut assigns = Vec::with_capacity(slots.len() * 2);
+                    for (lo_name, hi_name) in slots.values() {
+                        assigns.push((lo_name.clone(), el_lo.clone()));
+                        assigns.push((hi_name.clone(), el_hi.clone()));
+                    }
+                    super::super::i64_pair::emit_parallel_scalar_assigns(self, stmts, assigns);
+                }
+                super::super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                    if super::super::ast_util::expr_mentions_ident(&el_lo, lo_arr)
+                        || super::super::ast_util::expr_mentions_ident(&el_lo, hi_arr)
+                    {
+                        let (bind, tmp) = self.temp(el_lo);
+                        stmts.push(bind);
+                        el_lo = tmp;
+                    }
+                    if super::super::ast_util::expr_mentions_ident(&el_hi, lo_arr)
+                        || super::super::ast_util::expr_mentions_ident(&el_hi, hi_arr)
+                    {
+                        let (bind, tmp) = self.temp(el_hi);
+                        stmts.push(bind);
+                        el_hi = tmp;
+                    }
+                    let alloc =
+                        || jsast::new(jsast::id("Int32Array"), vec![jsast::num(local.len as f64)]);
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(lo_arr),
+                        alloc(),
+                    ));
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(hi_arr),
+                        alloc(),
+                    ));
+                    if super::super::i64_pair::const_i32(&el_lo) != Some(0) {
+                        stmts.push(jsast::expr_stmt(jsast::call(
+                            jsast::member(jsast::id(lo_arr), "fill"),
+                            vec![el_lo],
+                        )));
+                    }
+                    if super::super::i64_pair::const_i32(&el_hi) != Some(0) {
+                        stmts.push(jsast::expr_stmt(jsast::call(
+                            jsast::member(jsast::id(hi_arr), "fill"),
+                            vec![el_hi],
+                        )));
+                    }
+                }
+                super::super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => {
+                    if super::super::ast_util::expr_mentions_ident(&el_lo, arr) {
+                        let (bind, tmp) = self.temp(el_lo);
+                        stmts.push(bind);
+                        el_lo = tmp;
+                    }
+                    if super::super::ast_util::expr_mentions_ident(&el_hi, arr) {
+                        let (bind, tmp) = self.temp(el_hi);
+                        stmts.push(bind);
+                        el_hi = tmp;
+                    }
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(arr),
+                        jsast::new(
+                            jsast::id("Int32Array"),
+                            vec![jsast::num((local.len * 2) as f64)],
+                        ),
+                    ));
+                    let both_zero = super::super::i64_pair::const_i32(&el_lo) == Some(0)
+                        && super::super::i64_pair::const_i32(&el_hi) == Some(0)
+                        && jsast::is_droppable(&el_lo)
+                        && jsast::is_droppable(&el_hi);
+                    if !both_zero {
+                        super::super::i64_pair::emit_pack_repeat_to_interleaved(
+                            self,
+                            stmts,
+                            jsast::id(arr),
+                            local.len,
+                            el_lo,
+                            el_hi,
+                        );
+                    }
+                }
+            },
+            super::super::i64_pair::ResolvedPairArrayInfo::InterleavedInt32(flat) => {
+                let dst_arr = self.flat_ref_arr_expr(flat.backing)?;
+                super::super::i64_pair::emit_pack_repeat_to_interleaved(
+                    self, stmts, dst_arr, flat.len, el_lo, el_hi,
+                );
+            }
+        }
+        Ok(())
     }
 
     fn emit_pair_array_init_const(
@@ -1624,4 +2128,21 @@ fn snapshot_scratch(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Exp
     } else {
         expr
     }
+}
+
+fn expr_reads_heap(expr: &Expr) -> bool {
+    struct Visitor;
+    impl jsast::TryVisit for Visitor {
+        type Break = ();
+        fn visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
+            if matches!(
+                e,
+                Expr::Index(..) | Expr::Member(..) | Expr::Call(..) | Expr::New(..)
+            ) {
+                return std::ops::ControlFlow::Break(());
+            }
+            jsast::try_walk_expr(self, e)
+        }
+    }
+    jsast::TryVisit::visit_expr(&mut Visitor, expr).is_break()
 }

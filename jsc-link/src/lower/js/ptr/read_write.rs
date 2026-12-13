@@ -102,6 +102,41 @@ impl<'a> JsCx<'a> {
         Some(sequenced_vec(seq, jsast::cond(guard, fast, slow)))
     }
 
+    /// Emits a guarded TypedArray window slice fast path (`p.$b.slice(p.$o, p.$o + N)`) for
+    /// runtime-polymorphic `PodFlat` pointer derefs, materializing non-identifier `pointer` once
+    /// and falling back to a fresh detached `new <TypedArray>(__rt.read_array(p, N))`.
+    pub(in super::super) fn emit_pod_flat_window_read(
+        &mut self,
+        pointer: Expr,
+        length: u64,
+        pf_elem: crate::plan::pod_flat::PodFlatElem,
+    ) -> Expr {
+        let mut seq = Vec::new();
+        let p = if matches!(pointer, Expr::Ident(_)) {
+            pointer
+        } else {
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(
+                jsast::AssignTarget::ident(name.clone()),
+                pointer,
+            ));
+            jsast::id(name)
+        };
+        let buf = ptr::slot_buf(p.clone());
+        let off = ptr::slot_off(p.clone());
+        let end = add_const_offset(&off, length);
+        let guard = pod_flat_window_ta_guard(&p, &buf, &off, &end, pf_elem.ta_ctor(), None);
+        let fast = jsast::method_call(buf, "slice", vec![off, end]);
+        let raw_read = RawPtrExpr::from_expr(p)
+            .into_window_unchecked()
+            .read_array(length);
+        // `new <TypedArray>(__rt.read_array(p, N))` guarantees both exact signedness and a fresh
+        // detached copy even when `p` is a plain slot (`p.$w === undefined`, where `read_array`
+        // returns the aliased backing array).
+        let slow = jsast::new(jsast::id(pf_elem.ta_ctor()), vec![raw_read]);
+        sequenced_vec(seq, jsast::cond(guard, fast, slow))
+    }
+
     fn deref_read_raw(&mut self, pointee: TypeId, pointer: RawPtrExpr) -> Expr {
         let table = self.table;
         if table.is_zst(pointee) {
@@ -118,11 +153,15 @@ impl<'a> JsCx<'a> {
                 {
                     return inlined;
                 }
-                let read = pointer.into_window_unchecked().read_array(length);
-                return match pod_flat {
-                    Some(elem) => self.coerce_pod_flat_typed_array(read, elem),
-                    None => read,
-                };
+                if let Some(elem) = pod_flat {
+                    if self.opts.is_optimized() && !self.byte_views.raw_byte_derefs() && length > 0
+                    {
+                        return self.emit_pod_flat_window_read(pointer.into_expr(), length, elem);
+                    }
+                    let read = pointer.into_window_unchecked().read_array(length);
+                    return self.coerce_pod_flat_typed_array(read, elem);
+                }
+                return pointer.into_window_unchecked().read_array(length);
             }
         }
         if is_slot_pointee(table, pointee) {
@@ -366,7 +405,7 @@ impl<'a> JsCx<'a> {
                 "mutating a `&mut str` is not supported by rustc_codegen_js".to_owned(),
             ))]);
         }
-        if self.opts.is_optimized() {
+        if self.opts.is_optimized() || self.flat_i64_array_info(pointee).is_some() {
             match self.try_inline_overwrite(pointee, target, value) {
                 Ok(stmts) => Ok(stmts),
                 Err((target, value)) => Ok(vec![jsast::expr_stmt(shim_call(
@@ -448,7 +487,7 @@ impl<'a> JsCx<'a> {
                 shim_call(put_helper, vec![*base, jsast::string(name), value])
             }
             target => {
-                if self.opts.is_optimized() {
+                if self.opts.is_optimized() || self.flat_i64_array_info(pointee).is_some() {
                     match self.try_inline_overwrite(pointee, target, value) {
                         Ok(stmts) => return Ok(stmts),
                         Err((target, value)) => {
@@ -589,6 +628,13 @@ impl<'a> JsCx<'a> {
         let Some(desc) = table.get(peeled) else {
             return Err((target, value));
         };
+        if self.flat_i64_array_info(peeled).is_some() {
+            return Ok(vec![jsast::expr_stmt(jsast::method_call(
+                target,
+                "set",
+                vec![value],
+            ))]);
+        }
         if let Some((element, length)) = self.flat_array_shape(peeled) {
             let max_len = if self.pod_flat_layout(peeled).is_some() {
                 65_536
@@ -976,7 +1022,7 @@ impl<'a> JsCx<'a> {
         sequenced_vec(seq, jsast::cond(is_ta, sliced, wrapped))
     }
 
-    fn emit_pod_flat_deref_write(
+    pub(in super::super) fn emit_pod_flat_deref_write(
         &mut self,
         pointer: Expr,
         value: Expr,

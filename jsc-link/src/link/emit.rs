@@ -679,41 +679,64 @@ fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_expo
 /// imports or `marshal_to_js` / async export bridges). Falls back conservatively to
 /// [`BoxSymMode::NonEnumerable`] whenever any uncertainty exists.
 pub(super) fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'_>) -> BoxSymMode {
-    if !opts.is_optimized() || total_units != 1 || !unit.exports.is_empty() {
+    select_box_sym_mode_with_prescan(opts, total_units, unit, None)
+}
+
+/// ThinLTO-aware counterpart to [`select_box_sym_mode`].
+///
+/// When `pre_scanned_body_non_enum` is `Some(true)`, fails closed to [`BoxSymMode::NonEnumerable`].
+/// When `Some(false)`, skips per-item JIR body scanning (already aggregated across cache-hit and
+/// cache-miss partitions) while still checking non-shim `Import` items and verifying every
+/// exported, root, or `test_main` entry point's boundary signature via
+/// [`is_box_sym_safe_boundary_ty`] (failing closed if any entry lacks `fn_signature` or `interns`).
+pub(super) fn select_box_sym_mode_with_prescan(
+    opts: &Opts,
+    total_units: usize,
+    unit: &Unit<'_>,
+    pre_scanned_body_non_enum: Option<bool>,
+) -> BoxSymMode {
+    if !opts.is_optimized()
+        || total_units != 1
+        || !unit.exports.is_empty()
+        || pre_scanned_body_non_enum == Some(true)
+    {
         return BoxSymMode::NonEnumerable;
     }
+    let skip_body_scan = pre_scanned_body_non_enum == Some(false);
     let mut by_name: Option<BTreeMap<&str, &LinkItem>> = None;
     let mut saw_verified_entry = false;
     for &item in &unit.items {
         if item.kind == ItemKind::Import && item.name.as_str() != SHIM_NAMESPACE {
             return BoxSymMode::NonEnumerable;
         }
-        if let Some(body_ref) = item.jir.body_ref() {
-            if matches!(
-                body_ref.semantic(),
-                Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
-            ) {
-                return BoxSymMode::NonEnumerable;
-            }
-            let has_host_block_or_extern = match body_ref {
-                crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
-                crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
-                    fn_body.blocks.iter().any(|block| {
-                        matches!(
-                            &block.terminator,
-                            Terminator::Call(call)
-                                if matches!(
-                                    call.semantic,
-                                    CallSemantic::Host(
-                                        HostPayload::Block(_) | HostPayload::Extern(_)
+        if !skip_body_scan {
+            if let Some(body_ref) = item.jir.body_ref() {
+                if matches!(
+                    body_ref.semantic(),
+                    Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
+                ) {
+                    return BoxSymMode::NonEnumerable;
+                }
+                let has_host_block_or_extern = match body_ref {
+                    crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
+                    crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
+                        fn_body.blocks.iter().any(|block| {
+                            matches!(
+                                &block.terminator,
+                                Terminator::Call(call)
+                                    if matches!(
+                                        call.semantic,
+                                        CallSemantic::Host(
+                                            HostPayload::Block(_) | HostPayload::Extern(_)
+                                        )
                                     )
-                                )
-                        )
-                    })
-                }),
-            };
-            if has_host_block_or_extern {
-                return BoxSymMode::NonEnumerable;
+                            )
+                        })
+                    }),
+                };
+                if has_host_block_or_extern {
+                    return BoxSymMode::NonEnumerable;
+                }
             }
         }
         let is_entry = item.linkage.is_exported()
@@ -3503,6 +3526,200 @@ assert.strictEqual(bare('ok'), 'ok');
         };
         assert_eq!(
             select_box_sym_mode(&opt_inline, 1, &plain_unit),
+            BoxSymMode::NonEnumerable
+        );
+    }
+
+    #[test]
+    fn select_box_sym_mode_with_prescan_respects_prescan_and_boundary_safety() {
+        use rcgjs_object::jir::interns::Interns;
+        use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, FnBody, ItemId, Signature};
+        use rcgjs_object::jir::types::{
+            AdtKind, AdtMeta, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+        };
+        use std::sync::Arc;
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let struct_ty = TypeId(2);
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                peeled: u32_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        let agg_name = interns.strings.intern("Agg".to_owned());
+        interns.types.insert(TypeDescriptor {
+            id: struct_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: agg_name,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                peeled: struct_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        let interns = Arc::new(interns);
+        let mk_jir_export = |name: &str, args: Vec<TypeId>, result: TypeId, semantic| {
+            let mut item = make_exported_fn(
+                name.to_owned(),
+                format!("function {name}(x){{return __rt.box({{a:x}}).$b[0].a;}}\n"),
+            );
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 1,
+                },
+                signature: Signature {
+                    arguments: args,
+                    result,
+                    abi: AbiSignature::default(),
+                },
+                locals: Default::default(),
+                blocks: Default::default(),
+                semantic,
+            });
+            item.jir = crate::item::LinkJir::from_decoded(
+                crate::jir::ItemSummary::synthetic_available(JsName::new(name.to_owned()), None),
+                body,
+                crate::jir::OriginTable::empty(agg_name),
+                Arc::clone(&interns),
+            );
+            item
+        };
+
+        let opt_inline = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            module: EsmConfig::default(),
+            runtime: RuntimeDelivery::Inline,
+            ..Opts::default()
+        };
+        let unopt_inline = Opts {
+            optimizer: OptimizerConfig::default(),
+            module: EsmConfig::default(),
+            runtime: RuntimeDelivery::Inline,
+            ..Opts::default()
+        };
+
+        let scalar_fn = mk_jir_export("bench_run", vec![u32_ty], u32_ty, BodySemantic::Ordinary);
+        let agg_fn = mk_jir_export("make_agg", vec![u32_ty], struct_ty, BodySemantic::JsExport);
+        let plain_fn = make_exported_fn(
+            "no_jir".to_owned(),
+            "function no_jir(){return 1;}\n".to_owned(),
+        );
+        let user_import = LinkItem {
+            name: JsName::new("user_import".to_owned()),
+            kind: ItemKind::Import,
+            js: "import * as user_import from \"./host.js\";\n".to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "user_import".to_owned(),
+            crate_name: "app".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::Synthesized,
+        };
+
+        let scalar_unit = Unit {
+            label: "scalar-prescan".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&scalar_fn],
+            exports: BTreeSet::new(),
+            test_main: None,
+        };
+        assert_eq!(
+            select_box_sym_mode_with_prescan(&opt_inline, 1, &scalar_unit, Some(false)),
+            BoxSymMode::FastDirect
+        );
+        assert_eq!(
+            select_box_sym_mode_with_prescan(&opt_inline, 1, &scalar_unit, Some(true)),
+            BoxSymMode::NonEnumerable
+        );
+        assert_eq!(
+            select_box_sym_mode_with_prescan(&unopt_inline, 1, &scalar_unit, Some(false)),
+            BoxSymMode::NonEnumerable
+        );
+
+        let plain_unit = Unit {
+            label: "plain-prescan".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&plain_fn],
+            exports: BTreeSet::new(),
+            test_main: None,
+        };
+        assert_eq!(
+            select_box_sym_mode_with_prescan(&opt_inline, 1, &plain_unit, Some(false)),
+            BoxSymMode::NonEnumerable
+        );
+
+        let agg_unit = Unit {
+            label: "agg-prescan".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&agg_fn],
+            exports: BTreeSet::new(),
+            test_main: None,
+        };
+        assert_eq!(
+            select_box_sym_mode_with_prescan(&opt_inline, 1, &agg_unit, Some(false)),
+            BoxSymMode::NonEnumerable
+        );
+
+        let import_unit = Unit {
+            label: "import-prescan".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&scalar_fn, &user_import],
+            exports: BTreeSet::new(),
+            test_main: None,
+        };
+        assert_eq!(
+            select_box_sym_mode_with_prescan(&opt_inline, 1, &import_unit, Some(false)),
             BoxSymMode::NonEnumerable
         );
     }

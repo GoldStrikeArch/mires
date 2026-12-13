@@ -26,6 +26,7 @@
 //! - `sentinel.rs`: virtual `SentinelResult` and `NicheProduct` flat-ABI lowering.
 
 mod byte_view;
+mod i128;
 mod i64;
 mod ops;
 mod places;
@@ -219,6 +220,8 @@ pub enum ScrutRepr {
         none_variant: u32,
         some_variant: u32,
     },
+    /// 128-bit integer scrutinee lowered as 4 normalized signed-`Int32` limbs `[l0..l3]`.
+    I128Limbs { ty: TypeId },
 }
 
 impl ScrutRepr {
@@ -230,7 +233,8 @@ impl ScrutRepr {
             | Self::StrictI32 { ty }
             | Self::EnumTag { ty, .. }
             | Self::SentinelNiche { ty, .. }
-            | Self::NullNicheI64 { ty, .. } => ty,
+            | Self::NullNicheI64 { ty, .. }
+            | Self::I128Limbs { ty } => ty,
         }
     }
 
@@ -286,7 +290,9 @@ pub fn emit(
         );
         if let Some(scrut) = has_tmp {
             let base = tmp_name(TmpId(id as u32));
-            if scrut.is_scalar_value() && emitter.cx.is_i64_ty(scrut.ty()) {
+            if matches!(scrut, ScrutRepr::I128Limbs { .. }) {
+                tmps.extend(super::i128_limbs::limb_names(&base));
+            } else if scrut.is_scalar_value() && emitter.cx.is_i64_ty(scrut.ty()) {
                 let (lo, hi) = super::i64_pair::pair_names(&base);
                 tmps.push(lo);
                 tmps.push(hi);
@@ -371,6 +377,25 @@ impl Emitter<'_, '_> {
             Region::LetTmp { tmp, value } => {
                 let loc = self.scrutinee_loc(&Scrut::Payload(value));
                 let scrut = self.cx.scrut_repr(&value);
+                if matches!(scrut, ScrutRepr::I128Limbs { .. }) {
+                    if let RScrut::Value { value: val_id, .. } = value {
+                        let mut setup = Vec::new();
+                        let limbs = self.cx.limbs_of_stmts(&mut setup, val_id)?;
+                        self.record_tmp(tmp, scrut);
+                        let dst = super::i128_limbs::limb_names(&tmp_name(tmp));
+                        if let Some(loc) = loc {
+                            out.push(Stmt::Loc(loc));
+                        }
+                        out.extend(setup);
+                        super::i128_limbs::emit_assign_limbs(
+                            self.cx,
+                            out,
+                            [&dst[0], &dst[1], &dst[2], &dst[3]],
+                            limbs,
+                        );
+                        return Ok(());
+                    }
+                }
                 if scrut.is_scalar_value() && self.cx.is_i64_ty(scrut.ty()) {
                     if let RScrut::Value { value: val_id, .. } = value {
                         if self.cx.is_i64_pair_value(val_id) {
@@ -498,7 +523,7 @@ impl<'a> JsCx<'a> {
     /// Appends the statements of one block payload directly into `out`, avoiding per-op and
     /// per-block temporary `Vec<Stmt>` heap allocations.
     pub(super) fn payload_into(&mut self, payload: &BlockPayload, out: &mut Vec<Stmt>) -> Res<()> {
-        self.state.mul_u16_halves.clear();
+        self.state.mul128_u16_halves.clear();
         let start_len = out.len();
         let emit_locs = self.emit_locs;
         let mut last: Option<Loc> = None;
@@ -691,6 +716,33 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
+        if self.has_i128_limbs {
+            let dst_is_i128 =
+                matches!(copy.dst, CopyOperand::Value(v) if self.is_i128_limbs_value(v));
+            let temp_from_i128 = matches!(copy.dst, CopyOperand::Temp(_))
+                && matches!(copy.src, CopyOperand::Value(v) if self.is_i128_limbs_value(v));
+            if dst_is_i128 || temp_from_i128 {
+                let dst_base = self.copy_operand_name(copy.dst)?;
+                let dst = super::i128_limbs::limb_names(&dst_base);
+                let mut limb_stmts = Vec::new();
+                let src_limbs = match copy.src {
+                    CopyOperand::Value(v) => self.limbs_of_stmts(&mut limb_stmts, v)?,
+                    CopyOperand::Temp(_) => {
+                        let src_base = self.copy_operand_name(copy.src)?;
+                        let [s0, s1, s2, s3] = super::i128_limbs::limb_names(&src_base);
+                        [jsast::id(s0), jsast::id(s1), jsast::id(s2), jsast::id(s3)]
+                    }
+                };
+                super::i128_limbs::emit_assign_limbs(
+                    self,
+                    &mut limb_stmts,
+                    [&dst[0], &dst[1], &dst[2], &dst[3]],
+                    src_limbs,
+                );
+                out.extend(limb_stmts);
+                return Ok(());
+            }
+        }
         if !self.env.i64_analysis.null_niche_i64.values.is_empty() {
             let is_null_niche_copy = match (copy.dst, copy.src) {
                 (CopyOperand::Value(d), _) => self.is_null_niche_i64_value(d),
@@ -724,128 +776,36 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
-        self.ensure_virtual_carriers();
-        if self.state.has_special_values() {
-            let anchor = match (copy.dst, copy.src) {
-                (CopyOperand::Value(v), _) | (CopyOperand::Temp(_), CopyOperand::Value(v)) => {
-                    Some(v)
-                }
-                (CopyOperand::Temp(_), CopyOperand::Temp(_)) => None,
-            };
-            if let Some(anchor) = anchor {
-                match self.state.special_value(anchor) {
-                    Some(super::SpecialValueRepr::VirtualSentinel(vs)) => {
-                        let vs = vs.clone();
-                        match (copy.dst, copy.src) {
-                            (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
-                                let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep
-                                else {
-                                    return Err(decline(
-                                        OpClass::Terminator,
-                                        "virtual sentinel edge copy target has no slot",
-                                    ));
-                                };
-                                out.extend(self.emit_assign_virtual_sentinel(
-                                    &val_var,
-                                    err_var.as_deref(),
-                                    src_v,
-                                )?);
-                                return Ok(());
-                            }
-                            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
-                                let dst_val = self.copy_operand_name(copy.dst)?;
-                                let dst_err = vs
-                                    .shape
-                                    .err_field
-                                    .map(|_| self.copy_temp_lane_var(tmp_idx, 1));
-                                out.extend(self.emit_assign_virtual_sentinel(
-                                    &dst_val,
-                                    dst_err.as_deref(),
-                                    src_v,
-                                )?);
-                                return Ok(());
-                            }
-                            (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
-                                let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep
-                                else {
-                                    return Err(decline(
-                                        OpClass::Terminator,
-                                        "virtual sentinel edge copy target has no slot",
-                                    ));
-                                };
-                                let src_val = jsast::id(self.copy_operand_name(copy.src)?);
-                                out.push(jsast::assign_stmt(
-                                    jsast::AssignTarget::ident(val_var),
-                                    src_val,
-                                ));
-                                if let Some(de) = err_var {
-                                    let src_err = jsast::id(self.copy_temp_lane_var(tmp_idx, 1));
-                                    out.push(jsast::assign_stmt(
-                                        jsast::AssignTarget::ident(de),
-                                        src_err,
-                                    ));
-                                }
-                                return Ok(());
-                            }
-                            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
-                        }
+        if self.has_i128_limbs {
+            let dst_is_i128 =
+                matches!(copy.dst, CopyOperand::Value(v) if self.is_i128_limbs_value(v));
+            let temp_from_i128 = matches!(copy.dst, CopyOperand::Temp(_))
+                && matches!(copy.src, CopyOperand::Value(v) if self.is_i128_limbs_value(v));
+            if dst_is_i128 || temp_from_i128 {
+                let dst_base = self.copy_operand_name(copy.dst)?;
+                let dst = super::i128_limbs::limb_names(&dst_base);
+                let mut limb_stmts = Vec::new();
+                let src_limbs = match copy.src {
+                    CopyOperand::Value(v) => self.limbs_of_stmts(&mut limb_stmts, v)?,
+                    CopyOperand::Temp(_) => {
+                        let src_base = self.copy_operand_name(copy.src)?;
+                        let [s0, s1, s2, s3] = super::i128_limbs::limb_names(&src_base);
+                        [jsast::id(s0), jsast::id(s1), jsast::id(s2), jsast::id(s3)]
                     }
-                    Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
-                        let vnp = vnp.clone();
-                        match (copy.dst, copy.src) {
-                            (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
-                                let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep
-                                else {
-                                    return Err(decline(
-                                        OpClass::Terminator,
-                                        "virtual niche product edge copy target has no slot",
-                                    ));
-                                };
-                                out.extend(
-                                    self.emit_assign_virtual_niche_product(&lane_vars, src_v)?,
-                                );
-                                return Ok(());
-                            }
-                            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
-                                let lane_count = vnp.shape.fields() as usize;
-                                let mut dst_lanes = Vec::with_capacity(lane_count);
-                                dst_lanes.push(self.copy_operand_name(copy.dst)?);
-                                for lane_idx in 1..lane_count {
-                                    dst_lanes.push(self.copy_temp_lane_var(tmp_idx, lane_idx));
-                                }
-                                out.extend(
-                                    self.emit_assign_virtual_niche_product(&dst_lanes, src_v)?,
-                                );
-                                return Ok(());
-                            }
-                            (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
-                                let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep
-                                else {
-                                    return Err(decline(
-                                        OpClass::Terminator,
-                                        "virtual niche product edge copy target has no slot",
-                                    ));
-                                };
-                                let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
-                                out.push(jsast::assign_stmt(
-                                    jsast::AssignTarget::ident(lane_vars[0].clone()),
-                                    src_primary,
-                                ));
-                                for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
-                                    let src_var = self.copy_temp_lane_var(tmp_idx, lane_idx);
-                                    out.push(jsast::assign_stmt(
-                                        jsast::AssignTarget::ident(dst_var.clone()),
-                                        jsast::id(src_var),
-                                    ));
-                                }
-                                return Ok(());
-                            }
-                            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
-                        }
-                    }
-                    _ => {}
-                }
+                };
+                super::i128_limbs::emit_assign_limbs(
+                    self,
+                    &mut limb_stmts,
+                    [&dst[0], &dst[1], &dst[2], &dst[3]],
+                    src_limbs,
+                );
+                out.extend(limb_stmts);
+                return Ok(());
             }
+        }
+        self.ensure_virtual_carriers();
+        if self.state.has_special_values() && self.try_emit_edge_copy_special(copy, out)? {
+            return Ok(());
         }
         let dst = self.copy_operand_name(copy.dst)?;
         let src = match (copy.dst, copy.src) {
@@ -861,6 +821,119 @@ impl<'a> JsCx<'a> {
         };
         out.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst), src));
         Ok(())
+    }
+
+    fn try_emit_edge_copy_special(
+        &mut self,
+        copy: plan::EdgeCopy,
+        out: &mut Vec<Stmt>,
+    ) -> Res<bool> {
+        let anchor = match (copy.dst, copy.src) {
+            (CopyOperand::Value(v), _) | (CopyOperand::Temp(_), CopyOperand::Value(v)) => v,
+            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => return Ok(false),
+        };
+        match self.state.special_value(anchor) {
+            Some(super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                let vs = vs.clone();
+                match (copy.dst, copy.src) {
+                    (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual sentinel edge copy target has no slot",
+                            ));
+                        };
+                        out.extend(self.emit_assign_virtual_sentinel(
+                            &val_var,
+                            err_var.as_deref(),
+                            src_v,
+                        )?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
+                        let dst_val = self.copy_operand_name(copy.dst)?;
+                        let dst_err = vs
+                            .shape
+                            .err_field
+                            .map(|_| self.copy_temp_lane_var(tmp_idx, 1));
+                        out.extend(self.emit_assign_virtual_sentinel(
+                            &dst_val,
+                            dst_err.as_deref(),
+                            src_v,
+                        )?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
+                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual sentinel edge copy target has no slot",
+                            ));
+                        };
+                        let src_val = jsast::id(self.copy_operand_name(copy.src)?);
+                        out.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(val_var),
+                            src_val,
+                        ));
+                        if let Some(de) = err_var {
+                            let src_err = jsast::id(self.copy_temp_lane_var(tmp_idx, 1));
+                            out.push(jsast::assign_stmt(jsast::AssignTarget::ident(de), src_err));
+                        }
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
+                }
+            }
+            Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                let vnp = vnp.clone();
+                match (copy.dst, copy.src) {
+                    (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                        let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual niche product edge copy target has no slot",
+                            ));
+                        };
+                        out.extend(self.emit_assign_virtual_niche_product(&lane_vars, src_v)?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
+                        let lane_count = vnp.shape.fields() as usize;
+                        let mut dst_lanes = Vec::with_capacity(lane_count);
+                        dst_lanes.push(self.copy_operand_name(copy.dst)?);
+                        for lane_idx in 1..lane_count {
+                            dst_lanes.push(self.copy_temp_lane_var(tmp_idx, lane_idx));
+                        }
+                        out.extend(self.emit_assign_virtual_niche_product(&dst_lanes, src_v)?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
+                        let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual niche product edge copy target has no slot",
+                            ));
+                        };
+                        let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
+                        out.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(lane_vars[0].clone()),
+                            src_primary,
+                        ));
+                        for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
+                            let src_var = self.copy_temp_lane_var(tmp_idx, lane_idx);
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(dst_var.clone()),
+                                jsast::id(src_var),
+                            ));
+                        }
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
     }
 
     /// The name a copy operand is assigned through.

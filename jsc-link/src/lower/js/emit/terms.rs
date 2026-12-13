@@ -131,6 +131,119 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn scrutinee_i128_limbs(
+        &mut self,
+        scrut: &Scrut<RScrut>,
+    ) -> Res<Option<([Expr; 4], ScrutRepr)>> {
+        if !self.cx.has_i128_limbs {
+            return Ok(None);
+        }
+        let scrut_repr = match scrut {
+            Scrut::Payload(scrutinee) => self.cx.scrut_repr(scrutinee),
+            Scrut::Tmp(tmp) => self.tmp_repr(*tmp),
+        };
+        if !matches!(scrut_repr, ScrutRepr::I128Limbs { .. }) {
+            return Ok(None);
+        }
+        let limbs = match scrut {
+            Scrut::Payload(RScrut::Value { value, .. }) => {
+                if !self.cx.is_i128_limbs_value(*value) {
+                    return Ok(None);
+                }
+                self.cx.limbs_of(*value)?
+            }
+            Scrut::Tmp(tmp) => {
+                let [l0, l1, l2, l3] = super::super::i128_limbs::limb_names(&tmp_name(*tmp));
+                [jsast::id(l0), jsast::id(l1), jsast::id(l2), jsast::id(l3)]
+            }
+            Scrut::Payload(RScrut::Invoke(_)) => return Ok(None),
+        };
+        Ok(Some((limbs, scrut_repr)))
+    }
+
+    fn test_i128_limbs(
+        &mut self,
+        setup: &mut Vec<Stmt>,
+        limbs: [Expr; 4],
+        scrut: ScrutRepr,
+        test: Test,
+        negated: bool,
+    ) -> Expr {
+        let table = self.cx.table;
+        let ty = scrut.ty();
+        let signed = super::super::i128_limbs::i128_signedness(table, ty).unwrap_or(false);
+        let limbs = super::super::i128_limbs::materialize_limbs(self.cx, setup, limbs);
+        let lit = |encoded: u128| {
+            super::super::i128_limbs::literal_limbs(plan::decode(table, ty, encoded))
+        };
+        match test {
+            Test::IsTrue => {
+                let op = if negated { BinaryOp::Eq } else { BinaryOp::Ne };
+                super::super::i128_limbs::cmp_limbs(
+                    self.cx,
+                    setup,
+                    op,
+                    false,
+                    limbs,
+                    super::super::i128_limbs::literal_limbs(0),
+                )
+            }
+            Test::Eq(v) => {
+                let op = if negated { BinaryOp::Ne } else { BinaryOp::Eq };
+                super::super::i128_limbs::cmp_limbs(self.cx, setup, op, signed, limbs, lit(v))
+            }
+            Test::Lt(v) => {
+                let op = if negated { BinaryOp::Le } else { BinaryOp::Gt };
+                super::super::i128_limbs::cmp_limbs(self.cx, setup, op, signed, limbs, lit(v))
+            }
+            Test::Le(v) => {
+                let op = if negated { BinaryOp::Lt } else { BinaryOp::Ge };
+                super::super::i128_limbs::cmp_limbs(self.cx, setup, op, signed, limbs, lit(v))
+            }
+            Test::InRange(range) => {
+                let lo = lit(range.lo());
+                let hi = lit(range.hi_inclusive());
+                if negated {
+                    let below = super::super::i128_limbs::cmp_limbs(
+                        self.cx,
+                        setup,
+                        BinaryOp::Lt,
+                        signed,
+                        limbs.clone(),
+                        lo,
+                    );
+                    let above = super::super::i128_limbs::cmp_limbs(
+                        self.cx,
+                        setup,
+                        BinaryOp::Gt,
+                        signed,
+                        limbs,
+                        hi,
+                    );
+                    jsast::binary(BinOp::Or, below, above)
+                } else {
+                    let above = super::super::i128_limbs::cmp_limbs(
+                        self.cx,
+                        setup,
+                        BinaryOp::Ge,
+                        signed,
+                        limbs.clone(),
+                        lo,
+                    );
+                    let below = super::super::i128_limbs::cmp_limbs(
+                        self.cx,
+                        setup,
+                        BinaryOp::Le,
+                        signed,
+                        limbs,
+                        hi,
+                    );
+                    jsast::binary(BinOp::And, above, below)
+                }
+            }
+        }
+    }
+
     pub(super) fn if_into(
         &mut self,
         scrut: Scrut<RScrut>,
@@ -165,6 +278,37 @@ impl Emitter<'_, '_> {
                     }
                     if !super::super::i64_pair::is_trivial(&hi) {
                         out.push(jsast::expr_stmt(hi));
+                    }
+                }
+                (true, true) => {}
+            }
+            if out.len() > before {
+                if let Some(loc) = loc {
+                    out.insert(before, Stmt::Loc(loc));
+                }
+            }
+            return Ok(());
+        }
+        if let Some((limbs, scrut_ty)) = self.scrutinee_i128_limbs(&scrut)? {
+            let before = out.len();
+            match (then_.is_empty(), else_.is_empty()) {
+                (false, true) => {
+                    let cond = self.test_i128_limbs(out, limbs, scrut_ty, test, false);
+                    out.push(jsast::if_(cond, then_));
+                }
+                (true, false) => {
+                    let cond = self.test_i128_limbs(out, limbs, scrut_ty, test, true);
+                    out.push(jsast::if_(cond, else_));
+                }
+                (false, false) => {
+                    let cond = self.test_i128_limbs(out, limbs, scrut_ty, test, false);
+                    out.push(jsast::if_else(cond, then_, else_));
+                }
+                (true, true) if inline => {
+                    for lane in limbs {
+                        if !super::super::i64_pair::is_trivial(&lane) {
+                            out.push(jsast::expr_stmt(lane));
+                        }
                     }
                 }
                 (true, true) => {}
@@ -261,6 +405,9 @@ impl Emitter<'_, '_> {
                 }
             }
             return Ok(());
+        }
+        if let Some(scrut_limbs) = self.scrutinee_i128_limbs(&scrut)? {
+            return self.switch_i128_limbs_into(scrut_limbs, arms, default, label, loc, out);
         }
         let scrut_repr = match &scrut {
             Scrut::Payload(scrutinee) => self.cx.scrut_repr(scrutinee),
@@ -384,6 +531,70 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
+    fn switch_i128_limbs_into(
+        &mut self,
+        (limbs, scrut_ty): ([Expr; 4], ScrutRepr),
+        arms: Vec<SwitchArm<BlockPayload, RScrut>>,
+        default: Region<BlockPayload, RScrut>,
+        label: Option<Label>,
+        loc: Option<Loc>,
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
+        let before = out.len();
+        let limbs = super::super::i128_limbs::materialize_limbs(self.cx, out, limbs);
+        let mut compiled_arms = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let body = self.region(arm.body)?;
+            let mut cmp_val = |v: u128| {
+                let lit = super::super::i128_limbs::literal_limbs(self.cx.decode(scrut_ty.ty(), v));
+                super::super::i128_limbs::cmp_limbs(
+                    self.cx,
+                    out,
+                    BinaryOp::Eq,
+                    false,
+                    limbs.clone(),
+                    lit,
+                )
+            };
+            let first = cmp_val(arm.values.first);
+            let cond = arm
+                .values
+                .rest
+                .into_iter()
+                .fold(first, |acc, v| jsast::binary(BinOp::Or, acc, cmp_val(v)));
+            compiled_arms.push((cond, body));
+        }
+        let default = self.region(default)?;
+        let mut chain = default;
+        for (cond, body) in compiled_arms.into_iter().rev() {
+            chain = if chain.is_empty() {
+                vec![jsast::if_(cond, body)]
+            } else {
+                vec![jsast::if_else(cond, body, chain)]
+            };
+        }
+        let (sw_label, needs_label) = match label {
+            Some(label) => (label_name(label), true),
+            None => {
+                let id = self.next_switch_label;
+                self.next_switch_label += 1;
+                (prefixed_u32("$sw", id), false)
+            }
+        };
+        let rewrote = rewrite_unlabeled_breaks(&mut chain, &sw_label);
+        if needs_label || rewrote {
+            out.push(jsast::labeled(sw_label, Stmt::Block(chain)));
+        } else {
+            out.extend(chain);
+        }
+        if out.len() > before {
+            if let Some(loc) = loc {
+                out.insert(before, Stmt::Loc(loc));
+            }
+        }
+        Ok(())
+    }
+
     /// A fused condition has no statement at its definition. Attribute the
     /// emitted test (or its saved temporary) to that expression's origin.
     pub(super) fn scrutinee_loc(&self, scrut: &Scrut<RScrut>) -> Option<Loc> {
@@ -484,7 +695,9 @@ impl Emitter<'_, '_> {
                 let none_expr = value::niche_none_expr(self.cx.table, repr)?;
                 Some((enum_ty, none_variant, some_variant, none_expr))
             }
-            ScrutRepr::Scalar { .. } | ScrutRepr::StrictI32 { .. } => None,
+            ScrutRepr::Scalar { .. }
+            | ScrutRepr::StrictI32 { .. }
+            | ScrutRepr::I128Limbs { .. } => None,
         }
     }
 
@@ -510,7 +723,7 @@ impl Emitter<'_, '_> {
                 }
             }
             ScrutRepr::StrictI32 { .. } => jsast::num(f64::from((raw as u32) as i32)),
-            ScrutRepr::Scalar { .. } => {
+            ScrutRepr::Scalar { .. } | ScrutRepr::I128Limbs { .. } => {
                 value::int_literal(self.cx.table, ty, raw).unwrap_or_else(|| jsast::num(raw as f64))
             }
         }
@@ -812,7 +1025,9 @@ impl<'a> JsCx<'a> {
                 ty,
                 tag_enum: None,
             } => {
-                if self.is_strict_i32_u32(value) {
+                if self.is_i128_limbs_value(value) {
+                    ScrutRepr::I128Limbs { ty }
+                } else if self.is_strict_i32_u32(value) {
                     ScrutRepr::StrictI32 { ty }
                 } else {
                     ScrutRepr::Scalar { ty }

@@ -37,6 +37,7 @@ struct LoweredParams {
     formal_param_names: HashSet<String>,
     param_names: HashSet<String>,
     unpacked_i64_params: Vec<(String, String, String)>,
+    unpacked_i128_params: Vec<(String, [String; 4])>,
 }
 
 struct LoweredBody {
@@ -227,6 +228,7 @@ fn lower_with_pass_plans_and_erased_info(
             &lowered_params.formal_param_names,
             &lowered_params.param_names,
             std::mem::take(&mut lowered_params.unpacked_i64_params),
+            std::mem::take(&mut lowered_params.unpacked_i128_params),
         )
     })?;
     apply_local_post_passes(&cx, input, &mut lowered_body);
@@ -512,6 +514,7 @@ fn setup_flat_abi_params(
     let mut params: Vec<String> = Vec::with_capacity(func.params().len());
     let mut logical_param_names = Vec::new();
     let mut unpacked_i64_params: Vec<(String, String, String)> = Vec::new();
+    let mut unpacked_i128_params: Vec<(String, [String; 4])> = Vec::new();
     for (position, param) in func.params().iter().enumerate() {
         let Some(name) = cx.name_of(*param) else {
             return Err(decline(
@@ -603,6 +606,19 @@ fn setup_flat_abi_params(
             params.push(name.to_owned());
             cx.bind_pair(*param, jsast::id(lo.clone()), jsast::id(hi.clone()));
             unpacked_i64_params.push((name.to_owned(), lo, hi));
+        } else if cx.is_i128_limbs_value(*param) {
+            let lanes = super::i128_limbs::limb_names(name);
+            params.push(name.to_owned());
+            cx.bind_limbs(
+                *param,
+                [
+                    jsast::id(lanes[0].clone()),
+                    jsast::id(lanes[1].clone()),
+                    jsast::id(lanes[2].clone()),
+                    jsast::id(lanes[3].clone()),
+                ],
+            );
+            unpacked_i128_params.push((name.to_owned(), lanes));
         } else {
             params.push(name.to_owned());
         }
@@ -640,11 +656,12 @@ fn setup_flat_abi_params(
         formal_param_names,
         param_names,
         unpacked_i64_params,
+        unpacked_i128_params,
     })
 }
 
-/// Emits the structured region tree, prepends lazy `i64` entry unpacks, and builds the prelude
-/// declaration list.
+/// Emits the structured region tree, prepends lazy `i64`/`i128` entry unpacks, and builds the
+/// prelude declaration list.
 fn lower_body_regions(
     cx: &mut JsCx<'_>,
     plan: &Plan,
@@ -652,6 +669,7 @@ fn lower_body_regions(
     formal_param_names: &HashSet<String>,
     param_names: &HashSet<String>,
     unpacked_i64_params: Vec<(String, String, String)>,
+    unpacked_i128_params: Vec<(String, [String; 4])>,
 ) -> Result<LoweredBody, Decline> {
     let (mut body, structure_temps) = emit::emit(cx, region)?;
     if let Some(last) = body.iter().rposition(|stmt| !matches!(stmt, Stmt::Loc(_))) {
@@ -659,8 +677,10 @@ fn lower_body_regions(
             body.truncate(last);
         }
     }
-    let body_mentions_initial = (!unpacked_i64_params.is_empty() || !plan.copy_temps.is_empty())
-        .then(|| mentioned_names(&body));
+    let body_mentions_initial = (!unpacked_i64_params.is_empty()
+        || !unpacked_i128_params.is_empty()
+        || !plan.copy_temps.is_empty())
+    .then(|| mentioned_names(&body));
     let mut entry_unpacks = Vec::new();
     let mut unpacked_pair_locals = Vec::new();
     if let Some(mentions) = body_mentions_initial.as_ref() {
@@ -686,6 +706,21 @@ fn lower_body_regions(
                 unpacked_pair_locals.push(hi);
             }
         }
+        for (canonical, lanes) in unpacked_i128_params {
+            if !lanes.iter().any(|l| mentions.contains(l)) {
+                continue;
+            }
+            let exprs = super::i128_limbs::unpack_bigint_exprs(jsast::id(canonical));
+            for (lane, expr) in lanes.into_iter().zip(exprs) {
+                if mentions.contains(&lane) {
+                    entry_unpacks.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(lane.clone()),
+                        expr,
+                    ));
+                    unpacked_pair_locals.push(lane);
+                }
+            }
+        }
     }
     if !entry_unpacks.is_empty() {
         entry_unpacks.append(&mut body);
@@ -707,6 +742,14 @@ fn lower_body_regions(
         if cx.is_i64_pair_value(*v) {
             let (lo, hi) = super::i64_pair::pair_names(name);
             for lane in [lo, hi] {
+                if !formal_param_names.contains(&lane) && declared.insert(lane.clone()) {
+                    declarations.push((lane, None));
+                }
+            }
+            continue;
+        }
+        if cx.is_i128_limbs_value(*v) {
+            for lane in super::i128_limbs::limb_names(name) {
                 if !formal_param_names.contains(&lane) && declared.insert(lane.clone()) {
                     declarations.push((lane, None));
                 }
@@ -780,6 +823,11 @@ fn lower_body_regions(
                     }
                 }
             }
+            super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => {
+                if declared.insert(arr.clone()) {
+                    declarations.push((arr.clone(), None));
+                }
+            }
         }
     }
     if let Some(invoke) = &plan.invoke {
@@ -795,6 +843,15 @@ fn lower_body_regions(
         }
         let (lo, hi) = super::i64_pair::pair_names(name);
         for lane in [lo, hi] {
+            if body_mentions_initial
+                .as_ref()
+                .is_some_and(|mentions| mentions.contains(&lane))
+                && declared.insert(lane.clone())
+            {
+                declarations.push((lane, None));
+            }
+        }
+        for lane in super::i128_limbs::limb_names(name) {
             if body_mentions_initial
                 .as_ref()
                 .is_some_and(|mentions| mentions.contains(&lane))

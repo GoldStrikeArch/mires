@@ -9,7 +9,9 @@ use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, BUF, OFF, PTR};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, ItemId, UnaryOp};
+use rcgjs_object::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId, UnaryOp,
+};
 use rcgjs_object::jir::types::{
     AdtKind, EnumRepr, FieldKey, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable,
 };
@@ -25,7 +27,7 @@ use super::read_write::is_typed_array_of;
 use super::use_index::{
     classify_raw_view_after_deref, collect_local_zst_adt_field_sinks, is_single_element_intrinsic,
     is_single_non_zst_wrapper_aggregate, is_thin_sized_pointee, zst_raw_pointee, OpLoc,
-    PtrUseIndex, PtrUseSite, RawViewDerefStep,
+    PtrUseIndex, PtrUseSite, PtrUseSiteWithLoc, RawViewDerefStep,
 };
 use super::{
     offset_plus, sequenced, sequenced_vec, unwrap_offset_cond, unwrap_rt_box, FatSliceExpr,
@@ -46,11 +48,39 @@ pub(crate) struct ErasedCastFacts {
     /// ADT field slots `(peeled_adt_ty, variant, ptr_field_idx)` of ZST-pointer type proven across
     /// all live JIR functions to carry single-element erased pointers paired exclusively with
     /// verified transmuted `FnDef`s.
-    pub safe_erased_adt_fields: BTreeSet<(TypeId, u32, u32)>,
+    pub safe_erased_adt_fields: BTreeSet<AdtFieldKey>,
+    /// Per-callee safe `(adt_field_key, callee_item)` pairs where `adt_field_key` passed Stage 2
+    /// whole-program pairing verification and `callee_item` independently passed Stage 3 + Stage 4
+    /// single-element verification.
+    pub(crate) safe_erased_adt_callees: BTreeSet<(AdtFieldKey, ItemId)>,
+    /// Stage-2-verified paired `fn_fidx` for every `AdtFieldKey` appearing in
+    /// `safe_erased_adt_callees`, ensuring construction sites inspect ONLY the proven paired
+    /// function-pointer field.
+    pub(crate) adt_key_fn_fidx: BTreeMap<AdtFieldKey, u32>,
+}
+
+impl ErasedCastFacts {
+    #[inline]
+    pub(crate) fn has_safe_erased_adts(&self) -> bool {
+        !self.safe_erased_adt_fields.is_empty() || !self.safe_erased_adt_callees.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_safe_adt_field_for_callee(
+        &self,
+        key: AdtFieldKey,
+        callee: Option<ItemId>,
+    ) -> bool {
+        self.safe_erased_adt_fields.contains(&key)
+            || callee.is_some_and(|id| self.safe_erased_adt_callees.contains(&(key, id)))
+    }
 }
 
 /// Identifies a single ZST-pointer field slot `(peeled_adt_ty, variant, ptr_field_idx)`.
-type AdtFieldKey = (TypeId, u32, u32);
+pub(crate) type AdtFieldKey = (TypeId, u32, u32);
+
+/// A local `OpKind::Aggregate` sink for a ZST-erased pointer: `(key, paired_concrete_callee)`.
+pub(super) type AdtFieldSink = (AdtFieldKey, Option<ItemId>);
 
 fn record_erased_cast_target_pair(
     table: &TypeTable,
@@ -647,38 +677,38 @@ fn analyze_unerased_ptr_uses(
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CandidateSpec {
-    adt_ty: TypeId,
-    variant: u32,
-    ptr_fidx: u32,
-    fn_fidx: u32,
-    zst_pointee: TypeId,
-    param_idx: usize,
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct CandidateSpec {
+    pub(super) adt_ty: TypeId,
+    pub(super) variant: u32,
+    pub(super) ptr_fidx: u32,
+    pub(super) fn_fidx: u32,
+    pub(super) zst_pointee: TypeId,
+    pub(super) param_idx: usize,
 }
 
 impl CandidateSpec {
-    fn key(self) -> AdtFieldKey {
+    pub(super) fn key(self) -> AdtFieldKey {
         (self.adt_ty, self.variant, self.ptr_fidx)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct RecordedCallee {
-    item: Option<ItemId>,
-    param_idx: usize,
-    ref_pointee: TypeId,
-    ref_pointee_is_zst: bool,
+pub(super) struct RecordedCallee {
+    pub(super) item: Option<ItemId>,
+    pub(super) param_idx: usize,
+    pub(super) ref_pointee: TypeId,
+    pub(super) ref_pointee_is_zst: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CandidateDiscovery {
+pub(super) enum CandidateDiscovery {
     Unique(CandidateSpec),
     Conflict,
 }
 
 impl CandidateDiscovery {
-    fn merge(&mut self, other: Self) {
+    pub(super) fn merge(&mut self, other: Self) {
         match (*self, other) {
             (Self::Unique(a), Self::Unique(b)) if a == b => {}
             _ => *self = Self::Conflict,
@@ -687,27 +717,28 @@ impl CandidateDiscovery {
 }
 
 #[derive(Default)]
-struct Stage1Chunk {
-    erased_cast_targets: BTreeSet<TypeId>,
-    ref_to_arith_raw_types: BTreeSet<TypeId>,
-    ref_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
-    zst_to_ref_deps: BTreeMap<TypeId, BTreeSet<TypeId>>,
-    erased_ref_deps: Vec<(TypeId, TypeId, BTreeSet<AdtFieldKey>)>,
-    candidate_zsts: BTreeSet<TypeId>,
-    disqualified_zsts: BTreeSet<TypeId>,
-    zst_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
-    ref_to_zst_deps: BTreeMap<TypeId, BTreeSet<TypeId>>,
-    adt_candidates: BTreeMap<AdtFieldKey, CandidateDiscovery>,
+pub(super) struct Stage1Chunk {
+    pub(super) erased_cast_targets: BTreeSet<TypeId>,
+    pub(super) ref_to_arith_raw_types: BTreeSet<TypeId>,
+    pub(super) ref_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) zst_to_ref_deps: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) erased_ref_deps: Vec<(TypeId, TypeId, BTreeSet<AdtFieldSink>)>,
+    pub(super) candidate_zsts: BTreeSet<TypeId>,
+    pub(super) disqualified_zsts: BTreeSet<TypeId>,
+    pub(super) zst_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) ref_to_zst_deps: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) adt_candidates: BTreeMap<AdtFieldKey, CandidateDiscovery>,
 }
 
-struct ActiveCandidates {
-    by_adt: BTreeMap<TypeId, Vec<CandidateSpec>>,
+pub(super) struct ActiveCandidates {
+    pub(super) by_adt: BTreeMap<TypeId, Vec<CandidateSpec>>,
 }
 
 #[derive(Default)]
-struct Stage2Chunk {
-    disqualified_fields: BTreeSet<AdtFieldKey>,
-    recorded_callees: BTreeMap<AdtFieldKey, BTreeSet<RecordedCallee>>,
+pub(super) struct Stage2SpecChunk {
+    pub(super) disqualified_specs: BTreeSet<CandidateSpec>,
+    pub(super) recorded_callees: BTreeMap<CandidateSpec, BTreeSet<RecordedCallee>>,
+    pub(super) disqualified_opaque_adts: BTreeSet<TypeId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -734,13 +765,62 @@ enum InstanceStep {
 struct AdtInstanceKey {
     root: Root,
     steps: Vec<InstanceStep>,
+    /// When the canonical path dereferenced a `*const T` raw pointer (rather than an immutable
+    /// `&T`), records the `OpLoc` of the deref so two field reads only match when they occur in
+    /// the same block with no intervening memory-writing or calling operations.
+    raw_deref_loc: Option<OpLoc>,
+}
+
+fn op_is_readonly_between_raw_derefs(op: &Op) -> bool {
+    matches!(
+        op.kind,
+        OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Field { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::Deref(_)
+            | OpKind::CellLoad(_)
+            | OpKind::BorrowView { mutable: false, .. }
+            | OpKind::RawView { mutable: false, .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+    )
+}
+
+fn adt_origins_match(func: &Func, a: &AdtInstanceKey, b: &AdtInstanceKey) -> bool {
+    if a.root != b.root || a.steps != b.steps {
+        return false;
+    }
+    match (a.raw_deref_loc, b.raw_deref_loc) {
+        (None, None) => true,
+        (Some(la), Some(lb)) if la.block == lb.block => {
+            let (lo, hi) = if la.op_idx <= lb.op_idx {
+                (la.op_idx as usize, lb.op_idx as usize)
+            } else {
+                (lb.op_idx as usize, la.op_idx as usize)
+            };
+            let block = &func.blocks[la.block];
+            (lo.saturating_add(1)..hi)
+                .all(|idx| block.op(idx).is_some_and(op_is_readonly_between_raw_derefs))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
-enum CalleeLocalOutcome {
+pub(super) enum CalleeLocalOutcome {
     Safe {
         zst_deps: BTreeSet<TypeId>,
-        erased_field_deps: Vec<(TypeId, BTreeSet<AdtFieldKey>)>,
+        erased_field_deps: Vec<(TypeId, BTreeSet<AdtFieldSink>)>,
     },
     NeedsRefTypeCheck,
 }
@@ -879,11 +959,11 @@ fn match_ref_to_zst_sig(
     matched
 }
 
-fn trace_transmuted_fn_input(
-    func: &Func,
+pub(super) fn trace_transmuted_fn_input_with<'a>(
+    func: &'a Func,
     table: &TypeTable,
     interns: &Interns,
-    def_ops: &IndexVec<ValueId, Option<OpLoc>>,
+    mut def_of: impl FnMut(ValueId) -> Option<&'a Op>,
     fn_val: ValueId,
     expected_zst: TypeId,
 ) -> Option<RecordedCallee> {
@@ -937,10 +1017,10 @@ fn trace_transmuted_fn_input(
             _ => {}
         }
 
-        let Some(op_loc) = def_ops.get(at).copied().flatten() else {
+        let Some(def_op) = def_of(at) else {
             break;
         };
-        match &op_loc.op(func).kind {
+        match &def_op.kind {
             OpKind::Copy(inner) | OpKind::Move(inner) => at = *inner,
             OpKind::Cast {
                 kind:
@@ -985,6 +1065,20 @@ fn trace_transmuted_fn_input(
             {
                 at = *base;
             }
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Function(inst),
+                offset: 0,
+            }) => {
+                if let Some((param_idx, ref_pointee, ref_pointee_is_zst)) = fallback_fn_ptr {
+                    return Some(RecordedCallee {
+                        item: Some(inst.item),
+                        param_idx,
+                        ref_pointee,
+                        ref_pointee_is_zst,
+                    });
+                }
+                break;
+            }
             _ => break,
         }
     }
@@ -995,6 +1089,57 @@ fn trace_transmuted_fn_input(
         ref_pointee,
         ref_pointee_is_zst,
     })
+}
+
+fn trace_transmuted_fn_input(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    def_ops: &IndexVec<ValueId, Option<OpLoc>>,
+    fn_val: ValueId,
+    expected_zst: TypeId,
+) -> Option<RecordedCallee> {
+    trace_transmuted_fn_input_with(
+        func,
+        table,
+        interns,
+        |v| def_ops.get(v).copied().flatten().map(|loc| loc.op(func)),
+        fn_val,
+        expected_zst,
+    )
+}
+
+fn resolve_unique_aggregate_fn_callee(
+    func: &Func,
+    interns: &Interns,
+    def_ops: &mut Option<IndexVec<ValueId, Option<OpLoc>>>,
+    ptr_fidx: usize,
+    fields: &[ValueId],
+    zst_pt: TypeId,
+) -> Option<ItemId> {
+    let table = &interns.types;
+    let mut matched: Option<Option<ItemId>> = None;
+    for (idx, &fn_val) in fields.iter().enumerate() {
+        if idx == ptr_fidx {
+            continue;
+        }
+        let is_fn_ptr = func
+            .ty(fn_val)
+            .and_then(|t| value::kind(table, table.peeled(t)))
+            .is_some_and(|k| matches!(k, TypeKind::FnPtr { .. }));
+        if !is_fn_ptr {
+            continue;
+        }
+        let defs = def_ops.get_or_insert_with(|| build_def_ops(func));
+        if let Some(callee) = trace_transmuted_fn_input(func, table, interns, defs, fn_val, zst_pt)
+        {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(callee.item);
+        }
+    }
+    matched.flatten()
 }
 
 fn discover_adt_candidates_in_aggregate(
@@ -1079,10 +1224,16 @@ fn discover_adt_candidates_in_aggregate(
     }
 }
 
+#[derive(Default)]
+struct Stage1FuncCaches {
+    idx: Option<PtrUseIndex>,
+    def_ops: Option<IndexVec<ValueId, Option<OpLoc>>>,
+}
+
 fn record_ref_zst_erasure(
     func: &Func,
     interns: &Interns,
-    idx: &mut Option<PtrUseIndex>,
+    caches: &mut Stage1FuncCaches,
     peeled_ref_pt: TypeId,
     zst: TypeId,
     erased_res: Option<ValueId>,
@@ -1090,10 +1241,28 @@ fn record_ref_zst_erasure(
 ) {
     let table = &interns.types;
     if let Some(res) = erased_res {
-        let index = idx.get_or_insert_with(|| PtrUseIndex::build(func, table, interns));
-        if let Some(sinks) =
-            collect_local_zst_adt_field_sinks(func, table, interns, index, res, zst)
-        {
+        let index = caches
+            .idx
+            .get_or_insert_with(|| PtrUseIndex::build(func, table, interns));
+        let mut resolve_callee = |_key: AdtFieldKey, ptr_fidx: usize, fields: &[ValueId]| {
+            resolve_unique_aggregate_fn_callee(
+                func,
+                interns,
+                &mut caches.def_ops,
+                ptr_fidx,
+                fields,
+                zst,
+            )
+        };
+        if let Some(sinks) = collect_local_zst_adt_field_sinks(
+            func,
+            table,
+            interns,
+            index,
+            res,
+            zst,
+            &mut resolve_callee,
+        ) {
             if !sinks.is_empty() {
                 out.erased_ref_deps.push((peeled_ref_pt, zst, sinks));
             }
@@ -1110,12 +1279,11 @@ fn record_ref_zst_erasure(
     clippy::too_many_lines,
     reason = "single fused per-function Stage 1 scan collecting erased targets, Pass A ref taint, Pass B ZST checks, and ADT candidates"
 )]
-fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
+pub(super) fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
     let mut out = Stage1Chunk::default();
     for &(func, interns) in chunk_funcs {
         let table = &interns.types;
-        let mut idx: Option<PtrUseIndex> = None;
-        let mut def_ops: Option<IndexVec<ValueId, Option<OpLoc>>> = None;
+        let mut caches = Stage1FuncCaches::default();
         let mut unerase_sites: Vec<(TypeId, ValueId, TypeId)> = Vec::new();
 
         for block in &func.blocks {
@@ -1184,7 +1352,7 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                             discover_adt_candidates_in_aggregate(
                                 func,
                                 interns,
-                                &mut def_ops,
+                                &mut caches.def_ops,
                                 *ty,
                                 *variant,
                                 fields,
@@ -1214,9 +1382,10 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                                 out.ref_to_arith_raw_types.insert(peeled_ref_pt);
                                             } else {
                                                 let outcome = {
-                                                    let index = idx.get_or_insert_with(|| {
-                                                        PtrUseIndex::build(func, table, interns)
-                                                    });
+                                                    let index =
+                                                        caches.idx.get_or_insert_with(|| {
+                                                            PtrUseIndex::build(func, table, interns)
+                                                        });
                                                     analyze_ref_raw_uses(
                                                         func,
                                                         table,
@@ -1232,7 +1401,7 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                                             record_ref_zst_erasure(
                                                                 func,
                                                                 interns,
-                                                                &mut idx,
+                                                                &mut caches,
                                                                 peeled_ref_pt,
                                                                 z,
                                                                 erased_res,
@@ -1321,7 +1490,7 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                     record_ref_zst_erasure(
                                         func,
                                         interns,
-                                        &mut idx,
+                                        &mut caches,
                                         peeled_from_pt,
                                         z,
                                         op.result,
@@ -1337,7 +1506,7 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                     {
                                         if let Some(res) = op.result {
                                             let outcome = {
-                                                let index = idx.get_or_insert_with(|| {
+                                                let index = caches.idx.get_or_insert_with(|| {
                                                     PtrUseIndex::build(func, table, interns)
                                                 });
                                                 analyze_ref_raw_uses(
@@ -1355,7 +1524,7 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                                         record_ref_zst_erasure(
                                                             func,
                                                             interns,
-                                                            &mut idx,
+                                                            &mut caches,
                                                             peeled_from_pt,
                                                             z,
                                                             erased_res,
@@ -1448,7 +1617,7 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                                 record_ref_zst_erasure(
                                                     func,
                                                     interns,
-                                                    &mut idx,
+                                                    &mut caches,
                                                     peeled_from_pt,
                                                     z,
                                                     Some(res),
@@ -1464,9 +1633,12 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                                     && table.peeled(*to_pt) == peeled_from_pt
                                                 {
                                                     let outcome = {
-                                                        let index = idx.get_or_insert_with(|| {
-                                                            PtrUseIndex::build(func, table, interns)
-                                                        });
+                                                        let index =
+                                                            caches.idx.get_or_insert_with(|| {
+                                                                PtrUseIndex::build(
+                                                                    func, table, interns,
+                                                                )
+                                                            });
                                                         analyze_ref_raw_uses(
                                                             func,
                                                             table,
@@ -1484,7 +1656,7 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
                                                                 record_ref_zst_erasure(
                                                                     func,
                                                                     interns,
-                                                                    &mut idx,
+                                                                    &mut caches,
                                                                     peeled_from_pt,
                                                                     z,
                                                                     erased_res,
@@ -1594,7 +1766,9 @@ fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chunk {
         }
 
         if !unerase_sites.is_empty() {
-            let index = idx.get_or_insert_with(|| PtrUseIndex::build(func, table, interns));
+            let index = caches
+                .idx
+                .get_or_insert_with(|| PtrUseIndex::build(func, table, interns));
             for (z, res, to_pt) in unerase_sites {
                 if out.disqualified_zsts.contains(&z) {
                     continue;
@@ -1669,6 +1843,12 @@ fn is_immutable_ref_value(func: &Func, table: &TypeTable, v: ValueId) -> bool {
         .is_some_and(|k| matches!(k, TypeKind::Reference { mutable: false, .. }))
 }
 
+fn is_const_raw_ptr_value(func: &Func, table: &TypeTable, v: ValueId) -> bool {
+    func.ty(v)
+        .and_then(|ty| value::kind(table, table.peeled(ty)))
+        .is_some_and(|k| matches!(k, TypeKind::RawPointer { mutable: false, .. }))
+}
+
 fn borrow_view_can_flatten(
     func: &Func,
     table: &TypeTable,
@@ -1696,6 +1876,7 @@ fn canonical_view_prefix_instance(
     cell_single_write: &[bool],
     root: Root,
     prefix: &[Proj],
+    raw_deref_loc: Option<OpLoc>,
 ) -> Option<AdtInstanceKey> {
     let mut flat_root = root;
     let mut steps = Vec::new();
@@ -1757,20 +1938,28 @@ fn canonical_view_prefix_instance(
             Some(AdtInstanceKey {
                 root: Root::Cell(c),
                 steps,
+                raw_deref_loc: None,
             })
         }
         Root::Value(rv) => {
             let rv_peeled = peel_copies(func, def_ops, rv);
-            if matches!(cur_prefix.first(), Some(Proj::Deref))
-                && !is_immutable_ref_value(func, table, rv_peeled)
-            {
-                return None;
-            }
+            let deref_loc = if matches!(cur_prefix.first(), Some(Proj::Deref)) {
+                if is_immutable_ref_value(func, table, rv_peeled) {
+                    None
+                } else if is_const_raw_ptr_value(func, table, rv_peeled) {
+                    Some(raw_deref_loc?)
+                } else {
+                    return None;
+                }
+            } else {
+                None
+            };
             push_proj_slice_as_steps(func, def_ops, cur_prefix, &mut steps);
             steps.extend(tail_steps);
             Some(AdtInstanceKey {
                 root: Root::Value(rv_peeled),
                 steps,
+                raw_deref_loc: deref_loc,
             })
         }
     }
@@ -1810,26 +1999,33 @@ fn canonical_value_instance(
                 });
                 cur = peel_copies(func, def_ops, *b);
             }
-            OpKind::Deref(p) if is_immutable_ref_value(func, table, *p) => {
+            OpKind::Deref(p)
+                if is_immutable_ref_value(func, table, *p)
+                    || is_const_raw_ptr_value(func, table, *p) =>
+            {
                 let p_peeled = peel_copies(func, def_ops, *p);
-                if let Some(ploc) = def_ops.get(p_peeled).copied().flatten() {
-                    if let OpKind::BorrowView {
-                        root,
-                        path,
-                        mutable: false,
-                    } = &ploc.op(func).kind
-                    {
-                        if let Some(mut key) = canonical_view_prefix_instance(
-                            func,
-                            table,
-                            def_ops,
-                            cell_single_write,
-                            *root,
+                let is_raw = !is_immutable_ref_value(func, table, *p);
+                if !is_raw {
+                    if let Some(ploc) = def_ops.get(p_peeled).copied().flatten() {
+                        if let OpKind::BorrowView {
+                            root,
                             path,
-                        ) {
-                            rev_steps.reverse();
-                            key.steps.extend(rev_steps);
-                            return key;
+                            mutable: false,
+                        } = &ploc.op(func).kind
+                        {
+                            if let Some(mut key) = canonical_view_prefix_instance(
+                                func,
+                                table,
+                                def_ops,
+                                cell_single_write,
+                                *root,
+                                path,
+                                Some(loc),
+                            ) {
+                                rev_steps.reverse();
+                                key.steps.extend(rev_steps);
+                                return key;
+                            }
                         }
                     }
                 }
@@ -1838,6 +2034,7 @@ fn canonical_value_instance(
                 return AdtInstanceKey {
                     root: Root::Value(p_peeled),
                     steps: rev_steps,
+                    raw_deref_loc: is_raw.then_some(loc),
                 };
             }
             OpKind::CellLoad(c)
@@ -1850,6 +2047,7 @@ fn canonical_value_instance(
                 return AdtInstanceKey {
                     root: Root::Cell(*c),
                     steps: rev_steps,
+                    raw_deref_loc: None,
                 };
             }
             _ => break,
@@ -1859,6 +2057,7 @@ fn canonical_value_instance(
     AdtInstanceKey {
         root: Root::Value(cur),
         steps: rev_steps,
+        raw_deref_loc: None,
     }
 }
 
@@ -2022,6 +2221,7 @@ fn trace_adt_field_origin(
                     cell_single_write,
                     *root,
                     &path[..path.len() - 1],
+                    Some(loc),
                 );
             }
             _ => return None,
@@ -2182,7 +2382,10 @@ fn verify_erased_field_read(
                             spec.fn_fidx,
                             true,
                         );
-                        if fn_origin.as_ref() != Some(origin) {
+                        if !fn_origin
+                            .as_ref()
+                            .is_some_and(|fo| adt_origins_match(func, fo, origin))
+                        {
                             return false;
                         }
                     }
@@ -2212,7 +2415,10 @@ fn verify_erased_field_read(
                             spec.fn_fidx,
                             true,
                         );
-                        if fn_origin.as_ref() != Some(origin) {
+                        if !fn_origin
+                            .as_ref()
+                            .is_some_and(|fo| adt_origins_match(func, fo, origin))
+                        {
                             return false;
                         }
                     }
@@ -2245,11 +2451,11 @@ fn verify_erased_field_ref_borrow(
         if !seen.insert(cur) {
             continue;
         }
-        for site in index.uses_of(func, cur) {
+        for site in index.uses_with_locs(func, cur) {
             match site {
-                PtrUseSite::EdgeArg(param) => queue.push(param),
-                PtrUseSite::Escape => return false,
-                PtrUseSite::Op(op) => match &op.kind {
+                PtrUseSiteWithLoc::EdgeArg(param) => queue.push(param),
+                PtrUseSiteWithLoc::Escape => return false,
+                PtrUseSiteWithLoc::Op(use_loc, op) => match &op.kind {
                     OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
                         let Some(r) = op.result else {
                             return false;
@@ -2274,6 +2480,10 @@ fn verify_erased_field_ref_borrow(
                         let Some(deref_res) = op.result else {
                             continue;
                         };
+                        let mut deref_origin = origin.clone();
+                        if deref_origin.raw_deref_loc.is_some() {
+                            deref_origin.raw_deref_loc = Some(use_loc);
+                        }
                         if !verify_erased_field_read(
                             func,
                             table,
@@ -2282,7 +2492,7 @@ fn verify_erased_field_ref_borrow(
                             def_ops,
                             cell_single_write,
                             deref_res,
-                            origin,
+                            &deref_origin,
                             spec,
                         ) {
                             return false;
@@ -2298,13 +2508,18 @@ fn verify_erased_field_ref_borrow(
 
 fn disqualify_adt_specs(
     by_adt: &BTreeMap<TypeId, Vec<CandidateSpec>>,
+    opaque_adts: Option<&BTreeSet<TypeId>>,
     adt_ty: TypeId,
-    disqualified: &mut BTreeSet<AdtFieldKey>,
+    disqualified: &mut BTreeSet<CandidateSpec>,
+    disqualified_opaque: &mut BTreeSet<TypeId>,
 ) {
     if let Some(specs) = by_adt.get(&adt_ty) {
-        for spec in specs {
-            disqualified.insert(spec.key());
+        for &spec in specs {
+            disqualified.insert(spec);
         }
+    }
+    if opaque_adts.is_some_and(|set| set.contains(&adt_ty)) {
+        disqualified_opaque.insert(adt_ty);
     }
 }
 
@@ -2312,20 +2527,46 @@ fn check_boundary_ty_for_adts(
     table: &TypeTable,
     ty: TypeId,
     by_adt: &BTreeMap<TypeId, Vec<CandidateSpec>>,
-    disqualified: &mut BTreeSet<AdtFieldKey>,
+    opaque_adts: Option<&BTreeSet<TypeId>>,
+    disqualified: &mut BTreeSet<CandidateSpec>,
+    disqualified_opaque: &mut BTreeSet<TypeId>,
 ) {
     let peeled = table.peeled(ty);
-    disqualify_adt_specs(by_adt, peeled, disqualified);
+    disqualify_adt_specs(
+        by_adt,
+        opaque_adts,
+        peeled,
+        disqualified,
+        disqualified_opaque,
+    );
     if let Some(pt) = value::pointee_of(table, peeled) {
         let peeled_pt = table.peeled(pt);
-        disqualify_adt_specs(by_adt, peeled_pt, disqualified);
+        disqualify_adt_specs(
+            by_adt,
+            opaque_adts,
+            peeled_pt,
+            disqualified,
+            disqualified_opaque,
+        );
         if let Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. }) =
             value::kind(table, peeled_pt)
         {
-            disqualify_adt_specs(by_adt, table.peeled(*elem), disqualified);
+            disqualify_adt_specs(
+                by_adt,
+                opaque_adts,
+                table.peeled(*elem),
+                disqualified,
+                disqualified_opaque,
+            );
         }
     } else if let Some(TypeKind::Array { element, .. }) = value::kind(table, peeled) {
-        disqualify_adt_specs(by_adt, table.peeled(*element), disqualified);
+        disqualify_adt_specs(
+            by_adt,
+            opaque_adts,
+            table.peeled(*element),
+            disqualified,
+            disqualified_opaque,
+        );
     }
 }
 
@@ -2428,15 +2669,32 @@ fn check_cast_for_adts(
     to: TypeId,
     op_res: Option<ValueId>,
     by_adt: &BTreeMap<TypeId, Vec<CandidateSpec>>,
-    disqualified: &mut BTreeSet<AdtFieldKey>,
+    opaque_adts: Option<&BTreeSet<TypeId>>,
+    disqualified: &mut BTreeSet<CandidateSpec>,
+    disqualified_opaque: &mut BTreeSet<TypeId>,
 ) {
     let table = &interns.types;
     let peeled_from = table.peeled(from);
     let peeled_to = table.peeled(to);
     if kind == CastKind::Transmute && peeled_from != peeled_to {
-        disqualify_adt_specs(by_adt, peeled_from, disqualified);
-        disqualify_adt_specs(by_adt, peeled_to, disqualified);
+        disqualify_adt_specs(
+            by_adt,
+            opaque_adts,
+            peeled_from,
+            disqualified,
+            disqualified_opaque,
+        );
+        disqualify_adt_specs(
+            by_adt,
+            opaque_adts,
+            peeled_to,
+            disqualified,
+            disqualified_opaque,
+        );
     }
+    let is_tracked = |adt: TypeId| {
+        by_adt.contains_key(&adt) || opaque_adts.is_some_and(|set| set.contains(&adt))
+    };
     if matches!(
         kind,
         CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute
@@ -2444,7 +2702,7 @@ fn check_cast_for_adts(
         let from_pt = value::pointee_of(table, peeled_from).map(|t| table.peeled(t));
         let to_pt = value::pointee_of(table, peeled_to).map(|t| table.peeled(t));
         if let Some(fpt) = from_pt {
-            if by_adt.contains_key(&fpt) && to_pt != Some(fpt) {
+            if is_tracked(fpt) && to_pt != Some(fpt) {
                 let to_is_int = matches!(
                     value::kind(table, peeled_to),
                     Some(TypeKind::Integer { .. })
@@ -2456,12 +2714,18 @@ fn check_cast_for_adts(
                         zst_ptr_flows_only_to_addr_or_cmp(func, table, interns, index, r)
                     });
                 if !to_is_int && !to_is_zst_addr_only {
-                    disqualify_adt_specs(by_adt, fpt, disqualified);
+                    disqualify_adt_specs(
+                        by_adt,
+                        opaque_adts,
+                        fpt,
+                        disqualified,
+                        disqualified_opaque,
+                    );
                 }
             }
         }
         if let Some(tpt) = to_pt {
-            if by_adt.contains_key(&tpt) {
+            if is_tracked(tpt) {
                 if let Some(fpt) = from_pt {
                     if fpt != tpt {
                         let slice_or_arr_decay = matches!(
@@ -2470,7 +2734,13 @@ fn check_cast_for_adts(
                                 if table.peeled(*elem) == tpt
                         );
                         if !slice_or_arr_decay {
-                            disqualify_adt_specs(by_adt, tpt, disqualified);
+                            disqualify_adt_specs(
+                                by_adt,
+                                opaque_adts,
+                                tpt,
+                                disqualified,
+                                disqualified_opaque,
+                            );
                         }
                     }
                 }
@@ -2483,19 +2753,24 @@ fn check_cast_for_adts(
     clippy::too_many_lines,
     reason = "verifies all construction, mutation, projection, read, cast, and FFI/Host ops against active candidate ADTs"
 )]
-fn verify_stage2_chunk(
+pub(super) fn verify_stage2_chunk_specs(
     chunk_funcs: &[(&Func, &Interns)],
     active: &ActiveCandidates,
-) -> Stage2Chunk {
-    let mut out = Stage2Chunk::default();
+    opaque_adts: Option<&BTreeSet<TypeId>>,
+) -> Stage2SpecChunk {
+    let mut out = Stage2SpecChunk::default();
     for &(func, interns) in chunk_funcs {
         let table = &interns.types;
         let mut def_ops: Option<IndexVec<ValueId, Option<OpLoc>>> = None;
         let mut cell_single_write: Option<Vec<bool>> = None;
         let mut idx: Option<PtrUseIndex> = None;
 
-        for block in &func.blocks {
-            for op in block.all_ops() {
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            for (op_idx, op) in block.all_ops().enumerate() {
+                let cur_loc = OpLoc {
+                    block: block_id,
+                    op_idx: op_idx as u32,
+                };
                 match &op.kind {
                     OpKind::Aggregate {
                         ty,
@@ -2507,13 +2782,14 @@ fn verify_stage2_chunk(
                             continue;
                         }
                         let adt_ty = table.peeled(*ty);
+                        if opaque_adts.is_some_and(|set| set.contains(&adt_ty)) {
+                            out.disqualified_opaque_adts.insert(adt_ty);
+                        }
                         let Some(specs) = active.by_adt.get(&adt_ty) else {
                             continue;
                         };
                         for &spec in specs {
-                            if spec.variant != *variant
-                                || out.disqualified_fields.contains(&spec.key())
-                            {
+                            if spec.variant != *variant || out.disqualified_specs.contains(&spec) {
                                 continue;
                             }
                             let ptr_idx = spec.ptr_fidx as usize;
@@ -2525,7 +2801,7 @@ fn verify_stage2_chunk(
                                     .and_then(|t| zst_raw_pointee(table, t))
                                     != Some(spec.zst_pointee)
                             {
-                                out.disqualified_fields.insert(spec.key());
+                                out.disqualified_specs.insert(spec);
                                 continue;
                             }
                             let defs = def_ops.get_or_insert_with(|| build_def_ops(func));
@@ -2538,10 +2814,7 @@ fn verify_stage2_chunk(
                                 spec.zst_pointee,
                             ) {
                                 if callee.param_idx == spec.param_idx {
-                                    out.recorded_callees
-                                        .entry(spec.key())
-                                        .or_default()
-                                        .insert(callee);
+                                    out.recorded_callees.entry(spec).or_default().insert(callee);
                                     continue;
                                 }
                             }
@@ -2569,8 +2842,11 @@ fn verify_stage2_chunk(
                                 spec.fn_fidx,
                                 true,
                             );
-                            if ptr_origin.is_none() || ptr_origin != fn_origin {
-                                out.disqualified_fields.insert(spec.key());
+                            if !matches!(
+                                (ptr_origin.as_ref(), fn_origin.as_ref()),
+                                (Some(po), Some(fo)) if adt_origins_match(func, po, fo)
+                            ) {
+                                out.disqualified_specs.insert(spec);
                             }
                         }
                     }
@@ -2584,22 +2860,30 @@ fn verify_stage2_chunk(
                         if table.transparent_field(bty).is_some() {
                             continue;
                         }
-                        if let Some(specs) = active.by_adt.get(&table.peeled(bty)) {
+                        let peeled = table.peeled(bty);
+                        if opaque_adts.is_some_and(|set| set.contains(&peeled)) {
+                            out.disqualified_opaque_adts.insert(peeled);
+                        }
+                        if let Some(specs) = active.by_adt.get(&peeled) {
                             for &spec in specs {
                                 if (variant.is_none() || *variant == Some(spec.variant))
                                     && (*field == spec.ptr_fidx || *field == spec.fn_fidx)
                                 {
-                                    out.disqualified_fields.insert(spec.key());
+                                    out.disqualified_specs.insert(spec);
                                 }
                             }
                         }
                     }
                     OpKind::SetDiscriminant { base, variant } => {
                         let Some(bty) = func.ty(*base) else { continue };
-                        if let Some(specs) = active.by_adt.get(&table.peeled(bty)) {
+                        let peeled = table.peeled(bty);
+                        if opaque_adts.is_some_and(|set| set.contains(&peeled)) {
+                            out.disqualified_opaque_adts.insert(peeled);
+                        }
+                        if let Some(specs) = active.by_adt.get(&peeled) {
                             for &spec in specs {
                                 if spec.variant == *variant {
-                                    out.disqualified_fields.insert(spec.key());
+                                    out.disqualified_specs.insert(spec);
                                 }
                             }
                         }
@@ -2613,14 +2897,18 @@ fn verify_stage2_chunk(
                         if table.transparent_field(bty).is_some() {
                             continue;
                         }
-                        let Some(specs) = active.by_adt.get(&table.peeled(bty)) else {
+                        let peeled = table.peeled(bty);
+                        if opaque_adts.is_some_and(|set| set.contains(&peeled)) {
+                            out.disqualified_opaque_adts.insert(peeled);
+                        }
+                        let Some(specs) = active.by_adt.get(&peeled) else {
                             continue;
                         };
                         let v_idx = variant.unwrap_or(0);
                         for &spec in specs {
                             if spec.variant != v_idx
                                 || spec.ptr_fidx != *field
-                                || out.disqualified_fields.contains(&spec.key())
+                                || out.disqualified_specs.contains(&spec)
                             {
                                 continue;
                             }
@@ -2634,7 +2922,7 @@ fn verify_stage2_chunk(
                             if !verify_erased_field_read(
                                 func, table, interns, index, defs, csw, res, &origin, spec,
                             ) {
-                                out.disqualified_fields.insert(spec.key());
+                                out.disqualified_specs.insert(spec);
                             }
                         }
                     }
@@ -2671,21 +2959,24 @@ fn verify_stage2_chunk(
                                 }
                                 Proj::Field { field, ty } => {
                                     if table.transparent_field(cur_ty).is_none() {
-                                        if let Some(specs) =
-                                            active.by_adt.get(&table.peeled(cur_ty))
+                                        let peeled_cur = table.peeled(cur_ty);
+                                        if opaque_adts.is_some_and(|set| set.contains(&peeled_cur))
                                         {
+                                            out.disqualified_opaque_adts.insert(peeled_cur);
+                                        }
+                                        if let Some(specs) = active.by_adt.get(&peeled_cur) {
                                             let v_idx = cur_variant.unwrap_or(0);
                                             for &spec in specs {
                                                 if spec.variant != v_idx
                                                     || (field != spec.ptr_fidx
                                                         && field != spec.fn_fidx)
-                                                    || out.disqualified_fields.contains(&spec.key())
+                                                    || out.disqualified_specs.contains(&spec)
                                                 {
                                                     continue;
                                                 }
                                                 let at_end = step_idx + 1 == path.len();
                                                 if is_raw || *mutable || !at_end {
-                                                    out.disqualified_fields.insert(spec.key());
+                                                    out.disqualified_specs.insert(spec);
                                                     continue;
                                                 }
                                                 if field == spec.ptr_fidx {
@@ -2708,16 +2999,17 @@ fn verify_stage2_chunk(
                                                             csw,
                                                             *root,
                                                             &path[..step_idx],
+                                                            Some(cur_loc),
                                                         )
                                                     else {
-                                                        out.disqualified_fields.insert(spec.key());
+                                                        out.disqualified_specs.insert(spec);
                                                         continue;
                                                     };
                                                     if !verify_erased_field_ref_borrow(
                                                         func, table, interns, index, defs, csw,
                                                         ref_res, &origin, spec,
                                                     ) {
-                                                        out.disqualified_fields.insert(spec.key());
+                                                        out.disqualified_specs.insert(spec);
                                                     }
                                                 }
                                             }
@@ -2752,7 +3044,9 @@ fn verify_stage2_chunk(
                             *to,
                             op.result,
                             &active.by_adt,
-                            &mut out.disqualified_fields,
+                            opaque_adts,
+                            &mut out.disqualified_specs,
+                            &mut out.disqualified_opaque_adts,
                         );
                     }
                     OpKind::Intrinsic { name, args, .. }
@@ -2773,7 +3067,9 @@ fn verify_stage2_chunk(
                                 to_ty,
                                 op.result,
                                 &active.by_adt,
-                                &mut out.disqualified_fields,
+                                opaque_adts,
+                                &mut out.disqualified_specs,
+                                &mut out.disqualified_opaque_adts,
                             );
                         }
                     }
@@ -2784,7 +3080,9 @@ fn verify_stage2_chunk(
                                     table,
                                     ty,
                                     &active.by_adt,
-                                    &mut out.disqualified_fields,
+                                    opaque_adts,
+                                    &mut out.disqualified_specs,
+                                    &mut out.disqualified_opaque_adts,
                                 );
                             }
                         }
@@ -2803,7 +3101,9 @@ fn verify_stage2_chunk(
                                     table,
                                     ty,
                                     &active.by_adt,
-                                    &mut out.disqualified_fields,
+                                    opaque_adts,
+                                    &mut out.disqualified_specs,
+                                    &mut out.disqualified_opaque_adts,
                                 );
                             }
                         }
@@ -2857,22 +3157,464 @@ fn ref_only_reads_by_value(func: &Func, index: &PtrUseIndex, seed: ValueId) -> b
     true
 }
 
+#[derive(Default)]
+struct CalleeStepAcc {
+    zst_deps: BTreeSet<TypeId>,
+    erased_field_deps: Vec<(TypeId, BTreeSet<AdtFieldSink>)>,
+    pending_calls: Vec<(ItemId, usize, TypeId)>,
+}
+
+fn is_safe_field_projection_after_deref(
+    table: &TypeTable,
+    start_pt: TypeId,
+    rest: &[Proj],
+) -> bool {
+    let mut cur_ty = start_pt;
+    for pr in rest {
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        if matches!(
+            value::kind(table, table.peeled(cur_ty)),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            })
+        ) {
+            return false;
+        }
+        match *pr {
+            Proj::Downcast { .. } => {}
+            Proj::Field { ty, .. } => {
+                cur_ty = ty;
+            }
+            _ => return false,
+        }
+    }
+    !table.crosses_transparent_union(cur_ty)
+}
+
+fn collect_projected_aggregate_uses(
+    func: &Func,
+    index: &PtrUseIndex,
+    cur: ValueId,
+    agg_variant: u32,
+    fields: &[ValueId],
+    agg_res: ValueId,
+    out_queue: &mut Vec<ValueId>,
+) -> bool {
+    let mut agg_queue = vec![agg_res];
+    let mut agg_seen = BTreeSet::new();
+    while let Some(a) = agg_queue.pop() {
+        if !agg_seen.insert(a) {
+            continue;
+        }
+        for site in index.uses_of(func, a) {
+            match site {
+                PtrUseSite::EdgeArg(param) => agg_queue.push(param),
+                PtrUseSite::Escape => return false,
+                PtrUseSite::Op(op) => match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) if *s == a => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        agg_queue.push(r);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v,
+                        ..
+                    } if *v == a => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        agg_queue.push(r);
+                    }
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } if *base == a && variant.unwrap_or(0) == agg_variant => {
+                        if fields.get(*field as usize) == Some(&cur) {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            out_queue.push(r);
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    _ => return false,
+                },
+            }
+        }
+    }
+    true
+}
+
+fn record_callee_zst_erasure(
+    func: &Func,
+    interns: &Interns,
+    index: &PtrUseIndex,
+    def_ops: &mut Option<IndexVec<ValueId, Option<OpLoc>>>,
+    erased_res: Option<ValueId>,
+    zst: TypeId,
+    acc: &mut CalleeStepAcc,
+) {
+    let table = &interns.types;
+    if let Some(res) = erased_res {
+        let mut resolve_callee = |_key: AdtFieldKey, ptr_fidx: usize, fields: &[ValueId]| {
+            resolve_unique_aggregate_fn_callee(func, interns, def_ops, ptr_fidx, fields, zst)
+        };
+        if let Some(sinks) = collect_local_zst_adt_field_sinks(
+            func,
+            table,
+            interns,
+            index,
+            res,
+            zst,
+            &mut resolve_callee,
+        ) {
+            if !sinks.is_empty() {
+                acc.erased_field_deps.push((zst, sinks));
+            }
+            return;
+        }
+    }
+    acc.zst_deps.insert(zst);
+}
+
+fn is_thin_sized_ref_or_raw_pointee(func: &Func, table: &TypeTable, v: ValueId) -> bool {
+    func.ty(v)
+        .and_then(|ty| value::pointee_of(table, table.peeled(ty)))
+        .is_some_and(|pt| !table.crosses_transparent_union(pt) && is_thin_sized_pointee(table, pt))
+}
+
 #[expect(
-    clippy::too_many_lines,
-    reason = "interprocedural bounded worklist proving a callee reference parameter never converts to an arithmetic raw pointer"
+    clippy::too_many_arguments,
+    reason = "checks BorrowView field projections inside check_single_callee_step"
 )]
-fn check_callee_param_local(
-    funcs: &[(&Func, &Interns)],
-    func_by_item: &BTreeMap<ItemId, Option<usize>>,
-    local_indices: &mut BTreeMap<usize, PtrUseIndex>,
+fn check_callee_borrow_view(
+    func: &Func,
+    table: &TypeTable,
+    index: &PtrUseIndex,
+    cur: ValueId,
+    seed_pt: TypeId,
+    seed_is_zst: bool,
+    path: &[Proj],
+    mutable: bool,
+    res: Option<ValueId>,
+    queue: &mut Vec<ValueId>,
+) -> bool {
+    if path == [Proj::Deref] {
+        let Some(res) = res else { return false };
+        queue.push(res);
+        return true;
+    }
+    if seed_is_zst || path.len() < 2 || !matches!(path[0], Proj::Deref) {
+        return false;
+    }
+    let Some(res) = res else { return false };
+    let start_pt = func
+        .ty(cur)
+        .and_then(|ty| value::pointee_of(table, ty))
+        .unwrap_or(seed_pt);
+    if is_safe_field_projection_after_deref(table, start_pt, &path[1..]) {
+        if is_thin_sized_ref_or_raw_pointee(func, table, res) {
+            queue.push(res);
+            return true;
+        }
+        return !mutable && ref_only_reads_by_value(func, index, res);
+    }
+    !mutable
+        && path[1..]
+            .iter()
+            .all(|pr| matches!(pr, Proj::Field { .. } | Proj::Downcast { .. }))
+        && ref_only_reads_by_value(func, index, res)
+}
+
+fn check_callee_raw_view(
+    func: &Func,
+    table: &TypeTable,
+    cur: ValueId,
+    seed_pt: TypeId,
+    path: &[Proj],
+    res: Option<ValueId>,
+    queue: &mut Vec<ValueId>,
+) -> bool {
+    let start_pt = func
+        .ty(cur)
+        .and_then(|ty| value::pointee_of(table, ty))
+        .unwrap_or(seed_pt);
+    if classify_raw_view_after_deref(table, start_pt, &path[1..])
+        == RawViewDerefStep::TransparentOnly
+    {
+        let Some(res) = res else { return false };
+        queue.push(res);
+        return true;
+    }
+    if is_safe_field_projection_after_deref(table, start_pt, &path[1..]) {
+        let Some(res) = res else { return false };
+        if is_thin_sized_ref_or_raw_pointee(func, table, res) {
+            queue.push(res);
+            return true;
+        }
+    }
+    false
+}
+
+fn check_single_callee_step(
+    func: &Func,
+    interns: &Interns,
+    index: &PtrUseIndex,
+    param_idx: usize,
+    acc: &mut CalleeStepAcc,
+) -> bool {
+    let table = &interns.types;
+    let Some(&seed) = func.params().get(param_idx) else {
+        return false;
+    };
+    let Some(seed_ty) = func.ty(seed) else {
+        return false;
+    };
+    let Some(seed_pt_raw) = value::pointee_of(table, table.peeled(seed_ty)) else {
+        return false;
+    };
+    if table.crosses_transparent_union(seed_pt_raw) {
+        return false;
+    }
+    let seed_pt = table.peeled(seed_pt_raw);
+    let seed_is_zst = table.is_zst(seed_pt);
+    if !seed_is_zst && !is_thin_sized_pointee(table, seed_pt_raw) {
+        return false;
+    }
+
+    let mut def_ops: Option<IndexVec<ValueId, Option<OpLoc>>> = None;
+    let mut queue = vec![seed];
+    let mut seen = BTreeSet::new();
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        let cur_pointee = func
+            .ty(cur)
+            .and_then(|ty| value::pointee_of(table, table.peeled(ty)))
+            .map(|pt| table.peeled(pt));
+        for site in index.uses_of(func, cur) {
+            match site {
+                PtrUseSite::EdgeArg(param) => queue.push(param),
+                PtrUseSite::Escape => return false,
+                PtrUseSite::Op(op) => match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v,
+                        ..
+                    } if *v == cur => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Deref(p) if *p == cur => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable,
+                    } if *r == cur => {
+                        if !check_callee_borrow_view(
+                            func,
+                            table,
+                            index,
+                            cur,
+                            seed_pt,
+                            seed_is_zst,
+                            path,
+                            *mutable,
+                            op.result,
+                            &mut queue,
+                        ) {
+                            return false;
+                        }
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { item: sub_item, .. },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } => {
+                        let Some(cur_pt) = cur_pointee else {
+                            return false;
+                        };
+                        for (pos, &arg) in args.iter().enumerate() {
+                            if arg == cur {
+                                acc.pending_calls.push((*sub_item, pos, cur_pt));
+                            }
+                        }
+                    }
+                    _ if seed_is_zst => return false,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                        v,
+                        to,
+                        ..
+                    } if *v == cur => {
+                        let Some(cur_pt) = cur_pointee else {
+                            return false;
+                        };
+                        let peeled_to = table.peeled(*to);
+                        if let Some(z) = zst_raw_pointee(table, peeled_to) {
+                            record_callee_zst_erasure(
+                                func,
+                                interns,
+                                index,
+                                &mut def_ops,
+                                op.result,
+                                z,
+                                acc,
+                            );
+                            continue;
+                        }
+                        if !matches!(
+                            value::kind(table, peeled_to),
+                            Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
+                        ) {
+                            return false;
+                        }
+                        let Some(to_pt_raw) = value::pointee_of(table, peeled_to) else {
+                            return false;
+                        };
+                        if table.crosses_transparent_union(to_pt_raw)
+                            || !is_thin_sized_pointee(table, to_pt_raw)
+                            || table.peeled(to_pt_raw) != cur_pt
+                        {
+                            return false;
+                        }
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        active_field,
+                        fields,
+                    } => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        if is_single_non_zst_wrapper_aggregate(
+                            table,
+                            func,
+                            *ty,
+                            *variant,
+                            *active_field,
+                            fields,
+                        ) {
+                            queue.push(r);
+                        } else if active_field.is_none()
+                            && !matches!(
+                                value::kind(table, table.peeled(*ty)),
+                                Some(TypeKind::Adt {
+                                    kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                                    ..
+                                })
+                            )
+                            && collect_projected_aggregate_uses(
+                                func, index, cur, *variant, fields, r, &mut queue,
+                            )
+                        {
+                            // Non-escaping tuple/struct aggregate whose every use projects fields.
+                        } else {
+                            return false;
+                        }
+                    }
+                    OpKind::Field { base, .. } if *base == cur => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        if func.ty(r).is_some_and(|ty| !table.is_zst(ty)) {
+                            queue.push(r);
+                        }
+                    }
+                    OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {}
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.first() == Some(&cur) && !args[1..].contains(&cur) =>
+                    {
+                        let n = interns.str(*name);
+                        if is_single_element_intrinsic(n) {
+                            continue;
+                        }
+                        if matches!(n, Some("transmute" | "transmute_unchecked")) && args.len() == 1
+                        {
+                            if let Some(z) = op
+                                .result
+                                .and_then(|r| func.ty(r))
+                                .and_then(|ty| zst_raw_pointee(table, ty))
+                            {
+                                record_callee_zst_erasure(
+                                    func,
+                                    interns,
+                                    index,
+                                    &mut def_ops,
+                                    op.result,
+                                    z,
+                                    acc,
+                                );
+                                continue;
+                            }
+                        }
+                        return false;
+                    }
+                    OpKind::RawView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } if *r == cur
+                        && matches!(path.first(), Some(Proj::Deref))
+                        && !path
+                            .iter()
+                            .any(|pr| matches!(pr, Proj::Index(iv) if *iv == cur)) =>
+                    {
+                        if !check_callee_raw_view(
+                            func, table, cur, seed_pt, path, op.result, &mut queue,
+                        ) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn check_callee_param_local_with<L>(
+    local_indices: &mut BTreeMap<ItemId, PtrUseIndex>,
+    with_callee: &mut L,
     root_item: ItemId,
     root_param_idx: usize,
-) -> CalleeLocalOutcome {
+) -> CalleeLocalOutcome
+where
+    L: FnMut(ItemId, &mut dyn FnMut(&Func, &Interns)),
+{
     const MAX_CALLEE_STEPS: usize = 32;
     let mut work = vec![(root_item, root_param_idx)];
     let mut visited = BTreeSet::new();
-    let mut zst_deps = BTreeSet::new();
-    let mut erased_field_deps = Vec::new();
+    let mut acc = CalleeStepAcc::default();
 
     while let Some((item_id, param_idx)) = work.pop() {
         if !visited.insert((item_id, param_idx)) {
@@ -2881,268 +3623,480 @@ fn check_callee_param_local(
         if visited.len() > MAX_CALLEE_STEPS {
             return CalleeLocalOutcome::NeedsRefTypeCheck;
         }
-        let Some(fi) = func_by_item.get(&item_id).copied().flatten() else {
-            return CalleeLocalOutcome::NeedsRefTypeCheck;
-        };
-        let (func, interns) = funcs[fi];
-        let table = &interns.types;
-        let Some(&seed) = func.params().get(param_idx) else {
-            return CalleeLocalOutcome::NeedsRefTypeCheck;
-        };
-        let Some(seed_ty) = func.ty(seed) else {
-            return CalleeLocalOutcome::NeedsRefTypeCheck;
-        };
-        let Some(seed_pt_raw) = value::pointee_of(table, table.peeled(seed_ty)) else {
-            return CalleeLocalOutcome::NeedsRefTypeCheck;
-        };
-        if table.crosses_transparent_union(seed_pt_raw) {
+        let mut step_ok = false;
+        acc.pending_calls.clear();
+        with_callee(item_id, &mut |func, interns| {
+            let index = local_indices
+                .entry(item_id)
+                .or_insert_with(|| PtrUseIndex::build(func, &interns.types, interns));
+            step_ok = check_single_callee_step(func, interns, index, param_idx, &mut acc);
+        });
+        if !step_ok {
             return CalleeLocalOutcome::NeedsRefTypeCheck;
         }
-        let seed_pt = table.peeled(seed_pt_raw);
-        let seed_is_zst = table.is_zst(seed_pt);
-        if !seed_is_zst && !is_thin_sized_pointee(table, seed_pt_raw) {
-            return CalleeLocalOutcome::NeedsRefTypeCheck;
-        }
-
-        let index = local_indices
-            .entry(fi)
-            .or_insert_with(|| PtrUseIndex::build(func, table, interns));
-        let mut queue = vec![seed];
-        let mut seen = BTreeSet::new();
-        while let Some(cur) = queue.pop() {
-            if !seen.insert(cur) {
-                continue;
-            }
-            let cur_pointee = func
-                .ty(cur)
-                .and_then(|ty| value::pointee_of(table, table.peeled(ty)))
-                .map(|pt| table.peeled(pt));
-            for site in index.uses_of(func, cur) {
-                match site {
-                    PtrUseSite::EdgeArg(param) => queue.push(param),
-                    PtrUseSite::Escape => return CalleeLocalOutcome::NeedsRefTypeCheck,
-                    PtrUseSite::Op(op) => match &op.kind {
-                        OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
-                            let Some(r) = op.result else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            queue.push(r);
-                        }
-                        OpKind::Cast {
-                            kind: CastKind::Subtype,
-                            v,
-                            ..
-                        } if *v == cur => {
-                            let Some(r) = op.result else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            queue.push(r);
-                        }
-                        OpKind::Drop {
-                            glue: DropGlue::None,
-                            ..
-                        } => {}
-                        OpKind::Deref(p) if *p == cur => {}
-                        OpKind::BorrowView {
-                            root: Root::Value(r),
-                            path,
-                            mutable,
-                        } if *r == cur => {
-                            if path.as_slice() == [Proj::Deref] {
-                                let Some(res) = op.result else {
-                                    return CalleeLocalOutcome::NeedsRefTypeCheck;
-                                };
-                                queue.push(res);
-                            } else if !seed_is_zst
-                                && !*mutable
-                                && path.len() >= 2
-                                && matches!(path[0], Proj::Deref)
-                                && path[1..].iter().all(|pr| {
-                                    matches!(pr, Proj::Field { .. } | Proj::Downcast { .. })
-                                })
-                                && op
-                                    .result
-                                    .is_some_and(|res| ref_only_reads_by_value(func, index, res))
-                            {
-                                // Immutable field projection consumed strictly by value (`Deref`).
-                            } else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            }
-                        }
-                        OpKind::Call {
-                            callee: RCallee::Direct { item: sub_item, .. },
-                            args,
-                            semantic: CallSemantic::Ordinary,
-                            ..
-                        } => {
-                            let Some(sub_fi) = func_by_item.get(sub_item).copied().flatten() else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            let (sub_func, sub_interns) = funcs[sub_fi];
-                            let sub_table = &sub_interns.types;
-                            let Some(cur_pt) = cur_pointee else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            for (pos, &arg) in args.iter().enumerate() {
-                                if arg != cur {
-                                    continue;
-                                }
-                                let Some(&sub_param) = sub_func.params().get(pos) else {
-                                    return CalleeLocalOutcome::NeedsRefTypeCheck;
-                                };
-                                let Some(sub_pt_raw) = sub_func.ty(sub_param).and_then(|ty| {
-                                    value::pointee_of(sub_table, sub_table.peeled(ty))
-                                }) else {
-                                    return CalleeLocalOutcome::NeedsRefTypeCheck;
-                                };
-                                if sub_table.crosses_transparent_union(sub_pt_raw)
-                                    || sub_table.peeled(sub_pt_raw) != cur_pt
-                                {
-                                    return CalleeLocalOutcome::NeedsRefTypeCheck;
-                                }
-                                work.push((*sub_item, pos));
-                            }
-                        }
-                        _ if seed_is_zst => return CalleeLocalOutcome::NeedsRefTypeCheck,
-                        OpKind::Cast {
-                            kind:
-                                CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
-                            v,
-                            to,
-                            ..
-                        } if *v == cur => {
-                            let Some(cur_pt) = cur_pointee else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            let peeled_to = table.peeled(*to);
-                            if let Some(z) = zst_raw_pointee(table, peeled_to) {
-                                if let Some(res) = op.result {
-                                    if let Some(sinks) = collect_local_zst_adt_field_sinks(
-                                        func, table, interns, index, res, z,
-                                    ) {
-                                        if !sinks.is_empty() {
-                                            erased_field_deps.push((z, sinks));
-                                        }
-                                        continue;
-                                    }
-                                }
-                                zst_deps.insert(z);
-                                continue;
-                            }
-                            if !matches!(
-                                value::kind(table, peeled_to),
-                                Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
-                            ) {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            }
-                            let Some(to_pt_raw) = value::pointee_of(table, peeled_to) else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            if table.crosses_transparent_union(to_pt_raw)
-                                || !is_thin_sized_pointee(table, to_pt_raw)
-                                || table.peeled(to_pt_raw) != cur_pt
-                            {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            }
-                            let Some(r) = op.result else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            queue.push(r);
-                        }
-                        OpKind::Aggregate {
-                            ty,
-                            variant,
-                            active_field,
-                            fields,
-                        } if is_single_non_zst_wrapper_aggregate(
-                            table,
-                            func,
-                            *ty,
-                            *variant,
-                            *active_field,
-                            fields,
-                        ) =>
-                        {
-                            let Some(r) = op.result else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            queue.push(r);
-                        }
-                        OpKind::Field { base, .. } if *base == cur => {
-                            let Some(r) = op.result else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            };
-                            if func.ty(r).is_some_and(|ty| !table.is_zst(ty)) {
-                                queue.push(r);
-                            }
-                        }
-                        OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {}
-                        OpKind::Intrinsic { name, args, .. }
-                            if args.first() == Some(&cur) && !args[1..].contains(&cur) =>
-                        {
-                            let n = interns.str(*name);
-                            if is_single_element_intrinsic(n) {
-                                continue;
-                            }
-                            if matches!(n, Some("transmute" | "transmute_unchecked"))
-                                && args.len() == 1
-                            {
-                                if let Some(z) = op
-                                    .result
-                                    .and_then(|r| func.ty(r))
-                                    .and_then(|ty| zst_raw_pointee(table, ty))
-                                {
-                                    if let Some(res) = op.result {
-                                        if let Some(sinks) = collect_local_zst_adt_field_sinks(
-                                            func, table, interns, index, res, z,
-                                        ) {
-                                            if !sinks.is_empty() {
-                                                erased_field_deps.push((z, sinks));
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    zst_deps.insert(z);
-                                    continue;
-                                }
-                            }
-                            return CalleeLocalOutcome::NeedsRefTypeCheck;
-                        }
-                        OpKind::RawView {
-                            root: Root::Value(r),
-                            path,
-                            ..
-                        } if *r == cur
-                            && matches!(path.first(), Some(Proj::Deref))
-                            && !path
-                                .iter()
-                                .any(|pr| matches!(pr, Proj::Index(iv) if *iv == cur)) =>
-                        {
-                            let start_pt = func
-                                .ty(cur)
-                                .and_then(|ty| value::pointee_of(table, ty))
-                                .unwrap_or(seed_pt);
-                            if classify_raw_view_after_deref(table, start_pt, &path[1..])
-                                == RawViewDerefStep::TransparentOnly
-                            {
-                                let Some(res) = op.result else {
-                                    return CalleeLocalOutcome::NeedsRefTypeCheck;
-                                };
-                                queue.push(res);
-                            } else {
-                                return CalleeLocalOutcome::NeedsRefTypeCheck;
-                            }
-                        }
-                        _ => return CalleeLocalOutcome::NeedsRefTypeCheck,
-                    },
+        let pending = std::mem::take(&mut acc.pending_calls);
+        for (sub_item, pos, cur_pt) in pending {
+            let mut sub_ok = false;
+            with_callee(sub_item, &mut |sub_func, sub_interns| {
+                let sub_table = &sub_interns.types;
+                let Some(&sub_param) = sub_func.params().get(pos) else {
+                    return;
+                };
+                let Some(sub_pt_raw) = sub_func
+                    .ty(sub_param)
+                    .and_then(|ty| value::pointee_of(sub_table, sub_table.peeled(ty)))
+                else {
+                    return;
+                };
+                if !sub_table.crosses_transparent_union(sub_pt_raw)
+                    && sub_table.peeled(sub_pt_raw) == cur_pt
+                {
+                    sub_ok = true;
                 }
+            });
+            if !sub_ok {
+                return CalleeLocalOutcome::NeedsRefTypeCheck;
             }
+            work.push((sub_item, pos));
         }
     }
 
     CalleeLocalOutcome::Safe {
-        zst_deps,
+        zst_deps: acc.zst_deps,
+        erased_field_deps: acc.erased_field_deps,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Stage3Outputs {
+    pub(super) ref_to_field_deps: BTreeMap<TypeId, BTreeSet<AdtFieldKey>>,
+    pub(super) zst_to_field_deps: BTreeMap<TypeId, BTreeSet<AdtFieldKey>>,
+    pub(super) erased_field_deps: Vec<(AdtFieldKey, TypeId, BTreeSet<AdtFieldSink>)>,
+    pub(super) active_callees: BTreeSet<(AdtFieldKey, ItemId)>,
+    pub(super) disqualified_callees: BTreeSet<(AdtFieldKey, ItemId)>,
+    pub(super) ref_to_callee_deps: BTreeMap<TypeId, BTreeSet<(AdtFieldKey, ItemId)>>,
+    pub(super) zst_to_callee_deps: BTreeMap<TypeId, BTreeSet<(AdtFieldKey, ItemId)>>,
+    pub(super) erased_callee_deps: Vec<((AdtFieldKey, ItemId), TypeId, BTreeSet<AdtFieldSink>)>,
+}
+
+pub(super) fn run_erased_cast_stage3_with<L>(
+    active_keys: &BTreeSet<AdtFieldKey>,
+    recorded_callees: &BTreeMap<AdtFieldKey, BTreeSet<RecordedCallee>>,
+    disqualified_fields: &mut BTreeSet<AdtFieldKey>,
+    with_callee: &mut L,
+) -> Stage3Outputs
+where
+    L: FnMut(ItemId, &mut dyn FnMut(&Func, &Interns)),
+{
+    let mut out = Stage3Outputs::default();
+
+    // Only keys that survived Stage 2 whole-program pairing verification may enter Stage 3
+    // (both whole-field and per-callee tracking).
+    let surviving: Vec<AdtFieldKey> = active_keys
+        .difference(disqualified_fields)
+        .copied()
+        .collect();
+    if surviving.is_empty() {
+        return out;
+    }
+
+    let mut local_indices: BTreeMap<ItemId, PtrUseIndex> = BTreeMap::new();
+    let mut callee_cache: BTreeMap<(ItemId, usize), CalleeLocalOutcome> = BTreeMap::new();
+
+    for key in surviving {
+        let Some(callees) = recorded_callees.get(&key) else {
+            disqualified_fields.insert(key);
+            continue;
+        };
+        if callees.is_empty() {
+            disqualified_fields.insert(key);
+            continue;
+        }
+        for &callee in callees {
+            let whole_alive = !disqualified_fields.contains(&key);
+            if let Some(item_id) = callee.item {
+                let pair = (key, item_id);
+                out.active_callees.insert(pair);
+                let outcome = callee_cache
+                    .entry((item_id, callee.param_idx))
+                    .or_insert_with(|| {
+                        check_callee_param_local_with(
+                            &mut local_indices,
+                            with_callee,
+                            item_id,
+                            callee.param_idx,
+                        )
+                    })
+                    .clone();
+                if let CalleeLocalOutcome::Safe {
+                    zst_deps,
+                    erased_field_deps: nested,
+                } = outcome
+                {
+                    if whole_alive {
+                        for &z in &zst_deps {
+                            out.zst_to_field_deps.entry(z).or_default().insert(key);
+                        }
+                        for (z, sinks) in &nested {
+                            out.erased_field_deps.push((key, *z, sinks.clone()));
+                        }
+                    }
+                    if !out.disqualified_callees.contains(&pair) {
+                        for z in zst_deps {
+                            out.zst_to_callee_deps.entry(z).or_default().insert(pair);
+                        }
+                        for (z, sinks) in nested {
+                            out.erased_callee_deps.push((pair, z, sinks));
+                        }
+                    }
+                    continue;
+                }
+                if callee.ref_pointee_is_zst {
+                    disqualified_fields.insert(key);
+                    out.disqualified_callees.insert(pair);
+                } else {
+                    if whole_alive {
+                        out.ref_to_field_deps
+                            .entry(callee.ref_pointee)
+                            .or_default()
+                            .insert(key);
+                    }
+                    if !out.disqualified_callees.contains(&pair) {
+                        out.ref_to_callee_deps
+                            .entry(callee.ref_pointee)
+                            .or_default()
+                            .insert(pair);
+                    }
+                }
+            } else if callee.ref_pointee_is_zst {
+                disqualified_fields.insert(key);
+            } else if whole_alive {
+                out.ref_to_field_deps
+                    .entry(callee.ref_pointee)
+                    .or_default()
+                    .insert(key);
+            }
+        }
+    }
+
+    out
+}
+
+pub(super) struct Stage4Inputs {
+    pub(super) erased_cast_targets: BTreeSet<TypeId>,
+    pub(super) ref_to_arith_raw_types: BTreeSet<TypeId>,
+    pub(super) ref_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) zst_to_ref_deps: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) erased_ref_deps: Vec<(TypeId, TypeId, BTreeSet<AdtFieldSink>)>,
+    pub(super) candidate_zsts: BTreeSet<TypeId>,
+    pub(super) disqualified_zsts: BTreeSet<TypeId>,
+    pub(super) zst_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) ref_to_zst_deps: BTreeMap<TypeId, BTreeSet<TypeId>>,
+    pub(super) active_keys: BTreeSet<AdtFieldKey>,
+    pub(super) active_fn_fields: BTreeMap<AdtFieldKey, u32>,
+    pub(super) disqualified_fields: BTreeSet<AdtFieldKey>,
+    pub(super) ref_to_field_deps: BTreeMap<TypeId, BTreeSet<AdtFieldKey>>,
+    pub(super) zst_to_field_deps: BTreeMap<TypeId, BTreeSet<AdtFieldKey>>,
+    pub(super) erased_field_deps: Vec<(AdtFieldKey, TypeId, BTreeSet<AdtFieldSink>)>,
+    pub(super) active_callees: BTreeSet<(AdtFieldKey, ItemId)>,
+    pub(super) disqualified_callees: BTreeSet<(AdtFieldKey, ItemId)>,
+    pub(super) ref_to_callee_deps: BTreeMap<TypeId, BTreeSet<(AdtFieldKey, ItemId)>>,
+    pub(super) zst_to_callee_deps: BTreeMap<TypeId, BTreeSet<(AdtFieldKey, ItemId)>>,
+    pub(super) erased_callee_deps: Vec<((AdtFieldKey, ItemId), TypeId, BTreeSet<AdtFieldSink>)>,
+}
+
+struct ErasedSinkDeps<O> {
+    deps: Vec<(O, TypeId, BTreeSet<AdtFieldSink>)>,
+    by_zst: BTreeMap<TypeId, Vec<usize>>,
+    by_field: BTreeMap<AdtFieldKey, Vec<usize>>,
+    by_callee: BTreeMap<(AdtFieldKey, ItemId), Vec<usize>>,
+}
+
+impl<O: Copy> ErasedSinkDeps<O> {
+    fn new(deps: Vec<(O, TypeId, BTreeSet<AdtFieldSink>)>) -> Self {
+        let mut by_zst: BTreeMap<TypeId, Vec<usize>> = BTreeMap::new();
+        let mut by_field: BTreeMap<AdtFieldKey, Vec<usize>> = BTreeMap::new();
+        let mut by_callee: BTreeMap<(AdtFieldKey, ItemId), Vec<usize>> = BTreeMap::new();
+        for (di, &(_, zst, ref sinks)) in deps.iter().enumerate() {
+            by_zst.entry(zst).or_default().push(di);
+            for &(fk, callee_opt) in sinks {
+                by_field.entry(fk).or_default().push(di);
+                if let Some(cid) = callee_opt {
+                    by_callee.entry((fk, cid)).or_default().push(di);
+                }
+            }
+        }
+        Self {
+            deps,
+            by_zst,
+            by_field,
+            by_callee,
+        }
+    }
+
+    fn triggered_owner(
+        &self,
+        di: usize,
+        disqualified_zsts: &BTreeSet<TypeId>,
+        active_keys: &BTreeSet<AdtFieldKey>,
+        disqualified_fields: &BTreeSet<AdtFieldKey>,
+        active_callees: &BTreeSet<(AdtFieldKey, ItemId)>,
+        disqualified_callees: &BTreeSet<(AdtFieldKey, ItemId)>,
+    ) -> Option<O> {
+        let (owner, zst, ref sinks) = self.deps[di];
+        if !disqualified_zsts.contains(&zst) {
+            return None;
+        }
+        let any_unsafe = sinks.iter().any(|&(fk, callee_opt)| {
+            let field_safe = active_keys.contains(&fk) && !disqualified_fields.contains(&fk);
+            let callee_safe = callee_opt.is_some_and(|cid| {
+                let pair = (fk, cid);
+                active_callees.contains(&pair) && !disqualified_callees.contains(&pair)
+            });
+            !field_safe && !callee_safe
+        });
+        any_unsafe.then_some(owner)
+    }
+}
+
+struct Stage4FixpointState {
+    active_keys: BTreeSet<AdtFieldKey>,
+    active_callees: BTreeSet<(AdtFieldKey, ItemId)>,
+    disqualified_zsts: BTreeSet<TypeId>,
+    ref_to_arith_raw_types: BTreeSet<TypeId>,
+    disqualified_fields: BTreeSet<AdtFieldKey>,
+    disqualified_callees: BTreeSet<(AdtFieldKey, ItemId)>,
+    zst_worklist: Vec<TypeId>,
+    ref_worklist: Vec<TypeId>,
+    field_worklist: Vec<AdtFieldKey>,
+    callee_worklist: Vec<(AdtFieldKey, ItemId)>,
+}
+
+impl Stage4FixpointState {
+    fn trigger_sink_tables(
+        &mut self,
+        erased_ref: &ErasedSinkDeps<TypeId>,
+        ref_idxs: Option<&[usize]>,
+        erased_field: &ErasedSinkDeps<AdtFieldKey>,
+        field_idxs: Option<&[usize]>,
+        erased_callee: &ErasedSinkDeps<(AdtFieldKey, ItemId)>,
+        callee_idxs: Option<&[usize]>,
+    ) {
+        if let Some(idxs) = ref_idxs {
+            for &di in idxs {
+                if let Some(ref_ty) = erased_ref.triggered_owner(
+                    di,
+                    &self.disqualified_zsts,
+                    &self.active_keys,
+                    &self.disqualified_fields,
+                    &self.active_callees,
+                    &self.disqualified_callees,
+                ) {
+                    if self.ref_to_arith_raw_types.insert(ref_ty) {
+                        self.ref_worklist.push(ref_ty);
+                    }
+                }
+            }
+        }
+        if let Some(idxs) = field_idxs {
+            for &di in idxs {
+                if let Some(owner_field) = erased_field.triggered_owner(
+                    di,
+                    &self.disqualified_zsts,
+                    &self.active_keys,
+                    &self.disqualified_fields,
+                    &self.active_callees,
+                    &self.disqualified_callees,
+                ) {
+                    if self.disqualified_fields.insert(owner_field) {
+                        self.field_worklist.push(owner_field);
+                    }
+                }
+            }
+        }
+        if let Some(idxs) = callee_idxs {
+            for &di in idxs {
+                if let Some(owner_callee) = erased_callee.triggered_owner(
+                    di,
+                    &self.disqualified_zsts,
+                    &self.active_keys,
+                    &self.disqualified_fields,
+                    &self.active_callees,
+                    &self.disqualified_callees,
+                ) {
+                    if self.disqualified_callees.insert(owner_callee) {
+                        self.callee_worklist.push(owner_callee);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn solve_erased_cast_stage4(inputs: Stage4Inputs) -> ErasedCastFacts {
+    let Stage4Inputs {
+        erased_cast_targets,
+        ref_to_arith_raw_types,
+        ref_rev_edges,
+        zst_to_ref_deps,
+        erased_ref_deps,
+        candidate_zsts,
+        disqualified_zsts,
+        zst_rev_edges,
+        ref_to_zst_deps,
+        active_keys,
+        active_fn_fields,
+        disqualified_fields,
+        ref_to_field_deps,
+        zst_to_field_deps,
         erased_field_deps,
+        active_callees,
+        disqualified_callees,
+        ref_to_callee_deps,
+        zst_to_callee_deps,
+        erased_callee_deps,
+    } = inputs;
+
+    let erased_ref = ErasedSinkDeps::new(erased_ref_deps);
+    let erased_field = ErasedSinkDeps::new(erased_field_deps);
+    let erased_callee = ErasedSinkDeps::new(erased_callee_deps);
+
+    let mut state = Stage4FixpointState {
+        zst_worklist: disqualified_zsts.iter().copied().collect(),
+        ref_worklist: ref_to_arith_raw_types.iter().copied().collect(),
+        field_worklist: disqualified_fields.iter().copied().collect(),
+        callee_worklist: disqualified_callees.iter().copied().collect(),
+        active_keys,
+        active_callees,
+        disqualified_zsts,
+        ref_to_arith_raw_types,
+        disqualified_fields,
+        disqualified_callees,
+    };
+
+    // Stage 4: coupled monotone fixpoint propagating ZST, safe-ref, whole-field, and per-callee
+    // disqualifications.
+    while !state.zst_worklist.is_empty()
+        || !state.ref_worklist.is_empty()
+        || !state.field_worklist.is_empty()
+        || !state.callee_worklist.is_empty()
+    {
+        while let Some(bad_z) = state.zst_worklist.pop() {
+            if let Some(preds) = zst_rev_edges.get(&bad_z) {
+                for &pred_z in preds {
+                    if state.disqualified_zsts.insert(pred_z) {
+                        state.zst_worklist.push(pred_z);
+                    }
+                }
+            }
+            if let Some(ref_tys) = zst_to_ref_deps.get(&bad_z) {
+                for &t in ref_tys {
+                    if state.ref_to_arith_raw_types.insert(t) {
+                        state.ref_worklist.push(t);
+                    }
+                }
+            }
+            if let Some(fields) = zst_to_field_deps.get(&bad_z) {
+                for &fk in fields {
+                    if state.disqualified_fields.insert(fk) {
+                        state.field_worklist.push(fk);
+                    }
+                }
+            }
+            if let Some(callees) = zst_to_callee_deps.get(&bad_z) {
+                for &pair in callees {
+                    if state.disqualified_callees.insert(pair) {
+                        state.callee_worklist.push(pair);
+                    }
+                }
+            }
+            state.trigger_sink_tables(
+                &erased_ref,
+                erased_ref.by_zst.get(&bad_z).map(Vec::as_slice),
+                &erased_field,
+                erased_field.by_zst.get(&bad_z).map(Vec::as_slice),
+                &erased_callee,
+                erased_callee.by_zst.get(&bad_z).map(Vec::as_slice),
+            );
+        }
+        while let Some(bad_ref) = state.ref_worklist.pop() {
+            if let Some(preds) = ref_rev_edges.get(&bad_ref) {
+                for &pred_ref in preds {
+                    if state.ref_to_arith_raw_types.insert(pred_ref) {
+                        state.ref_worklist.push(pred_ref);
+                    }
+                }
+            }
+            if let Some(zsts) = ref_to_zst_deps.get(&bad_ref) {
+                for &z in zsts {
+                    if state.disqualified_zsts.insert(z) {
+                        state.zst_worklist.push(z);
+                    }
+                }
+            }
+            if let Some(fields) = ref_to_field_deps.get(&bad_ref) {
+                for &fk in fields {
+                    if state.disqualified_fields.insert(fk) {
+                        state.field_worklist.push(fk);
+                    }
+                }
+            }
+            if let Some(callees) = ref_to_callee_deps.get(&bad_ref) {
+                for &pair in callees {
+                    if state.disqualified_callees.insert(pair) {
+                        state.callee_worklist.push(pair);
+                    }
+                }
+            }
+        }
+        while let Some(bad_field) = state.field_worklist.pop() {
+            state.trigger_sink_tables(
+                &erased_ref,
+                erased_ref.by_field.get(&bad_field).map(Vec::as_slice),
+                &erased_field,
+                erased_field.by_field.get(&bad_field).map(Vec::as_slice),
+                &erased_callee,
+                erased_callee.by_field.get(&bad_field).map(Vec::as_slice),
+            );
+        }
+        while let Some(bad_callee) = state.callee_worklist.pop() {
+            state.trigger_sink_tables(
+                &erased_ref,
+                erased_ref.by_callee.get(&bad_callee).map(Vec::as_slice),
+                &erased_field,
+                erased_field.by_callee.get(&bad_callee).map(Vec::as_slice),
+                &erased_callee,
+                erased_callee.by_callee.get(&bad_callee).map(Vec::as_slice),
+            );
+        }
+    }
+
+    let non_arith_zst_erasers = candidate_zsts
+        .difference(&state.disqualified_zsts)
+        .copied()
+        .collect();
+    let safe_erased_adt_fields = state
+        .active_keys
+        .difference(&state.disqualified_fields)
+        .copied()
+        .collect();
+    let safe_erased_adt_callees: BTreeSet<(AdtFieldKey, ItemId)> = state
+        .active_callees
+        .difference(&state.disqualified_callees)
+        .copied()
+        .collect();
+    let mut adt_key_fn_fidx = BTreeMap::new();
+    for &(key, _) in &safe_erased_adt_callees {
+        if let Some(&fn_fidx) = active_fn_fields.get(&key) {
+            adt_key_fn_fidx.insert(key, fn_fidx);
+        }
+    }
+    ErasedCastFacts {
+        erased_cast_targets,
+        non_arith_zst_erasers,
+        safe_erased_adt_fields,
+        safe_erased_adt_callees,
+        adt_key_fn_fidx,
     }
 }
 
@@ -3154,10 +4108,8 @@ fn check_callee_param_local(
 ///   `__rt.erase` / `__rt.erase_indirect`.
 /// - `safe_erased_adt_fields`: ADT field slots `(peeled_adt_ty, variant, ptr_field_idx)` proven to
 ///   carry single-element erased pointers paired exclusively with verified transmuted `FnDef`s.
-#[expect(
-    clippy::too_many_lines,
-    reason = "orchestrates parallel chunk collection, field-scoped ADT verification, and coupled monotone fixpoint"
-)]
+/// - `safe_erased_adt_callees`: per-callee `(key, callee_item)` pairs where `key` passed Stage 2
+///   pairing verification and `callee_item` independently passed Stage 3 + Stage 4 verification.
 pub(crate) fn compute_erased_cast_facts(
     funcs: &[(&Func, &Interns)],
     allow_non_arith_zst: bool,
@@ -3176,8 +4128,7 @@ pub(crate) fn compute_erased_cast_facts(
         }
         return ErasedCastFacts {
             erased_cast_targets,
-            non_arith_zst_erasers: BTreeSet::new(),
-            safe_erased_adt_fields: BTreeSet::new(),
+            ..ErasedCastFacts::default()
         };
     }
 
@@ -3187,7 +4138,7 @@ pub(crate) fn compute_erased_cast_facts(
     let mut ref_to_arith_raw_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut ref_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
     let mut zst_to_ref_deps: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
-    let mut erased_ref_deps: Vec<(TypeId, TypeId, BTreeSet<AdtFieldKey>)> = Vec::new();
+    let mut erased_ref_deps: Vec<(TypeId, TypeId, BTreeSet<AdtFieldSink>)> = Vec::new();
     let mut candidate_zsts: BTreeSet<TypeId> = BTreeSet::new();
     let mut disqualified_zsts: BTreeSet<TypeId> = BTreeSet::new();
     let mut zst_rev_edges: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
@@ -3222,262 +4173,79 @@ pub(crate) fn compute_erased_cast_facts(
 
     let mut active_by_adt: BTreeMap<TypeId, Vec<CandidateSpec>> = BTreeMap::new();
     let mut active_keys: BTreeSet<AdtFieldKey> = BTreeSet::new();
+    let mut active_fn_fields: BTreeMap<AdtFieldKey, u32> = BTreeMap::new();
     for (key, disc) in adt_candidates {
         if let CandidateDiscovery::Unique(spec) = disc {
             active_by_adt.entry(spec.adt_ty).or_default().push(spec);
             active_keys.insert(key);
+            active_fn_fields.insert(key, spec.fn_fidx);
         }
     }
 
     // Stage 2 & 3: whole-program fail-closed verification of candidate ADT fields & their callees.
     let mut disqualified_fields: BTreeSet<AdtFieldKey> = BTreeSet::new();
-    let mut ref_to_field_deps: BTreeMap<TypeId, BTreeSet<AdtFieldKey>> = BTreeMap::new();
-    let mut zst_to_field_deps: BTreeMap<TypeId, BTreeSet<AdtFieldKey>> = BTreeMap::new();
-    let mut erased_field_deps: Vec<(AdtFieldKey, TypeId, BTreeSet<AdtFieldKey>)> = Vec::new();
-
-    if !active_keys.is_empty() {
+    let stage3 = if !active_keys.is_empty() {
         let active = ActiveCandidates {
             by_adt: active_by_adt,
         };
-        let stage2_chunks = map_func_chunks(funcs, |chunk| verify_stage2_chunk(chunk, &active));
+        let stage2_chunks = map_func_chunks(funcs, |chunk| {
+            verify_stage2_chunk_specs(chunk, &active, None)
+        });
         let mut recorded_callees: BTreeMap<AdtFieldKey, BTreeSet<RecordedCallee>> = BTreeMap::new();
         for chunk in stage2_chunks {
-            disqualified_fields.extend(chunk.disqualified_fields);
-            for (k, cs) in chunk.recorded_callees {
-                recorded_callees.entry(k).or_default().extend(cs);
+            for spec in chunk.disqualified_specs {
+                disqualified_fields.insert(spec.key());
+            }
+            for (spec, cs) in chunk.recorded_callees {
+                recorded_callees.entry(spec.key()).or_default().extend(cs);
             }
         }
 
-        // Stage 3: verify every concrete callee parameter stored into surviving candidates.
-        let surviving: Vec<AdtFieldKey> = active_keys
-            .difference(&disqualified_fields)
-            .copied()
-            .collect();
-        if !surviving.is_empty() {
-            let mut func_by_item: BTreeMap<ItemId, Option<usize>> = BTreeMap::new();
-            for (fi, &(func, _)) in funcs.iter().enumerate() {
-                func_by_item
-                    .entry(func.item)
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(fi));
-            }
-            let mut local_indices: BTreeMap<usize, PtrUseIndex> = BTreeMap::new();
-            let mut callee_cache: BTreeMap<(ItemId, usize), CalleeLocalOutcome> = BTreeMap::new();
-
-            for key in surviving {
-                let Some(callees) = recorded_callees.get(&key) else {
-                    disqualified_fields.insert(key);
-                    continue;
-                };
-                if callees.is_empty() {
-                    disqualified_fields.insert(key);
-                    continue;
-                }
-                for &callee in callees {
-                    if disqualified_fields.contains(&key) {
-                        break;
-                    }
-                    if let Some(item_id) = callee.item {
-                        let outcome = callee_cache
-                            .entry((item_id, callee.param_idx))
-                            .or_insert_with(|| {
-                                check_callee_param_local(
-                                    funcs,
-                                    &func_by_item,
-                                    &mut local_indices,
-                                    item_id,
-                                    callee.param_idx,
-                                )
-                            })
-                            .clone();
-                        if let CalleeLocalOutcome::Safe {
-                            zst_deps,
-                            erased_field_deps: nested,
-                        } = outcome
-                        {
-                            for z in zst_deps {
-                                zst_to_field_deps.entry(z).or_default().insert(key);
-                            }
-                            for (z, sinks) in nested {
-                                erased_field_deps.push((key, z, sinks));
-                            }
-                            continue;
-                        }
-                    }
-                    if callee.ref_pointee_is_zst {
-                        disqualified_fields.insert(key);
-                    } else {
-                        ref_to_field_deps
-                            .entry(callee.ref_pointee)
-                            .or_default()
-                            .insert(key);
-                    }
-                }
-            }
+        let mut func_by_item: BTreeMap<ItemId, Option<usize>> = BTreeMap::new();
+        for (fi, &(func, _)) in funcs.iter().enumerate() {
+            func_by_item
+                .entry(func.item)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(fi));
         }
-    }
-
-    // Index conditional `erased_ref_deps` (`ref_ty` tainted iff `zst` is disqualified AND any sink
-    // field is non-candidate or disqualified) and `erased_field_deps` (same for callee re-erasure).
-    let mut erased_ref_by_zst: BTreeMap<TypeId, Vec<usize>> = BTreeMap::new();
-    let mut erased_ref_by_field: BTreeMap<AdtFieldKey, Vec<usize>> = BTreeMap::new();
-    for (di, &(_, zst, ref sinks)) in erased_ref_deps.iter().enumerate() {
-        erased_ref_by_zst.entry(zst).or_default().push(di);
-        for &sink in sinks {
-            erased_ref_by_field.entry(sink).or_default().push(di);
-        }
-    }
-    let mut erased_field_by_zst: BTreeMap<TypeId, Vec<usize>> = BTreeMap::new();
-    let mut erased_field_by_sink: BTreeMap<AdtFieldKey, Vec<usize>> = BTreeMap::new();
-    for (di, &(_, zst, ref sinks)) in erased_field_deps.iter().enumerate() {
-        erased_field_by_zst.entry(zst).or_default().push(di);
-        for &sink in sinks {
-            erased_field_by_sink.entry(sink).or_default().push(di);
-        }
-    }
-
-    // Stage 4: coupled monotone fixpoint propagating ZST, safe-ref, and ADT-field disqualifications.
-    let mut zst_worklist: Vec<TypeId> = disqualified_zsts.iter().copied().collect();
-    let mut ref_worklist: Vec<TypeId> = ref_to_arith_raw_types.iter().copied().collect();
-    let mut field_worklist: Vec<AdtFieldKey> = disqualified_fields.iter().copied().collect();
-
-    let trigger_erased_ref = |di: usize,
-                              disqualified_zsts: &BTreeSet<TypeId>,
-                              disqualified_fields: &BTreeSet<AdtFieldKey>,
-                              ref_to_arith_raw_types: &mut BTreeSet<TypeId>,
-                              ref_worklist: &mut Vec<TypeId>| {
-        let (ref_ty, zst, ref sinks) = erased_ref_deps[di];
-        if disqualified_zsts.contains(&zst)
-            && sinks
-                .iter()
-                .any(|f| !active_keys.contains(f) || disqualified_fields.contains(f))
-            && ref_to_arith_raw_types.insert(ref_ty)
-        {
-            ref_worklist.push(ref_ty);
-        }
-    };
-    let trigger_erased_field =
-        |di: usize,
-         disqualified_zsts: &BTreeSet<TypeId>,
-         disqualified_fields: &mut BTreeSet<AdtFieldKey>,
-         field_worklist: &mut Vec<AdtFieldKey>| {
-            let (owner_field, zst, ref sinks) = erased_field_deps[di];
-            if disqualified_zsts.contains(&zst)
-                && sinks
-                    .iter()
-                    .any(|f| !active_keys.contains(f) || disqualified_fields.contains(f))
-                && disqualified_fields.insert(owner_field)
-            {
-                field_worklist.push(owner_field);
+        let mut with_callee = |id: ItemId, f: &mut dyn FnMut(&Func, &Interns)| {
+            if let Some(fi) = func_by_item.get(&id).copied().flatten() {
+                let (func, interns) = funcs[fi];
+                f(func, interns);
             }
         };
+        run_erased_cast_stage3_with(
+            &active_keys,
+            &recorded_callees,
+            &mut disqualified_fields,
+            &mut with_callee,
+        )
+    } else {
+        Stage3Outputs::default()
+    };
 
-    while !zst_worklist.is_empty() || !ref_worklist.is_empty() || !field_worklist.is_empty() {
-        while let Some(bad_z) = zst_worklist.pop() {
-            if let Some(preds) = zst_rev_edges.get(&bad_z) {
-                for &pred_z in preds {
-                    if disqualified_zsts.insert(pred_z) {
-                        zst_worklist.push(pred_z);
-                    }
-                }
-            }
-            if let Some(ref_tys) = zst_to_ref_deps.get(&bad_z) {
-                for &t in ref_tys {
-                    if ref_to_arith_raw_types.insert(t) {
-                        ref_worklist.push(t);
-                    }
-                }
-            }
-            if let Some(fields) = zst_to_field_deps.get(&bad_z) {
-                for &fk in fields {
-                    if disqualified_fields.insert(fk) {
-                        field_worklist.push(fk);
-                    }
-                }
-            }
-            if let Some(dep_idxs) = erased_ref_by_zst.get(&bad_z) {
-                for &di in dep_idxs {
-                    trigger_erased_ref(
-                        di,
-                        &disqualified_zsts,
-                        &disqualified_fields,
-                        &mut ref_to_arith_raw_types,
-                        &mut ref_worklist,
-                    );
-                }
-            }
-            if let Some(dep_idxs) = erased_field_by_zst.get(&bad_z) {
-                for &di in dep_idxs {
-                    trigger_erased_field(
-                        di,
-                        &disqualified_zsts,
-                        &mut disqualified_fields,
-                        &mut field_worklist,
-                    );
-                }
-            }
-        }
-        while let Some(bad_ref) = ref_worklist.pop() {
-            if let Some(preds) = ref_rev_edges.get(&bad_ref) {
-                for &pred_ref in preds {
-                    if ref_to_arith_raw_types.insert(pred_ref) {
-                        ref_worklist.push(pred_ref);
-                    }
-                }
-            }
-            if let Some(zsts) = ref_to_zst_deps.get(&bad_ref) {
-                for &z in zsts {
-                    if disqualified_zsts.insert(z) {
-                        zst_worklist.push(z);
-                    }
-                }
-            }
-            if let Some(fields) = ref_to_field_deps.get(&bad_ref) {
-                for &fk in fields {
-                    if disqualified_fields.insert(fk) {
-                        field_worklist.push(fk);
-                    }
-                }
-            }
-        }
-        while let Some(bad_field) = field_worklist.pop() {
-            if let Some(dep_idxs) = erased_ref_by_field.get(&bad_field) {
-                for &di in dep_idxs {
-                    trigger_erased_ref(
-                        di,
-                        &disqualified_zsts,
-                        &disqualified_fields,
-                        &mut ref_to_arith_raw_types,
-                        &mut ref_worklist,
-                    );
-                }
-            }
-            if let Some(dep_idxs) = erased_field_by_sink.get(&bad_field) {
-                for &di in dep_idxs {
-                    trigger_erased_field(
-                        di,
-                        &disqualified_zsts,
-                        &mut disqualified_fields,
-                        &mut field_worklist,
-                    );
-                }
-            }
-        }
-    }
-
-    let non_arith_zst_erasers = candidate_zsts
-        .difference(&disqualified_zsts)
-        .copied()
-        .collect();
-    let safe_erased_adt_fields = active_keys
-        .difference(&disqualified_fields)
-        .copied()
-        .collect();
-    ErasedCastFacts {
+    solve_erased_cast_stage4(Stage4Inputs {
         erased_cast_targets,
-        non_arith_zst_erasers,
-        safe_erased_adt_fields,
-    }
+        ref_to_arith_raw_types,
+        ref_rev_edges,
+        zst_to_ref_deps,
+        erased_ref_deps,
+        candidate_zsts,
+        disqualified_zsts,
+        zst_rev_edges,
+        ref_to_zst_deps,
+        active_keys,
+        active_fn_fields,
+        disqualified_fields,
+        ref_to_field_deps: stage3.ref_to_field_deps,
+        zst_to_field_deps: stage3.zst_to_field_deps,
+        erased_field_deps: stage3.erased_field_deps,
+        active_callees: stage3.active_callees,
+        disqualified_callees: stage3.disqualified_callees,
+        ref_to_callee_deps: stage3.ref_to_callee_deps,
+        zst_to_callee_deps: stage3.zst_to_callee_deps,
+        erased_callee_deps: stage3.erased_callee_deps,
+    })
 }
 
 /// Arguments to [`JsCx::cast_pointer_sized`].
@@ -4750,4 +5518,1008 @@ fn equal_size_tagged_enum_payload_key(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{
+        Carrier, Func, Op, OpKind, Proj, RBlock, RCallee, RTerm, Root, ValueDef, ValueId,
+    };
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{ItemSummary, JsName};
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DirectItemRef,
+        ItemId, Signature,
+    };
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
+        PointerForm, SigAbi, SigDescriptor, TransparentField, TypeDescriptor, TypeId, TypeKind,
+        VariantDescriptor, WireEnumRepr,
+    };
+
+    use super::super::use_index::FieldRawViewMode;
+    use super::compute_erased_cast_facts;
+    use crate::lower::js::{JsCx, ProgramPlans};
+
+    fn test_item(hash: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 77,
+                local_hash: hash,
+            },
+            instantiation: 1,
+        }
+    }
+
+    fn vdef(ty: TypeId) -> ValueDef {
+        ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        }
+    }
+
+    fn mk_plain_desc(
+        id: TypeId,
+        kind: TypeKind,
+        size: u64,
+        is_indirect: bool,
+        pointer_form: Option<PointerForm>,
+        fields: Vec<FieldDescriptor>,
+    ) -> TypeDescriptor {
+        let layout = if size == 0 {
+            LayoutFacts::zst()
+        } else {
+            LayoutFacts::sized(size, NonZeroU64::new(size.min(8)).expect("non-zero align"))
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout,
+            js: JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form,
+                byte_element: false,
+                fields,
+            },
+        }
+    }
+
+    struct PerCalleeFixture {
+        interns: Interns,
+        t_u64: TypeId,
+        t_usize: TypeId,
+        t_unit: TypeId,
+        t_loc: TypeId,
+        t_ref_u64: TypeId,
+        t_ref_loc: TypeId,
+        t_ref_span: TypeId,
+        t_ptr_u64: TypeId,
+        t_ptr_loc: TypeId,
+        t_ptr_unit: TypeId,
+        t_nonnull_unit: TypeId,
+        t_fn_ref_u64: TypeId,
+        t_fn_ref_loc: TypeId,
+        t_fn_erased: TypeId,
+        t_fndef_u64: TypeId,
+        t_fndef_loc: TypeId,
+        t_fndef_bad: TypeId,
+        t_fndef_loc_bad: TypeId,
+        t_carrier: TypeId,
+        t_ref_carrier: TypeId,
+        item_fmt_u64: ItemId,
+        item_fmt_loc: ItemId,
+        item_fmt_bad: ItemId,
+        item_fmt_loc_bad: ItemId,
+    }
+
+    fn register_per_callee_base_types(interns: &mut Interns) {
+        let f_line = interns.intern_str("line");
+        let f_col = interns.intern_str("col");
+        let f_start = interns.intern_str("start");
+        let f_end = interns.intern_str("end");
+        let f_ptr = interns.intern_str("pointer");
+        let s_loc = interns.intern_str("Loc");
+        let s_span = interns.intern_str("Span");
+        let s_nonnull = interns.intern_str("NonNullUnit");
+
+        let t_u64 = TypeId(1);
+        let t_usize = TypeId(2);
+        let t_unit = TypeId(3);
+        let t_loc = TypeId(4);
+        let t_span = TypeId(5);
+        let t_ref_u64 = TypeId(6);
+        let t_ref_loc = TypeId(7);
+        let t_ref_span = TypeId(8);
+        let t_ptr_u64 = TypeId(9);
+        let t_ptr_loc = TypeId(10);
+        let t_ptr_unit = TypeId(11);
+        let t_nonnull_unit = TypeId(12);
+        let t_carrier = TypeId(20);
+        let t_ref_carrier = TypeId(21);
+
+        interns.intern_type(mk_plain_desc(
+            t_u64,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            8,
+            false,
+            None,
+            Vec::new(),
+        ));
+        interns.intern_type(mk_plain_desc(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+            Vec::new(),
+        ));
+        interns.intern_type(mk_plain_desc(
+            t_unit,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            false,
+            None,
+            Vec::new(),
+        ));
+        let loc_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_line),
+                ty: t_u64,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_col),
+                ty: t_u64,
+                offset: 8,
+            },
+        ];
+        interns.intern_type(mk_plain_desc(
+            t_loc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 77,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_loc,
+                    fields: loc_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            true,
+            None,
+            loc_fields,
+        ));
+        let span_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_start),
+                ty: t_loc,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_end),
+                ty: t_loc,
+                offset: 16,
+            },
+        ];
+        interns.intern_type(mk_plain_desc(
+            t_span,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 77,
+                    local_hash: 5,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_span,
+                    fields: span_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            32,
+            true,
+            None,
+            span_fields,
+        ));
+        for (id, pt, form) in [
+            (t_ref_u64, t_u64, PointerForm::Slot),
+            (t_ref_loc, t_loc, PointerForm::Thin),
+            (t_ref_span, t_span, PointerForm::Thin),
+            (t_ref_carrier, t_carrier, PointerForm::Thin),
+        ] {
+            interns.intern_type(mk_plain_desc(
+                id,
+                TypeKind::Reference {
+                    pointee: pt,
+                    mutable: false,
+                },
+                4,
+                false,
+                Some(form),
+                Vec::new(),
+            ));
+        }
+        for (id, pt) in [(t_ptr_u64, t_u64), (t_ptr_loc, t_loc), (t_ptr_unit, t_unit)] {
+            interns.intern_type(mk_plain_desc(
+                id,
+                TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable: false,
+                },
+                4,
+                false,
+                Some(PointerForm::Slot),
+                Vec::new(),
+            ));
+        }
+        let nn_field = FieldDescriptor {
+            key: FieldKey::Name(f_ptr),
+            ty: t_ptr_unit,
+            offset: 0,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: t_nonnull_unit,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 77,
+                    local_hash: 12,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_nonnull,
+                    fields: vec![nn_field.clone()],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero align")),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: t_ptr_unit,
+                }),
+                peeled: t_ptr_unit,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![nn_field],
+            },
+        });
+    }
+
+    fn build_per_callee_fixture() -> PerCalleeFixture {
+        let mut interns = Interns::new();
+        register_per_callee_base_types(&mut interns);
+        let f_val = interns.intern_str("value");
+        let f_cb = interns.intern_str("formatter");
+        let v_placeholder = interns.intern_str("Placeholder");
+        let v_empty = interns.intern_str("Empty");
+        let sym_u64 = interns.intern_str("fmt_u64");
+        let sym_loc = interns.intern_str("fmt_loc");
+        let sym_bad = interns.intern_str("fmt_bad");
+        let sym_loc_bad = interns.intern_str("fmt_loc_bad");
+
+        let t_u64 = TypeId(1);
+        let t_usize = TypeId(2);
+        let t_unit = TypeId(3);
+        let t_loc = TypeId(4);
+        let t_ref_u64 = TypeId(6);
+        let t_ref_loc = TypeId(7);
+        let t_ref_span = TypeId(8);
+        let t_ptr_u64 = TypeId(9);
+        let t_ptr_loc = TypeId(10);
+        let t_ptr_unit = TypeId(11);
+        let t_nonnull_unit = TypeId(12);
+        let t_fn_ref_u64 = TypeId(13);
+        let t_fn_ref_loc = TypeId(14);
+        let t_fn_erased = TypeId(15);
+        let t_fndef_u64 = TypeId(16);
+        let t_fndef_loc = TypeId(17);
+        let t_fndef_bad = TypeId(18);
+        let t_fndef_loc_bad = TypeId(19);
+        let t_carrier = TypeId(20);
+        let t_ref_carrier = TypeId(21);
+
+        let item_fmt_u64 = test_item(101);
+        let item_fmt_loc = test_item(102);
+        let item_fmt_bad = test_item(103);
+        let item_fmt_loc_bad = test_item(104);
+
+        let sig_u64 = interns.intern_sig(SigDescriptor {
+            inputs: vec![t_ref_u64],
+            output: t_u64,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let sig_loc = interns.intern_sig(SigDescriptor {
+            inputs: vec![t_ref_loc],
+            output: t_u64,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let sig_erased = interns.intern_sig(SigDescriptor {
+            inputs: vec![t_nonnull_unit],
+            output: t_u64,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        interns.intern_type(mk_plain_desc(
+            t_fn_ref_u64,
+            TypeKind::FnPtr { sig: sig_u64 },
+            4,
+            false,
+            None,
+            Vec::new(),
+        ));
+        interns.intern_type(mk_plain_desc(
+            t_fn_ref_loc,
+            TypeKind::FnPtr { sig: sig_loc },
+            4,
+            false,
+            None,
+            Vec::new(),
+        ));
+        interns.intern_type(mk_plain_desc(
+            t_fn_erased,
+            TypeKind::FnPtr { sig: sig_erased },
+            4,
+            false,
+            None,
+            Vec::new(),
+        ));
+        for (tid, item, sig, link_name) in [
+            (t_fndef_u64, item_fmt_u64, sig_u64, sym_u64),
+            (t_fndef_loc, item_fmt_loc, sig_loc, sym_loc),
+            (t_fndef_bad, item_fmt_bad, sig_u64, sym_bad),
+            (t_fndef_loc_bad, item_fmt_loc_bad, sig_loc, sym_loc_bad),
+        ] {
+            interns.intern_type(mk_plain_desc(
+                tid,
+                TypeKind::FnDef {
+                    def: item.definition,
+                    sig,
+                    instance: Some(DirectItemRef { item, link_name }),
+                },
+                0,
+                false,
+                None,
+                Vec::new(),
+            ));
+        }
+
+        let placeholder_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_val),
+                ty: t_nonnull_unit,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_cb),
+                ty: t_fn_erased,
+                offset: 4,
+            },
+        ];
+        interns.intern_type(TypeDescriptor {
+            id: t_carrier,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 77,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_placeholder,
+                            logical_discr: 0,
+                            fields: placeholder_fields,
+                        },
+                        VariantDescriptor {
+                            name: v_empty,
+                            logical_discr: 1,
+                            fields: Vec::new(),
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).expect("non-zero align")),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_carrier,
+                unsized_tail: None,
+                enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        PerCalleeFixture {
+            interns,
+            t_u64,
+            t_usize,
+            t_unit,
+            t_loc,
+            t_ref_u64,
+            t_ref_loc,
+            t_ref_span,
+            t_ptr_u64,
+            t_ptr_loc,
+            t_ptr_unit,
+            t_nonnull_unit,
+            t_fn_ref_u64,
+            t_fn_ref_loc,
+            t_fn_erased,
+            t_fndef_u64,
+            t_fndef_loc,
+            t_fndef_bad,
+            t_fndef_loc_bad,
+            t_carrier,
+            t_ref_carrier,
+            item_fmt_u64,
+            item_fmt_loc,
+            item_fmt_bad,
+            item_fmt_loc_bad,
+        }
+    }
+
+    fn mk_field_producer(
+        item: ItemId,
+        arg_ref_ty: TypeId,
+        field_ty: TypeId,
+        field_ptr_ty: TypeId,
+        fndef_ty: TypeId,
+        fn_ref_ty: TypeId,
+        fx: &PerCalleeFixture,
+    ) -> Func {
+        Func {
+            item,
+            sig: Signature {
+                arguments: vec![arg_ref_ty],
+                result: fx.t_carrier,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(arg_ref_ty),
+                vdef(field_ptr_ty),
+                vdef(fx.t_ptr_unit),
+                vdef(fx.t_nonnull_unit),
+                vdef(fndef_ty),
+                vdef(fn_ref_ty),
+                vdef(fx.t_fn_erased),
+                vdef(fx.t_carrier),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: field_ty,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: field_ptr_ty,
+                            to: fx.t_ptr_unit,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: fx.t_nonnull_unit,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(2)],
+                        },
+                    ),
+                    Op::value(ValueId(4), OriginId(0), OpKind::Const(ConstTree::Unit)),
+                    Op::value(
+                        ValueId(5),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: ValueId(4),
+                            from: fndef_ty,
+                            to: fn_ref_ty,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(6),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(5),
+                            from: fn_ref_ty,
+                            to: fx.t_fn_erased,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(7),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: fx.t_carrier,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(3), ValueId(6)],
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(7))),
+            }]),
+        }
+    }
+
+    fn mk_nested_loc_formatter(
+        item: ItemId,
+        inner_fndef_ty: TypeId,
+        fx: &PerCalleeFixture,
+    ) -> Func {
+        Func {
+            item,
+            sig: Signature {
+                arguments: vec![fx.t_ref_loc],
+                result: fx.t_u64,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(fx.t_ref_loc),
+                vdef(fx.t_ref_u64),
+                vdef(fx.t_u64),
+                vdef(fx.t_ptr_u64),
+                vdef(fx.t_ptr_unit),
+                vdef(fx.t_nonnull_unit),
+                vdef(inner_fndef_ty),
+                vdef(fx.t_fn_ref_u64),
+                vdef(fx.t_fn_erased),
+                vdef(fx.t_carrier),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: fx.t_u64,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(ValueId(2), OriginId(0), OpKind::Deref(ValueId(1))),
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: fx.t_u64,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(4),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(3),
+                            from: fx.t_ptr_u64,
+                            to: fx.t_ptr_unit,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(5),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: fx.t_nonnull_unit,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(4)],
+                        },
+                    ),
+                    Op::value(ValueId(6), OriginId(0), OpKind::Const(ConstTree::Unit)),
+                    Op::value(
+                        ValueId(7),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: ValueId(6),
+                            from: inner_fndef_ty,
+                            to: fx.t_fn_ref_u64,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(8),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(7),
+                            from: fx.t_fn_ref_u64,
+                            to: fx.t_fn_erased,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(9),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: fx.t_carrier,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(5), ValueId(8)],
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        }
+    }
+
+    fn mk_arith_formatter(fx: &PerCalleeFixture) -> Func {
+        Func {
+            item: fx.item_fmt_bad,
+            sig: Signature {
+                arguments: vec![fx.t_ref_u64],
+                result: fx.t_u64,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(fx.t_ref_u64),
+                vdef(fx.t_ptr_u64),
+                vdef(fx.t_usize),
+                vdef(fx.t_ptr_u64),
+                vdef(fx.t_u64),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    ),
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(1),
+                            r: ValueId(2),
+                            ty: fx.t_ptr_u64,
+                        },
+                    ),
+                    Op::value(ValueId(4), OriginId(0), OpKind::Deref(ValueId(3))),
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        }
+    }
+
+    fn mk_carrier_dispatcher(fx: &PerCalleeFixture) -> Func {
+        Func {
+            item: test_item(214),
+            sig: Signature {
+                arguments: vec![fx.t_ref_carrier],
+                result: fx.t_u64,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(fx.t_ref_carrier),
+                vdef(fx.t_carrier),
+                vdef(fx.t_nonnull_unit),
+                vdef(fx.t_carrier),
+                vdef(fx.t_fn_erased),
+                vdef(fx.t_u64),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(ValueId(1), OriginId(0), OpKind::Deref(ValueId(0))),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Field {
+                            base: ValueId(1),
+                            variant: Some(0),
+                            field: 0,
+                        },
+                    ),
+                    Op::value(ValueId(3), OriginId(0), OpKind::Deref(ValueId(0))),
+                    Op::value(
+                        ValueId(4),
+                        OriginId(0),
+                        OpKind::Field {
+                            base: ValueId(3),
+                            variant: Some(0),
+                            field: 1,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(5),
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: RCallee::Indirect {
+                                function: ValueId(4),
+                                signature: fx.t_fn_erased,
+                            },
+                            args: vec![ValueId(2)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }]),
+        }
+    }
+
+    #[test]
+    fn per_callee_erased_adt_safety_isolates_safe_and_nested_formatters_from_unsafe_siblings() {
+        let fx = build_per_callee_fixture();
+
+        let f_dangling = Func {
+            item: test_item(201),
+            sig: Signature {
+                arguments: vec![fx.t_ptr_unit],
+                result: fx.t_usize,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(fx.t_ptr_unit), vdef(fx.t_usize)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op::value(
+                    ValueId(1),
+                    OriginId(0),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(0),
+                        from: fx.t_ptr_unit,
+                        to: fx.t_usize,
+                    },
+                )],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+        let f_fmt_u64 = Func {
+            item: fx.item_fmt_u64,
+            sig: Signature {
+                arguments: vec![fx.t_ref_u64],
+                result: fx.t_u64,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(fx.t_ref_u64), vdef(fx.t_u64)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op::value(
+                    ValueId(1),
+                    OriginId(0),
+                    OpKind::Deref(ValueId(0)),
+                )],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+        let f_fmt_bad = mk_arith_formatter(&fx);
+        let f_fmt_loc = mk_nested_loc_formatter(fx.item_fmt_loc, fx.t_fndef_u64, &fx);
+        let f_fmt_loc_bad = mk_nested_loc_formatter(fx.item_fmt_loc_bad, fx.t_fndef_bad, &fx);
+
+        let f_prod_u64 = mk_field_producer(
+            test_item(210),
+            fx.t_ref_loc,
+            fx.t_u64,
+            fx.t_ptr_u64,
+            fx.t_fndef_u64,
+            fx.t_fn_ref_u64,
+            &fx,
+        );
+        let f_prod_loc = mk_field_producer(
+            test_item(211),
+            fx.t_ref_span,
+            fx.t_loc,
+            fx.t_ptr_loc,
+            fx.t_fndef_loc,
+            fx.t_fn_ref_loc,
+            &fx,
+        );
+        let f_prod_bad = mk_field_producer(
+            test_item(212),
+            fx.t_ref_loc,
+            fx.t_u64,
+            fx.t_ptr_u64,
+            fx.t_fndef_bad,
+            fx.t_fn_ref_u64,
+            &fx,
+        );
+        let f_prod_loc_bad = mk_field_producer(
+            test_item(213),
+            fx.t_ref_span,
+            fx.t_loc,
+            fx.t_ptr_loc,
+            fx.t_fndef_loc_bad,
+            fx.t_fn_ref_loc,
+            &fx,
+        );
+        let f_dispatch = mk_carrier_dispatcher(&fx);
+
+        let program = [
+            (&f_dangling, &fx.interns),
+            (&f_fmt_u64, &fx.interns),
+            (&f_fmt_bad, &fx.interns),
+            (&f_fmt_loc, &fx.interns),
+            (&f_fmt_loc_bad, &fx.interns),
+            (&f_prod_u64, &fx.interns),
+            (&f_prod_loc, &fx.interns),
+            (&f_prod_bad, &fx.interns),
+            (&f_prod_loc_bad, &fx.interns),
+            (&f_dispatch, &fx.interns),
+        ];
+        let key = (fx.t_carrier, 0, 0);
+        let facts = compute_erased_cast_facts(&program, true);
+        assert!(facts.non_arith_zst_erasers.is_empty());
+        assert!(
+            facts.safe_erased_adt_fields.is_empty(),
+            "whole-field safety must fail closed when any callee is unsafe: {facts:?}"
+        );
+        assert!(facts
+            .safe_erased_adt_callees
+            .contains(&(key, fx.item_fmt_u64)));
+        assert!(facts
+            .safe_erased_adt_callees
+            .contains(&(key, fx.item_fmt_loc)));
+        assert!(!facts
+            .safe_erased_adt_callees
+            .contains(&(key, fx.item_fmt_bad)));
+        assert!(
+            !facts
+                .safe_erased_adt_callees
+                .contains(&(key, fx.item_fmt_loc_bad)),
+            "nested formatter erasing into an unsafe callee must fail closed: {facts:?}"
+        );
+        assert_eq!(facts.adt_key_fn_fidx.get(&key), Some(&1));
+        assert!(!facts.is_safe_adt_field_for_callee(key, None));
+        assert!(facts.is_safe_adt_field_for_callee(key, Some(fx.item_fmt_u64)));
+        assert!(facts.is_safe_adt_field_for_callee(key, Some(fx.item_fmt_loc)));
+        assert!(!facts.is_safe_adt_field_for_callee(key, Some(fx.item_fmt_bad)));
+
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::Opts::default()
+        };
+        let summary = ItemSummary::synthetic_available(JsName::from("per_callee_test"), None);
+        let mode_for = |func: &Func| {
+            let plan = crate::lower::fuse::plan(func, None, &fx.interns.types, &fx.interns, &opts);
+            let mut cx = JsCx::with_plans(
+                func,
+                &plan,
+                &fx.interns.types,
+                &fx.interns,
+                &opts,
+                &summary,
+                ProgramPlans::default(),
+            );
+            cx.set_erased_cast_facts(Some(&facts));
+            cx.field_raw_view_mode(ValueId(1))
+        };
+        assert_eq!(
+            mode_for(&f_prod_u64),
+            FieldRawViewMode::SingleElementOnly {
+                elide_field_ptr: false,
+            }
+        );
+        assert_eq!(
+            mode_for(&f_prod_loc),
+            FieldRawViewMode::SingleElementOnly {
+                elide_field_ptr: false,
+            }
+        );
+        assert_eq!(mode_for(&f_prod_bad), FieldRawViewMode::General);
+        assert_eq!(mode_for(&f_prod_loc_bad), FieldRawViewMode::General);
+
+        // Stage-2 violation (`SetField` mutating `formatter`) must disqualify EVERY per-callee entry.
+        let f_set_field = Func {
+            item: test_item(299),
+            sig: Signature {
+                arguments: vec![fx.t_carrier, fx.t_fn_erased],
+                result: fx.t_unit,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(fx.t_carrier), vdef(fx.t_fn_erased)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![Op::effect(
+                    OriginId(0),
+                    OpKind::SetField {
+                        base: ValueId(0),
+                        variant: Some(0),
+                        field: 1,
+                        v: ValueId(1),
+                    },
+                )],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let mut stage2_bad_prog = program.to_vec();
+        stage2_bad_prog.push((&f_set_field, &fx.interns));
+        let stage2_bad = compute_erased_cast_facts(&stage2_bad_prog, true);
+        assert!(stage2_bad.safe_erased_adt_fields.is_empty());
+        assert!(stage2_bad.safe_erased_adt_callees.is_empty());
+        assert!(stage2_bad.adt_key_fn_fidx.is_empty());
+    }
 }

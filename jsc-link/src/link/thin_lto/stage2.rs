@@ -43,14 +43,18 @@ use crate::link::partition::{
 use crate::lower::bigint::BigIntNames;
 use crate::lower::bstr::FatStrOptCtx;
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+use crate::lower::js::ptr::ErasedCastFacts;
 use crate::lower::js::unsize::VtableIndex;
 use crate::opt::devirtualize::{DevirtStats, WorldClosure};
 use crate::opt::inline::{InlineConfig, InlineStats, Metadata};
-use crate::opt::pass_config::PassConfig;
+use crate::opt::pass_config::{PassConfig, PassGroup};
 use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
+use crate::plan::flat_i64_array::{
+    compute_post_o_ir_live_set, FlatI64ArrayPlan, FLAT_I64_ARRAY_LOWERING_READY,
+};
 use crate::plan::ir_cost::estimate_inline_cost;
 use crate::plan::native_types::ReprOutcome;
 use crate::plan::pod_flat::PodFlatPlan;
@@ -93,6 +97,7 @@ pub(crate) struct ThinLtoRunResult {
     pub(crate) added_items: bool,
     pub(crate) byte_views: ByteViewPlan,
     pub(crate) heap: HeapPlan,
+    pub(crate) needs_box_sym_non_enum: bool,
 }
 
 /// Read-only lowering parameters shared across `build_funcs` and Phase C in [`ThinLtoLowerer`].
@@ -104,6 +109,8 @@ pub(crate) struct ThinLtoLowerEnv<'a> {
     pub(crate) byte_views: ByteViewPlan,
     pub(crate) heap: &'a HeapPlan,
     pub(crate) pod_flat: &'a PodFlatPlan,
+    pub(crate) flat_i64_array: &'a FlatI64ArrayPlan,
+    pub(crate) erased_cast_facts: Option<&'a ErasedCastFacts>,
     pub(crate) sentinel_none: Option<&'a JsName>,
     pub(crate) fat_str: bool,
     pub(crate) track_panic_unwind: bool,
@@ -149,8 +156,14 @@ pub(crate) struct ThinLtoMissGroup {
     /// Per-partition identity-free array parameter bitmasks (used in incremental mode so sibling
     /// miss partitions never observe each other's array-parameter proofs).
     pub(crate) id_free_array_params: BTreeMap<JsName, u64>,
-    /// Per-partition windowed chunk-slice parameter bitmasks (incremental mode).
+    /// Per-partition windowed chunk-slice parameter bitmasks (post-ABI when `abi_plan` is active).
     pub(crate) windowed_chunk_slice_params: BTreeMap<JsName, u64>,
+    /// Pre-ABI windowed chunk-slice bitmasks restored if `abi_plan` rolls back in Phase C / Stage 7.
+    pub(crate) pre_abi_windowed_chunk_slice_params: BTreeMap<JsName, u64>,
+    /// Untouched baseline functions in this partition whose lowering depended on a post-ABI
+    /// windowed chunk-slice mask that differs from `pre_abi_windowed_chunk_slice_params`.
+    pub(crate) windowed_fallback_touched:
+        BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
 }
 
 /// Final surviving partition-local flat-ABI facts for one miss partition (after any fallback).
@@ -178,6 +191,12 @@ pub(crate) struct ThinLtoLowerBatchInput<'a> {
     pub(crate) fat_region: &'a InstalledFatRegion,
     pub(crate) fat_str_opt: &'a FatStrOptCtx,
     pub(crate) windowed_chunk_slice_params: &'a BTreeMap<JsName, u64>,
+    /// Pre-ABI whole-program windowed chunk-slice bitmasks restored on ABI fallback in bounded B1 mode.
+    pub(crate) pre_abi_windowed_chunk_slice_params: &'a BTreeMap<JsName, u64>,
+    /// Functions whose lowering depends on a post-ABI whole-program windowed chunk-slice mask that
+    /// differs from `pre_abi_windowed_chunk_slice_params`, re-lowered on ABI rollback.
+    pub(crate) windowed_fallback_funcs:
+        BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     pub(crate) plain_box_only: bool,
     pub(crate) spill_prefix: &'a str,
     pub(crate) sentinel_err: &'a JsName,
@@ -208,6 +227,7 @@ pub(crate) struct ThinLtoLowerBatchOutput {
     pub(crate) part_abi_summary: BTreeMap<usize, PartitionAbiSummary>,
     pub(crate) abi_json: Option<String>,
     pub(crate) added_items: bool,
+    pub(crate) any_needs_box_sym_non_enum: bool,
 }
 
 /// Inputs passed to [`ThinLtoLowerer::build_indexes`] so the driver can build scoped or
@@ -284,6 +304,7 @@ struct PreparedCachedItem {
     dts: Option<crate::dts::Dts>,
     zombies: Vec<Zombie>,
     refs_changed: bool,
+    needs_box_sym_non_enum: bool,
 }
 
 struct PreparedCachedSynth {
@@ -326,6 +347,7 @@ struct HitSpliceState {
     max_spills: u32,
     any_sentinel_err: bool,
     added_items: bool,
+    any_needs_box_sym_non_enum: bool,
 }
 
 type PreAbiFuncMap = BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>;
@@ -424,6 +446,9 @@ pub(crate) fn run_thin_lto_with_cgu(
             part_lookups,
         )
     });
+    if plan.any_missing_summary {
+        spliced.any_needs_box_sym_non_enum = true;
+    }
     let mut extra_reachable: Vec<JsName> = Vec::new();
     let extra_miss_offered = crate::profile::time("thin_lto.hit_extra", || {
         collect_extra_hit_misses(
@@ -555,6 +580,7 @@ pub(crate) fn run_thin_lto_with_cgu(
             added_items: spliced.added_items,
             byte_views,
             heap,
+            needs_box_sym_non_enum: spliced.any_needs_box_sym_non_enum,
         }
     })
 }
@@ -792,6 +818,7 @@ fn run_thin_lto_misses(
             })
         });
 
+    let empty_flat_i64_array = FlatI64ArrayPlan::default();
     let mut built_funcs = std::mem::take(&mut plan.prebuilt_funcs);
     let missing_build_list: Vec<JsName> = build_list
         .iter()
@@ -807,6 +834,8 @@ fn run_thin_lto_misses(
             byte_views: plan.byte_views,
             heap: &plan.heap,
             pod_flat: &plan.pod_flat,
+            flat_i64_array: &empty_flat_i64_array,
+            erased_cast_facts: plan.erased_cast_facts.as_ref(),
             sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
@@ -909,6 +938,8 @@ fn run_thin_lto_misses(
             byte_views: eff_heap.byte_views,
             heap: &eff_heap.heap,
             pod_flat: &plan.pod_flat,
+            flat_i64_array: &empty_flat_i64_array,
+            erased_cast_facts: plan.erased_cast_facts.as_ref(),
             sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
@@ -1071,6 +1102,23 @@ fn run_thin_lto_misses(
     }
 
     let passes = PassConfig::from_opts(opts);
+    // Whole-program B1 #2b: `FlatI64ArrayPlan` over post-O functions before `abi_flat` so
+    // committed flat `i64`/`u64` arrays stay opaque to flat-ABI splitting.
+    let flat_i64_array = if run_whole_program_b1
+        && FLAT_I64_ARRAY_LOWERING_READY
+        && passes.group_enabled(PassGroup::I64Pair)
+        && !eff_heap.byte_views.raw_byte_derefs()
+    {
+        crate::profile::time("thin_lto.b1_flat_i64_array", || {
+            let all_refs = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
+            let post_o_live =
+                compute_post_o_ir_live_set(table, &all_refs, &repr.bodies, &live, opts);
+            FlatI64ArrayPlan::analyze(table, &all_refs, &repr.bodies, &post_o_live, opts)
+        })
+    } else {
+        FlatI64ArrayPlan::default()
+    };
+
     // Step 3b-2: Parallel partition-local `AbiPlan` + `LocalAbiScreener` over immutable `table`.
     let run_abi_flat = passes.flat_abi() && !crate::link::is_chunked(opts, table);
     let part_abis: Vec<AbiPlan> = if run_abi_flat && !part_pre_abi.is_empty() {
@@ -1089,6 +1137,8 @@ fn run_thin_lto_misses(
             byte_views: eff_heap.byte_views,
             heap: &eff_heap.heap,
             pod_flat: &plan.pod_flat,
+            flat_i64_array: &flat_i64_array,
+            erased_cast_facts: plan.erased_cast_facts.as_ref(),
             sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
@@ -1113,6 +1163,12 @@ fn run_thin_lto_misses(
             .collect()
     };
 
+    let post_abi_win_cfg = PostAbiWindowedCfg {
+        run_whole_program_b1,
+        opts,
+        raw_byte_derefs: eff_heap.byte_views.raw_byte_derefs(),
+        pod_flat: &plan.pod_flat,
+    };
     let (rewritten_funcs, miss_groups) = install_and_rewrite_partition_abis(
         table,
         &mut defined,
@@ -1123,7 +1179,55 @@ fn run_thin_lto_misses(
         part_array_params,
         extra_miss_offered,
         extra_pre_abi,
+        post_abi_win_cfg,
     );
+
+    // Post-ABI whole-program windowed chunk-slice parameters in bounded B1 mode (keeping pre-ABI
+    // `pre_abi_global_windowed` and `windowed_fallback_funcs` for fail-closed ABI rollback).
+    let pre_abi_global_windowed = global_windowed.clone();
+    let mut windowed_fallback_funcs: AbiRewrittenFuncMap = BTreeMap::new();
+    if run_whole_program_b1
+        && opts.is_optimized()
+        && !eff_heap.byte_views.raw_byte_derefs()
+        && miss_groups.iter().any(|g| !g.abi_plan.is_empty())
+    {
+        let (post_abi_windowed, fallback) =
+            crate::profile::time("thin_lto.b1_windowed_post_abi", || {
+                compute_whole_program_post_abi_windowed(
+                    table,
+                    &rewritten_funcs,
+                    &miss_groups,
+                    &live,
+                    &repr.bodies,
+                    &plan.pod_flat,
+                    &fat_region,
+                    plan.fat_str,
+                    &pre_abi_global_windowed,
+                )
+            });
+        global_windowed = post_abi_windowed;
+        windowed_fallback_funcs = fallback;
+    }
+
+    // Whole-program B1 post-ABI `ErasedCastFacts` refresh when Stage 1c failed closed or
+    // disqualified an ADT candidate that post-O inlining / `repr.bodies` may have cleared.
+    let refreshed_erased_cast = if run_whole_program_b1
+        && opts.is_optimized()
+        && (plan.erased_cast_facts.is_none() || plan.had_disqualified_erased_adt_candidate)
+    {
+        Some(crate::profile::time("thin_lto.b1_post_abi_ecast", || {
+            compute_post_abi_erased_cast_facts(table, &rewritten_funcs, &repr.bodies, &live, opts)
+        }))
+    } else {
+        None
+    };
+    let erased_cast_changed = refreshed_erased_cast
+        .as_ref()
+        .is_some_and(|fresh| fresh != &plan.erased_cast_facts);
+    let effective_erased_cast_facts = match &refreshed_erased_cast {
+        Some(fresh) => fresh.as_ref(),
+        None => plan.erased_cast_facts.as_ref(),
+    };
 
     // Whole-program B1 #3: `SoaPlan` over `AbiRewritten` functions.
     let soa_plan = if run_whole_program_b1
@@ -1152,8 +1256,8 @@ fn run_thin_lto_misses(
     };
 
     // Skip disk persistence whenever region-scoped `fat_str` mutates global vtables/adapters,
-    // post-O `prune_invoke` saw a witness failure, or post-O `byte_views`/`HeapPlan` diverged on
-    // link-facade-observable flags from Stage 1's warm-hit plan.
+    // post-O `prune_invoke` saw a witness failure, or post-O `byte_views`/`HeapPlan`/`ErasedCastFacts`
+    // diverged on link-facade-observable flags from Stage 1's warm-hit plan.
     let post_o_facade_changed = eff_heap.byte_views.raw_byte_derefs()
         != plan.byte_views.raw_byte_derefs()
         || eff_heap.heap.typed_heap_mode != plan.heap.typed_heap_mode
@@ -1165,7 +1269,8 @@ fn run_thin_lto_misses(
         || eff_heap.heap.all_non_adt_boxed != plan.heap.all_non_adt_boxed
         || eff_heap.heap.boxed_defs != plan.heap.boxed_defs
         || eff_heap.heap.boxed_non_adt_keys != plan.heap.boxed_non_adt_keys
-        || eff_heap.heap.packed_arr_vec_types != plan.heap.packed_arr_vec_types;
+        || eff_heap.heap.packed_arr_vec_types != plan.heap.packed_arr_vec_types
+        || erased_cast_changed;
     let skip_disk_persist =
         fat_region.is_enabled() || post_o_witnesses_failed > 0 || post_o_facade_changed;
     let cache_enabled = cache.is_some() && !skip_disk_persist;
@@ -1188,6 +1293,8 @@ fn run_thin_lto_misses(
                 byte_views: eff_heap.byte_views,
                 heap: &eff_heap.heap,
                 pod_flat: &plan.pod_flat,
+                flat_i64_array: &flat_i64_array,
+                erased_cast_facts: effective_erased_cast_facts,
                 sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
                 fat_str: plan.fat_str,
                 track_panic_unwind: plan.track_panic_unwind,
@@ -1197,6 +1304,8 @@ fn run_thin_lto_misses(
             fat_region: &fat_region,
             fat_str_opt: &fat_str_opt,
             windowed_chunk_slice_params: &global_windowed,
+            pre_abi_windowed_chunk_slice_params: &pre_abi_global_windowed,
+            windowed_fallback_funcs,
             plain_box_only: eff_heap.plain_box_only,
             spill_prefix: &plan.spill_prefix,
             sentinel_err: &plan.sentinel_err,
@@ -1253,6 +1362,7 @@ fn run_thin_lto_misses(
     plan.heap = eff_heap.heap;
 
     spliced.added_items |= miss_out.added_items;
+    spliced.any_needs_box_sym_non_enum |= miss_out.any_needs_box_sym_non_enum;
     spliced.outcomes.extend(miss_out.outcomes);
     reachable_mut
 }
@@ -1686,6 +1796,7 @@ fn lookup_cached_partitions(
                         dts: item_cache.dts,
                         zombies: item_cache.zombies.into_iter().map(Into::into).collect(),
                         refs_changed: item_cache.refs_changed,
+                        needs_box_sym_non_enum: item_cache.needs_box_sym_non_enum,
                     })
                 })
                 .collect();
@@ -1731,6 +1842,7 @@ fn splice_hit_partitions(
         max_spills: 0,
         any_sentinel_err: false,
         added_items: false,
+        any_needs_box_sym_non_enum: false,
     };
 
     let total_hits: usize = part_lookups
@@ -1802,6 +1914,7 @@ fn splice_hit_partitions(
                     }
                     std::cmp::Ordering::Equal => {
                         let item_cache = slot.take().expect("invariant: hit item populated");
+                        state.any_needs_box_sym_non_enum |= item_cache.needs_box_sym_non_enum;
                         let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
                         let bytes_jir = item_cache.js.len();
                         for r in &item_cache.refs {
@@ -3434,14 +3547,17 @@ fn plan_and_screen_miss_partitions(
     part_array_params: &[ArrayParamMaps],
 ) -> Vec<AbiPlan> {
     let op_policy = crate::analysis::reach::InterceptedOpPolicy::from_heap(env.heap, env.fat_str);
-    let opaque_types: Option<BTreeSet<TypeId>> =
-        if committed_native_types.is_empty() && plan.pod_flat.is_empty() {
-            None
-        } else {
-            let mut set = committed_native_types.clone();
-            set.extend(plan.pod_flat.types());
-            Some(set)
-        };
+    let opaque_types: Option<BTreeSet<TypeId>> = if committed_native_types.is_empty()
+        && plan.pod_flat.is_empty()
+        && env.flat_i64_array.is_empty()
+    {
+        None
+    } else {
+        let mut set = committed_native_types.clone();
+        set.extend(plan.pod_flat.types());
+        set.extend(env.flat_i64_array.types());
+        Some(set)
+    };
 
     let run_one = |pos: usize, entry: &PartitionPreAbi| {
         let part_funcs = &entry.funcs;
@@ -3536,11 +3652,195 @@ fn plan_and_screen_miss_partitions(
         .collect()
 }
 
+struct PostAbiWindowedCfg<'a> {
+    run_whole_program_b1: bool,
+    opts: &'a Opts,
+    raw_byte_derefs: bool,
+    pod_flat: &'a PodFlatPlan,
+}
+
+fn collect_changed_windowed_targets(
+    pre_abi: &BTreeMap<JsName, u64>,
+    post_abi: &BTreeMap<JsName, u64>,
+) -> BTreeSet<JsName> {
+    let mut changed = BTreeSet::new();
+    for (name, &mask) in post_abi {
+        if pre_abi.get(name).copied() != Some(mask) {
+            changed.insert(name.clone());
+        }
+    }
+    for (name, &mask) in pre_abi {
+        if post_abi.get(name).copied() != Some(mask) {
+            changed.insert(name.clone());
+        }
+    }
+    changed
+}
+
+fn func_calls_any_target(
+    func: &Func,
+    interns: &Interns,
+    retargets: &crate::lower::CallRetargets,
+    targets: &BTreeSet<JsName>,
+) -> bool {
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                callee: RCallee::Direct { item, link_name },
+                ..
+            } = &op.kind
+            {
+                if let Some(retargeted) = retargets.get(item) {
+                    if targets.contains(retargeted) {
+                        return true;
+                    }
+                }
+                if let Some(sym) = interns.str(*link_name) {
+                    if targets.contains(sym) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_windowed_fallback_funcs<'a, S, R>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &AbiRewrittenFuncMap,
+    changed: &BTreeSet<JsName>,
+    skip_name: S,
+    retargets_for: R,
+) -> AbiRewrittenFuncMap
+where
+    S: Fn(&JsName) -> bool,
+    R: Fn(&JsName) -> Cow<'a, crate::lower::CallRetargets>,
+{
+    if changed.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut out: AbiRewrittenFuncMap = BTreeMap::new();
+    for (name, res) in funcs {
+        if skip_name(name) {
+            continue;
+        }
+        let affected = if changed.contains(name) {
+            true
+        } else if let (Ok(vf), Some(interns)) =
+            (res, table.get(name).and_then(|it| it.jir.interns()))
+        {
+            let retargets = retargets_for(name);
+            func_calls_any_target(vf.as_func(), interns, &retargets, changed)
+        } else {
+            false
+        };
+        if affected {
+            out.insert(name.clone(), res.clone());
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes whole-program post-ABI windowed chunk-slice params across disjoint partition AbiPlans and backs up callers for rollback"
+)]
+fn compute_whole_program_post_abi_windowed(
+    table: &BTreeMap<JsName, LinkItem>,
+    rewritten_funcs: &AbiRewrittenFuncMap,
+    miss_groups: &[ThinLtoMissGroup],
+    live: &BTreeSet<JsName>,
+    repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+    pod_flat: &PodFlatPlan,
+    fat_region: &InstalledFatRegion,
+    fat_str: bool,
+    pre_abi_windowed: &BTreeMap<JsName, u64>,
+) -> (BTreeMap<JsName, u64>, AbiRewrittenFuncMap) {
+    let mut item_to_group: BTreeMap<&JsName, usize> = BTreeMap::new();
+    for (g_idx, group) in miss_groups.iter().enumerate() {
+        for name in group.offered_items.iter().chain(group.abi_clones.iter()) {
+            item_to_group.insert(name, g_idx);
+        }
+    }
+    let post_abi_live: BTreeSet<JsName> = live
+        .iter()
+        .filter(|name| !repr_bodies.contains_key(*name))
+        .cloned()
+        .collect();
+    let retargets_for = |caller: &JsName| -> Cow<'_, crate::lower::CallRetargets> {
+        let abi_plan = item_to_group.get(caller).map(|&g| &miss_groups[g].abi_plan);
+        let is_fat = fat_region.is_fat(caller, fat_str, abi_plan);
+        let plan_retargets = abi_plan.map_or(crate::lower::EMPTY_CALL_RETARGETS, |abi| {
+            abi.call_retargets(caller)
+        });
+        match fat_region.merged_retargets(is_fat, plan_retargets) {
+            Some(merged) => Cow::Owned(merged),
+            None => Cow::Borrowed(plan_retargets),
+        }
+    };
+    let post_abi_windowed =
+        crate::analysis::heap::compute_windowed_chunk_slice_params_post_abi_with(
+            table,
+            rewritten_funcs,
+            &post_abi_live,
+            Some(pod_flat),
+            |name, item| {
+                let &g_idx = item_to_group.get(name)?;
+                miss_groups[g_idx].abi_plan.target_signature(name, item)
+            },
+            retargets_for,
+        );
+    let changed = collect_changed_windowed_targets(pre_abi_windowed, &post_abi_windowed);
+    let fallback = collect_windowed_fallback_funcs(
+        table,
+        rewritten_funcs,
+        &changed,
+        |name| repr_bodies.contains_key(name),
+        retargets_for,
+    );
+    (post_abi_windowed, fallback)
+}
+
+fn compute_post_abi_erased_cast_facts(
+    table: &BTreeMap<JsName, LinkItem>,
+    rewritten_funcs: &AbiRewrittenFuncMap,
+    repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+) -> Option<ErasedCastFacts> {
+    if !opts.is_optimized() {
+        return None;
+    }
+    let mut all_funcs: Vec<(&Func, &Interns)> = Vec::new();
+    let mut allow_non_arith_zst = true;
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn || repr_bodies.contains_key(name) {
+            continue;
+        }
+        if let Some(Ok(func)) = rewritten_funcs.get(name) {
+            let interns = item.jir.interns()?;
+            all_funcs.push((func.as_func(), interns));
+        } else if item.js.is_empty() || item.js.contains("__rt.thin(") {
+            return None;
+        } else {
+            allow_non_arith_zst = false;
+        }
+    }
+    Some(crate::lower::js::ptr::compute_erased_cast_facts(
+        &all_funcs,
+        allow_non_arith_zst,
+    ))
+}
+
 /// Installs disjoint per-partition ABI clones on the main thread, saves PreAbi backups of
 /// rewritten items for fail-closed fallback, and advances `PreAbi -> AbiRewritten`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "installs per-partition ABI clones, updates defined/live, and rewrites PreAbi funcs into ThinLtoMissGroups"
+    reason = "installs per-partition ABI clones, updates defined/live, computes Mode B post-ABI windowed params, and rewrites PreAbi funcs into ThinLtoMissGroups"
 )]
 fn install_and_rewrite_partition_abis(
     table: &mut BTreeMap<JsName, LinkItem>,
@@ -3552,6 +3852,7 @@ fn install_and_rewrite_partition_abis(
     mut part_array_params: Vec<ArrayParamMaps>,
     extra_miss_offered: Vec<JsName>,
     extra_pre_abi: PreAbiFuncMap,
+    win_cfg: PostAbiWindowedCfg<'_>,
 ) -> (AbiRewrittenFuncMap, Vec<ThinLtoMissGroup>) {
     let mut rewritten_funcs: AbiRewrittenFuncMap = BTreeMap::new();
     let mut miss_groups: Vec<ThinLtoMissGroup> =
@@ -3565,7 +3866,7 @@ fn install_and_rewrite_partition_abis(
         mut part_abi,
     ) in part_pre_abi.into_iter().zip(part_abis)
     {
-        let (id_free_array_params, windowed_chunk_slice_params) =
+        let (id_free_array_params, mut windowed_chunk_slice_params) =
             array_params_iter.next().unwrap_or_default();
         let work = &partitions[part_idx];
         if !part_abi.is_empty() {
@@ -3589,6 +3890,8 @@ fn install_and_rewrite_partition_abis(
             let rewrite_failed = ok_before
                 .iter()
                 .any(|name| part_rewritten.get(name).is_some_and(Result::is_err));
+            let mut pre_abi_windowed_chunk_slice_params = BTreeMap::new();
+            let mut windowed_fallback_touched = BTreeMap::new();
             if rewrite_failed {
                 // Fail closed immediately: undo clones and restore untouched baseline IR for P.
                 for clone in &abi_clones {
@@ -3617,6 +3920,37 @@ fn install_and_rewrite_partition_abis(
                     defined.insert(se.clone());
                     live.insert(se.clone());
                 }
+                if !win_cfg.run_whole_program_b1
+                    && win_cfg.opts.is_optimized()
+                    && !win_cfg.raw_byte_derefs
+                {
+                    let part_scope: BTreeSet<JsName> = part_rewritten.keys().cloned().collect();
+                    let post_abi_windowed =
+                        crate::analysis::heap::compute_windowed_chunk_slice_params_post_abi(
+                            table,
+                            &part_rewritten,
+                            &part_scope,
+                            Some(win_cfg.pod_flat),
+                            &part_abi,
+                            |caller| Cow::Borrowed(part_abi.call_retargets(caller)),
+                        );
+                    let changed = collect_changed_windowed_targets(
+                        &windowed_chunk_slice_params,
+                        &post_abi_windowed,
+                    );
+                    if !changed.is_empty() {
+                        let clone_set: BTreeSet<&JsName> = abi_clones.iter().collect();
+                        windowed_fallback_touched = collect_windowed_fallback_funcs(
+                            table,
+                            &part_rewritten,
+                            &changed,
+                            |name| pre_abi_touched.contains_key(name) || clone_set.contains(name),
+                            |caller| Cow::Borrowed(part_abi.call_retargets(caller)),
+                        );
+                    }
+                    pre_abi_windowed_chunk_slice_params = windowed_chunk_slice_params;
+                    windowed_chunk_slice_params = post_abi_windowed;
+                }
             }
             rewritten_funcs.extend(part_rewritten);
             miss_groups.push(ThinLtoMissGroup {
@@ -3627,6 +3961,8 @@ fn install_and_rewrite_partition_abis(
                 pre_abi_touched,
                 id_free_array_params,
                 windowed_chunk_slice_params,
+                pre_abi_windowed_chunk_slice_params,
+                windowed_fallback_touched,
             });
         } else {
             rewritten_funcs.extend(AbiPlan::default().rewrite_verified(part_funcs, table));
@@ -3638,6 +3974,8 @@ fn install_and_rewrite_partition_abis(
                 pre_abi_touched: BTreeMap::new(),
                 id_free_array_params,
                 windowed_chunk_slice_params,
+                pre_abi_windowed_chunk_slice_params: BTreeMap::new(),
+                windowed_fallback_touched: BTreeMap::new(),
             });
         }
     }
@@ -3651,6 +3989,8 @@ fn install_and_rewrite_partition_abis(
             pre_abi_touched: BTreeMap::new(),
             id_free_array_params: BTreeMap::new(),
             windowed_chunk_slice_params: BTreeMap::new(),
+            pre_abi_windowed_chunk_slice_params: BTreeMap::new(),
+            windowed_fallback_touched: BTreeMap::new(),
         });
     }
     (rewritten_funcs, miss_groups)
@@ -7744,5 +8084,159 @@ mod tests {
         ]
         .into();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn post_abi_windowed_fallback_captures_changed_callees_and_callers() {
+        use std::borrow::Cow;
+        use std::sync::Arc;
+
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, PreAbi, RCallee, RTerm};
+        use rcgjs_object::jir::summary::ItemSummary;
+
+        use crate::item::{ItemMap, LinkJir};
+
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let sym_callee = interns.intern_str("callee");
+        let sym_canonical = interns.intern_str("canonical");
+        let sym_other = interns.intern_str("other");
+        let shared_interns = Arc::new(interns);
+
+        let mk_fn = |item_hash: u64, target_item: ItemId, target_sym| {
+            let sig = Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(fn_item_id(item_hash, 1), sig);
+            let p0 = b.param(U32, OriginId(0));
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: target_item,
+                        link_name: target_sym,
+                    },
+                    args: vec![p0],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            b.finish()
+                .into_verified_with_interns::<PreAbi>(&shared_interns)
+                .expect("valid test func")
+                .into_abi_rewritten_unchanged()
+        };
+
+        let mk_leaf = |item_hash: u64| {
+            let sig = Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(fn_item_id(item_hash, 1), sig);
+            let p0 = b.param(U32, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p0)));
+            b.finish()
+                .into_verified_with_interns::<PreAbi>(&shared_interns)
+                .expect("valid leaf func")
+                .into_abi_rewritten_unchanged()
+        };
+
+        let mk_table_item = |name: &str| LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            synthesized: None,
+            jir: LinkJir::SummaryOnly {
+                summary: Box::new(ItemSummary::synthetic_available(
+                    JsName::new(name.to_owned()),
+                    None,
+                )),
+                linked_interns: Some(Arc::clone(&shared_interns)),
+            },
+        };
+
+        let n_callee = JsName::new("callee".to_owned());
+        let n_clone = JsName::new("canonical$n1".to_owned());
+        let n_caller_direct = JsName::new("caller_direct".to_owned());
+        let n_caller_retarget = JsName::new("caller_retarget".to_owned());
+        let n_unrelated = JsName::new("unrelated".to_owned());
+        let canonical_id = fn_item_id(50, 1);
+
+        let mut table = BTreeMap::new();
+        for name in [
+            "callee",
+            "canonical$n1",
+            "caller_direct",
+            "caller_retarget",
+            "unrelated",
+        ] {
+            table.insert(JsName::new(name.to_owned()), mk_table_item(name));
+        }
+
+        let mut funcs: super::AbiRewrittenFuncMap = BTreeMap::new();
+        funcs.insert(n_callee.clone(), Ok(mk_leaf(1)));
+        funcs.insert(n_clone.clone(), Ok(mk_leaf(2)));
+        funcs.insert(
+            n_caller_direct.clone(),
+            Ok(mk_fn(3, fn_item_id(1, 1), sym_callee)),
+        );
+        funcs.insert(
+            n_caller_retarget.clone(),
+            Ok(mk_fn(4, canonical_id, sym_canonical)),
+        );
+        funcs.insert(
+            n_unrelated.clone(),
+            Ok(mk_fn(5, fn_item_id(99, 1), sym_other)),
+        );
+
+        let pre_abi: BTreeMap<JsName, u64> = [(n_callee.clone(), 0b01)].into();
+        let post_abi: BTreeMap<JsName, u64> =
+            [(n_callee.clone(), 0b10), (n_clone.clone(), 0b01)].into();
+        let changed = super::collect_changed_windowed_targets(&pre_abi, &post_abi);
+        assert!(changed.contains(&n_callee));
+        assert!(changed.contains(&n_clone));
+
+        let mut retarget_map: crate::lower::CallRetargets = BTreeMap::new();
+        retarget_map.insert(canonical_id, n_clone.clone());
+
+        let fallback = super::collect_windowed_fallback_funcs(
+            &table,
+            &funcs,
+            &changed,
+            |_| false,
+            |caller| {
+                if caller == &n_caller_retarget {
+                    Cow::Borrowed(&retarget_map)
+                } else {
+                    Cow::Borrowed(crate::lower::EMPTY_CALL_RETARGETS)
+                }
+            },
+        );
+        assert!(fallback.contains_key(&n_callee));
+        assert!(fallback.contains_key(&n_clone));
+        assert!(fallback.contains_key(&n_caller_direct));
+        assert!(fallback.contains_key(&n_caller_retarget));
+        assert!(!fallback.contains_key(&n_unrelated));
     }
 }

@@ -1935,16 +1935,22 @@ impl<'a> JsCx<'a> {
                     self.try_inline_read_array(*element, *length, *pod_flat, pointer)
                 {
                     inlined
+                } else if let Some(pf_elem) = *pod_flat {
+                    if self.opts.is_optimized() && !self.byte_views.raw_byte_derefs() && *length > 0
+                    {
+                        self.emit_pod_flat_window_read(pointer.clone(), *length, pf_elem)
+                    } else {
+                        let raw_read = shim_call(
+                            ShimHelper::ReadArray,
+                            vec![pointer.clone(), jsast::num(*length as f64)],
+                        );
+                        self.coerce_pod_flat_typed_array(raw_read, pf_elem)
+                    }
                 } else {
-                    let raw_read = shim_call(
+                    shim_call(
                         ShimHelper::ReadArray,
                         vec![pointer.clone(), jsast::num(*length as f64)],
-                    );
-                    if let Some(pf_elem) = pod_flat {
-                        self.coerce_pod_flat_typed_array(raw_read, *pf_elem)
-                    } else {
-                        raw_read
-                    }
+                    )
                 }
             }
             JsPlace::FlatSub {
@@ -2113,7 +2119,21 @@ impl<'a> JsCx<'a> {
                 jsast::AssignTarget::index(jsast::member(buf, col), off),
                 super::soa::encode_bool(value),
             )]),
-            JsPlace::Array { pointer, .. } => {
+            JsPlace::Array {
+                pointer,
+                length,
+                pod_flat,
+                ..
+            } => {
+                if self.opts.is_optimized() && !self.byte_views.raw_byte_derefs() && length > 0 {
+                    if let Some(pf_elem) = pod_flat.or_else(|| {
+                        self.pod_flat_layout(ty)
+                            .filter(|l| l.len == length)
+                            .map(|l| l.elem)
+                    }) {
+                        return Ok(self.emit_pod_flat_deref_write(pointer, value, length, pf_elem));
+                    }
+                }
                 let mut args = vec![pointer, value];
                 if let Some((element, _)) = self.flat_array_shape(ty) {
                     if self.table.is_indirect(element) {
@@ -3088,4 +3108,292 @@ pub fn offset(base: Expr, index: Expr) -> Expr {
         return base;
     }
     jsast::binary(BinOp::Add, base, index)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use mires_jir_ssa::repr::{Carrier, Func, RBlock, RBlockId, RTerm, ValueDef};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+        TypeDescriptor,
+    };
+
+    use super::*;
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::ProgramPlans;
+    use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+
+    const T_U8: TypeId = TypeId(101);
+    const T_ARR64: TypeId = TypeId(102);
+    const T_PF64: TypeId = TypeId(103);
+    const T_RAW_PF64: TypeId = TypeId(104);
+
+    fn pod_flat_window_fixture() -> (Interns, PodFlatPlan, Func) {
+        let mut interns = Interns::new();
+        let sym_pf = interns.intern_str("Block64");
+        let sym_bytes = interns.intern_str("bytes");
+
+        let mk_basic = |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool| {
+            let int = match &kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts {
+                    signed: *signed,
+                    width: *width,
+                }),
+                _ => None,
+            };
+            let pointer_form =
+                matches!(kind, TypeKind::RawPointer { .. }).then_some(PointerForm::Slot);
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(
+                    size,
+                    std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap(),
+                ),
+                js: JsFacts {
+                    int,
+                    is_indirect,
+                    needs_clone: is_indirect,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form,
+                    byte_element: matches!(
+                        int,
+                        Some(IntFacts {
+                            width: IntWidth::W8,
+                            ..
+                        })
+                    ),
+                    fields: Vec::new(),
+                },
+            }
+        };
+
+        interns.intern_type(mk_basic(
+            T_U8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.intern_type(mk_basic(
+            T_ARR64,
+            TypeKind::Array {
+                element: T_U8,
+                length: 64,
+            },
+            64,
+            true,
+        ));
+        let pf_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(sym_bytes),
+            ty: T_ARR64,
+            offset: 0,
+        }];
+        let mut pf_desc = mk_basic(
+            T_PF64,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 103,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: sym_pf,
+                    fields: pf_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            64,
+            true,
+        );
+        pf_desc.js.fields = pf_fields;
+        interns.intern_type(pf_desc);
+        interns.intern_type(mk_basic(
+            T_RAW_PF64,
+            TypeKind::RawPointer {
+                pointee: T_PF64,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
+
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            T_PF64,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 64,
+                depth: 2,
+                fields: vec![PodFlatFieldKind::SubBytes {
+                    offset: 0,
+                    len: 64,
+                    ty: T_ARR64,
+                }],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        let pod_flat = PodFlatPlan::from_layouts(layouts);
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 777,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_RAW_PF64, T_PF64],
+                result: T_PF64,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(T_RAW_PF64), vdef(T_PF64), vdef(T_PF64)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    Op::value(ValueId(2), OriginId(0), OpKind::Deref(ValueId(0))),
+                    Op::effect(
+                        OriginId(0),
+                        OpKind::StoreThrough {
+                            ptr: ValueId(0),
+                            v: ValueId(1),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+        (interns, pod_flat, func)
+    }
+
+    #[test]
+    fn pod_flat_window_deref_and_store_through_inline_guarded_slice_and_set() {
+        let (interns, pod_flat, func) = pod_flat_window_fixture();
+
+        let opts_on = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::Opts::default()
+        };
+        let opts_off = crate::opts::Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_place_rw"), None);
+
+        let lower_ops =
+            |opts: &crate::opts::Opts, byte_views: ByteViewPlan| -> (String, String, String) {
+                let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, opts);
+                let mut cx = JsCx::with_plans(
+                    &func,
+                    &plan,
+                    &interns.types,
+                    &interns,
+                    opts,
+                    &summary,
+                    ProgramPlans {
+                        byte_views,
+                        pod_flat: Some(&pod_flat),
+                        ..ProgramPlans::default()
+                    },
+                );
+                let deref_js: String = cx
+                    .op_stmts(&func.blocks[RBlockId(0)].plain_ops[0])
+                    .expect("deref")
+                    .iter()
+                    .map(jsast::stmt_to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let store_js: String = cx
+                    .op_stmts(&func.blocks[RBlockId(0)].plain_ops[1])
+                    .expect("store")
+                    .iter()
+                    .map(jsast::stmt_to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let p_name = plan.names[&ValueId(0)].clone();
+                (p_name, deref_js, store_js)
+            };
+
+        // 1. Optimized + proxy-free: guarded `.slice()` read + `.set()` write fast paths.
+        let (p, deref_fast, store_fast) = lower_ops(&opts_on, ByteViewPlan::DirectInline);
+        assert!(
+            deref_fast.contains(&format!(
+                "ArrayBuffer.isView({p}.$b) && {p}.$b.constructor === Uint8Array"
+            )) && deref_fast.contains(&format!("{p}.$b.slice({p}.$o, {p}.$o + 64)"))
+                && deref_fast.contains(&format!("new Uint8Array(__rt.read_array({p}, 64))")),
+            "PodFlat JsPlace::Array Deref must emit guarded TA slice fast path:\n{deref_fast}"
+        );
+        assert!(
+            store_fast.contains(&format!(
+                "ArrayBuffer.isView({p}.$b) && {p}.$b.constructor === Uint8Array"
+            )) && store_fast.contains(&format!("{p}.$b.set("))
+                && store_fast.contains("__rt.write_array("),
+            "PodFlat JsPlace::Array StoreThrough must emit guarded TA set fast path:\n{store_fast}"
+        );
+
+        // 2. Non-trivial pointer expression is materialized once on `read_place`.
+        let plan_on = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts_on);
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan_on,
+            &interns.types,
+            &interns,
+            &opts_on,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::DirectInline,
+                pod_flat: Some(&pod_flat),
+                ..ProgramPlans::default()
+            },
+        );
+        let call_ptr = jsast::call(jsast::id("get_ptr"), vec![]);
+        let expr = cx.read_place(&JsPlace::Array {
+            pointer: call_ptr,
+            element: T_U8,
+            length: 64,
+            pod_flat: Some(PodFlatElem::U8),
+        });
+        let expr_js = jsast::expr_to_string(&expr);
+        assert_eq!(
+            expr_js.matches("get_ptr()").count(),
+            1,
+            "non-trivial pointer must be evaluated exactly once:\n{expr_js}"
+        );
+        assert!(expr_js.contains(".$b.slice("), "{expr_js}");
+
+        // 3. Fail-closed under `RawByteDerefs` and unoptimized builds.
+        for (opts, bv) in [
+            (&opts_on, ByteViewPlan::RawByteDerefs),
+            (&opts_off, ByteViewPlan::DirectInline),
+        ] {
+            let (_, deref_slow, store_slow) = lower_ops(opts, bv);
+            assert!(
+                !deref_slow.contains(".$b.slice(") && deref_slow.contains("__rt.read_array("),
+                "must fall back to bare read_array:\n{deref_slow}"
+            );
+            assert!(
+                !store_slow.contains(".$b.set(") && store_slow.contains("__rt.write_array("),
+                "must fall back to bare write_array:\n{store_slow}"
+            );
+        }
+    }
 }

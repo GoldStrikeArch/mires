@@ -26,6 +26,7 @@ mod fn_opt;
 pub mod function;
 pub mod host;
 pub mod host_box;
+pub mod i128_limbs;
 pub mod i64_pair;
 pub mod intrinsics;
 pub mod loop_opt;
@@ -236,6 +237,10 @@ pub(super) enum SpecialValueRepr {
     I64Pair { lo: Expr, hi: Expr },
     /// Carried 64-bit `*WithOverflow` result `(lo, hi, overflow_flag)` keyed by the pair value.
     I64Overflow { lo: Expr, hi: Expr, ovf: Expr },
+    /// Normalized signed-`Int32` `[l0, l1, l2, l3]` limbs for a 128-bit integer value.
+    I128Limbs(Box<[Expr; 4]>),
+    /// Carried 128-bit `AddWithOverflow`/`SubWithOverflow` result `([l0..l3], overflow_flag)`.
+    I128Overflow(Box<([Expr; 4], Expr)>),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -577,9 +582,9 @@ pub struct LowerEnv<'a> {
     /// Overflow pairs that are never built, and how each is spelled
     /// (`rvalue::carried_overflow_pairs`).
     carried_pairs: BTreeMap<ValueId, rvalue::CarriedPair>,
-    /// Packed per-value boolean flags (`VF_*`) unifying ZST, 64-bit integer, inline, int32-only,
-    /// non-negative i31, strict-i32, and BigInt-native facts into one L1-friendly byte per value.
-    value_flags: IndexVec<ValueId, u8>,
+    /// Packed per-value boolean flags (`VF_*`) unifying ZST, 64/128-bit integer, inline,
+    /// int32-only, non-negative i31, strict-i32, BigInt-native, and 128-bit limb facts.
+    value_flags: IndexVec<ValueId, u16>,
     /// Dense O(1) mirror of `plan.names` (empty when `plan.names` is empty).
     value_names: IndexVec<ValueId, Option<&'a str>>,
     /// Dense O(1) mirror of `plan.cell_names` (empty when `plan.cell_names` is empty).
@@ -601,6 +606,9 @@ pub struct LowerEnv<'a> {
     /// Per-function typed `i64`/`u64` SSA analyses: non-escaping `[u64; N]`/`[i64; N]` pair-array
     /// scalarization, BigInt-native passthrough values, and same-block `Div`+`Rem` fusion.
     i64_analysis: i64_pair::I64FuncAnalysis,
+    /// Per-function typed `i128`/`u128` 4-limb SSA analysis (`limb_values`, carried overflows,
+    /// and monotonic forward `known_zero_limbs`).
+    i128_analysis: i128_limbs::I128FuncAnalysis,
     /// Cached `func.values.iter().any(|v| v.carrier != Carrier::Baseline)` so hot call lowering
     /// can skip carrier-gated interceptors (notably `fmt_kernel::intercept`) in O(1).
     has_non_baseline_carrier: bool,
@@ -613,18 +621,23 @@ pub struct LowerEnv<'a> {
     pub(super) has_i64_values: bool,
     /// Whether `emit::i64::try_i64_op_stmts` can match any op in this function.
     pub(super) has_i64_ops: bool,
+    /// Whether any SSA value in this function is lowered as 4 signed-`Int32` 128-bit limbs.
+    pub(super) has_i128_limbs: bool,
     /// Whether `emit::places::try_ptr_to_int_op_stmts` can match any op in this function.
     pub(super) has_ptr_to_int_ops: bool,
 }
 
-const VF_ZST: u8 = 1 << 0;
-const VF_I64: u8 = 1 << 1;
-const VF_I64_SIGNED: u8 = 1 << 2;
-const VF_INLINE: u8 = 1 << 3;
-const VF_INT32_ONLY: u8 = 1 << 4;
-const VF_SMI_I31_U32: u8 = 1 << 5;
-const VF_STRICT_I32_U32: u8 = 1 << 6;
-const VF_BIGINT_NATIVE: u8 = 1 << 7;
+const VF_ZST: u16 = 1 << 0;
+const VF_I64: u16 = 1 << 1;
+const VF_I64_SIGNED: u16 = 1 << 2;
+const VF_INLINE: u16 = 1 << 3;
+const VF_INT32_ONLY: u16 = 1 << 4;
+const VF_SMI_I31_U32: u16 = 1 << 5;
+const VF_STRICT_I32_U32: u16 = 1 << 6;
+const VF_BIGINT_NATIVE: u16 = 1 << 7;
+const VF_I128: u16 = 1 << 8;
+const VF_I128_SIGNED: u16 = 1 << 9;
+const VF_I128_LIMBS: u16 = 1 << 10;
 
 #[inline]
 fn set_dense_value<T>(vec: &mut IndexVec<ValueId, Option<T>>, v: ValueId, val: T) {
@@ -639,7 +652,7 @@ fn set_dense_value<T>(vec: &mut IndexVec<ValueId, Option<T>>, v: ValueId, val: T
 }
 
 #[inline]
-fn set_value_flag(flags: &mut IndexVec<ValueId, u8>, v: ValueId, bit: u8) {
+fn set_value_flag(flags: &mut IndexVec<ValueId, u16>, v: ValueId, bit: u16) {
     let idx = v.0 as usize;
     if idx >= flags.len() {
         flags.resize(idx + 1, 0);
@@ -705,9 +718,9 @@ pub(super) struct EmitState {
     /// Lazily-built set of `PodFlat` `SubBytes` `OpKind::Field` results whose uses are all
     /// read-only/cloned within a same-block write-free window, allowing zero-copy projection.
     pub(super) pod_flat_alias_fields: Option<BTreeSet<ValueId>>,
-    /// Per-block cached immutable `(lo16, hi16)` 16-bit split temps for `inline_mul_pair` operands,
-    /// keyed by canonical SSA [`ValueId`] and cleared at every block boundary.
-    pub(super) mul_u16_halves: BTreeMap<ValueId, (String, String)>,
+    /// Per-block cached immutable `(lo16, hi16)` 16-bit split temps for `i128_limbs` multiply
+    /// operands, keyed by `(canonical_ssa_value, limb_idx)` and cleared at every block boundary.
+    pub(super) mul128_u16_halves: BTreeMap<(ValueId, u8), (String, String)>,
 }
 
 impl EmitState {
@@ -830,6 +843,30 @@ impl EmitState {
     pub(super) fn i64_overflow(&self, v: ValueId) -> Option<(&Expr, &Expr, &Expr)> {
         match self.special_value(v) {
             Some(SpecialValueRepr::I64Overflow { lo, hi, ovf }) => Some((lo, hi, ovf)),
+            _ => None,
+        }
+    }
+
+    /// Records a carried 128-bit `AddWithOverflow`/`SubWithOverflow` result `([l0..l3], ovf)`.
+    #[inline]
+    pub(super) fn bind_i128_overflow(&mut self, v: ValueId, limbs: [Expr; 4], ovf: Expr) {
+        self.insert_special_value(v, SpecialValueRepr::I128Overflow(Box::new((limbs, ovf))));
+    }
+
+    /// Returns the cached `[l0, l1, l2, l3]` limbs for a 128-bit SSA value, if bound.
+    #[inline]
+    pub(super) fn i128_limbs(&self, v: ValueId) -> Option<&[Expr; 4]> {
+        match self.special_value(v) {
+            Some(SpecialValueRepr::I128Limbs(limbs)) => Some(limbs.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Returns the carried 128-bit `*WithOverflow` payload `([l0..l3], ovf)` for `v`, if bound.
+    #[inline]
+    pub(super) fn i128_overflow(&self, v: ValueId) -> Option<(&[Expr; 4], &Expr)> {
+        match self.special_value(v) {
+            Some(SpecialValueRepr::I128Overflow(boxed)) => Some((&boxed.0, &boxed.1)),
             _ => None,
         }
     }
@@ -1499,6 +1536,19 @@ impl<'a> LowerEnv<'a> {
     /// Whether `ty` is a 64-bit integer lowered to signed-`Int32` `(lo, hi)` lanes.
     pub(super) fn is_i64_ty(&self, ty: TypeId) -> bool {
         i64_pair::is_i64(self.table, ty)
+    }
+
+    /// Whether `ty` is a 128-bit integer (`i128`/`u128` or transparent wrapper).
+    pub(super) fn is_i128_ty(&self, ty: TypeId) -> bool {
+        i128_limbs::is_i128(self.table, ty)
+    }
+
+    /// Whether `v` is a 128-bit integer SSA value lowered to 4 signed-`Int32` limbs.
+    #[inline]
+    pub(super) fn is_i128_limbs_value(&self, v: ValueId) -> bool {
+        self.value_flags
+            .get(v)
+            .is_some_and(|&f| (f & (VF_I128 | VF_I128_LIMBS)) == (VF_I128 | VF_I128_LIMBS))
     }
 
     /// Whether `v`'s type is zero-sized (cached in `value_flags` from Pass 1).
@@ -2542,13 +2592,14 @@ impl<'a> JsCx<'a> {
 
         // Single pass over `func.values` with single `table.get(ty)` per unique type (plus 1-entry
         // consecutive-type cache) to populate `value_flags` and collect cheap per-function gates.
-        let mut value_flags = IndexVec::from_elem(0u8, func.values.len());
+        let mut value_flags = IndexVec::from_elem(0u16, func.values.len());
         let mut has_non_baseline_carrier = false;
         let mut has_u32_value = false;
         let mut has_i64_values = false;
+        let mut has_i128_values = false;
         let mut has_i64_analysis_seed = false;
         let flat_plan = plans.flat_i64_array.filter(|fp| !fp.is_empty());
-        let classify_ty = |ty: TypeId, check_i64_seed: bool| -> (u8, bool, bool) {
+        let classify_ty = |ty: TypeId, check_i64_seed: bool| -> (u16, bool, bool) {
             use rcgjs_object::jir::types::{AdtKind, EnumTagLayout, IntWidth, TypeKind};
             let Some(desc) = table.get(ty) else {
                 return (0, false, false);
@@ -2557,11 +2608,14 @@ impl<'a> JsCx<'a> {
             let mut flags = if zst { VF_ZST } else { 0 };
             let mut is_u32 = false;
             let mut i64_signed: Option<bool> = None;
+            let mut i128_signed: Option<bool> = None;
             if let Some(int) = desc.js.int {
                 if !int.signed && int.width == IntWidth::W32 {
                     is_u32 = true;
                 } else if int.width == IntWidth::W64 {
                     i64_signed = Some(int.signed);
+                } else if int.width == IntWidth::W128 {
+                    i128_signed = Some(int.signed);
                 }
             }
             let peeled_desc = if desc.js.peeled == ty {
@@ -2569,15 +2623,29 @@ impl<'a> JsCx<'a> {
             } else {
                 table.get(desc.js.peeled)
             };
-            if i64_signed.is_none() {
+            if i64_signed.is_none() && i128_signed.is_none() {
                 if let Some(pd) = peeled_desc {
-                    if let TypeKind::Integer {
-                        signed,
-                        width: IntWidth::W64,
-                    } = pd.kind
-                    {
-                        i64_signed = Some(signed);
+                    match pd.kind {
+                        TypeKind::Integer {
+                            signed,
+                            width: IntWidth::W64,
+                        } => {
+                            i64_signed = Some(signed);
+                        }
+                        TypeKind::Integer {
+                            signed,
+                            width: IntWidth::W128,
+                        } => {
+                            i128_signed = Some(signed);
+                        }
+                        _ => {}
                     }
+                }
+            }
+            if let Some(signed) = i128_signed {
+                flags |= VF_I128;
+                if signed {
+                    flags |= VF_I128_SIGNED;
                 }
             }
             let mut is_i64_seed = false;
@@ -2623,7 +2691,7 @@ impl<'a> JsCx<'a> {
             }
             (flags, is_u32, is_i64_seed)
         };
-        let mut last_ty: Option<(TypeId, u8, bool, bool)> = None;
+        let mut last_ty: Option<(TypeId, u16, bool, bool)> = None;
         for (vi, v) in func.values.iter().enumerate() {
             if v.carrier != mires_jir_ssa::repr::Carrier::Baseline {
                 has_non_baseline_carrier = true;
@@ -2640,6 +2708,9 @@ impl<'a> JsCx<'a> {
             value_flags[ValueId(vi as u32)] = flags;
             if is_u32 {
                 has_u32_value = true;
+            }
+            if (flags & VF_I128) != 0 {
+                has_i128_values = true;
             }
             if (flags & VF_I64) != 0 {
                 has_i64_values = true;
@@ -2702,7 +2773,7 @@ impl<'a> JsCx<'a> {
                             | OpKind::SliceView { .. }
                     ) {
                         if let Some(slot) = value_flags.get_mut(result) {
-                            *slot &= !(VF_I64 | VF_I64_SIGNED);
+                            *slot &= !(VF_I64 | VF_I64_SIGNED | VF_I128 | VF_I128_SIGNED);
                         }
                     }
                 }
@@ -2864,6 +2935,19 @@ impl<'a> JsCx<'a> {
         } else {
             (IndexVec::new(), IndexVec::new())
         };
+        // Run `i128_limbs` analysis BEFORE `i64_pair` analysis so `64 <-> 128` casts with a
+        // limb-lowered 128-bit partner keep the 64-bit side in `i64_pair` instead of `bigint_native`.
+        let i128_analysis = if has_i128_values && i128_limbs::i128_limbs_enabled(opts) {
+            i128_limbs::analyze_i128_function(func, table, interns, &defs, &carried_pairs)
+        } else {
+            i128_limbs::I128FuncAnalysis::default()
+        };
+        let has_i128_limbs = i128_analysis.has_any_limbs;
+        for (v, &bit) in i128_analysis.limb_values.iter_enumerated() {
+            if bit {
+                set_value_flag(&mut value_flags, v, VF_I128_LIMBS);
+            }
+        }
         let i64_analysis = if !carried_pairs.is_empty() || has_i64_analysis_seed || has_bswap {
             i64_pair::analyze_i64_function_with_flat(
                 func,
@@ -2875,6 +2959,7 @@ impl<'a> JsCx<'a> {
                 abi_plan,
                 target_abi,
                 plans.flat_i64_array,
+                has_i128_limbs.then_some(&i128_analysis.limb_values),
             )
         } else {
             i64_pair::I64FuncAnalysis::default()
@@ -2979,11 +3064,13 @@ impl<'a> JsCx<'a> {
                 unboxed_map_key_views,
                 erased_cast_info: ErasedCastInfo::Conservative,
                 i64_analysis,
+                i128_analysis,
                 has_non_baseline_carrier,
                 has_invoke,
                 has_any_call,
                 has_i64_values,
                 has_i64_ops,
+                has_i128_limbs,
                 has_ptr_to_int_ops,
             },
             state: EmitState::default(),
@@ -3157,6 +3244,12 @@ impl<'a> JsCx<'a> {
             .insert_special_value(value, SpecialValueRepr::I64Pair { lo, hi });
     }
 
+    /// Binds a 128-bit integer SSA value to its normalized signed-`Int32` `[l0, l1, l2, l3]` limbs.
+    pub(super) fn bind_limbs(&mut self, value: ValueId, limbs: [Expr; 4]) {
+        self.state
+            .insert_special_value(value, SpecialValueRepr::I128Limbs(Box::new(limbs)));
+    }
+
     /// Records the exact JavaScript formal parameter names in the emitted signature.
     pub(super) fn set_formal_param_names(&mut self, names: HashSet<String>) {
         self.state.formal_param_names = names;
@@ -3263,6 +3356,110 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Returns the normalized signed-`Int32` `[l0, l1, l2, l3]` limbs for a 128-bit SSA value
+    /// when it is already limb-lowered, constant, or backed by a trivial canonical `BigInt`.
+    pub fn limbs_of(&mut self, v: ValueId) -> Res<[Expr; 4]> {
+        if let Some(limbs) = self.state.i128_limbs(v) {
+            return Ok(limbs.clone());
+        }
+        if !self.env.i128_analysis.setfield_bases.contains(&v) {
+            if let Some(Op {
+                kind: OpKind::Const(tree),
+                ..
+            }) = self.env.def_of(v)
+            {
+                if let Some(raw) =
+                    i128_limbs::const_u128_from_tree(self.env.table, tree, self.env.ty_of(v)?)
+                {
+                    return Ok(i128_limbs::literal_limbs(raw));
+                }
+            }
+        }
+        if !self.env.is_i128_limbs_value(v) {
+            let expr = self.expr_of(v)?;
+            if i64_pair::is_trivial(&expr) {
+                return Ok(i128_limbs::unpack_bigint_exprs(expr));
+            }
+            return Err(self.decline_missing_i128_limbs(v));
+        }
+        if self.env.is_inline(v) {
+            let Some(def) = self.env.def_of(v) else {
+                return Err(self.decline_missing_i128_limbs(v));
+            };
+            match &def.kind {
+                OpKind::Const(tree) => {
+                    let ty = self.env.ty_of(v)?;
+                    if let Some(raw) = i128_limbs::const_u128_from_tree(self.env.table, tree, ty) {
+                        let limbs = i128_limbs::literal_limbs(raw);
+                        self.bind_limbs(v, limbs.clone());
+                        return Ok(limbs);
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    return self.limbs_of(*src);
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                } => {
+                    let mut root = *base;
+                    while let Some(def) = self.env.def_of(root) {
+                        match &def.kind {
+                            OpKind::Copy(src) | OpKind::Move(src) => root = *src,
+                            _ => break,
+                        }
+                    }
+                    if let Some((limbs, _)) = self.state.i128_overflow(root) {
+                        return Ok(limbs.clone());
+                    }
+                }
+                _ => {}
+            }
+            let saved =
+                std::mem::replace(&mut self.state.origin, super::plan::origin_opt(def.origin));
+            let expr = self.op_expr(def, v);
+            self.state.origin = saved;
+            let expr = expr?;
+            if i64_pair::is_trivial(&expr) {
+                let limbs = i128_limbs::unpack_bigint_exprs(expr);
+                self.bind_limbs(v, limbs.clone());
+                return Ok(limbs);
+            }
+            return Err(self.decline_missing_i128_limbs(v));
+        }
+        match self.env.name_of(v) {
+            Some(name) => {
+                let [l0, l1, l2, l3] = i128_limbs::limb_names(name);
+                Ok([jsast::id(l0), jsast::id(l1), jsast::id(l2), jsast::id(l3)])
+            }
+            None => Err(self.decline_missing_i128_limbs(v)),
+        }
+    }
+
+    /// Returns the normalized signed-`Int32` `[l0, l1, l2, l3]` limbs for any 128-bit SSA value,
+    /// materializing and unpacking a non-limb canonical `BigInt` expression into `stmts` if needed.
+    pub fn limbs_of_stmts(&mut self, stmts: &mut Vec<Stmt>, v: ValueId) -> Res<[Expr; 4]> {
+        if self.env.is_i128_limbs_value(v) || self.state.i128_limbs(v).is_some() {
+            return self.limbs_of(v);
+        }
+        if !self.env.i128_analysis.setfield_bases.contains(&v) {
+            if let Some(Op {
+                kind: OpKind::Const(tree),
+                ..
+            }) = self.env.def_of(v)
+            {
+                if let Some(raw) =
+                    i128_limbs::const_u128_from_tree(self.env.table, tree, self.env.ty_of(v)?)
+                {
+                    return Ok(i128_limbs::literal_limbs(raw));
+                }
+            }
+        }
+        let expr = self.expr_of(v)?;
+        Ok(i128_limbs::unpack_bigint_stmts(self, stmts, expr))
+    }
+
     /// The JavaScript expression of an SSA value: the inline expression the plan chose, or the
     /// name the value was declared under.
     ///
@@ -3289,8 +3486,8 @@ impl<'a> JsCx<'a> {
             }
         }
         let flags = self.env.value_flags.get(v).copied().unwrap_or(0);
-        // Fast path: non-ZST, non-i64, non-inline named SSA value (zero `TypeTable` lookups).
-        if (flags & (VF_ZST | VF_I64 | VF_INLINE)) == 0 {
+        // Fast path: non-ZST, non-i64, non-i128-limbs, non-inline named SSA value.
+        if (flags & (VF_ZST | VF_I64 | VF_I128_LIMBS | VF_INLINE)) == 0 {
             if let Some(name) = self.env.name_of(v) {
                 return Ok(jsast::id(name));
             }
@@ -3299,6 +3496,15 @@ impl<'a> JsCx<'a> {
             let signed = (flags & VF_I64_SIGNED) != 0;
             let (lo, hi) = self.pair_of(v)?;
             let packed = i64_pair::pack_bigint(signed, lo, hi);
+            if (flags & VF_INLINE) != 0 {
+                self.state.insert_expr(v, packed.clone());
+            }
+            return Ok(packed);
+        }
+        if (flags & (VF_I128 | VF_I128_LIMBS)) == (VF_I128 | VF_I128_LIMBS) {
+            let signed = (flags & VF_I128_SIGNED) != 0;
+            let limbs = self.limbs_of(v)?;
+            let packed = i128_limbs::pack_bigint(signed, limbs);
             if (flags & VF_INLINE) != 0 {
                 self.state.insert_expr(v, packed.clone());
             }

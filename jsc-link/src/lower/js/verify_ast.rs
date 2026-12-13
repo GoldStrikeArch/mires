@@ -1690,12 +1690,14 @@ fn is_compiler_local_temp(name: &str) -> bool {
     if rest.starts_with("eb_") {
         return true;
     }
-    // Strip optional flat-ABI / i64-pair lane suffix or collision suffix (`$lo`, `$hi`, `$buf`,
-    // `$off`, `$len`, `$1`).
+    // Strip optional flat-ABI / i64-pair / i128-limb lane suffix or collision suffix (`$lo`,
+    // `$hi`, `$l0..$l3`, `$buf`, `$off`, `$len`, `$1`).
     let stem = match rest.split_once('$') {
         Some((head, tail))
-            if matches!(tail, "lo" | "hi" | "buf" | "off" | "len")
-                || (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())) =>
+            if matches!(
+                tail,
+                "lo" | "hi" | "l0" | "l1" | "l2" | "l3" | "buf" | "off" | "len"
+            ) || (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())) =>
         {
             head
         }

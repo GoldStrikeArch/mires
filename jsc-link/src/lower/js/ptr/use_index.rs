@@ -6,7 +6,7 @@ use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, Root, Value
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, DropGlue, StandardOperation, UnaryOp,
+    BinaryOp, CallSemantic, CastKind, DropGlue, ItemId, StandardOperation, UnaryOp,
 };
 use rcgjs_object::jir::types::{
     AdtKind, BoundaryKind, FieldKey, PointerForm, TypeId, TypeKind, TypeTable,
@@ -14,6 +14,7 @@ use rcgjs_object::jir::types::{
 
 use super::super::value;
 use super::super::{JsCx, LowerEnv};
+use super::cast::{trace_transmuted_fn_input_with, AdtFieldKey, AdtFieldSink, ErasedCastFacts};
 
 impl<'a> JsCx<'a> {
     /// True iff `self.func` contains at least one `*const/mut T -> *const/mut u8|i8` cast
@@ -987,16 +988,53 @@ impl<'a> LowerEnv<'a> {
         erased_res: Option<ValueId>,
         zst: TypeId,
         non_arith_zst: Option<&BTreeSet<TypeId>>,
-        safe_adt_fields: Option<&BTreeSet<(TypeId, u32, u32)>>,
+        erased_facts: Option<&ErasedCastFacts>,
     ) -> bool {
         if non_arith_zst.is_some_and(|set| set.contains(&zst)) {
             return true;
         }
-        let (Some(safe_fields), Some(res)) = (safe_adt_fields, erased_res) else {
+        let (Some(facts), Some(res)) = (erased_facts, erased_res) else {
             return false;
         };
-        collect_local_zst_adt_field_sinks(self.func, self.table, self.interns, index, res, zst)
-            .is_some_and(|sinks| !sinks.is_empty() && sinks.iter().all(|k| safe_fields.contains(k)))
+        if !facts.has_safe_erased_adts() {
+            return false;
+        }
+        let mut resolve_callee = |key: AdtFieldKey, ptr_fidx: usize, fields: &[ValueId]| {
+            if facts.safe_erased_adt_fields.contains(&key) {
+                return None;
+            }
+            // Inspect ONLY the Stage-2-verified paired `fn_fidx` for `key`.
+            let &fn_fidx = facts.adt_key_fn_fidx.get(&key)?;
+            let fn_idx = fn_fidx as usize;
+            if fn_idx == ptr_fidx {
+                return None;
+            }
+            let &fn_val = fields.get(fn_idx)?;
+            trace_transmuted_fn_input_with(
+                self.func,
+                self.table,
+                self.interns,
+                |v| self.def_of(v),
+                fn_val,
+                zst,
+            )
+            .and_then(|rec| rec.item)
+        };
+        collect_local_zst_adt_field_sinks(
+            self.func,
+            self.table,
+            self.interns,
+            index,
+            res,
+            zst,
+            &mut resolve_callee,
+        )
+        .is_some_and(|sinks| {
+            !sinks.is_empty()
+                && sinks
+                    .iter()
+                    .all(|&(key, callee)| facts.is_safe_adt_field_for_callee(key, callee))
+        })
     }
 
     fn compute_field_raw_view_mode(
@@ -1020,11 +1058,9 @@ impl<'a> LowerEnv<'a> {
         let seed_pt = table.peeled(seed_pt_raw);
         let def_block = self.def_loc(result).map(|(b, _)| RBlockId(b));
         let non_arith_zst = self.non_arith_zst_erasers();
-        let safe_adt_fields = match self.erased_cast_info {
-            super::super::ErasedCastInfo::Facts(facts)
-                if !facts.safe_erased_adt_fields.is_empty() =>
-            {
-                Some(&facts.safe_erased_adt_fields)
+        let erased_facts = match self.erased_cast_info {
+            super::super::ErasedCastInfo::Facts(facts) if facts.has_safe_erased_adts() => {
+                Some(facts)
             }
             _ => None,
         };
@@ -1091,7 +1127,7 @@ impl<'a> LowerEnv<'a> {
                                 op.result,
                                 z,
                                 non_arith_zst,
-                                safe_adt_fields,
+                                erased_facts,
                             ) {
                                 saw_zst_erase = true;
                                 continue;
@@ -1172,7 +1208,7 @@ impl<'a> LowerEnv<'a> {
                                 op.result,
                                 z,
                                 non_arith_zst,
-                                safe_adt_fields,
+                                erased_facts,
                             ) {
                                 saw_zst_erase = true;
                             } else {
@@ -1795,8 +1831,9 @@ pub(super) fn is_single_non_zst_wrapper_aggregate(
 /// projections, block edges, and `DropGlue::None`).
 ///
 /// Returns `Some(sinks)` iff EVERY terminal use is either `DropGlue::None` or a non-transparent
-/// multi-field `OpKind::Aggregate` slot `(peeled_adt_ty, variant, field_idx)`. Returns `None` on
-/// any escape, comparison, arithmetic, call, cross-pointee cast, or unsupported op.
+/// multi-field `OpKind::Aggregate` slot `(peeled_adt_ty, variant, field_idx)` paired with the
+/// optional concrete callee resolved by `resolve_callee`. Returns `None` on any escape,
+/// comparison, arithmetic, call, cross-pointee cast, or unsupported op.
 pub(super) fn collect_local_zst_adt_field_sinks(
     func: &Func,
     table: &TypeTable,
@@ -1804,7 +1841,8 @@ pub(super) fn collect_local_zst_adt_field_sinks(
     index: &PtrUseIndex,
     erased_seed: ValueId,
     zst_pt: TypeId,
-) -> Option<BTreeSet<(TypeId, u32, u32)>> {
+    resolve_callee: &mut impl FnMut(AdtFieldKey, usize, &[ValueId]) -> Option<ItemId>,
+) -> Option<BTreeSet<AdtFieldSink>> {
     let mut queue = vec![erased_seed];
     let mut seen = BTreeSet::new();
     let mut sinks = BTreeSet::new();
@@ -1900,7 +1938,9 @@ pub(super) fn collect_local_zst_adt_field_sinks(
                         let mut matched_any = false;
                         for (fidx, &f) in fields.iter().enumerate() {
                             if f == cur {
-                                sinks.insert((adt_ty, *variant, fidx as u32));
+                                let key = (adt_ty, *variant, fidx as u32);
+                                let paired = resolve_callee(key, fidx, fields);
+                                sinks.insert((key, paired));
                                 matched_any = true;
                             }
                         }

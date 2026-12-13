@@ -35,10 +35,12 @@ use mires_marker_abi::host::HostIntrinsic;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{OriginId, OriginTable};
 use crate::jir::repr::{
-    CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, HostPayload, TypeId, UnaryOp};
-use crate::jir::types::{EnumRepr, PointerForm, TypeKind, TypeTable};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, HostPayload, TypeId, UnaryOp,
+};
+use crate::jir::types::{EnumRepr, FieldKey, IntWidth, PointerForm, TypeKind, TypeTable};
 use crate::jsast;
 use crate::opts::Opts;
 
@@ -117,6 +119,111 @@ pub fn op_purity(kind: &OpKind) -> Purity {
         | OpKind::Assert { .. }
         | OpKind::SpillWrite { .. } => Purity::Effect,
     }
+}
+
+fn is_scalar_int_to_byte_array_transmute(
+    table: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+) -> Option<u32> {
+    if table.is_indirect(from) || table.crosses_transparent_union(to) {
+        return None;
+    }
+    let (_, bits) = table.int_info(from)?;
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    let TypeKind::Array { element, length } = table.get(to)?.kind else {
+        return None;
+    };
+    if !(1..=8).contains(&length) || length * 8 != u64::from(bits) {
+        return None;
+    }
+    // Check the unpeeled element descriptor so `UnsafeCell` / `Cell<u8>` / `MaybeUninit<u8>`
+    // never match as a plain byte array.
+    if !matches!(
+        table.get(element).map(|d| &d.kind),
+        Some(TypeKind::Integer {
+            width: IntWidth::W8,
+            ..
+        })
+    ) {
+        return None;
+    }
+    Some(length as u32)
+}
+
+fn is_zero_offset_transparent_deref_path(
+    table: &TypeTable,
+    base_ptr_ty: TypeId,
+    path: &[Proj],
+) -> bool {
+    let [Proj::Deref, rest @ ..] = path else {
+        return false;
+    };
+    let Some(mut cur_ty) = super::js::value::pointee_of(table, base_ptr_ty) else {
+        return false;
+    };
+    for proj in rest {
+        let Proj::Field { field, ty } = proj else {
+            return false;
+        };
+        if table.is_zst(cur_ty) || table.is_zst(*ty) {
+            return false;
+        }
+        let Some(tf) = table.get(cur_ty).and_then(|d| d.js.transparent) else {
+            return false;
+        };
+        if tf.field != *field {
+            return false;
+        }
+        if !table
+            .field(cur_ty, None, *field)
+            .is_some_and(|f| f.key == FieldKey::Transparent && f.offset == 0)
+        {
+            return false;
+        }
+        cur_ty = *ty;
+    }
+    true
+}
+
+fn is_zero_offset_byte_arr_path(path: &[Proj], min_len: u32) -> bool {
+    match path {
+        [] => true,
+        [Proj::ConstantIndex {
+            offset: 0,
+            from_end: false,
+            ..
+        }] => true,
+        [Proj::Subslice {
+            from: 0,
+            to,
+            from_end: false,
+        }] => *to >= u64::from(min_len),
+        _ => false,
+    }
+}
+
+/// Like [`op_purity`], consulting `interns` and `table` to classify strictly pure sysroot runtime
+/// helpers and scalar-int -> byte-array transmute intrinsics without loosening general intrinsics.
+fn op_purity_with_ctx(kind: &OpKind, interns: &Interns, table: &TypeTable) -> Purity {
+    if let OpKind::Intrinsic {
+        name, types, args, ..
+    } = kind
+    {
+        if args.len() == 1
+            && types.len() == 2
+            && matches!(
+                interns.str(*name),
+                Some("transmute" | "transmute_unchecked")
+            )
+            && is_scalar_int_to_byte_array_transmute(table, types[0], types[1]).is_some()
+        {
+            return Purity::Read;
+        }
+    }
+    op_purity_with_interns(kind, interns)
 }
 
 /// Like [`op_purity`], consulting `interns` to classify strictly pure sysroot runtime helpers
@@ -1216,7 +1323,7 @@ impl<'a> Planner<'a> {
         for &block_id in rpo {
             let block = &self.func.blocks[block_id];
             for (index, op) in block.all_ops().enumerate() {
-                let mut purity = op_purity_with_interns(&op.kind, self.interns);
+                let mut purity = op_purity_with_ctx(&op.kind, self.interns, self.table);
                 if purity != Purity::Effect {
                     op.kind.for_each_use(|v| {
                         let idx = v.0 as usize;
@@ -1310,7 +1417,7 @@ impl<'a> Planner<'a> {
     /// when the op sits between its definition and its use, since the op's evaluation — or the
     /// evaluation of what it inlines — happens there.
     fn bound(&mut self, op: &crate::jir::repr::Op, epoch: u32, depth: usize) -> Purity {
-        let mut purity = op_purity_with_interns(&op.kind, self.interns);
+        let mut purity = op_purity_with_ctx(&op.kind, self.interns, self.table);
         if purity == Purity::Effect || depth > 32 {
             return Purity::Effect;
         }
@@ -1394,12 +1501,310 @@ impl<'a> Planner<'a> {
     /// Aggregate copy counts are taken from the spelling itself rather than from a second copy of
     /// its rules: `clone_expr` is asked for the clone of a placeholder and the mentions are
     /// counted.
+    /// Recognizes a single-use byte `SliceView` chain (`SliceView` -> optional `Copy`/`Move`/
+    /// pointer `Cast` / zero-offset transparent `BorrowView`|`RawView`) feeding
+    /// `copy_nonoverlapping`'s `dst` argument so `copy.rs` can defer `slice_from_parts` /
+    /// `pod_field_byte` onto its cold fallback branch.
+    fn is_copy_dst_byte_slice_view_chain(&self, mut cur: ValueId) -> bool {
+        for _ in 0..16 {
+            let Some(Def::Op(b, pos)) = self.defs.get(cur.0 as usize).copied().flatten() else {
+                return false;
+            };
+            let Some(op) = self.func.blocks[b].op(pos as usize) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v,
+                    ..
+                } => cur = *v,
+                OpKind::Cast {
+                    kind: kind @ (CastKind::Transmute | CastKind::Subtype),
+                    v,
+                    from,
+                    to,
+                } => {
+                    if !super::js::value::is_pointer(self.table, *from)
+                        || !super::js::value::is_pointer(self.table, *to)
+                    {
+                        return false;
+                    }
+                    if matches!(kind, CastKind::Transmute)
+                        && self.table.pointer_form(*from) != self.table.pointer_form(*to)
+                    {
+                        return false;
+                    }
+                    cur = *v;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(u),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(u),
+                    path,
+                    ..
+                } => {
+                    if !is_zero_offset_transparent_deref_path(
+                        self.table,
+                        self.func.values[*u].ty,
+                        path,
+                    ) {
+                        return false;
+                    }
+                    cur = *u;
+                }
+                OpKind::SliceView { .. } => {
+                    let Some(pt) =
+                        super::js::value::pointee_of(self.table, self.func.values[cur].ty)
+                    else {
+                        return false;
+                    };
+                    let Some(TypeKind::Slice(elem)) =
+                        super::js::value::kind(self.table, self.table.peeled(pt))
+                    else {
+                        return false;
+                    };
+                    return super::js::value::size_of(self.table, *elem) == Some(1)
+                        && !self.table.is_indirect(*elem);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn const_small_byte_count(&self, mut cur: ValueId) -> Option<u32> {
+        for _ in 0..8 {
+            let Def::Op(b, pos) = self.defs.get(cur.0 as usize).copied().flatten()? else {
+                return None;
+            };
+            let op = self.func.blocks[b].op(pos as usize)?;
+            match &op.kind {
+                OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+                OpKind::Const(ConstTree::Scalar { bits, .. }) if (1..=8).contains(bits) => {
+                    return Some(*bits as u32);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_fresh_local_byte_array_op(&self, val: ValueId) -> Option<u32> {
+        let vdef = self.func.values.get(val)?;
+        if vdef.carrier != Carrier::Baseline || self.table.crosses_transparent_union(vdef.ty) {
+            return None;
+        }
+        let TypeKind::Array { element, length } = self.table.get(vdef.ty)?.kind else {
+            return None;
+        };
+        if !(1..=8).contains(&length) {
+            return None;
+        }
+        // Unpeeled element check excludes `UnsafeCell`/`Cell<u8>`/`MaybeUninit<u8>`.
+        if !matches!(
+            self.table.get(element).map(|d| &d.kind),
+            Some(TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            })
+        ) {
+            return None;
+        }
+        let Def::Op(b, pos) = self.defs.get(val.0 as usize).copied().flatten()? else {
+            return None;
+        };
+        let op = self.func.blocks[b].op(pos as usize)?;
+        match &op.kind {
+            OpKind::Aggregate {
+                variant: 0,
+                active_field: None,
+                fields,
+                ..
+            } if fields.len() == length as usize => Some(length as u32),
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                from,
+                to,
+                ..
+            } => is_scalar_int_to_byte_array_transmute(self.table, *from, *to),
+            OpKind::Intrinsic {
+                name, types, args, ..
+            } if args.len() == 1
+                && types.len() == 2
+                && matches!(
+                    self.interns.str(*name),
+                    Some("transmute" | "transmute_unchecked")
+                ) =>
+            {
+                is_scalar_int_to_byte_array_transmute(self.table, types[0], types[1])
+            }
+            _ => None,
+        }
+    }
+
+    fn view_feeds_only_copy_src(&self, start_view: ValueId) -> Option<u32> {
+        let mut cur = start_view;
+        let mut min_subslice_len: Option<u64> = None;
+        for _ in 0..16 {
+            let [u] = self.uses.get(cur.0 as usize)?.as_slice() else {
+                return None;
+            };
+            let op = u
+                .site
+                .op_index()
+                .and_then(|pos| self.func.blocks[u.block].op(pos))?;
+            match &op.kind {
+                OpKind::Intrinsic { name, args, .. }
+                    if self.interns.str(*name) == Some("copy_nonoverlapping")
+                        && args.len() == 3
+                        && args[0] == cur
+                        && args[1] != cur
+                        && args[2] != cur =>
+                {
+                    let count = self.const_small_byte_count(args[2])?;
+                    if min_subslice_len.is_some_and(|m| m < u64::from(count)) {
+                        return None;
+                    }
+                    return Some(count);
+                }
+                OpKind::Copy(v)
+                | OpKind::Move(v)
+                | OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                    v,
+                    ..
+                } if *v == cur => {
+                    cur = op.result?;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    mutable: false,
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    path,
+                    mutable: false,
+                } if *v == cur => {
+                    match path.as_slice() {
+                        [Proj::Deref]
+                        | [Proj::Deref, Proj::ConstantIndex {
+                            offset: 0,
+                            from_end: false,
+                            ..
+                        }] => {}
+                        [Proj::Deref, Proj::Subslice {
+                            from: 0,
+                            to,
+                            from_end: false,
+                        }] => {
+                            min_subslice_len = Some(min_subslice_len.map_or(*to, |m| m.min(*to)));
+                        }
+                        _ => return None,
+                    }
+                    cur = op.result?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_copy_src_fresh_byte_array_view(&self, value: ValueId, op: &Op) -> bool {
+        let (root, path) = match &op.kind {
+            OpKind::BorrowView {
+                root: Root::Value(root),
+                path,
+                mutable: false,
+            }
+            | OpKind::RawView {
+                root: Root::Value(root),
+                path,
+                mutable: false,
+            } => (*root, path.as_slice()),
+            _ => return false,
+        };
+        if root != value {
+            return false;
+        }
+        let Some(arr_len) = self.is_fresh_local_byte_array_op(value) else {
+            return false;
+        };
+        let Some(view_res) = op.result else {
+            return false;
+        };
+        let Some(copy_count) = self.view_feeds_only_copy_src(view_res) else {
+            return false;
+        };
+        copy_count <= arr_len && is_zero_offset_byte_arr_path(path, copy_count)
+    }
+
+    fn is_copy_src_fresh_byte_array_chain(&self, mut cur: ValueId, count_val: ValueId) -> bool {
+        let Some(count) = self.const_small_byte_count(count_val) else {
+            return false;
+        };
+        for _ in 0..16 {
+            if self.uses.get(cur.0 as usize).is_none_or(|u| u.len() != 1) {
+                return false;
+            }
+            let Some(Def::Op(b, pos)) = self.defs.get(cur.0 as usize).copied().flatten() else {
+                return false;
+            };
+            let Some(op) = self.func.blocks[b].op(pos as usize) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                    v,
+                    ..
+                } => cur = *v,
+                OpKind::BorrowView {
+                    root: Root::Value(u),
+                    path,
+                    mutable: false,
+                }
+                | OpKind::RawView {
+                    root: Root::Value(u),
+                    path,
+                    mutable: false,
+                } => {
+                    if matches!(path.first(), Some(Proj::Deref))
+                        && is_zero_offset_byte_arr_path(&path[1..], count)
+                    {
+                        cur = *u;
+                    } else if is_zero_offset_byte_arr_path(path, count) {
+                        return self
+                            .uses
+                            .get(u.0 as usize)
+                            .is_some_and(|uses| uses.len() == 1)
+                            && self
+                                .is_fresh_local_byte_array_op(*u)
+                                .is_some_and(|len| len >= count);
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn requires_captured_operand(&mut self, value: ValueId, use_: &Use, purity: Purity) -> bool {
         let block = &self.func.blocks[use_.block];
         let Some(op) = use_.site.op_index().and_then(|pos| block.op(pos)) else {
             return false;
         };
-        if uses_as_storage(&op.kind, value) {
+        if uses_as_storage(&op.kind, value)
+            && !(purity != Purity::Effect && self.is_copy_src_fresh_byte_array_view(value, op))
+        {
             return true;
         }
         // Zero-sized expressions erase their operands from the final spelling. Keep those
@@ -1446,9 +1851,26 @@ impl<'a> Planner<'a> {
         if self.cast_reads_reference_spelling(value, op) {
             return true;
         }
-        if let OpKind::Intrinsic { name, .. } = &op.kind {
-            return OperandEvaluation::intrinsic(self.interns.str(*name).unwrap_or(""))
-                == OperandEvaluation::Materialize;
+        if let OpKind::Intrinsic { name, args, .. } = &op.kind {
+            let name_str = self.interns.str(*name).unwrap_or("");
+            if name_str == "copy_nonoverlapping" && args.len() == 3 {
+                if args[1] == value
+                    && args[0] != value
+                    && args[2] != value
+                    && self.is_copy_dst_byte_slice_view_chain(value)
+                {
+                    return false;
+                }
+                if purity != Purity::Effect
+                    && args[0] == value
+                    && args[1] != value
+                    && args[2] != value
+                    && self.is_copy_src_fresh_byte_array_chain(value, args[2])
+                {
+                    return false;
+                }
+            }
+            return OperandEvaluation::intrinsic(name_str) == OperandEvaluation::Materialize;
         }
         if matches!(op.kind, OpKind::Host { .. }) {
             return true;

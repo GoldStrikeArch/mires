@@ -160,6 +160,7 @@ pub(in super::super) fn analyze_i64_function(
     carried_pairs: &BTreeMap<ValueId, CarriedPair>,
     abi: Option<&crate::plan::abi_flat::AbiPlan>,
     target_abi: Option<&crate::plan::abi_flat::FlatSig>,
+    i128_limb_values: Option<&IndexVec<ValueId, bool>>,
 ) -> I64FuncAnalysis {
     let has_i64 = !carried_pairs.is_empty()
         || func
@@ -195,6 +196,7 @@ pub(in super::super) fn analyze_i64_function(
             uses: &uses,
             pair_arrays: &pair_arrays,
             null_niche_i64: &null_niche_i64,
+            i128_limb_values,
         });
         let fused_divrem = compute_fused_divrem(func, plan, table, defs, carried_pairs, &uses);
         (pair_arrays, null_niche_i64, bigint_native, fused_divrem)
@@ -231,6 +233,7 @@ struct BigIntNativeCx<'a> {
     uses: &'a FuncUseIndex,
     pair_arrays: &'a PairArrayAnalysis,
     null_niche_i64: &'a NullNicheI64Analysis,
+    i128_limb_values: Option<&'a IndexVec<ValueId, bool>>,
 }
 
 fn is_carried_overflow_root(
@@ -351,12 +354,15 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
                 OpKind::Copy(_) | OpKind::Move(_) => true,
                 OpKind::Cast {
                     kind: CastKind::IntToInt,
+                    v,
                     from,
                     to,
-                    ..
                 } => {
                     matches!(table.int_info(*from), Some((_, 128)))
                         && matches!(table.int_info(*to), Some((_, 64)))
+                        && !cx
+                            .i128_limb_values
+                            .is_some_and(|limbs| limbs.get(*v).copied().unwrap_or(false))
                 }
                 OpKind::Aggregate { ty, .. } => {
                     table.get(*ty).and_then(|d| d.js.transparent).is_some()
@@ -540,7 +546,10 @@ fn bigint_native_op_consumer_ok(
             && matches!(table.int_info(*from), Some((_, 64)))
             && matches!(table.int_info(*to), Some((_, 128))) =>
         {
-            true
+            !op.result.is_some_and(|res| {
+                cx.i128_limb_values
+                    .is_some_and(|limbs| limbs.get(res).copied().unwrap_or(false))
+            })
         }
         OpKind::Field { base, .. } if *base == u => op.result.is_some_and(in_set),
         OpKind::Aggregate { ty, .. } => {

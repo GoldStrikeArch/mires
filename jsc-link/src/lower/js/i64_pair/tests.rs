@@ -621,8 +621,17 @@ fn inline_mul_pair_is_spill_free_and_bit_exact_in_node() {
         "inline mul_pair must not call HELPER_MUL or spill HELPER_HI:\n{full_js}"
     );
     assert!(
+        !full_js.contains("& 65535"),
+        "exact 2-op mul_pair must not emit 16-bit split masks:\n{full_js}"
+    );
+    assert!(
         !lo32_js.contains(HELPER_MUL) && !lo32_js.contains(HELPER_HI),
         "zero-hi mul_pair must inline cleanly:\n{lo32_js}"
+    );
+    assert_eq!(
+        lo32_js.matches("Math.imul").count(),
+        1,
+        "widening u32*u32->u64 mul_pair must emit exactly 1 Math.imul:\n{lo32_js}"
     );
 
     let script = format!(
@@ -630,26 +639,71 @@ fn inline_mul_pair_is_spill_free_and_bit_exact_in_node() {
 {lo32_js}
 const toPair = x => [Number(BigInt.asIntN(32, x)), Number(BigInt.asIntN(32, x >> 32n))];
 const fromPair = (lo, hi) => (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
-const edges = [
-  0n, 1n, 2n, 3n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn,
-  0x100000000n, 0x100000001n, 0x7fffffffffffffffn, 0x8000000000000000n,
-  0xffffffffffffffffn, 0x9e3779b97f4a7c15n, 0xfffeffff0001ffffn,
+const checkInt32 = (v, label) => {{
+  if (typeof v !== "number" || (v | 0) !== v || Object.is(v, -0)) {{
+    throw new Error(`${{label}} not normalized Int32: ${{v}}`);
+  }}
+}};
+const edges64 = [
+  0n, 1n, 2n, 3n, 5n, 7n,
+  65534n, 65535n, 65536n, 65537n,
+  0x1fffffn, 0x200000n, 0x200001n,
+  0x3ffffffn, 0x4000000n, 0x4000001n,
+  0x7ffffffen, 0x7fffffffn, 0x80000000n, 0x80000001n,
+  0xfffffffen, 0xffffffffn,
+  0x100000000n, 0x100000001n, 0x1ffffffffn,
+  0x1fffffffffffffn, 0x20000000000000n, 0x20000000000001n,
+  0x7ffffffffffffffen, 0x7fffffffffffffffn,
+  0x8000000000000000n, 0x8000000000000001n,
+  0xfffffffffffffffen, 0xffffffffffffffffn,
+  0x9e3779b97f4a7c15n, 0xfffeffff0001ffffn, 0xfedcba9876543210n,
 ];
-for (const a of edges) {{
-  for (const b of edges) {{
-const [al, ah] = toPair(a), [bl, bh] = toPair(b);
-const [rl, rh] = mul64(al, ah, bl, bh);
-const exp = BigInt.asUintN(64, a * b);
-if (fromPair(rl, rh) !== exp) {{
-  throw new Error(`mul64 mismatch ${{a}} * ${{b}}: got ${{fromPair(rl, rh)}} exp ${{exp}}`);
-}}
+for (const a of edges64) {{
+  for (const b of edges64) {{
+    const [al, ah] = toPair(a), [bl, bh] = toPair(b);
+    const [rl, rh] = mul64(al, ah, bl, bh);
+    checkInt32(rl, "mul64.lo");
+    checkInt32(rh, "mul64.hi");
+    const exp = BigInt.asUintN(64, a * b);
+    if (fromPair(rl, rh) !== exp) {{
+      throw new Error(`mul64 mismatch ${{a}} * ${{b}}: got ${{fromPair(rl, rh)}} exp ${{exp}}`);
+    }}
   }}
 }}
-for (const a of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn]) {{
-  for (const b of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn]) {{
-const [rl, rh] = mul32to64(Number(BigInt.asIntN(32, a)), Number(BigInt.asIntN(32, b)));
-if (fromPair(rl, rh) !== a * b) throw new Error(`mul32to64 mismatch ${{a}} * ${{b}}`);
+const edges32 = [
+  0n, 1n, 2n, 3n, 65535n, 65536n,
+  0x1fffffn, 0x200000n, 0x3ffffffn, 0x4000000n,
+  0x5a827999n, 0x7ffffffen, 0x7fffffffn,
+  0x80000000n, 0x80000001n, 0xb504f333n, 0xb504f334n,
+  0xfffffffen, 0xffffffffn,
+];
+for (const a of edges32) {{
+  for (const b of edges32) {{
+    const [rl, rh] = mul32to64(Number(BigInt.asIntN(32, a)), Number(BigInt.asIntN(32, b)));
+    checkInt32(rl, "mul32to64.lo");
+    checkInt32(rh, "mul32to64.hi");
+    if (fromPair(rl, rh) !== a * b) throw new Error(`mul32to64 mismatch ${{a}} * ${{b}}`);
   }}
+}}
+// Near-2^53 boundary stress around P = A * B = 2^53 +/- delta and PRNG sweep.
+let rng = 0x123456789abcdef0n;
+const next64 = () => {{
+  rng = BigInt.asUintN(64, rng * 6364136223846793005n + 1442695040888963407n);
+  return rng;
+}};
+for (let i = 0; i < 4000; i++) {{
+  const a = next64(), b = next64();
+  const [al, ah] = toPair(a), [bl, bh] = toPair(b);
+  const [rl, rh] = mul64(al, ah, bl, bh);
+  checkInt32(rl, "rng.lo");
+  checkInt32(rh, "rng.hi");
+  const exp = BigInt.asUintN(64, a * b);
+  if (fromPair(rl, rh) !== exp) throw new Error(`rng mul64 mismatch ${{a}} * ${{b}}`);
+  const [wl, wh] = mul32to64(al, bl);
+  checkInt32(wl, "rng32.lo");
+  checkInt32(wh, "rng32.hi");
+  const exp32 = BigInt(al >>> 0) * BigInt(bl >>> 0);
+  if (fromPair(wl, wh) !== exp32) throw new Error(`rng mul32to64 mismatch ${{al >>> 0}} * ${{bl >>> 0}}`);
 }}"#
     );
     let out = std::process::Command::new("node")
@@ -3355,6 +3409,7 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
                 &carried,
                 None,
                 None,
+                None,
             )
         };
 
@@ -3944,31 +3999,16 @@ for (const s of [0n, 1n, 0xffffffffn, 0xdeadbeefcafebaben, 0xfffffffffffffffen])
         let func = b.finish();
         let js = lower_fn("widening_mul_chain", &func, &interns, Profile::ReleaseSpeed);
 
-        // 4 unique operands used across 4 multiplies (8 operand occurrences total):
-        // per-block u16-half caching must emit exactly 4 standalone `= ... & 65535;` splits
-        // (not 8) and 4 standalone `= ... >>> 16;` splits.
-        let lo16_splits = js
-            .lines()
-            .filter(|line| line.trim_end().ends_with("& 65535;"))
-            .count();
-        let hi16_splits = js
-            .lines()
-            .filter(|line| line.trim_end().ends_with(">>> 16;"))
-            .count();
-        assert_eq!(
-            lo16_splits, 4,
-            "expected 4 cached lo16 `& 65535;` splits (got {lo16_splits}):\n{js}"
-        );
-        assert_eq!(
-            hi16_splits, 4,
-            "expected 4 cached hi16 `>>> 16;` splits (got {hi16_splits}):\n{js}"
-        );
-        // Each inline multiply's compound `hi` lane is materialized into a temp rather than
-        // duplicated into downstream add expressions, keeping total `Math.imul` calls minimal.
-        let imul_count = js.matches("Math.imul").count();
+        // Exact 2-op IEEE-754 + Math.imul widening u32*u32->u64 emits zero 16-bit splits and
+        // exactly 1 Math.imul per multiply (4 total across the 4 multiplies).
         assert!(
-            imul_count <= 20,
-            "expected materialized inline mul lanes to avoid AST duplication (got {imul_count} imul):\n{js}"
+            !js.contains("& 65535") && !js.contains(">>> 16"),
+            "exact 2-op mul_pair must emit zero 16-bit splits:\n{js}"
+        );
+        let imul_count = js.matches("Math.imul").count();
+        assert_eq!(
+            imul_count, 4,
+            "expected exactly 4 Math.imul calls for 4 widening u32*u32->u64 multiplies (got {imul_count}):\n{js}"
         );
         assert!(
             !js.contains("$__mires_i64_mul"),
@@ -4317,6 +4357,11 @@ if (from_be32([0x80, 0x00, 0x00, 0x01]) !== 0x80000001) throw new Error("from_be
                         if declared.insert(lane.clone()) {
                             decls.push((lane.clone(), None));
                         }
+                    }
+                }
+                PairArrayStorage::InterleavedTypedArray { arr } => {
+                    if declared.insert(arr.clone()) {
+                        decls.push((arr.clone(), None));
                     }
                 }
             }
@@ -4858,6 +4903,7 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
             None,
             None,
             Some(&flat_plan),
+            None,
         );
         assert!(
             !analysis
@@ -6701,6 +6747,854 @@ for (let i = 0; i < 8; i++) {{
         );
         run_node(
             "placeholder_u64_borrow_view_never_emits_bigint_unpack",
+            &script,
+        );
+    }
+
+    const FLAT_MU_U64: TypeId = TypeId(780);
+    const FLAT_ARR_MU_16: TypeId = TypeId(781);
+    const FLAT_RAW_MUT_MU_U64: TypeId = TypeId(782);
+    const FLAT_RAW_CONST_MU_U64: TypeId = TypeId(783);
+    const FLAT_TUPLE_TWO_ARR16: TypeId = TypeId(784);
+    const FLAT_TUPLE_ARR16_U64: TypeId = TypeId(785);
+
+    fn flat_mu16_fixture() -> (
+        Interns,
+        crate::plan::flat_i64_array::FlatI64ArrayPlan,
+        rcgjs_object::jir::interns::StrId,
+        rcgjs_object::jir::interns::StrId,
+    ) {
+        let (mut interns, flat_plan) = flat_i64_test_fixture();
+        let sym_mu = interns.intern_str("MaybeUninit");
+        let sym_val = interns.intern_str("value");
+        let sym_wvm = interns.intern_str("write_via_move");
+        let sym_rvc = interns.intern_str("read_via_copy");
+
+        let mut mu_d = base_desc(
+            FLAT_MU_U64,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 780,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Union {
+                    name: sym_mu,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(sym_val),
+                        ty: U64,
+                        offset: 0,
+                    }],
+                },
+                meta: Default::default(),
+            },
+            8,
+        );
+        mu_d.js.crosses_transparent_union = true;
+        mu_d.js.transparent =
+            Some(rcgjs_object::jir::types::TransparentField { field: 0, ty: U64 });
+        mu_d.js.peeled = U64;
+        mu_d.js.int = Some(rcgjs_object::jir::types::IntFacts {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W64,
+        });
+        mu_d.js.fields = vec![FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: U64,
+            offset: 0,
+        }];
+        interns.intern_type(mu_d);
+
+        interns.intern_type(array_desc(FLAT_ARR_MU_16, FLAT_MU_U64, 16));
+        let mut raw_mut = base_desc(
+            FLAT_RAW_MUT_MU_U64,
+            TypeKind::RawPointer {
+                pointee: FLAT_MU_U64,
+                mutable: true,
+            },
+            4,
+        );
+        raw_mut.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(raw_mut);
+        let mut raw_const = base_desc(
+            FLAT_RAW_CONST_MU_U64,
+            TypeKind::RawPointer {
+                pointee: FLAT_MU_U64,
+                mutable: false,
+            },
+            4,
+        );
+        raw_const.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(raw_const);
+
+        let mut tup2 = base_desc(
+            FLAT_TUPLE_TWO_ARR16,
+            TypeKind::Tuple(vec![ARR_U64_16, ARR_U64_16]),
+            256,
+        );
+        tup2.js.is_indirect = true;
+        tup2.js.needs_clone = true;
+        tup2.js.fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: ARR_U64_16,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: ARR_U64_16,
+                offset: 128,
+            },
+        ];
+        interns.intern_type(tup2);
+
+        let mut tup_arr_u64 = base_desc(
+            FLAT_TUPLE_ARR16_U64,
+            TypeKind::Tuple(vec![ARR_U64_16, U64]),
+            136,
+        );
+        tup_arr_u64.js.is_indirect = true;
+        tup_arr_u64.js.needs_clone = true;
+        tup_arr_u64.js.fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: ARR_U64_16,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: U64,
+                offset: 128,
+            },
+        ];
+        interns.intern_type(tup_arr_u64);
+
+        (interns, flat_plan, sym_wvm, sym_rvc)
+    }
+
+    fn read_flat8_elem(b: &mut FuncBuilder, bb: RBlockId, seeds: ValueId, offset: u64) -> ValueId {
+        let p = b.op(
+            bb,
+            OpKind::BorrowView {
+                root: Root::Value(seeds),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset,
+                        min_length: 8,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U64,
+            NO_ORIGIN,
+        );
+        b.op(bb, OpKind::Deref(p), U64, NO_ORIGIN)
+    }
+
+    fn build_two_iter_from_fn_loop_ir(
+        item_hash: u64,
+        sym_wvm: rcgjs_object::jir::interns::StrId,
+        hoisted_alloc: bool,
+    ) -> Func {
+        let mut b = FuncBuilder::new(
+            item(item_hash),
+            sig(vec![FLAT_REF_ARR8, USIZE, ARR_U64_16], FLAT_TUPLE_TWO_ARR16),
+        );
+        let entry = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+
+        let seeds = b.param(FLAT_REF_ARR8, NO_ORIGIN);
+        let dyn_idx = b.param(USIZE, NO_ORIGIN);
+        let dummy = b.param(ARR_U64_16, NO_ORIGIN);
+        let buf = b.cell(FLAT_ARR_MU_16, false, NO_ORIGIN);
+        let s0 = read_flat8_elem(&mut b, entry, seeds, 0);
+        let s1 = read_flat8_elem(&mut b, entry, seeds, 1);
+
+        if hoisted_alloc {
+            b.effect(entry, OpKind::CellAlloc(buf), NO_ORIGIN);
+            let init_u = b.op(
+                entry,
+                OpKind::Const(ConstTree::Unit),
+                FLAT_ARR_MU_16,
+                NO_ORIGIN,
+            );
+            b.effect(
+                entry,
+                OpKind::CellStore {
+                    cell: buf,
+                    v: init_u,
+                },
+                NO_ORIGIN,
+            );
+        }
+        let zero_u = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Goto(mires_jir_ssa::repr::BlockTarget::new(
+                hdr,
+                vec![zero_u, dummy, dummy],
+            )),
+        );
+
+        let iter = b.block_param(hdr, USIZE, NO_ORIGIN);
+        let prev = b.block_param(hdr, ARR_U64_16, NO_ORIGIN);
+        let curr = b.block_param(hdr, ARR_U64_16, NO_ORIGIN);
+        let two = b.op(
+            hdr,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let cond = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: iter,
+                r: two,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, body)],
+                default: mires_jir_ssa::repr::BlockTarget::bare(exit),
+            },
+        );
+
+        if !hoisted_alloc {
+            b.effect(body, OpKind::CellAlloc(buf), NO_ORIGIN);
+            let init_u = b.op(
+                body,
+                OpKind::Const(ConstTree::Unit),
+                FLAT_ARR_MU_16,
+                NO_ORIGIN,
+            );
+            b.effect(
+                body,
+                OpKind::CellStore {
+                    cell: buf,
+                    v: init_u,
+                },
+                NO_ORIGIN,
+            );
+        }
+        let iter_u64 = b.op(
+            body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: iter,
+                from: USIZE,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let off = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: iter_u64,
+                r: s1,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let cur_seed = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s0,
+                r: off,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let ep_dyn = b.op(
+            body,
+            OpKind::RawView {
+                root: Root::Cell(buf),
+                path: vec![Proj::Index(dyn_idx)],
+                mutable: true,
+            },
+            FLAT_RAW_MUT_MU_U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::Intrinsic {
+                name: sym_wvm,
+                types: vec![FLAT_MU_U64],
+                fallback: None,
+                args: vec![ep_dyn, cur_seed],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        let mask = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0x55aa_55aa_1234_5678,
+                bytes: 8,
+            }),
+            U64,
+            NO_ORIGIN,
+        );
+        let head_val = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: cur_seed,
+                r: mask,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let ep0 = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Cell(buf),
+                path: vec![
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 16,
+                        from_end: false,
+                    },
+                    Proj::Field { field: 0, ty: U64 },
+                ],
+                mutable: true,
+            },
+            MUT_U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::StoreThrough {
+                ptr: ep0,
+                v: head_val,
+            },
+            NO_ORIGIN,
+        );
+        let loaded = b.op(body, OpKind::CellLoad(buf), FLAT_ARR_MU_16, NO_ORIGIN);
+        let pv = b.op(
+            body,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: loaded,
+                from: FLAT_ARR_MU_16,
+                to: ARR_U64_16,
+            },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let next_iter = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: iter,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(mires_jir_ssa::repr::BlockTarget::new(
+                hdr,
+                vec![next_iter, curr, pv],
+            )),
+        );
+
+        let tup = b.op(
+            exit,
+            OpKind::Aggregate {
+                ty: FLAT_TUPLE_TWO_ARR16,
+                variant: 0,
+                active_field: None,
+                fields: vec![prev, curr],
+            },
+            FLAT_TUPLE_TWO_ARR16,
+            NO_ORIGIN,
+        );
+        b.terminate(exit, RTerm::Return(Some(tup)));
+        b.finish()
+    }
+
+    fn build_straight_from_fn_u64_16_ir(sym_wvm: rcgjs_object::jir::interns::StrId) -> Func {
+        let mut b = FuncBuilder::new(item(786), sig(vec![FLAT_REF_ARR8], ARR_U64_16));
+        let entry = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+
+        let seeds = b.param(FLAT_REF_ARR8, NO_ORIGIN);
+        let seed = read_flat8_elem(&mut b, entry, seeds, 0);
+        let buf = b.cell(FLAT_ARR_MU_16, false, NO_ORIGIN);
+        b.effect(entry, OpKind::CellAlloc(buf), NO_ORIGIN);
+        let init_u = b.op(
+            entry,
+            OpKind::Const(ConstTree::Unit),
+            FLAT_ARR_MU_16,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::CellStore {
+                cell: buf,
+                v: init_u,
+            },
+            NO_ORIGIN,
+        );
+        let zero_u = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Goto(mires_jir_ssa::repr::BlockTarget::new(hdr, vec![zero_u])),
+        );
+
+        let i = b.block_param(hdr, USIZE, NO_ORIGIN);
+        let sixteen = b.op(
+            hdr,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let cond = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: sixteen,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, body)],
+                default: mires_jir_ssa::repr::BlockTarget::bare(exit),
+            },
+        );
+
+        let ep = b.op(
+            body,
+            OpKind::RawView {
+                root: Root::Cell(buf),
+                path: vec![Proj::Index(i)],
+                mutable: true,
+            },
+            FLAT_RAW_MUT_MU_U64,
+            NO_ORIGIN,
+        );
+        let i_u64 = b.op(
+            body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: i,
+                from: USIZE,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let stride = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0x0000_0001_0000_0001,
+                bytes: 8,
+            }),
+            U64,
+            NO_ORIGIN,
+        );
+        let mul = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: i_u64,
+                r: stride,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let val = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: seed,
+                r: mul,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::Intrinsic {
+                name: sym_wvm,
+                types: vec![FLAT_MU_U64],
+                fallback: None,
+                args: vec![ep, val],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(mires_jir_ssa::repr::BlockTarget::new(hdr, vec![next_i])),
+        );
+
+        let loaded = b.op(exit, OpKind::CellLoad(buf), FLAT_ARR_MU_16, NO_ORIGIN);
+        let pv = b.op(
+            exit,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: loaded,
+                from: FLAT_ARR_MU_16,
+                to: ARR_U64_16,
+            },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        b.terminate(exit, RTerm::Return(Some(pv)));
+        b.finish()
+    }
+
+    #[test]
+    fn interleaved_pair_array_from_fn_zero_copy_move_straight_and_loop() {
+        let (interns, flat_plan, sym_wvm, _sym_rvc) = flat_mu16_fixture();
+
+        // (a1) Straight-line `from_fn`: `Cell<[MaybeUninit<u64>; 16]>` filled in a dynamic loop,
+        // then `CellLoad` + `Transmute` to committed `FlatI64Array([u64; 16])`.
+        let straight = lower_func_e2e_with_flat(
+            "from_fn_u64_16",
+            build_straight_from_fn_u64_16_ir(sym_wvm),
+            &interns,
+            &flat_plan,
+        );
+        let straight_js = jsast::stmt_to_string(&straight.item.decl);
+        assert_eq!(
+            straight_js.matches("new Int32Array(32)").count(),
+            1,
+            "straight-line from_fn must allocate exactly one Int32Array(32):\n{straight_js}"
+        );
+        assert!(
+            !straight_js.contains("Int32Array(16)") && !straight_js.contains(".slice("),
+            "straight-line from_fn must have zero Int32Array(16) and zero .slice():\n{straight_js}"
+        );
+        assert!(
+            !straight_js.contains("BigInt") && !straight_js.contains(">> 32n"),
+            "straight-line from_fn must be BigInt-free:\n{straight_js}"
+        );
+
+        // (a2) Loop where `CellAlloc` + `CellStore` re-allocates a fresh buffer each iteration.
+        let loop_func = build_two_iter_from_fn_loop_ir(787, sym_wvm, false);
+        let looped =
+            lower_func_e2e_with_flat("from_fn_loop_realloc", loop_func, &interns, &flat_plan);
+        let looped_js = jsast::stmt_to_string(&looped.item.decl);
+        assert_eq!(
+            looped_js.matches("new Int32Array(32)").count(),
+            1,
+            "per-iteration CellAlloc loop must allocate exactly one Int32Array(32):\n{looped_js}"
+        );
+        assert!(
+            !looped_js.contains("Int32Array(16)") && !looped_js.contains(".slice("),
+            "per-iteration CellAlloc loop must move zero-copy without .slice():\n{looped_js}"
+        );
+        assert!(
+            !looped_js.contains("BigInt") && !looped_js.contains(">> 32n"),
+            "per-iteration CellAlloc loop must be BigInt-free:\n{looped_js}"
+        );
+
+        let script = format!(
+            r#"{straight_js}
+{looped_js}
+function packFlat8(arr) {{
+  const out = new Int32Array(16);
+  for (let i = 0; i < arr.length; i++) {{
+    out[2 * i] = Number(BigInt.asIntN(32, arr[i]));
+    out[2 * i + 1] = Number(BigInt.asIntN(32, arr[i] >> 32n));
+  }}
+  return out;
+}}
+function unpackU64(ta, i) {{
+  return (BigInt(ta[2 * i + 1] >>> 0) << 32n) | BigInt(ta[2 * i] >>> 0);
+}}
+for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
+  const out = from_fn_u64_16(packFlat8([seed]));
+  if (!(out instanceof Int32Array) || out.length !== 32) throw new Error("bad type/len");
+  for (let i = 0; i < 16; i++) {{
+    const exp = BigInt.asUintN(64, seed + BigInt(i) * 0x0000000100000001n);
+    const got = unpackU64(out, i);
+    if (got !== exp) throw new Error(`straight i=${{i}} got=${{got.toString(16)}} exp=${{exp.toString(16)}}`);
+  }}
+}}
+const s0 = 0x1122334455667788n;
+const s1 = 0x0102030405060708n;
+const [a0, a1] = from_fn_loop_realloc(packFlat8([s0, s1]), 7, new Int32Array(32));
+if (a0 === a1) throw new Error("per-iteration CellAlloc must return distinct Int32Array buffers");
+const mask = 0x55aa55aa12345678n;
+const exp0 = s0;
+const exp1 = BigInt.asUintN(64, s0 + s1);
+if (unpackU64(a0, 7) !== exp0 || unpackU64(a0, 0) !== (exp0 ^ mask)) throw new Error("a0 mismatch");
+if (unpackU64(a1, 7) !== exp1 || unpackU64(a1, 0) !== (exp1 ^ mask)) throw new Error("a1 mismatch");
+a0[14] ^= 12345;
+if (unpackU64(a1, 7) !== exp1) throw new Error("mutating a0 must not affect a1");
+"#
+        );
+        run_node(
+            "interleaved_pair_array_from_fn_zero_copy_move_straight_and_loop",
+            &script,
+        );
+    }
+
+    #[test]
+    fn interleaved_pair_array_falls_back_to_slice_when_root_live_after_transmute_or_hoisted() {
+        let (interns, flat_plan, sym_wvm, sym_rvc) = flat_mu16_fixture();
+
+        // (b1) `root` is written and read AFTER `Transmute` -> MUST fall back to `.slice()`
+        // eagerly at `Transmute`'s def site, preserving isolation even when `pv` is single-use!
+        let mut b = FuncBuilder::new(
+            item(788),
+            sig(vec![FLAT_REF_ARR8, USIZE], FLAT_TUPLE_ARR16_U64),
+        );
+        let entry = FuncBuilder::ENTRY;
+        let seeds = b.param(FLAT_REF_ARR8, NO_ORIGIN);
+        let dyn_idx = b.param(USIZE, NO_ORIGIN);
+        let seed = read_flat8_elem(&mut b, entry, seeds, 0);
+        let buf = b.cell(FLAT_ARR_MU_16, false, NO_ORIGIN);
+        b.effect(entry, OpKind::CellAlloc(buf), NO_ORIGIN);
+        let init_u = b.op(
+            entry,
+            OpKind::Const(ConstTree::Unit),
+            FLAT_ARR_MU_16,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::CellStore {
+                cell: buf,
+                v: init_u,
+            },
+            NO_ORIGIN,
+        );
+        let ep_w = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Cell(buf),
+                path: vec![Proj::Index(dyn_idx)],
+                mutable: true,
+            },
+            FLAT_RAW_MUT_MU_U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_wvm,
+                types: vec![FLAT_MU_U64],
+                fallback: None,
+                args: vec![ep_w, seed],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        let loaded = b.op(entry, OpKind::CellLoad(buf), FLAT_ARR_MU_16, NO_ORIGIN);
+        let pv = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: loaded,
+                from: FLAT_ARR_MU_16,
+                to: ARR_U64_16,
+            },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        let xor_c = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0xdead_beef_cafe_babe,
+                bytes: 8,
+            }),
+            U64,
+            NO_ORIGIN,
+        );
+        let mutated = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: seed,
+                r: xor_c,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_wvm,
+                types: vec![FLAT_MU_U64],
+                fallback: None,
+                args: vec![ep_w, mutated],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        let ep_r = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Cell(buf),
+                path: vec![Proj::Index(dyn_idx)],
+                mutable: false,
+            },
+            FLAT_RAW_CONST_MU_U64,
+            NO_ORIGIN,
+        );
+        let after = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_rvc,
+                types: vec![FLAT_MU_U64],
+                fallback: None,
+                args: vec![ep_r],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let tup = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: FLAT_TUPLE_ARR16_U64,
+                variant: 0,
+                active_field: None,
+                fields: vec![pv, after],
+            },
+            FLAT_TUPLE_ARR16_U64,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(tup)));
+
+        let live_after =
+            lower_func_e2e_with_flat("from_fn_then_mutate", b.finish(), &interns, &flat_plan);
+        let live_after_js = jsast::stmt_to_string(&live_after.item.decl);
+        assert_eq!(
+            live_after_js.matches("new Int32Array(32)").count(),
+            1,
+            "InterleavedTypedArray fallback must still allocate one Int32Array(32):\n{live_after_js}"
+        );
+        assert!(
+            !live_after_js.contains("Int32Array(16)") && live_after_js.contains(".slice()"),
+            "live root after Transmute must use InterleavedTypedArray + .slice():\n{live_after_js}"
+        );
+        assert!(
+            !live_after_js.contains("BigInt.asIntN") && !live_after_js.contains(">> 32n"),
+            "read_via_copy/write_via_move on InterleavedTypedArray must avoid BigInt unpack:\n{live_after_js}"
+        );
+
+        // (b2) `CellAlloc` hoisted outside a 2-iteration loop containing `Transmute` -> MUST fall
+        // back to `.slice()` so iteration 1 does not clobber iteration 0's escaped array!
+        let hoisted_func = build_two_iter_from_fn_loop_ir(789, sym_wvm, true);
+        let hoisted =
+            lower_func_e2e_with_flat("from_fn_loop_hoisted", hoisted_func, &interns, &flat_plan);
+        let hoisted_js = jsast::stmt_to_string(&hoisted.item.decl);
+        assert!(
+            !hoisted_js.contains("Int32Array(16)") && hoisted_js.contains(".slice()"),
+            "hoisted CellAlloc outside loop must fall back to .slice():\n{hoisted_js}"
+        );
+        assert!(
+            !hoisted_js.contains("BigInt") && !hoisted_js.contains(">> 32n"),
+            "hoisted loop must remain BigInt-free:\n{hoisted_js}"
+        );
+
+        let script = format!(
+            r#"{live_after_js}
+{hoisted_js}
+function packFlat8(arr) {{
+  const out = new Int32Array(16);
+  for (let i = 0; i < arr.length; i++) {{
+    out[2 * i] = Number(BigInt.asIntN(32, arr[i]));
+    out[2 * i + 1] = Number(BigInt.asIntN(32, arr[i] >> 32n));
+  }}
+  return out;
+}}
+function unpackU64(ta, i) {{
+  return (BigInt(ta[2 * i + 1] >>> 0) << 32n) | BigInt(ta[2 * i] >>> 0);
+}}
+const seed = 0xfeedface12345678n;
+const xorC = 0xdeadbeefcafebaben;
+const [snap, after] = from_fn_then_mutate(packFlat8([seed]), 5);
+if (unpackU64(snap, 5) !== seed) {{
+  throw new Error(`post-transmute mutation leaked into snap: got=${{unpackU64(snap, 5).toString(16)}}`);
+}}
+if (after !== (seed ^ xorC)) {{
+  throw new Error(`after mismatch: got=${{after.toString(16)}}`);
+}}
+const s0 = 0x1122334455667788n;
+const s1 = 0x0102030405060708n;
+const [h0, h1] = from_fn_loop_hoisted(packFlat8([s0, s1]), 9, new Int32Array(32));
+if (h0 === h1) throw new Error("hoisted CellAlloc loop must return isolated .slice() buffers");
+const mask = 0x55aa55aa12345678n;
+const exp0 = s0;
+const exp1 = BigInt.asUintN(64, s0 + s1);
+if (unpackU64(h0, 9) !== exp0 || unpackU64(h0, 0) !== (exp0 ^ mask)) throw new Error("h0 mismatch");
+if (unpackU64(h1, 9) !== exp1 || unpackU64(h1, 0) !== (exp1 ^ mask)) throw new Error("h1 mismatch");
+h0[18] ^= 9999;
+if (unpackU64(h1, 9) !== exp1) throw new Error("mutating h0 must not affect h1");
+"#
+        );
+        run_node(
+            "interleaved_pair_array_falls_back_to_slice_when_root_live_after_transmute_or_hoisted",
             &script,
         );
     }

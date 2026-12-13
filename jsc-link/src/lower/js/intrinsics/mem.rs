@@ -1386,7 +1386,12 @@ impl Intrinsic<'_, '_> {
             "typed_swap_nonoverlapping" => self.typed_swap()?,
             "transmute" | "transmute_unchecked" => {
                 let (from_ty, ret_ty, arg) = (self.arg_ty(0)?, self.ret_ty()?, self.arg(0)?);
-                if self.cx.table.peeled(from_ty) == self.cx.table.peeled(ret_ty)
+                if let Some(converted) = self
+                    .cx
+                    .try_transmute_flat_i64_array(from_ty, ret_ty, &arg)?
+                {
+                    Outcome::Value(converted)
+                } else if self.cx.table.peeled(from_ty) == self.cx.table.peeled(ret_ty)
                     && value::pointee_of(self.cx.table, from_ty).is_none()
                     && value::pointee_of(self.cx.table, ret_ty).is_none()
                 {

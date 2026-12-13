@@ -49,6 +49,8 @@ enum Outcome {
     Value(Expr),
     /// The 64-bit integer `(lo, hi)` pair to bind to the result.
     Pair((Expr, Expr)),
+    /// The 128-bit integer `[l0, l1, l2, l3]` signed-`Int32` limbs to bind to the result.
+    Limbs([Expr; 4]),
     /// Statements that are the whole lowering; there is no value.
     Done(Vec<Stmt>),
 }
@@ -98,6 +100,15 @@ pub fn lower(
                 {
                     return Ok(Lowered::Pair(stmts, pair));
                 }
+                if let Some(res) = op.result.filter(|&r| cx.is_i128_limbs_value(r)) {
+                    if let Some(limbs) =
+                        cx.try_fold_byte_splat_to_i128_limbs(&mut stmts, from_ty, ret_ty, args[0])?
+                    {
+                        return cx
+                            .bind_i128_limbs_result(res, stmts, limbs)
+                            .map(Lowered::Done);
+                    }
+                }
                 if let Some(expr) =
                     cx.try_fold_byte_splat_to_int(from_ty, ret_ty, args[0], int32_only)?
                 {
@@ -110,7 +121,12 @@ pub fn lower(
     let mut captured = None;
     let has_i64 = result_ty.is_some_and(|ty| cx.is_i64_ty(ty))
         || args.iter().any(|arg| cx.is_i64_value(*arg));
-    if OperandEvaluation::intrinsic(name) == OperandEvaluation::Materialize && !has_i64 {
+    let has_i128_limbs = op.result.is_some_and(|r| cx.is_i128_limbs_value(r))
+        || args.iter().any(|arg| cx.is_i128_limbs_value(*arg));
+    if OperandEvaluation::intrinsic(name) == OperandEvaluation::Materialize
+        && !has_i64
+        && !has_i128_limbs
+    {
         let mut arguments = args
             .iter()
             .map(|arg| cx.expr_of(*arg))
@@ -259,46 +275,88 @@ pub fn lower(
         Some(outcome) => outcome,
         // No native lowering: fall back to the intrinsic's own MIR body, or emit a zombie.
         None => {
-            let Intrinsic {
-                cx,
-                captured,
-                prelude,
-                ..
-            } = intrinsic;
-            return match fallback {
-                Some(item) => {
-                    let name = cx.interns.str(item.link_name).unwrap_or("").to_owned();
-                    let arguments = match captured {
-                        Some(arguments) => arguments,
-                        None => args
-                            .iter()
-                            .map(|arg| cx.expr_of(*arg))
-                            .collect::<Res<_>>()?,
-                    };
-                    Ok(Lowered::Value(
-                        prelude,
-                        jsast::call(jsast::id(name), arguments),
-                    ))
-                }
-                None => Ok(Lowered::Value(
-                    prelude,
-                    cx.zombie(format!(
-                        "intrinsic `{name}` is not supported by rustc_codegen_js"
-                    )),
-                )),
-            };
+            return lower_intrinsic_fallback(
+                intrinsic.cx,
+                name,
+                fallback,
+                args,
+                intrinsic.captured,
+                intrinsic.prelude,
+            );
         }
     };
     let prelude = intrinsic.prelude;
+    let cx = intrinsic.cx;
     Ok(match outcome {
         Outcome::Value(value) => Lowered::Value(prelude, value),
         Outcome::Pair(pair) => Lowered::Pair(prelude, pair),
+        Outcome::Limbs(limbs) => lower_outcome_limbs(cx, op.result, prelude, limbs)?,
         Outcome::Done(stmts) => {
             let mut out = prelude;
             out.extend(stmts);
             Lowered::Done(out)
         }
     })
+}
+
+fn lower_intrinsic_fallback(
+    cx: &mut JsCx<'_>,
+    name: &str,
+    fallback: Option<DirectItemRef>,
+    args: &[ValueId],
+    captured: Option<Vec<Expr>>,
+    prelude: Vec<Stmt>,
+) -> Res<Lowered> {
+    match fallback {
+        Some(item) => {
+            let fn_name = cx.interns.str(item.link_name).unwrap_or("").to_owned();
+            let arguments = match captured {
+                Some(arguments) => arguments,
+                None => args
+                    .iter()
+                    .map(|arg| cx.expr_of(*arg))
+                    .collect::<Res<_>>()?,
+            };
+            Ok(Lowered::Value(
+                prelude,
+                jsast::call(jsast::id(fn_name), arguments),
+            ))
+        }
+        None => Ok(Lowered::Value(
+            prelude,
+            cx.zombie(format!(
+                "intrinsic `{name}` is not supported by rustc_codegen_js"
+            )),
+        )),
+    }
+}
+
+fn lower_outcome_limbs(
+    cx: &mut JsCx<'_>,
+    result: Option<ValueId>,
+    prelude: Vec<Stmt>,
+    limbs: [Expr; 4],
+) -> Res<Lowered> {
+    if let Some(res) = result {
+        if cx.is_i128_limbs_value(res) {
+            return cx
+                .bind_i128_limbs_result(res, prelude, limbs)
+                .map(Lowered::Done);
+        }
+        let signed = super::i128_limbs::i128_signedness(cx.table, cx.ty_of(res)?).unwrap_or(false);
+        Ok(Lowered::Value(
+            prelude,
+            super::i128_limbs::pack_bigint(signed, limbs),
+        ))
+    } else {
+        let mut out = prelude;
+        for lane in limbs {
+            if !super::i64_pair::is_trivial(&lane) {
+                out.push(jsast::expr_stmt(lane));
+            }
+        }
+        Ok(Lowered::Done(out))
+    }
 }
 
 /// The state of one intrinsic call's lowering.
@@ -458,6 +516,46 @@ impl Intrinsic<'_, '_> {
     fn unsupported(&mut self, message: String) -> Outcome {
         Outcome::Value(self.cx.zombie(message))
     }
+}
+
+/// Returns `true` when `path` is `[Proj::Deref]` followed exclusively by zero-offset
+/// transparent-wrapper non-ZST field projections (`#[repr(transparent)] struct UninitSlice([MaybeUninit<u8>])`).
+fn is_zero_offset_transparent_deref_path(
+    table: &rcgjs_object::jir::types::TypeTable,
+    base_ptr_ty: TypeId,
+    path: &[mires_jir_ssa::repr::Proj],
+) -> bool {
+    use mires_jir_ssa::repr::Proj;
+    use rcgjs_object::jir::types::FieldKey;
+
+    let [Proj::Deref, rest @ ..] = path else {
+        return false;
+    };
+    let Some(mut cur_ty) = value::pointee_of(table, base_ptr_ty) else {
+        return false;
+    };
+    for proj in rest {
+        let Proj::Field { field, ty } = proj else {
+            return false;
+        };
+        if table.is_zst(cur_ty) || table.is_zst(*ty) {
+            return false;
+        }
+        let Some(tf) = table.get(cur_ty).and_then(|d| d.js.transparent) else {
+            return false;
+        };
+        if tf.field != *field {
+            return false;
+        }
+        if !table
+            .field(cur_ty, None, *field)
+            .is_some_and(|f| f.key == FieldKey::Transparent && f.offset == 0)
+        {
+            return false;
+        }
+        cur_ty = *ty;
+    }
+    true
 }
 
 /// Returns `true` when `ty` is a 1-byte non-indirect type or a slice of one.
@@ -694,21 +792,41 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
     };
 
     let mut cur = val;
-    for _ in 0..8 {
+    for _ in 0..16 {
         let op = cx.def_of(cur)?;
         match &op.kind {
             OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
             OpKind::Cast {
                 kind:
-                    rcgjs_object::jir::semantic::CastKind::PtrToPtr
-                    | rcgjs_object::jir::semantic::CastKind::PointerCoercion,
+                    kind @ (rcgjs_object::jir::semantic::CastKind::PtrToPtr
+                    | rcgjs_object::jir::semantic::CastKind::PointerCoercion
+                    | rcgjs_object::jir::semantic::CastKind::Transmute
+                    | rcgjs_object::jir::semantic::CastKind::Subtype),
                 v,
                 from,
                 to,
             } if is_byte_ptr_or_slice_pointee(table, *from)
-                && is_byte_ptr_or_slice_pointee(table, *to) =>
+                && is_byte_ptr_or_slice_pointee(table, *to)
+                && (!matches!(kind, rcgjs_object::jir::semantic::CastKind::Transmute)
+                    || table.pointer_form(*from) == table.pointer_form(*to)) =>
             {
                 cur = *v;
+            }
+            OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Value(u),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: mires_jir_ssa::repr::Root::Value(u),
+                path,
+                ..
+            } if cx.ty_of(*u).ok().is_some_and(|u_ty| {
+                is_byte_ptr_or_slice_pointee(table, u_ty)
+                    && is_zero_offset_transparent_deref_path(table, u_ty, path)
+            }) =>
+            {
+                cur = *u;
             }
             OpKind::SliceView { ptr: inner_val, .. } => {
                 let slice_pt = value::pointee_of(table, cx.ty_of(cur).ok()?)?;

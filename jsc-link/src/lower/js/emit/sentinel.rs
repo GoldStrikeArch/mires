@@ -164,6 +164,11 @@ impl<'a> JsCx<'a> {
                     self.state.bind_i64_overflow(result, lo, hi, ovf);
                     return Ok(Some(Vec::new()));
                 }
+                Some(super::super::SpecialValueRepr::I128Overflow(boxed)) => {
+                    let (limbs, ovf) = (boxed.0.clone(), boxed.1.clone());
+                    self.state.bind_i128_overflow(result, limbs, ovf);
+                    return Ok(Some(Vec::new()));
+                }
                 _ => {}
             }
         }
@@ -191,6 +196,24 @@ impl<'a> JsCx<'a> {
                     _ => Err(decline(
                         OpClass::Place,
                         format!("field {field} of an i64 overflow pair"),
+                    )),
+                };
+            }
+            if let Some((limbs, ovf)) = self
+                .state
+                .i128_overflow(*base)
+                .map(|(limbs, ovf)| (limbs.clone(), ovf.clone()))
+            {
+                return match field {
+                    0 => self
+                        .bind_i128_limbs_result(result, Vec::new(), limbs)
+                        .map(Some),
+                    1 => self
+                        .bind_scalar_result(result, Vec::new(), ovf, false)
+                        .map(Some),
+                    _ => Err(decline(
+                        OpClass::Place,
+                        format!("field {field} of an i128 overflow pair"),
                     )),
                 };
             }

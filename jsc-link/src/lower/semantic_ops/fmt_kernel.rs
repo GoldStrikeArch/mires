@@ -34,22 +34,24 @@ use std::sync::Arc;
 
 use jsc_runtime::rt_helper::ShimHelper;
 
-use crate::item::{JsName, LinkItem};
+use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::origin::CallerLocation;
+use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{
     Carrier, Func, Op, OpKind, PassResult, Proj, RBlockId, RCallee, Root, ThrowingOpKind,
-    ThrowingOpMut, ValueId,
+    ThrowingOpMut, ValueDef, ValueId,
 };
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, CastKind, ConstTree, ItemId, StandardOperation,
+    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId, StandardOperation,
+    VtableBody, VtableMethod,
 };
 use crate::jir::types::{
     AdtKind, EnumTagLayout, FieldKey, FloatWidth, RepresentationCandidate, TypeId, TypeKind,
     TypeTable,
 };
 use crate::jsast::{self, BinOp, Expr, Stmt};
+use rcgjs_object::jir::summary::THIN_SUMMARY_FORMAT;
 
 use super::{type_get, SemanticDecline};
 
@@ -545,24 +547,46 @@ impl<'a> View<'a> {
         let [template, list] = fields.as_slice() else {
             return None;
         };
-        let TypeKind::Adt {
-            kind: AdtKind::Struct {
-                fields: sfields, ..
-            },
-            ..
-        } = self.kind_of(self.table.peeled(*ty))?
-        else {
-            return None;
-        };
-        let [f0, f1] = sfields.as_slice() else {
-            return None;
-        };
-        if field_name(self.interns, f0.key) != Some("template")
-            || field_name(self.interns, f1.key) != Some("args")
-        {
+        if !is_arguments_struct_ty(self.table, self.interns, *ty) {
             return None;
         }
         Some((*template, *list))
+    }
+
+    fn const_from_str_arguments(&self, v: ValueId) -> Option<String> {
+        let root = self.chase_copies(v);
+        let ty = self.ty(root)?;
+        if !is_arguments_struct_ty(self.table, self.interns, ty) {
+            return None;
+        }
+        let OpKind::Const(tree) = &self.def(root)?.kind else {
+            return None;
+        };
+        decode_const_from_str_arguments(tree, self.interns)
+    }
+
+    fn const_from_str_pair(&self, tpl: ValueId, len: ValueId) -> Option<String> {
+        let len_root = self.chase_copies(len);
+        let OpKind::Const(len_tree) = &self.def(len_root)?.kind else {
+            return None;
+        };
+        let byte_len = decode_odd_from_str_len(len_tree)?;
+        let tpl_root = self.chase_copies(tpl);
+        let OpKind::Const(tpl_tree) = &self.def(tpl_root)?.kind else {
+            return None;
+        };
+        decode_from_str_template(tpl_tree, byte_len, self.interns)
+    }
+
+    fn const_single_literal_template(&self, v: ValueId) -> Option<String> {
+        let root = self.chase_copies(v);
+        match &self.def(root)?.kind {
+            OpKind::Const(tree) => decode_const_single_literal_template(tree, self.interns),
+            _ => {
+                let bytes = self.const_bytes(root)?;
+                decode_single_literal_template_inner(&bytes, false)
+            }
+        }
     }
 
     /// Recognizes a MIR-inlined `core::fmt::rt::Argument { ty: ArgumentType::Placeholder {
@@ -1198,6 +1222,187 @@ pub(crate) fn decode_template(bytes: &[u8]) -> Option<(Vec<String>, Vec<Placehol
     }
 }
 
+fn is_arguments_struct_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    let Some(TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    }) = table.get(table.peeled(ty)).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    let [f0, f1] = fields.as_slice() else {
+        return false;
+    };
+    field_name(interns, f0.key) == Some("template") && field_name(interns, f1.key) == Some("args")
+}
+
+/// Decodes a template that makes **exactly one** `write_str` call and has zero placeholders.
+///
+/// Rejects empty `b"\0"` (0 `write_str` calls), multi-chunk runs (2+ `write_str` calls), and any
+/// `0xC0..=0xFF` placeholder so replacing `core::fmt::write` / `Write::write_fmt` with a single
+/// `write_str` call preserves exact call count and error-propagation semantics.
+fn decode_single_literal_template_inner(bytes: &[u8], allow_trailing: bool) -> Option<String> {
+    let header = *bytes.first()?;
+    let (start, len) = match header {
+        1..=0x7f => (1usize, usize::from(header)),
+        0x80 => {
+            let raw = bytes.get(1..3)?;
+            (3usize, usize::from(u16::from_le_bytes([raw[0], raw[1]])))
+        }
+        _ => return None,
+    };
+    if len == 0 {
+        return None;
+    }
+    let end = start.checked_add(len)?;
+    if *bytes.get(end)? != 0 {
+        return None;
+    }
+    if !allow_trailing && end + 1 != bytes.len() {
+        return None;
+    }
+    std::str::from_utf8(&bytes[start..end])
+        .ok()
+        .map(str::to_owned)
+}
+
+fn peel_single_const_wrapper(mut tree: &ConstTree) -> &ConstTree {
+    for _ in 0..8 {
+        match tree {
+            ConstTree::Aggregate(elems) if elems.len() == 1 => tree = &elems[0],
+            _ => break,
+        }
+    }
+    tree
+}
+
+fn decode_odd_from_str_len(tree: &ConstTree) -> Option<usize> {
+    let bits = match peel_single_const_wrapper(tree) {
+        ConstTree::Address(a) => u128::from(*a),
+        ConstTree::Scalar { bits, .. } => *bits,
+        _ => return None,
+    };
+    if (bits & 1) != 1 {
+        return None;
+    }
+    usize::try_from(bits >> 1).ok()
+}
+
+fn is_even_empty_args_const(tree: &ConstTree) -> bool {
+    match peel_single_const_wrapper(tree) {
+        ConstTree::Address(a) => *a != 0 && (*a & 1) == 0,
+        ConstTree::Scalar { bits, .. } => *bits != 0 && (*bits & 1) == 0,
+        ConstTree::Reference(inner) => {
+            matches!(
+                inner.as_ref(),
+                ConstTree::Aggregate(e) | ConstTree::Slice(e) if e.is_empty()
+            ) || matches!(
+                inner.as_ref(),
+                ConstTree::Unit | ConstTree::SliceAddress { length: 0, .. }
+            )
+        }
+        _ => false,
+    }
+}
+
+fn decode_from_str_template(tree: &ConstTree, len: usize, interns: &Interns) -> Option<String> {
+    let mut cur = tree;
+    for _ in 0..8 {
+        match cur {
+            ConstTree::Reference(inner) => cur = inner,
+            ConstTree::Aggregate(elems) if elems.len() == 1 => cur = &elems[0],
+            _ => break,
+        }
+    }
+    if len == 0 {
+        let valid_empty = match cur {
+            ConstTree::Address(a) => *a != 0,
+            ConstTree::Scalar { bits, .. } => *bits != 0,
+            ConstTree::Str(id) => interns.str(*id) == Some(""),
+            ConstTree::Slice(e) | ConstTree::Aggregate(e) => e.is_empty(),
+            ConstTree::ConstSlot { index, elements } => (*index as usize) <= elements.len(),
+            _ => false,
+        };
+        return valid_empty.then(String::new);
+    }
+    match cur {
+        ConstTree::ConstSlot { index, elements } => {
+            let start = *index as usize;
+            let end = start.checked_add(len)?;
+            let slice = elements.get(start..end)?;
+            let mut bytes = Vec::with_capacity(len);
+            for elem in slice {
+                bytes.extend(tree_bytes(elem, interns)?);
+            }
+            if bytes.len() != len {
+                return None;
+            }
+            String::from_utf8(bytes).ok()
+        }
+        ConstTree::Scalar { bits, bytes: 1 } if len == 1 => {
+            let byte = u8::try_from(*bits).ok()?;
+            String::from_utf8(vec![byte]).ok()
+        }
+        ConstTree::Str(id) => {
+            let text = interns.str(*id)?;
+            (text.len() == len).then(|| text.to_owned())
+        }
+        ConstTree::Slice(elems) | ConstTree::Aggregate(elems) => {
+            let mut bytes = Vec::with_capacity(len);
+            for elem in elems {
+                bytes.extend(tree_bytes(elem, interns)?);
+            }
+            if bytes.len() != len {
+                return None;
+            }
+            String::from_utf8(bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+fn decode_const_single_literal_template(tree: &ConstTree, interns: &Interns) -> Option<String> {
+    let mut cur = tree;
+    for _ in 0..8 {
+        match cur {
+            ConstTree::Reference(inner) => cur = inner,
+            ConstTree::Aggregate(elems) if elems.len() == 1 => cur = &elems[0],
+            _ => break,
+        }
+    }
+    match cur {
+        ConstTree::ConstSlot { index, elements } => {
+            let start = *index as usize;
+            let tail = elements.get(start..)?;
+            let mut bytes = Vec::with_capacity(tail.len());
+            for elem in tail {
+                bytes.extend(tree_bytes(elem, interns)?);
+            }
+            decode_single_literal_template_inner(&bytes, true)
+        }
+        _ => {
+            let bytes = tree_bytes(cur, interns)?;
+            decode_single_literal_template_inner(&bytes, false)
+        }
+    }
+}
+
+fn decode_const_from_str_arguments(tree: &ConstTree, interns: &Interns) -> Option<String> {
+    let ConstTree::Aggregate(fields) = tree else {
+        return None;
+    };
+    let [tpl_tree, args_tree] = fields.as_slice() else {
+        return None;
+    };
+    if let Some(len) = decode_odd_from_str_len(args_tree) {
+        return decode_from_str_template(tpl_tree, len, interns);
+    }
+    if is_even_empty_args_const(args_tree) {
+        return decode_const_single_literal_template(tpl_tree, interns);
+    }
+    None
+}
+
 // -- plan-time recognition ---------------------------------------------------------------------
 
 struct ProveCx<'a> {
@@ -1469,9 +1674,10 @@ fn sweep_dead_spine_ops(
     func: &mut Func,
     candidates: &BTreeSet<ValueId>,
     dead_derefs: &BTreeSet<ValueId>,
+    dead_calls: &BTreeSet<ValueId>,
     dead_block_params: &BTreeMap<ValueId, RBlockId>,
 ) {
-    if candidates.is_empty() && dead_block_params.is_empty() {
+    if candidates.is_empty() && dead_calls.is_empty() && dead_block_params.is_empty() {
         return;
     }
     let mut dead = BTreeSet::new();
@@ -1481,12 +1687,12 @@ fn sweep_dead_spine_ops(
         for block in &mut func.blocks {
             block.plain_ops.retain(|op| {
                 if let Some(res) = op.result {
-                    let sweepable = is_pure_spine_op(&op.kind)
-                        || (dead_derefs.contains(&res) && matches!(op.kind, OpKind::Deref(_)));
-                    if candidates.contains(&res)
-                        && uses.get(&res).copied().unwrap_or(0) == 0
-                        && sweepable
-                    {
+                    let sweepable = (candidates.contains(&res)
+                        && (is_pure_spine_op(&op.kind)
+                            || (dead_derefs.contains(&res)
+                                && matches!(op.kind, OpKind::Deref(_)))))
+                        || (dead_calls.contains(&res) && matches!(op.kind, OpKind::Call { .. }));
+                    if uses.get(&res).copied().unwrap_or(0) == 0 && sweepable {
                         dead.insert(res);
                         removed_any = true;
                         return false;
@@ -1570,6 +1776,1002 @@ pub(crate) fn commit_universal_native_string_sites_with_interns<S>(
     )
 }
 
+struct FmtWriteCha {
+    trait_def: DefinitionId,
+    write_str_slot: u32,
+    write_fmt_slot: u32,
+    core_crate_ids: BTreeSet<u64>,
+}
+
+struct VtableInfo<'a> {
+    concrete: TypeId,
+    trait_ref: Option<DefinitionId>,
+    methods: Vec<Option<JsName>>,
+    interns: Option<&'a Interns>,
+    has_trait_vptr: bool,
+}
+
+fn collect_core_crate_ids(
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &crate::lower::js::host::ItemIndex,
+) -> BTreeSet<u64> {
+    let mut ids = BTreeSet::new();
+    for (id, entry) in items {
+        if entry.is_core {
+            ids.insert(id.definition.crate_id);
+        }
+    }
+    for item in table.values() {
+        if item.crate_name == "core" {
+            if let Some(id) = item.jir.summary().and_then(|s| s.key.item) {
+                ids.insert(id.definition.crate_id);
+            }
+        }
+    }
+    ids
+}
+
+fn is_authenticated_core_item(
+    link_item: &LinkItem,
+    items: &crate::lower::js::host::ItemIndex,
+    core_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    if let Some(id) = link_item.jir.summary().and_then(|s| s.key.item) {
+        if let Some(entry) = items.get(&id) {
+            return entry.is_core;
+        }
+        if core_crate_ids.contains(&id.definition.crate_id) {
+            return true;
+        }
+    }
+    link_item.crate_name == "core"
+}
+
+fn is_fmt_write_str_item(
+    method_item: &LinkItem,
+    items: &crate::lower::js::host::ItemIndex,
+    core_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    if method_item
+        .jir
+        .summary()
+        .and_then(|s| s.key.item)
+        .and_then(|id| items.get(&id))
+        .and_then(|e| e.standard)
+        == Some(StandardOperation::StringFmtWriteStr)
+    {
+        return true;
+    }
+    let path = method_item.debug_path.as_str();
+    path.ends_with("as core::fmt::Write>::write_str")
+        || path.ends_with("as std::fmt::Write>::write_str")
+        || (is_authenticated_core_item(method_item, items, core_crate_ids)
+            && path.ends_with("as fmt::Write>::write_str"))
+}
+
+fn is_any_fmt_write_fmt_item(
+    method_item: &LinkItem,
+    items: &crate::lower::js::host::ItemIndex,
+    core_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    if method_item
+        .jir
+        .summary()
+        .and_then(|s| s.key.item)
+        .and_then(|id| items.get(&id))
+        .and_then(|e| e.standard)
+        == Some(StandardOperation::StringFmtWriteFmt)
+    {
+        return true;
+    }
+    let path = method_item.debug_path.as_str();
+    matches!(
+        path,
+        "core::fmt::Write::write_fmt" | "std::fmt::Write::write_fmt"
+    ) || path.ends_with("as core::fmt::Write>::write_fmt")
+        || path.ends_with("as std::fmt::Write>::write_fmt")
+        || (is_authenticated_core_item(method_item, items, core_crate_ids)
+            && (path == "fmt::Write::write_fmt" || path.ends_with("as fmt::Write>::write_fmt")))
+}
+
+fn is_default_fmt_write_fmt_item(
+    method_item: &LinkItem,
+    vtable: &VtableInfo<'_>,
+    trait_def: DefinitionId,
+    items: &crate::lower::js::host::ItemIndex,
+    core_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    if !is_authenticated_core_item(method_item, items, core_crate_ids) {
+        return false;
+    }
+    match method_item.debug_path.as_str() {
+        "core::fmt::Write::write_fmt"
+        | "std::fmt::Write::write_fmt"
+        | "fmt::Write::write_fmt"
+        | "<core::fmt::Formatter<'_> as core::fmt::Write>::write_fmt"
+        | "<std::fmt::Formatter<'_> as std::fmt::Write>::write_fmt"
+        | "<fmt::Formatter<'_> as fmt::Write>::write_fmt"
+        | "<core::fmt::Formatter as core::fmt::Write>::write_fmt"
+        | "<std::fmt::Formatter as std::fmt::Write>::write_fmt"
+        | "<fmt::Formatter as fmt::Write>::write_fmt" => true,
+        // `<&mut W as Write>::write_fmt` delegates to `(*self).write_fmt(args)`: safe only when
+        // `W` is `dyn fmt::Write` (coinductively covered by the closed world) or `String`
+        // (standard default `write_fmt`); fail closed for arbitrary `&mut CustomWriter`.
+        "<&mut W as core::fmt::Write>::write_fmt"
+        | "<&mut W as std::fmt::Write>::write_fmt"
+        | "<&mut W as fmt::Write>::write_fmt" => {
+            let Some(vt_interns) = vtable.interns else {
+                return false;
+            };
+            let types = &vt_interns.types;
+            let Some(TypeKind::Reference {
+                mutable: true,
+                pointee,
+            }) = types.get(types.peeled(vtable.concrete)).map(|d| &d.kind)
+            else {
+                return false;
+            };
+            let Some(inner) = types.get(types.peeled(*pointee)) else {
+                return false;
+            };
+            inner.candidate() == RepresentationCandidate::String
+                || matches!(
+                    inner.kind,
+                    TypeKind::Dynamic {
+                        principal: Some(p),
+                        ..
+                    } if p == trait_def
+                )
+        }
+        _ => false,
+    }
+}
+
+fn extract_vtable_info<'a>(
+    link_item: &'a LinkItem,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> Option<VtableInfo<'a>> {
+    if let Some(vt) = link_item.jir.body().and_then(Body::as_vtable) {
+        let vt_interns = link_item.jir.interns()?;
+        let mut methods = Vec::with_capacity(vt.methods.len());
+        let mut has_trait_vptr = false;
+        for entry in &vt.methods {
+            match entry {
+                VtableMethod::Method(direct) => {
+                    let sym = vt_interns.str(direct.link_name)?;
+                    methods.push(Some(JsName::new(sym.to_owned())));
+                }
+                VtableMethod::Vacant => methods.push(None),
+                VtableMethod::TraitVPtr(sym_id) => {
+                    let sym = vt_interns.str(*sym_id)?;
+                    if !table.contains_key(sym) {
+                        return None;
+                    }
+                    has_trait_vptr = true;
+                    methods.push(None);
+                }
+            }
+        }
+        return Some(VtableInfo {
+            concrete: vt.concrete,
+            trait_ref: vt.trait_ref,
+            methods,
+            interns: Some(vt_interns),
+            has_trait_vptr,
+        });
+    }
+    let fact = link_item
+        .jir
+        .summary()
+        .and_then(|s| s.thin())
+        .filter(|t| t.format == THIN_SUMMARY_FORMAT)
+        .and_then(|t| t.vtable_fact.as_ref())?;
+    Some(VtableInfo {
+        concrete: fact.concrete,
+        trait_ref: fact.trait_ref,
+        methods: fact.methods.clone(),
+        interns: link_item.jir.interns(),
+        has_trait_vptr: false,
+    })
+}
+
+fn type_mentions_dyn_trait(types: &TypeTable, roots: &[TypeId], trait_def: DefinitionId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = Vec::new();
+    for &root in roots {
+        if visited.insert(root) {
+            stack.push(root);
+        }
+    }
+    while let Some(ty) = stack.pop() {
+        let Some(desc) = types.get(ty) else {
+            return true;
+        };
+        let mut push = |child: TypeId| {
+            if visited.insert(child) {
+                stack.push(child);
+            }
+        };
+        match &desc.kind {
+            TypeKind::Dynamic {
+                principal: Some(p), ..
+            } if *p == trait_def => return true,
+            TypeKind::Tuple(elems) => {
+                for &elem in elems {
+                    push(elem);
+                }
+            }
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element)
+            | TypeKind::Reference {
+                pointee: element, ..
+            }
+            | TypeKind::RawPointer {
+                pointee: element, ..
+            } => push(*element),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for f in fields {
+                        push(f.ty);
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            push(f.ty);
+                        }
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &u in upvars {
+                    push(u);
+                }
+            }
+            TypeKind::Coroutine(coro) => {
+                for saved in &coro.saved_locals {
+                    push(saved.ty);
+                }
+                for &u in &coro.upvars {
+                    push(u);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn verify_fmt_write_vtable_slots(
+    vtable: &VtableInfo<'_>,
+    trait_def: DefinitionId,
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &crate::lower::js::host::ItemIndex,
+    core_crate_ids: &BTreeSet<u64>,
+) -> Option<(u32, u32)> {
+    if vtable.has_trait_vptr {
+        return None;
+    }
+    let mut write_str_slot = None;
+    let mut write_fmt_slot = None;
+    for (idx, method_opt) in vtable.methods.iter().enumerate() {
+        let Some(method_name) = method_opt else {
+            continue;
+        };
+        let method_item = table.get(method_name)?;
+        let abs_slot = VtableBody::HEADER_SLOTS.checked_add(u32::try_from(idx).ok()?)?;
+        if is_fmt_write_str_item(method_item, items, core_crate_ids)
+            && write_str_slot.replace(abs_slot).is_some()
+        {
+            return None;
+        }
+        if is_any_fmt_write_fmt_item(method_item, items, core_crate_ids)
+            && (!is_default_fmt_write_fmt_item(
+                method_item,
+                vtable,
+                trait_def,
+                items,
+                core_crate_ids,
+            ) || write_fmt_slot.replace(abs_slot).is_some())
+        {
+            return None;
+        }
+    }
+    let (ws, wf) = (write_str_slot?, write_fmt_slot?);
+    (ws != wf).then_some((ws, wf))
+}
+
+fn boundary_exposes_dyn_trait(table: &BTreeMap<JsName, LinkItem>, trait_def: DefinitionId) -> bool {
+    for link_item in table.values() {
+        let is_export = link_item.jir.semantic() == Some(BodySemantic::JsExport);
+        if !is_export && link_item.kind != ItemKind::Import {
+            continue;
+        }
+        if let Some(thin) = link_item
+            .jir
+            .summary()
+            .and_then(|s| s.thin())
+            .filter(|t| t.format == THIN_SUMMARY_FORMAT)
+        {
+            if thin.dyn_disqualified_traits.contains(&trait_def) {
+                return true;
+            }
+        } else if let Some(Body::Function(fn_body)) = link_item.jir.body() {
+            let Some(ins) = link_item.jir.interns() else {
+                return true;
+            };
+            if type_mentions_dyn_trait(&ins.types, &fn_body.signature.arguments, trait_def)
+                || type_mentions_dyn_trait(&ins.types, &[fn_body.signature.result], trait_def)
+            {
+                return true;
+            }
+        } else if is_export {
+            return true;
+        }
+    }
+    false
+}
+
+/// Closed-world CHA proving that every linked `core::fmt::Write` vtable resolves its `write_fmt`
+/// slot to the standard default `core::fmt::Write::write_fmt` (or an authenticated core delegator
+/// over `&mut dyn fmt::Write`/`&mut String`/`Formatter`), and agreeing on uniform
+/// `(write_str_slot, write_fmt_slot)`. Fails closed (`None`) on any custom override, incomplete
+/// vtable, declined function, or JS-boundary `dyn fmt::Write` exposure.
+fn analyze_fmt_write_cha<S>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<crate::jir::repr::VerifiedFunc<S>, Decline>>,
+    items: &crate::lower::js::host::ItemIndex,
+) -> Option<FmtWriteCha> {
+    if funcs.values().any(Result::is_err) {
+        return None;
+    }
+    let core_crate_ids = collect_core_crate_ids(table, items);
+    let mut all_vtables = Vec::new();
+    let mut candidate_defs = BTreeSet::new();
+    for link_item in table.values() {
+        if link_item.kind != ItemKind::Vtable {
+            continue;
+        }
+        let info = extract_vtable_info(link_item, table)?;
+        if info.trait_ref.is_none() && !info.methods.is_empty() {
+            return None;
+        }
+        if let Some(def_id) = info.trait_ref {
+            for method_name in info.methods.iter().flatten() {
+                if let Some(method_item) = table.get(method_name) {
+                    let core_fmt_method =
+                        is_authenticated_core_item(method_item, items, &core_crate_ids)
+                            && (is_any_fmt_write_fmt_item(method_item, items, &core_crate_ids)
+                                || is_fmt_write_str_item(method_item, items, &core_crate_ids));
+                    if core_fmt_method {
+                        candidate_defs.insert(def_id);
+                    }
+                }
+            }
+        }
+        all_vtables.push(info);
+    }
+    if candidate_defs.len() != 1 {
+        return None;
+    }
+    let trait_def = *candidate_defs.iter().next()?;
+    let mut agreed_slots: Option<(u32, u32)> = None;
+    for vtable in &all_vtables {
+        if vtable.trait_ref != Some(trait_def) {
+            continue;
+        }
+        let slots =
+            verify_fmt_write_vtable_slots(vtable, trait_def, table, items, &core_crate_ids)?;
+        match agreed_slots {
+            None => agreed_slots = Some(slots),
+            Some(prev) if prev != slots => return None,
+            Some(_) => {}
+        }
+    }
+    let (write_str_slot, write_fmt_slot) = agreed_slots?;
+    if boundary_exposes_dyn_trait(table, trait_def) {
+        return None;
+    }
+    Some(FmtWriteCha {
+        trait_def,
+        write_str_slot,
+        write_fmt_slot,
+        core_crate_ids,
+    })
+}
+
+enum DynWriteLitSource {
+    DirectStr {
+        str_val: ValueId,
+        dead_call: Option<ValueId>,
+    },
+    ConstArgs {
+        const_root: ValueId,
+        tree: ConstTree,
+    },
+    FromStrPair {
+        tpl_root: ValueId,
+        tpl_tree: ConstTree,
+        len_root: ValueId,
+        len_tree: ConstTree,
+    },
+    EncodedTemplate {
+        tpl_root: ValueId,
+        tpl_const_tree: Option<ConstTree>,
+        dead_call: Option<ValueId>,
+    },
+}
+
+struct DynWriteLitSite {
+    consumer: (RBlockId, usize),
+    receiver_ty: TypeId,
+    receiver_val: ValueId,
+    args_operand: ValueId,
+    extra_prune: Vec<ValueId>,
+    source: DynWriteLitSource,
+}
+
+fn is_shared_str_ref_ty(types: &TypeTable, ty: TypeId) -> bool {
+    let Some(TypeKind::Reference {
+        mutable: false,
+        pointee,
+    }) = types.get(types.peeled(ty)).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    matches!(
+        types.get(types.peeled(*pointee)).map(|d| &d.kind),
+        Some(TypeKind::Str)
+    )
+}
+
+fn is_dyn_fmt_write_ty(types: &TypeTable, ty: TypeId, trait_def: DefinitionId) -> bool {
+    let peeled = types.peeled(ty);
+    !types.is_zst(peeled)
+        && matches!(
+            types.get(peeled).map(|d| &d.kind),
+            Some(TypeKind::Dynamic {
+                principal: Some(p),
+                ..
+            }) if *p == trait_def
+        )
+}
+
+fn mut_ref_dyn_fmt_write_pointee(
+    types: &TypeTable,
+    ty: TypeId,
+    trait_def: DefinitionId,
+) -> Option<TypeId> {
+    let TypeKind::Reference {
+        mutable: true,
+        pointee,
+    } = types.get(types.peeled(ty)).map(|d| &d.kind)?
+    else {
+        return None;
+    };
+    is_dyn_fmt_write_ty(types, *pointee, trait_def).then_some(*pointee)
+}
+
+fn chase_const_ptr_root<'a>(
+    view: &'a View<'a>,
+    mut at: ValueId,
+) -> Option<(ValueId, &'a ConstTree)> {
+    for _ in 0..16 {
+        match &view.def(at)?.kind {
+            OpKind::Const(tree) => return Some((at, tree)),
+            OpKind::Copy(u) | OpKind::Move(u) => at = *u,
+            OpKind::BorrowView {
+                root: Root::Value(u),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(u),
+                path,
+                ..
+            } if is_borrow_or_reborrow(path) => at = *u,
+            OpKind::Cast {
+                kind:
+                    CastKind::Transmute
+                    | CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype,
+                v,
+                ..
+            } => at = *v,
+            OpKind::Aggregate {
+                ty,
+                variant: 0,
+                active_field: None,
+                fields,
+            } if fields.len() == 1 && view.is_single_field_struct(*ty) => at = fields[0],
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn find_single_literal_template_root(
+    view: &View<'_>,
+    v: ValueId,
+) -> Option<(ValueId, Option<ConstTree>)> {
+    if let Some((root, tree)) = chase_const_ptr_root(view, v) {
+        if decode_const_single_literal_template(tree, view.interns).is_some() {
+            return Some((root, Some(tree.clone())));
+        }
+    }
+    let (root, bytes) = view.const_bytes_root(v)?;
+    decode_single_literal_template_inner(&bytes, false)?;
+    let const_tree = match &view.def(root)?.kind {
+        OpKind::Const(tree) => Some(tree.clone()),
+        _ => None,
+    };
+    Some((root, const_tree))
+}
+
+fn match_dyn_write_fmt_call(
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &crate::lower::js::host::ItemIndex,
+    cha: &FmtWriteCha,
+    op: &Op,
+) -> Option<(TypeId, ValueId, ValueId, Vec<ValueId>)> {
+    let OpKind::Call {
+        callee,
+        args,
+        track_caller,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if track_caller.is_tracked() {
+        return None;
+    }
+    let [recv, arguments] = args.as_slice() else {
+        return None;
+    };
+    if func.values[*arguments].carrier != Carrier::Baseline {
+        return None;
+    }
+    if let Some(res) = op.result {
+        if func.values[res].carrier != Carrier::Baseline
+            || write_ok_expr(&interns.types, interns, func.values[res].ty).is_err()
+        {
+            return None;
+        }
+    }
+    match callee {
+        RCallee::Virtual { slot, receiver } if *slot == cha.write_fmt_slot => {
+            if !is_dyn_fmt_write_ty(&interns.types, *receiver, cha.trait_def)
+                || func.values[*recv].carrier != Carrier::Baseline
+            {
+                return None;
+            }
+            mut_ref_dyn_fmt_write_pointee(&interns.types, func.values[*recv].ty, cha.trait_def)?;
+            Some((*receiver, *recv, *arguments, Vec::new()))
+        }
+        RCallee::Direct { link_name, .. } => {
+            let sym = interns.str(*link_name)?;
+            let link_item = table.get(sym)?;
+            if !is_authenticated_core_item(link_item, items, &cha.core_crate_ids) {
+                return None;
+            }
+            let is_write_entry = matches!(
+                link_item.debug_path.as_str(),
+                "core::fmt::write"
+                    | "std::fmt::write"
+                    | "fmt::write"
+                    | "core::fmt::Write::write_fmt"
+                    | "std::fmt::Write::write_fmt"
+                    | "fmt::Write::write_fmt"
+                    | "<&mut W as core::fmt::Write>::write_fmt"
+                    | "<&mut W as std::fmt::Write>::write_fmt"
+                    | "<&mut W as fmt::Write>::write_fmt"
+                    | "<&mut W as core::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt"
+                    | "<&mut W as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt"
+                    | "<&mut W as fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt"
+                    | "<W as core::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt"
+                    | "<W as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt"
+                    | "<W as fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt"
+            );
+            if !is_write_entry {
+                return None;
+            }
+            if let Some(dyn_ty) =
+                mut_ref_dyn_fmt_write_pointee(&interns.types, func.values[*recv].ty, cha.trait_def)
+            {
+                if func.values[*recv].carrier != Carrier::Baseline {
+                    return None;
+                }
+                return Some((dyn_ty, *recv, *arguments, Vec::new()));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn match_lit_args_call(
+    view: &View<'_>,
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &crate::lower::js::host::ItemIndex,
+    cha: &FmtWriteCha,
+    args_root: ValueId,
+    extra_prune: &mut Vec<ValueId>,
+) -> Option<DynWriteLitSource> {
+    let OpKind::Call {
+        callee: RCallee::Direct { item, link_name },
+        args,
+        track_caller,
+        ..
+    } = &view.def(args_root)?.kind
+    else {
+        return None;
+    };
+    if track_caller.is_tracked() {
+        return None;
+    }
+    let sym = view.interns.str(*link_name)?;
+    let link_item = table.get(sym)?;
+    let is_core = is_authenticated_core_item(link_item, items, &cha.core_crate_ids);
+    if is_core
+        && matches!(
+            link_item.debug_path.as_str(),
+            "core::fmt::Arguments::from_str"
+                | "std::fmt::Arguments::from_str"
+                | "fmt::Arguments::from_str"
+                | "core::fmt::Arguments::from_str_nonconst"
+                | "std::fmt::Arguments::from_str_nonconst"
+                | "fmt::Arguments::from_str_nonconst"
+        )
+    {
+        let [str_val] = args.as_slice() else {
+            return None;
+        };
+        if !is_shared_str_ref_ty(view.table, view.func.values[*str_val].ty)
+            || view.func.values[*str_val].carrier != Carrier::Baseline
+        {
+            return None;
+        }
+        return Some(DynWriteLitSource::DirectStr {
+            str_val: *str_val,
+            dead_call: Some(args_root),
+        });
+    }
+    if is_core
+        && matches!(
+            link_item.debug_path.as_str(),
+            "core::fmt::Arguments::new_const"
+                | "std::fmt::Arguments::new_const"
+                | "fmt::Arguments::new_const"
+        )
+    {
+        let [pieces] = args.as_slice() else {
+            return None;
+        };
+        let (elems, spine) = view.list_elements(*pieces)?;
+        let [str_val] = elems.as_slice() else {
+            return None;
+        };
+        if !is_shared_str_ref_ty(view.table, view.func.values[*str_val].ty)
+            || view.func.values[*str_val].carrier != Carrier::Baseline
+        {
+            return None;
+        }
+        extra_prune.extend(spine);
+        return Some(DynWriteLitSource::DirectStr {
+            str_val: *str_val,
+            dead_call: Some(args_root),
+        });
+    }
+    let is_args_new = items.get(item).and_then(|e| e.standard)
+        == Some(StandardOperation::FormatArgsNew)
+        || (is_core
+            && matches!(
+                link_item.debug_path.as_str(),
+                "core::fmt::Arguments::new" | "std::fmt::Arguments::new" | "fmt::Arguments::new"
+            ));
+    if is_args_new {
+        let [tpl, list] = args.as_slice() else {
+            return None;
+        };
+        let (elems, list_spine) = view.list_elements(*list)?;
+        if !elems.is_empty() {
+            return None;
+        }
+        let (tpl_root, tpl_const_tree) = find_single_literal_template_root(view, *tpl)?;
+        extra_prune.push(*tpl);
+        extra_prune.extend(list_spine);
+        return Some(DynWriteLitSource::EncodedTemplate {
+            tpl_root,
+            tpl_const_tree,
+            dead_call: Some(args_root),
+        });
+    }
+    None
+}
+
+fn match_lit_args_aggregate(
+    view: &View<'_>,
+    def: &Op,
+    extra_prune: &mut Vec<ValueId>,
+) -> Option<DynWriteLitSource> {
+    let (tpl_val, args_field) = view.inlined_arguments_parts(def)?;
+    extra_prune.push(tpl_val);
+    extra_prune.push(args_field);
+    if let Some((len_root, len_tree)) = chase_const_ptr_root(view, args_field) {
+        if let Some(byte_len) = decode_odd_from_str_len(len_tree) {
+            let (tpl_root, tpl_tree) = chase_const_ptr_root(view, tpl_val)?;
+            if let ConstTree::Str(id) = tpl_tree {
+                if is_shared_str_ref_ty(view.table, view.func.values[tpl_root].ty)
+                    && view.func.values[tpl_root].carrier == Carrier::Baseline
+                    && view.interns.str(*id).is_some_and(|s| s.len() == byte_len)
+                {
+                    return Some(DynWriteLitSource::DirectStr {
+                        str_val: tpl_root,
+                        dead_call: None,
+                    });
+                }
+            }
+            if decode_from_str_template(tpl_tree, byte_len, view.interns).is_some() {
+                return Some(DynWriteLitSource::FromStrPair {
+                    tpl_root,
+                    tpl_tree: tpl_tree.clone(),
+                    len_root,
+                    len_tree: len_tree.clone(),
+                });
+            }
+            return None;
+        }
+    }
+    let (elems, list_spine) = view.list_elements(args_field)?;
+    if !elems.is_empty() {
+        return None;
+    }
+    let (tpl_root, tpl_const_tree) = find_single_literal_template_root(view, tpl_val)?;
+    extra_prune.extend(list_spine);
+    Some(DynWriteLitSource::EncodedTemplate {
+        tpl_root,
+        tpl_const_tree,
+        dead_call: None,
+    })
+}
+
+fn match_zero_placeholder_lit_args(
+    view: &View<'_>,
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &crate::lower::js::host::ItemIndex,
+    cha: &FmtWriteCha,
+    args_operand: ValueId,
+) -> Option<(DynWriteLitSource, Vec<ValueId>)> {
+    let mut extra_prune = Vec::new();
+    let mut args_root = args_operand;
+    loop {
+        extra_prune.push(args_root);
+        match view.def(args_root).map(|op| &op.kind) {
+            Some(OpKind::Copy(inner) | OpKind::Move(inner)) => args_root = *inner,
+            _ => break,
+        }
+    }
+    let def = view.def(args_root)?;
+    let source = match &def.kind {
+        OpKind::Call { .. } => {
+            match_lit_args_call(view, table, items, cha, args_root, &mut extra_prune)?
+        }
+        OpKind::Const(tree) => {
+            if !is_arguments_struct_ty(view.table, view.interns, view.func.values[args_root].ty)
+                || decode_const_from_str_arguments(tree, view.interns).is_none()
+            {
+                return None;
+            }
+            DynWriteLitSource::ConstArgs {
+                const_root: args_root,
+                tree: tree.clone(),
+            }
+        }
+        OpKind::Aggregate { .. } => match_lit_args_aggregate(view, def, &mut extra_prune)?,
+        _ => return None,
+    };
+    Some((source, extra_prune))
+}
+
+fn analyze_dyn_write_fmt_literals(
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &crate::lower::js::host::ItemIndex,
+    cha: &FmtWriteCha,
+) -> Vec<DynWriteLitSite> {
+    let view = View::new(func, &interns.types, interns);
+    let mut sites = Vec::new();
+    for (b, block) in func.blocks.iter_enumerated() {
+        for (i, op) in block.all_ops().enumerate() {
+            let Some((receiver_ty, receiver_val, args_operand, mut extra_prune)) =
+                match_dyn_write_fmt_call(func, interns, table, items, cha, op)
+            else {
+                continue;
+            };
+            let Some((source, args_prune)) =
+                match_zero_placeholder_lit_args(&view, table, items, cha, args_operand)
+            else {
+                continue;
+            };
+            extra_prune.extend(args_prune);
+            sites.push(DynWriteLitSite {
+                consumer: (b, i),
+                receiver_ty,
+                receiver_val,
+                args_operand,
+                extra_prune,
+                source,
+            });
+        }
+    }
+    sites
+}
+
+struct DynLitEmitCx<'a> {
+    uses: &'a BTreeMap<ValueId, u32>,
+    reused_roots: BTreeSet<ValueId>,
+}
+
+impl DynLitEmitCx<'_> {
+    fn alloc_const(
+        &mut self,
+        cand: &mut Func,
+        ops: &mut Vec<Op>,
+        root: ValueId,
+        tree: &ConstTree,
+        origin: OriginId,
+    ) -> ValueId {
+        if self.uses.get(&root).copied().unwrap_or(0) == 1 && self.reused_roots.insert(root) {
+            return root;
+        }
+        let ty = cand.values[root].ty;
+        let v = cand.values.push(ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin,
+        });
+        ops.push(Op {
+            result: Some(v),
+            origin,
+            kind: OpKind::Const(tree.clone()),
+        });
+        v
+    }
+
+    fn emit_format_lit(
+        &mut self,
+        cand: &mut Func,
+        ops: &mut Vec<Op>,
+        site: &DynWriteLitSite,
+        origin: OriginId,
+        dead_calls: &mut BTreeSet<ValueId>,
+    ) -> Option<ValueId> {
+        let push_nop_lit = |cand: &mut Func, ops: &mut Vec<Op>, args: Vec<ValueId>| {
+            let v_lit = cand.values.push(ValueDef {
+                ty: cand.values[site.args_operand].ty,
+                carrier: Carrier::FmtKernel,
+                origin,
+            });
+            ops.push(Op {
+                result: Some(v_lit),
+                origin,
+                kind: OpKind::Call {
+                    callee: RCallee::Nop,
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::FormatArgsNew),
+                },
+            });
+            v_lit
+        };
+        match &site.source {
+            DynWriteLitSource::DirectStr { str_val, dead_call } => {
+                if let Some(call_val) = *dead_call {
+                    dead_calls.insert(call_val);
+                }
+                Some(*str_val)
+            }
+            DynWriteLitSource::ConstArgs { const_root, tree } => {
+                let c_val = self.alloc_const(cand, ops, *const_root, tree, origin);
+                Some(push_nop_lit(cand, ops, vec![c_val]))
+            }
+            DynWriteLitSource::FromStrPair {
+                tpl_root,
+                tpl_tree,
+                len_root,
+                len_tree,
+            } => {
+                let t_val = self.alloc_const(cand, ops, *tpl_root, tpl_tree, origin);
+                let l_val = self.alloc_const(cand, ops, *len_root, len_tree, origin);
+                Some(push_nop_lit(cand, ops, vec![t_val, l_val]))
+            }
+            DynWriteLitSource::EncodedTemplate {
+                tpl_root,
+                tpl_const_tree,
+                dead_call,
+            } => {
+                let t_val = if let Some(tree) = tpl_const_tree {
+                    self.alloc_const(cand, ops, *tpl_root, tree, origin)
+                } else if self.uses.get(tpl_root).copied().unwrap_or(0) == 1
+                    && self.reused_roots.insert(*tpl_root)
+                {
+                    *tpl_root
+                } else {
+                    return None;
+                };
+                if let Some(call_val) = *dead_call {
+                    dead_calls.insert(call_val);
+                }
+                Some(push_nop_lit(cand, ops, vec![t_val]))
+            }
+        }
+    }
+}
+
+fn apply_dyn_write_fmt_literals(
+    candidate: &mut Func,
+    orig_func: &Func,
+    dyn_sites: &[DynWriteLitSite],
+    cha: &FmtWriteCha,
+    prune_roots: &mut Vec<ValueId>,
+    dead_calls: &mut BTreeSet<ValueId>,
+) -> bool {
+    if dyn_sites.is_empty() {
+        return false;
+    }
+    let uses = use_counts(orig_func);
+    let mut emit_cx = DynLitEmitCx {
+        uses: &uses,
+        reused_roots: BTreeSet::new(),
+    };
+    let mut ordered: Vec<&DynWriteLitSite> = dyn_sites.iter().collect();
+    // Process in descending `(block, op_idx)` order so inserting plain ops before a consumer never
+    // shifts indices of earlier unvisited consumers in the same block.
+    ordered.sort_by_key(|a| std::cmp::Reverse((a.consumer.0 .0, a.consumer.1)));
+
+    let mut applied_any = false;
+    for site in ordered {
+        let (blk, orig_idx) = site.consumer;
+        let origin = candidate.blocks[blk]
+            .op(orig_idx)
+            .map_or(OriginId(0), |op| op.origin);
+        let mut inserted_ops = Vec::new();
+        let Some(lit_val) =
+            emit_cx.emit_format_lit(candidate, &mut inserted_ops, site, origin, dead_calls)
+        else {
+            continue;
+        };
+        let shift = inserted_ops.len();
+        if shift > 0 {
+            candidate.blocks[blk]
+                .plain_ops
+                .splice(orig_idx..orig_idx, inserted_ops);
+        }
+        if let Some(mut op) = candidate.blocks[blk].op_mut(orig_idx + shift) {
+            op.set_throwing_kind(ThrowingOpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: cha.write_str_slot,
+                    receiver: site.receiver_ty,
+                },
+                args: vec![site.receiver_val, lit_val],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            });
+            prune_roots.push(site.args_operand);
+            prune_roots.extend(site.extra_prune.iter().copied());
+            applied_any = true;
+        }
+    }
+    applied_any
+}
+
 fn commit_universal_native_string_sites_impl<S>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<crate::jir::repr::VerifiedFunc<S>, Decline>>,
@@ -1578,6 +2780,7 @@ fn commit_universal_native_string_sites_impl<S>(
     items: &crate::lower::js::host::ItemIndex,
     interns_override: Option<&BTreeMap<JsName, Arc<Interns>>>,
 ) -> BTreeSet<JsName> {
+    let fmt_write_cha = analyze_fmt_write_cha(table, funcs, items);
     let mut touched = BTreeSet::new();
     for (name, entry) in funcs.iter_mut() {
         if !live.contains(name) || skip.contains(name) {
@@ -1602,7 +2805,11 @@ fn commit_universal_native_string_sites_impl<S>(
             continue;
         };
         let sites = analyze_universal(func, interns, table, items);
-        if sites.is_empty() {
+        let dyn_sites = fmt_write_cha
+            .as_ref()
+            .map(|cha| analyze_dyn_write_fmt_literals(func, interns, table, items, cha))
+            .unwrap_or_default();
+        if sites.is_empty() && dyn_sites.is_empty() {
             continue;
         }
         let rewrite_res = func.clone().try_pass(
@@ -1612,6 +2819,7 @@ fn commit_universal_native_string_sites_impl<S>(
                 let mut applied_any = false;
                 let mut prune_roots = Vec::new();
                 let mut dead_derefs = BTreeSet::new();
+                let mut dead_calls = BTreeSet::new();
                 let mut dead_block_params = BTreeMap::new();
                 for site in &sites {
                     if candidate.values[site.args_value].carrier != Carrier::Baseline {
@@ -1716,6 +2924,16 @@ fn commit_universal_native_string_sites_impl<S>(
                     }
                     applied_any = true;
                 }
+                applied_any |= fmt_write_cha.as_ref().is_some_and(|cha| {
+                    apply_dyn_write_fmt_literals(
+                        candidate,
+                        func,
+                        &dyn_sites,
+                        cha,
+                        &mut prune_roots,
+                        &mut dead_calls,
+                    )
+                });
                 if !applied_any {
                     return PassResult::Abort(());
                 }
@@ -1729,6 +2947,7 @@ fn commit_universal_native_string_sites_impl<S>(
                     candidate,
                     &prune_candidates,
                     &dead_derefs,
+                    &dead_calls,
                     &dead_block_params,
                 );
                 PassResult::Changed(())
@@ -2078,6 +3297,33 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
                 return Ok(None);
             };
             let _ = result;
+            if matches!(callee, RCallee::Nop) {
+                if let [const_args] = args.as_slice() {
+                    if let Some(lit) = view.const_from_str_arguments(*const_args) {
+                        if cx.is_fat_str() {
+                            return Err(kernel_decline(
+                                "marked from_str literal requires byte-string representation",
+                            ));
+                        }
+                        return Ok(Some(Lowered::value(jsast::string(
+                            crate::lower::bstr::byte_string(&lit),
+                        ))));
+                    }
+                } else if let [tpl_val, len_val] = args.as_slice() {
+                    if !marked(view.chase_copies(*len_val)) {
+                        if let Some(lit) = view.const_from_str_pair(*tpl_val, *len_val) {
+                            if cx.is_fat_str() {
+                                return Err(kernel_decline(
+                                    "marked from_str literal requires byte-string representation",
+                                ));
+                            }
+                            return Ok(Some(Lowered::value(jsast::string(
+                                crate::lower::bstr::byte_string(&lit),
+                            ))));
+                        }
+                    }
+                }
+            }
             let (template, elements) = if matches!(callee, RCallee::Nop) {
                 let Some((template, rest)) = args.split_first() else {
                     return Err(kernel_decline("marked Arguments::new arity"));
@@ -2094,11 +3340,31 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
                 };
                 (*template, elements)
             };
-            let (pieces, _) = view
+            let (pieces, _) = if let Some(decoded) = view
                 .const_bytes(template)
                 .as_deref()
                 .and_then(decode_template)
-                .ok_or_else(|| kernel_decline("marked Arguments::new has no constant template"))?;
+            {
+                decoded
+            } else if matches!(callee, RCallee::Nop) && elements.is_empty() {
+                let lit = view
+                    .const_single_literal_template(template)
+                    .ok_or_else(|| {
+                        kernel_decline("marked Arguments::new has no constant template")
+                    })?;
+                if cx.is_fat_str() {
+                    return Err(kernel_decline(
+                        "marked single-literal template requires byte-string representation",
+                    ));
+                }
+                return Ok(Some(Lowered::value(jsast::string(
+                    crate::lower::bstr::byte_string(&lit),
+                ))));
+            } else {
+                return Err(kernel_decline(
+                    "marked Arguments::new has no constant template",
+                ));
+            };
             let mut texts = Vec::with_capacity(elements.len());
             for element in &elements {
                 let value = view.chase_copies(*element);
@@ -4102,6 +5368,1681 @@ mod tests {
             assert!(
                 f.values.iter().any(|val| val.carrier == Carrier::FmtKernel),
                 "{fname} must stamp Carrier::FmtKernel"
+            );
+        }
+    }
+
+    struct DynWriteFixture {
+        interns: crate::jir::interns::Interns,
+        table: std::collections::BTreeMap<rcgjs_object::item::JsName, crate::item::LinkItem>,
+        items: crate::lower::js::host::ItemIndex,
+        trait_def: crate::jir::semantic::DefinitionId,
+        t_u8: crate::jir::types::TypeId,
+        t_ref_str: crate::jir::types::TypeId,
+        t_raw_u8: crate::jir::types::TypeId,
+        t_raw_arg: crate::jir::types::TypeId,
+        t_arg: crate::jir::types::TypeId,
+        t_arg_arr0: crate::jir::types::TypeId,
+        t_ref_arg_arr0: crate::jir::types::TypeId,
+        t_arg_arr1: crate::jir::types::TypeId,
+        t_ref_arg_arr1: crate::jir::types::TypeId,
+        t_arguments: crate::jir::types::TypeId,
+        t_dyn_write: crate::jir::types::TypeId,
+        t_mut_dyn_write: crate::jir::types::TypeId,
+        t_custom: crate::jir::types::TypeId,
+        t_mut_custom: crate::jir::types::TypeId,
+        t_fmt_result: crate::jir::types::TypeId,
+        sym_from_str: crate::jir::interns::StrId,
+        sym_args_new: crate::jir::interns::StrId,
+        sym_core_write: crate::jir::interns::StrId,
+        item_from_str: crate::jir::semantic::ItemId,
+        item_args_new: crate::jir::semantic::ItemId,
+        item_core_write: crate::jir::semantic::ItemId,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained CHA fixture builder for dyn fmt::Write unit tests"
+    )]
+    fn build_dyn_write_fixture() -> DynWriteFixture {
+        use crate::item::{ItemKind, JsName, LinkItem, LinkJir, Linkage};
+        use crate::jir::interns::Interns;
+        use crate::jir::origin::OriginTable;
+        use crate::jir::semantic::{
+            AbiSignature, Body, BodySemantic, DefinitionId, DirectItemRef, FnBody, InlineHint,
+            ItemId, Signature, StandardOperation, VtableBody, VtableMethod,
+        };
+        use crate::jir::summary::{
+            ItemSummary, ThinFlags, ThinSummary, ThinVtableFact, THIN_SUMMARY_FORMAT,
+        };
+        use crate::jir::types::{
+            AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth,
+            JsFacts, LayoutFacts, RepresentationCandidate, TypeDescriptor, TypeId, TypeKind,
+            VariantDescriptor, WireEnumRepr,
+        };
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use rcgjs_object::index_vec::IndexVec;
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        let mut interns = Interns::new();
+        let s_template = interns.intern_str("template");
+        let s_args = interns.intern_str("args");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_f0 = interns.intern_str("0");
+        let s_args_struct = interns.intern_str("Arguments");
+        let s_arg_struct = interns.intern_str("Argument");
+        let s_string = interns.intern_str("String");
+        let s_custom = interns.intern_str("CustomWriter");
+        let sym_str_write_str = interns.intern_str("alloc$string$String$write_str$h1");
+        let sym_str_write_char = interns.intern_str("core$fmt$Write$write_char$h1");
+        let sym_default_write_fmt = interns.intern_str("core$fmt$Write$write_fmt$h1");
+        let sym_ref_write_str = interns.intern_str("core$fmt$mut_ref_write_str$h1");
+        let sym_ref_write_fmt = interns.intern_str("core$fmt$mut_ref_write_fmt$h1");
+        let sym_from_str = interns.intern_str("core$fmt$Arguments$from_str$h1");
+        let sym_args_new = interns.intern_str("core$fmt$Arguments$new$h1");
+        let sym_core_write = interns.intern_str("core$fmt$write$h1");
+
+        let core_crate = 7u64;
+        let user_crate = 99u64;
+        let trait_def = DefinitionId {
+            crate_id: core_crate,
+            local_hash: 777,
+        };
+        let mk_id = |crate_id: u64, local_hash: u64| ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+        let mk_td = |id: TypeId, kind: TypeKind, size: u64| {
+            let is_indirect = matches!(kind, TypeKind::Adt { .. } | TypeKind::Array { .. });
+            let int = match &kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts {
+                    signed: *signed,
+                    width: *width,
+                }),
+                _ => None,
+            };
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(size.clamp(1, 8)).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect,
+                    needs_clone: is_indirect,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+
+        let t_unit = TypeId(0);
+        let t_u8 = TypeId(1);
+        let t_str = TypeId(2);
+        let t_ref_str = TypeId(3);
+        let t_raw_u8 = TypeId(4);
+        let t_arg = TypeId(5);
+        let t_raw_arg = TypeId(6);
+        let t_arg_arr0 = TypeId(7);
+        let t_ref_arg_arr0 = TypeId(8);
+        let t_arguments = TypeId(9);
+        let t_string = TypeId(10);
+        let t_dyn_write = TypeId(11);
+        let t_mut_dyn_write = TypeId(12);
+        let t_fmt_error = TypeId(13);
+        let t_fmt_result = TypeId(14);
+        let t_custom = TypeId(15);
+        let t_mut_custom = TypeId(16);
+        let t_arg_arr1 = TypeId(17);
+        let t_ref_arg_arr1 = TypeId(18);
+
+        interns
+            .types
+            .insert(mk_td(t_unit, TypeKind::Tuple(vec![]), 0));
+        interns.types.insert(mk_td(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        ));
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_str,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(mk_td(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            8,
+        ));
+        interns.types.insert(mk_td(
+            t_raw_u8,
+            TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: false,
+            },
+            4,
+        ));
+        interns.types.insert(mk_td(
+            t_arg,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 10,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_arg_struct,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        ));
+        interns.types.insert(mk_td(
+            t_raw_arg,
+            TypeKind::RawPointer {
+                pointee: t_arg,
+                mutable: false,
+            },
+            4,
+        ));
+        interns.types.insert(mk_td(
+            t_arg_arr0,
+            TypeKind::Array {
+                element: t_arg,
+                length: 0,
+            },
+            0,
+        ));
+        interns.types.insert(mk_td(
+            t_ref_arg_arr0,
+            TypeKind::Reference {
+                pointee: t_arg_arr0,
+                mutable: false,
+            },
+            4,
+        ));
+        interns.types.insert(mk_td(
+            t_arguments,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 11,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_args_struct,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_template),
+                            ty: t_raw_u8,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_args),
+                            ty: t_raw_arg,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        ));
+        let mut string_td = mk_td(
+            t_string,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 12,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+        );
+        string_td.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        interns.types.insert(string_td);
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn_write,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_dyn_write,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(mk_td(
+            t_mut_dyn_write,
+            TypeKind::Reference {
+                pointee: t_dyn_write,
+                mutable: true,
+            },
+            8,
+        ));
+        interns.types.insert(mk_td(
+            t_fmt_error,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 13,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_err,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            0,
+        ));
+        let mut res_td = mk_td(
+            t_fmt_result,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 14,
+                },
+                args: vec![t_unit, t_fmt_error],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_unit,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_fmt_error,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            1,
+        );
+        res_td.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(res_td);
+        interns.types.insert(mk_td(
+            t_custom,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: user_crate,
+                    local_hash: 20,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_custom,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+        ));
+        interns.types.insert(mk_td(
+            t_mut_custom,
+            TypeKind::Reference {
+                pointee: t_custom,
+                mutable: true,
+            },
+            4,
+        ));
+        interns.types.insert(mk_td(
+            t_arg_arr1,
+            TypeKind::Array {
+                element: t_arg,
+                length: 1,
+            },
+            8,
+        ));
+        interns.types.insert(mk_td(
+            t_ref_arg_arr1,
+            TypeKind::Reference {
+                pointee: t_arg_arr1,
+                mutable: false,
+            },
+            4,
+        ));
+
+        let item_str_write_str = mk_id(core_crate, 100);
+        let item_str_write_char = mk_id(core_crate, 101);
+        let item_default_write_fmt = mk_id(core_crate, 102);
+        let item_ref_write_str = mk_id(core_crate, 103);
+        let item_ref_write_fmt = mk_id(core_crate, 104);
+        let item_custom_write_str = mk_id(user_crate, 105);
+        let item_from_str = mk_id(core_crate, 106);
+        let item_args_new = mk_id(core_crate, 107);
+        let item_core_write = mk_id(core_crate, 108);
+
+        let shared_interns = Arc::new(interns.clone());
+        let mk_fn_item = |sym: &str, debug_path: &str, crate_name: &str, item_id: ItemId| {
+            let body = Body::Function(FnBody {
+                item: item_id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![],
+                    result: t_unit,
+                    abi: AbiSignature::default(),
+                },
+            });
+            LinkItem {
+                name: JsName::new(sym.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: debug_path.to_owned(),
+                crate_name: crate_name.to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(JsName::from(sym), Some(item_id)),
+                    body,
+                    OriginTable::empty(crate::jir::interns::StrId(0)),
+                    Arc::clone(&shared_interns),
+                ),
+            }
+        };
+
+        let mut table = BTreeMap::new();
+        for (sym, path, krate, id) in [
+            (
+                "alloc$string$String$write_str$h1",
+                "<alloc::string::String as core::fmt::Write>::write_str",
+                "alloc",
+                item_str_write_str,
+            ),
+            (
+                "core$fmt$Write$write_char$h1",
+                "core::fmt::Write::write_char",
+                "core",
+                item_str_write_char,
+            ),
+            (
+                "core$fmt$Write$write_fmt$h1",
+                "core::fmt::Write::write_fmt",
+                "core",
+                item_default_write_fmt,
+            ),
+            (
+                "core$fmt$mut_ref_write_str$h1",
+                "<&mut W as core::fmt::Write>::write_str",
+                "core",
+                item_ref_write_str,
+            ),
+            (
+                "core$fmt$mut_ref_write_fmt$h1",
+                "<&mut W as core::fmt::Write>::write_fmt",
+                "core",
+                item_ref_write_fmt,
+            ),
+            (
+                "user$CustomWriter$write_str$h1",
+                "<user::CustomWriter as core::fmt::Write>::write_str",
+                "user",
+                item_custom_write_str,
+            ),
+            (
+                "core$fmt$Arguments$from_str$h1",
+                "core::fmt::Arguments::from_str",
+                "core",
+                item_from_str,
+            ),
+            (
+                "core$fmt$Arguments$new$h1",
+                "core::fmt::Arguments::new",
+                "core",
+                item_args_new,
+            ),
+            (
+                "core$fmt$write$h1",
+                "core::fmt::write",
+                "core",
+                item_core_write,
+            ),
+        ] {
+            table.insert(
+                JsName::new(sym.to_owned()),
+                mk_fn_item(sym, path, krate, id),
+            );
+        }
+
+        // Vtable 1: `String as core::fmt::Write` (decoded Body::Vtable).
+        let vt_string_id = mk_id(user_crate, 200);
+        table.insert(
+            JsName::new("vt_string".to_owned()),
+            LinkItem {
+                name: JsName::new("vt_string".to_owned()),
+                kind: ItemKind::Vtable,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "vtable<String as fmt::Write>".to_owned(),
+                crate_name: "user".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(JsName::from("vt_string"), Some(vt_string_id))
+                        .with_kind(ItemKind::Vtable),
+                    Body::Vtable(VtableBody {
+                        item: vt_string_id,
+                        concrete: t_string,
+                        trait_ref: Some(trait_def),
+                        drop_in_place: None,
+                        size: 12,
+                        align: NonZeroU64::new(4).unwrap(),
+                        methods: vec![
+                            VtableMethod::Method(DirectItemRef {
+                                item: item_str_write_str,
+                                link_name: sym_str_write_str,
+                            }),
+                            VtableMethod::Method(DirectItemRef {
+                                item: item_str_write_char,
+                                link_name: sym_str_write_char,
+                            }),
+                            VtableMethod::Method(DirectItemRef {
+                                item: item_default_write_fmt,
+                                link_name: sym_default_write_fmt,
+                            }),
+                        ],
+                    }),
+                    OriginTable::empty(crate::jir::interns::StrId(0)),
+                    Arc::clone(&shared_interns),
+                ),
+            },
+        );
+
+        // Vtable 2: `&mut dyn fmt::Write as core::fmt::Write` (coinductively safe delegator).
+        let vt_mut_dyn_id = mk_id(core_crate, 201);
+        table.insert(
+            JsName::new("vt_mut_dyn".to_owned()),
+            LinkItem {
+                name: JsName::new("vt_mut_dyn".to_owned()),
+                kind: ItemKind::Vtable,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "vtable<&mut dyn fmt::Write as fmt::Write>".to_owned(),
+                crate_name: "core".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(
+                        JsName::from("vt_mut_dyn"),
+                        Some(vt_mut_dyn_id),
+                    )
+                    .with_kind(ItemKind::Vtable),
+                    Body::Vtable(VtableBody {
+                        item: vt_mut_dyn_id,
+                        concrete: t_mut_dyn_write,
+                        trait_ref: Some(trait_def),
+                        drop_in_place: None,
+                        size: 8,
+                        align: NonZeroU64::new(4).unwrap(),
+                        methods: vec![
+                            VtableMethod::Method(DirectItemRef {
+                                item: item_ref_write_str,
+                                link_name: sym_ref_write_str,
+                            }),
+                            VtableMethod::Method(DirectItemRef {
+                                item: item_str_write_char,
+                                link_name: sym_str_write_char,
+                            }),
+                            VtableMethod::Method(DirectItemRef {
+                                item: item_ref_write_fmt,
+                                link_name: sym_ref_write_fmt,
+                            }),
+                        ],
+                    }),
+                    OriginTable::empty(crate::jir::interns::StrId(0)),
+                    Arc::clone(&shared_interns),
+                ),
+            },
+        );
+
+        // Vtable 3: `CustomWriter as core::fmt::Write` using ThinVtableFact (summary-only, default write_fmt).
+        let vt_custom_id = mk_id(user_crate, 202);
+        let thin_vt = ThinSummary {
+            format: THIN_SUMMARY_FORMAT,
+            flags: ThinFlags::HAS_BOX_OR_UNSIZE,
+            inline_hint: InlineHint::None,
+            block_count: 0,
+            op_count: 0,
+            est_bytes: 32,
+            param_count: 0,
+            call_edges: Vec::new(),
+            dyn_disqualified_traits: Vec::new(),
+            vtable_fact: Some(ThinVtableFact {
+                concrete: t_custom,
+                trait_ref: Some(trait_def),
+                methods: vec![
+                    Some(JsName::new("user$CustomWriter$write_str$h1".to_owned())),
+                    Some(JsName::new("core$fmt$Write$write_char$h1".to_owned())),
+                    Some(JsName::new("core$fmt$Write$write_fmt$h1".to_owned())),
+                ],
+            }),
+            enum_escape_types: Vec::new(),
+            drop_glue_ty: None,
+        };
+        table.insert(
+            JsName::new("vt_custom_thin".to_owned()),
+            LinkItem {
+                name: JsName::new("vt_custom_thin".to_owned()),
+                kind: ItemKind::Vtable,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "vtable<CustomWriter as fmt::Write>".to_owned(),
+                crate_name: "user".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_summary(
+                    ItemSummary::synthetic_available(
+                        JsName::from("vt_custom_thin"),
+                        Some(vt_custom_id),
+                    )
+                    .with_kind(ItemKind::Vtable)
+                    .with_thin(Some(thin_vt)),
+                ),
+            },
+        );
+
+        let mut items = ItemIndex::new();
+        for (id, sym, is_core, std_op) in [
+            (
+                item_str_write_str,
+                "alloc$string$String$write_str$h1",
+                false,
+                Some(StandardOperation::StringFmtWriteStr),
+            ),
+            (
+                item_default_write_fmt,
+                "core$fmt$Write$write_fmt$h1",
+                true,
+                None,
+            ),
+            (
+                item_ref_write_fmt,
+                "core$fmt$mut_ref_write_fmt$h1",
+                true,
+                None,
+            ),
+            (item_from_str, "core$fmt$Arguments$from_str$h1", true, None),
+            (
+                item_args_new,
+                "core$fmt$Arguments$new$h1",
+                true,
+                Some(StandardOperation::FormatArgsNew),
+            ),
+            (item_core_write, "core$fmt$write$h1", true, None),
+        ] {
+            items.insert(
+                id,
+                ItemEntry {
+                    name: sym.to_owned(),
+                    params: Some(2),
+                    result: None,
+                    arguments: Vec::new(),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core,
+                    is_zst_closure_receiver: false,
+                    standard: std_op,
+                },
+            );
+        }
+
+        DynWriteFixture {
+            interns,
+            table,
+            items,
+            trait_def,
+            t_u8,
+            t_ref_str,
+            t_raw_u8,
+            t_raw_arg,
+            t_arg,
+            t_arg_arr0,
+            t_ref_arg_arr0,
+            t_arg_arr1,
+            t_ref_arg_arr1,
+            t_arguments,
+            t_dyn_write,
+            t_mut_dyn_write,
+            t_custom,
+            t_mut_custom,
+            t_fmt_result,
+            sym_from_str,
+            sym_args_new,
+            sym_core_write,
+            item_from_str,
+            item_args_new,
+            item_core_write,
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "matrix test covering all zero-placeholder dyn fmt::Write rewrite and lowering forms"
+    )]
+    fn dyn_fmt_write_literal_bypass_rewrites_and_lowers_all_zero_placeholder_forms() {
+        use super::commit_universal_native_string_sites;
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::item::{BodyRef, ItemKind, JsName, LinkItem, LinkJir, Linkage};
+        use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
+        use crate::jir::repr::{
+            Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, Root, ValueDef, ValueId,
+        };
+        use crate::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody,
+            ItemId, Signature,
+        };
+        use crate::jir::summary::ItemSummary;
+        use crate::lower::{lower_func, LowerInput, LoweringPhase, NestedClone, StrWireRepr};
+        use crate::opts::Opts;
+        use rcgjs_object::index_vec::IndexVec;
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        let mut fx = build_dyn_write_fixture();
+        let fn_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 500,
+            },
+            instantiation: 0,
+        };
+        let fn_name = JsName::new("emit_yaml_delims".to_owned());
+        let o = OriginId(0);
+        let op = |result: Option<ValueId>, kind: OpKind| Op {
+            result,
+            origin: o,
+            kind,
+        };
+        let mut values = IndexVec::new();
+        let mut push_val = |ty| {
+            values.push(ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: o,
+            })
+        };
+        let v_w = push_val(fx.t_mut_dyn_write);
+        let v_s = push_val(fx.t_ref_str);
+        // Form A: Arguments::from_str(s) -> Virtual(slot 5)
+        let v_args_a = push_val(fx.t_arguments);
+        let v_res_a = push_val(fx.t_fmt_result);
+        // Form B1: const-folded 1-byte `Arguments::from_str(" ")` -> Virtual(slot 5)
+        let v_args_b1 = push_val(fx.t_arguments);
+        let v_res_b1 = push_val(fx.t_fmt_result);
+        // Form B2: const-folded multi-byte ConstSlot `Arguments::from_str(": ")` -> Virtual(slot 5)
+        let v_args_b2 = push_val(fx.t_arguments);
+        let v_res_b2 = push_val(fx.t_fmt_result);
+        // Form C: MIR-inlined Arguments aggregate (`\n`, odd len 1) -> Direct(core::fmt::write)
+        let v_tpl_c = push_val(fx.t_raw_u8);
+        let v_len_c = push_val(fx.t_raw_arg);
+        let v_args_c = push_val(fx.t_arguments);
+        let v_res_c = push_val(fx.t_fmt_result);
+        // Form D: 0-placeholder `Arguments::new(b"\x01:\0", &[])` -> Virtual(slot 5)
+        let v_tpl_d = push_val(fx.t_raw_u8);
+        let v_arr0 = push_val(fx.t_arg_arr0);
+        let v_ref_arr0 = push_val(fx.t_ref_arg_arr0);
+        let v_args_d = push_val(fx.t_arguments);
+        let v_res_d = push_val(fx.t_fmt_result);
+
+        let func = Func {
+            item: fn_item,
+            sig: Signature {
+                arguments: vec![fx.t_mut_dyn_write, fx.t_ref_str],
+                result: fx.t_fmt_result,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+            values,
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![v_w, v_s],
+                plain_ops: vec![
+                    op(
+                        Some(v_args_a),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: fx.item_from_str,
+                                link_name: fx.sym_from_str,
+                            },
+                            args: vec![v_s],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    op(
+                        Some(v_res_a),
+                        OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 5,
+                                receiver: fx.t_dyn_write,
+                            },
+                            args: vec![v_w, v_args_a],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    op(
+                        Some(v_args_b1),
+                        OpKind::Const(ConstTree::Aggregate(vec![
+                            ConstTree::Reference(Box::new(ConstTree::Scalar {
+                                bits: u128::from(b' '),
+                                bytes: 1,
+                            })),
+                            ConstTree::Address((1 << 1) | 1),
+                        ])),
+                    ),
+                    op(
+                        Some(v_res_b1),
+                        OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 5,
+                                receiver: fx.t_dyn_write,
+                            },
+                            args: vec![v_w, v_args_b1],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    op(
+                        Some(v_args_b2),
+                        OpKind::Const(ConstTree::Aggregate(vec![
+                            ConstTree::ConstSlot {
+                                index: 0,
+                                elements: vec![
+                                    ConstTree::Scalar {
+                                        bits: u128::from(b':'),
+                                        bytes: 1,
+                                    },
+                                    ConstTree::Scalar {
+                                        bits: u128::from(b' '),
+                                        bytes: 1,
+                                    },
+                                ],
+                            },
+                            ConstTree::Address((2 << 1) | 1),
+                        ])),
+                    ),
+                    op(
+                        Some(v_res_b2),
+                        OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 5,
+                                receiver: fx.t_dyn_write,
+                            },
+                            args: vec![v_w, v_args_b2],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    op(
+                        Some(v_tpl_c),
+                        OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Scalar {
+                            bits: u128::from(b'\n'),
+                            bytes: 1,
+                        }))),
+                    ),
+                    op(
+                        Some(v_len_c),
+                        OpKind::Const(ConstTree::Address((1 << 1) | 1)),
+                    ),
+                    op(
+                        Some(v_args_c),
+                        OpKind::Aggregate {
+                            ty: fx.t_arguments,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![v_tpl_c, v_len_c],
+                        },
+                    ),
+                    op(
+                        Some(v_res_c),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: fx.item_core_write,
+                                link_name: fx.sym_core_write,
+                            },
+                            args: vec![v_w, v_args_c],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    op(
+                        Some(v_tpl_d),
+                        OpKind::Const(ConstTree::Aggregate(vec![
+                            ConstTree::Scalar { bits: 1, bytes: 1 },
+                            ConstTree::Scalar {
+                                bits: u128::from(b':'),
+                                bytes: 1,
+                            },
+                            ConstTree::Scalar { bits: 0, bytes: 1 },
+                        ])),
+                    ),
+                    op(
+                        Some(v_arr0),
+                        OpKind::Aggregate {
+                            ty: fx.t_arg_arr0,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![],
+                        },
+                    ),
+                    op(
+                        Some(v_ref_arr0),
+                        OpKind::BorrowView {
+                            root: Root::Value(v_arr0),
+                            path: vec![],
+                            mutable: false,
+                        },
+                    ),
+                    op(
+                        Some(v_args_d),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: fx.item_args_new,
+                                link_name: fx.sym_args_new,
+                            },
+                            args: vec![v_tpl_d, v_ref_arr0],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    op(
+                        Some(v_res_d),
+                        OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 5,
+                                receiver: fx.t_dyn_write,
+                            },
+                            args: vec![v_w, v_args_d],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(v_res_d)),
+            }]),
+        }
+        .into_verified::<crate::jir::repr::PreAbi>(&fx.interns.types)
+        .expect("verify dyn write func");
+
+        let fn_body = Body::Function(FnBody {
+            item: fn_item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![fx.t_mut_dyn_write, fx.t_ref_str],
+                result: fx.t_fmt_result,
+                abi: AbiSignature::default(),
+            },
+        });
+        fx.table.insert(
+            fn_name.clone(),
+            LinkItem {
+                name: fn_name.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "user::emit_yaml_delims".to_owned(),
+                crate_name: "user".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(fn_name.clone(), Some(fn_item)),
+                    fn_body,
+                    OriginTable::empty(crate::jir::interns::StrId(0)),
+                    Arc::new(fx.interns.clone()),
+                ),
+            },
+        );
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(fn_name.clone(), Ok(func));
+        let live: BTreeSet<JsName> = [fn_name.clone()].into_iter().collect();
+        let touched = commit_universal_native_string_sites(
+            &fx.table,
+            &mut funcs,
+            &live,
+            &BTreeSet::new(),
+            &fx.items,
+        );
+        assert!(touched.contains(&fn_name));
+
+        let rewritten = funcs[&fn_name].as_ref().expect("verified after rewrite");
+        let v_slot3_count = rewritten
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Virtual { slot: 3, .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            v_slot3_count, 5,
+            "all 5 literal write_fmt/core::fmt::write calls must dispatch directly to write_str slot 3"
+        );
+        assert!(
+            !rewritten.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Virtual { slot: 5, .. } | RCallee::Direct { .. },
+                        ..
+                    }
+                )
+            }),
+            "no slot-5 write_fmt, core::fmt::write, Arguments::from_str, or Arguments::new calls may remain"
+        );
+
+        // Lower to JS and verify direct `w.$m[3](w.$p, ...)` calls with literal strings.
+        let heap = HeapPlan {
+            native_string_enabled: true,
+            ..HeapPlan::default()
+        };
+        let opts = Opts::default();
+        let li = &fx.table[&fn_name];
+        let li_interns = li.jir.interns().unwrap();
+        let input = LowerInput {
+            name: &fn_name,
+            summary: li.jir.summary().unwrap(),
+            body: BodyRef::Decoded(li.jir.body().unwrap()),
+            origins: None,
+            interns: li_interns,
+            table: &li_interns.types,
+            opts: &opts,
+            items: &fx.items,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+            phase: LoweringPhase::BuildOnly,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::default(),
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let lowered = lower_func(&input, rewritten).expect("lower rewritten dyn write_fmt");
+        let js = crate::jsast::stmt_to_string(&lowered.decl);
+        assert!(
+            js.contains(".$m[3]("),
+            "expected direct write_str slot 3 call:\n{js}"
+        );
+        assert!(
+            !js.contains(".$m[5]"),
+            "must not call write_fmt slot 5:\n{js}"
+        );
+        assert!(js.contains("\" \""), "expected literal space:\n{js}");
+        assert!(js.contains("\": \""), "expected literal colon-space:\n{js}");
+        assert!(js.contains("\"\\n\""), "expected literal newline:\n{js}");
+        assert!(js.contains("\":\""), "expected literal colon:\n{js}");
+        assert!(
+            !js.contains("core$fmt$write"),
+            "must bypass core::fmt::write:\n{js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "matrix test verifying fail-closed behavior on overrides, incomplete CHA, and placeholders"
+    )]
+    fn dyn_fmt_write_literal_bypass_fails_closed_on_overrides_incomplete_cha_and_placeholders() {
+        use super::{analyze_fmt_write_cha, commit_universal_native_string_sites};
+        use crate::item::{ItemKind, JsName, LinkItem, LinkJir, Linkage};
+        use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
+        use crate::jir::repr::{
+            Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, Root, ValueDef, ValueId,
+        };
+        use crate::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DirectItemRef,
+            FnBody, ItemId, Signature, VtableBody, VtableMethod,
+        };
+        use crate::jir::summary::ItemSummary;
+        use rcgjs_object::index_vec::IndexVec;
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        let empty_funcs: BTreeMap<
+            JsName,
+            Result<
+                crate::jir::repr::VerifiedFunc<crate::jir::repr::PreAbi>,
+                crate::jir::decline::Decline,
+            >,
+        > = BTreeMap::new();
+
+        // 1. Baseline fixture passes CHA with (write_str = 3, write_fmt = 5).
+        let base_fx = build_dyn_write_fixture();
+        let cha = analyze_fmt_write_cha(&base_fx.table, &empty_funcs, &base_fx.items)
+            .expect("baseline CHA must succeed");
+        assert_eq!((cha.write_str_slot, cha.write_fmt_slot), (3, 5));
+
+        // 2. Fail closed if ANY live `fmt::Write` vtable overrides `write_fmt`.
+        {
+            let mut fx = build_dyn_write_fixture();
+            let override_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            };
+            let override_sym = fx.interns.intern_str("user$CustomWriter$write_fmt$h1");
+            let sym_write_str = fx.interns.intern_str("user$CustomWriter$write_str$h1");
+            let sym_write_char = fx.interns.intern_str("core$fmt$Write$write_char$h1");
+            fx.table.insert(
+                JsName::new("user$CustomWriter$write_fmt$h1".to_owned()),
+                LinkItem {
+                    name: JsName::new("user$CustomWriter$write_fmt$h1".to_owned()),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "<user::CustomWriter as core::fmt::Write>::write_fmt".to_owned(),
+                    crate_name: "user".to_owned(),
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::from_summary(ItemSummary::synthetic_available(
+                        JsName::from("user$CustomWriter$write_fmt$h1"),
+                        Some(override_id),
+                    )),
+                },
+            );
+            let vt_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 902,
+                },
+                instantiation: 0,
+            };
+            fx.table.insert(
+                JsName::new("vt_override".to_owned()),
+                LinkItem {
+                    name: JsName::new("vt_override".to_owned()),
+                    kind: ItemKind::Vtable,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "vtable<CustomWriter override>".to_owned(),
+                    crate_name: "user".to_owned(),
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::from_decoded(
+                        ItemSummary::synthetic_available(JsName::from("vt_override"), Some(vt_id))
+                            .with_kind(ItemKind::Vtable),
+                        Body::Vtable(VtableBody {
+                            item: vt_id,
+                            concrete: fx.t_custom,
+                            trait_ref: Some(fx.trait_def),
+                            drop_in_place: None,
+                            size: 4,
+                            align: NonZeroU64::new(4).unwrap(),
+                            methods: vec![
+                                VtableMethod::Method(DirectItemRef {
+                                    item: override_id,
+                                    link_name: sym_write_str,
+                                }),
+                                VtableMethod::Method(DirectItemRef {
+                                    item: override_id,
+                                    link_name: sym_write_char,
+                                }),
+                                VtableMethod::Method(DirectItemRef {
+                                    item: override_id,
+                                    link_name: override_sym,
+                                }),
+                            ],
+                        }),
+                        OriginTable::empty(crate::jir::interns::StrId(0)),
+                        Arc::new(fx.interns.clone()),
+                    ),
+                },
+            );
+            assert!(
+                analyze_fmt_write_cha(&fx.table, &empty_funcs, &fx.items).is_none(),
+                "CHA must fail closed when any fmt::Write impl overrides write_fmt"
+            );
+        }
+
+        // 3. Fail closed when any vtable lacks both decoded VtableBody and ThinVtableFact.
+        {
+            let mut fx = build_dyn_write_fixture();
+            fx.table.insert(
+                JsName::new("vt_opaque".to_owned()),
+                LinkItem {
+                    name: JsName::new("vt_opaque".to_owned()),
+                    kind: ItemKind::Vtable,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "opaque vtable".to_owned(),
+                    crate_name: "user".to_owned(),
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::Synthesized,
+                },
+            );
+            assert!(
+                analyze_fmt_write_cha(&fx.table, &empty_funcs, &fx.items).is_none(),
+                "CHA must fail closed on incomplete/synthesized vtable"
+            );
+        }
+
+        // 4. Fail closed on `&mut CustomWriter` vtable (might delegate to non-vtable custom write_fmt).
+        {
+            let mut fx = build_dyn_write_fixture();
+            let sym_ref_ws = fx.interns.intern_str("core$fmt$mut_ref_write_str$h1");
+            let sym_wc = fx.interns.intern_str("core$fmt$Write$write_char$h1");
+            let sym_ref_wf = fx.interns.intern_str("core$fmt$mut_ref_write_fmt$h1");
+            let vt_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 903,
+                },
+                instantiation: 0,
+            };
+            fx.table.insert(
+                JsName::new("vt_mut_custom".to_owned()),
+                LinkItem {
+                    name: JsName::new("vt_mut_custom".to_owned()),
+                    kind: ItemKind::Vtable,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "vtable<&mut CustomWriter as fmt::Write>".to_owned(),
+                    crate_name: "user".to_owned(),
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::from_decoded(
+                        ItemSummary::synthetic_available(
+                            JsName::from("vt_mut_custom"),
+                            Some(vt_id),
+                        )
+                        .with_kind(ItemKind::Vtable),
+                        Body::Vtable(VtableBody {
+                            item: vt_id,
+                            concrete: fx.t_mut_custom,
+                            trait_ref: Some(fx.trait_def),
+                            drop_in_place: None,
+                            size: 4,
+                            align: NonZeroU64::new(4).unwrap(),
+                            methods: vec![
+                                VtableMethod::Method(DirectItemRef {
+                                    item: vt_id,
+                                    link_name: sym_ref_ws,
+                                }),
+                                VtableMethod::Method(DirectItemRef {
+                                    item: vt_id,
+                                    link_name: sym_wc,
+                                }),
+                                VtableMethod::Method(DirectItemRef {
+                                    item: vt_id,
+                                    link_name: sym_ref_wf,
+                                }),
+                            ],
+                        }),
+                        OriginTable::empty(crate::jir::interns::StrId(0)),
+                        Arc::new(fx.interns.clone()),
+                    ),
+                },
+            );
+            assert!(
+                analyze_fmt_write_cha(&fx.table, &empty_funcs, &fx.items).is_none(),
+                "CHA must fail closed for &mut CustomWriter vtable"
+            );
+        }
+
+        // 5. Fail closed when a JsExport exposes `&mut dyn fmt::Write`.
+        {
+            let mut fx = build_dyn_write_fixture();
+            let exp_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 904,
+                },
+                instantiation: 0,
+            };
+            fx.table.insert(
+                JsName::new("js_export_dyn_write".to_owned()),
+                LinkItem {
+                    name: JsName::new("js_export_dyn_write".to_owned()),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "user::js_export_dyn_write".to_owned(),
+                    crate_name: "user".to_owned(),
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::from_decoded(
+                        ItemSummary::synthetic_available(
+                            JsName::from("js_export_dyn_write"),
+                            Some(exp_id),
+                        ),
+                        Body::Function(FnBody {
+                            item: exp_id,
+                            locals: IndexVec::new(),
+                            blocks: IndexVec::new(),
+                            semantic: BodySemantic::JsExport,
+                            signature: Signature {
+                                arguments: vec![fx.t_mut_dyn_write],
+                                result: fx.t_fmt_result,
+                                abi: AbiSignature::default(),
+                            },
+                        }),
+                        OriginTable::empty(crate::jir::interns::StrId(0)),
+                        Arc::new(fx.interns.clone()),
+                    ),
+                },
+            );
+            assert!(
+                analyze_fmt_write_cha(&fx.table, &empty_funcs, &fx.items).is_none(),
+                "CHA must fail closed when a JsExport exposes dyn fmt::Write"
+            );
+        }
+
+        // 6. Fail closed on >=1 placeholders, empty b"\0" template, multi-chunk template, and
+        //    non-canonical return type even when CHA succeeds.
+        {
+            let mut fx = build_dyn_write_fixture();
+            let fn_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 905,
+                },
+                instantiation: 0,
+            };
+            let fn_name = JsName::new("reject_non_single_lit".to_owned());
+            let o = OriginId(0);
+            let op = |result: Option<ValueId>, kind: OpKind| Op {
+                result,
+                origin: o,
+                kind,
+            };
+            let mut values = IndexVec::new();
+            let mut push_val = |ty| {
+                values.push(ValueDef {
+                    ty,
+                    carrier: Carrier::Baseline,
+                    origin: o,
+                })
+            };
+            let v_w = push_val(fx.t_mut_dyn_write);
+            let v_arg = push_val(fx.t_arg);
+            // Case A: 1 placeholder (`b"\x01x\xc0\0"`)
+            let v_tpl_ph = push_val(fx.t_raw_u8);
+            let v_arr1 = push_val(fx.t_arg_arr1);
+            let v_ref_arr1 = push_val(fx.t_ref_arg_arr1);
+            let v_args_ph = push_val(fx.t_arguments);
+            let v_res_ph = push_val(fx.t_fmt_result);
+            // Case B: empty `b"\0"` template (0 write_str calls, not 1)
+            let v_tpl_empty = push_val(fx.t_raw_u8);
+            let v_arr0 = push_val(fx.t_arg_arr0);
+            let v_ref_arr0 = push_val(fx.t_ref_arg_arr0);
+            let v_args_empty = push_val(fx.t_arguments);
+            let v_res_empty = push_val(fx.t_fmt_result);
+            // Case C: multi-chunk `b"\x01a\x01b\0"` (2 write_str calls)
+            let v_tpl_multi = push_val(fx.t_raw_u8);
+            let v_args_multi = push_val(fx.t_arguments);
+            let v_res_multi = push_val(fx.t_fmt_result);
+            // Case D: valid literal, but wrong return type (`u8` instead of `Result<(), fmt::Error>`)
+            let v_args_badret = push_val(fx.t_arguments);
+            let v_res_badret = push_val(fx.t_u8);
+
+            let func = Func {
+                item: fn_item,
+                sig: Signature {
+                    arguments: vec![fx.t_mut_dyn_write, fx.t_arg],
+                    result: fx.t_u8,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+                values,
+                cells: IndexVec::new(),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![v_w, v_arg],
+                    plain_ops: vec![
+                        op(
+                            Some(v_tpl_ph),
+                            OpKind::Const(ConstTree::Aggregate(vec![
+                                ConstTree::Scalar { bits: 1, bytes: 1 },
+                                ConstTree::Scalar {
+                                    bits: u128::from(b'x'),
+                                    bytes: 1,
+                                },
+                                ConstTree::Scalar {
+                                    bits: 0xc0,
+                                    bytes: 1,
+                                },
+                                ConstTree::Scalar { bits: 0, bytes: 1 },
+                            ])),
+                        ),
+                        op(
+                            Some(v_arr1),
+                            OpKind::Aggregate {
+                                ty: fx.t_arg_arr1,
+                                variant: 0,
+                                active_field: None,
+                                fields: vec![v_arg],
+                            },
+                        ),
+                        op(
+                            Some(v_ref_arr1),
+                            OpKind::BorrowView {
+                                root: Root::Value(v_arr1),
+                                path: vec![],
+                                mutable: false,
+                            },
+                        ),
+                        op(
+                            Some(v_args_ph),
+                            OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: fx.item_args_new,
+                                    link_name: fx.sym_args_new,
+                                },
+                                args: vec![v_tpl_ph, v_ref_arr1],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                        op(
+                            Some(v_res_ph),
+                            OpKind::Call {
+                                callee: RCallee::Virtual {
+                                    slot: 5,
+                                    receiver: fx.t_dyn_write,
+                                },
+                                args: vec![v_w, v_args_ph],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                        op(
+                            Some(v_tpl_empty),
+                            OpKind::Const(ConstTree::Aggregate(vec![ConstTree::Scalar {
+                                bits: 0,
+                                bytes: 1,
+                            }])),
+                        ),
+                        op(
+                            Some(v_arr0),
+                            OpKind::Aggregate {
+                                ty: fx.t_arg_arr0,
+                                variant: 0,
+                                active_field: None,
+                                fields: vec![],
+                            },
+                        ),
+                        op(
+                            Some(v_ref_arr0),
+                            OpKind::BorrowView {
+                                root: Root::Value(v_arr0),
+                                path: vec![],
+                                mutable: false,
+                            },
+                        ),
+                        op(
+                            Some(v_args_empty),
+                            OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: fx.item_args_new,
+                                    link_name: fx.sym_args_new,
+                                },
+                                args: vec![v_tpl_empty, v_ref_arr0],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                        op(
+                            Some(v_res_empty),
+                            OpKind::Call {
+                                callee: RCallee::Virtual {
+                                    slot: 5,
+                                    receiver: fx.t_dyn_write,
+                                },
+                                args: vec![v_w, v_args_empty],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                        op(
+                            Some(v_tpl_multi),
+                            OpKind::Const(ConstTree::Aggregate(vec![
+                                ConstTree::Scalar { bits: 1, bytes: 1 },
+                                ConstTree::Scalar {
+                                    bits: u128::from(b'a'),
+                                    bytes: 1,
+                                },
+                                ConstTree::Scalar { bits: 1, bytes: 1 },
+                                ConstTree::Scalar {
+                                    bits: u128::from(b'b'),
+                                    bytes: 1,
+                                },
+                                ConstTree::Scalar { bits: 0, bytes: 1 },
+                            ])),
+                        ),
+                        op(
+                            Some(v_args_multi),
+                            OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: fx.item_args_new,
+                                    link_name: fx.sym_args_new,
+                                },
+                                args: vec![v_tpl_multi, v_ref_arr0],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                        op(
+                            Some(v_res_multi),
+                            OpKind::Call {
+                                callee: RCallee::Virtual {
+                                    slot: 5,
+                                    receiver: fx.t_dyn_write,
+                                },
+                                args: vec![v_w, v_args_multi],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                        op(
+                            Some(v_args_badret),
+                            OpKind::Const(ConstTree::Aggregate(vec![
+                                ConstTree::Reference(Box::new(ConstTree::Scalar {
+                                    bits: u128::from(b' '),
+                                    bytes: 1,
+                                })),
+                                ConstTree::Address((1 << 1) | 1),
+                            ])),
+                        ),
+                        op(
+                            Some(v_res_badret),
+                            OpKind::Call {
+                                callee: RCallee::Virtual {
+                                    slot: 5,
+                                    receiver: fx.t_dyn_write,
+                                },
+                                args: vec![v_w, v_args_badret],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(v_res_badret)),
+                }]),
+            }
+            .into_verified::<crate::jir::repr::PreAbi>(&fx.interns.types)
+            .expect("verify negative dyn write func");
+
+            fx.table.insert(
+                fn_name.clone(),
+                LinkItem {
+                    name: fn_name.clone(),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "user::reject_non_single_lit".to_owned(),
+                    crate_name: "user".to_owned(),
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::from_decoded(
+                        ItemSummary::synthetic_available(fn_name.clone(), Some(fn_item)),
+                        Body::Function(FnBody {
+                            item: fn_item,
+                            locals: IndexVec::new(),
+                            blocks: IndexVec::new(),
+                            semantic: BodySemantic::Ordinary,
+                            signature: Signature {
+                                arguments: vec![fx.t_mut_dyn_write, fx.t_arg],
+                                result: fx.t_u8,
+                                abi: AbiSignature::default(),
+                            },
+                        }),
+                        OriginTable::empty(crate::jir::interns::StrId(0)),
+                        Arc::new(fx.interns.clone()),
+                    ),
+                },
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(fn_name.clone(), Ok(func));
+            let live: BTreeSet<JsName> = [fn_name.clone()].into_iter().collect();
+            let touched = commit_universal_native_string_sites(
+                &fx.table,
+                &mut funcs,
+                &live,
+                &BTreeSet::new(),
+                &fx.items,
+            );
+            assert!(
+                !touched.contains(&fn_name),
+                "placeholder, empty template, multi-chunk template, and non-Result sites must all fail closed"
             );
         }
     }

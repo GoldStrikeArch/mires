@@ -8712,10 +8712,71 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             term: RTerm::Return(Some(ValueId(4))),
         }]),
     };
-    assert_disqualified(
-        &[(&f_fmt_arith, &interns), (&f_pair_arith, &interns)],
-        "neg_arith_formatter",
-    );
+    {
+        // Per-callee safety isolates `f_fmt_safe` from `f_fmt_arith`: whole-field
+        // `safe_erased_adt_fields` stays empty (fail-closed for dynamic fn ptrs), `f_fmt_arith`
+        // is excluded from `safe_erased_adt_callees`, while `f_fmt_safe` remains safe.
+        let mut prog = base_program.to_vec();
+        prog.extend_from_slice(&[(&f_fmt_arith, &interns), (&f_pair_arith, &interns)]);
+        let bad = compute_erased_cast_facts(&prog, true);
+        assert!(
+            !bad.safe_erased_adt_fields.contains(&(t_carrier, 0, 0)),
+            "neg_arith_formatter: whole-field must be disqualified: {bad:?}"
+        );
+        assert!(
+            !bad.safe_erased_adt_callees
+                .contains(&((t_carrier, 0, 0), item_fmt_arith)),
+            "neg_arith_formatter: arithmetic formatter must be disqualified: {bad:?}"
+        );
+        assert!(
+            bad.safe_erased_adt_callees
+                .contains(&((t_carrier, 0, 0), item_fmt_safe)),
+            "neg_arith_formatter: safe concrete sibling formatter stays isolated: {bad:?}"
+        );
+        let mut cx_safe = JsCx::with_plans(
+            &f_produce,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::default(),
+        );
+        cx_safe.set_erased_cast_facts(Some(&bad));
+        assert_eq!(
+            cx_safe.field_raw_view_mode(ValueId(1)),
+            FieldRawViewMode::SingleElementOnly {
+                elide_field_ptr: false,
+            },
+            "neg_arith_formatter: safe concrete producer still elides pod_elem_view"
+        );
+        // A producer pairing a field raw-view with `f_fmt_arith` must stay `General`.
+        let mut f_produce_arith = f_produce.clone();
+        f_produce_arith.item = mk_item(827);
+        f_produce_arith.values[ValueId(4)].ty = t_fndef_arith;
+        if let OpKind::Cast { from, .. } =
+            &mut f_produce_arith.blocks[RBlockId(0)].plain_ops[4].kind
+        {
+            *from = t_fndef_arith;
+        }
+        let plan_arith =
+            crate::lower::fuse::plan(&f_produce_arith, None, &interns.types, &interns, &opts);
+        let mut cx_arith = JsCx::with_plans(
+            &f_produce_arith,
+            &plan_arith,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::default(),
+        );
+        cx_arith.set_erased_cast_facts(Some(&bad));
+        assert_eq!(
+            cx_arith.field_raw_view_mode(ValueId(1)),
+            FieldRawViewMode::General,
+            "neg_arith_formatter: producer paired with arithmetic formatter must stay General"
+        );
+    }
 
     // Neg 5: Unknown dynamic `FnPtr` stored into `cb`.
     let f_neg_dyn_fn = Func {

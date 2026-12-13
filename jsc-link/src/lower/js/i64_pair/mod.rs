@@ -39,10 +39,11 @@ pub use arith::{
 pub(super) use arrays::{
     emit_assign_interleaved_pair, emit_assign_typed_array_pair, emit_pack_elems_to_interleaved,
     emit_pack_repeat_to_interleaved, emit_pack_typed_arrays_to_interleaved,
-    emit_parallel_scalar_assigns, emit_unpack_bigint_array_to_slots,
-    emit_unpack_bigint_array_to_typed_arrays, emit_unpack_interleaved_to_slots,
-    emit_unpack_interleaved_to_typed_arrays, DynElemPtrInit, FlatRefBacking, PairArrayAnalysis,
-    PairArrayElemIndex, PairArrayElemPtr, PairArrayRoot, PairArrayStorage, ResolvedPairArrayInfo,
+    emit_parallel_scalar_assigns, emit_unpack_bigint_array_to_interleaved,
+    emit_unpack_bigint_array_to_slots, emit_unpack_bigint_array_to_typed_arrays,
+    emit_unpack_interleaved_to_slots, emit_unpack_interleaved_to_typed_arrays, DynElemPtrInit,
+    FlatRefBacking, PairArrayAnalysis, PairArrayElemIndex, PairArrayElemPtr, PairArrayRoot,
+    PairArrayStorage, ResolvedPairArrayInfo,
 };
 pub use bitwise::{
     bit_count_intrinsic, bit_not_pair, bit_permute_pair, bitwise_pair, rotate_pair, shl_pair,
@@ -65,14 +66,16 @@ pub use null_niche::{
     unpack_null_niche_i64_stmts, NullNicheI64Info,
 };
 
+pub use carriers::{BigIntExpr, I64PairExpr, Int32Expr};
+
 #[cfg_attr(
     not(test),
     expect(
         unused_imports,
-        reason = "zero-cost carrier types and byte-pack helpers re-exported for unit tests and module API"
+        reason = "byte-pack helpers re-exported for unit tests and module API"
     )
 )]
-pub use carriers::{bytes_expr_to_i64_pair, pack_8_bytes, BigIntExpr, I64PairExpr, Int32Expr};
+pub use carriers::{bytes_expr_to_i64_pair, pack_8_bytes};
 #[cfg_attr(
     not(test),
     expect(
@@ -185,6 +188,7 @@ pub(super) fn analyze_i64_function_with_flat(
     abi: Option<&crate::plan::abi_flat::AbiPlan>,
     target_abi: Option<&crate::plan::abi_flat::FlatSig>,
     flat_i64_array: Option<&FlatI64ArrayPlan>,
+    i128_limb_values: Option<&IndexVec<ValueId, bool>>,
 ) -> I64FuncAnalysis {
     let mut analysis = analyze_i64_function(
         func,
@@ -195,6 +199,7 @@ pub(super) fn analyze_i64_function_with_flat(
         carried_pairs,
         abi,
         target_abi,
+        i128_limb_values,
     );
     let Some(flat_plan) = flat_i64_array.filter(|fp| !fp.is_empty()) else {
         return analysis;
@@ -228,6 +233,7 @@ pub(super) fn analyze_i64_function_with_flat(
         prune_bigint_native_for_flat_arrays(
             func,
             table,
+            interns,
             flat_plan,
             &analysis.pair_arrays,
             &mut analysis.bigint_native,
@@ -298,6 +304,7 @@ fn build_func_use_index(func: &Func) -> analyze::FuncUseIndex {
 fn prune_bigint_native_for_flat_arrays(
     func: &Func,
     table: &TypeTable,
+    interns: &Interns,
     flat_plan: &FlatI64ArrayPlan,
     pair_arrays: &PairArrayAnalysis,
     set: &mut IndexVec<ValueId, bool>,
@@ -320,6 +327,27 @@ fn prune_bigint_native_for_flat_arrays(
                         changed = true;
                     }
                 }
+                OpKind::Intrinsic { name, args, .. } => match interns.str(*name) {
+                    Some("read_via_copy")
+                        if args.len() == 1 && pair_arrays.elem_ptrs.contains_key(&args[0]) =>
+                    {
+                        if let Some(res) = op.result {
+                            if set.get(res).copied().unwrap_or(false) {
+                                set[res] = false;
+                                changed = true;
+                            }
+                        }
+                    }
+                    Some("write_via_move")
+                        if args.len() == 2
+                            && pair_arrays.elem_ptrs.contains_key(&args[0])
+                            && set.get(args[1]).copied().unwrap_or(false) =>
+                    {
+                        set[args[1]] = false;
+                        changed = true;
+                    }
+                    _ => {}
+                },
                 OpKind::Aggregate { ty, fields, .. }
                     if flat_plan.contains(table, *ty)
                         || op.result.is_some_and(|res| {

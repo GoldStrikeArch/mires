@@ -9,6 +9,8 @@
 //!   per partition and merged in Stage 1 to solve whole-program `EnumReprPlan` + `PodFlatPlan`.
 //! - `heap/<heap_key>.heap`: serialized per-partition heap-analysis facts blob scanned once per
 //!   partition and merged in Stage 1 to solve whole-program `HeapPlan`.
+//! - `ecast/<ecast_key>.ecast`: serialized per-partition `PartitionErasedCastFacts` blob scanned
+//!   once per partition and merged in Stage 1 to solve whole-program `ErasedCastFacts`.
 //! - `heap/<iso_key>.iso`: cached exact Tier-A isolation verdict
 //!   `(eff_non_rc_raw_alloc, byte_buf_retyped_on_tier_a)`.
 //! - `strprov/<program_key>.hint`: cached exact whole-program `fat_str` verdict.
@@ -40,6 +42,7 @@ const PART_MAGIC: [u8; 8] = *b"MRSPART\0";
 const META_MAGIC: [u8; 8] = *b"MRSMETA\0";
 const REPR_MAGIC: [u8; 8] = *b"MRSREPR\0";
 const HEAP_MAGIC: [u8; 8] = *b"MRSHEAP\0";
+const MAGIC_ERASED_CAST_FACTS: [u8; 8] = *b"MRSECAST";
 const ISO_MAGIC: [u8; 8] = *b"MRSHISO\0";
 const HINT_MAGIC: [u8; 8] = *b"MRSHINT\0";
 const STATE_MAGIC: [u8; 8] = *b"MRSSTPV\0";
@@ -229,6 +232,10 @@ impl PartitionCache {
 
     pub(crate) fn heap_path(&self, key: Hash128) -> PathBuf {
         self.root.join("heap").join(format!("{key}.heap"))
+    }
+
+    pub(crate) fn ecast_path(&self, key: Hash128) -> PathBuf {
+        self.root.join("ecast").join(format!("{key}.ecast"))
     }
 
     pub(crate) fn heap_iso_path(&self, key: Hash128) -> PathBuf {
@@ -490,6 +497,22 @@ impl PartitionCache {
     pub(crate) fn write_heap_facts(&self, key: Hash128, payload: &[u8]) -> io::Result<()> {
         let bytes = encode_envelope(HEAP_MAGIC, PARTITION_CACHE_SCHEMA, key, payload);
         write_atomic(&self.heap_path(key), &bytes)
+    }
+
+    pub(crate) fn read_erased_cast_facts(&self, key: Hash128) -> Option<Vec<u8>> {
+        let bytes = fs::read(self.ecast_path(key)).ok()?;
+        let payload = decode_envelope(&bytes, MAGIC_ERASED_CAST_FACTS, key)?;
+        Some(payload.to_vec())
+    }
+
+    pub(crate) fn write_erased_cast_facts(&self, key: Hash128, payload: &[u8]) -> io::Result<()> {
+        let bytes = encode_envelope(
+            MAGIC_ERASED_CAST_FACTS,
+            PARTITION_CACHE_SCHEMA,
+            key,
+            payload,
+        );
+        write_atomic(&self.ecast_path(key), &bytes)
     }
 
     pub(crate) fn read_heap_isolation(&self, key: Hash128) -> Option<(bool, bool)> {
@@ -1173,6 +1196,46 @@ mod tests {
             .write_strprov_state_hint(key, true, false)
             .expect("overwrite state");
         assert_eq!(cache.read_strprov_state_hint(key), Some((true, false)));
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn erased_cast_facts_round_trip_and_fail_closed_on_corruption() {
+        let dir = temp_cache_dir("ecast-facts");
+        let cache = PartitionCache::new(dir.clone());
+        let key = Hash128::of(b"ecast-key");
+        let other = Hash128::of(b"ecast-other");
+        let payload = b"erased-cast-payload-v1";
+
+        assert_eq!(cache.read_erased_cast_facts(key), None);
+        cache
+            .write_erased_cast_facts(key, payload)
+            .expect("write ecast facts");
+        assert_eq!(
+            cache.read_erased_cast_facts(key).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        let path = cache.ecast_path(key);
+        let original = fs::read(&path).expect("read ecast file");
+
+        // Key mismatch when copied under another key -> miss.
+        fs::write(cache.ecast_path(other), &original).expect("copy ecast under other key");
+        assert_eq!(cache.read_erased_cast_facts(other), None);
+
+        // Single bit flip -> checksum mismatch -> miss.
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::write(&path, &flipped).expect("write flipped ecast");
+        assert_eq!(cache.read_erased_cast_facts(key), None);
+
+        // Wrong magic -> miss.
+        let mut wrong_magic = original;
+        wrong_magic[..8].copy_from_slice(&HEAP_MAGIC);
+        fs::write(&path, &wrong_magic).expect("write wrong magic ecast");
+        assert_eq!(cache.read_erased_cast_facts(key), None);
 
         fs::remove_dir_all(&dir).expect("clean temp dir");
     }

@@ -578,6 +578,122 @@ impl JsCx<'_> {
         self.transmute(from_ty, to_ty, op_expr)
     }
 
+    /// Lowers `transmute` whose destination is a 128-bit 4-limb integer (`[l0..l3]`).
+    pub(super) fn transmute_to_i128_limbs(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<[Expr; 4]> {
+        if let Some(limbs) =
+            self.try_fold_byte_splat_to_i128_limbs(stmts, from_ty, to_ty, operand)?
+        {
+            return Ok(limbs);
+        }
+        let table = self.table;
+        if from_ty == to_ty
+            || table.peeled(from_ty) == table.peeled(to_ty)
+            || self.is_i128_ty(from_ty)
+        {
+            return self.limbs_of_stmts(stmts, operand);
+        }
+        if self.flat_byte_shape(from_ty) == Some((false, 16)) {
+            let known_u8 = self.is_known_u8_byte_array(from_ty, 16);
+            if self.pod_flat_layout(from_ty).is_none() && self.is_inline(operand) {
+                if let Some(op) = self.def_of(operand) {
+                    if let OpKind::Aggregate { fields, .. } = &op.kind {
+                        if fields.len() == 16 {
+                            let mut bytes = Vec::with_capacity(16);
+                            for &v in fields {
+                                bytes.push(self.expr_of(v)?);
+                            }
+                            let arr: [Expr; 16] = bytes
+                                .try_into()
+                                .expect("verified 16 elements for [u8; 16] transmute");
+                            return Ok(super::i128_limbs::pack_16_bytes_with(arr, known_u8, false));
+                        }
+                    }
+                }
+            }
+            let arr = self.expr_of(operand)?;
+            return Ok(super::i128_limbs::bytes_expr_to_i128_limbs_with(
+                self, stmts, arr, known_u8, false,
+            ));
+        }
+        if let Some(info) = self.scalar_array_info(from_ty) {
+            if info.count == 4 && info.elem_bits == 32 {
+                if self.is_inline(operand) {
+                    if let Some(op) = self.def_of(operand) {
+                        if let OpKind::Aggregate { fields, .. } = &op.kind {
+                            if fields.len() == 4 {
+                                let mut out = Vec::with_capacity(4);
+                                for &fv in fields {
+                                    let e = self.expr_of(fv)?;
+                                    out.push(self.scalar_elem_to_i32(info.elem_kind, e));
+                                }
+                                return Ok(out.try_into().expect("verified 4 elements"));
+                            }
+                        }
+                    }
+                }
+                let arr_expr = self.expr_of(operand)?;
+                let arr = super::i64_pair::materialize(self, stmts, arr_expr);
+                return Ok(std::array::from_fn(|i| {
+                    self.scalar_elem_to_i32(
+                        info.elem_kind,
+                        jsast::index(arr.clone(), jsast::num(i as f64)),
+                    )
+                }));
+            }
+        }
+        let op_expr = self.expr_of(operand)?;
+        let expr = self.transmute(from_ty, to_ty, op_expr)?;
+        Ok(super::i128_limbs::unpack_bigint_stmts(self, stmts, expr))
+    }
+
+    /// Lowers `transmute` whose source is a 128-bit 4-limb integer and whose destination is NOT
+    /// a 128-bit 4-limb integer.
+    pub(super) fn transmute_from_i128_limbs(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<Expr> {
+        if let Some((signed, 16)) = self.flat_byte_shape(to_ty) {
+            if let Some(layout) = self.pod_flat_layout(to_ty) {
+                let limbs = self.limbs_of_stmts(stmts, operand)?;
+                let bytes = super::i128_limbs::i128_limbs_to_bytes_expr(self, stmts, limbs, false);
+                return Ok(jsast::new(jsast::id(layout.elem.ta_ctor()), vec![bytes]));
+            }
+            if !signed {
+                let limbs = self.limbs_of_stmts(stmts, operand)?;
+                return Ok(super::i128_limbs::i128_limbs_to_bytes_expr(
+                    self, stmts, limbs, false,
+                ));
+            }
+        }
+        if let Some(info) = self.scalar_array_info(to_ty) {
+            if info.count == 4 && info.elem_bits == 32 {
+                let [l0, l1, l2, l3] = self.limbs_of_stmts(stmts, operand)?;
+                let elems = if info.elem_signed {
+                    vec![l0, l1, l2, l3]
+                } else {
+                    vec![
+                        jsast::u32_wrap(l0),
+                        jsast::u32_wrap(l1),
+                        jsast::u32_wrap(l2),
+                        jsast::u32_wrap(l3),
+                    ]
+                };
+                return Ok(jsast::array(elems));
+            }
+        }
+        let op_expr = self.expr_of(operand)?;
+        self.transmute(from_ty, to_ty, op_expr)
+    }
+
     /// The scalar half of a transmute, once both sides have had their wrappers removed.
     fn try_transmute_scalar(
         &mut self,

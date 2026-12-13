@@ -6,7 +6,7 @@ use mires_jsast::jsast::{self, BinOp, Expr};
 use rcgjs_object::jir::semantic::BinaryOp;
 use rcgjs_object::jir::types::{IntRepr, TypeId};
 
-use super::super::{decline, i64_pair, shim_call, value, Res};
+use super::super::{decline, i128_limbs, i64_pair, shim_call, value, Res};
 use super::{Intrinsic, Outcome};
 
 /// Lowers sysroot `__mires_math_*` `extern "C"` calls directly to ES6 `Math.<method>(...)`
@@ -45,6 +45,9 @@ impl Intrinsic<'_, '_> {
     // -----------------------------------------------------------------------------------------
 
     pub(super) fn integer(&mut self, name: &str) -> Res<Option<Outcome>> {
+        if name == "carrying_mul_add" {
+            return self.carrying_mul_add_i64();
+        }
         let bit_op = matches!(
             name,
             "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "bswap" | "bitreverse"
@@ -78,6 +81,15 @@ impl Intrinsic<'_, '_> {
         let operand_ty = self.arg_ty(0)?;
         if i64_pair::is_i64(table, operand_ty) {
             return self.integer_i64_pair(name, operand_ty).map(Some);
+        }
+        if i128_limbs::is_i128(table, operand_ty)
+            && i128_limbs::i128_limbs_enabled(self.cx.opts)
+            && (self.result.is_some_and(|r| self.cx.is_i128_limbs_value(r))
+                || self.args.iter().any(|&a| self.cx.is_i128_limbs_value(a)))
+        {
+            if let Some(outcome) = self.integer_i128_limbs(name, operand_ty)? {
+                return Ok(Some(outcome));
+            }
         }
         if name == "three_way_compare" {
             return self.three_way_compare(operand_ty).map(Some);
@@ -130,6 +142,9 @@ impl Intrinsic<'_, '_> {
         }
         if self.cx.is_i64_ty(ty) {
             return Ok(self.cx.pair_of(arg)?.0);
+        }
+        if self.cx.is_i128_limbs_value(arg) {
+            return self.cx.i128_shift_amount_expr(&mut self.prelude, arg);
         }
         let expr = self.arg(index)?;
         if self.cx.table.int_repr(ty) == IntRepr::BigInt {
@@ -278,6 +293,208 @@ impl Intrinsic<'_, '_> {
             }
             _ => self.unsupported(format!("`{name}` is not supported by rustc_codegen_js")),
         })
+    }
+
+    fn limbs_arg(&mut self, index: usize) -> Res<[Expr; 4]> {
+        let arg = *self.args.get(index).ok_or_else(|| {
+            decline(
+                OpClass::Intrinsic,
+                format!("intrinsic expected argument {index}"),
+            )
+        })?;
+        self.cx.limbs_of_stmts(&mut self.prelude, arg)
+    }
+
+    /// Lowers `core::intrinsics::carrying_mul_add<T, U>(a, b, addend, carry) -> (U, T)` for
+    /// `u64`/`i64` in pure `Int32` 4-limb arithmetic, avoiding 128-bit `BigInt` intermediates.
+    fn carrying_mul_add_i64(&mut self) -> Res<Option<Outcome>> {
+        if self.args.len() != 4 || !i128_limbs::i128_limbs_enabled(self.cx.opts) {
+            return Ok(None);
+        }
+        let operand_ty = self.arg_ty(0)?;
+        let Some(signed) = i64_pair::i64_signedness(self.cx.table, operand_ty) else {
+            return Ok(None);
+        };
+        let Some(ret_ty) = self.result_ty else {
+            return Ok(None);
+        };
+        // Fail closed if the return tuple uses a non-default flattened representation.
+        if self.cx.pod_flat_layout(ret_ty).is_some()
+            || !matches!(
+                value::kind(self.cx.table, self.cx.table.peeled(ret_ty)),
+                Some(rcgjs_object::jir::types::TypeKind::Tuple(elems)) if elems.len() == 2
+            )
+        {
+            return Ok(None);
+        }
+        let widen = |cx: &mut super::super::JsCx<'_>,
+                     stmts: &mut Vec<mires_jsast::jsast::Stmt>,
+                     pair: (Expr, Expr)| {
+            let typed = i64_pair::I64PairExpr::from_pair(pair);
+            if signed {
+                i128_limbs::I128LimbsExpr::from_i64_pair_sext(cx, stmts, typed).into_array()
+            } else {
+                i128_limbs::I128LimbsExpr::from_i64_pair_zext(typed).into_array()
+            }
+        };
+        let a_pair = self.pair_arg(0)?;
+        let b_pair = self.pair_arg(1)?;
+        let add_pair = self.pair_arg(2)?;
+        let carry_pair = self.pair_arg(3)?;
+        let a = widen(self.cx, &mut self.prelude, a_pair);
+        let b = widen(self.cx, &mut self.prelude, b_pair);
+        let addend = widen(self.cx, &mut self.prelude, add_pair);
+        let carry = widen(self.cx, &mut self.prelude, carry_pair);
+        let prod = i128_limbs::mul_limbs(self.cx, &mut self.prelude, a, b);
+        let sum1 = i128_limbs::add_limbs(self.cx, &mut self.prelude, prod, addend);
+        let [r0, r1, r2, r3] = i128_limbs::add_limbs(self.cx, &mut self.prelude, sum1, carry);
+        // `carrying_mul_add<T, U>` always returns `(low: unsigned U, high: T)`.
+        Ok(Some(Outcome::Value(jsast::array(vec![
+            i64_pair::pack_bigint(false, r0, r1),
+            i64_pair::pack_bigint(signed, r2, r3),
+        ]))))
+    }
+
+    fn integer_i128_limbs(&mut self, name: &str, operand_ty: TypeId) -> Res<Option<Outcome>> {
+        let signed = i128_limbs::i128_signedness(self.cx.table, operand_ty).unwrap_or(false);
+        let outcome = match name {
+            "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" => {
+                let a = self.limbs_arg(0)?;
+                Outcome::Value(i128_limbs::bit_count_intrinsic_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    name,
+                    a,
+                ))
+            }
+            "bswap" | "bitreverse" => {
+                let a = self.limbs_arg(0)?;
+                Outcome::Limbs(i128_limbs::bit_permute_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    name,
+                    a,
+                ))
+            }
+            "three_way_compare" => {
+                let ordering_ty = self.ret_ty()?;
+                let Some(outcomes) = self.cx.ordering_variant_exprs(ordering_ty) else {
+                    return Ok(None);
+                };
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                Outcome::Value(i128_limbs::three_way_ordering_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    signed,
+                    a,
+                    b,
+                    outcomes,
+                ))
+            }
+            "wrapping_add" | "unchecked_add" => {
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                Outcome::Limbs(i128_limbs::add_limbs(self.cx, &mut self.prelude, a, b))
+            }
+            "wrapping_sub" | "unchecked_sub" => {
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                Outcome::Limbs(i128_limbs::sub_limbs(self.cx, &mut self.prelude, a, b))
+            }
+            "wrapping_mul" | "unchecked_mul" => {
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                Outcome::Limbs(i128_limbs::mul_limbs_values(
+                    self.cx,
+                    &mut self.prelude,
+                    self.args[0],
+                    self.args[1],
+                    a,
+                    b,
+                ))
+            }
+            "disjoint_bitor" => {
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                Outcome::Limbs(i128_limbs::bitwise_limbs(BinOp::BitOr, a, b))
+            }
+            "unchecked_shl" => {
+                let a = self.limbs_arg(0)?;
+                let shift = self
+                    .cx
+                    .i128_shift_amount_expr(&mut self.prelude, self.args[1])?;
+                Outcome::Limbs(i128_limbs::shl_limbs(self.cx, &mut self.prelude, a, shift))
+            }
+            "unchecked_shr" => {
+                let a = self.limbs_arg(0)?;
+                let shift = self
+                    .cx
+                    .i128_shift_amount_expr(&mut self.prelude, self.args[1])?;
+                Outcome::Limbs(i128_limbs::shr_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    signed,
+                    a,
+                    shift,
+                ))
+            }
+            "rotate_left" | "rotate_right" => {
+                let a = self.limbs_arg(0)?;
+                let shift = self
+                    .cx
+                    .i128_shift_amount_expr(&mut self.prelude, self.args[1])?;
+                Outcome::Limbs(i128_limbs::rotate_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    name == "rotate_left",
+                    a,
+                    shift,
+                ))
+            }
+            "saturating_add" | "saturating_sub" => {
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                Outcome::Limbs(i128_limbs::saturating_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    name == "saturating_add",
+                    signed,
+                    a,
+                    b,
+                ))
+            }
+            "add_with_overflow" | "sub_with_overflow" => {
+                if self
+                    .result_ty
+                    .is_some_and(|ty| self.cx.pod_flat_layout(ty).is_some())
+                {
+                    return Ok(None);
+                }
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                let bin_op = if name == "add_with_overflow" {
+                    BinaryOp::AddWithOverflow
+                } else {
+                    BinaryOp::SubWithOverflow
+                };
+                let (res, ovf) = i128_limbs::with_overflow_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    bin_op,
+                    signed,
+                    a,
+                    b,
+                );
+                let res = i128_limbs::materialize_limbs(self.cx, &mut self.prelude, res);
+                Outcome::Value(jsast::array(vec![
+                    i128_limbs::pack_bigint(signed, res),
+                    ovf,
+                ]))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(outcome))
     }
 
     fn arithmetic(&mut self, name: &str, int: Int) -> Res<Outcome> {

@@ -70,8 +70,8 @@ use dedup_items::dedup_with_source_ranks;
 use emit::print_units_with_opts;
 use emit::{
     build_deployment_manifest, finalize_deployment_manifest, insert_weak_fallbacks,
-    print_units_with_box_sym_mode, select_box_sym_mode, shim_import, stub_missing_checked,
-    stub_missing_checked_with_live, PrintedUnit, Unit,
+    print_units_with_box_sym_mode, select_box_sym_mode_with_prescan, shim_import,
+    stub_missing_checked, stub_missing_checked_with_live, PrintedUnit, Unit,
 };
 use facades::{byte_string_facades, js_export_facades};
 use statics::{InitializedItem, Placed};
@@ -838,6 +838,7 @@ struct LoweredProgram<'a> {
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
     lane_run: compile::LaneRun,
+    thin_lto_needs_box_sym_non_enum: Option<bool>,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
 }
@@ -1053,13 +1054,66 @@ impl<'a> DedupedTable<'a> {
 impl<'a> DecodedProgram<'a> {
     fn run_lane(mut self, dcx: &Sink) -> LoweredProgram<'a> {
         materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
-        let lane_run = compile::run_with_cgu(
+        let (lane_run, mut thin_lto_needs_box_sym_non_enum) = compile::run_with_cgu(
             dcx,
             &mut self.table,
             &self.reachable,
             &self.config.opts,
             &self.cgu_map,
         );
+        // On warm-cache ThinLTO hits, root/test_main entry points (e.g. `fn main()`) may still be
+        // `LinkJir::Encoded` because only `is_exported()` items were eagerly decoded. Decode those
+        // entry points (and any `(js_export wrapper)` `$rs` inner target) before dropping backing
+        // S3 sections so `select_box_sym_mode_with_prescan` can verify entry boundary types and
+        // enable `BoxSymMode::FastDirect` on both cold and warm ThinLTO builds.
+        if thin_lto_needs_box_sym_non_enum == Some(false)
+            && !self.config.is_split()
+            && self.config.opts.is_optimized()
+        {
+            let mut entry_names: Vec<JsName> = Vec::new();
+            for name in &self.reachable {
+                let Some(item) = self.table.get(name) else {
+                    continue;
+                };
+                let is_entry = item.linkage.is_exported()
+                    || item.linkage.is_root()
+                    || self.config.opts.roots.iter().any(|r| r == name.as_str())
+                    || self.test_main == Some(name.as_str());
+                if !is_entry {
+                    continue;
+                }
+                if item.kind == ItemKind::Fn
+                    && item.jir.has_body()
+                    && (item.jir.fn_signature().is_none() || item.jir.interns().is_none())
+                {
+                    entry_names.push(name.clone());
+                } else if item.debug_path.ends_with("(js_export wrapper)") {
+                    let prefix = format!("{}$rs", item.name.as_str());
+                    for r in &item.refs {
+                        if r.as_str().starts_with(&prefix) {
+                            if let Some(inner) = self.table.get(r) {
+                                if inner.jir.has_body()
+                                    && (inner.jir.fn_signature().is_none()
+                                        || inner.jir.interns().is_none())
+                                {
+                                    entry_names.push(r.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for entry_name in entry_names {
+                if let Some(item) = self.table.get_mut(&entry_name) {
+                    if item.jir.decode_with_origins(false).is_err()
+                        || partition::body_needs_box_sym_non_enum(item.jir.body())
+                    {
+                        thin_lto_needs_box_sym_non_enum = Some(true);
+                        break;
+                    }
+                }
+            }
+        }
         // No Phase C retry is possible after `compile::run_with_cgu`; release compressed S3
         // (`bodies`) and S5 (`origins`) buffers on all backing `Object`s immediately.
         release_table_object_sections(&self.table, false, partition::OriginPolicy::None);
@@ -1095,6 +1149,7 @@ impl<'a> DecodedProgram<'a> {
             reachable: self.reachable,
             parent_idx: self.parent_idx,
             lane_run,
+            thin_lto_needs_box_sym_non_enum,
             pruned_dropped_items: self.pruned_dropped_items,
             pruned_dropped_bytes: self.pruned_dropped_bytes,
         }
@@ -1378,30 +1433,35 @@ impl<'a> LoweredProgram<'a> {
             LinkTarget::Single { .. } => self.test_main.filter(|sym| self.table.contains_key(*sym)),
             LinkTarget::Split { .. } => None,
         };
-        let precomputed_box_sym =
-            if !self.config.is_split() && self.config.opts.optimization_report.is_none() {
-                if thin_lto_enabled(&self.config.opts) || !self.config.opts.is_optimized() {
-                    Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
-                } else {
-                    let items: Vec<&LinkItem> = self
-                        .reachable
-                        .iter()
-                        .filter_map(|name| self.table.get(name))
-                        .collect();
-                    let probe_unit = Unit {
-                        label: String::new(),
-                        dest: self.config.target.unit_dest(),
-                        items,
-                        exports: BTreeSet::new(),
-                        test_main: unit_test_main,
-                    };
-                    Some(select_box_sym_mode(&self.config.opts, 1, &probe_unit))
-                }
-            } else if !self.config.is_split() && thin_lto_enabled(&self.config.opts) {
+        let precomputed_box_sym = if !self.config.is_split()
+            && (self.config.opts.optimization_report.is_none()
+                || self.thin_lto_needs_box_sym_non_enum.is_some())
+        {
+            if !self.config.opts.is_optimized() {
                 Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
             } else {
-                None
-            };
+                let items: Vec<&LinkItem> = self
+                    .reachable
+                    .iter()
+                    .filter_map(|name| self.table.get(name))
+                    .collect();
+                let probe_unit = Unit {
+                    label: String::new(),
+                    dest: self.config.target.unit_dest(),
+                    items,
+                    exports: BTreeSet::new(),
+                    test_main: unit_test_main,
+                };
+                Some(select_box_sym_mode_with_prescan(
+                    &self.config.opts,
+                    1,
+                    &probe_unit,
+                    self.thin_lto_needs_box_sym_non_enum,
+                ))
+            }
+        } else {
+            None
+        };
         // Strip remaining decoded JIR bodies, evicted headers, origin tables, backing `Object`s,
         // and `Interns` right after facade installation and `box_sym` probing (before
         // `link_dedup::merge_duplicates`, `layout`, and printing allocate peak buffers).

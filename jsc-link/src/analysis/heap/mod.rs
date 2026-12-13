@@ -71,8 +71,10 @@ pub use containers::{
     ta_zero_is_numeric_zero, ty_effectively_needs_drop, view_final_struct_field,
 };
 
-pub(crate) use array_identity::compute_windowed_chunk_slice_params_post_abi;
 use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
+pub(crate) use array_identity::{
+    compute_windowed_chunk_slice_params_post_abi, compute_windowed_chunk_slice_params_post_abi_with,
+};
 use boxes::{
     compute_safe_field_ref_params, scan_func_for_boxes_with_tails, zst_key_of, BoxFinalizeCtx,
     BoxScanAcc,

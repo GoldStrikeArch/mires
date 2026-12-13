@@ -633,34 +633,155 @@ fn fold_call(callee: &mut Expr, args: &mut [ArgOrElem]) -> Option<Expr> {
         return None;
     }
     if m == ShimHelper::SliceFromParts.name() || m == ShimHelper::Sfp.name() {
-        if let [ArgOrElem::Value(Expr::Call(inner_callee, inner_args)), ArgOrElem::Value(outer_len)] =
-            args
-        {
-            if matches!(
+        let outer_name = if m == ShimHelper::SliceFromParts.name() {
+            ShimHelper::SliceFromParts.name()
+        } else {
+            ShimHelper::Sfp.name()
+        };
+        return fold_nested_slice_from_parts(callee, outer_name, args);
+    }
+    if m == ShimHelper::ByteSliceRef.name() {
+        return fold_nested_byte_slice_ref(callee, args);
+    }
+    None
+}
+
+fn slice_rewrap_len_safe(inner_p: &Expr, inner_len: &Expr, outer_len: &Expr) -> bool {
+    !expr_has_side_effect(inner_len)
+        && (inner_len == outer_len
+            || (is_pos_zero(inner_len) && !matches!(inner_p, Expr::Undefined))
+            || exact_u32(outer_len).is_some_and(|n| n > 0))
+}
+
+fn fold_nested_slice_from_parts(
+    callee: &mut Expr,
+    outer_name: &str,
+    args: &mut [ArgOrElem],
+) -> Option<Expr> {
+    match args {
+        [ArgOrElem::Value(Expr::Call(inner_callee, inner_args)), ArgOrElem::Value(outer_len)] => {
+            if !matches!(
                 rt_shim_member(inner_callee),
                 Some(ShimHelper::SliceFromParts | ShimHelper::Sfp)
             ) {
-                if let [ArgOrElem::Value(inner_p), ArgOrElem::Value(inner_len)] =
-                    inner_args.as_mut_slice()
-                {
-                    let safe = !expr_has_side_effect(inner_len)
-                        && (inner_len == outer_len
-                            || (is_pos_zero(inner_len) && !matches!(inner_p, Expr::Undefined))
-                            || exact_u32(outer_len).is_some_and(|n| n > 0));
-                    if safe {
-                        let p_owned = std::mem::replace(inner_p, Expr::Undefined);
-                        let len_owned = std::mem::replace(outer_len, Expr::Undefined);
-                        let callee_owned = std::mem::replace(callee, Expr::Undefined);
-                        return Some(Expr::Call(
-                            Box::new(callee_owned),
-                            vec![ArgOrElem::Value(p_owned), ArgOrElem::Value(len_owned)],
-                        ));
-                    }
-                }
+                return None;
             }
+            let [ArgOrElem::Value(inner_p), ArgOrElem::Value(inner_len)] =
+                inner_args.as_mut_slice()
+            else {
+                return None;
+            };
+            if !slice_rewrap_len_safe(inner_p, inner_len, outer_len) {
+                return None;
+            }
+            let p_owned = std::mem::replace(inner_p, Expr::Undefined);
+            let len_owned = std::mem::replace(outer_len, Expr::Undefined);
+            let callee_owned = std::mem::replace(callee, Expr::Undefined);
+            Some(Expr::Call(
+                Box::new(callee_owned),
+                vec![ArgOrElem::Value(p_owned), ArgOrElem::Value(len_owned)],
+            ))
         }
+        [ArgOrElem::Value(Expr::Call(inner_callee, inner_args)), ArgOrElem::Value(outer_len), ArgOrElem::Value(outer_byte)]
+            if outer_name == ShimHelper::SliceFromParts.name()
+                && exact_i32(outer_byte) == Some(1) =>
+        {
+            if rt_shim_member(inner_callee) != Some(ShimHelper::SliceFromParts) {
+                return None;
+            }
+            let [ArgOrElem::Value(inner_p), ArgOrElem::Value(inner_len), ArgOrElem::Value(inner_byte)] =
+                inner_args.as_mut_slice()
+            else {
+                return None;
+            };
+            if exact_i32(inner_byte) != Some(1)
+                || !slice_rewrap_len_safe(inner_p, inner_len, outer_len)
+            {
+                return None;
+            }
+            let p_owned = std::mem::replace(inner_p, Expr::Undefined);
+            let len_owned = std::mem::replace(outer_len, Expr::Undefined);
+            let byte_owned = std::mem::replace(outer_byte, Expr::Undefined);
+            let callee_owned = std::mem::replace(callee, Expr::Undefined);
+            Some(Expr::Call(
+                Box::new(callee_owned),
+                vec![
+                    ArgOrElem::Value(p_owned),
+                    ArgOrElem::Value(len_owned),
+                    ArgOrElem::Value(byte_owned),
+                ],
+            ))
+        }
+        _ => None,
     }
-    None
+}
+
+/// Folds `byte_slice_ref(slice_from_parts(byte_slice_ref(slice_from_parts(p, inner_len, 1)), outer_len, 1))`
+/// into a single `byte_slice_ref(slice_from_parts(p, outer_len, 1))` for unsigned (`u8`) byte slices
+/// when both inner and outer `slice_from_parts` are byte-scaled (`1`) and `inner_len` is safely
+/// droppable.
+fn fold_nested_byte_slice_ref(callee: &mut Expr, args: &mut [ArgOrElem]) -> Option<Expr> {
+    let has_false_arg = match args {
+        [ArgOrElem::Value(_)] => false,
+        [ArgOrElem::Value(_), ArgOrElem::Value(Expr::Bool(false))] => true,
+        _ => return None,
+    };
+    let ArgOrElem::Value(Expr::Call(outer_sfp_callee, outer_sfp_args)) = &mut args[0] else {
+        return None;
+    };
+    if rt_shim_member(outer_sfp_callee) != Some(ShimHelper::SliceFromParts) {
+        return None;
+    }
+    let [ArgOrElem::Value(Expr::Call(inner_bsr_callee, inner_bsr_args)), ArgOrElem::Value(outer_len), ArgOrElem::Value(outer_byte)] =
+        outer_sfp_args.as_mut_slice()
+    else {
+        return None;
+    };
+    if exact_i32(outer_byte) != Some(1)
+        || rt_shim_member(inner_bsr_callee) != Some(ShimHelper::ByteSliceRef)
+    {
+        return None;
+    }
+    let inner_bsr_unsigned = matches!(
+        inner_bsr_args.as_slice(),
+        [ArgOrElem::Value(_)] | [ArgOrElem::Value(_), ArgOrElem::Value(Expr::Bool(false))]
+    );
+    if !inner_bsr_unsigned {
+        return None;
+    }
+    let ArgOrElem::Value(Expr::Call(inner_sfp_callee, inner_sfp_args)) = &mut inner_bsr_args[0]
+    else {
+        return None;
+    };
+    if rt_shim_member(inner_sfp_callee) != Some(ShimHelper::SliceFromParts) {
+        return None;
+    }
+    let [ArgOrElem::Value(inner_p), ArgOrElem::Value(inner_len), ArgOrElem::Value(inner_byte)] =
+        inner_sfp_args.as_mut_slice()
+    else {
+        return None;
+    };
+    if exact_i32(inner_byte) != Some(1) || !slice_rewrap_len_safe(inner_p, inner_len, outer_len) {
+        return None;
+    }
+    let p_owned = std::mem::replace(inner_p, Expr::Undefined);
+    let len_owned = std::mem::replace(outer_len, Expr::Undefined);
+    let byte_owned = std::mem::replace(outer_byte, Expr::Undefined);
+    let sfp_callee_owned = std::mem::replace(outer_sfp_callee.as_mut(), Expr::Undefined);
+    let bsr_callee_owned = std::mem::replace(callee, Expr::Undefined);
+    let single_sfp = Expr::Call(
+        Box::new(sfp_callee_owned),
+        vec![
+            ArgOrElem::Value(p_owned),
+            ArgOrElem::Value(len_owned),
+            ArgOrElem::Value(byte_owned),
+        ],
+    );
+    let mut out_args = vec![ArgOrElem::Value(single_sfp)];
+    if has_false_arg {
+        out_args.push(ArgOrElem::Value(Expr::Bool(false)));
+    }
+    Some(Expr::Call(Box::new(bsr_callee_owned), out_args))
 }
 
 /// Folds `!true`, `!false`, and `!!bool_expr`.
@@ -2057,5 +2178,189 @@ mod tests {
             ],
         );
         assert!(!fold_expr(&mut nested_zero_outer));
+    }
+
+    #[test]
+    fn folds_nested_byte_slice_from_parts_and_byte_slice_ref_fail_closed() {
+        let rt_call = |helper: ShimHelper, args: Vec<Expr>| {
+            jsast::call(jsast::member(jsast::id("__rt"), helper.name()), args)
+        };
+
+        // 1. Positive: 3-arg byte `slice_from_parts(slice_from_parts(p, n, 1), n, 1)` -> single call.
+        let mut byte_same = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![jsast::id("p"), jsast::id("n"), Expr::Num(1.0)],
+                ),
+                jsast::id("n"),
+                Expr::Num(1.0),
+            ],
+        );
+        assert!(fold_expr(&mut byte_same));
+        assert_eq!(
+            jsast::expr_to_string(&byte_same),
+            "__rt.slice_from_parts(p, n, 1)"
+        );
+
+        // 2. Positive: 3-arg byte with positive const outer len -> single call.
+        let mut byte_pos = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![jsast::id("p"), jsast::id("m"), Expr::Num(1.0)],
+                ),
+                Expr::Num(8.0),
+                Expr::Num(1.0),
+            ],
+        );
+        assert!(fold_expr(&mut byte_pos));
+        assert_eq!(
+            jsast::expr_to_string(&byte_pos),
+            "__rt.slice_from_parts(p, 8, 1)"
+        );
+
+        // 3. Positive: nested `byte_slice_ref(slice_from_parts(byte_slice_ref(slice_from_parts(p, m, 1)), 4, 1))`.
+        let mut nested_bsr = rt_call(
+            ShimHelper::ByteSliceRef,
+            vec![rt_call(
+                ShimHelper::SliceFromParts,
+                vec![
+                    rt_call(
+                        ShimHelper::ByteSliceRef,
+                        vec![rt_call(
+                            ShimHelper::SliceFromParts,
+                            vec![jsast::id("p"), jsast::id("m"), Expr::Num(1.0)],
+                        )],
+                    ),
+                    Expr::Num(4.0),
+                    Expr::Num(1.0),
+                ],
+            )],
+        );
+        assert!(fold_expr(&mut nested_bsr));
+        assert_eq!(
+            jsast::expr_to_string(&nested_bsr),
+            "__rt.byte_slice_ref(__rt.slice_from_parts(p, 4, 1))"
+        );
+
+        // 4. Positive: nested `byte_slice_ref(..., false)` with equal symbolic lengths.
+        let mut nested_bsr_false = rt_call(
+            ShimHelper::ByteSliceRef,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![
+                        rt_call(
+                            ShimHelper::ByteSliceRef,
+                            vec![
+                                rt_call(
+                                    ShimHelper::SliceFromParts,
+                                    vec![jsast::id("p"), jsast::id("n"), Expr::Num(1.0)],
+                                ),
+                                Expr::Bool(false),
+                            ],
+                        ),
+                        jsast::id("n"),
+                        Expr::Num(1.0),
+                    ],
+                ),
+                Expr::Bool(false),
+            ],
+        );
+        assert!(fold_expr(&mut nested_bsr_false));
+        assert_eq!(
+            jsast::expr_to_string(&nested_bsr_false),
+            "__rt.byte_slice_ref(__rt.slice_from_parts(p, n, 1), false)"
+        );
+
+        // 5. Negative: side-effecting `inner_len` MUST NOT fold.
+        let mut side_inner = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![
+                        jsast::id("p"),
+                        jsast::call(jsast::id("side"), Vec::new()),
+                        Expr::Num(1.0),
+                    ],
+                ),
+                Expr::Num(4.0),
+                Expr::Num(1.0),
+            ],
+        );
+        assert!(!fold_expr(&mut side_inner));
+
+        // 6. Negative: `inner_len > 0` with `outer_len == 0` MUST NOT fold.
+        let mut zero_outer = rt_call(
+            ShimHelper::ByteSliceRef,
+            vec![rt_call(
+                ShimHelper::SliceFromParts,
+                vec![
+                    rt_call(
+                        ShimHelper::ByteSliceRef,
+                        vec![rt_call(
+                            ShimHelper::SliceFromParts,
+                            vec![jsast::id("p"), Expr::Num(4.0), Expr::Num(1.0)],
+                        )],
+                    ),
+                    Expr::Num(0.0),
+                    Expr::Num(1.0),
+                ],
+            )],
+        );
+        assert!(!fold_expr(&mut zero_outer));
+
+        // 7. Negative: inner 2-arg (not byte-scaled `1`) or signed `-1` / `byte_slice_ref(..., true)` MUST NOT fold.
+        let mut inner_unscaled = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![jsast::id("p"), jsast::id("n")],
+                ),
+                jsast::id("n"),
+                Expr::Num(1.0),
+            ],
+        );
+        assert!(!fold_expr(&mut inner_unscaled));
+
+        let mut signed_byte = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![jsast::id("p"), jsast::id("n"), Expr::Num(-1.0)],
+                ),
+                jsast::id("n"),
+                Expr::Num(1.0),
+            ],
+        );
+        assert!(!fold_expr(&mut signed_byte));
+
+        let mut signed_bsr = rt_call(
+            ShimHelper::ByteSliceRef,
+            vec![rt_call(
+                ShimHelper::SliceFromParts,
+                vec![
+                    rt_call(
+                        ShimHelper::ByteSliceRef,
+                        vec![
+                            rt_call(
+                                ShimHelper::SliceFromParts,
+                                vec![jsast::id("p"), jsast::id("n"), Expr::Num(1.0)],
+                            ),
+                            Expr::Bool(true),
+                        ],
+                    ),
+                    jsast::id("n"),
+                    Expr::Num(1.0),
+                ],
+            )],
+        );
+        assert!(!fold_expr(&mut signed_bsr));
     }
 }

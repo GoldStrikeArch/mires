@@ -502,6 +502,17 @@ pub fn expr_has_side_effect(expr: &Expr) -> bool {
                     ControlFlow::Break(())
                 }
                 Expr::Call(callee, args) => {
+                    if let Expr::Arrow(_, jsast::ArrowBody::Expr(body)) = callee.as_ref() {
+                        if is_pure_iife_body(body)
+                            && args.iter().all(|a| {
+                                a.as_value()
+                                    .is_some_and(|e| self.visit_expr(e).is_continue())
+                            })
+                        {
+                            return ControlFlow::Continue(());
+                        }
+                        return ControlFlow::Break(());
+                    }
                     if !is_pure_math_callee(callee) {
                         return ControlFlow::Break(());
                     }
@@ -533,6 +544,47 @@ pub fn expr_has_side_effect(expr: &Expr) -> bool {
 /// Inverse of [`expr_has_side_effect`].
 pub fn is_side_effect_free_expr(expr: &Expr) -> bool {
     !expr_has_side_effect(expr)
+}
+
+/// Whether an expression-bodied arrow IIFE body is strictly side-effect-free and non-throwing
+/// (arithmetic/bitwise/conditional literals and fresh arrays / integer TypedArrays of them, e.g.
+/// `($b) => [$b & 255, $b >>> 8 & 255]`).
+fn is_pure_iife_body(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_) => true,
+        Expr::Unary(_, inner) => is_pure_iife_body(inner),
+        Expr::Binary(_, l, r) => is_pure_iife_body(l) && is_pure_iife_body(r),
+        Expr::Cond(c, t, f) => is_pure_iife_body(c) && is_pure_iife_body(t) && is_pure_iife_body(f),
+        Expr::Array(items) => items
+            .iter()
+            .all(|it| it.as_value().is_some_and(is_pure_iife_body)),
+        Expr::New(ctor, args) => {
+            matches!(
+                ctor.as_ref(),
+                Expr::Ident(name)
+                    if matches!(
+                        name.as_str(),
+                        "Uint8Array"
+                            | "Int8Array"
+                            | "Uint16Array"
+                            | "Int16Array"
+                            | "Uint32Array"
+                            | "Int32Array"
+                    )
+            ) && matches!(
+                args.as_slice(),
+                [jsast::ArgOrElem::Value(Expr::Array(items))]
+                    if items.iter().all(|it| it.as_value().is_some_and(is_pure_iife_body))
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Returns `true` if any statement in `stmts` (outside nested `Stmt::FunctionDecl` bodies and

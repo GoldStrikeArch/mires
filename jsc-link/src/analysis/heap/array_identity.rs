@@ -12,7 +12,7 @@ use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, UnaryOp,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, ItemId, UnaryOp,
 };
 use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
@@ -1334,9 +1334,14 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func>>(
     reachable_jir: &BTreeSet<JsName>,
     pod_flat: Option<&PodFlatPlan>,
 ) -> BTreeMap<JsName, u64> {
-    compute_windowed_chunk_slice_params_impl(table, funcs, reachable_jir, pod_flat, None, |_| {
-        Cow::Borrowed(crate::lower::EMPTY_CALL_RETARGETS)
-    })
+    compute_windowed_chunk_slice_params_post_abi_with(
+        table,
+        funcs,
+        reachable_jir,
+        pod_flat,
+        |_, _| None,
+        |_| Cow::Borrowed(crate::lower::EMPTY_CALL_RETARGETS),
+    )
 }
 
 /// Post-ABI counterpart to [`compute_windowed_chunk_slice_params`] over `AbiRewritten` functions:
@@ -1356,26 +1361,30 @@ pub(crate) fn compute_windowed_chunk_slice_params_post_abi<
     abi_plan: &'a crate::plan::abi_flat::AbiPlan,
     retargets_for: R,
 ) -> BTreeMap<JsName, u64> {
-    compute_windowed_chunk_slice_params_impl(
+    compute_windowed_chunk_slice_params_post_abi_with(
         table,
         funcs,
         reachable_jir,
         pod_flat,
-        Some(abi_plan),
+        |name, item| abi_plan.target_signature(name, item),
         retargets_for,
     )
 }
 
-fn compute_windowed_chunk_slice_params_impl<
+/// Generalized post-ABI windowed chunk-slice analysis accepting a custom `target_sig_for` lookup
+/// (used by ThinLTO bounded whole-program B1 mode to query each function's own partition `AbiPlan`
+/// across multiple disjoint partition plans in a single global fixpoint).
+pub(crate) fn compute_windowed_chunk_slice_params_post_abi_with<
     'a,
     F: std::borrow::Borrow<Func>,
+    T: Fn(&JsName, ItemId) -> Option<&'a crate::plan::abi_flat::FlatSig> + Sync,
     R: Fn(&JsName) -> Cow<'a, crate::lower::CallRetargets> + Sync,
 >(
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     reachable_jir: &'a BTreeSet<JsName>,
     pod_flat: Option<&'a PodFlatPlan>,
-    abi_plan: Option<&'a crate::plan::abi_flat::AbiPlan>,
+    target_sig_for: T,
     retargets_for: R,
 ) -> BTreeMap<JsName, u64> {
     let candidates: Vec<WinChunkCandidate<'_>> = reachable_jir
@@ -1394,7 +1403,7 @@ fn compute_windowed_chunk_slice_params_impl<
             if n_params == 0 {
                 return None;
             }
-            let flat_sig = abi_plan.and_then(|abi| abi.target_signature(name, func.item));
+            let flat_sig = target_sig_for(name, func.item);
             let mut init_mask = 0u64;
             let mut param_shapes = Vec::with_capacity(n_params);
             for (i, &p) in func.params().iter().take(n_params).enumerate() {
@@ -2125,6 +2134,117 @@ mod tests {
         assert!(
             !win.contains_key("iter_bad_escape"),
             "SetField storing tracked aggregate into another object must fail closed: {win:?}"
+        );
+    }
+
+    #[test]
+    fn post_abi_with_queries_per_partition_target_sigs() {
+        use crate::plan::abi_flat::{AbiPlan, FlatParam, FlatReturnMode, FlatSig};
+
+        let t = mk_iter_test_types();
+        let mk_item = |name: &str, hash: u64| -> LinkItem {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let linkage = Linkage::rooted(JsName::from(name));
+            let body = Body::Function(FnBody {
+                item: item_id,
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![t.ref_slice_ty],
+                    result: t.unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(item_id),
+            )
+            .with_kind(ItemKind::Fn)
+            .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+                std::sync::Arc::new(t.interns.clone()),
+            );
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                crate_name: "test_crate".to_owned(),
+                debug_path: name.to_owned(),
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage,
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir,
+            }
+        };
+
+        let f1 = build_iter_setfield_fn(&t, 10, SetFieldMode::SiblingPosUpdate);
+        let f2 = build_iter_setfield_fn(&t, 11, SetFieldMode::SiblingPosUpdate);
+        let id1 = f1.item;
+        let id2 = f2.item;
+
+        let n1 = JsName::from("part1_unsplit");
+        let n2 = JsName::from("part2_split_slice");
+        let mut table = BTreeMap::new();
+        table.insert(n1.clone(), mk_item("part1_unsplit", 10));
+        table.insert(n2.clone(), mk_item("part2_split_slice", 11));
+
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(n1.clone(), Ok(f1));
+        funcs.insert(n2.clone(), Ok(f2));
+
+        // Partition 1 keeps param 0 untouched (`None`), Partition 2 splits param 0 as `FlatParam::slice`.
+        let abi1 = AbiPlan::for_target_test(
+            id1,
+            n1.clone(),
+            FlatSig::from_parts(vec![None], FlatReturnMode::Canonical),
+        );
+        let abi2 = AbiPlan::for_target_test(
+            id2,
+            n2.clone(),
+            FlatSig::from_parts(
+                vec![Some(FlatParam::slice(
+                    t.ref_slice_ty,
+                    vec![t.ref_slice_ty, t.usize_ty, t.usize_ty],
+                ))],
+                FlatReturnMode::Canonical,
+            ),
+        );
+
+        let reachable: BTreeSet<JsName> = funcs.keys().cloned().collect();
+        let win = compute_windowed_chunk_slice_params_post_abi_with(
+            &table,
+            &funcs,
+            &reachable,
+            None,
+            |name, item| {
+                if name == &n1 {
+                    abi1.target_signature(name, item)
+                } else {
+                    abi2.target_signature(name, item)
+                }
+            },
+            |_| Cow::Borrowed(crate::lower::EMPTY_CALL_RETARGETS),
+        );
+
+        assert_eq!(win.get(&n1).copied(), Some(1u64));
+        assert!(
+            !win.contains_key(&n2),
+            "partition 2 split-slice param must fail closed while partition 1 stays eligible: {win:?}"
         );
     }
 }

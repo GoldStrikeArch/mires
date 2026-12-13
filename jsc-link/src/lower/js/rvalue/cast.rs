@@ -118,6 +118,11 @@ impl<'a> JsCx<'a> {
             CastKind::PointerCoercion => self.pointer_coercion(from_ty, to_ty, value),
             CastKind::DynUpcast { slot } => self.dyn_upcast(from_ty, to_ty, value, slot),
             CastKind::Transmute => {
+                if let Some(converted) =
+                    self.try_transmute_flat_i64_array(from_ty, to_ty, &value)?
+                {
+                    return Ok(converted);
+                }
                 if let Some(converted) = self.try_transmute_byte_struct_ptr(from_ty, to_ty, &value)
                 {
                     return Ok(converted);
@@ -129,6 +134,38 @@ impl<'a> JsCx<'a> {
                 }
                 self.transmute(from_ty, to_ty, value)
             }
+        }
+    }
+
+    /// Handles cross-representation transmutes involving a committed `FlatI64Array`
+    /// (`Int32Array(2 * N)`), converting `[MaybeUninit<u64|i64>; N]` (`BigInt[]`) into
+    /// `new Int32Array(2 * N)` via an ES2018-safe pack and failing closed on any other
+    /// cross-representation transmute.
+    pub(in super::super) fn try_transmute_flat_i64_array(
+        &self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: &Expr,
+    ) -> Res<Option<Expr>> {
+        let from_flat = self.flat_i64_array_info(from_ty);
+        let to_flat = self.flat_i64_array_info(to_ty);
+        match (from_flat, to_flat) {
+            (None, None) => Ok(None),
+            (Some(f), Some(t)) if f.len == t.len => Ok(Some(value.clone())),
+            (None, Some(to_info))
+                if crate::plan::flat_i64_array::is_maybe_uninit_array_of(
+                    self.table, from_ty, to_info,
+                ) =>
+            {
+                Ok(Some(pack_bigint_array_expr_to_interleaved(
+                    value.clone(),
+                    to_info.len,
+                )))
+            }
+            _ => Err(decline(
+                OpClass::Cast,
+                "cross-representation transmute involving FlatI64Array requires explicit conversion",
+            )),
         }
     }
 
@@ -1046,4 +1083,50 @@ fn reinterp_scalar_kind(table: &TypeTable, ty: TypeId) -> Option<&'static str> {
         TypeKind::FnPtr { .. } => Some("u32"),
         _ => None,
     }
+}
+
+fn pack_bigint_array_expr_to_interleaved(src: Expr, len: usize) -> Expr {
+    let a_id = jsast::id("$a");
+    let o_id = jsast::id("$o");
+    let i_id = jsast::id("$i");
+    let e_id = jsast::id("$e");
+    let (lo_expr, hi_expr) = super::super::i64_pair::unpack_bigint_exprs(e_id);
+    let off = jsast::binary(JsBinOp::Shl, i_id.clone(), jsast::num(1.0));
+    let body = vec![
+        jsast::let_(
+            "$o",
+            jsast::new(jsast::id("Int32Array"), vec![jsast::num((len * 2) as f64)]),
+        ),
+        jsast::let_("$i", jsast::num(0.0)),
+        jsast::while_(
+            jsast::binary(JsBinOp::Lt, i_id.clone(), jsast::num(len as f64)),
+            vec![
+                jsast::let_(
+                    "$e",
+                    jsast::binary(
+                        JsBinOp::Or,
+                        jsast::index(a_id, i_id.clone()),
+                        jsast::bigint(0u32),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(o_id.clone(), off.clone()),
+                    lo_expr,
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(
+                        o_id.clone(),
+                        jsast::binary(JsBinOp::BitOr, off, jsast::num(1.0)),
+                    ),
+                    hi_expr,
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("$i"),
+                    jsast::i32_wrap(jsast::binary(JsBinOp::Add, i_id, jsast::num(1.0))),
+                ),
+            ],
+        ),
+        Stmt::Return(Some(o_id)),
+    ];
+    jsast::call(jsast::arrow_block(vec!["$a".to_owned()], body), vec![src])
 }

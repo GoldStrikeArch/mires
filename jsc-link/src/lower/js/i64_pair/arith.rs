@@ -1,15 +1,13 @@
 //! 64-bit scalar-pair arithmetic, multiplication, division/remainder, comparison, overflow,
 //! and saturating lowering.
 
-use mires_jir_ssa::repr::{OpKind, ValueId};
+use mires_jir_ssa::repr::ValueId;
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
-use rcgjs_object::jir::semantic::{BinaryOp, CastKind};
+use rcgjs_object::jir::semantic::BinaryOp;
 use rcgjs_object::opts::Profile;
 
 use super::super::JsCx;
-use super::bitwise::{
-    bitwise_pair_typed, fold_bit_or_i32, fold_shl, shl_pair_typed, shr_pair_typed,
-};
+use super::bitwise::{bitwise_pair_typed, shl_pair_typed, shr_pair_typed};
 use super::carriers::{
     discard_i32_effect, discard_pair_effects, materialize, I64PairExpr, Int32Expr,
 };
@@ -150,13 +148,26 @@ pub fn neg_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: (Expr, Expr)) -> (E
     neg_pair_typed(cx, stmts, I64PairExpr::from_pair(a)).into_pair()
 }
 
+/// Exact IEEE-754 binary `2^-32` (`0x1p-32`).
+const INV_2_32: f64 = 2.328_306_436_538_696_3e-10;
+
+fn imul_opt(x: Int32Expr, y: Int32Expr) -> Int32Expr {
+    match (x.const_val(), y.const_val()) {
+        (Some(0), _) | (_, Some(0)) => Int32Expr::zero(),
+        (Some(1), _) => y,
+        (_, Some(1)) => x,
+        (Some(-1), _) => Int32Expr::wrap(jsast::neg(y.into_expr())),
+        (_, Some(-1)) => Int32Expr::wrap(jsast::neg(x.into_expr())),
+        (Some(xv), Some(yv)) => Int32Expr::lit(xv.wrapping_mul(yv)),
+        _ => Int32Expr::from_i32(jsast::imul(x.into_expr(), y.into_expr())),
+    }
+}
+
 fn mul_pair_typed(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     a: I64PairExpr,
     b: I64PairExpr,
-    lhs_val: Option<ValueId>,
-    rhs_val: Option<ValueId>,
 ) -> I64PairExpr {
     if let (Some(av), Some(bv)) = (a.const_u64(), b.const_u64()) {
         return I64PairExpr::literal(u128::from(av.wrapping_mul(bv)));
@@ -172,49 +183,38 @@ fn mul_pair_typed(
     if a.is_one() {
         return b;
     }
+    if b.const_u64() == Some(u64::MAX) {
+        return neg_pair_typed(cx, stmts, a);
+    }
+    if a.const_u64() == Some(u64::MAX) {
+        return neg_pair_typed(cx, stmts, b);
+    }
+    if let Some((var, shift)) = pow2_shift(&b)
+        .map(|s| (a.clone(), s))
+        .or_else(|| pow2_shift(&a).map(|s| (b.clone(), s)))
+    {
+        return shl_pair_typed(cx, stmts, var, Int32Expr::lit(shift));
+    }
     if let Some((var, c)) = small_mul_const(&b)
         .map(|c| (a.clone(), c))
         .or_else(|| small_mul_const(&a).map(|c| (b.clone(), c)))
     {
-        if c.is_power_of_two() {
-            return shl_pair_typed(cx, stmts, var, Int32Expr::lit(c.trailing_zeros() as i32));
-        }
-        let vl = var.lo.materialize(cx, stmts);
-        let vh = var.hi;
-        let c_expr = Int32Expr::lit(c as i32);
-        let a0 = jsast::binary(JsBinOp::BitAnd, vl.as_expr().clone(), jsast::num(65535.0));
-        let a1 = jsast::binary(JsBinOp::UShr, vl.into_expr(), jsast::num(16.0));
-        let p0 = Int32Expr::from_i32(jsast::call(
-            jsast::member(jsast::id("Math"), "imul"),
-            vec![a0, c_expr.as_expr().clone()],
-        ))
-        .materialize(cx, stmts);
-        let p1_sum = jsast::binary(
-            JsBinOp::Add,
-            jsast::call(
-                jsast::member(jsast::id("Math"), "imul"),
-                vec![a1, c_expr.as_expr().clone()],
-            ),
-            jsast::binary(JsBinOp::UShr, p0.as_expr().clone(), jsast::num(16.0)),
-        );
-        let p1 = Int32Expr::wrap(p1_sum).materialize(cx, stmts);
-        let lo = Int32Expr::from_i32(jsast::binary(
-            JsBinOp::BitOr,
-            jsast::binary(JsBinOp::BitAnd, p0.into_expr(), jsast::num(65535.0)),
-            jsast::binary(JsBinOp::Shl, p1.as_expr().clone(), jsast::num(16.0)),
-        ));
-        let hi = Int32Expr::wrap(jsast::binary(
-            JsBinOp::Add,
-            jsast::call(
-                jsast::member(jsast::id("Math"), "imul"),
-                vec![vh.into_expr(), c_expr.into_expr()],
-            ),
-            jsast::binary(JsBinOp::UShr, p1.into_expr(), jsast::num(16.0)),
-        ));
-        return I64PairExpr::new(lo, hi);
+        return mul_pair_small_const(cx, stmts, var, c);
+    }
+    if a.lo.is_zero() {
+        discard_i32_effect(stmts, a.lo);
+        let hi = imul_opt(a.hi, b.lo);
+        discard_i32_effect(stmts, b.hi);
+        return I64PairExpr::new(Int32Expr::zero(), hi);
+    }
+    if b.lo.is_zero() {
+        discard_i32_effect(stmts, b.lo);
+        let hi = imul_opt(a.lo, b.hi);
+        discard_i32_effect(stmts, a.hi);
+        return I64PairExpr::new(Int32Expr::zero(), hi);
     }
     if cx.opts.is_optimized() && cx.opts.profile != Some(Profile::ReleaseSize) {
-        return inline_mul_pair(cx, stmts, a, b, lhs_val, rhs_val);
+        return inline_mul_pair(cx, stmts, a, b);
     }
     let call = jsast::call(
         jsast::id(HELPER_MUL),
@@ -230,10 +230,57 @@ fn mul_pair_typed(
     I64PairExpr::new(Int32Expr::from_i32(lo_var), Int32Expr::ident(HELPER_HI))
 }
 
+fn pow2_shift(pair: &I64PairExpr) -> Option<i32> {
+    let c = pair.const_u64()?;
+    (c > 1 && c.is_power_of_two()).then_some(c.trailing_zeros() as i32)
+}
+
+fn small_mul_const(pair: &I64PairExpr) -> Option<u32> {
+    if !pair.hi.is_zero() {
+        return None;
+    }
+    let c = pair.lo.const_val()? as u32;
+    (2..=2_097_152).contains(&c).then_some(c)
+}
+
+/// Exact multiply by a small unsigned constant `2 <= c <= 2^21`:
+/// `(vl >>> 0) * c < 2^32 * 2^21 = 2^53` is exact in IEEE-754 `f64`, and scaling by exact binary
+/// `2^-32` only decrements the exponent, so `((vl >>> 0) * c * 2^-32) | 0` yields the exact
+/// unsigned carry into `hi`.
+fn mul_pair_small_const(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    var: I64PairExpr,
+    c: u32,
+) -> I64PairExpr {
+    let c_lit = Int32Expr::lit(c as i32);
+    if var.lo.is_zero() {
+        discard_i32_effect(stmts, var.lo);
+        return I64PairExpr::new(Int32Expr::zero(), imul_opt(var.hi, c_lit));
+    }
+    let vl = var.lo.materialize(cx, stmts);
+    let lo = Int32Expr::from_i32(jsast::imul(vl.as_expr().clone(), c_lit.as_expr().clone()));
+    // Truncate `hi_low` via `| 0` BEFORE adding `Math.imul(ah, c)` so a negative cross-term
+    // never cancels the non-negative fractional part `lo / 2^32` toward zero.
+    let hi_low = Int32Expr::wrap(jsast::binary(
+        JsBinOp::Mul,
+        jsast::binary(JsBinOp::Mul, vl.into_u32_expr(), jsast::num(f64::from(c))),
+        jsast::num(INV_2_32),
+    ));
+    let hi = if var.hi.is_zero() {
+        discard_i32_effect(stmts, var.hi);
+        hi_low
+    } else {
+        let cross = jsast::imul(var.hi.into_expr(), c_lit.into_expr());
+        Int32Expr::wrap(jsast::binary(JsBinOp::Add, hi_low.into_expr(), cross))
+    };
+    I64PairExpr::new(lo, hi)
+}
+
 /// Computes `(lo, hi)` for 64-bit `Mul`. Under optimized non-`ReleaseSize` profiles, inlines
-/// 16-bit `Math.imul` partial products directly into `stmts` (eliminating the `$__mires_i64_mul`
-/// call and `$__mires_i64_hi` global spill while specializing away zero high halves and constant
-/// 16-bit limbs); under `ReleaseSize` / debug falls back to `$__mires_i64_mul` + `$__mires_i64_hi`.
+/// the exact 2-op IEEE-754 + `Math.imul` product directly into `stmts` (eliminating
+/// `$__mires_i64_mul` and `$__mires_i64_hi` while specializing away zero high halves); under
+/// `ReleaseSize` / debug falls back to `$__mires_i64_mul` + `$__mires_i64_hi`.
 pub fn mul_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
@@ -245,19 +292,16 @@ pub fn mul_pair(
         stmts,
         I64PairExpr::from_pair(a),
         I64PairExpr::from_pair(b),
-        None,
-        None,
     )
     .into_pair()
 }
 
-/// Computes `(lo, hi)` for 64-bit `Mul`, reusing per-block cached 16-bit split temps for repeated
-/// immutable SSA operands.
+/// Computes `(lo, hi)` for 64-bit `Mul` given SSA operand value IDs.
 pub fn mul_pair_values(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    lhs_val: ValueId,
-    rhs_val: ValueId,
+    _lhs_val: ValueId,
+    _rhs_val: ValueId,
     a: (Expr, Expr),
     b: (Expr, Expr),
 ) -> (Expr, Expr) {
@@ -266,138 +310,34 @@ pub fn mul_pair_values(
         stmts,
         I64PairExpr::from_pair(a),
         I64PairExpr::from_pair(b),
-        Some(lhs_val),
-        Some(rhs_val),
     )
     .into_pair()
 }
 
-/// Peels copies, moves, and low-32-preserving `IntToInt` casts (`u32|i32 -> u64|i64`,
-/// `u64|i64 -> u64|i64`) to a canonical immutable SSA [`ValueId`] for per-block 16-bit split reuse.
-fn canonical_mul_lo32_source(cx: &JsCx<'_>, mut v: ValueId) -> Option<ValueId> {
-    for _ in 0..8 {
-        if cx.env.i64_analysis.setfield_bases.contains(&v) {
-            return None;
-        }
-        let Some(def) = cx.def_of(v) else {
-            return Some(v);
-        };
-        match &def.kind {
-            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
-            OpKind::Cast {
-                kind: CastKind::IntToInt,
-                v: src,
-                from,
-                to,
-            } => match (cx.table.int_info(*from), cx.table.int_info(*to)) {
-                (Some((_, 32)), Some((_, 64))) | (Some((_, 64)), Some((_, 64))) => v = *src,
-                _ => return Some(v),
-            },
-            _ => return Some(v),
-        }
-    }
-    (!cx.env.i64_analysis.setfield_bases.contains(&v)).then_some(v)
-}
-
-fn split_mul_u16_halves(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    lane: &Int32Expr,
-    src_val: Option<ValueId>,
-) -> (Int32Expr, Int32Expr) {
-    if let Some(v) = lane.const_val() {
-        return (
-            Int32Expr::lit(v & 0xffff),
-            Int32Expr::lit(((v as u32) >> 16) as i32),
-        );
-    }
-    if let Some(canon) = src_val.and_then(|v| canonical_mul_lo32_source(cx, v)) {
-        if let Some((lo16, hi16)) = cx.state.mul_u16_halves.get(&canon) {
-            return (
-                Int32Expr::ident(lo16.clone()),
-                Int32Expr::ident(hi16.clone()),
-            );
-        }
-        let (bind0, id0) = cx.temp_var(jsast::binary(
-            JsBinOp::BitAnd,
-            lane.as_expr().clone(),
-            jsast::num(65535.0),
-        ));
-        let (bind1, id1) = cx.temp_var(jsast::binary(
-            JsBinOp::UShr,
-            lane.as_expr().clone(),
-            jsast::num(16.0),
-        ));
-        stmts.push(bind0);
-        stmts.push(bind1);
-        cx.state
-            .mul_u16_halves
-            .insert(canon, (id0.clone(), id1.clone()));
-        return (Int32Expr::ident(id0), Int32Expr::ident(id1));
-    }
-    let lo16 = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        lane.as_expr().clone(),
-        jsast::num(65535.0),
-    ))
-    .materialize(cx, stmts);
-    let hi16 = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::UShr,
-        lane.as_expr().clone(),
-        jsast::num(16.0),
-    ))
-    .materialize(cx, stmts);
-    (lo16, hi16)
-}
-
-/// Inline bit-exact 64-bit wrapping multiplication via 16-bit `Math.imul` partial products with
-/// zero global spills (`$__mires_i64_hi`), specializing away zero high halves and constant limbs.
+/// Exact 2-op IEEE-754 + `Math.imul` 64-bit wrapping multiply with zero global spills.
+///
+/// For any unsigned 32-bit `A = a_lo >>> 0`, `B = b_lo >>> 0`, with `lo = Math.imul(a_lo, b_lo)`:
+/// - If `P = A * B < 2^53`: `fl(A * B) == P` exactly, so `(fl(A * B) - (lo >>> 0)) * 2^-32 == hi`.
+/// - If `2^53 <= P < 2^64`: `|fl(A * B) - P| <= 1024`, `|fl(fl(A * B) - (lo >>> 0)) - hi*2^32| <= 2048`;
+///   multiplying by exact binary `2^-32` yields `|err| <= 2^-21 < 5e-7`, and since `hi >= 2^21 > 0`,
+///   `ToInt32(hi + 0.5 +/- err) === hi | 0` for every `(A, B) in [0, 2^32 - 1]^2`.
+///
+/// `hi_low` MUST be truncated with `| 0` before adding any signed `Math.imul(a_lo, b_hi)` /
+/// `Math.imul(a_hi, b_lo)` cross-terms so `+ 0.5` never biases negative sums toward zero.
 fn inline_mul_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     a: I64PairExpr,
     b: I64PairExpr,
-    lhs_val: Option<ValueId>,
-    rhs_val: Option<ValueId>,
 ) -> I64PairExpr {
-    let imul_opt = |x: Int32Expr, y: Int32Expr| -> Int32Expr {
-        match (x.const_val(), y.const_val()) {
-            (Some(0), _) | (_, Some(0)) => Int32Expr::zero(),
-            (Some(1), _) => y,
-            (_, Some(1)) => x,
-            (Some(xv), Some(yv)) => Int32Expr::lit(xv.wrapping_mul(yv)),
-            _ => Int32Expr::from_i32(jsast::imul(x.into_expr(), y.into_expr())),
-        }
-    };
-    let ushr16_opt = |x: Int32Expr| -> Int32Expr {
-        match x.const_val() {
-            Some(v) => Int32Expr::lit(((v as u32) >> 16) as i32),
-            None => Int32Expr::from_i32(jsast::binary(
-                JsBinOp::UShr,
-                x.into_expr(),
-                jsast::num(16.0),
-            )),
-        }
-    };
-    let mask16_opt = |x: Int32Expr| -> Int32Expr {
-        match x.const_val() {
-            Some(v) => Int32Expr::lit(v & 0xffff),
-            None => Int32Expr::from_i32(jsast::binary(
-                JsBinOp::BitAnd,
-                x.into_expr(),
-                jsast::num(65535.0),
-            )),
-        }
-    };
-
     let al = a.lo.materialize(cx, stmts);
-    let bl = b.lo.materialize(cx, stmts);
     let ah = if a.hi.is_zero() {
         discard_i32_effect(stmts, a.hi);
         Int32Expr::zero()
     } else {
         a.hi.materialize(cx, stmts)
     };
+    let bl = b.lo.materialize(cx, stmts);
     let bh = if b.hi.is_zero() {
         discard_i32_effect(stmts, b.hi);
         Int32Expr::zero()
@@ -405,75 +345,35 @@ fn inline_mul_pair(
         b.hi.materialize(cx, stmts)
     };
 
-    let (a0, a1) = split_mul_u16_halves(cx, stmts, &al, lhs_val);
-    let (b0, b1) = split_mul_u16_halves(cx, stmts, &bl, rhs_val);
+    let lo = imul_opt(al.clone(), bl.clone()).materialize(cx, stmts);
+    let prod_f64 = jsast::binary(
+        JsBinOp::Mul,
+        al.clone().into_u32_expr(),
+        bl.clone().into_u32_expr(),
+    );
+    let diff = jsast::binary(JsBinOp::Sub, prod_f64, lo.clone().into_u32_expr());
+    let scaled = jsast::binary(JsBinOp::Mul, diff, jsast::num(INV_2_32));
+    let hi_low = Int32Expr::wrap(jsast::binary(JsBinOp::Add, scaled, jsast::num(0.5)));
 
-    // `p00 = a0 * b0` (unsigned 0..=0xfffe_0001).
-    let p00 = imul_opt(a0.clone(), b0.clone()).materialize(cx, stmts);
-    // `v = (p00 >>> 16) + a1 * b0 | 0` (exact unsigned 32-bit, <= 0xfffe_ffff).
-    let p00_hi = ushr16_opt(p00.clone());
-    let p10 = imul_opt(a1.clone(), b0);
-    let v_expr = if p10.is_zero() {
-        p00_hi
-    } else if p00_hi.is_zero() {
-        p10
-    } else {
-        Int32Expr::wrap(jsast::binary(
-            JsBinOp::Add,
-            p00_hi.into_expr(),
-            p10.into_expr(),
-        ))
-    };
-    let v = v_expr.materialize(cx, stmts);
-    // `f = (v & 65535) + a0 * b1 | 0` (exact unsigned 32-bit, <= 0xffff_0000).
-    let v_lo = mask16_opt(v.clone());
-    let p01 = imul_opt(a0, b1.clone());
-    let f_expr = if p01.is_zero() {
-        v_lo
-    } else if v_lo.is_zero() {
-        p01
-    } else {
-        Int32Expr::wrap(jsast::binary(
-            JsBinOp::Add,
-            v_lo.into_expr(),
-            p01.into_expr(),
-        ))
-    };
-    let f = f_expr.materialize(cx, stmts);
-
-    let lo = fold_bit_or_i32(mask16_opt(p00), fold_shl(f.clone(), Int32Expr::lit(16)));
-
-    let mut hi_terms: Vec<Int32Expr> = Vec::with_capacity(5);
-    for term in [
-        imul_opt(ah, bl),
-        imul_opt(a1, b1),
-        imul_opt(al, bh),
-        ushr16_opt(v),
-        ushr16_opt(f),
-    ] {
-        if !term.is_zero() {
-            hi_terms.push(term);
-        }
+    let mut hi_terms: Vec<Int32Expr> = Vec::with_capacity(3);
+    hi_terms.push(hi_low);
+    let cross_a = imul_opt(ah, bl);
+    if !cross_a.is_zero() {
+        hi_terms.push(cross_a);
     }
-    let hi = match hi_terms.len() {
-        0 => Int32Expr::zero(),
-        1 => Int32Expr::wrap(hi_terms.pop().expect("len 1").into_expr()),
-        _ => {
-            let mut iter = hi_terms.into_iter().map(Int32Expr::into_expr);
-            let first = iter.next().expect("non-empty");
-            let sum = iter.fold(first, |acc, t| jsast::binary(JsBinOp::Add, acc, t));
-            Int32Expr::wrap(sum)
-        }
+    let cross_b = imul_opt(al, bh);
+    if !cross_b.is_zero() {
+        hi_terms.push(cross_b);
+    }
+    let hi = if hi_terms.len() == 1 {
+        hi_terms.pop().expect("len 1")
+    } else {
+        let mut iter = hi_terms.into_iter().map(Int32Expr::into_expr);
+        let first = iter.next().expect("non-empty");
+        let sum = iter.fold(first, |acc, t| jsast::binary(JsBinOp::Add, acc, t));
+        Int32Expr::wrap(sum)
     };
     I64PairExpr::new(lo, hi)
-}
-
-fn small_mul_const(pair: &I64PairExpr) -> Option<u32> {
-    if !pair.hi.is_zero() {
-        return None;
-    }
-    let c = pair.lo.const_val()? as u32;
-    (c <= 0xffff).then_some(c)
 }
 
 fn div_rem_pair_typed(

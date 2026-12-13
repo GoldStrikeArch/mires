@@ -35,6 +35,10 @@ use crate::link::partition::cache::{exe_fingerprint, PartitionCache};
 use crate::link::partition::{
     self, needs_origins, partition_id_for_with_cgu, CguPartitionMap, PartitionId,
 };
+use crate::lower::js::ptr::cast_partition_facts::{
+    self as ecast_partition_facts, PartitionErasedCastFacts, PARTITION_ERASED_CAST_FACTS_SCHEMA,
+};
+use crate::lower::js::ptr::ErasedCastFacts;
 use crate::opt::pass_config::PassConfig;
 use crate::opts::{EcmaTarget, Opts};
 use crate::plan::abi_flat::AbiPlan;
@@ -47,7 +51,7 @@ use crate::plan::pod_flat::PodFlatPlan;
 use super::stage2::{ThinLtoLowerer, ThinLtoStrProvProbeInput};
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v9\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v12\0";
 
 /// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
@@ -120,6 +124,10 @@ struct ImportThresholds {
     const_arg_max_bytes: u64,
     sole_caller_max_bytes: u64,
     general_max_bytes: u64,
+    cleanup_always_max_bytes: u64,
+    cleanup_in_loop_max_bytes: u64,
+    cleanup_sole_caller_max_bytes: u64,
+    cleanup_general_max_bytes: u64,
     max_imports_per_partition: usize,
 }
 
@@ -132,7 +140,11 @@ impl ImportThresholds {
         const_arg_max_bytes: 768,
         sole_caller_max_bytes: 4_096,
         general_max_bytes: 256,
-        max_imports_per_partition: 384,
+        cleanup_always_max_bytes: 2_048,
+        cleanup_in_loop_max_bytes: 2_048,
+        cleanup_sole_caller_max_bytes: 2_048,
+        cleanup_general_max_bytes: 256,
+        max_imports_per_partition: 1_024,
     };
 
     const COMPACT: Self = Self {
@@ -143,12 +155,22 @@ impl ImportThresholds {
         const_arg_max_bytes: 256,
         sole_caller_max_bytes: 2_048,
         general_max_bytes: 160,
+        cleanup_always_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
+        cleanup_in_loop_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
+        cleanup_sole_caller_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
+        cleanup_general_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         max_imports_per_partition: 256,
+    };
+
+    const SIZE: Self = Self {
+        max_imports_per_partition: 192,
+        ..Self::COMPACT
     };
 
     const fn for_profile(profile: Option<crate::opts::Profile>) -> Self {
         match profile {
             Some(crate::opts::Profile::ReleaseSpeed) => Self::SPEED,
+            Some(crate::opts::Profile::ReleaseSize) => Self::SIZE,
             _ => Self::COMPACT,
         }
     }
@@ -207,6 +229,8 @@ pub(crate) struct ThinLtoPlan {
     pub(crate) has_int_to_ptr: bool,
     pub(crate) enum_repr: EnumReprPlan,
     pub(crate) pod_flat: PodFlatPlan,
+    pub(crate) erased_cast_facts: Option<ErasedCastFacts>,
+    pub(crate) had_disqualified_erased_adt_candidate: bool,
     pub(crate) hook_install_reachable: bool,
     pub(crate) unused_custom_panic_hook_names: BTreeSet<JsName>,
     pub(crate) allocator_provider: AllocatorProvider,
@@ -436,6 +460,8 @@ fn solve_stage1_summary_only_with_str_prov_mode_and_cgu(
         globals,
         enum_repr: EnumReprPlan::default(),
         pod_flat: PodFlatPlan::default(),
+        erased_cast_facts: None,
+        had_disqualified_erased_adt_candidate: false,
         part_facts: None,
         part_heap_facts: None,
         heap_iso_override: None,
@@ -629,11 +655,13 @@ fn solve_stage1_full_with_mode(
         );
     }
 
-    // 1c. Cached & parallel `PartitionHeapFacts` + exact `ByteViewPlan` & `HeapPlan` (+ Tier-A
-    //     isolation on demand).
+    // 1c. Cached & parallel `PartitionHeapFacts` + `PartitionErasedCastFacts` -> exact
+    //     `ByteViewPlan`, `HeapPlan` (+ Tier-A isolation on demand), and `ErasedCastFacts`.
     let need_heap = opts.is_optimized() && !has_missing_table_item && !scan.any_missing_summary;
     let mut part_heap_facts: Option<Vec<PartitionHeapFacts>> = None;
     let mut heap_iso_override: Option<(bool, bool)> = None;
+    let mut erased_cast_facts: Option<ErasedCastFacts> = None;
+    let mut had_disqualified_erased_adt_candidate = false;
     if need_heap {
         let heap_probe = crate::profile::time("thin_lto.stage1_heap", || {
             probe_partition_heap_facts_s2(
@@ -656,7 +684,7 @@ fn solve_stage1_full_with_mode(
         let heap_keys = heap_probe.part_keys.clone();
         let heap_miss_count = heap_probe.miss_parts.len();
         let heap_hit_count = part_ids.len().saturating_sub(heap_miss_count);
-        let built_heap_facts = if !heap_probe.miss_parts.is_empty() {
+        let built_stage1c = if !heap_probe.miss_parts.is_empty() {
             drop(entries);
             drop(reach_index);
             let res = crate::profile::time("thin_lto.stage1_heap", || {
@@ -685,16 +713,20 @@ fn solve_stage1_full_with_mode(
             reach_index = new_reach_index;
             res
         } else {
-            Some(
-                heap_probe
-                    .hits
-                    .into_iter()
-                    .map(|slot| slot.expect("invariant: all heap partitions hit cache"))
-                    .collect::<Vec<PartitionHeapFacts>>(),
-            )
+            let all_heap = heap_probe
+                .hits
+                .into_iter()
+                .map(|slot| slot.expect("invariant: all heap partitions hit cache"))
+                .collect::<Vec<PartitionHeapFacts>>();
+            let all_ecast = heap_probe
+                .ecast_hits
+                .into_iter()
+                .map(|slot| slot.expect("invariant: all ecast partitions hit cache"))
+                .collect::<Vec<PartitionErasedCastFacts>>();
+            Some((all_heap, all_ecast))
         };
 
-        if let Some(all_heap_facts) = built_heap_facts {
+        if let Some((all_heap_facts, all_ecast_facts)) = built_stage1c {
             let empty_native_bodies = BTreeMap::new();
             let heap_fact_refs: Vec<&PartitionHeapFacts> = all_heap_facts.iter().collect();
             let mut heap_res = crate::profile::time("thin_lto.stage1_heap", || {
@@ -790,6 +822,50 @@ fn solve_stage1_full_with_mode(
                 );
             }
             part_heap_facts = Some(all_heap_facts);
+
+            let any_recorded_callees = all_ecast_facts
+                .iter()
+                .any(PartitionErasedCastFacts::has_recorded_callees);
+            let ecast_solved = if any_recorded_callees {
+                let item_id_to_name = build_stage1_item_id_map(&entries, &prebuilt_funcs);
+                drop(entries);
+                drop(reach_index);
+                let res = crate::profile::time("thin_lto.stage1_ecast", || {
+                    solve_stage1_erased_cast_facts_with_table(
+                        dcx,
+                        table,
+                        &all_ecast_facts,
+                        &item_id_to_name,
+                        &scan,
+                        &enum_repr,
+                        &mut specialized_items,
+                        &mut prebuilt_funcs,
+                        opts,
+                    )
+                });
+                let (new_entries, new_reach_index, _) = build_reachable_index(table, reachable);
+                assert_eq!(
+                    new_entries.len(),
+                    entries_len,
+                    "invariant: Stage 1c erased-cast callee decoding must not alter reachable table key set"
+                );
+                entries = new_entries;
+                reach_index = new_reach_index;
+                res
+            } else {
+                crate::profile::time("thin_lto.stage1_ecast", || {
+                    let refs: Vec<&PartitionErasedCastFacts> = all_ecast_facts.iter().collect();
+                    ecast_partition_facts::solve_erased_cast_facts_with_loader(
+                        &refs,
+                        opts.is_optimized(),
+                        |_, _| {},
+                    )
+                })
+            };
+            if let Some(solved) = ecast_solved {
+                erased_cast_facts = Some(solved.facts);
+                had_disqualified_erased_adt_candidate = solved.had_disqualified_adt_candidate;
+            }
         }
     }
 
@@ -838,6 +914,8 @@ fn solve_stage1_full_with_mode(
         globals,
         enum_repr,
         pod_flat,
+        erased_cast_facts,
+        had_disqualified_erased_adt_candidate,
         part_facts,
         part_heap_facts,
         heap_iso_override,
@@ -868,6 +946,8 @@ struct Stage1FinalizeInput<'a> {
     globals: GlobalDecisions,
     enum_repr: EnumReprPlan,
     pod_flat: PodFlatPlan,
+    erased_cast_facts: Option<ErasedCastFacts>,
+    had_disqualified_erased_adt_candidate: bool,
     part_facts: Option<Vec<PartitionReprFacts>>,
     part_heap_facts: Option<Vec<PartitionHeapFacts>>,
     heap_iso_override: Option<(bool, bool)>,
@@ -898,6 +978,8 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         globals,
         enum_repr,
         pod_flat,
+        erased_cast_facts,
+        had_disqualified_erased_adt_candidate,
         part_facts,
         part_heap_facts,
         heap_iso_override,
@@ -924,34 +1006,19 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
 
     let (spill_prefix, sentinel_err) = AbiPlan::allocate_global_spill_and_sentinel(table);
     let opts_digest = thin_lto_opts_hash(opts);
-    let cha_digest = compute_cha_digest(&globals.cha_unique_vtables, entries, reach_index, table);
-    let cha_repr_digest = part_facts
-        .as_deref()
-        .map(|facts| {
-            compute_cha_repr_digest(
-                &globals.cha_unique_vtables,
-                entries,
-                reach_index,
-                item_part,
-                facts,
-                &enum_repr,
-                &pod_flat,
-            )
-        })
-        .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_repr.empty\0"));
-    let cha_heap_digest = part_heap_facts
-        .as_deref()
-        .map(|facts| {
-            compute_cha_heap_digest(
-                &globals.cha_unique_vtables,
-                entries,
-                reach_index,
-                item_part,
-                facts,
-                &globals,
-            )
-        })
-        .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_heap.empty\0"));
+    let (cha_digest, cha_repr_digest, cha_heap_digest, cha_erased_cast_digest) =
+        compute_all_cha_digests(
+            table,
+            entries,
+            reach_index,
+            item_part,
+            &globals,
+            &enum_repr,
+            &pod_flat,
+            erased_cast_facts.as_ref(),
+            part_facts.as_deref(),
+            part_heap_facts.as_deref(),
+        );
     let load_origins = needs_origins(opts);
     let slice_ctx = SliceBuildCtx {
         table,
@@ -972,11 +1039,13 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         globals: &globals,
         enum_repr: &enum_repr,
         pod_flat: &pod_flat,
+        erased_cast_facts: erased_cast_facts.as_ref(),
         part_facts: part_facts.as_deref(),
         part_heap_facts: part_heap_facts.as_deref(),
         cha_digest,
         cha_repr_digest,
         cha_heap_digest,
+        cha_erased_cast_digest,
         program_b1_key,
         all_custom_panic_hook_names: &all_custom_panic_hook_names,
         hook_install_reachable: scan.hook_install_reachable,
@@ -1102,6 +1171,8 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         has_int_to_ptr: globals.has_int_to_ptr,
         enum_repr,
         pod_flat,
+        erased_cast_facts,
+        had_disqualified_erased_adt_candidate,
         hook_install_reachable: scan.hook_install_reachable,
         unused_custom_panic_hook_names,
         allocator_provider,
@@ -2163,6 +2234,180 @@ fn compute_cha_heap_digest(
     hasher.finish()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundles the four CHA digests computed from Stage 1 partition facts"
+)]
+fn compute_all_cha_digests(
+    table: &BTreeMap<JsName, LinkItem>,
+    entries: &[(&JsName, &LinkItem)],
+    reach_index: &FastStrMap<'_, u32>,
+    item_part: &[u32],
+    globals: &GlobalDecisions,
+    enum_repr: &EnumReprPlan,
+    pod_flat: &PodFlatPlan,
+    erased_cast_facts: Option<&ErasedCastFacts>,
+    part_facts: Option<&[PartitionReprFacts]>,
+    part_heap_facts: Option<&[PartitionHeapFacts]>,
+) -> (Hash128, Hash128, Hash128, Hash128) {
+    let cha_digest = compute_cha_digest(&globals.cha_unique_vtables, entries, reach_index, table);
+    let cha_repr_digest = part_facts
+        .map(|facts| {
+            compute_cha_repr_digest(
+                &globals.cha_unique_vtables,
+                entries,
+                reach_index,
+                item_part,
+                facts,
+                enum_repr,
+                pod_flat,
+            )
+        })
+        .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_repr.empty\0"));
+    let cha_heap_digest = part_heap_facts
+        .map(|facts| {
+            compute_cha_heap_digest(
+                &globals.cha_unique_vtables,
+                entries,
+                reach_index,
+                item_part,
+                facts,
+                globals,
+            )
+        })
+        .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_heap.empty\0"));
+    let cha_erased_cast_digest = part_facts
+        .map(|facts| {
+            compute_cha_erased_cast_digest(
+                &globals.cha_unique_vtables,
+                entries,
+                reach_index,
+                item_part,
+                facts,
+                erased_cast_facts,
+            )
+        })
+        .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_ecast.empty\0"));
+    (
+        cha_digest,
+        cha_repr_digest,
+        cha_heap_digest,
+        cha_erased_cast_digest,
+    )
+}
+
+fn compute_cha_erased_cast_digest(
+    cha_unique_vtables: &BTreeMap<DefinitionId, JsName>,
+    entries: &[(&JsName, &LinkItem)],
+    reach_index: &FastStrMap<'_, u32>,
+    item_part: &[u32],
+    part_facts: &[PartitionReprFacts],
+    erased_cast_facts: Option<&ErasedCastFacts>,
+) -> Hash128 {
+    let mut cha_parts: BTreeSet<u32> = BTreeSet::new();
+    for vtable_name in cha_unique_vtables.values() {
+        let Some(&vt_idx) = reach_index.get(vtable_name.as_str()) else {
+            continue;
+        };
+        cha_parts.insert(item_part[vt_idx as usize]);
+        if let Some(vfact) =
+            valid_thin(entries[vt_idx as usize].1).and_then(|thin| thin.vtable_fact.as_ref())
+        {
+            for method in vfact.methods.iter().flatten() {
+                if let Some(&m_idx) = reach_index.get(method.as_str()) {
+                    cha_parts.insert(item_part[m_idx as usize]);
+                }
+            }
+        }
+    }
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.thin_lto.cha_ecast.v1\0");
+    hasher.write(&(cha_parts.len() as u64).to_le_bytes());
+    for part_idx in cha_parts {
+        ecast_partition_facts::hash_partition_erased_cast_slice(
+            &mut hasher,
+            &part_facts[part_idx as usize],
+            erased_cast_facts,
+        );
+    }
+    hasher.finish()
+}
+
+fn hash_full_erased_cast_facts(hasher: &mut Hasher128, facts: Option<&ErasedCastFacts>) {
+    let Some(facts) = facts else {
+        hasher.write(&[0]);
+        return;
+    };
+    hasher.write(&[1]);
+    hasher.write(&(facts.erased_cast_targets.len() as u64).to_le_bytes());
+    for ty in &facts.erased_cast_targets {
+        hasher.write(&ty.0.to_le_bytes());
+    }
+    hasher.write(&(facts.non_arith_zst_erasers.len() as u64).to_le_bytes());
+    for ty in &facts.non_arith_zst_erasers {
+        hasher.write(&ty.0.to_le_bytes());
+    }
+    hasher.write(&(facts.safe_erased_adt_fields.len() as u64).to_le_bytes());
+    for &(adt_ty, variant, ptr_fidx) in &facts.safe_erased_adt_fields {
+        hasher.write(&adt_ty.0.to_le_bytes());
+        hasher.write(&variant.to_le_bytes());
+        hasher.write(&ptr_fidx.to_le_bytes());
+    }
+    hasher.write(&(facts.safe_erased_adt_callees.len() as u64).to_le_bytes());
+    for &((adt_ty, variant, ptr_fidx), item) in &facts.safe_erased_adt_callees {
+        hasher.write(&adt_ty.0.to_le_bytes());
+        hasher.write(&variant.to_le_bytes());
+        hasher.write(&ptr_fidx.to_le_bytes());
+        hasher.write(&item.definition.crate_id.to_le_bytes());
+        hasher.write(&item.definition.local_hash.to_le_bytes());
+        hasher.write(&item.instantiation.to_le_bytes());
+    }
+    hasher.write(&(facts.adt_key_fn_fidx.len() as u64).to_le_bytes());
+    for (&(adt_ty, variant, ptr_fidx), &fn_fidx) in &facts.adt_key_fn_fidx {
+        hasher.write(&adt_ty.0.to_le_bytes());
+        hasher.write(&variant.to_le_bytes());
+        hasher.write(&ptr_fidx.to_le_bytes());
+        hasher.write(&fn_fidx.to_le_bytes());
+    }
+}
+
+fn hash_slice_erased_cast_facts(
+    hasher: &mut Hasher128,
+    ctx: &SliceBuildCtx<'_>,
+    part_idx: u32,
+    imp_parts: &[u32],
+    has_relevant_cha: bool,
+) {
+    match ctx.part_facts {
+        Some(all_facts) => {
+            hasher.write(&[1]);
+            ecast_partition_facts::hash_partition_erased_cast_slice(
+                hasher,
+                &all_facts[part_idx as usize],
+                ctx.erased_cast_facts,
+            );
+            hasher.write(&(imp_parts.len() as u64).to_le_bytes());
+            for &imp_part in imp_parts {
+                ecast_partition_facts::hash_partition_erased_cast_slice(
+                    hasher,
+                    &all_facts[imp_part as usize],
+                    ctx.erased_cast_facts,
+                );
+            }
+            if has_relevant_cha {
+                hasher.write(&[1]);
+                hasher.write(&ctx.cha_erased_cast_digest.to_bytes());
+            } else {
+                hasher.write(&[0]);
+            }
+        }
+        None => {
+            hasher.write(&[0]);
+            hash_full_erased_cast_facts(hasher, ctx.erased_cast_facts);
+        }
+    }
+}
+
 // -------------------------------------------------------------------------------------------
 // Per-partition slice, cross-partition inline import selection, and narrow cache keying
 // -------------------------------------------------------------------------------------------
@@ -2186,11 +2431,13 @@ struct SliceBuildCtx<'a> {
     globals: &'a GlobalDecisions,
     enum_repr: &'a EnumReprPlan,
     pod_flat: &'a PodFlatPlan,
+    erased_cast_facts: Option<&'a ErasedCastFacts>,
     part_facts: Option<&'a [PartitionReprFacts]>,
     part_heap_facts: Option<&'a [PartitionHeapFacts]>,
     cha_digest: Hash128,
     cha_repr_digest: Hash128,
     cha_heap_digest: Hash128,
+    cha_erased_cast_digest: Hash128,
     program_b1_key: Option<Hash128>,
     all_custom_panic_hook_names: &'a BTreeSet<JsName>,
     hook_install_reachable: bool,
@@ -2596,20 +2843,25 @@ fn consider_import_edge(
     if flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE) || flags.contains(ThinFlags::IS_DIVERGING) {
         return;
     }
-    if flags.contains(ThinFlags::HAS_CLEANUP) && est_bytes > IMPORT_CLEANUP_SMALL_MAX_BYTES {
-        return;
-    }
 
     let inline_always = callee_thin.inline_hint.is_always();
     let inline_hint = callee_thin.inline_hint.is_hint();
     let is_sole_caller = query.sole_root != NO_SOLE_CALLER;
-    let qualifies = (inline_always && est_bytes <= thresholds.always_max_bytes)
-        || (inline_hint && est_bytes <= thresholds.inline_hint_max_bytes)
-        || (flags.contains(ThinFlags::IS_PURE_LEAF) && est_bytes <= thresholds.pure_leaf_max_bytes)
-        || (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
-        || (query.has_const_arg && est_bytes <= thresholds.const_arg_max_bytes)
-        || (is_sole_caller && est_bytes <= thresholds.sole_caller_max_bytes)
-        || est_bytes <= thresholds.general_max_bytes;
+    let qualifies = if flags.contains(ThinFlags::HAS_CLEANUP) {
+        (inline_always && est_bytes <= thresholds.cleanup_always_max_bytes)
+            || (query.in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
+            || (is_sole_caller && est_bytes <= thresholds.cleanup_sole_caller_max_bytes)
+            || est_bytes <= thresholds.cleanup_general_max_bytes
+    } else {
+        (inline_always && est_bytes <= thresholds.always_max_bytes)
+            || (inline_hint && est_bytes <= thresholds.inline_hint_max_bytes)
+            || (flags.contains(ThinFlags::IS_PURE_LEAF)
+                && est_bytes <= thresholds.pure_leaf_max_bytes)
+            || (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
+            || (query.has_const_arg && est_bytes <= thresholds.const_arg_max_bytes)
+            || (is_sole_caller && est_bytes <= thresholds.sole_caller_max_bytes)
+            || est_bytes <= thresholds.general_max_bytes
+    };
 
     if !qualifies {
         return;
@@ -2864,6 +3116,16 @@ fn compute_slice_full_key(ctx: &SliceBuildCtx<'_>, parts: &SliceKeyParts<'_>) ->
         }
         None => hasher.write(&[0]),
     }
+
+    // 7c. Narrow per-partition `ErasedCastFacts` slice (own partition, imported callee
+    //     partitions, and relevant CHA partitions) via `PartitionReprFacts::referenced_types`.
+    hash_slice_erased_cast_facts(
+        &mut hasher,
+        ctx,
+        parts.part_idx,
+        &imp_parts,
+        parts.has_relevant_cha,
+    );
 
     // 8. Whole-program B1 program key (only active for small/medium programs with native_types /
     //    FatStrRegion / SoaPlan candidates; never set on > MAX_FULL_STRPROV_ITEMS builds).
@@ -4378,6 +4640,9 @@ fn finish_stage1_strprov_on_miss(
 struct HeapMissPartition {
     part_idx: usize,
     heap_key: Hash128,
+    ecast_key: Hash128,
+    need_heap: bool,
+    need_ecast: bool,
     cacheable: bool,
     mentions_type_id: bool,
     mentions_panic_hook: bool,
@@ -4386,9 +4651,18 @@ struct HeapMissPartition {
 
 struct PartitionHeapProbe {
     hits: Vec<Option<PartitionHeapFacts>>,
+    ecast_hits: Vec<Option<PartitionErasedCastFacts>>,
     part_keys: Vec<Hash128>,
     miss_parts: Vec<HeapMissPartition>,
     miss_decode_names: Vec<JsName>,
+}
+
+fn compute_ecast_facts_key(heap_key: Hash128) -> Hash128 {
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.thin_lto.ecast_facts.v1\0");
+    hasher.write(&PARTITION_ERASED_CAST_FACTS_SCHEMA.to_le_bytes());
+    hasher.write(&heap_key.to_bytes());
+    hasher.finish()
 }
 
 fn heap_facts_opts_digest(opts: &Opts, std_crate_ids: &BTreeSet<u64>) -> Hash128 {
@@ -4639,41 +4913,50 @@ fn probe_partition_heap_facts_s2(
 ) -> PartitionHeapProbe {
     let heap_opts_digest = heap_facts_opts_digest(opts, std_crate_ids);
     let part_indices: Vec<usize> = (0..part_ids.len()).collect();
-    let probe_one =
-        |p_idx: usize| -> (Hash128, bool, bool, bool, bool, Option<PartitionHeapFacts>) {
-            let (heap_key, has_any_body, cacheable, mentions_type_id, mentions_panic_hook) =
-                compute_heap_facts_key(
-                    table,
-                    entries,
-                    reach_index,
-                    item_part,
-                    p_idx as u32,
-                    &part_ids[p_idx],
-                    &part_items[p_idx],
-                    opts,
-                    heap_opts_digest,
-                    scan,
-                    all_custom_panic_hook_names,
-                    part_repr_facts.map(|all| &all[p_idx]),
-                    enum_repr,
-                    pod_flat,
-                );
-            let cached = if cacheable {
-                cache
-                    .and_then(|c| c.read_heap_facts(heap_key))
-                    .and_then(|bytes| PartitionHeapFacts::from_wire_bytes(&bytes))
-            } else {
-                None
-            };
-            (
-                heap_key,
-                has_any_body,
-                cacheable,
-                mentions_type_id,
-                mentions_panic_hook,
-                cached,
-            )
+    let probe_one = |p_idx: usize| {
+        let (heap_key, has_any_body, cacheable, mentions_type_id, mentions_panic_hook) =
+            compute_heap_facts_key(
+                table,
+                entries,
+                reach_index,
+                item_part,
+                p_idx as u32,
+                &part_ids[p_idx],
+                &part_items[p_idx],
+                opts,
+                heap_opts_digest,
+                scan,
+                all_custom_panic_hook_names,
+                part_repr_facts.map(|all| &all[p_idx]),
+                enum_repr,
+                pod_flat,
+            );
+        let ecast_key = compute_ecast_facts_key(heap_key);
+        let cached_heap = if cacheable {
+            cache
+                .and_then(|c| c.read_heap_facts(heap_key))
+                .and_then(|bytes| PartitionHeapFacts::from_wire_bytes(&bytes))
+        } else {
+            None
         };
+        let cached_ecast = if cacheable {
+            cache
+                .and_then(|c| c.read_erased_cast_facts(ecast_key))
+                .and_then(|bytes| PartitionErasedCastFacts::from_wire_bytes(&bytes))
+        } else {
+            None
+        };
+        (
+            heap_key,
+            ecast_key,
+            has_any_body,
+            cacheable,
+            mentions_type_id,
+            mentions_panic_hook,
+            cached_heap,
+            cached_ecast,
+        )
+    };
 
     let probed = if part_indices.len() > 4 && crate::par::num_threads() > 1 {
         crate::par::map(&part_indices, |&p_idx| probe_one(p_idx))
@@ -4682,46 +4965,60 @@ fn probe_partition_heap_facts_s2(
     };
 
     let mut hits: Vec<Option<PartitionHeapFacts>> = Vec::with_capacity(part_ids.len());
+    let mut ecast_hits: Vec<Option<PartitionErasedCastFacts>> = Vec::with_capacity(part_ids.len());
     let mut part_keys: Vec<Hash128> = Vec::with_capacity(part_ids.len());
     let mut miss_parts: Vec<HeapMissPartition> = Vec::new();
     let mut miss_decode_names: Vec<JsName> = Vec::new();
 
     for (
         p_idx,
-        (heap_key, has_any_body, cacheable, mentions_type_id, mentions_panic_hook, cached),
+        (
+            heap_key,
+            ecast_key,
+            has_any_body,
+            cacheable,
+            mentions_type_id,
+            mentions_panic_hook,
+            cached_heap,
+            cached_ecast,
+        ),
     ) in probed.into_iter().enumerate()
     {
         part_keys.push(heap_key);
-        match cached {
-            Some(facts) => hits.push(Some(facts)),
-            None => {
-                hits.push(None);
-                let item_names: Vec<JsName> = part_items[p_idx]
-                    .iter()
-                    .map(|&idx| entries[idx as usize].0.clone())
-                    .collect();
-                if has_any_body {
-                    for &idx in &part_items[p_idx] {
-                        let (name, item) = entries[idx as usize];
-                        if item.jir.has_body() && item.jir.body().is_none() {
-                            miss_decode_names.push(name.clone());
-                        }
+        let need_heap = cached_heap.is_none();
+        let need_ecast = cached_ecast.is_none();
+        hits.push(cached_heap);
+        ecast_hits.push(cached_ecast);
+        if need_heap || need_ecast {
+            let item_names: Vec<JsName> = part_items[p_idx]
+                .iter()
+                .map(|&idx| entries[idx as usize].0.clone())
+                .collect();
+            if has_any_body {
+                for &idx in &part_items[p_idx] {
+                    let (name, item) = entries[idx as usize];
+                    if item.jir.has_body() && item.jir.body().is_none() {
+                        miss_decode_names.push(name.clone());
                     }
                 }
-                miss_parts.push(HeapMissPartition {
-                    part_idx: p_idx,
-                    heap_key,
-                    cacheable,
-                    mentions_type_id,
-                    mentions_panic_hook,
-                    item_names,
-                });
             }
+            miss_parts.push(HeapMissPartition {
+                part_idx: p_idx,
+                heap_key,
+                ecast_key,
+                need_heap,
+                need_ecast,
+                cacheable,
+                mentions_type_id,
+                mentions_panic_hook,
+                item_names,
+            });
         }
     }
 
     PartitionHeapProbe {
         hits,
+        ecast_hits,
         part_keys,
         miss_parts,
         miss_decode_names,
@@ -4730,7 +5027,7 @@ fn probe_partition_heap_facts_s2(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "decodes/specializes/builds only heap-miss partitions once, scans PartitionHeapFacts in parallel, and persists clean entries"
+    reason = "decodes/specializes/builds only Stage 1c miss partitions once, scans heap and erased-cast facts in parallel, and persists clean entries"
 )]
 fn finish_heap_facts_with_misses(
     dcx: &Sink,
@@ -4745,7 +5042,7 @@ fn finish_heap_facts_with_misses(
     prebuilt_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     opts: &Opts,
     cache: Option<&PartitionCache>,
-) -> Option<Vec<PartitionHeapFacts>> {
+) -> Option<(Vec<PartitionHeapFacts>, Vec<PartitionErasedCastFacts>)> {
     let any_miss_tid = scan.any_type_id && probe.miss_parts.iter().any(|m| m.mentions_type_id);
     let any_miss_panic_hook = !scan.hook_install_reachable
         && !all_custom_panic_hook_names.is_empty()
@@ -4819,120 +5116,276 @@ fn finish_heap_facts_with_misses(
         build_stage1_funcs_into(table, &all_needed_names, opts, prebuilt_funcs);
     });
 
-    let scanned: Vec<(usize, PartitionHeapFacts)> =
-        crate::profile::time("thin_lto.stage1_heap.scan", || {
-            if any_miss_tid {
-                let fold_scope: BTreeSet<JsName> = probe
-                    .miss_parts
-                    .iter()
-                    .filter(|m| m.mentions_type_id)
-                    .flat_map(|m| m.item_names.iter().cloned())
-                    .chain(tid_helpers.iter().cloned())
-                    .collect();
-                crate::opt::type_id_fold::fold_const_type_id_branches(
-                    table,
-                    &fold_scope,
-                    prebuilt_funcs,
-                );
-            }
+    let scanned = crate::profile::time("thin_lto.stage1_heap.scan", || {
+        if any_miss_tid {
+            let fold_scope: BTreeSet<JsName> = probe
+                .miss_parts
+                .iter()
+                .filter(|m| m.mentions_type_id)
+                .flat_map(|m| m.item_names.iter().cloned())
+                .chain(tid_helpers.iter().cloned())
+                .collect();
+            crate::opt::type_id_fold::fold_const_type_id_branches(
+                table,
+                &fold_scope,
+                prebuilt_funcs,
+            );
+        }
 
-            let mut saved_hook_refs: Vec<(JsName, BTreeSet<JsName>)> = Vec::new();
-            if any_miss_panic_hook {
-                let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
-                    table,
-                    all_custom_panic_hook_names,
-                    prebuilt_funcs,
-                );
-                for hook in folded_hooks {
-                    if let Some(item) = table.get_mut(&hook) {
-                        if !item.refs.is_empty() {
-                            let prev = std::mem::take(&mut item.refs);
-                            saved_hook_refs.push((hook, prev));
-                        }
+        let mut saved_hook_refs: Vec<(JsName, BTreeSet<JsName>)> = Vec::new();
+        if any_miss_panic_hook {
+            let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
+                table,
+                all_custom_panic_hook_names,
+                prebuilt_funcs,
+            );
+            for hook in folded_hooks {
+                if let Some(item) = table.get_mut(&hook) {
+                    if !item.refs.is_empty() {
+                        let prev = std::mem::take(&mut item.refs);
+                        saved_hook_refs.push((hook, prev));
                     }
                 }
             }
-
-            let mut miss_order: Vec<usize> = (0..probe.miss_parts.len()).collect();
-            let scanned: Vec<(usize, PartitionHeapFacts)> =
-                if miss_order.len() > 2 && crate::par::num_threads() > 1 {
-                    miss_order.sort_unstable_by_key(|&i| {
-                        (std::cmp::Reverse(probe.miss_parts[i].item_names.len()), i)
-                    });
-                    crate::par::map(&miss_order, |&m_idx| {
-                        let miss = &probe.miss_parts[m_idx];
-                        let facts = heap_partition_facts::scan_partition_heap_facts(
-                            table,
-                            prebuilt_funcs,
-                            &miss.item_names,
-                            std_crate_ids,
-                            Some(pod_flat),
-                        );
-                        (m_idx, facts)
-                    })
-                } else {
-                    miss_order
-                        .into_iter()
-                        .map(|m_idx| {
-                            let miss = &probe.miss_parts[m_idx];
-                            let facts = heap_partition_facts::scan_partition_heap_facts(
-                                table,
-                                prebuilt_funcs,
-                                &miss.item_names,
-                                std_crate_ids,
-                                Some(pod_flat),
-                            );
-                            (m_idx, facts)
-                        })
-                        .collect()
-                };
-
-            // Restore `has_custom_hook` `item.refs` so `table` S2 hashes remain invariant between
-            // cold & warm.
-            for (hook, prev) in saved_hook_refs {
-                if let Some(item) = table.get_mut(&hook) {
-                    item.refs = prev;
-                }
-            }
-            scanned
-        });
-
-    let mut to_persist: Vec<(Hash128, usize)> = Vec::new();
-    for (m_idx, facts) in scanned {
-        let miss = &probe.miss_parts[m_idx];
-        if miss.cacheable && cache.is_some() {
-            to_persist.push((miss.heap_key, miss.part_idx));
         }
-        probe.hits[miss.part_idx] = Some(facts);
+
+        let scan_one = |m_idx: usize| {
+            let miss = &probe.miss_parts[m_idx];
+            let heap_facts = miss.need_heap.then(|| {
+                heap_partition_facts::scan_partition_heap_facts(
+                    table,
+                    prebuilt_funcs,
+                    &miss.item_names,
+                    std_crate_ids,
+                    Some(pod_flat),
+                )
+            });
+            let ecast_facts = miss.need_ecast.then(|| {
+                ecast_partition_facts::scan_partition_erased_cast_facts(
+                    table,
+                    prebuilt_funcs,
+                    &miss.item_names,
+                )
+            });
+            (m_idx, heap_facts, ecast_facts)
+        };
+        let mut miss_order: Vec<usize> = (0..probe.miss_parts.len()).collect();
+        let scanned = if miss_order.len() > 2 && crate::par::num_threads() > 1 {
+            miss_order.sort_unstable_by_key(|&i| {
+                (std::cmp::Reverse(probe.miss_parts[i].item_names.len()), i)
+            });
+            crate::par::map(&miss_order, |&m_idx| scan_one(m_idx))
+        } else {
+            miss_order.into_iter().map(scan_one).collect()
+        };
+
+        // Restore `has_custom_hook` `item.refs` so `table` S2 hashes remain invariant between
+        // cold & warm.
+        for (hook, prev) in saved_hook_refs {
+            if let Some(item) = table.get_mut(&hook) {
+                item.refs = prev;
+            }
+        }
+        scanned
+    });
+
+    let mut to_persist_heap: Vec<(Hash128, usize)> = Vec::new();
+    let mut to_persist_ecast: Vec<(Hash128, usize)> = Vec::new();
+    for (m_idx, heap_opt, ecast_opt) in scanned {
+        let miss = &probe.miss_parts[m_idx];
+        if let Some(facts) = heap_opt {
+            if miss.cacheable && cache.is_some() {
+                to_persist_heap.push((miss.heap_key, miss.part_idx));
+            }
+            probe.hits[miss.part_idx] = Some(facts);
+        }
+        if let Some(facts) = ecast_opt {
+            if miss.cacheable && cache.is_some() {
+                to_persist_ecast.push((miss.ecast_key, miss.part_idx));
+            }
+            probe.ecast_hits[miss.part_idx] = Some(facts);
+        }
     }
 
-    let all_facts: Vec<PartitionHeapFacts> = probe
+    let all_heap_facts: Vec<PartitionHeapFacts> = probe
         .hits
         .into_iter()
         .map(|slot| slot.expect("invariant: every partition has PartitionHeapFacts"))
         .collect();
+    let all_ecast_facts: Vec<PartitionErasedCastFacts> = probe
+        .ecast_hits
+        .into_iter()
+        .map(|slot| slot.expect("invariant: every partition has PartitionErasedCastFacts"))
+        .collect();
 
     if let Some(cache) = cache {
-        if !to_persist.is_empty() {
-            crate::profile::time("thin_lto.stage1_heap.write", || {
-                if to_persist.len() > 2 && crate::par::num_threads() > 1 {
-                    let _written = crate::par::map(&to_persist, |&(heap_key, part_idx)| {
-                        let bytes = all_facts[part_idx].to_wire_bytes();
-                        cache.write_heap_facts(heap_key, &bytes).is_ok()
-                    });
-                } else {
-                    for &(heap_key, part_idx) in &to_persist {
-                        let bytes = all_facts[part_idx].to_wire_bytes();
-                        if cache.write_heap_facts(heap_key, &bytes).is_err() {
-                            // Non-fatal cache write error; next link recomputes cleanly.
-                        }
-                    }
-                }
-            });
-        }
+        persist_stage1c_facts(
+            cache,
+            &all_heap_facts,
+            &all_ecast_facts,
+            &to_persist_heap,
+            &to_persist_ecast,
+        );
     }
 
-    Some(all_facts)
+    Some((all_heap_facts, all_ecast_facts))
+}
+
+fn persist_stage1c_facts(
+    cache: &PartitionCache,
+    all_heap_facts: &[PartitionHeapFacts],
+    all_ecast_facts: &[PartitionErasedCastFacts],
+    to_persist_heap: &[(Hash128, usize)],
+    to_persist_ecast: &[(Hash128, usize)],
+) {
+    if !to_persist_heap.is_empty() {
+        crate::profile::time("thin_lto.stage1_heap.write", || {
+            if to_persist_heap.len() > 2 && crate::par::num_threads() > 1 {
+                let _written = crate::par::map(to_persist_heap, |&(heap_key, part_idx)| {
+                    let bytes = all_heap_facts[part_idx].to_wire_bytes();
+                    cache.write_heap_facts(heap_key, &bytes).is_ok()
+                });
+            } else {
+                for &(heap_key, part_idx) in to_persist_heap {
+                    let bytes = all_heap_facts[part_idx].to_wire_bytes();
+                    if cache.write_heap_facts(heap_key, &bytes).is_err() {
+                        // Non-fatal cache write error; next link recomputes cleanly.
+                    }
+                }
+            }
+        });
+    }
+    if !to_persist_ecast.is_empty() {
+        crate::profile::time("thin_lto.stage1_ecast.write", || {
+            if to_persist_ecast.len() > 2 && crate::par::num_threads() > 1 {
+                let _written = crate::par::map(to_persist_ecast, |&(ecast_key, part_idx)| {
+                    let bytes = all_ecast_facts[part_idx].to_wire_bytes();
+                    cache.write_erased_cast_facts(ecast_key, &bytes).is_ok()
+                });
+            } else {
+                for &(ecast_key, part_idx) in to_persist_ecast {
+                    let bytes = all_ecast_facts[part_idx].to_wire_bytes();
+                    if cache.write_erased_cast_facts(ecast_key, &bytes).is_err() {
+                        // Non-fatal cache write error; next link recomputes cleanly.
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn build_stage1_item_id_map(
+    entries: &[(&JsName, &LinkItem)],
+    prebuilt_funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+) -> BTreeMap<ItemId, Option<JsName>> {
+    let mut map: BTreeMap<ItemId, Option<JsName>> = BTreeMap::new();
+    for &(name, item) in entries {
+        if item.kind != ItemKind::Fn {
+            continue;
+        }
+        if let Some(id) = item.jir.summary().and_then(|s| s.key.item) {
+            map.entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some(name.clone()));
+        }
+    }
+    for (name, res) in prebuilt_funcs {
+        if let Ok(vf) = res {
+            map.entry(vf.item)
+                .and_modify(|slot| {
+                    if slot.as_ref() != Some(name) {
+                        *slot = None;
+                    }
+                })
+                .or_insert_with(|| Some(name.clone()));
+        }
+    }
+    map
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "solves Stage 1c ErasedCastFacts while lazily decoding only referenced Stage 3 callees on warm hits"
+)]
+fn solve_stage1_erased_cast_facts_with_table(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    all_ecast_facts: &[PartitionErasedCastFacts],
+    item_id_to_name: &BTreeMap<ItemId, Option<JsName>>,
+    scan: &SummaryScan,
+    enum_repr: &EnumReprPlan,
+    specialized_items: &mut BTreeSet<JsName>,
+    prebuilt_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    opts: &Opts,
+) -> Option<ecast_partition_facts::ErasedCastSolveResult> {
+    let refs: Vec<&PartitionErasedCastFacts> = all_ecast_facts.iter().collect();
+    ecast_partition_facts::solve_erased_cast_facts_with_loader(
+        &refs,
+        opts.is_optimized(),
+        |id, visit| {
+            let Some(Some(name)) = item_id_to_name.get(&id) else {
+                return;
+            };
+            if !prebuilt_funcs.contains_key(name) {
+                let needs_decode = table
+                    .get(name)
+                    .is_some_and(|it| it.jir.has_body() && it.jir.body().is_none());
+                if needs_decode {
+                    partition::decode_name_set(dcx, table, std::slice::from_ref(name), opts);
+                }
+                let ready = table
+                    .get(name)
+                    .is_some_and(|it| it.jir.body().is_some() && it.jir.interns().is_some());
+                if !ready {
+                    return;
+                }
+                specialize_enum_subset_once(
+                    table,
+                    enum_repr,
+                    std::slice::from_ref(name),
+                    specialized_items,
+                );
+                build_stage1_funcs_into(table, std::slice::from_ref(name), opts, prebuilt_funcs);
+                if scan.any_type_id
+                    && table.get(name).is_some_and(|it| {
+                        valid_thin(it).is_some_and(|t| t.flags.contains(ThinFlags::HAS_TYPE_ID))
+                    })
+                {
+                    let zero_arg =
+                        partition::collect_zero_arg_callees(table, std::slice::from_ref(name));
+                    let to_decode: Vec<JsName> = zero_arg
+                        .iter()
+                        .filter(|c| {
+                            table
+                                .get(*c)
+                                .is_some_and(|it| it.jir.has_body() && it.jir.body().is_none())
+                        })
+                        .cloned()
+                        .collect();
+                    if !to_decode.is_empty() {
+                        partition::decode_name_set(dcx, table, &to_decode, opts);
+                    }
+                    if !zero_arg.is_empty() {
+                        specialize_enum_subset_once(table, enum_repr, &zero_arg, specialized_items);
+                        build_stage1_funcs_into(table, &zero_arg, opts, prebuilt_funcs);
+                    }
+                    let mut scope: BTreeSet<JsName> = zero_arg.into_iter().collect();
+                    scope.insert(name.clone());
+                    crate::opt::type_id_fold::fold_const_type_id_branches(
+                        table,
+                        &scope,
+                        prebuilt_funcs,
+                    );
+                }
+            }
+            if let (Some(Ok(vf)), Some(interns)) = (
+                prebuilt_funcs.get(name),
+                table.get(name).and_then(|it| it.jir.interns()),
+            ) {
+                visit(vf.as_func(), interns);
+            }
+        },
+    )
 }
 
 fn compute_heap_iso_key(
@@ -5769,7 +6222,7 @@ mod tests {
         add_edge(&mut caller_thin, &mut caller_refs, "small_ok", false, 0);
         add_edge(&mut caller_thin, &mut caller_refs, "medium_skip", false, 0);
         add_edge(&mut caller_thin, &mut caller_refs, "medium_big", false, 0);
-        // 7. Skips: Never, Host, Cleanup (>128), Diverging, Self-recursive, Same-partition.
+        // 7. Skips: Never, Host, Cleanup (>128 compact), Diverging, Self-recursive, Same-partition.
         add_edge(&mut caller_thin, &mut caller_refs, "never_tiny", true, 1);
         add_edge(&mut caller_thin, &mut caller_refs, "host_tiny", true, 1);
         add_edge(&mut caller_thin, &mut caller_refs, "cleanup_big", true, 1);
@@ -5965,8 +6418,9 @@ mod tests {
             .sole_callers
             .contains_key(&JsName::new("self_rec_tiny".to_owned())));
 
-        // ReleaseSpeed lifts import budgets so the `*_big` and `medium_skip` callees qualify,
-        // while never/host/cleanup/diverging/self-recursive/same-partition callees stay excluded.
+        // ReleaseSpeed lifts import budgets so the `*_big`, `medium_skip`, and in-loop/sole-caller
+        // `cleanup_big` callees qualify, while never/host/cold-cleanup/diverging/self-recursive/
+        // same-partition callees stay excluded.
         let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
         let size_opts = Opts::for_profile(Profile::ReleaseSize);
         assert_ne!(
@@ -5996,6 +6450,7 @@ mod tests {
             "sole_big",
             "small_ok",
             "medium_skip",
+            "cleanup_big",
         ]
         .into_iter()
         .map(|s| JsName::new(s.to_owned()))
@@ -6007,16 +6462,138 @@ mod tests {
     }
 
     #[test]
+    fn cross_partition_cleanup_import_policy_by_profile() {
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        let mut caller_thin = base_thin(200);
+        let mut caller_refs: Vec<&str> = Vec::new();
+        let mut add_edge = |callee: &'static str, in_loop: bool| {
+            caller_refs.push(callee);
+            caller_thin.call_edges.push(ThinCallEdge {
+                callee: JsName::new(callee.to_owned()),
+                in_loop,
+                const_arg_mask: 0,
+                call_count: 1,
+            });
+        };
+
+        add_edge("cleanup_tiny", false);
+        add_edge("cleanup_cold_200", false);
+        add_edge("cleanup_cold_300", false);
+        add_edge("cleanup_loop_500", true);
+        add_edge("cleanup_always_500", false);
+        add_edge("cleanup_sole_1500", false);
+        add_edge("cleanup_sole_2500", false);
+
+        let mut caller_a = fn_item(
+            "caller_a",
+            "crate_a",
+            "crate_a::entry::run",
+            &caller_refs,
+            b"caller_a",
+            Some(caller_thin),
+        );
+        caller_a.linkage = Linkage::exported(caller_a.name.clone());
+        let pid_a = partition_id_for(&caller_a);
+        table.insert(caller_a.name.clone(), caller_a);
+
+        // Second caller in crate_c so non-sole cleanup callees have 2 referrers.
+        let shared = [
+            "cleanup_tiny",
+            "cleanup_cold_200",
+            "cleanup_cold_300",
+            "cleanup_loop_500",
+            "cleanup_always_500",
+        ];
+        let mut other_thin = base_thin(200);
+        for &name in &shared {
+            other_thin.call_edges.push(ThinCallEdge {
+                callee: JsName::new(name.to_owned()),
+                in_loop: false,
+                const_arg_mask: 0,
+                call_count: 1,
+            });
+        }
+        let mut caller_c = fn_item(
+            "caller_c",
+            "crate_c",
+            "crate_c::other::run",
+            &shared,
+            b"caller_c",
+            Some(other_thin),
+        );
+        caller_c.linkage = Linkage::exported(caller_c.name.clone());
+        table.insert(caller_c.name.clone(), caller_c);
+
+        let mut insert_cleanup = |name: &str, est_bytes: u32, hint: InlineHint| {
+            let mut thin = base_thin(est_bytes);
+            thin.flags = ThinFlags::HAS_CLEANUP;
+            thin.inline_hint = hint;
+            let item = fn_item(
+                name,
+                "crate_b",
+                &format!("crate_b::lib::{name}"),
+                &[],
+                name.as_bytes(),
+                Some(thin),
+            );
+            table.insert(item.name.clone(), item);
+        };
+        insert_cleanup("cleanup_tiny", 100, InlineHint::None);
+        insert_cleanup("cleanup_cold_200", 200, InlineHint::None);
+        insert_cleanup("cleanup_cold_300", 300, InlineHint::None);
+        insert_cleanup("cleanup_loop_500", 500, InlineHint::None);
+        insert_cleanup("cleanup_always_500", 500, InlineHint::Always);
+        insert_cleanup("cleanup_sole_1500", 1_500, InlineHint::None);
+        insert_cleanup("cleanup_sole_2500", 2_500, InlineHint::None);
+
+        let reachable: Vec<JsName> = table.keys().cloned().collect();
+        let imports_for = |profile: Profile| {
+            let opts = Opts::for_profile(profile);
+            solve_stage1_with_str_prov_mode(
+                &table,
+                &reachable,
+                &opts,
+                None,
+                StrProvenanceMode::Auto,
+            )
+            .slices[&pid_a]
+                .inline_imports
+                .clone()
+        };
+        let to_set = |names: &[&str]| -> BTreeSet<JsName> {
+            names.iter().map(|s| JsName::new((*s).to_owned())).collect()
+        };
+
+        // ReleaseSize and ReleaseFast strictly enforce IMPORT_CLEANUP_SMALL_MAX_BYTES = 128.
+        assert_eq!(imports_for(Profile::ReleaseSize), to_set(&["cleanup_tiny"]));
+        assert_eq!(imports_for(Profile::ReleaseFast), to_set(&["cleanup_tiny"]));
+
+        // ReleaseSpeed admits in_loop / inline(always) / sole-caller (<= 2048 B) and small
+        // general (<= 256 B) cleanup callees while rejecting >256 B cold shared and >2048 B sole.
+        assert_eq!(
+            imports_for(Profile::ReleaseSpeed),
+            to_set(&[
+                "cleanup_tiny",
+                "cleanup_cold_200",
+                "cleanup_loop_500",
+                "cleanup_always_500",
+                "cleanup_sole_1500",
+            ])
+        );
+    }
+
+    #[test]
     fn cross_partition_inline_imports_respects_cap_and_priority() {
-        let compact_opts = Opts::for_profile(Profile::ReleaseSize);
+        let size_opts = Opts::for_profile(Profile::ReleaseSize);
+        let fast_opts = Opts::for_profile(Profile::ReleaseFast);
         let speed_opts = Opts::for_profile(Profile::ReleaseSpeed);
         let mut cap_table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         let mut cap_caller_thin = base_thin(200);
         let mut cap_refs = BTreeSet::new();
-        for i in 0..600u32 {
-            let callee_name = JsName::new(format!("h_{i:03}"));
+        for i in 0..1_200u32 {
+            let callee_name = JsName::new(format!("h_{i:04}"));
             cap_refs.insert(callee_name.clone());
-            let in_loop = i == 599;
+            let in_loop = i == 1_199;
             cap_caller_thin.call_edges.push(ThinCallEdge {
                 callee: callee_name.clone(),
                 in_loop,
@@ -6024,13 +6601,13 @@ mod tests {
                 call_count: 1,
             });
             let mut c_thin = base_thin(100 + (i % 50));
-            if i == 598 {
+            if i == 1_198 {
                 c_thin.inline_hint = InlineHint::Always;
             }
             let item = fn_item(
                 callee_name.as_str(),
                 "crate_b",
-                &format!("crate_b::m::h_{i:03}"),
+                &format!("crate_b::m::h_{i:04}"),
                 &[],
                 callee_name.as_str().as_bytes(),
                 Some(c_thin),
@@ -6051,47 +6628,41 @@ mod tests {
         cap_table.insert(cap_caller.name.clone(), cap_caller);
 
         let cap_reach: Vec<JsName> = cap_table.keys().cloned().collect();
-        let compact_plan = solve_stage1_with_str_prov_mode(
-            &cap_table,
-            &cap_reach,
-            &compact_opts,
-            None,
-            StrProvenanceMode::Auto,
-        );
-        let compact_imports = &compact_plan.slices[&cap_pid].inline_imports;
-        assert_eq!(
-            compact_imports.len(),
-            ImportThresholds::COMPACT.max_imports_per_partition
-        );
-        assert!(
-            compact_imports.contains(&JsName::new("h_599".to_owned())),
-            "in_loop callee must outrank non-loop callees under compact cap"
-        );
-        assert!(
-            compact_imports.contains(&JsName::new("h_598".to_owned())),
-            "inline(always) callee must outrank plain callees under compact cap"
-        );
-
-        let speed_plan = solve_stage1_with_str_prov_mode(
-            &cap_table,
-            &cap_reach,
-            &speed_opts,
-            None,
-            StrProvenanceMode::Auto,
-        );
-        let speed_imports = &speed_plan.slices[&cap_pid].inline_imports;
-        assert_eq!(
-            speed_imports.len(),
-            ImportThresholds::SPEED.max_imports_per_partition
-        );
-        assert!(
-            speed_imports.contains(&JsName::new("h_599".to_owned())),
-            "in_loop callee must outrank non-loop callees under speed cap"
-        );
-        assert!(
-            speed_imports.contains(&JsName::new("h_598".to_owned())),
-            "inline(always) callee must outrank plain callees under speed cap"
-        );
+        for (opts, expected_cap, label) in [
+            (
+                &size_opts,
+                ImportThresholds::SIZE.max_imports_per_partition,
+                "size",
+            ),
+            (
+                &fast_opts,
+                ImportThresholds::COMPACT.max_imports_per_partition,
+                "fast",
+            ),
+            (
+                &speed_opts,
+                ImportThresholds::SPEED.max_imports_per_partition,
+                "speed",
+            ),
+        ] {
+            let plan = solve_stage1_with_str_prov_mode(
+                &cap_table,
+                &cap_reach,
+                opts,
+                None,
+                StrProvenanceMode::Auto,
+            );
+            let imports = &plan.slices[&cap_pid].inline_imports;
+            assert_eq!(imports.len(), expected_cap, "{label} profile cap mismatch");
+            assert!(
+                imports.contains(&JsName::new("h_1199".to_owned())),
+                "in_loop callee must outrank non-loop callees under {label} cap"
+            );
+            assert!(
+                imports.contains(&JsName::new("h_1198".to_owned())),
+                "inline(always) callee must outrank plain callees under {label} cap"
+            );
+        }
     }
 
     #[test]

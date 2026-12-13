@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::analysis::graph::natural_loops;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
-use crate::jir::types::{TypeKind, TypeTable};
+use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, TypeId, UnaryOp};
+use crate::jir::types::{IntWidth, TypeKind, TypeTable};
 
 use super::super::cfg::{mask, sign_extend, Cfg, DefUse};
 use super::super::slice_forward::{
@@ -2942,7 +2942,235 @@ fn is_pure_address_proj(path: &[Proj]) -> bool {
     )
 }
 
-fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
+fn is_pure_local_array_view_path(func: &Func, path: &[Proj], moved: &[bool]) -> bool {
+    match path {
+        [] => true,
+        [Proj::ConstantIndex { .. } | Proj::Subslice { .. }] => true,
+        [Proj::Index(idx)] => {
+            func.values
+                .get(*idx)
+                .is_some_and(|d| d.carrier == Carrier::Baseline)
+                && !moved.get(idx.0 as usize).copied().unwrap_or(true)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_scalar_array_aggregate(
+    func: &Func,
+    table: &TypeTable,
+    res_ty: TypeId,
+    op: &Op,
+    moved: &[bool],
+) -> bool {
+    let OpKind::Aggregate {
+        ty,
+        variant: 0,
+        active_field: None,
+        fields,
+    } = &op.kind
+    else {
+        return false;
+    };
+    if *ty != res_ty || table.crosses_transparent_union(*ty) {
+        return false;
+    }
+    let Some(TypeKind::Array { element, length }) = table.get(*ty).map(|d| &d.kind) else {
+        return false;
+    };
+    if !(1..=8).contains(length) || fields.len() != *length as usize {
+        return false;
+    }
+    // Check the unpeeled element descriptor so `UnsafeCell` / `Cell<T>` / `MaybeUninit<T>`
+    // never qualify as a pure scalar array.
+    let Some(elem_desc) = table.get(*element) else {
+        return false;
+    };
+    if !matches!(elem_desc.kind, TypeKind::Integer { .. })
+        || elem_desc.js.is_indirect
+        || elem_desc.js.needs_clone
+    {
+        return false;
+    }
+    fields.iter().all(|&f| {
+        func.values
+            .get(f)
+            .is_some_and(|d| d.carrier == Carrier::Baseline)
+            && !moved.get(f.0 as usize).copied().unwrap_or(true)
+    })
+}
+
+fn is_pure_int_to_byte_array_transmute(
+    func: &Func,
+    table: &TypeTable,
+    res_ty: TypeId,
+    op: &Op,
+    moved: &[bool],
+) -> bool {
+    let OpKind::Cast {
+        kind: CastKind::Transmute,
+        from,
+        to,
+        v,
+    } = &op.kind
+    else {
+        return false;
+    };
+    if *to != res_ty || table.is_indirect(*from) || table.crosses_transparent_union(*to) {
+        return false;
+    }
+    if !func
+        .values
+        .get(*v)
+        .is_some_and(|d| d.carrier == Carrier::Baseline)
+        || moved.get(v.0 as usize).copied().unwrap_or(true)
+    {
+        return false;
+    }
+    let Some((_, bits)) = table.int_info(*from) else {
+        return false;
+    };
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return false;
+    }
+    let Some(TypeKind::Array { element, length }) = table.get(*to).map(|d| &d.kind) else {
+        return false;
+    };
+    if !(1..=8).contains(length) || *length * 8 != u64::from(bits) {
+        return false;
+    }
+    let Some(elem_desc) = table.get(*element) else {
+        return false;
+    };
+    matches!(
+        elem_desc.kind,
+        TypeKind::Integer {
+            width: IntWidth::W8,
+            ..
+        }
+    ) && !elem_desc.js.is_indirect
+        && !elem_desc.js.needs_clone
+}
+
+struct SinkFacts {
+    moved: Vec<bool>,
+    escaped_for_view: Vec<bool>,
+    local_scalar_array: Vec<bool>,
+}
+
+fn collect_sink_facts(func: &Func, table: &TypeTable) -> SinkFacts {
+    let n = func.values.len();
+    let mut moved = vec![false; n];
+    let mut mutated_or_stored = vec![false; n];
+    let mut escaped_for_view = vec![false; n];
+    let mut has_array_candidate = false;
+
+    let mark = |flags: &mut [bool], v: ValueId| {
+        if let Some(slot) = flags.get_mut(v.0 as usize) {
+            *slot = true;
+        }
+    };
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(v) = op.kind.moved() {
+                mark(&mut moved, v);
+            }
+            match &op.kind {
+                OpKind::Aggregate { .. }
+                | OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    ..
+                } => {
+                    has_array_candidate = true;
+                    op.kind.for_each_use(|v| mark(&mut escaped_for_view, v));
+                }
+                OpKind::SetField { base, v, .. } => {
+                    mark(&mut mutated_or_stored, *base);
+                    mark(&mut mutated_or_stored, *v);
+                    mark(&mut escaped_for_view, *base);
+                    mark(&mut escaped_for_view, *v);
+                }
+                OpKind::SetDiscriminant { base, .. } => {
+                    mark(&mut mutated_or_stored, *base);
+                    mark(&mut escaped_for_view, *base);
+                }
+                OpKind::StoreThrough { ptr, v } => {
+                    mark(&mut mutated_or_stored, *ptr);
+                    mark(&mut mutated_or_stored, *v);
+                    mark(&mut escaped_for_view, *ptr);
+                    mark(&mut escaped_for_view, *v);
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    mutable,
+                }
+                | OpKind::RawView {
+                    root: Root::Value(r),
+                    path,
+                    mutable,
+                } => {
+                    if *mutable {
+                        mark(&mut mutated_or_stored, *r);
+                        mark(&mut escaped_for_view, *r);
+                    }
+                    for proj in path {
+                        if let Proj::Index(idx) = proj {
+                            mark(&mut escaped_for_view, *idx);
+                        }
+                    }
+                }
+                OpKind::Copy(_) | OpKind::Field { .. } => {}
+                OpKind::Drop { glue, .. } => {
+                    if *glue != DropGlue::None {
+                        op.kind.for_each_use(|v| {
+                            mark(&mut mutated_or_stored, v);
+                            mark(&mut escaped_for_view, v);
+                        });
+                    }
+                }
+                _ => {
+                    op.kind.for_each_use(|v| mark(&mut escaped_for_view, v));
+                }
+            }
+        }
+        block.term.for_each_use(|v| mark(&mut escaped_for_view, v));
+    }
+
+    let mut local_scalar_array = vec![false; n];
+    if has_array_candidate {
+        for block in &func.blocks {
+            for op in &block.plain_ops {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                let ri = res.0 as usize;
+                let Some(res_def) = func.values.get(res) else {
+                    continue;
+                };
+                if res_def.carrier != Carrier::Baseline
+                    || mutated_or_stored.get(ri).copied().unwrap_or(true)
+                {
+                    continue;
+                }
+                if is_pure_scalar_array_aggregate(func, table, res_def.ty, op, &moved)
+                    || is_pure_int_to_byte_array_transmute(func, table, res_def.ty, op, &moved)
+                {
+                    local_scalar_array[ri] = true;
+                }
+            }
+        }
+    }
+
+    SinkFacts {
+        moved,
+        escaped_for_view,
+        local_scalar_array,
+    }
+}
+
+fn is_sinkable_pure_op(func: &Func, table: &TypeTable, facts: &SinkFacts, op: &Op) -> bool {
     let Some(res) = op.result else {
         return false;
     };
@@ -2954,6 +3182,15 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
     }
     match &op.kind {
         OpKind::SliceView { .. } => true,
+        OpKind::Aggregate { .. }
+        | OpKind::Cast {
+            kind: CastKind::Transmute,
+            ..
+        } => facts
+            .local_scalar_array
+            .get(res.0 as usize)
+            .copied()
+            .unwrap_or(false),
         OpKind::Copy(_) | OpKind::Move(_) => match table.get(res_def.ty) {
             None => true,
             Some(desc) => {
@@ -2982,13 +3219,21 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
             path,
             mutable: false,
         } => {
-            is_pure_address_proj(path)
+            let is_ptr_deref = is_pure_address_proj(path)
                 && func.values.get(*v).is_some_and(|d| {
                     matches!(
                         peeled_desc(table, d.ty).map(|td| &td.kind),
                         Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
                     )
-                })
+                });
+            let is_immutable_local_arr_view = {
+                let vi = v.0 as usize;
+                facts.local_scalar_array.get(vi).copied().unwrap_or(false)
+                    && !facts.escaped_for_view.get(vi).copied().unwrap_or(true)
+                    && !facts.moved.get(vi).copied().unwrap_or(true)
+                    && is_pure_local_array_view_path(func, path, &facts.moved)
+            };
+            is_ptr_deref || is_immutable_local_arr_view
         }
         OpKind::Cast {
             kind:
@@ -3031,6 +3276,7 @@ fn find_cross_block_sinkable(func: &Func, table: &TypeTable) -> Option<Vec<bool>
     if func.blocks.len() <= 1 {
         return None;
     }
+    let facts = collect_sink_facts(func, table);
     const NOT_SINKABLE: u32 = u32::MAX;
     let n_values = func.values.len();
     let mut stack_def = [NOT_SINKABLE; 128];
@@ -3044,7 +3290,7 @@ fn find_cross_block_sinkable(func: &Func, table: &TypeTable) -> Option<Vec<bool>
     let mut any_sinkable = false;
     for (bb, block) in func.blocks.iter_enumerated() {
         for op in &block.plain_ops {
-            if is_sinkable_pure_op(func, table, op) {
+            if is_sinkable_pure_op(func, table, &facts, op) {
                 if let Some(val) = op.result {
                     if let Some(slot) = sinkable_def_bb.get_mut(val.0 as usize) {
                         *slot = bb.0;
@@ -3246,4 +3492,918 @@ fn sink_pure_ops_checked(func: &mut Func, cfg: &Cfg, is_sinkable: &[bool]) -> bo
     }
 
     moved_any
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use super::sink_pure_ops_standalone;
+    use crate::jir::interns::Interns;
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, Root, SwitchCase};
+    use crate::jir::semantic::{
+        AbiSignature, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId, Signature,
+        TypeId,
+    };
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+        TypeDescriptor, TypeKind,
+    };
+
+    const O: OriginId = OriginId(0);
+    const UNIT: TypeId = TypeId(0);
+    const BOOL: TypeId = TypeId(1);
+    const U8: TypeId = TypeId(2);
+    const U16: TypeId = TypeId(3);
+    const U32: TypeId = TypeId(4);
+    const USIZE: TypeId = TypeId(5);
+    const ARR_U8_4: TypeId = TypeId(6);
+    const ARR_U8_2: TypeId = TypeId(7);
+    const REF_ARR4: TypeId = TypeId(8);
+    const REF_ARR2: TypeId = TypeId(9);
+    const SLICE_U8: TypeId = TypeId(10);
+    const REF_SLICE_U8: TypeId = TypeId(11);
+    const PTR_CONST_U8: TypeId = TypeId(12);
+    const PTR_MUT_U8: TypeId = TypeId(13);
+    const MUT_REF_ARR4: TypeId = TypeId(14);
+
+    fn item(n: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: n,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn js_facts(peeled: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn mk_world() -> Interns {
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: js_facts(UNIT),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: js_facts(BOOL),
+        });
+        let mk_int = |id: TypeId, signed: bool, width: IntWidth, bytes: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(bytes, NonZeroU64::new(bytes).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts { signed, width }),
+                ..js_facts(id)
+            },
+        };
+        interns.intern_type(mk_int(U8, false, IntWidth::W8, 1));
+        interns.intern_type(mk_int(U16, false, IntWidth::W16, 2));
+        interns.intern_type(mk_int(U32, false, IntWidth::W32, 4));
+        interns.intern_type(mk_int(USIZE, false, IntWidth::W32, 4));
+
+        let mk_arr = |id: TypeId, len: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Array {
+                element: U8,
+                length: len,
+            },
+            layout: LayoutFacts::sized(len, NonZeroU64::MIN),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                fields: (0..len as u32)
+                    .map(|i| FieldDescriptor {
+                        key: FieldKey::Index(i),
+                        ty: U8,
+                        offset: u64::from(i),
+                    })
+                    .collect(),
+                ..js_facts(id)
+            },
+        };
+        interns.intern_type(mk_arr(ARR_U8_4, 4));
+        interns.intern_type(mk_arr(ARR_U8_2, 2));
+
+        let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm, bytes: u64| {
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(bytes, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    pointer_form: Some(form),
+                    ..js_facts(id)
+                },
+            }
+        };
+        let mk_ptr = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm, bytes: u64| {
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::RawPointer { pointee, mutable },
+                layout: LayoutFacts::sized(bytes, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    pointer_form: Some(form),
+                    ..js_facts(id)
+                },
+            }
+        };
+        interns.intern_type(mk_ref(REF_ARR4, ARR_U8_4, false, PointerForm::Thin, 4));
+        interns.intern_type(mk_ref(REF_ARR2, ARR_U8_2, false, PointerForm::Thin, 4));
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U8,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: JsFacts {
+                is_indirect: true,
+                ..js_facts(SLICE_U8)
+            },
+        });
+        interns.intern_type(mk_ref(
+            REF_SLICE_U8,
+            SLICE_U8,
+            false,
+            PointerForm::FatSlice,
+            8,
+        ));
+        interns.intern_type(mk_ptr(PTR_CONST_U8, U8, false, PointerForm::Slot, 4));
+        interns.intern_type(mk_ptr(PTR_MUT_U8, U8, true, PointerForm::Slot, 4));
+        interns.intern_type(mk_ref(MUT_REF_ARR4, ARR_U8_4, true, PointerForm::Thin, 4));
+        interns
+    }
+
+    #[test]
+    fn sinks_scalar_byte_aggregate_and_immutable_view_across_reserve_branch() {
+        let mut interns = mk_world();
+        let grow_sym = interns.intern_str("grow");
+        let copy_sym = interns.intern_str("copy_nonoverlapping");
+        let sig = Signature {
+            arguments: vec![PTR_MUT_U8, U32, BOOL],
+            result: UNIT,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(100), sig);
+        let entry = FuncBuilder::ENTRY;
+        let dst = b.param(PTR_MUT_U8, O);
+        let n = b.param(U32, O);
+        let has_cap = b.param(BOOL, O);
+        let grow_bb = b.block();
+        let copy_bb = b.block();
+
+        let c24 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 24, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c16 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c8 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+            U32,
+            O,
+        );
+        let s3 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: n,
+                r: c24,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let s2 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: n,
+                r: c16,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let s1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: n,
+                r: c8,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let b0 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: s3,
+                from: U32,
+                to: U8,
+            },
+            U8,
+            O,
+        );
+        let b1 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: s2,
+                from: U32,
+                to: U8,
+            },
+            U8,
+            O,
+        );
+        let b2 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: s1,
+                from: U32,
+                to: U8,
+            },
+            U8,
+            O,
+        );
+        let b3 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: n,
+                from: U32,
+                to: U8,
+            },
+            U8,
+            O,
+        );
+        let arr = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: ARR_U8_4,
+                variant: 0,
+                active_field: None,
+                fields: vec![b0, b1, b2, b3],
+            },
+            ARR_U8_4,
+            O,
+        );
+        let arr_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR4,
+            O,
+        );
+        let slice_ref = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: arr_ref,
+                from: REF_ARR4,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            O,
+        );
+        let src_ptr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: slice_ref,
+                from: REF_SLICE_U8,
+                to: PTR_CONST_U8,
+            },
+            PTR_CONST_U8,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: has_cap,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, grow_bb)],
+                default: BlockTarget::bare(copy_bb),
+            },
+        );
+
+        let _ = b.op(
+            grow_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(101),
+                    link_name: grow_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(grow_bb, RTerm::Goto(BlockTarget::bare(copy_bb)));
+
+        let cnt = b.op(
+            copy_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        b.effect(
+            copy_bb,
+            OpKind::Intrinsic {
+                name: copy_sym,
+                types: vec![U8],
+                fallback: None,
+                args: vec![src_ptr, dst, cnt],
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        b.terminate(copy_bb, RTerm::Return(None));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-sink verify");
+        assert!(sink_pure_ops_standalone(&mut func, &interns.types));
+        func.verify(&interns.types).expect("post-sink verify");
+
+        // Aggregate + immutable BorrowView + casts + shift/trunc chain must all sink into copy_bb.
+        assert!(
+            !func.blocks[entry].plain_ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::Aggregate { .. } | OpKind::BorrowView { .. }
+            )),
+            "aggregate and immutable BorrowView must sink out of entry block"
+        );
+        assert!(
+            func.blocks[copy_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(arr)),
+            "aggregate must land in post-merge copy_bb"
+        );
+        assert!(
+            func.blocks[copy_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(arr_ref)),
+            "immutable BorrowView must land in post-merge copy_bb"
+        );
+    }
+
+    #[test]
+    fn sinks_scalar_int_to_byte_array_transmute_and_view_across_branch() {
+        let mut interns = mk_world();
+        let grow_sym = interns.intern_str("grow");
+        let copy_sym = interns.intern_str("copy_nonoverlapping");
+        let sig = Signature {
+            arguments: vec![PTR_MUT_U8, U16, BOOL],
+            result: UNIT,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(102), sig);
+        let entry = FuncBuilder::ENTRY;
+        let dst = b.param(PTR_MUT_U8, O);
+        let n = b.param(U16, O);
+        let has_cap = b.param(BOOL, O);
+        let grow_bb = b.block();
+        let copy_bb = b.block();
+
+        let arr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: n,
+                from: U16,
+                to: ARR_U8_2,
+            },
+            ARR_U8_2,
+            O,
+        );
+        let arr_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR2,
+            O,
+        );
+        let slice_ref = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: arr_ref,
+                from: REF_ARR2,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            O,
+        );
+        let src_ptr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: slice_ref,
+                from: REF_SLICE_U8,
+                to: PTR_CONST_U8,
+            },
+            PTR_CONST_U8,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: has_cap,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, grow_bb)],
+                default: BlockTarget::bare(copy_bb),
+            },
+        );
+        let _ = b.op(
+            grow_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(103),
+                    link_name: grow_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(grow_bb, RTerm::Goto(BlockTarget::bare(copy_bb)));
+
+        let cnt = b.op(
+            copy_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        b.effect(
+            copy_bb,
+            OpKind::Intrinsic {
+                name: copy_sym,
+                types: vec![U8],
+                fallback: None,
+                args: vec![src_ptr, dst, cnt],
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        b.terminate(copy_bb, RTerm::Return(None));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-sink verify");
+        assert!(sink_pure_ops_standalone(&mut func, &interns.types));
+        func.verify(&interns.types).expect("post-sink verify");
+
+        assert!(func.blocks[entry].plain_ops.is_empty());
+        assert!(func.blocks[copy_bb]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(arr)));
+        assert!(func.blocks[copy_bb]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(arr_ref)));
+    }
+
+    #[test]
+    fn refuses_to_sink_mutated_byte_array_set_field() {
+        let mut interns = mk_world();
+        let copy_sym = interns.intern_str("copy_nonoverlapping");
+        let grow_sym = interns.intern_str("grow");
+        let sig = Signature {
+            arguments: vec![PTR_MUT_U8, U8, BOOL],
+            result: UNIT,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(104), sig);
+        let entry = FuncBuilder::ENTRY;
+        let dst = b.param(PTR_MUT_U8, O);
+        let x = b.param(U8, O);
+        let cond = b.param(BOOL, O);
+        let grow_bb = b.block();
+        let copy_bb = b.block();
+
+        let arr = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: ARR_U8_4,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, x, x, x],
+            },
+            ARR_U8_4,
+            O,
+        );
+        let arr_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR4,
+            O,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            U8,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::SetField {
+                base: arr,
+                variant: None,
+                field: 0,
+                v: zero,
+            },
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, grow_bb)],
+                default: BlockTarget::bare(copy_bb),
+            },
+        );
+        let _ = b.op(
+            grow_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(105),
+                    link_name: grow_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(grow_bb, RTerm::Goto(BlockTarget::bare(copy_bb)));
+
+        let slice_ref = b.op(
+            copy_bb,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: arr_ref,
+                from: REF_ARR4,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            O,
+        );
+        let src_ptr = b.op(
+            copy_bb,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: slice_ref,
+                from: REF_SLICE_U8,
+                to: PTR_CONST_U8,
+            },
+            PTR_CONST_U8,
+            O,
+        );
+        let cnt = b.op(
+            copy_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        b.effect(
+            copy_bb,
+            OpKind::Intrinsic {
+                name: copy_sym,
+                types: vec![U8],
+                fallback: None,
+                args: vec![src_ptr, dst, cnt],
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        b.terminate(copy_bb, RTerm::Return(None));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-mut verify");
+        assert!(!sink_pure_ops_standalone(&mut func, &interns.types));
+        func.verify(&interns.types).expect("post-mut verify");
+        assert!(func.blocks[entry]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(arr)));
+        assert!(func.blocks[entry]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(arr_ref)));
+    }
+
+    #[test]
+    fn refuses_to_sink_mutably_borrowed_byte_array() {
+        let mut interns = mk_world();
+        let consume_sym = interns.intern_str("consume");
+        let sig = Signature {
+            arguments: vec![U8, BOOL],
+            result: UNIT,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(106), sig);
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U8, O);
+        let cond = b.param(BOOL, O);
+        let bb1 = b.block();
+        let bb2 = b.block();
+
+        let arr = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: ARR_U8_4,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, x, x, x],
+            },
+            ARR_U8_4,
+            O,
+        );
+        let mut_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: true,
+            },
+            MUT_REF_ARR4,
+            O,
+        );
+        let imm_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR4,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, bb1)],
+                default: BlockTarget::bare(bb2),
+            },
+        );
+        let _ = b.op(
+            bb1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(107),
+                    link_name: consume_sym,
+                },
+                args: vec![mut_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(bb1, RTerm::Goto(BlockTarget::bare(bb2)));
+        let _ = b.op(
+            bb2,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(108),
+                    link_name: consume_sym,
+                },
+                args: vec![imm_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(bb2, RTerm::Return(None));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-mutref verify");
+        assert!(!sink_pure_ops_standalone(&mut func, &interns.types));
+        func.verify(&interns.types).expect("post-mutref verify");
+        assert!(func.blocks[entry]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(imm_ref)));
+    }
+
+    #[test]
+    fn refuses_to_sink_borrow_view_past_move_of_array() {
+        let mut interns = mk_world();
+        let consume_sym = interns.intern_str("consume");
+        let sig = Signature {
+            arguments: vec![U8, BOOL],
+            result: ARR_U8_4,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(109), sig);
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U8, O);
+        let cond = b.param(BOOL, O);
+        let bb1 = b.block();
+        let bb2 = b.block();
+
+        let arr = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: ARR_U8_4,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, x, x, x],
+            },
+            ARR_U8_4,
+            O,
+        );
+        let imm_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR4,
+            O,
+        );
+        let moved_arr = b.op(entry, OpKind::Move(arr), ARR_U8_4, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, bb1)],
+                default: BlockTarget::bare(bb2),
+            },
+        );
+        b.terminate(bb1, RTerm::Goto(BlockTarget::bare(bb2)));
+        let _ = b.op(
+            bb2,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(110),
+                    link_name: consume_sym,
+                },
+                args: vec![imm_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(bb2, RTerm::Return(Some(moved_arr)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-move verify");
+        assert!(!sink_pure_ops_standalone(&mut func, &interns.types));
+        func.verify(&interns.types).expect("post-move verify");
+        assert!(func.blocks[entry]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(imm_ref)));
+    }
+
+    #[test]
+    fn refuses_to_sink_byte_array_into_deeper_loop() {
+        let mut interns = mk_world();
+        let consume_sym = interns.intern_str("consume");
+        let sig = Signature {
+            arguments: vec![U8, BOOL],
+            result: UNIT,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(111), sig);
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U8, O);
+        let cond = b.param(BOOL, O);
+        let loop_hdr = b.block();
+        let exit_bb = b.block();
+
+        let arr = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: ARR_U8_4,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, x, x, x],
+            },
+            ARR_U8_4,
+            O,
+        );
+        let imm_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR4,
+            O,
+        );
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+
+        let _ = b.op(
+            loop_hdr,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(112),
+                    link_name: consume_sym,
+                },
+                args: vec![imm_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(
+            loop_hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit_bb)],
+                default: BlockTarget::bare(loop_hdr),
+            },
+        );
+        b.terminate(exit_bb, RTerm::Return(None));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-loop verify");
+        assert!(!sink_pure_ops_standalone(&mut func, &interns.types));
+        func.verify(&interns.types).expect("post-loop verify");
+        assert!(func.blocks[entry]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(arr)));
+    }
 }

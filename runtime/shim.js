@@ -8862,6 +8862,17 @@ globalThis.__rt.bstr_char = (c) => {
   );
 };
 
+// `_bstr_src_tbl` owns the reverse `Uint8Array -> string` map separately from
+// `_bstr_memo` so `bstr_bytes_const` can register static views without pulling
+// `_bstr_memo`, and `_has_bstr_of` lets dead-branch pruning strip registration
+// whenever `bstr_of` is unreachable.
+globalThis.__rt._bstr_src_tbl = null;
+let _bstr_src;
+let _bsrc_k;
+let _bsrc_v;
+let _bsrc_miss;
+let _has_bstr_of = false;
+
 // The byte-view memo of `bstr_bytes`: holds at most 4 MiB of byte views (plus
 // up to two huge strings > budget / 4) and clears on microtask unwind. A view's
 // buffer is the string's code units, so `_bstr_src` maps every memoized buffer
@@ -8869,10 +8880,6 @@ globalThis.__rt.bstr_char = (c) => {
 // `_bsub_*` cache maps such a slice back to its view, so asking for the bytes
 // of a slice just made copies nothing.
 globalThis.__rt._bstr_memo = { map: new Map(), utf8: new Map(), bytes: 0, huge: [], armed: false, budget: 4194304 };
-let _bstr_src;
-let _bsrc_k;
-let _bsrc_v;
-let _bsrc_miss;
 let _bsub_arm;
 let _bsub_clear;
 function _arm_bstr_memo() {
@@ -8916,12 +8923,12 @@ globalThis.__rt._bstr_memo_clear = () => {
   memo.bytes = 0;
   memo.huge.length = 0;
   memo.armed = false;
-  _bsrc_k = _bsrc_v = _bsrc_miss = undefined;
+  if (_has_bstr_of) _bsrc_k = _bsrc_v = _bsrc_miss = undefined;
   if (_bsub_clear !== undefined) _bsub_clear();
 };
 
 // _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 5-entry long (pinned root +
-// 4-slot child ring) and 32-slot direct-mapped short-string caches outside
+// 4-slot child ring) and 256-slot direct-mapped short-string caches outside
 // `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
 globalThis.__rt._bstr_sub_reset = () => {
   _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = "";
@@ -8945,13 +8952,13 @@ let _bsub_v3;
 let _bsub_k4 = "";
 let _bsub_v4;
 let _bsub_i = 0;
-const _bshort_k = new Array(32).fill("");
-const _bshort_v = new Array(32).fill(undefined);
+const _bshort_k = new Array(256).fill("");
+const _bshort_v = new Array(256).fill(undefined);
 let _bshort_dirty = false;
 function _bshort_put(k, v) {
   const n = k.length;
   if (n === 0) return;
-  const h = (n ^ k.charCodeAt(0) ^ k.charCodeAt(n - 1)) & 31;
+  const h = (n ^ (k.charCodeAt(0) * 31) ^ (k.charCodeAt(n >> 1) * 17) ^ (k.charCodeAt(n - 1) * 7)) & 255;
   _bshort_k[h] = k;
   _bshort_v[h] = v;
   _bshort_dirty = true;
@@ -8986,14 +8993,14 @@ function _bsub_put(k, v, child) {
 // `Uint8Array` of its code units, memoized for the operation.
 //
 // Empty strings share `_bstr_empty`; short strings (`1..=64` bytes) hit the
-// dedicated 32-slot direct-mapped `_bshort_*` cache (populated by `bstr_bytes`,
+// dedicated 256-slot direct-mapped `_bshort_*` cache (populated by `bstr_bytes`,
 // `bstr_of`, and `_bstr_sub_propagate`) without evicting longer parent slices
 // in `_bsub_*`.
 globalThis.__rt.bstr_bytes = (s) => {
   const n = s.length;
   if (n === 0) return _bstr_empty;
   if (n > 64) return _bstr_bytes_long(s, n);
-  const h = (n ^ s.charCodeAt(0) ^ s.charCodeAt(n - 1)) & 31;
+  const h = (n ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(n >> 1) * 17) ^ (s.charCodeAt(n - 1) * 7)) & 255;
   if (_bshort_k[h] === s) return _bshort_v[h];
   const memo = globalThis.__rt._bstr_memo;
   let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
@@ -9018,9 +9025,11 @@ globalThis.__rt.bstr_bytes = (s) => {
     (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
   }
   record = { $b: bytes, $o: 0, $l: n };
-  (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
-  _bsrc_k = bytes;
-  _bsrc_v = s;
+  if (_has_bstr_of) {
+    (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
+    _bsrc_k = bytes;
+    _bsrc_v = s;
+  }
   _bstr_memo_put(memo.map, s, record, n);
   _bshort_k[h] = s;
   _bshort_v[h] = record;
@@ -9060,9 +9069,11 @@ function _bstr_bytes_long(s, n) {
   if (globalThis.__rt._str_memo_tag !== null) {
     (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
   }
-  (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
-  _bsrc_k = bytes;
-  _bsrc_v = s;
+  if (_has_bstr_of) {
+    (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
+    _bsrc_k = bytes;
+    _bsrc_v = s;
+  }
   _bstr_memo_put(memo.map, s, record, n);
   _bsub_set(s, record, false);
   if (globalThis.__rt._bsub_prop === null) {
@@ -9085,7 +9096,7 @@ function _bstr_sub_propagate(s, start, sub) {
   const sn = s.length;
   if (sn <= 64) {
     if (sn === 0 || !_bshort_dirty) return;
-    const h = (sn ^ s.charCodeAt(0) ^ s.charCodeAt(sn - 1)) & 31;
+    const h = (sn ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(sn >> 1) * 17) ^ (s.charCodeAt(sn - 1) * 7)) & 255;
     if (_bshort_k[h] !== s) return;
     parent = _bshort_v[h];
   } else {
@@ -9132,6 +9143,11 @@ globalThis.__rt.bstr_bytes_const = (s) => {
     }
     if (globalThis.__rt._str_memo_tag !== null) {
       (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
+    }
+    if (_has_bstr_of) {
+      (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
+      _bsrc_k = bytes;
+      _bsrc_v = s;
     }
     rec = { $b: bytes, $o: 0, $l: n };
     if (_bconst_map === null) _bconst_map = new Map();
@@ -9186,7 +9202,7 @@ globalThis.__rt.bstr_utf8_bytes = (s) => {
   if (globalThis.__rt._str_memo_tag !== null) {
     (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
   }
-  if (ascii) {
+  if (ascii && _has_bstr_of) {
     (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
     _bsrc_k = bytes;
     _bsrc_v = s;
@@ -9207,38 +9223,41 @@ globalThis.__rt.bstr_bytes_mut = (s) => {
 // bstr_of(buf, off, len): `len` bytes at `buf[off]` as a byte string -- what
 // `from_utf8_unchecked` and a raw `str` pointer are. No decoding: a byte is a
 // code unit. A range of a memoized view is a slice of the string it came from.
-globalThis.__rt.bstr_of = (buf, off, len) => {
-  // A zero length `str` reads nothing; its buffer may not exist at all.
-  if (len === 0) return "";
-  if (_bstr_src !== undefined && typeof buf === "object" && buf !== null) {
-    let src;
-    if (buf === _bsrc_k) {
-      src = _bsrc_v;
-    } else if (buf !== _bsrc_miss) {
-      src = _bstr_src.get(buf);
-      if (src !== undefined) {
-        _bsrc_k = buf;
-        _bsrc_v = src;
-      } else {
-        _bsrc_miss = buf;
+globalThis.__rt.bstr_of = (() => {
+  _has_bstr_of = true;
+  return (buf, off, len) => {
+    // A zero length `str` reads nothing; its buffer may not exist at all.
+    if (len === 0) return "";
+    if (_bstr_src !== undefined && typeof buf === "object" && buf !== null) {
+      let src;
+      if (buf === _bsrc_k) {
+        src = _bsrc_v;
+      } else if (buf !== _bsrc_miss) {
+        src = _bstr_src.get(buf);
+        if (src !== undefined) {
+          _bsrc_k = buf;
+          _bsrc_v = src;
+        } else {
+          _bsrc_miss = buf;
+        }
+      }
+      if (src !== undefined && off >= 0 && len >= 0 && off + len <= src.length) {
+        if (off === 0 && len === src.length) return src;
+        const sub = src.slice(off, off + len);
+        if (!globalThis.__rt._bstr_memo.armed && _bsub_arm !== undefined) _bsub_arm();
+        if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
+        const slot = { $b: buf, $o: off, $l: len };
+        if (len <= 64) {
+          _bshort_put(sub, slot);
+        } else {
+          _bsub_put(sub, slot, true);
+        }
+        return sub;
       }
     }
-    if (src !== undefined && off >= 0 && len >= 0 && off + len <= src.length) {
-      if (off === 0 && len === src.length) return src;
-      const sub = src.slice(off, off + len);
-      if (!globalThis.__rt._bstr_memo.armed && _bsub_arm !== undefined) _bsub_arm();
-      if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
-      const slot = { $b: buf, $o: off, $l: len };
-      if (len <= 64) {
-        _bshort_put(sub, slot);
-      } else {
-        _bsub_put(sub, slot, true);
-      }
-      return sub;
-    }
-  }
-  return globalThis.__rt._bstr_units(buf, off, len);
-};
+    return globalThis.__rt._bstr_units(buf, off, len);
+  };
+})();
 
 // bstr_boundary(text, index): whether `index` is a char boundary of the byte
 // string `text`: 0..=len, and not the index of a continuation byte.

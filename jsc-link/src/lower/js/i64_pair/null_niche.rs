@@ -827,6 +827,9 @@ fn allocate_null_niche_i64_slots(
                 used_names.insert(lo_arr.clone());
                 used_names.insert(hi_arr.clone());
             }
+            PairArrayStorage::InterleavedTypedArray { arr } => {
+                used_names.insert(arr.clone());
+            }
         }
     }
 

@@ -38,6 +38,12 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
+        if self.has_i128_limbs {
+            if let Some(stmts) = self.try_i128_op_stmts(op)? {
+                out.extend(stmts);
+                return Ok(());
+            }
+        }
         if self.has_i64_ops {
             if let Some(stmts) = self.try_i64_op_stmts(op)? {
                 out.extend(stmts);
@@ -97,7 +103,11 @@ impl<'a> JsCx<'a> {
                     out.extend(self.bind_i64_pair_result(result, prelude, pair)?);
                     return Ok(());
                 }
-                Lowered::Done(_) => {
+                Lowered::Done(stmts) => {
+                    if self.is_i128_limbs_value(result) && self.state.i128_limbs(result).is_some() {
+                        out.extend(stmts);
+                        return Ok(());
+                    }
                     return Err(decline(
                         OpClass::Call,
                         "an inlined call whose lowering produces no value",
@@ -109,6 +119,13 @@ impl<'a> JsCx<'a> {
                 let value = super::super::i64_pair::materialize(self, &mut pair_prelude, value);
                 let pair = super::super::i64_pair::unpack_bigint_exprs(value);
                 out.extend(self.bind_i64_pair_result(result, pair_prelude, pair)?);
+                return Ok(());
+            }
+            if self.is_i128_limbs_value(result) {
+                let mut limbs_prelude = prelude;
+                let limbs =
+                    super::super::i128_limbs::unpack_bigint_stmts(self, &mut limbs_prelude, value);
+                out.extend(self.bind_i128_limbs_result(result, limbs_prelude, limbs)?);
                 return Ok(());
             }
             if virtual_tagged {
@@ -143,6 +160,10 @@ impl<'a> JsCx<'a> {
         let result_ty = self.ty_of(result)?;
         if self.has_i64_values && self.is_i64_pair_value(result) {
             out.extend(self.emit_i64_value_op_stmts(op, result, result_ty)?);
+            return Ok(());
+        }
+        if self.has_i128_limbs && self.is_i128_limbs_value(result) {
+            out.extend(self.emit_i128_value_op_stmts(op, result, result_ty)?);
             return Ok(());
         }
         // An inline value is spelled at its use site (`JsCx::expr_of`).
@@ -745,6 +766,15 @@ impl<'a> JsCx<'a> {
                         jsast::assign_stmt(jsast::AssignTarget::ident(hi_arr), alloc()),
                     ]
                 }
+                super::super::i64_pair::PairArrayStorage::InterleavedTypedArray { arr } => {
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(arr),
+                        jsast::new(
+                            jsast::id("Int32Array"),
+                            vec![jsast::num((info.len * 2) as f64)],
+                        ),
+                    )]
+                }
             });
         }
         let Some(container) =
@@ -896,6 +926,13 @@ impl<'a> JsCx<'a> {
                 let value = super::super::i64_pair::materialize(self, &mut pair_prelude, value);
                 let pair = super::super::i64_pair::unpack_bigint_exprs(value);
                 out.extend(self.bind_i64_pair_result(result, pair_prelude, pair)?);
+                return Ok(());
+            }
+            if self.is_i128_limbs_value(result) {
+                let mut limbs_prelude = prelude;
+                let limbs =
+                    super::super::i128_limbs::unpack_bigint_stmts(self, &mut limbs_prelude, value);
+                out.extend(self.bind_i128_limbs_result(result, limbs_prelude, limbs)?);
                 return Ok(());
             }
         }
