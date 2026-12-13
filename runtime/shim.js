@@ -19,7 +19,7 @@ globalThis.__rt = {
   js_log_bool: (x) => console.log(x),
   js_log_str: (s) => console.log(s),
   js_abort: (msg) => {
-    const ukey = Symbol.for("rustc_codegen_js.unwind-state.v1");
+    const ukey = Symbol.for("mires.unwind-state.v1");
     if (globalThis[ukey]) globalThis[ukey].d = 0;
     throw __rt.abort_error(new Error("rust abort: " + msg));
   },
@@ -29,12 +29,12 @@ globalThis.__rt = {
 // outside the error itself so checking an arbitrary host value never reads it.
 // Independently extracted runtimes in one realm use the same weak registry.
 globalThis.__rt._abort_errors = () => {
-  const key = Symbol.for("rustc_codegen_js.abort-errors.v1");
+  const key = Symbol.for("mires.abort-errors.v1");
   return globalThis[key] || (globalThis[key] = new WeakSet());
 };
 
 globalThis.__rt.abort_error = (error) => {
-  const pkey = Symbol.for("rustc_codegen_js.panic-errors.v1");
+  const pkey = Symbol.for("mires.panic-errors.v1");
   const panics = globalThis[pkey];
   if (panics && panics.has(error)) {
     return error;
@@ -284,7 +284,7 @@ globalThis.__rt.box = (value) => {
 globalThis.__rt.prefix = (p, key, size) => {
   if (p === null || typeof p !== "object" || !("$b" in p)) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: a zero-offset aggregate field was projected from a pointer without a slot",
+      "mires: a zero-offset aggregate field was projected from a pointer without a slot",
     ));
   }
   return { $b: p.$b[p.$o], $o: key, $pr: p, $ps: size };
@@ -298,7 +298,7 @@ globalThis.__rt.unproject = (p, key) => {
     p.$o !== key || p.$pr === undefined
   ) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer does not name the required zero-offset aggregate field",
+      "mires: this pointer does not name the required zero-offset aggregate field",
     ));
   }
   return p.$pr;
@@ -318,7 +318,7 @@ globalThis.__rt.unproject = (p, key) => {
 globalThis.__rt._named = (p, op) => {
   if (p !== null && typeof p === "object" && p.$b === undefined && "$b" in p) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: `" + op + "` on a pointer that was offset from an address with no " +
+      "mires: `" + op + "` on a pointer that was offset from an address with no " +
         "provenance",
     ));
   }
@@ -446,7 +446,7 @@ function _slice_from_parts_slow(p, len, byte) {
     } else return { $b: a, $o: 0, $l: len };
   }
   if (p.$s !== undefined) {
-    if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
+    if (len > 0) throw __rt.abort_error(new Error("mires: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
     return { $b: p.$b, $o: p.$o, $l: 0, $s: p.$s };
   }
   if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object") {
@@ -455,9 +455,9 @@ function _slice_from_parts_slow(p, len, byte) {
       if (len > 0) {
         throw __rt.abort_error(new Error(
           ur.origScale !== undefined
-            ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
+            ? "mires: this pointer is a byte view of " + ur.origScale +
                 "-byte elements, not of " + ur.size + "-byte ones"
-            : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+            : "mires: this pointer is not a byte view of " + ur.size +
                 "-byte elements, so it cannot be cast back to one",
         ));
       }
@@ -1248,7 +1248,7 @@ globalThis.__rt._addr_mint = (key, es) => {
       base = zst + 4096;
     }
     if (base + span > 4294967296) {
-      throw __rt.abort_error(new Error("rustc_codegen_js: the 32-bit synthetic address space is exhausted"));
+      throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
     }
     globalThis.__rt._addrNext = base + span;
   } else {
@@ -1266,7 +1266,7 @@ globalThis.__rt._addr_mint = (key, es) => {
       // Never hand out the shared zero-sized address (see `addr`).
       if (base === globalThis.__rt._zst_addr) base += 4096;
       if (base + span > 4294967296) {
-        throw __rt.abort_error(new Error("rustc_codegen_js: the 32-bit synthetic address space is exhausted"));
+        throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
       }
       globalThis.__rt._addrNext = base + span;
     }
@@ -1490,7 +1490,7 @@ globalThis.__rt.offset_from = (a, b) => {
     return a.$o - b.$o;
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: `offset_from` between pointers into two different buffers",
+    "mires: `offset_from` between pointers into two different buffers",
   ));
 };
 
@@ -2038,7 +2038,7 @@ globalThis.__rt.offset = (p, count, size) => {
       return { $b: p.$b, $o: p.$o + count };
     }
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: pointer arithmetic cannot leave a zero-offset aggregate field",
+      "mires: pointer arithmetic cannot leave a zero-offset aggregate field",
     ));
   }
   if (p.$s === undefined) return { $b: p.$b, $o: p.$o + count };
@@ -2067,7 +2067,7 @@ globalThis.__rt.offset = (p, count, size) => {
 // `undefined` with `undefined` and reporting equality.
 globalThis.__rt._run = (p, count, op) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: `" + op + "` through a pointer that names no buffer"));
+    throw __rt.abort_error(new Error("mires: `" + op + "` through a pointer that names no buffer"));
   }
   let buf = p.$b;
   let off = p.$o;
@@ -2075,7 +2075,7 @@ globalThis.__rt._run = (p, count, op) => {
   if (p.$s !== undefined) {
     if (off % p.$s !== 0 || n % p.$s !== 0) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `" + op + "` over " + n + " bytes at byte offset " + off +
+        "mires: `" + op + "` over " + n + " bytes at byte offset " + off +
           " of " + p.$s + "-byte elements",
       ));
     }
@@ -2095,7 +2095,7 @@ globalThis.__rt._run = (p, count, op) => {
   if (typeof off === "string") {
     if (n > 1) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `" + op + "` over " + n + " elements at field `" + off +
+        "mires: `" + op + "` over " + n + " elements at field `" + off +
           "` reaches past a single field",
       ));
     }
@@ -2103,7 +2103,7 @@ globalThis.__rt._run = (p, count, op) => {
   }
   if ((Array.isArray(buf) || ArrayBuffer.isView(buf)) && off + n > buf.length) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: `" + op + "` over " + n + " elements at " + off +
+      "mires: `" + op + "` over " + n + " elements at " + off +
         " reaches past the end of a buffer of " + buf.length,
     ));
   }
@@ -2115,11 +2115,11 @@ globalThis.__rt._run = (p, count, op) => {
 // buffer of another, and no answer about them would mean anything.
 globalThis.__rt._scales = (a, b, op) => {
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: `" + op + "` on a pointer that names no buffer"));
+    throw __rt.abort_error(new Error("mires: `" + op + "` on a pointer that names no buffer"));
   }
   if (a.$s !== b.$s) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: `" + op + "` between a pointer of scale " + a.$s +
+      "mires: `" + op + "` between a pointer of scale " + a.$s +
         " and one of scale " + b.$s,
     ));
   }
@@ -2629,10 +2629,10 @@ globalThis.__rt._copy_window = (dst, src, count, clone, plain, overlapping) => {
   if (w === 0 || count === 0) return true;
   const op = overlapping ? "copy" : "copy_nonoverlapping";
   if (typeof dst.$o === "string" && count > 1) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: " + op + " of " + count + " elements into a single field"));
+    throw __rt.abort_error(new Error("mires: " + op + " of " + count + " elements into a single field"));
   }
   if (typeof src.$o === "string" && count > 1) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: " + op + " of " + count + " elements from a single field"));
+    throw __rt.abort_error(new Error("mires: " + op + " of " + count + " elements from a single field"));
   }
   if (dst.$b !== null && typeof dst.$b === "object") {
     const dBlk = globalThis.__rt._blk_get(dst.$b);
@@ -2692,7 +2692,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
   if (zero !== undefined) {
     if (byte !== 0) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `write_bytes` of the byte " + byte +
+        "mires: `write_bytes` of the byte " + byte +
           " over a pointee that is wider than a byte (only zero has a value there)",
       ));
     }
@@ -2741,7 +2741,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
   if (zero === undefined && dst !== null && typeof dst === "object") {
     if (dst.$s !== undefined) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `write_bytes` of the byte " + byte + " over the byte view of " +
+        "mires: `write_bytes` of the byte " + byte + " over the byte view of " +
           dst.$s + "-byte non-scalar elements",
       ));
     }
@@ -3050,7 +3050,7 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
 // the pointer never come here -- they index the buffer directly.
 globalThis.__rt.read_array = (p, n) => {
   if (p === null || typeof p !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: cannot read through this pointer"));
+    throw __rt.abort_error(new Error("mires: cannot read through this pointer"));
   }
   let buf, o;
   if (p.$w === undefined) {
@@ -3121,7 +3121,7 @@ globalThis.__rt.read_array = (p, n) => {
 //     it is seen by every alias of the buffer, which a copy would not be.
 globalThis.__rt.array_ref = (p, n, es) => {
   if (p === null || typeof p !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name an array"));
+    throw __rt.abort_error(new Error("mires: this pointer does not name an array"));
   }
   if (p.$w === undefined) {
     const held = p.$b === undefined ? undefined : p.$b[p.$o];
@@ -3164,7 +3164,7 @@ globalThis.__rt._element_view_of = null;
 // _element_view(buf, off, n, es): an array view aliasing `buf[off .. off + n]`.
 globalThis.__rt._element_view = (buf, off, n, es) => {
   if (buf === null || typeof buf !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer names no buffer to take an array out of"));
+    throw __rt.abort_error(new Error("mires: this pointer names no buffer to take an array out of"));
   }
   if (globalThis.__rt._element_view_of !== null) {
     const outer = globalThis.__rt._element_view_of.get(buf);
@@ -3280,7 +3280,7 @@ globalThis.__rt._element_view = (buf, off, n, es) => {
 // somebody else's buffer and every alias of it has to see the new contents.
 globalThis.__rt.write_array = (p, values, indirect, plain) => {
   if (p === null || typeof p !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: cannot write through this pointer"));
+    throw __rt.abort_error(new Error("mires: cannot write through this pointer"));
   }
   if (p.$w === undefined) {
     const old = typeof p.$o === "string" && !Object.prototype.hasOwnProperty.call(p.$b, p.$o)
@@ -3396,7 +3396,7 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
     return globalThis.__rt.slice_from_parts(p, 0);
   }
   if (p === null || typeof p !== "object" || p.$b === undefined) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: `as_chunks` through a pointer that names no buffer"));
+    throw __rt.abort_error(new Error("mires: `as_chunks` through a pointer that names no buffer"));
   }
   if (p.$w === undefined && (len === 0 || Array.isArray(p.$b[p.$o]) || ArrayBuffer.isView(p.$b[p.$o]))) {
     return { $b: p.$b, $o: p.$o, $l: len };
@@ -3412,7 +3412,7 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
       }
     }
     if (srcBuf !== null && typeof srcBuf === "object" && srcBuf[globalThis.__rt._freed] === true) {
-      throw __rt.abort_error(new Error("rustc_codegen_js: this pointer names a heap block that has been freed"));
+      throw __rt.abort_error(new Error("mires: this pointer names a heap block that has been freed"));
     }
     const isTyped = ArrayBuffer.isView(srcBuf) && !(srcBuf instanceof DataView);
     const isArr = !isTyped && Array.isArray(srcBuf);
@@ -3540,7 +3540,7 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
     }
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: this buffer holds no [E; " + width +
+    "mires: this buffer holds no [E; " + width +
       "] elements, so it cannot be read at chunk granularity",
   ));
 };
@@ -3780,7 +3780,7 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
     }
     if (topPs !== undefined) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: a nested zero-offset aggregate field has no byte view",
+        "mires: a nested zero-offset aggregate field has no byte view",
       ));
     }
   }
@@ -3806,7 +3806,7 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
     if (scalar !== undefined) {
       if (scalar.size !== size) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: a " + scalar.size + "-byte scalar view cannot be scaled as " +
+          "mires: a " + scalar.size + "-byte scalar view cannot be scaled as " +
             size + "-byte elements",
         ));
       }
@@ -3901,7 +3901,7 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps) => {
   const parts = globalThis.__rt._scalar_parts(kind);
   if (parts === null || parts.size !== size || buf === null || typeof buf !== "object") {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: cannot form a byte view of " + kind + " storage",
+      "mires: cannot form a byte view of " + kind + " storage",
     ));
   }
   const tag = key === undefined
@@ -3958,13 +3958,13 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? size : buf.length * size;
           if (idx >= cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
+              "mires: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
           if (single) return load(buf, key, idx, parts, signed);
@@ -3979,13 +3979,13 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? size : buf.length * size;
           if (idx >= cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
+              "mires: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
           if (single) {
@@ -4230,7 +4230,7 @@ globalThis.__rt._prep_copy = (p, otherSc, otherCl, count) => {
   if (p.$s !== undefined) {
     if (p.$pv !== undefined || (_has_prefix_views && globalThis.__rt._prefix_of.has(p.$b))) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: cannot byte-copy through a zero-offset aggregate prefix pointer",
+        "mires: cannot byte-copy through a zero-offset aggregate prefix pointer",
       ));
     }
     const clEntry = globalThis.__rt._cl_of.get(p.$b);
@@ -4309,7 +4309,7 @@ globalThis.__rt._prep_copy = (p, otherSc, otherCl, count) => {
 globalThis.__rt._bv_read = (buf, off, sc, signed) => {
   if (sc !== undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: cannot view " + sc + "-byte non-scalar elements as a byte slice",
+      "mires: cannot view " + sc + "-byte non-scalar elements as a byte slice",
     ));
   }
   const block = buf !== null && buf !== undefined ? globalThis.__rt._heap_block(buf) : undefined;
@@ -4333,13 +4333,13 @@ globalThis.__rt._bv_read = (buf, off, sc, signed) => {
       }
       if (block.sk === undefined) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
+          "mires: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
         ));
       }
       const cap = storage.length * block.es;
       if (off < 0 || off >= cap) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
+          "mires: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
         ));
       }
       const parts = globalThis.__rt._scalar_parts(block.sk);
@@ -4353,7 +4353,7 @@ globalThis.__rt._bv_read = (buf, off, sc, signed) => {
 globalThis.__rt._bv_write = (buf, off, sc, value) => {
   if (sc !== undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: cannot view " + sc + "-byte non-scalar elements as a byte slice",
+      "mires: cannot view " + sc + "-byte non-scalar elements as a byte slice",
     ));
   }
   const block = buf !== null && buf !== undefined ? globalThis.__rt._heap_block(buf) : undefined;
@@ -4375,13 +4375,13 @@ globalThis.__rt._bv_write = (buf, off, sc, value) => {
       }
       if (block.sk === undefined) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
+          "mires: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
         ));
       }
       const cap = storage.length * block.es;
       if (off < 0 || off >= cap) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
+          "mires: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
         ));
       }
       const parts = globalThis.__rt._scalar_parts(block.sk);
@@ -4470,7 +4470,7 @@ globalThis.__rt._bv_enable = (() => {
           const cap = bv.key !== undefined ? bv.size : bv.buf.length * bv.size;
           if (p.$o < 0 || p.$o + len > cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte slice of " + len + " bytes at offset " + p.$o +
+              "mires: byte slice of " + len + " bytes at offset " + p.$o +
                 " exceeds " + cap + "-byte scalar storage",
             ));
           }
@@ -4495,7 +4495,7 @@ globalThis.__rt._bv_enable = (() => {
         if (p.$sk === undefined) {
           if (len > 0) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: cannot view " + p.$es + "-byte non-scalar elements as a byte slice",
+              "mires: cannot view " + p.$es + "-byte non-scalar elements as a byte slice",
             ));
           }
           return { $b: p.$b, $o: typeof p.$o === "number" ? p.$o * p.$es : 0, $l: 0 };
@@ -4506,7 +4506,7 @@ globalThis.__rt._bv_enable = (() => {
           const cap = single ? p.$es : p.$b.length * p.$es;
           if (boff < 0 || boff + len > cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte slice of " + len + " bytes at offset " + boff +
+              "mires: byte slice of " + len + " bytes at offset " + boff +
                 " exceeds " + cap + "-byte scalar storage",
             ));
           }
@@ -4525,7 +4525,7 @@ globalThis.__rt._bv_enable = (() => {
           const cap = bv.key !== undefined ? bv.size : bv.buf.length * bv.size;
           if (p.$o < 0 || p.$o + p.$l > cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte slice of " + p.$l + " bytes at offset " + p.$o +
+              "mires: byte slice of " + p.$l + " bytes at offset " + p.$o +
                 " exceeds " + cap + "-byte scalar storage",
             ));
           }
@@ -4544,7 +4544,7 @@ globalThis.__rt._bv_enable = (() => {
       if (p.$s !== undefined) {
         if (p.$l > 0) {
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice",
+            "mires: cannot view " + p.$s + "-byte non-scalar elements as a byte slice",
           ));
         }
         return p;
@@ -4567,7 +4567,7 @@ globalThis.__rt._bv_enable = (() => {
           if (block.sk === undefined) {
             if (p.$l > 0) {
               throw __rt.abort_error(new Error(
-                "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
+                "mires: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
               ));
             }
             return p;
@@ -4576,7 +4576,7 @@ globalThis.__rt._bv_enable = (() => {
             const cap = block.typed.length * block.es;
             if (p.$o < 0 || p.$o + p.$l > cap) {
               throw __rt.abort_error(new Error(
-                "rustc_codegen_js: byte slice of " + p.$l + " bytes at offset " + p.$o +
+                "mires: byte slice of " + p.$l + " bytes at offset " + p.$o +
                   " exceeds " + cap + "-byte scalar storage",
               ));
             }
@@ -4819,7 +4819,7 @@ globalThis.__rt._bv_enable = (() => {
           if (tail !== undefined) return { $b: tail.buf, $o: dst.$o - tail.pad };
           if (block.sk === undefined) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: `write_bytes` of the byte " + byte + " over the byte view of " +
+              "mires: `write_bytes` of the byte " + byte + " over the byte view of " +
                 block.es + "-byte non-scalar elements",
             ));
           }
@@ -4859,7 +4859,7 @@ globalThis.__rt._bv_enable = (() => {
           }
           if (blk.sk === undefined) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: cannot view " + blk.es + "-byte non-scalar elements as a byte array",
+              "mires: cannot view " + blk.es + "-byte non-scalar elements as a byte array",
             ));
           }
           return globalThis.__rt._byte_view(blk.typed, blk.es, blk.sk, false);
@@ -4875,7 +4875,7 @@ globalThis.__rt._bv_enable = (() => {
           if (p.$pv !== undefined) {
             if (p.$o !== p.$po) {
               throw __rt.abort_error(new Error(
-                "rustc_codegen_js: a byte offset moved outside its zero-offset aggregate field",
+                "mires: a byte offset moved outside its zero-offset aggregate field",
               ));
             }
             return p.$pv;
@@ -4908,12 +4908,12 @@ globalThis.__rt._bv_enable = (() => {
           }
           if (block.es !== size) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this heap block already holds " + block.es +
+              "mires: this heap block already holds " + block.es +
                 "-byte elements, so it cannot be read as " + size + "-byte ones",
             ));
           }
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as " + kind,
+            "mires: cannot view " + block.es + "-byte non-scalar elements as " + kind,
           ));
         }
         if (block.es !== size) {
@@ -4925,7 +4925,7 @@ globalThis.__rt._bv_enable = (() => {
             );
           }
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: this heap block already holds " + block.es +
+            "mires: this heap block already holds " + block.es +
               "-byte elements, so it cannot be read as " + size + "-byte ones",
           ));
         }
@@ -4965,7 +4965,7 @@ globalThis.__rt._bv_enable = (() => {
             if (fmul > 1 && bv.size * fmul === size) {
               if (p.$o % size !== 0) {
                 throw __rt.abort_error(new Error(
-                  "rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " +
+                  "mires: byte offset " + p.$o + " is not a multiple of " +
                     size + ", so it does not name an element",
                 ));
               }
@@ -4976,14 +4976,14 @@ globalThis.__rt._bv_enable = (() => {
             return { $b: refuseView(p.$b, p.$o, size, bv.size, true), $o: 0 };
           }
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: this pointer is a byte view of " + bv.size +
+            "mires: this pointer is a byte view of " + bv.size +
               "-byte elements, not of " + size + "-byte ones",
           ));
         }
         if (p.$pv !== undefined) {
           if (p.$o !== p.$po) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: a byte offset moved outside its zero-offset aggregate field",
+              "mires: a byte offset moved outside its zero-offset aggregate field",
             ));
           }
           return p.$pv;
@@ -4994,7 +4994,7 @@ globalThis.__rt._bv_enable = (() => {
           }
           if (p.$o !== 0) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte offset " + p.$o + " leaves its scalar field",
+              "mires: byte offset " + p.$o + " leaves its scalar field",
             ));
           }
           return bv.pr !== undefined
@@ -5003,7 +5003,7 @@ globalThis.__rt._bv_enable = (() => {
         }
         if (p.$o % size !== 0) {
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " +
+            "mires: byte offset " + p.$o + " is not a multiple of " +
               size + ", so it does not name an element",
           ));
         }
@@ -5059,13 +5059,13 @@ globalThis.__rt._bv_enable = (() => {
           if (p.$es === undefined) {
             if (block.es !== size) {
               throw __rt.abort_error(new Error(
-                "rustc_codegen_js: this heap block already holds " + block.es +
+                "mires: this heap block already holds " + block.es +
                   "-byte elements, so it cannot be read as " + size + "-byte ones",
               ));
             }
             if (p.$o % size !== 0) {
               throw __rt.abort_error(new Error(
-                "rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " +
+                "mires: byte offset " + p.$o + " is not a multiple of " +
                   size + ", so it does not name an element",
               ));
             }
@@ -5178,7 +5178,7 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
     if (scalar !== undefined) {
       if (scalar.size !== size) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: a " + scalar.size + "-byte scalar view cannot be scaled as " +
+          "mires: a " + scalar.size + "-byte scalar view cannot be scaled as " +
             size + "-byte elements",
         ));
       }
@@ -5509,11 +5509,11 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
   const parts = globalThis.__rt._scalar_parts(kind);
   if (parts === null || parts.size !== size || !Number.isInteger(p.$o) || p.$o < 0) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: byte offset " + p.$o + " cannot form a " + kind + " scalar view",
+      "mires: byte offset " + p.$o + " cannot form a " + kind + " scalar view",
     ));
   }
   if (p.$b === null || typeof p.$b !== "object" || typeof p.$b.length !== "number") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: a scalar byte view requires contiguous byte storage"));
+    throw __rt.abort_error(new Error("mires: a scalar byte view requires contiguous byte storage"));
   }
   if (globalThis.__rt._scalar_views === null) globalThis.__rt._scalar_views = new WeakMap();
   if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
@@ -5588,7 +5588,7 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
         if (idx >= 0) {
           if (typeof writeFn !== "function") {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: cannot write through a read-only POD pointer view",
+              "mires: cannot write through a read-only POD pointer view",
             ));
           }
           globalThis.__rt._put(srcBuf, idx, writeFn(value));
@@ -5720,7 +5720,7 @@ globalThis.__rt.unproject_field = (p, pairs) => {
     }
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: this pointer does not name a valid offset field of the target aggregate",
+    "mires: this pointer does not name a valid offset field of the target aggregate",
   ));
 };
 
@@ -6510,13 +6510,13 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? size : buf.length * size;
           if (idx >= cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
+              "mires: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
           let elemVal, off;
@@ -6551,13 +6551,13 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? size : buf.length * size;
           if (idx >= cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
+              "mires: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
           let elemProp, off;
@@ -7349,7 +7349,7 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? count : buf.length * count;
@@ -7384,7 +7384,7 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           let elemProp, off;
@@ -7842,7 +7842,7 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
   }
   if (typeof fallback === "function") return fallback(p);
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: cannot reinterpret an initialized " + fromSize +
+    "mires: cannot reinterpret an initialized " + fromSize +
       "-byte aggregate pointer as a " + toSize + "-byte element pointer",
   ));
 };
@@ -7881,9 +7881,9 @@ globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv) => {
   const refuse = () => {
     throw __rt.abort_error(new Error(
       origScale !== undefined
-        ? "rustc_codegen_js: this pointer is a byte view of " + origScale +
+        ? "mires: this pointer is a byte view of " + origScale +
             "-byte elements, not of " + size + "-byte ones"
-        : "rustc_codegen_js: this pointer is not a byte view of " + size +
+        : "mires: this pointer is not a byte view of " + size +
             "-byte elements, so it cannot be cast back to one",
     ));
   };
@@ -7929,7 +7929,7 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
   }
   if (p === null || typeof p !== "object") {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer is not a byte view of " + size +
+      "mires: this pointer is not a byte view of " + size +
         "-byte elements, so it cannot be cast back to one",
     ));
   }
@@ -7964,20 +7964,20 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
         return { $b: globalThis.__rt._unscale_refuse_view(buf, p.$o, size, p.$s), $o: 0 };
       }
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: this pointer is a byte view of " + p.$s +
+        "mires: this pointer is a byte view of " + p.$s +
           "-byte elements, not of " + size + "-byte ones",
       ));
     }
     if (p.$o % size !== 0) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " +
+        "mires: byte offset " + p.$o + " is not a multiple of " +
           size + ", so it does not name an element",
       ));
     }
     if (p.$pv !== undefined) {
       if (p.$o !== p.$po) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: a byte offset moved outside its zero-offset aggregate field",
+          "mires: a byte offset moved outside its zero-offset aggregate field",
         ));
       }
       return p.$pv;
@@ -8002,7 +8002,7 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
     return { $b: globalThis.__rt._unscale_refuse_view(p.$b, p.$o, size), $o: 0 };
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: this pointer is not a byte view of " + size +
+    "mires: this pointer is not a byte view of " + size +
       "-byte elements, so it cannot be cast back to one",
   ));
 };
@@ -8144,13 +8144,13 @@ globalThis.__rt.thin = (p, size, signed) => {
       if (block !== undefined && block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined) {
         if (block.es !== size) {
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: this heap block already holds " + block.es +
+            "mires: this heap block already holds " + block.es +
               "-byte elements, so it cannot be read as " + size + "-byte ones",
           ));
         }
         if (p.$o % size !== 0) {
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " +
+            "mires: byte offset " + p.$o + " is not a multiple of " +
               size + ", so it does not name an element",
           ));
         }
@@ -8332,7 +8332,7 @@ globalThis.__rt.unwindow = (p, width) => {
     return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
   }
   if (p === null || typeof p !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name an array"));
+    throw __rt.abort_error(new Error("mires: this pointer does not name an array"));
   }
   // A bare array is the *reference* form of `&[E; N]` being reinterpreted as a thin
   // pointer (`Arguments::new`'s `&[u8; N] -> NonNull<u8>` transmute): the pointer to
@@ -8514,7 +8514,7 @@ globalThis.__rt._decoder = {
 };
 
 globalThis.__rt._str_memo_bufs = null;
-globalThis.__rt._str_memo_tag = Symbol("rustc_codegen_js.str_memo");
+globalThis.__rt._str_memo_tag = Symbol("mires.str_memo");
 
 // detach_str_memo(p): when a `*const str` backed by a memoized `&str` byte view
 // (`bstr_bytes`, `bstr_bytes_const`, `bstr_utf8_bytes`) crosses a const->mut
@@ -10637,11 +10637,11 @@ globalThis.__rt._blocks = {
     return true;
   },
 };
-const _blk = Symbol("rustc_codegen_js.blk");
-globalThis.__rt._blk = typeof _blk === "symbol" ? _blk : Symbol("rustc_codegen_js.blk");
-globalThis.__rt._freed = Symbol("rustc_codegen_js.freed");
+const _blk = Symbol("mires.blk");
+globalThis.__rt._blk = typeof _blk === "symbol" ? _blk : Symbol("mires.blk");
+globalThis.__rt._freed = Symbol("mires.freed");
 let _has_freed_ta = false;
-globalThis.__rt._retyped = Symbol("rustc_codegen_js.retyped");
+globalThis.__rt._retyped = Symbol("mires.retyped");
 let _has_retyped = false;
 // Stack arrays reached through `MaybeUninit<u8>` need the same one-time scale
 // bookkeeping without becoming heap blocks. In particular, `_put` must not
@@ -10658,7 +10658,7 @@ globalThis.__rt._heap_block = (buf) => {
   if (block !== undefined) return block;
   if (buf != null && buf[globalThis.__rt._freed] === true) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer names a heap block that has been freed",
+      "mires: this pointer names a heap block that has been freed",
     ));
   }
   return undefined;
@@ -10828,7 +10828,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
     if (cl !== undefined && block.cl === undefined) block.cl = cl;
     if (isRaw || fromBv || (bv === null && size > 1 && p.$o !== 0)) {
       if (size > 1 && p.$o !== 0) {
-        if (p.$o % size !== 0) throw __rt.abort_error(new Error("rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element"));
+        if (p.$o % size !== 0) throw __rt.abort_error(new Error("mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element"));
         return { $b: active, $o: p.$o / size };
       }
       return { $b: active, $o: p.$o };
@@ -10866,14 +10866,14 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
           }
         }
       }
-      throw __rt.abort_error(new Error("rustc_codegen_js: this heap block already holds " + block.es + "-byte elements, so it cannot be read as " + size + "-byte ones"));
+      throw __rt.abort_error(new Error("mires: this heap block already holds " + block.es + "-byte elements, so it cannot be read as " + size + "-byte ones"));
     }
-    if (block.zeroed && block.bytes % size !== 0) throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + block.bytes + " bytes is not a whole number of " + size + "-byte elements"));
+    if (block.zeroed && block.bytes % size !== 0) throw __rt.abort_error(new Error("mires: a heap block of " + block.bytes + " bytes is not a whole number of " + size + "-byte elements"));
   }
   const byte_off = isRaw || fromBv ? p.$o : p.$o * block.es;
-  if (byte_off % size !== 0) throw __rt.abort_error(new Error("rustc_codegen_js: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
+  if (byte_off % size !== 0) throw __rt.abort_error(new Error("mires: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
   if (block.zeroed && mk == null) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: a zeroed heap block cannot be read as " + size + "-byte elements, because this backend cannot spell a zero one"));
+    throw __rt.abort_error(new Error("mires: a zeroed heap block cannot be read as " + size + "-byte elements, because this backend cannot spell a zero one"));
   }
   const length = Math.floor(block.bytes / size);
   // Zeroed TypedArray backing (`alloc_zeroed` -> `Uint8Array`):
@@ -11021,7 +11021,7 @@ globalThis.__rt.unscale_uninit = (p, size, mk, cl) => {
   if (block === undefined) {
     if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: uninitialized storage does not have an array backing buffer",
+        "mires: uninitialized storage does not have an array backing buffer",
       ));
     }
     block = globalThis.__rt._uninit_blocks.get(raw);
@@ -11098,14 +11098,14 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   }
   if (buf === null || buf === undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: a pointer with no buffer cannot be reshaped into a " +
+      "mires: a pointer with no buffer cannot be reshaped into a " +
         "header plus an unsized tail",
     ));
   }
   const block = globalThis.__rt._heap_block(buf);
   if (block === undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer does not name a live heap block, so it " +
+      "mires: this pointer does not name a live heap block, so it " +
         "cannot be reshaped into a header plus an unsized tail",
     ));
   }
@@ -11116,7 +11116,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   if (block.hdr !== undefined) {
     if (block.es !== tail_es) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: this heap block holds a tail of " + block.es +
+        "mires: this heap block holds a tail of " + block.es +
           "-byte elements, so it cannot be read as one of " + tail_es +
           "-byte ones",
       ));
@@ -11125,14 +11125,14 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   }
   if (header_mk === null || header_mk === undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this backend cannot spell the header of a struct with " +
+      "mires: this backend cannot spell the header of a struct with " +
         "an unsized tail, so its block cannot be reshaped",
     ));
   }
   for (let i = 0; i < active.length; i++) {
     if (active[i] !== undefined) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: this heap block has already been written, so it " +
+        "mires: this heap block has already been written, so it " +
           "cannot be reshaped into a header plus an unsized tail",
       ));
     }
@@ -11329,7 +11329,7 @@ globalThis.__rt.dealloc = (p, size, align) => {
     block = buf === null ? undefined : globalThis.__rt._blk_get(buf);
   }
   if (block === undefined) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name a live heap block, so it cannot be deallocated"));
+    throw __rt.abort_error(new Error("mires: this pointer does not name a live heap block, so it cannot be deallocated"));
   }
   const active = block.typed !== undefined ? block.typed : buf;
   if (buf != null) buf[_blk] = undefined;
@@ -11389,16 +11389,16 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
   }
   const block = buf === null ? undefined : globalThis.__rt._heap_block(buf);
   if (block === undefined) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name a live heap block, so it cannot be reallocated"));
+    throw __rt.abort_error(new Error("mires: this pointer does not name a live heap block, so it cannot be reallocated"));
   }
   const isTail = block.split !== undefined && block.split.tail === true;
   if (isTail) {
     const sp = block.split;
     if (new_size < sp.pad || (new_size - sp.pad) % sp.es !== 0) {
-      throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + new_size + " bytes is not a whole number of " + sp.es + "-byte elements"));
+      throw __rt.abort_error(new Error("mires: a heap block of " + new_size + " bytes is not a whole number of " + sp.es + "-byte elements"));
     }
   } else if (new_size % block.es !== 0) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + new_size + " bytes is not a whole number of " + block.es + "-byte elements"));
+    throw __rt.abort_error(new Error("mires: a heap block of " + new_size + " bytes is not a whole number of " + block.es + "-byte elements"));
   }
   const active = block.typed !== undefined ? block.typed : buf;
   if (ArrayBuffer.isView(active)) {
@@ -11528,7 +11528,7 @@ globalThis.__rt.unscale_1_ind = (p, mk, rd, wr) => {
 // engine does.
 globalThis.__rt.alloc_error = (size, align) => {
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: memory allocation of " + size + " bytes failed",
+    "mires: memory allocation of " + size + " bytes failed",
   ));
 };
 
@@ -11585,7 +11585,7 @@ globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
   if (zeroed) {
     if (mk == null) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: a zeroed heap block cannot be initialized for this element type",
+        "mires: a zeroed heap block cannot be initialized for this element type",
       ));
     }
     for (let i = 0; i < cap; i++) {
@@ -11880,7 +11880,7 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
       if (state.done || state.polling) return;
       state.scheduled = false;
       state.polling = true;
-      const ukey = Symbol.for("rustc_codegen_js.unwind-state.v1");
+      const ukey = Symbol.for("mires.unwind-state.v1");
       const ust = globalThis[ukey];
       const savedUnwind = ust ? ust.d : 0;
       try {
@@ -11931,7 +11931,7 @@ globalThis.__rt._typed_array = ((prototype) => ({
 }))(Object.getPrototypeOf(Uint8Array.prototype));
 
 // u8array_from_bytes(s): a Rust byte slice `{ buf, off, len }` copied into a
-// fresh exact-length `Uint8Array` (mires-js `JsUint8Array::from_slice`). One
+// fresh exact-length `Uint8Array` (mires `JsUint8Array::from_slice`). One
 // host operation per conversion: the loop is here, not one boundary call per
 // byte in the program. The result never aliases Rust storage. A store into a
 // `Uint8Array` wraps, so an `i8` element is read as its byte, and typed
@@ -11971,12 +11971,12 @@ globalThis.__rt.u8array_from_bytes = (s) => {
     // Reported below, without reading the value that was thrown.
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: this value is not a Rust byte slice, so it cannot be copied into a Uint8Array",
+    "mires: this value is not a Rust byte slice, so it cannot be copied into a Uint8Array",
   ));
 };
 
 // u8array_length(view): the length of a `Uint8Array` from its internal slots
-// (mires-js `JsUint8Array::len`), so an own `length` property cannot shadow
+// (mires `JsUint8Array::len`), so an own `length` property cannot shadow
 // it. A detached view has length zero. No host code runs: anything that is not
 // a `Uint8Array` -- a Proxy, another typed array, a host value a declaration
 // mistyped -- is refused with the same `TypeError` a mismatched host read
@@ -11990,7 +11990,7 @@ globalThis.__rt.u8array_length = (view) => {
 };
 
 // u8array_into_bytes(src, dst): a `Uint8Array`'s bytes written into the Rust
-// byte slice `dst` (mires-js `JsUint8Array::copy_to_slice` and `to_vec`, which
+// byte slice `dst` (mires `JsUint8Array::copy_to_slice` and `to_vec`, which
 // size `dst` from `u8array_length`). The lengths are checked again here, from
 // the internal slots, so the helper is fail-closed on its own: a mismatch
 // aborts before anything is written. The writes are the element stores Rust
@@ -12000,7 +12000,7 @@ globalThis.__rt.u8array_into_bytes = (src, dst) => {
   const len = dst.$l;
   if (globalThis.__rt.u8array_length(src) !== len) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: a Uint8Array does not hold as many bytes as its Rust destination",
+      "mires: a Uint8Array does not hold as many bytes as its Rust destination",
     ));
   }
   const buf = dst.$b;
@@ -13034,12 +13034,12 @@ globalThis.__rt.nv_reserve_f64 = (v, used, add, minCap, exact, maxElems) => {
 // Std-support helpers. Append below, do not reorder.
 globalThis.__rt.js_eprint_str = (s) => console.error(s);
 globalThis.__rt._panic_errors = () => {
-  const key = Symbol.for("rustc_codegen_js.panic-errors.v1");
+  const key = Symbol.for("mires.panic-errors.v1");
   return globalThis[key] || (globalThis[key] = new WeakSet());
 };
 globalThis.__rt.is_panic = (error) => __rt._panic_errors().has(error);
 globalThis.__rt._unwind_state = () => {
-  const key = Symbol.for("rustc_codegen_js.unwind-state.v1");
+  const key = Symbol.for("mires.unwind-state.v1");
   return globalThis[key] || (globalThis[key] = { d: 0 });
 };
 globalThis.__rt.unwind_enter = (error) => {
@@ -13078,7 +13078,7 @@ globalThis.__rt.js_catch_unwind = (fn, arg) => {
 // Wave 2: Unified closure bridge, HostBox direct GC handles, and class FinalizationRegistry.
 // Append below, do not reorder.
 globalThis.__rt._drop_fr = () => {
-  const key = Symbol.for("rustc_codegen_js.drop-fr.v1");
+  const key = Symbol.for("mires.drop-fr.v1");
   let reg = globalThis[key];
   if (reg === undefined) {
     reg = typeof FinalizationRegistry === "function"

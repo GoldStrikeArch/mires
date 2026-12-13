@@ -1686,7 +1686,7 @@ impl<'a> JsCx<'a> {
         if !is_str_tail && !matches!(tail_kind, Some(TypeKind::Slice(_))) {
             return Ok((
                 JsPlace::Var(self.zombie(format!(
-                    "a struct with a `{}` tail is not supported by rustc_codegen_js; only a slice, \
+                    "a struct with a `{}` tail is not supported by mires; only a slice, \
                      `str`, or `dyn` tail is supported",
                     self.type_display(tail_ty),
                 ))),

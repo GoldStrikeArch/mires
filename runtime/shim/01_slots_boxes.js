@@ -128,7 +128,7 @@ globalThis.__rt.box = (value) => {
 globalThis.__rt.prefix = (p, key, size) => {
   if (p === null || typeof p !== "object" || !("$b" in p)) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: a zero-offset aggregate field was projected from a pointer without a slot",
+      "mires: a zero-offset aggregate field was projected from a pointer without a slot",
     ));
   }
   return { $b: p.$b[p.$o], $o: key, $pr: p, $ps: size };
@@ -142,7 +142,7 @@ globalThis.__rt.unproject = (p, key) => {
     p.$o !== key || p.$pr === undefined
   ) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer does not name the required zero-offset aggregate field",
+      "mires: this pointer does not name the required zero-offset aggregate field",
     ));
   }
   return p.$pr;
@@ -162,7 +162,7 @@ globalThis.__rt.unproject = (p, key) => {
 globalThis.__rt._named = (p, op) => {
   if (p !== null && typeof p === "object" && p.$b === undefined && "$b" in p) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: `" + op + "` on a pointer that was offset from an address with no " +
+      "mires: `" + op + "` on a pointer that was offset from an address with no " +
         "provenance",
     ));
   }
@@ -290,7 +290,7 @@ function _slice_from_parts_slow(p, len, byte) {
     } else return { $b: a, $o: 0, $l: len };
   }
   if (p.$s !== undefined) {
-    if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
+    if (len > 0) throw __rt.abort_error(new Error("mires: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
     return { $b: p.$b, $o: p.$o, $l: 0, $s: p.$s };
   }
   if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object") {
@@ -299,9 +299,9 @@ function _slice_from_parts_slow(p, len, byte) {
       if (len > 0) {
         throw __rt.abort_error(new Error(
           ur.origScale !== undefined
-            ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
+            ? "mires: this pointer is a byte view of " + ur.origScale +
                 "-byte elements, not of " + ur.size + "-byte ones"
-            : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+            : "mires: this pointer is not a byte view of " + ur.size +
                 "-byte elements, so it cannot be cast back to one",
         ));
       }

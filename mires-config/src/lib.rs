@@ -1208,8 +1208,8 @@ mod tests {
         assert!(!is_valid_cfg_ident("foo-bar"));
 
         assert_eq!(
-            check_cfg_expr("topcoat_client").as_deref(),
-            Some("cfg(topcoat_client)")
+            check_cfg_expr("web_client").as_deref(),
+            Some("cfg(web_client)")
         );
         assert_eq!(
             check_cfg_expr(" mode = \"csr\" ").as_deref(),
@@ -1219,12 +1219,12 @@ mod tests {
         assert_eq!(check_cfg_expr("bad-key=\"v\""), None);
         assert_eq!(check_cfg_expr(""), None);
 
-        let flag = CfgSpec::parse(" topcoat_client ").unwrap();
-        assert_eq!(flag, CfgSpec::Flag("topcoat_client".to_owned()));
-        assert_eq!(flag.key(), "topcoat_client");
+        let flag = CfgSpec::parse(" web_client ").unwrap();
+        assert_eq!(flag, CfgSpec::Flag("web_client".to_owned()));
+        assert_eq!(flag.key(), "web_client");
         assert_eq!(flag.value(), None);
-        assert_eq!(flag.to_string(), "topcoat_client");
-        assert_eq!(flag.check_cfg_expr(), "cfg(topcoat_client)");
+        assert_eq!(flag.to_string(), "web_client");
+        assert_eq!(flag.check_cfg_expr(), "cfg(web_client)");
 
         let kv = CfgSpec::parse(" mode = \"csr\" ").unwrap();
         assert_eq!(

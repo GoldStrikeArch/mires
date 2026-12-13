@@ -955,9 +955,7 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
         // Already resolved ahead of this loop so that an explicit option wins.
         "js-profile" => {}
         _ => {
-            dcx.warn(&format!(
-                "`-Cllvm-args={arg}` is not understood by rustc_codegen_js"
-            ));
+            dcx.warn(&format!("`-Cllvm-args={arg}` is not understood by mires"));
         }
     }
 }

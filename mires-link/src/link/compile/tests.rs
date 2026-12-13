@@ -1981,7 +1981,7 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
     );
     let read = read_object(&obj_bytes)
         .expect("valid object")
-        .expect("rcgjs object");
+        .expect("mires object");
     let mut pristine_table = BTreeMap::new();
     for mut entry in read.items {
         assert!(entry

@@ -925,7 +925,7 @@ impl Intrinsic<'_, '_> {
                 None => return Ok(None),
             },
             "offset_of" | "field_offset" => self.unsupported(format!(
-                "`{name}` is not supported by rustc_codegen_js: a struct is a JavaScript object, \
+                "`{name}` is not supported by mires: a struct is a JavaScript object, \
                  which has no byte offsets"
             )),
             // The discriminant **number**, never the tag: the result wraps the raw integer and a
@@ -1180,9 +1180,9 @@ impl Intrinsic<'_, '_> {
             }
             _ => match table.unsized_tail(ty) {
                 Some(_) => self.size_of_tail(ty, size),
-                None => Ok(self.unsupported(
-                    "the size of this type is not known to rustc_codegen_js".to_owned(),
-                )),
+                None => {
+                    Ok(self.unsupported("the size of this type is not known to mires".to_owned()))
+                }
             },
         }
     }
@@ -1221,8 +1221,7 @@ impl Intrinsic<'_, '_> {
             cur = table.peeled(tail.ty);
         }
         let Some(&(_, outer_align)) = layers.first() else {
-            return Ok(self
-                .unsupported("the size of this type is not known to rustc_codegen_js".to_owned()));
+            return Ok(self.unsupported("the size of this type is not known to mires".to_owned()));
         };
         let round_up = |value: Expr, align_expr: Expr| -> Expr {
             jsast::binary(
@@ -1342,7 +1341,7 @@ impl Intrinsic<'_, '_> {
             }
             _ => Ok(self.unsupported(
                 "the size of a struct whose tail is not a slice, `str`, or `dyn` is not known to \
-                 rustc_codegen_js"
+                 mires"
                     .to_owned(),
             )),
         }
@@ -1666,11 +1665,13 @@ impl Intrinsic<'_, '_> {
             vec![dst, value, count]
         } else {
             let Some(zero) = self.cx.zero_value_for_heap_plan(peeled, self.cx.heap()) else {
-                return vec![jsast::expr_stmt(self.cx.zombie(
-                    "`write_bytes` is not supported by rustc_codegen_js for this pointee: a byte \
+                return vec![jsast::expr_stmt(
+                    self.cx.zombie(
+                        "`write_bytes` is not supported by mires for this pointee: a byte \
                      pattern names a value only for a one byte pointee, and zero for a scalar one"
-                        .to_owned(),
-                ))];
+                            .to_owned(),
+                    ),
+                )];
             };
             vec![dst, byte, count, zero]
         };
@@ -1741,7 +1742,7 @@ impl Intrinsic<'_, '_> {
             )));
         }
         Ok(self.unsupported(
-            "`raw_eq` is not supported by rustc_codegen_js for this pointee: the bytes of a \
+            "`raw_eq` is not supported by mires for this pointee: the bytes of a \
              value are not observable in a model where a value is a JavaScript object"
                 .to_owned(),
         ))

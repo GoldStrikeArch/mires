@@ -25,11 +25,11 @@ impl Intrinsic<'_, '_> {
         Ok(Some(match name {
             "abort" => Outcome::Done(vec![jsast::expr_stmt(shim_call(
                 ShimHelper::JsAbort,
-                vec![jsast::string("rustc_codegen_js: `abort` intrinsic")],
+                vec![jsast::string("mires: `abort` intrinsic")],
             ))]),
-            "unreachable" => Outcome::Done(vec![jsast::throw_abort(
-                "rustc_codegen_js: entered unreachable code",
-            )]),
+            "unreachable" => {
+                Outcome::Done(vec![jsast::throw_abort("mires: entered unreachable code")])
+            }
             "breakpoint" => Outcome::Done(vec![jsast::comment("`breakpoint` intrinsic")]),
             "cold_path"
             | "assume"
@@ -128,7 +128,7 @@ impl Intrinsic<'_, '_> {
                 Outcome::Value(jsast::num(0))
             }
             "return_address" => self.unsupported(
-                "`return_address` is not supported by rustc_codegen_js: a JavaScript call stack \
+                "`return_address` is not supported by mires: a JavaScript call stack \
                  has no addresses"
                     .to_owned(),
             ),
@@ -248,7 +248,7 @@ impl Intrinsic<'_, '_> {
                 }
             },
             "ptr_mask" => self.unsupported(
-                "`ptr_mask` is not supported by rustc_codegen_js: masking the bits of a pointer                  has no meaning in a model where a pointer is a buffer and a key rather than an                  address"
+                "`ptr_mask` is not supported by mires: masking the bits of a pointer                  has no meaning in a model where a pointer is a buffer and a key rather than an                  address"
                     .to_owned(),
             ),
             _ => return Ok(None),
@@ -297,8 +297,7 @@ impl Intrinsic<'_, '_> {
             Some(TypeKind::Slice(_))
         ) {
             return Ok(self.unsupported(
-                "`slice_get_unchecked` on a non-slice is not supported by rustc_codegen_js"
-                    .to_owned(),
+                "`slice_get_unchecked` on a non-slice is not supported by mires".to_owned(),
             ));
         }
         let slice = self.arg(0)?;
@@ -384,7 +383,7 @@ impl Intrinsic<'_, '_> {
                     return Ok(Some(
                         self.unsupported(
                             "an atomic compare and exchange on this type is not supported by \
-                         rustc_codegen_js: values of that type have no atomic equality"
+                         mires: values of that type have no atomic equality"
                                 .to_owned(),
                         ),
                     ));
@@ -410,7 +409,7 @@ impl Intrinsic<'_, '_> {
         if matches!(name, "max" | "min" | "umax" | "umin") {
             if !value::compares_by_value(table, pointee) {
                 return Ok(Err(self.unsupported(format!(
-                    "an atomic `{name}` on this type is not supported by rustc_codegen_js"
+                    "an atomic `{name}` on this type is not supported by mires"
                 ))));
             }
             let take_operand = if name.ends_with("max") {
@@ -422,7 +421,7 @@ impl Intrinsic<'_, '_> {
         }
         let Some((signed, bits)) = table.int_info(pointee) else {
             return Ok(Err(self.unsupported(format!(
-                "an atomic `{name}` on this type is not supported by rustc_codegen_js"
+                "an atomic `{name}` on this type is not supported by mires"
             ))));
         };
         let repr = table.int_repr(pointee);

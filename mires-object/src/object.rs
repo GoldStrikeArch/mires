@@ -389,7 +389,7 @@ impl fmt::Display for ObjectError {
         match self {
             ObjectError::Format { found } => write!(
                 f,
-                "this object holds an rcgjs item table in format {found}, and this backend reads \
+                "this object holds a mires item table in format {found}, and this backend reads \
                  format {FORMAT_VERSION}: it was written by another build of the backend. Rebuild \
                  everything this program links against, the sysroot included \
                  (`cargo mires sysroot --clean`)"
@@ -401,9 +401,9 @@ impl fmt::Display for ObjectError {
                  this program links against, the sysroot included \
                  (`cargo mires sysroot --clean`)"
             ),
-            ObjectError::Corrupt(message) => write!(f, "corrupt rcgjs object: {message}"),
+            ObjectError::Corrupt(message) => write!(f, "corrupt mires object: {message}"),
             ObjectError::Item { name, message } => {
-                write!(f, "rcgjs item `{name}`: {message}")
+                write!(f, "mires item `{name}`: {message}")
             }
         }
     }

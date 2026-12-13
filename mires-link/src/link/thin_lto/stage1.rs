@@ -6132,7 +6132,7 @@ mod tests {
         );
         let read = read_object(&bytes)
             .expect("valid object")
-            .expect("contains rcgjs object");
+            .expect("contains mires object");
 
         let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         for item in read.items {
@@ -7308,7 +7308,7 @@ mod tests {
         );
         read_object(&bytes)
             .expect("valid object")
-            .expect("contains rcgjs object")
+            .expect("contains mires object")
             .items
     }
 
@@ -8429,7 +8429,7 @@ mod tests {
         for bytes in objects {
             let read = read_object(bytes)
                 .expect("read test object")
-                .expect("valid rcgjs object");
+                .expect("valid mires object");
             for item in read.items {
                 assert!(
                     item.jir.body().is_none(),

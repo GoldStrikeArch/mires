@@ -109,7 +109,7 @@ globalThis.__rt._decoder = {
 };
 
 globalThis.__rt._str_memo_bufs = null;
-globalThis.__rt._str_memo_tag = Symbol("rustc_codegen_js.str_memo");
+globalThis.__rt._str_memo_tag = Symbol("mires.str_memo");
 
 // detach_str_memo(p): when a `*const str` backed by a memoized `&str` byte view
 // (`bstr_bytes`, `bstr_bytes_const`, `bstr_utf8_bytes`) crosses a const->mut

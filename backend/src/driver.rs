@@ -92,7 +92,7 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
             MonoItem::GlobalAsm(item_id) => {
                 let def_id = item_id.owner_id.to_def_id();
                 let span = tcx.def_span(def_id);
-                let message = "`global_asm!` is not supported by rustc_codegen_js".to_string();
+                let message = "`global_asm!` is not supported by mires".to_string();
                 let zombies = vec![Zombie {
                     loc: tcx.sess.source_map().span_to_diagnostic_string(span),
                     message: message.clone(),

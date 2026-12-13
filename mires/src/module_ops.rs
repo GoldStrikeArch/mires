@@ -31,7 +31,7 @@
     mires,
     allow(
         unsafe_code,
-        reason = "module_ops marker link_section lowered by rustc_codegen_js"
+        reason = "module_ops marker link_section lowered by mires"
     )
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.init"))]
@@ -65,7 +65,7 @@ pub fn js_init<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
     mires,
     allow(
         unsafe_code,
-        reason = "module_ops marker link_section lowered by rustc_codegen_js"
+        reason = "module_ops marker link_section lowered by mires"
     )
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.once"))]
@@ -94,7 +94,7 @@ pub fn js_once<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
     mires,
     allow(
         unsafe_code,
-        reason = "module_ops marker link_section lowered by rustc_codegen_js"
+        reason = "module_ops marker link_section lowered by mires"
     )
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.importchunk"))]
@@ -115,7 +115,7 @@ pub fn import_chunk(chunk_name: &'static str) -> crate::Promise {
     mires,
     allow(
         unsafe_code,
-        reason = "module_ops marker link_section lowered by rustc_codegen_js"
+        reason = "module_ops marker link_section lowered by mires"
     )
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.importchunk"))]

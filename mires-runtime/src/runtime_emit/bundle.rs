@@ -631,9 +631,7 @@ fn render_lexical_shim(
         );
     }
     if has_err_helper {
-        output.push(
-            "function $rt_err(m) { return new Error(\"rustc_codegen_js: \" + m); }".to_owned(),
-        );
+        output.push("function $rt_err(m) { return new Error(\"mires: \" + m); }".to_owned());
     }
     if !body.is_empty() {
         output.push(body);
@@ -932,11 +930,11 @@ pub(super) fn rewrite_rt_refs(source: &str) -> String {
     out
 }
 
-/// Factors repeated `new Error(<ws>"rustc_codegen_js: ...)` prefixes into `$rt_err(<ws>"...)`
+/// Factors repeated `new Error(<ws>"mires: ...)` prefixes into `$rt_err(<ws>"...)`
 /// when at least two sites appear in `body`.
 fn dedup_err_prefix(body: &str) -> (String, bool) {
     const NEEDLE: &str = "new Error(";
-    const PREFIX: &str = "\"rustc_codegen_js: ";
+    const PREFIX: &str = "\"mires: ";
     let mut matches = Vec::new();
     let mut cursor = 0;
     while let Some(rel) = body[cursor..].find(NEEDLE) {

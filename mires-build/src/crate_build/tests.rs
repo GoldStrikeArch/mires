@@ -88,14 +88,14 @@ fn profile_from_env_maps_release_and_dev() {
 #[test]
 fn check_cfg_directives_cover_mires_and_custom_cfgs() {
     let builder = Crate::new("../client")
-        .cfg("topcoat_client")
+        .cfg("web_client")
         .cfg("mode=\"csr\"")
-        .cfg("topcoat_client");
+        .cfg("web_client");
     assert_eq!(
         builder.common.check_cfg_directives(),
         vec![
             "cargo::rustc-check-cfg=cfg(mires)".to_owned(),
-            "cargo::rustc-check-cfg=cfg(topcoat_client)".to_owned(),
+            "cargo::rustc-check-cfg=cfg(web_client)".to_owned(),
             "cargo::rustc-check-cfg=cfg(mode,values(any()))".to_owned(),
         ]
     );
@@ -248,12 +248,12 @@ fn builder_methods_populate_all_cargo_mires_flags() {
         .debug_names(true)
         .format(ModuleFormat::Esm)
         .runtime(RuntimeMode::External)
-        .shim_module("topcoat-dom")
+        .shim_module("host-dom")
         .dts(false)
         .source_map(false)
         .npm(true)
         .panic_mode(PanicMode::Abort)
-        .cfg("topcoat_client")
+        .cfg("web_client")
         .cfg("mode=\"hydrate\"")
         .chunk("app", "boot")
         .chunk("counter", "mount_counter")
@@ -294,14 +294,14 @@ fn builder_methods_populate_all_cargo_mires_flags() {
             "--runtime",
             "external",
             "--shim-module",
-            "topcoat-dom",
+            "host-dom",
             "--no-dts",
             "--no-source-map",
             "--npm",
             "--panic",
             "abort",
             "--cfg",
-            "topcoat_client",
+            "web_client",
             "--cfg",
             "mode=\"hydrate\"",
             "--chunk",

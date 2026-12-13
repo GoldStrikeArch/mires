@@ -421,7 +421,7 @@ pub(super) fn byte_string_facades(
         }
         let refuse = |why: &str| {
             dcx.err(format!(
-                "rustc_codegen_js: cannot give the exported `{}` a string boundary facade: {why}",
+                "mires: cannot give the exported `{}` a string boundary facade: {why}",
                 name.as_str()
             ))
         };

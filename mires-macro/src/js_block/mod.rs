@@ -146,7 +146,7 @@ impl Js {
                 #[inline(never)]
                 #[allow(
                     unused_variables,
-                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
+                    reason = "marker body is a placeholder lowered by mires"
                 )]
                 pub(super) fn __mires_js_block(
                     #(#parameters: #rt::JsValue),*

@@ -853,7 +853,7 @@ fn emit_marker_fn(
         // emission, and the signature is the declaration's own.
         #[allow(
             unused_variables,
-            reason = "marker body is a placeholder lowered by rustc_codegen_js"
+            reason = "marker body is a placeholder lowered by mires"
         )]
         #vis #signature {
             // Never runs: the backend replaces every call by its `link_section`. Reaching this

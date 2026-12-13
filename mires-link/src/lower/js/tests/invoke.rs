@@ -157,7 +157,7 @@ const assert = require('node:assert/strict');
 let trace, failAt, cleanupThrows, outerThrows, thrown, replacement;
 let abort;
 try { __rt.js_abort('panic'); } catch (error) { abort = error; }
-const trap = __rt.abort_error(new Error('rustc_codegen_js: entered unreachable code'));
+const trap = __rt.abort_error(new Error('mires: entered unreachable code'));
 const revoked = Proxy.revocable({}, {}); revoked.revoke();
 const inputs = [undefined, null, false, 0, -0, NaN, 'error', Symbol('error'), {},
   new Error('rust abort: panic'), revoked.proxy, abort, trap];
@@ -1133,7 +1133,7 @@ for (thrown of [undefined, null, {}, Symbol('error'), new Error('error'), abort]
   try { entry(false, {$b: [7], $o: 0}); } catch (error) { value = error; caught = true; }
   assert.equal(caught, true);
   if (fail) assert.ok(Object.is(value, thrown));
-  else { assert.equal(value.message, 'rustc_codegen_js: entered unreachable code'); assert.equal(__rt.is_abort(value), true); }
+  else { assert.equal(value.message, 'mires: entered unreachable code'); assert.equal(__rt.is_abort(value), true); }
   assert.deepEqual(trace, fail && thrown !== abort ? [['step', 1, 7], ['cleanup', 1, 7], 'outer'] : [['step', 1, 7]]);
   checks++;
 }

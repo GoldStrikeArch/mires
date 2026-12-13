@@ -1062,7 +1062,7 @@ impl<'a> JsCx<'a> {
                 return Ok(value);
             }
             return Ok(self.zombie(format!(
-                "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`: the \
+                "mires cannot cast a pointer to `{}` into a pointer to `{}`: the \
                  vtable metadata of the tail is not carried by the source pointer",
                 self.type_display(from),
                 self.type_display(to),
@@ -1081,7 +1081,7 @@ impl<'a> JsCx<'a> {
             Some(TypeKind::Str) => 1,
             _ => {
                 return Ok(self.zombie(format!(
-                    "a struct with a `{}` tail is not supported by rustc_codegen_js; only a slice, \
+                    "a struct with a `{}` tail is not supported by mires; only a slice, \
                      `str`, or `dyn` tail is supported",
                     self.type_display(tail_ty),
                 )));
@@ -1103,7 +1103,7 @@ impl<'a> JsCx<'a> {
             Some(TypeKind::Slice(_) | TypeKind::Str)
         ) {
             return Ok(self.zombie(format!(
-                "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`: the \
+                "mires cannot cast a pointer to `{}` into a pointer to `{}`: the \
                  length of the tail is not carried by the source pointer",
                 self.type_display(from),
                 self.type_display(to),

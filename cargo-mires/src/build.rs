@@ -2108,14 +2108,14 @@ export function add(a, b) { return a + b; }
             Some("-C opt-level=2"),
             Some("deadbeef"),
             &[
-                CfgSpec::parse("topcoat_client").unwrap(),
+                CfgSpec::parse("web_client").unwrap(),
                 CfgSpec::parse("mode=\"csr\"").unwrap(),
             ],
         );
         assert!(flags.starts_with("-C opt-level=2 "));
         assert!(flags.contains("--cfg mires --check-cfg=cfg(mires)"));
         assert!(flags.contains("--cfg mires_build_fp=\"deadbeef\""));
-        assert!(flags.contains("--cfg topcoat_client --check-cfg=cfg(topcoat_client)"));
+        assert!(flags.contains("--cfg web_client --check-cfg=cfg(web_client)"));
         assert!(flags.contains("--cfg mode=\"csr\" --check-cfg=cfg(mode,values(any()))"));
     }
 
@@ -2172,7 +2172,7 @@ export function add(a, b) { return a + b; }
         );
 
         ctx.config.runtime = ResolvedRuntime::External {
-            shim_module: "topcoat-dom".to_owned(),
+            shim_module: "host-dom".to_owned(),
         };
         assert_eq!(external_shim_relative_path(&ctx.config), None);
 
@@ -2286,10 +2286,10 @@ export function add(a, b) { return a + b; }
         )
         .unwrap();
 
-        // No explicit chunks configured; runtime is External with bare specifier (`topcoat-dom`).
+        // No explicit chunks configured; runtime is External with bare specifier (`host-dom`).
         let mut ctx = sample_context(out_dir.clone());
         ctx.config.runtime = ResolvedRuntime::External {
-            shim_module: "topcoat-dom".to_owned(),
+            shim_module: "host-dom".to_owned(),
         };
         let toolchain = ToolchainInfo {
             channel: "nightly".to_owned(),
@@ -2643,7 +2643,7 @@ export function add(a, b) { return a + b; }
                         "./shared.mjs": "shared.mjs",
                         "react": null,
                         "chart.js": null,
-                        "topcoat-dom": null
+                        "host-dom": null
                     }
                 },
                 "demo.mjs.map": {
@@ -2662,9 +2662,9 @@ export function add(a, b) { return a + b; }
             vec![
                 "@scope/ui/button".to_owned(),
                 "chart.js".to_owned(),
+                "host-dom".to_owned(),
                 "node:crypto".to_owned(),
                 "react".to_owned(),
-                "topcoat-dom".to_owned(),
             ]
         );
     }

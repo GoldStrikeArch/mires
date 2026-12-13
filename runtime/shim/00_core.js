@@ -19,7 +19,7 @@ globalThis.__rt = {
   js_log_bool: (x) => console.log(x),
   js_log_str: (s) => console.log(s),
   js_abort: (msg) => {
-    const ukey = Symbol.for("rustc_codegen_js.unwind-state.v1");
+    const ukey = Symbol.for("mires.unwind-state.v1");
     if (globalThis[ukey]) globalThis[ukey].d = 0;
     throw __rt.abort_error(new Error("rust abort: " + msg));
   },
@@ -29,12 +29,12 @@ globalThis.__rt = {
 // outside the error itself so checking an arbitrary host value never reads it.
 // Independently extracted runtimes in one realm use the same weak registry.
 globalThis.__rt._abort_errors = () => {
-  const key = Symbol.for("rustc_codegen_js.abort-errors.v1");
+  const key = Symbol.for("mires.abort-errors.v1");
   return globalThis[key] || (globalThis[key] = new WeakSet());
 };
 
 globalThis.__rt.abort_error = (error) => {
-  const pkey = Symbol.for("rustc_codegen_js.panic-errors.v1");
+  const pkey = Symbol.for("mires.panic-errors.v1");
   const panics = globalThis[pkey];
   if (panics && panics.has(error)) {
     return error;

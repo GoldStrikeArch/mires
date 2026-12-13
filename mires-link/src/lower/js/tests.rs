@@ -1992,7 +1992,7 @@ fn enum_switch_matches_the_18_enum_shapes_golden() {
     let js = lower(&interns, "area", &[], &body, &func, &plan, region);
     assert_eq!(
         js,
-        "function area(s) {\n  let _0;\n  switch (s.TAG) {\n    case \"Nothing\":\n      _0 = 0;\n      break;\n    case \"Num\":\n      _0 = s._0;\n      break;\n    case \"Pair\":\n      _0 = s._0 + s._1 | 0;\n      break;\n    case \"Named\":\n      _0 = Math.imul(s.w, s.h);\n      break;\n    default:\n      throw __rt.abort_error(new Error(\"rustc_codegen_js: entered unreachable code\"));\n  }\n  return _0;\n}\n"
+        "function area(s) {\n  let _0;\n  switch (s.TAG) {\n    case \"Nothing\":\n      _0 = 0;\n      break;\n    case \"Num\":\n      _0 = s._0;\n      break;\n    case \"Pair\":\n      _0 = s._0 + s._1 | 0;\n      break;\n    case \"Named\":\n      _0 = Math.imul(s.w, s.h);\n      break;\n    default:\n      throw __rt.abort_error(new Error(\"mires: entered unreachable code\"));\n  }\n  return _0;\n}\n"
     );
 }
 
@@ -2083,7 +2083,7 @@ fn fieldless_tag_and_number_enums_switch_on_the_value() {
     let js = lower(&interns, "is_not_zero", &[], &body, &func, &plan, region);
     assert_eq!(
         js,
-        "function is_not_zero(s) {\n  let _0;\n  switch (s) {\n    case \"Zero\":\n      _0 = false;\n      break;\n    case \"Neg\":\n    case \"Pos\":\n      _0 = true;\n      break;\n    default:\n      throw __rt.abort_error(new Error(\"rustc_codegen_js: entered unreachable code\"));\n  }\n  return _0;\n}\n"
+        "function is_not_zero(s) {\n  let _0;\n  switch (s) {\n    case \"Zero\":\n      _0 = false;\n      break;\n    case \"Neg\":\n    case \"Pos\":\n      _0 = true;\n      break;\n    default:\n      throw __rt.abort_error(new Error(\"mires: entered unreachable code\"));\n  }\n  return _0;\n}\n"
     );
 
     // A `Number` enum's discriminant is the value; a `Discriminant` not listed as a tag is the

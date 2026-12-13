@@ -104,7 +104,7 @@ impl Intrinsic<'_, '_> {
         }
         let Some((signed, bits)) = table.int_info(operand_ty) else {
             return Ok(Some(self.unsupported(format!(
-                "`{name}` on a non-integer is not supported by rustc_codegen_js"
+                "`{name}` on a non-integer is not supported by mires"
             ))));
         };
         let int = Int {
@@ -291,7 +291,7 @@ impl Intrinsic<'_, '_> {
                     ovf,
                 ]))
             }
-            _ => self.unsupported(format!("`{name}` is not supported by rustc_codegen_js")),
+            _ => self.unsupported(format!("`{name}` is not supported by mires")),
         })
     }
 
@@ -561,7 +561,7 @@ impl Intrinsic<'_, '_> {
                 self.with_overflow(name, int)?
             }
             "rotate_left" | "rotate_right" => self.rotate(name == "rotate_left", int)?,
-            _ => self.unsupported(format!("`{name}` is not supported by rustc_codegen_js")),
+            _ => self.unsupported(format!("`{name}` is not supported by mires")),
         })
     }
 
@@ -721,7 +721,7 @@ impl Intrinsic<'_, '_> {
             && !value::is_char(table, operand_ty)
         {
             return Ok(self.unsupported(
-                "`three_way_compare` on this type is not supported by rustc_codegen_js".to_owned(),
+                "`three_way_compare` on this type is not supported by mires".to_owned(),
             ));
         }
         Ok(Outcome::Value(jsast::cond(
@@ -838,7 +838,7 @@ impl Intrinsic<'_, '_> {
                     ushr(read(), 32 - int.bits)
                 }))
             }
-            _ => self.unsupported(format!("`{name}` is not supported by rustc_codegen_js")),
+            _ => self.unsupported(format!("`{name}` is not supported by mires")),
         })
     }
 
@@ -940,7 +940,7 @@ impl Intrinsic<'_, '_> {
                 ));
                 Outcome::Value(value::mask(int.repr, int.signed, int.bits, jsast::id(out)))
             }
-            _ => self.unsupported(format!("`{name}` is not supported by rustc_codegen_js")),
+            _ => self.unsupported(format!("`{name}` is not supported by mires")),
         })
     }
 
@@ -1195,8 +1195,7 @@ impl Intrinsic<'_, '_> {
         let to_ty = self.ret_ty()?;
         let Some((signed, bits)) = table.int_info(to_ty) else {
             return Ok(self.unsupported(
-                "`float_to_int_unchecked` to a non-integer is not supported by rustc_codegen_js"
-                    .to_owned(),
+                "`float_to_int_unchecked` to a non-integer is not supported by mires".to_owned(),
             ));
         };
         let truncated = jsast::call(

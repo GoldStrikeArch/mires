@@ -460,7 +460,7 @@ fn duplicate_conflict(existing: &LinkItem, item: &LinkItem) -> ConflictRecord {
 /// Reports a hard link error when two distinct definitions collide under one JavaScript name.
 fn report_collision(dcx: &Sink, name: &JsName, existing_path: &str, item_path: &str) {
     let mut diag = dcx.struct_err(format!(
-        "rustc_codegen_js: two different definitions of `{name}` (`{existing_path}` and `{item_path}`) \
+        "mires: two different definitions of `{name}` (`{existing_path}` and `{item_path}`) \
          reached the same program",
     ));
     // By far the likeliest cause, and one whose message is otherwise baffling: the two crates that

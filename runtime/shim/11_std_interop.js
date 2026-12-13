@@ -1,12 +1,12 @@
 // Std-support helpers. Append below, do not reorder.
 globalThis.__rt.js_eprint_str = (s) => console.error(s);
 globalThis.__rt._panic_errors = () => {
-  const key = Symbol.for("rustc_codegen_js.panic-errors.v1");
+  const key = Symbol.for("mires.panic-errors.v1");
   return globalThis[key] || (globalThis[key] = new WeakSet());
 };
 globalThis.__rt.is_panic = (error) => __rt._panic_errors().has(error);
 globalThis.__rt._unwind_state = () => {
-  const key = Symbol.for("rustc_codegen_js.unwind-state.v1");
+  const key = Symbol.for("mires.unwind-state.v1");
   return globalThis[key] || (globalThis[key] = { d: 0 });
 };
 globalThis.__rt.unwind_enter = (error) => {
@@ -45,7 +45,7 @@ globalThis.__rt.js_catch_unwind = (fn, arg) => {
 // Wave 2: Unified closure bridge, HostBox direct GC handles, and class FinalizationRegistry.
 // Append below, do not reorder.
 globalThis.__rt._drop_fr = () => {
-  const key = Symbol.for("rustc_codegen_js.drop-fr.v1");
+  const key = Symbol.for("mires.drop-fr.v1");
   let reg = globalThis[key];
   if (reg === undefined) {
     reg = typeof FinalizationRegistry === "function"

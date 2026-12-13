@@ -315,7 +315,7 @@ fn initialize(dcx: &Sink, members: &NonEmpty<&LinkItem>) -> NonEmpty<LinkItem> {
                 .map(|member| member.debug_path.as_str())
                 .collect();
             dcx.err(format!(
-                "rustc_codegen_js: the statics `{}` refer to each other, and `{}` {reason}, so \
+                "mires: the statics `{}` refer to each other, and `{}` {reason}, so \
                  the cycle cannot be initialized in two steps; this is a compiler bug, please \
                  report it",
                 names.join("`, `"),
@@ -380,7 +380,7 @@ fn initialize(dcx: &Sink, members: &NonEmpty<&LinkItem>) -> NonEmpty<LinkItem> {
             .map(|member| member.debug_path.as_str())
             .collect();
         dcx.err(format!(
-            "rustc_codegen_js: the statics `{}` refer to each other, and `{}` reads a \
+            "mires: the statics `{}` refer to each other, and `{}` reads a \
              sub-field or element of a cycle member during initialization, so the \
              cycle cannot be initialized in two steps",
             names.join("`, `"),

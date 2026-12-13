@@ -428,7 +428,7 @@ impl<'tcx> Namer<'tcx> {
                 self.tcx.def_span(def_id),
                 format!(
                     "`{symbol}` is not a valid JavaScript identifier, so it cannot be used as an \
-                     exported name by rustc_codegen_js"
+                     exported name by mires"
                 ),
             );
             return Some(JsName::new(ident::sanitize_ident(symbol)));

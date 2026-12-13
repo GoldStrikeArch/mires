@@ -417,7 +417,7 @@ pub(crate) struct CacheStats {
     pub(crate) misses: u64,
 }
 
-/// Pre-parsed `RCGJS` object retained in RAM across links with lazy S7 source caching.
+/// Pre-parsed `MIRES` object retained in RAM across links with lazy S7 source caching.
 #[derive(Debug)]
 pub(crate) struct CachedObject {
     pub(crate) read: Arc<ReadObject>,
@@ -447,7 +447,7 @@ impl CachedObject {
     }
 }
 
-/// One parsed `RCGJS` object member extracted from an `.rlib` archive, preserving member order.
+/// One parsed `MIRES` object member extracted from an `.rlib` archive, preserving member order.
 #[derive(Debug)]
 pub(crate) struct CachedRlibMember {
     #[cfg_attr(
@@ -462,7 +462,7 @@ pub(crate) struct CachedRlibMember {
     pub(crate) object: CachedObject,
 }
 
-/// Pre-parsed `.rlib` archive retaining all `RCGJS` CGU members in exact archive order.
+/// Pre-parsed `.rlib` archive retaining all `MIRES` CGU members in exact archive order.
 #[derive(Debug)]
 pub(crate) struct CachedRlib {
     pub(crate) members: Vec<CachedRlibMember>,
@@ -621,7 +621,7 @@ impl ObjectFileCache {
     /// Returns a cached standalone `.o` object when its [`FileStamp`] matches, or reads, decodes,
     /// and caches it from disk.
     ///
-    /// Returns `Ok(None)` when the file has no `RCGJS` object trailer. Errors are never cached.
+    /// Returns `Ok(None)` when the file has no `MIRES` object trailer. Errors are never cached.
     pub(crate) fn get_or_load_object(
         &self,
         path: &Path,
@@ -678,7 +678,7 @@ impl ObjectFileCache {
         Ok(parsed)
     }
 
-    /// Returns a cached `.rlib` archive's parsed `RCGJS` members in exact archive order when its
+    /// Returns a cached `.rlib` archive's parsed `MIRES` members in exact archive order when its
     /// [`FileStamp`] matches, or reads, parses, decodes (in parallel across members), and caches
     /// it from disk.
     ///
@@ -2039,9 +2039,9 @@ mod tests {
             .expect("valid object");
         assert!(!Arc::ptr_eq(&reloaded, &after_evict));
 
-        // Non-rcgjs file returns Ok(None) cleanly.
+        // Non-mires file returns Ok(None) cleanly.
         let plain = dir.join("plain.o");
-        fs::write(&plain, b"not an rcgjs object").expect("write plain");
+        fs::write(&plain, b"not a mires object").expect("write plain");
         assert!(cache
             .get_or_load_object(&plain, false)
             .expect("plain")

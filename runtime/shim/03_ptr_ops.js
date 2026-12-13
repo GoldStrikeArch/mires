@@ -78,7 +78,7 @@ globalThis.__rt.offset_from = (a, b) => {
     return a.$o - b.$o;
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: `offset_from` between pointers into two different buffers",
+    "mires: `offset_from` between pointers into two different buffers",
   ));
 };
 
@@ -626,7 +626,7 @@ globalThis.__rt.offset = (p, count, size) => {
       return { $b: p.$b, $o: p.$o + count };
     }
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: pointer arithmetic cannot leave a zero-offset aggregate field",
+      "mires: pointer arithmetic cannot leave a zero-offset aggregate field",
     ));
   }
   if (p.$s === undefined) return { $b: p.$b, $o: p.$o + count };
@@ -655,7 +655,7 @@ globalThis.__rt.offset = (p, count, size) => {
 // `undefined` with `undefined` and reporting equality.
 globalThis.__rt._run = (p, count, op) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: `" + op + "` through a pointer that names no buffer"));
+    throw __rt.abort_error(new Error("mires: `" + op + "` through a pointer that names no buffer"));
   }
   let buf = p.$b;
   let off = p.$o;
@@ -663,7 +663,7 @@ globalThis.__rt._run = (p, count, op) => {
   if (p.$s !== undefined) {
     if (off % p.$s !== 0 || n % p.$s !== 0) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `" + op + "` over " + n + " bytes at byte offset " + off +
+        "mires: `" + op + "` over " + n + " bytes at byte offset " + off +
           " of " + p.$s + "-byte elements",
       ));
     }
@@ -683,7 +683,7 @@ globalThis.__rt._run = (p, count, op) => {
   if (typeof off === "string") {
     if (n > 1) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `" + op + "` over " + n + " elements at field `" + off +
+        "mires: `" + op + "` over " + n + " elements at field `" + off +
           "` reaches past a single field",
       ));
     }
@@ -691,7 +691,7 @@ globalThis.__rt._run = (p, count, op) => {
   }
   if ((Array.isArray(buf) || ArrayBuffer.isView(buf)) && off + n > buf.length) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: `" + op + "` over " + n + " elements at " + off +
+      "mires: `" + op + "` over " + n + " elements at " + off +
         " reaches past the end of a buffer of " + buf.length,
     ));
   }
@@ -703,11 +703,11 @@ globalThis.__rt._run = (p, count, op) => {
 // buffer of another, and no answer about them would mean anything.
 globalThis.__rt._scales = (a, b, op) => {
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: `" + op + "` on a pointer that names no buffer"));
+    throw __rt.abort_error(new Error("mires: `" + op + "` on a pointer that names no buffer"));
   }
   if (a.$s !== b.$s) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: `" + op + "` between a pointer of scale " + a.$s +
+      "mires: `" + op + "` between a pointer of scale " + a.$s +
         " and one of scale " + b.$s,
     ));
   }
@@ -1217,10 +1217,10 @@ globalThis.__rt._copy_window = (dst, src, count, clone, plain, overlapping) => {
   if (w === 0 || count === 0) return true;
   const op = overlapping ? "copy" : "copy_nonoverlapping";
   if (typeof dst.$o === "string" && count > 1) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: " + op + " of " + count + " elements into a single field"));
+    throw __rt.abort_error(new Error("mires: " + op + " of " + count + " elements into a single field"));
   }
   if (typeof src.$o === "string" && count > 1) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: " + op + " of " + count + " elements from a single field"));
+    throw __rt.abort_error(new Error("mires: " + op + " of " + count + " elements from a single field"));
   }
   if (dst.$b !== null && typeof dst.$b === "object") {
     const dBlk = globalThis.__rt._blk_get(dst.$b);
@@ -1280,7 +1280,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
   if (zero !== undefined) {
     if (byte !== 0) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `write_bytes` of the byte " + byte +
+        "mires: `write_bytes` of the byte " + byte +
           " over a pointee that is wider than a byte (only zero has a value there)",
       ));
     }
@@ -1329,7 +1329,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
   if (zero === undefined && dst !== null && typeof dst === "object") {
     if (dst.$s !== undefined) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: `write_bytes` of the byte " + byte + " over the byte view of " +
+        "mires: `write_bytes` of the byte " + byte + " over the byte view of " +
           dst.$s + "-byte non-scalar elements",
       ));
     }

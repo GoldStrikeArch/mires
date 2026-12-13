@@ -243,7 +243,7 @@ impl<'a> JsCx<'a> {
         };
         let unsupported = |this: &mut Self| {
             Ok(this.zombie(format!(
-                "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`: a `str` \
+                "mires cannot cast a pointer to `{}` into a pointer to `{}`: a `str` \
                  is a JavaScript string, whose only byte view is the UTF-8 one `as_bytes` produces",
                 this.type_display(from_pointee),
                 this.type_display(to_pointee),

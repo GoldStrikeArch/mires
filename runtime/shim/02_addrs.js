@@ -738,7 +738,7 @@ globalThis.__rt._addr_mint = (key, es) => {
       base = zst + 4096;
     }
     if (base + span > 4294967296) {
-      throw __rt.abort_error(new Error("rustc_codegen_js: the 32-bit synthetic address space is exhausted"));
+      throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
     }
     globalThis.__rt._addrNext = base + span;
   } else {
@@ -756,7 +756,7 @@ globalThis.__rt._addr_mint = (key, es) => {
       // Never hand out the shared zero-sized address (see `addr`).
       if (base === globalThis.__rt._zst_addr) base += 4096;
       if (base + span > 4294967296) {
-        throw __rt.abort_error(new Error("rustc_codegen_js: the 32-bit synthetic address space is exhausted"));
+        throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
       }
       globalThis.__rt._addrNext = base + span;
     }

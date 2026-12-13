@@ -203,7 +203,7 @@ fn print_program<S: Borrow<Stmt>, W: PrintSink>(printer: &mut Printer<W>, items:
     for (i, item) in items.iter().enumerate() {
         let item = item.borrow();
         // Compact output has no blank lines to give, but it does keep one newline per top level
-        // declaration. Not for looks: an object file's `//# rcgjs:` footer has to start a line, and
+        // declaration. Not for looks: an object file's `//# mires:` footer has to start a line, and
         // a finished program is a concatenation of item texts that must not fuse at the seams.
         if printer.compact() {
             printer.stmt(item);

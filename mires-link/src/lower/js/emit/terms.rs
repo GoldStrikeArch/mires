@@ -637,7 +637,7 @@ impl Emitter<'_, '_> {
                 jsast::id("Error"),
                 vec![jsast::binary(
                     BinOp::Add,
-                    jsast::string("rustc_codegen_js: bad block "),
+                    jsast::string("mires: bad block "),
                     selector.clone(),
                 )],
             ))

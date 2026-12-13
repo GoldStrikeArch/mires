@@ -4258,7 +4258,7 @@ fn splice_stage3(
                         }
                         std::collections::btree_map::Entry::Occupied(slot) => {
                             dcx.err(format!(
-                                "rustc_codegen_js: the BigInt constant hoist allocated the \
+                                "mires: the BigInt constant hoist allocated the \
                                  name `{}`, which the program already defines; this is a \
                                  compiler bug, please report it",
                                 slot.key().as_str()
@@ -4752,7 +4752,7 @@ mod tests {
         for bytes in objs {
             let read = read_object(bytes)
                 .expect("read object")
-                .expect("rcgjs object");
+                .expect("mires object");
             for item in read.items {
                 reachable.push(item.name.clone());
                 table.insert(item.name.clone(), item);

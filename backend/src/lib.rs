@@ -232,7 +232,7 @@ impl CodegenBackend for JsCodegenBackend {
         match sess.lto() {
             Lto::No | Lto::ThinLocal => {}
             Lto::Thin | Lto::Fat => {
-                sess.dcx().fatal("LTO is not supported by rustc_codegen_js");
+                sess.dcx().fatal("LTO is not supported by mires");
             }
         }
     }
@@ -282,7 +282,7 @@ impl CodegenBackend for JsCodegenBackend {
     }
 
     fn print_version(&self) {
-        println!("rustc_codegen_js version {}", env!("CARGO_PKG_VERSION"));
+        println!("mires version {}", env!("CARGO_PKG_VERSION"));
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {

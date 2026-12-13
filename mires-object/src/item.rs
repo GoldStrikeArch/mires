@@ -1048,7 +1048,7 @@ impl LinkJir {
                     })?;
                 body.verify_origins(&fresh_origins).map_err(|err| {
                     format!(
-                        "rcgjs item `{}`: origin table does not verify: {err}",
+                        "mires item `{}`: origin table does not verify: {err}",
                         summary.key.link_name,
                     )
                 })?;
@@ -1183,7 +1183,7 @@ impl LinkItem {
 
 /// The banner every object file and every finished program starts with.
 pub fn prologue(label: &str) -> String {
-    format!("// rustc_codegen_js — {label}\n")
+    format!("// mires — {label}\n")
 }
 
 fn parse_object_codec(value: Option<&str>) -> Codec {

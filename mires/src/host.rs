@@ -184,10 +184,7 @@ impl core::ops::Add for JsValue {
 
     #[cfg_attr(
         mires,
-        allow(
-            unsafe_code,
-            reason = "host marker link_section lowered by rustc_codegen_js"
-        )
+        allow(unsafe_code, reason = "host marker link_section lowered by mires")
     )]
     #[cfg_attr(mires, unsafe(link_section = "mires.host.add"))]
     #[inline(never)]
@@ -200,7 +197,7 @@ impl core::ops::Add for JsValue {
     mires,
     allow(
         unsafe_code,
-        reason = "host marker link_section attributes lowered by rustc_codegen_js"
+        reason = "host marker link_section attributes lowered by mires"
     )
 )]
 impl JsValue {
@@ -1244,10 +1241,7 @@ where
 #[must_use]
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.invoke"))]
 #[inline(never)]
@@ -1259,10 +1253,7 @@ pub fn invoke(function: JsValue, this: JsValue, arguments: &[JsValue]) -> JsValu
 #[must_use]
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.construct"))]
 #[inline(never)]
@@ -1289,10 +1280,7 @@ pub fn throw_value(value: JsValue) -> ! {
 /// so every unwind frame rethrows it immediately without running cleanup.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.abort"))]
 #[inline(never)]
@@ -1320,7 +1308,7 @@ macro_rules! js_obj_marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = "mires.host.objlit"))]
@@ -1378,7 +1366,7 @@ macro_rules! js_arr_marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = "mires.host.arrlit"))]
@@ -1416,10 +1404,7 @@ js_arr_marker!(wide js_arr16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, 
 #[must_use]
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.slotget"))]
 #[cfg_attr(mires, inline(never))]
@@ -1431,10 +1416,7 @@ pub fn js_slot_get(arr: JsValue, idx: u32) -> JsValue {
 /// Writes `arr[idx] = val` directly via `mires.host.slotset`.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.slotset"))]
 #[cfg_attr(mires, inline(never))]
@@ -1447,10 +1429,7 @@ pub fn js_slot_set(arr: JsValue, idx: u32, val: JsValue) {
 #[must_use]
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.propget"))]
 #[cfg_attr(mires, inline(never))]
@@ -1462,10 +1441,7 @@ pub fn js_prop_get(obj: JsValue, key: &str) -> JsValue {
 /// Writes `obj.key = val` (or `obj[key] = val`) directly via `mires.host.propset`.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.propset"))]
 #[cfg_attr(mires, inline(never))]
@@ -1480,10 +1456,7 @@ pub fn js_prop_set(obj: JsValue, key: &str, val: JsValue) {
 #[must_use]
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.vecarr"))]
 #[cfg_attr(mires, inline(never))]
@@ -1501,14 +1474,14 @@ macro_rules! marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = $section))]
         #[inline(never)]
         $vis fn $name($($arg: $ty),*) $(-> $result)? {
             $(let _ = $arg;)*
-            unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+            unreachable!("mires host markers are only meaningful to mires")
         }
     };
 }
@@ -1548,30 +1521,24 @@ marker!(host_bad_read() -> !, "mires.host.badread");
 
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.erase"))]
 #[inline(never)]
 fn host_erase<T: HostValue>(value: T) -> JsValue {
     let _ = value;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires host markers are only meaningful to mires")
 }
 
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.read"))]
 #[inline(never)]
 fn host_read<T: HostValue>(value: JsValue) -> T {
     let _ = value;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires host markers are only meaningful to mires")
 }
 
 macro_rules! host_callback_marker {
@@ -1580,7 +1547,7 @@ macro_rules! host_callback_marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = $section))]
@@ -1626,7 +1593,7 @@ macro_rules! host_callback_mut_marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = "mires.host.callbackmut"))]
@@ -1644,7 +1611,7 @@ macro_rules! host_callback_mut_marker {
             #[cfg(not(mires))]
             {
                 let _ = &mut f;
-                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+                unreachable!("mires host markers are only meaningful to mires")
             }
         }
     };
@@ -1677,7 +1644,7 @@ macro_rules! host_callback_drop_marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = $section))]
@@ -1695,7 +1662,7 @@ macro_rules! host_callback_drop_marker {
             #[cfg(not(mires))]
             {
                 let _ = &mut f;
-                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+                unreachable!("mires host markers are only meaningful to mires")
             }
         }
     };
@@ -1763,7 +1730,7 @@ macro_rules! host_callback_scoped_fn_marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = "mires.host.callbackscoped"))]
@@ -1781,7 +1748,7 @@ macro_rules! host_callback_scoped_fn_marker {
             #[cfg(not(mires))]
             {
                 let _ = (f, &mut scope);
-                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+                unreachable!("mires host markers are only meaningful to mires")
             }
         }
     };
@@ -1814,7 +1781,7 @@ macro_rules! host_callback_scoped_mut_marker {
             mires,
             allow(
                 unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
+                reason = "host marker link_section lowered by mires"
             )
         )]
         #[cfg_attr(mires, unsafe(link_section = $section))]
@@ -1832,7 +1799,7 @@ macro_rules! host_callback_scoped_mut_marker {
             #[cfg(not(mires))]
             {
                 let _ = (&mut f, &mut scope);
-                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+                unreachable!("mires host markers are only meaningful to mires")
             }
         }
     };
@@ -1905,10 +1872,7 @@ marker!(
 
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.try"))]
 #[inline(never)]
@@ -1932,10 +1896,7 @@ where
 
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.settled"))]
 #[inline(never)]
@@ -1956,10 +1917,7 @@ where
 
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.task"))]
 #[inline(never)]
@@ -2185,13 +2143,13 @@ mod js_fn_mut_tests {
         }
 
         #[test]
-        #[should_panic(expected = "mires-js host markers are only meaningful to rustc_codegen_js")]
+        #[should_panic(expected = "mires host markers are only meaningful to mires")]
         fn callback_once_panics_cleanly_on_host() {
             let _ = callback_once(|| {});
         }
 
         #[test]
-        #[should_panic(expected = "mires-js host markers are only meaningful to rustc_codegen_js")]
+        #[should_panic(expected = "mires host markers are only meaningful to mires")]
         fn with_scoped_fn_panics_cleanly_on_host() {
             let local = 7_i32;
             with_scoped_fn(|| local, |_cb| ());

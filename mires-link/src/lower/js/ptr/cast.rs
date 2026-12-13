@@ -4282,7 +4282,7 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         if depth >= CAST_DEPTH {
             return Ok(self.zombie(format!(
-                "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`",
+                "mires cannot cast a pointer to `{}` into a pointer to `{}`",
                 self.type_display(from_pointee),
                 self.type_display(to_pointee),
             )));
@@ -4515,7 +4515,7 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         let unsupported = |this: &mut Self| {
             Ok(this.zombie(format!(
-                "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`",
+                "mires cannot cast a pointer to `{}` into a pointer to `{}`",
                 this.type_display(from_pointee),
                 this.type_display(to_pointee),
             )))

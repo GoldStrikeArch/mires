@@ -561,7 +561,7 @@ define_runtime_registry! {
         FmtFloatFixed => ("fmt_float_fixed", ALLOC, true, arity!(2..=3)),
         FmtIntHex => ("fmt_int_hex", ALLOC, true, arity!(5..=6)),
         FmtIntDec => ("fmt_int_dec", ALLOC, true, arity!(3..=4)),
-        RcgjsFmtFloatParts => ("mires_fmt_float_parts", READ_WRITE_ALLOC, true, arity!(7)),
+        MiresFmtFloatParts => ("mires_fmt_float_parts", READ_WRITE_ALLOC, true, arity!(7)),
         ParseF64 => ("parse_f64", READ, true, arity!(1)),
         ParseF32 => ("parse_f32", READ_WRITE, true, arity!(1)),
         SliceSortVal => ("slice_sort_val", READ_WRITE_ALLOC_THROW, true, arity!(5)),

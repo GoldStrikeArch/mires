@@ -138,9 +138,8 @@ pub(super) fn emit_body(em: &mut Emitter<'_>) -> Option<()> {
     }
 
     em.record_ref("Error");
-    em.out.push_str(
-        "      default:\n        throw new Error(\"rustc_codegen_js: bad block \" + $bb);\n",
-    );
+    em.out
+        .push_str("      default:\n        throw new Error(\"mires: bad block \" + $bb);\n");
     em.out.push_str("    }\n");
     em.out.push_str("  }\n");
     Some(())
@@ -222,7 +221,7 @@ fn emit_terminator(
             em.record_ref("Error");
             let _ = writeln!(
                 em.out,
-                "{indent}throw __rt.abort_error(new Error(\"rustc_codegen_js: entered unreachable code\"));"
+                "{indent}throw __rt.abort_error(new Error(\"mires: entered unreachable code\"));"
             );
             Some(())
         }
@@ -573,7 +572,7 @@ fn emit_intrinsic_call(
             em.record_rt();
             let _ = writeln!(
                 em.out,
-                "{op_indent}__rt.js_abort(\"rustc_codegen_js: `abort` intrinsic\");"
+                "{op_indent}__rt.js_abort(\"mires: `abort` intrinsic\");"
             );
             None
         }
@@ -582,7 +581,7 @@ fn emit_intrinsic_call(
             em.record_ref("Error");
             let _ = writeln!(
                 em.out,
-                "{op_indent}throw __rt.abort_error(new Error(\"rustc_codegen_js: entered unreachable code\"));"
+                "{op_indent}throw __rt.abort_error(new Error(\"mires: entered unreachable code\"));"
             );
             None
         }

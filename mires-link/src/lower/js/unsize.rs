@@ -177,9 +177,10 @@ impl JsCx<'_> {
     pub fn transmute(&mut self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Res<Expr> {
         match self.try_transmute(from_ty, to_ty, value, 0)? {
             Some(expr) => Ok(expr),
-            None => Ok(self.zombie(
-                "`transmute` between these types is not supported by rustc_codegen_js".to_owned(),
-            )),
+            None => {
+                Ok(self
+                    .zombie("`transmute` between these types is not supported by mires".to_owned()))
+            }
         }
     }
 

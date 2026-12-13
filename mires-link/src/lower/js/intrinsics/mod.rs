@@ -324,9 +324,7 @@ fn lower_intrinsic_fallback(
         }
         None => Ok(Lowered::Value(
             prelude,
-            cx.zombie(format!(
-                "intrinsic `{name}` is not supported by rustc_codegen_js"
-            )),
+            cx.zombie(format!("intrinsic `{name}` is not supported by mires")),
         )),
     }
 }
@@ -378,12 +376,12 @@ impl Intrinsic<'_, '_> {
     fn lower(&mut self, name: &str) -> Res<Option<Outcome>> {
         if name.starts_with("simd_") {
             return Ok(Some(self.unsupported(format!(
-                "the SIMD intrinsic `{name}` is not supported by rustc_codegen_js"
+                "the SIMD intrinsic `{name}` is not supported by mires"
             ))));
         }
         if name.ends_with("f16") || name.ends_with("f128") {
             return Ok(Some(self.unsupported(format!(
-                "`{name}` is not supported by rustc_codegen_js: JavaScript has no `f16` or `f128`"
+                "`{name}` is not supported by mires: JavaScript has no `f16` or `f128`"
             ))));
         }
         if let Some(outcome) = self.layout(name)? {

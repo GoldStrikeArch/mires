@@ -7,7 +7,7 @@
 //! - `Location` literals (`{ filename, line, col }`), inline scalar array indexing literals
 //!   (`[...][i]`), inline `new Uint8Array([...])[i]` LUTs, and capture-free `() => <const>`
 //!   factories are hoisted to module `const`s.
-//! - Repeated `throw __rt.abort_error(new Error("rustc_codegen_js: entered unreachable code"))`
+//! - Repeated `throw __rt.abort_error(new Error("mires: entered unreachable code"))`
 //!   statements (`>= 2` occurrences) are outlined into a shared zero-argument helper function.
 
 mod bigint_props;
@@ -450,7 +450,7 @@ fn is_unreachable_abort_expr(expr: &Expr) -> bool {
     matches!(err_ctor.as_ref(), Expr::Ident(id) if id == "Error")
         && matches!(
             err_args.as_slice(),
-            [ArgOrElem::Value(Expr::Str(msg))] if msg == "rustc_codegen_js: entered unreachable code"
+            [ArgOrElem::Value(Expr::Str(msg))] if msg == "mires: entered unreachable code"
         )
 }
 
@@ -2957,7 +2957,7 @@ fn unreachable_abort_helper_decl(name: &str) -> Stmt {
         "abort_error",
         vec![jsast::new(
             jsast::id("Error"),
-            vec![jsast::string("rustc_codegen_js: entered unreachable code")],
+            vec![jsast::string("mires: entered unreachable code")],
         )],
     );
     jsast::function(name, Vec::new(), vec![Stmt::Return(Some(abort_expr))])
@@ -3527,7 +3527,7 @@ mod par_tests {
                     "abort_error",
                     vec![jsast::new(
                         jsast::id("Error"),
-                        vec![jsast::string("rustc_codegen_js: entered unreachable code")],
+                        vec![jsast::string("mires: entered unreachable code")],
                     )],
                 );
                 jsast::function(&fn_name, Vec::new(), vec![Stmt::Throw(abort)])
@@ -3671,7 +3671,7 @@ mod par_tests {
             "abort_error",
             vec![jsast::new(
                 jsast::id("Error"),
-                vec![jsast::string("rustc_codegen_js: entered unreachable code")],
+                vec![jsast::string("mires: entered unreachable code")],
             )],
         ))
     }

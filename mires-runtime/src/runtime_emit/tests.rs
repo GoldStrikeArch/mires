@@ -100,9 +100,9 @@ fn esm_module_mode_applies_lexical_transform_and_elisions() {
     );
     // `_put`'s `_boxes.set` branch was stripped.
     assert!(!out.contains("$rt__boxes.set("), "{out}");
-    // Repeated `new Error("rustc_codegen_js: ...)` sites factored into `$rt_err`.
+    // Repeated `new Error("mires: ...)` sites factored into `$rt_err`.
     assert!(
-        out.contains("function $rt_err(m) { return new Error(\"rustc_codegen_js: \" + m); }"),
+        out.contains("function $rt_err(m) { return new Error(\"mires: \" + m); }"),
         "{out}"
     );
     assert!(out.contains("$rt_err("), "{out}");

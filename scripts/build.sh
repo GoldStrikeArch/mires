@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Builds the rustc_codegen_js backend dylib and the mires-link binary, and prints
+# Builds the mires backend dylib and the mires-link binary, and prints
 # both paths (the dylib first, so a caller reading one line still gets it).
 #
 #   scripts/build.sh [extra cargo args...]

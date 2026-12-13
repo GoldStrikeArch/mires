@@ -4776,7 +4776,7 @@ mod tests {
         }
 
         // 2. Local `Cell` initialized via Store #1, read (forwarded -> Copy), then overwritten:
-        //    must verify AND run cleanly in `rcgjs-interp` without reading uninit storage.
+        //    must verify AND run cleanly in `mires-interp` without reading uninit storage.
         {
             let mut b = builder(vec![U32, U32], U32);
             let e = FuncBuilder::ENTRY;

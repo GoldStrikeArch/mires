@@ -889,7 +889,7 @@ fn emit_field_getter(
                 #[inline(never)]
                 #[allow(
                     unused_variables,
-                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
+                    reason = "marker body is a placeholder lowered by mires"
                 )]
                 fn __mires_get #impl_generics (obj: #struct_ident #ty_generics) -> #field_ty #where_clause {
                     ::core::unreachable!(#unreachable_msg)
@@ -914,7 +914,7 @@ fn emit_field_getter(
                 #[inline(never)]
                 #[allow(
                     unused_variables,
-                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
+                    reason = "marker body is a placeholder lowered by mires"
                 )]
                 fn __mires_get #impl_generics (obj: #struct_ident #ty_generics, key: &str) -> #field_ty #where_clause {
                     ::core::unreachable!(#unreachable_msg)
@@ -986,7 +986,7 @@ fn emit_field_setter(
                 #[inline(never)]
                 #[allow(
                     unused_variables,
-                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
+                    reason = "marker body is a placeholder lowered by mires"
                 )]
                 fn __mires_set #impl_generics (obj: #struct_ident #ty_generics, val: #marker_val_ty) #where_clause {
                     ::core::unreachable!(#unreachable_msg)
@@ -1009,7 +1009,7 @@ fn emit_field_setter(
                 #[inline(never)]
                 #[allow(
                     unused_variables,
-                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
+                    reason = "marker body is a placeholder lowered by mires"
                 )]
                 fn __mires_set #impl_generics (obj: #struct_ident #ty_generics, key: &str, val: #marker_val_ty) #where_clause {
                     ::core::unreachable!(#unreachable_msg)

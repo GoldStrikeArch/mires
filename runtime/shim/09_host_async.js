@@ -156,7 +156,7 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
       if (state.done || state.polling) return;
       state.scheduled = false;
       state.polling = true;
-      const ukey = Symbol.for("rustc_codegen_js.unwind-state.v1");
+      const ukey = Symbol.for("mires.unwind-state.v1");
       const ust = globalThis[ukey];
       const savedUnwind = ust ? ust.d : 0;
       try {
@@ -207,7 +207,7 @@ globalThis.__rt._typed_array = ((prototype) => ({
 }))(Object.getPrototypeOf(Uint8Array.prototype));
 
 // u8array_from_bytes(s): a Rust byte slice `{ buf, off, len }` copied into a
-// fresh exact-length `Uint8Array` (mires-js `JsUint8Array::from_slice`). One
+// fresh exact-length `Uint8Array` (mires `JsUint8Array::from_slice`). One
 // host operation per conversion: the loop is here, not one boundary call per
 // byte in the program. The result never aliases Rust storage. A store into a
 // `Uint8Array` wraps, so an `i8` element is read as its byte, and typed
@@ -247,12 +247,12 @@ globalThis.__rt.u8array_from_bytes = (s) => {
     // Reported below, without reading the value that was thrown.
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: this value is not a Rust byte slice, so it cannot be copied into a Uint8Array",
+    "mires: this value is not a Rust byte slice, so it cannot be copied into a Uint8Array",
   ));
 };
 
 // u8array_length(view): the length of a `Uint8Array` from its internal slots
-// (mires-js `JsUint8Array::len`), so an own `length` property cannot shadow
+// (mires `JsUint8Array::len`), so an own `length` property cannot shadow
 // it. A detached view has length zero. No host code runs: anything that is not
 // a `Uint8Array` -- a Proxy, another typed array, a host value a declaration
 // mistyped -- is refused with the same `TypeError` a mismatched host read
@@ -266,7 +266,7 @@ globalThis.__rt.u8array_length = (view) => {
 };
 
 // u8array_into_bytes(src, dst): a `Uint8Array`'s bytes written into the Rust
-// byte slice `dst` (mires-js `JsUint8Array::copy_to_slice` and `to_vec`, which
+// byte slice `dst` (mires `JsUint8Array::copy_to_slice` and `to_vec`, which
 // size `dst` from `u8array_length`). The lengths are checked again here, from
 // the internal slots, so the helper is fail-closed on its own: a mismatch
 // aborts before anything is written. The writes are the element stores Rust
@@ -276,7 +276,7 @@ globalThis.__rt.u8array_into_bytes = (src, dst) => {
   const len = dst.$l;
   if (globalThis.__rt.u8array_length(src) !== len) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: a Uint8Array does not hold as many bytes as its Rust destination",
+      "mires: a Uint8Array does not hold as many bytes as its Rust destination",
     ));
   }
   const buf = dst.$b;

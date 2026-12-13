@@ -120,9 +120,7 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
             jsast::member(jsast::id("__rt"), "abort_error"),
             vec![jsast::new(
                 jsast::id("Error"),
-                vec![Expr::Str(
-                    "rustc_codegen_js: entered unreachable code".to_owned(),
-                )],
+                vec![Expr::Str("mires: entered unreachable code".to_owned())],
             )],
         ))
     };
@@ -4791,9 +4789,7 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
             "abort_error",
             vec![jsast::new(
                 jsast::id("Error"),
-                vec![Expr::Str(
-                    "rustc_codegen_js: entered unreachable code".to_owned(),
-                )],
+                vec![Expr::Str("mires: entered unreachable code".to_owned())],
             )],
         ))
     };

@@ -1225,7 +1225,7 @@ mod tests {
     fn custom_cfgs_forward_to_probes_check_and_build_without_duplication() {
         let mut cfg = sample_build_config();
         cfg.cfgs = vec![
-            CfgSpec::parse("topcoat_client").unwrap(),
+            CfgSpec::parse("web_client").unwrap(),
             CfgSpec::parse("mode=\"csr\"").unwrap(),
         ];
 
@@ -1239,7 +1239,7 @@ mod tests {
         assert!(probe_res
             .args()
             .windows(2)
-            .any(|w| w == ["--cfg", "topcoat_client"]));
+            .any(|w| w == ["--cfg", "web_client"]));
         assert!(probe_res
             .args()
             .windows(2)
@@ -1253,8 +1253,8 @@ mod tests {
             "--target",
             "/mires/targets/mires32-unwind.json",
             "--cfg",
-            "topcoat_client",
-            "--check-cfg=cfg(topcoat_client)",
+            "web_client",
+            "--check-cfg=cfg(web_client)",
             "src/lib.rs",
         ]);
         let build_res = rewrite_args(&target_args, &cfg);
@@ -1262,7 +1262,7 @@ mod tests {
             build_res
                 .args()
                 .windows(2)
-                .filter(|w| *w == ["--cfg", "topcoat_client"])
+                .filter(|w| *w == ["--cfg", "web_client"])
                 .count(),
             1
         );

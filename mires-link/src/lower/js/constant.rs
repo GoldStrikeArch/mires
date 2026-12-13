@@ -1217,8 +1217,7 @@ impl<'a> JsCx<'a> {
                 if *offset != 0 {
                     return Err(decline(
                         OpClass::Constant,
-                        "a pointer into the middle of a `static` is not supported by \
-                         rustc_codegen_js",
+                        "a pointer into the middle of a `static` is not supported by mires",
                     ));
                 }
                 let binding = jsast::id(self.interns.str(stat.link_name).unwrap_or("").to_owned());
@@ -1461,8 +1460,7 @@ impl<'a> JsCx<'a> {
                 if offset != 0 {
                     return Err(decline(
                         OpClass::Constant,
-                        "a pointer into the middle of a `static` is not supported by \
-                         rustc_codegen_js",
+                        "a pointer into the middle of a `static` is not supported by mires",
                     ));
                 }
                 let binding = jsast::id(self.interns.str(stat.link_name).unwrap_or("").to_owned());

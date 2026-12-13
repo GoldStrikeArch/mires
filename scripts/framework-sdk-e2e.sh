@@ -144,7 +144,7 @@ fw-dom = { path = "../fw-dom" }
 mires = { path = "$root/mires" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(topcoat_client)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(web_client)'] }
 EOF
 
 cat >"$ws/islands/src/lib.rs" <<'EOF'
@@ -158,11 +158,11 @@ use shared::{format_badge, BadgeData};
 #[js_export(chunk = "counter", rename_all = "camelCase")]
 pub fn mount_counter(root: DomNode, data: BadgeData) -> (DomNode, String) {
     let prefix = {
-        #[cfg(topcoat_client)]
+        #[cfg(web_client)]
         {
             "client:"
         }
-        #[cfg(not(topcoat_client))]
+        #[cfg(not(web_client))]
         {
             "server:"
         }
@@ -339,7 +339,7 @@ fn main() {
     }
     let artifacts = mires_build::Crate::new("../islands")
         .release()
-        .cfg("topcoat_client")
+        .cfg("web_client")
         .runtime(mires_build::RuntimeMode::External)
         .discover_chunks(DiscoverChunks::On)
         .emit_rust_module("islands_assets.rs")
@@ -395,14 +395,14 @@ MIRES_ROOT="$root" cargo +stable run \
 	--manifest-path "$ws/server/Cargo.toml" \
 	--target-dir "$tmp/stable-server"
 
-echo "==> 3. cargo-mires --message-format=json --npm on islands (discovered chunks + .d.mts + --cfg topcoat_client)"
+echo "==> 3. cargo-mires --message-format=json --npm on islands (discovered chunks + .d.mts + --cfg web_client)"
 json_out=$("$cargo_mires" build \
 	--manifest-path "$ws/Cargo.toml" \
 	-p islands \
 	--release \
 	--runtime external \
 	--npm \
-	--cfg topcoat_client \
+	--cfg web_client \
 	--discover-chunks on \
 	--message-format json \
 	--out-dir "$tmp/islands-out" \
@@ -476,7 +476,7 @@ const counterMod = await import(counterChunk.path);
 const fakeEl = { tagName: "DIV" };
 const [returnedEl, counterText] = counterMod.mountCounter(fakeEl, { label: "clicks", count: 4 });
 assert.strictEqual(returnedEl, fakeEl, "#[js_opaque] DomNode must pass through by JS identity");
-assert.equal(counterText, "client:[clicks:5]", "--cfg topcoat_client must be active");
+assert.equal(counterText, "client:[clicks:5]", "--cfg web_client must be active");
 
 // Exercise camelCase struct fields, explicit rename = "type", JsFn callbacks, and renamed enum variant fields!
 let clickedEl = null;

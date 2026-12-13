@@ -75,7 +75,7 @@ fn main() {
         }
     }
     if objects.is_empty() {
-        eprintln!("jir-conflicts: none of the given files hold an rcgjs object");
+        eprintln!("jir-conflicts: none of the given files hold a mires object");
         std::process::exit(1);
     }
     println!("objects\t{}", objects.len());
@@ -156,7 +156,7 @@ fn main() {
     }
 }
 
-/// Reads one file into `objects`: an `ar` archive contributes each of its rcgjs members.
+/// Reads one file into `objects`: an `ar` archive contributes each of its mires members.
 fn load(path: &str, bytes: &[u8], objects: &mut Vec<(String, RawObject)>) {
     let label = Path::new(path)
         .file_name()

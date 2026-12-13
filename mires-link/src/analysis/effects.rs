@@ -410,7 +410,7 @@ pub fn print_report<F: std::borrow::Borrow<Func> + Sync>(
         }
     };
     eprintln!(
-        "rcgjs-summary: items {items} non-top {non_top} ({:.1}%), bytes {bytes} non-top \
+        "mires-summary: items {items} non-top {non_top} ({:.1}%), bytes {bytes} non-top \
          {non_top_bytes} ({:.1}%), validate-failures 0",
         pct(non_top, items),
         pct(non_top_bytes, bytes),

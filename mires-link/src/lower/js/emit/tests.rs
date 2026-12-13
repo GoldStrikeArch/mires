@@ -1042,7 +1042,7 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
     let (unopt_stmts, _) = super::emit(&mut cx_unopt, mk_dispatch()).expect("emit unopt");
     let unopt_js = jsast::program_to_string(&unopt_stmts);
     assert!(
-        unopt_js.contains("throw new Error(\"rustc_codegen_js: bad block \" + $s0);"),
+        unopt_js.contains("throw new Error(\"mires: bad block \" + $s0);"),
         "unoptimized dispatch must preserve Error message: {unopt_js}"
     );
 }

@@ -7,7 +7,7 @@
 //! deterministically at [`json`]/[`dump`] time, including persistent worker threads that never
 //! exit).
 //!
-//! At the end of a link, [`dump`] writes one `rcgjs-cost-profile: key=value` line per figure to
+//! At the end of a link, [`dump`] writes one `mires-cost-profile: key=value` line per figure to
 //! stderr. The lane sidecar carries the same keys as a flat `cost_profile` object ([`json`]),
 //! snapshotted when the sidecar is written (before `phase.link.total` closes).
 //!
@@ -204,7 +204,7 @@ pub(crate) fn json() -> String {
     out
 }
 
-/// Writes every figure to stderr, one `rcgjs-cost-profile: key=value` line each. A no-op unless
+/// Writes every figure to stderr, one `mires-cost-profile: key=value` line each. A no-op unless
 /// profiling is enabled.
 pub(crate) fn dump() {
     if !enabled() {
@@ -212,7 +212,7 @@ pub(crate) fn dump() {
     }
     let mut out = String::new();
     for (key, value) in figures() {
-        let _ = writeln!(out, "rcgjs-cost-profile: {key}={value}");
+        let _ = writeln!(out, "mires-cost-profile: {key}={value}");
     }
     eprint!("{out}");
 }

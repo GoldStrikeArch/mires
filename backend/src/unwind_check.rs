@@ -125,7 +125,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
                     .struct_span_err(
                         call,
                         format!(
-                            "rustc_codegen_js: `{}` has the \"{}\" ABI, which cannot unwind, and \
+                            "mires: `{}` has the \"{}\" ABI, which cannot unwind, and \
                              rustc inlined it here: {consequence}. {fix}",
                             tcx.def_path_str(callee.def_id()),
                             abi.as_str()
@@ -155,7 +155,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
             tcx.dcx().span_err(
                 span,
                 format!(
-                    "rustc_codegen_js: this call goes through a `{callee_ty}`, whose \"{abi}\" ABI \
+                    "mires: this call goes through a `{callee_ty}`, whose \"{abi}\" ABI \
                      cannot unwind: {consequence}. Use an `extern \"C-unwind\"` function pointer \
                      type."
                 ),
@@ -171,7 +171,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
                 .struct_span_err(
                     span,
                     format!(
-                        "rustc_codegen_js: `{path}` is a foreign import with the \"{abi}\" ABI, \
+                        "mires: `{path}` is a foreign import with the \"{abi}\" ABI, \
                          which cannot unwind: under -Cpanic=unwind (MIRES_PANIC=unwind) a host \
                          exception thrown through it would skip its callers' cleanup. {fix}"
                     ),
@@ -189,7 +189,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
                     tcx.dcx().span_err(
                         span,
                         format!(
-                            "rustc_codegen_js: this call of the `dyn` method `{path}` has the \
+                            "mires: this call of the `dyn` method `{path}` has the \
                              \"{abi}\" ABI, which cannot unwind: {consequence}. Declare the method \
                              `extern \"C-unwind\"`."
                         ),
@@ -207,7 +207,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
             .struct_span_err(
                 span,
                 format!(
-                    "rustc_codegen_js: `{path}` has the \"{abi}\" ABI, which cannot unwind, \
+                    "mires: `{path}` has the \"{abi}\" ABI, which cannot unwind, \
                      {hazard}: {consequence}. {fix}"
                 ),
             )

@@ -839,7 +839,7 @@ fn prepare_inline_runtime(
         if !other.is_empty() {
             let missing: Vec<&str> = other.iter().map(String::as_str).collect();
             dcx.err(format!(
-                "rustc_codegen_js: `js-runtime=inline` cannot supply external runtime members ({}); \
+                "mires: `js-runtime=inline` cannot supply external runtime members ({}); \
                  use `js-runtime=external` or `js-runtime=none`",
                 missing.join(", ")
             ));
@@ -887,7 +887,7 @@ fn prepare_inline_runtime(
                 }
                 Ok(_) => None,
                 Err(err) => {
-                    dcx.err(format!("rustc_codegen_js: {err}"));
+                    dcx.err(format!("mires: {err}"));
                     None
                 }
             };
@@ -905,7 +905,7 @@ fn prepare_inline_runtime(
         Ok(prelude) if !prelude.is_empty() => Some(prelude),
         Ok(_) => None,
         Err(err) => {
-            dcx.err(format!("rustc_codegen_js: {err}"));
+            dcx.err(format!("mires: {err}"));
             None
         }
     }
@@ -2268,7 +2268,7 @@ fn collect_missing_stubs_from_live(
         .map(|referenced| {
             let name_str = referenced.as_str();
             let js = format!(
-                "\nfunction {name_str}() {{\n  throw new Error(\"rustc_codegen_js: `{name_str}` was \
+                "\nfunction {name_str}() {{\n  throw new Error(\"mires: `{name_str}` was \
                  never codegenned; the monomorphization collector proved every call to it \
                  unreachable\");\n}}\n",
             );

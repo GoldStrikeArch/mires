@@ -431,7 +431,7 @@ impl Read {
             Some((first_label, first)) => {
                 if let Err(decline) = crate::jir::summary::merge_headers(first, header) {
                     let mut diag = dcx.struct_err(format!(
-                        "rustc_codegen_js: `{label}` cannot be linked with `{first_label}`: \
+                        "mires: `{label}` cannot be linked with `{first_label}`: \
                          {decline}"
                     ));
                     diag.note(
@@ -746,7 +746,7 @@ fn read_into(dcx: &Sink, path: &Path, out: &mut Read) {
     }
 }
 
-/// Reads every `rcgjs` object out of an `ar` archive.
+/// Reads every `mires` object out of an `ar` archive.
 ///
 /// Members are read as bytes: a format 20 object is not UTF-8 past its text section, and rustc's
 /// metadata member never was. `read_object` tells the three apart.
@@ -982,7 +982,7 @@ impl<'a> DedupedTable<'a> {
                             }
                             Err(err) => {
                                 dcx.err(format!(
-                                    "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                                    "mires: {err}; rebuild the sysroot and dependencies \
                                      (`cargo mires sysroot --clean`)"
                                 ));
                             }
@@ -2288,7 +2288,7 @@ fn decode_reachable_bodies(
                 Ok(false) => {}
                 Err(err) => {
                     dcx.err(format!(
-                        "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                        "mires: {err}; rebuild the sysroot and dependencies \
                          (`cargo mires sysroot --clean`)"
                     ));
                 }
@@ -2318,7 +2318,7 @@ fn decode_reachable_bodies(
     }
     if std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1") {
         eprintln!(
-            "rcgjs jir selfcheck: reachable items {}, with JIR body {with_body}, decoded {decoded}",
+            "mires jir selfcheck: reachable items {}, with JIR body {with_body}, decoded {decoded}",
             reachable.len()
         );
     }

@@ -457,10 +457,7 @@ impl<T> From<HostBox<T>> for JsValue {
 #[must_use]
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host box marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host box marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.rawtojs"))]
 #[cfg_attr(mires, inline(never))]
@@ -468,7 +465,7 @@ pub fn raw_into_js<T: 'static>(value: T) -> JsValue {
     #[cfg(mires)]
     {
         core::mem::forget(value);
-        unreachable!("mires-js raw_into_js marker is only meaningful to rustc_codegen_js")
+        unreachable!("mires raw_into_js marker is only meaningful to mires")
     }
     #[cfg(not(mires))]
     {
@@ -487,10 +484,7 @@ pub fn raw_into_js<T: 'static>(value: T) -> JsValue {
 #[must_use]
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host box marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host box marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.host.rawfromjs"))]
 #[cfg_attr(mires, inline(never))]
@@ -498,7 +492,7 @@ pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
     #[cfg(mires)]
     {
         let _ = raw;
-        unreachable!("mires-js raw_from_js marker is only meaningful to rustc_codegen_js")
+        unreachable!("mires raw_from_js marker is only meaningful to mires")
     }
     #[cfg(not(mires))]
     {
@@ -512,10 +506,7 @@ pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
+#[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxval")]
 #[inline(never)]
 fn host_box_val<T: Clone>(cell: HostBox<T>) -> T {
@@ -523,36 +514,30 @@ fn host_box_val<T: Clone>(cell: HostBox<T>) -> T {
 }
 
 #[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
+#[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxnew")]
 #[inline(never)]
 fn host_box_new<T>(value: T) -> HostBox<T> {
     // Calling `drop(value)` before `unreachable!` forces rustc's monomorphization collector to
     // emit `drop_in_place::<T>` even if `T` is never dropped on the Rust stack.
     drop(value);
-    unreachable!("mires-js HostBox markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires HostBox markers are only meaningful to mires")
 }
 
 #[cfg(mires)]
 #[inline(never)]
 fn dummy_ref<'a, T: 'a>(_witness: &'a ()) -> &'a T {
-    unreachable!("mires-js HostBox markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires HostBox markers are only meaningful to mires")
 }
 
 #[cfg(mires)]
 #[inline(never)]
 fn dummy_mut<'a, T: 'a>(_witness: &'a mut ()) -> &'a mut T {
-    unreachable!("mires-js HostBox markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires HostBox markers are only meaningful to mires")
 }
 
 #[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
+#[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxref")]
 #[inline(never)]
 fn host_box_ref<T, R, F>(cell: HostBox<T>, mut f: F) -> R
@@ -565,10 +550,7 @@ where
 }
 
 #[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
+#[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxmut")]
 #[inline(never)]
 fn host_box_mut<T, R, F>(cell: HostBox<T>, mut f: F) -> R
@@ -581,10 +563,7 @@ where
 }
 
 #[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
+#[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxtake")]
 #[inline(never)]
 fn host_box_take<T>(cell: HostBox<T>) -> Option<T> {
@@ -593,10 +572,7 @@ fn host_box_take<T>(cell: HostBox<T>) -> Option<T> {
 }
 
 #[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
+#[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxdrop")]
 #[inline(never)]
 fn host_box_drop<T>(cell: HostBox<T>) {
@@ -604,10 +580,7 @@ fn host_box_drop<T>(cell: HostBox<T>) {
 }
 
 #[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "host box marker link_section lowered by rustc_codegen_js"
-)]
+#[allow(unsafe_code, reason = "host box marker link_section lowered by mires")]
 #[unsafe(link_section = "mires.host.boxalive")]
 #[inline(never)]
 fn host_box_alive<T>(cell: HostBox<T>) -> bool {

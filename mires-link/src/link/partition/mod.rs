@@ -120,7 +120,7 @@ pub(crate) fn extract_stable_cgu_tag(label: &str) -> Option<&str> {
     };
     let stem = base.strip_suffix(".rcgu.o")?;
     let (prefix, last) = stem.rsplit_once('.')?;
-    if last == "rcgjs-sources" {
+    if last == "mires-sources" {
         return None;
     }
     if !last.is_empty()
@@ -131,7 +131,7 @@ pub(crate) fn extract_stable_cgu_tag(label: &str) -> Option<&str> {
         return Some(&stem[cgu_start..]);
     }
     let (_, cgu_hash) = prefix.rsplit_once('.')?;
-    if cgu_hash.is_empty() || cgu_hash == "rcgjs-sources" {
+    if cgu_hash.is_empty() || cgu_hash == "mires-sources" {
         return None;
     }
     Some(cgu_hash)
@@ -3023,7 +3023,7 @@ impl Stage2Executed<'_> {
                             }
                             std::collections::btree_map::Entry::Occupied(slot) => {
                                 self.dcx.err(format!(
-                                    "rustc_codegen_js: the BigInt constant hoist allocated the \
+                                    "mires: the BigInt constant hoist allocated the \
                                      name `{}`, which the program already defines; this is a \
                                      compiler bug, please report it",
                                     slot.key().as_str()
@@ -3117,7 +3117,7 @@ pub(crate) fn decode_name_set(
             }
             if let Err(err) = res {
                 dcx.err(format!(
-                    "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                    "mires: {err}; rebuild the sysroot and dependencies \
                      (`cargo mires sysroot --clean`)"
                 ));
             }
@@ -3130,7 +3130,7 @@ pub(crate) fn decode_name_set(
             let load_origins = origin_policy.needs_for_jir(&item.jir);
             if let Err(err) = item.jir.decode_with_origins(load_origins) {
                 dcx.err(format!(
-                    "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                    "mires: {err}; rebuild the sysroot and dependencies \
                      (`cargo mires sysroot --clean`)"
                 ));
             }
@@ -4317,11 +4317,11 @@ mod tests {
         );
         // Pseudo-CGU and non-`.rcgu.o` files return `None`.
         assert_eq!(
-            extract_stable_cgu_tag("app-1234.rcgjs-sources.rcgu.o"),
+            extract_stable_cgu_tag("app-1234.mires-sources.rcgu.o"),
             None
         );
         assert_eq!(
-            extract_stable_cgu_tag("app-1234.rcgjs-sources.1abc2de.rcgu.o"),
+            extract_stable_cgu_tag("app-1234.mires-sources.1abc2de.rcgu.o"),
             None
         );
         assert_eq!(extract_stable_cgu_tag("target/debug/deps/app.o"), None);
@@ -4491,7 +4491,7 @@ mod tests {
         );
         crate::item::read_object(&bytes)
             .expect("valid object")
-            .expect("contains rcgjs object")
+            .expect("contains mires object")
             .items
             .pop()
             .expect("one item")

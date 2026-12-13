@@ -35,11 +35,11 @@ globalThis.__rt._blocks = {
     return true;
   },
 };
-const _blk = Symbol("rustc_codegen_js.blk");
-globalThis.__rt._blk = typeof _blk === "symbol" ? _blk : Symbol("rustc_codegen_js.blk");
-globalThis.__rt._freed = Symbol("rustc_codegen_js.freed");
+const _blk = Symbol("mires.blk");
+globalThis.__rt._blk = typeof _blk === "symbol" ? _blk : Symbol("mires.blk");
+globalThis.__rt._freed = Symbol("mires.freed");
 let _has_freed_ta = false;
-globalThis.__rt._retyped = Symbol("rustc_codegen_js.retyped");
+globalThis.__rt._retyped = Symbol("mires.retyped");
 let _has_retyped = false;
 // Stack arrays reached through `MaybeUninit<u8>` need the same one-time scale
 // bookkeeping without becoming heap blocks. In particular, `_put` must not
@@ -56,7 +56,7 @@ globalThis.__rt._heap_block = (buf) => {
   if (block !== undefined) return block;
   if (buf != null && buf[globalThis.__rt._freed] === true) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer names a heap block that has been freed",
+      "mires: this pointer names a heap block that has been freed",
     ));
   }
   return undefined;
@@ -226,7 +226,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
     if (cl !== undefined && block.cl === undefined) block.cl = cl;
     if (isRaw || fromBv || (bv === null && size > 1 && p.$o !== 0)) {
       if (size > 1 && p.$o !== 0) {
-        if (p.$o % size !== 0) throw __rt.abort_error(new Error("rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element"));
+        if (p.$o % size !== 0) throw __rt.abort_error(new Error("mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element"));
         return { $b: active, $o: p.$o / size };
       }
       return { $b: active, $o: p.$o };
@@ -264,14 +264,14 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
           }
         }
       }
-      throw __rt.abort_error(new Error("rustc_codegen_js: this heap block already holds " + block.es + "-byte elements, so it cannot be read as " + size + "-byte ones"));
+      throw __rt.abort_error(new Error("mires: this heap block already holds " + block.es + "-byte elements, so it cannot be read as " + size + "-byte ones"));
     }
-    if (block.zeroed && block.bytes % size !== 0) throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + block.bytes + " bytes is not a whole number of " + size + "-byte elements"));
+    if (block.zeroed && block.bytes % size !== 0) throw __rt.abort_error(new Error("mires: a heap block of " + block.bytes + " bytes is not a whole number of " + size + "-byte elements"));
   }
   const byte_off = isRaw || fromBv ? p.$o : p.$o * block.es;
-  if (byte_off % size !== 0) throw __rt.abort_error(new Error("rustc_codegen_js: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
+  if (byte_off % size !== 0) throw __rt.abort_error(new Error("mires: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
   if (block.zeroed && mk == null) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: a zeroed heap block cannot be read as " + size + "-byte elements, because this backend cannot spell a zero one"));
+    throw __rt.abort_error(new Error("mires: a zeroed heap block cannot be read as " + size + "-byte elements, because this backend cannot spell a zero one"));
   }
   const length = Math.floor(block.bytes / size);
   // Zeroed TypedArray backing (`alloc_zeroed` -> `Uint8Array`):
@@ -419,7 +419,7 @@ globalThis.__rt.unscale_uninit = (p, size, mk, cl) => {
   if (block === undefined) {
     if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: uninitialized storage does not have an array backing buffer",
+        "mires: uninitialized storage does not have an array backing buffer",
       ));
     }
     block = globalThis.__rt._uninit_blocks.get(raw);
@@ -496,14 +496,14 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   }
   if (buf === null || buf === undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: a pointer with no buffer cannot be reshaped into a " +
+      "mires: a pointer with no buffer cannot be reshaped into a " +
         "header plus an unsized tail",
     ));
   }
   const block = globalThis.__rt._heap_block(buf);
   if (block === undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer does not name a live heap block, so it " +
+      "mires: this pointer does not name a live heap block, so it " +
         "cannot be reshaped into a header plus an unsized tail",
     ));
   }
@@ -514,7 +514,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   if (block.hdr !== undefined) {
     if (block.es !== tail_es) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: this heap block holds a tail of " + block.es +
+        "mires: this heap block holds a tail of " + block.es +
           "-byte elements, so it cannot be read as one of " + tail_es +
           "-byte ones",
       ));
@@ -523,14 +523,14 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   }
   if (header_mk === null || header_mk === undefined) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this backend cannot spell the header of a struct with " +
+      "mires: this backend cannot spell the header of a struct with " +
         "an unsized tail, so its block cannot be reshaped",
     ));
   }
   for (let i = 0; i < active.length; i++) {
     if (active[i] !== undefined) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: this heap block has already been written, so it " +
+        "mires: this heap block has already been written, so it " +
           "cannot be reshaped into a header plus an unsized tail",
       ));
     }
@@ -727,7 +727,7 @@ globalThis.__rt.dealloc = (p, size, align) => {
     block = buf === null ? undefined : globalThis.__rt._blk_get(buf);
   }
   if (block === undefined) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name a live heap block, so it cannot be deallocated"));
+    throw __rt.abort_error(new Error("mires: this pointer does not name a live heap block, so it cannot be deallocated"));
   }
   const active = block.typed !== undefined ? block.typed : buf;
   if (buf != null) buf[_blk] = undefined;
@@ -787,16 +787,16 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
   }
   const block = buf === null ? undefined : globalThis.__rt._heap_block(buf);
   if (block === undefined) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name a live heap block, so it cannot be reallocated"));
+    throw __rt.abort_error(new Error("mires: this pointer does not name a live heap block, so it cannot be reallocated"));
   }
   const isTail = block.split !== undefined && block.split.tail === true;
   if (isTail) {
     const sp = block.split;
     if (new_size < sp.pad || (new_size - sp.pad) % sp.es !== 0) {
-      throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + new_size + " bytes is not a whole number of " + sp.es + "-byte elements"));
+      throw __rt.abort_error(new Error("mires: a heap block of " + new_size + " bytes is not a whole number of " + sp.es + "-byte elements"));
     }
   } else if (new_size % block.es !== 0) {
-    throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + new_size + " bytes is not a whole number of " + block.es + "-byte elements"));
+    throw __rt.abort_error(new Error("mires: a heap block of " + new_size + " bytes is not a whole number of " + block.es + "-byte elements"));
   }
   const active = block.typed !== undefined ? block.typed : buf;
   if (ArrayBuffer.isView(active)) {
@@ -926,7 +926,7 @@ globalThis.__rt.unscale_1_ind = (p, mk, rd, wr) => {
 // engine does.
 globalThis.__rt.alloc_error = (size, align) => {
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: memory allocation of " + size + " bytes failed",
+    "mires: memory allocation of " + size + " bytes failed",
   ));
 };
 
@@ -983,7 +983,7 @@ globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
   if (zeroed) {
     if (mk == null) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: a zeroed heap block cannot be initialized for this element type",
+        "mires: a zeroed heap block cannot be initialized for this element type",
       ));
     }
     for (let i = 0; i < cap; i++) {

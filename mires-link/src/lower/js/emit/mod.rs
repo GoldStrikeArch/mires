@@ -449,13 +449,9 @@ impl Emitter<'_, '_> {
             Region::Break(label) => out.push(Stmt::Break(label.map(label_name))),
             Region::Continue(label) => out.push(Stmt::Continue(label.map(label_name))),
             Region::Return => out.push(self.cx.return_stmt()?),
-            Region::Unreachable => out.push(jsast::throw_abort(
-                "rustc_codegen_js: entered unreachable code",
-            )),
+            Region::Unreachable => out.push(jsast::throw_abort("mires: entered unreachable code")),
             Region::Throw if self.cx.has_invoke() => {}
-            Region::Throw => out.push(jsast::throw_abort(
-                "rustc_codegen_js: unwinding is not supported",
-            )),
+            Region::Throw => out.push(jsast::throw_abort("mires: unwinding is not supported")),
         }
         Ok(())
     }

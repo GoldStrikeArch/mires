@@ -147,22 +147,19 @@ impl JsObject {
     pub fn __erase_array<T>(array: JsArray<T>) -> JsValue {
         #[cfg(mires)]
         {
-            #[allow(
-                unsafe_code,
-                reason = "host marker link_section lowered by rustc_codegen_js"
-            )]
+            #[allow(unsafe_code, reason = "host marker link_section lowered by mires")]
             #[unsafe(link_section = "mires.host.erase")]
             #[inline(never)]
             fn host_erase_array<T>(value: JsArray<T>) -> JsValue {
                 let _ = value;
-                unreachable!("mires-js array erase marker is only available on the mires JS target")
+                unreachable!("mires array erase marker is only available on the mires JS target")
             }
             host_erase_array(array)
         }
         #[cfg(not(mires))]
         {
             let _ = array;
-            unreachable!("mires-js array erase marker is only available on the mires JS target")
+            unreachable!("mires array erase marker is only available on the mires JS target")
         }
     }
 }

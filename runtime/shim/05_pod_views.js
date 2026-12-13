@@ -201,11 +201,11 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
   const parts = globalThis.__rt._scalar_parts(kind);
   if (parts === null || parts.size !== size || !Number.isInteger(p.$o) || p.$o < 0) {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: byte offset " + p.$o + " cannot form a " + kind + " scalar view",
+      "mires: byte offset " + p.$o + " cannot form a " + kind + " scalar view",
     ));
   }
   if (p.$b === null || typeof p.$b !== "object" || typeof p.$b.length !== "number") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: a scalar byte view requires contiguous byte storage"));
+    throw __rt.abort_error(new Error("mires: a scalar byte view requires contiguous byte storage"));
   }
   if (globalThis.__rt._scalar_views === null) globalThis.__rt._scalar_views = new WeakMap();
   if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
@@ -280,7 +280,7 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
         if (idx >= 0) {
           if (typeof writeFn !== "function") {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: cannot write through a read-only POD pointer view",
+              "mires: cannot write through a read-only POD pointer view",
             ));
           }
           globalThis.__rt._put(srcBuf, idx, writeFn(value));
@@ -412,7 +412,7 @@ globalThis.__rt.unproject_field = (p, pairs) => {
     }
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: this pointer does not name a valid offset field of the target aggregate",
+    "mires: this pointer does not name a valid offset field of the target aggregate",
   ));
 };
 
@@ -1202,13 +1202,13 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? size : buf.length * size;
           if (idx >= cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
+              "mires: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
           let elemVal, off;
@@ -1243,13 +1243,13 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? size : buf.length * size;
           if (idx >= cap) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
+              "mires: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
           let elemProp, off;
@@ -2041,7 +2041,7 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           const cap = single ? count : buf.length * count;
@@ -2076,7 +2076,7 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
         if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
-              "rustc_codegen_js: this pointer names a heap block that has been freed",
+              "mires: this pointer names a heap block that has been freed",
             ));
           }
           let elemProp, off;
@@ -2534,7 +2534,7 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
   }
   if (typeof fallback === "function") return fallback(p);
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: cannot reinterpret an initialized " + fromSize +
+    "mires: cannot reinterpret an initialized " + fromSize +
       "-byte aggregate pointer as a " + toSize + "-byte element pointer",
   ));
 };
@@ -2573,9 +2573,9 @@ globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv) => {
   const refuse = () => {
     throw __rt.abort_error(new Error(
       origScale !== undefined
-        ? "rustc_codegen_js: this pointer is a byte view of " + origScale +
+        ? "mires: this pointer is a byte view of " + origScale +
             "-byte elements, not of " + size + "-byte ones"
-        : "rustc_codegen_js: this pointer is not a byte view of " + size +
+        : "mires: this pointer is not a byte view of " + size +
             "-byte elements, so it cannot be cast back to one",
     ));
   };
@@ -2621,7 +2621,7 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
   }
   if (p === null || typeof p !== "object") {
     throw __rt.abort_error(new Error(
-      "rustc_codegen_js: this pointer is not a byte view of " + size +
+      "mires: this pointer is not a byte view of " + size +
         "-byte elements, so it cannot be cast back to one",
     ));
   }
@@ -2656,20 +2656,20 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
         return { $b: globalThis.__rt._unscale_refuse_view(buf, p.$o, size, p.$s), $o: 0 };
       }
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: this pointer is a byte view of " + p.$s +
+        "mires: this pointer is a byte view of " + p.$s +
           "-byte elements, not of " + size + "-byte ones",
       ));
     }
     if (p.$o % size !== 0) {
       throw __rt.abort_error(new Error(
-        "rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " +
+        "mires: byte offset " + p.$o + " is not a multiple of " +
           size + ", so it does not name an element",
       ));
     }
     if (p.$pv !== undefined) {
       if (p.$o !== p.$po) {
         throw __rt.abort_error(new Error(
-          "rustc_codegen_js: a byte offset moved outside its zero-offset aggregate field",
+          "mires: a byte offset moved outside its zero-offset aggregate field",
         ));
       }
       return p.$pv;
@@ -2694,7 +2694,7 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
     return { $b: globalThis.__rt._unscale_refuse_view(p.$b, p.$o, size), $o: 0 };
   }
   throw __rt.abort_error(new Error(
-    "rustc_codegen_js: this pointer is not a byte view of " + size +
+    "mires: this pointer is not a byte view of " + size +
       "-byte elements, so it cannot be cast back to one",
   ));
 };
@@ -2836,13 +2836,13 @@ globalThis.__rt.thin = (p, size, signed) => {
       if (block !== undefined && block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined) {
         if (block.es !== size) {
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: this heap block already holds " + block.es +
+            "mires: this heap block already holds " + block.es +
               "-byte elements, so it cannot be read as " + size + "-byte ones",
           ));
         }
         if (p.$o % size !== 0) {
           throw __rt.abort_error(new Error(
-            "rustc_codegen_js: byte offset " + p.$o + " is not a multiple of " +
+            "mires: byte offset " + p.$o + " is not a multiple of " +
               size + ", so it does not name an element",
           ));
         }
@@ -3024,7 +3024,7 @@ globalThis.__rt.unwindow = (p, width) => {
     return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
   }
   if (p === null || typeof p !== "object") {
-    throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name an array"));
+    throw __rt.abort_error(new Error("mires: this pointer does not name an array"));
   }
   // A bare array is the *reference* form of `&[E; N]` being reinterpreted as a thin
   // pointer (`Arguments::new`'s `&[u8; N] -> NonNull<u8>` transmute): the pointer to

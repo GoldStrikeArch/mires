@@ -1121,7 +1121,7 @@ fn report_unknown_rt_members(dcx: &Sink, opts: &Opts, unknown: &BTreeSet<String>
     if opts.runtime_mode() == RuntimeMode::Inline && !other.is_empty() {
         let missing: Vec<&str> = other.iter().map(String::as_str).collect();
         dcx.err(format!(
-            "rustc_codegen_js: `js-runtime=inline` cannot supply external runtime members ({}); \
+            "mires: `js-runtime=inline` cannot supply external runtime members ({}); \
              use `js-runtime=external` or `js-runtime=none`",
             missing.join(", ")
         ));

@@ -1138,10 +1138,10 @@ mod tests {
             panic: Some(PanicMode::Abort),
             panic_fmt: Some(PanicFmt::Minimal),
             discover_chunks: Some(DiscoverChunks::On),
-            shim_module: Some("topcoat-dom".to_owned()),
+            shim_module: Some("host-dom".to_owned()),
             shared_chunk: Some("common".to_owned()),
             message_format: Some(MessageFormat::Json),
-            cfgs: vec![CfgSpec::parse("topcoat_client").unwrap()],
+            cfgs: vec![CfgSpec::parse("web_client").unwrap()],
             reexport: vec!["shared_models".to_owned(), "extra_api".to_owned()],
             ..Default::default()
         };
@@ -1167,7 +1167,7 @@ mod tests {
         assert_eq!(cfg2.discover_chunks, DiscoverChunks::On);
         assert_eq!(cfg2.shared_chunk.as_deref(), Some("common"));
         assert_eq!(cfg2.message_format, MessageFormat::Json);
-        assert_eq!(cfg2.cfgs, vec![CfgSpec::parse("topcoat_client").unwrap()]);
+        assert_eq!(cfg2.cfgs, vec![CfgSpec::parse("web_client").unwrap()]);
         assert_eq!(
             cfg2.reexport,
             vec![
@@ -1180,7 +1180,7 @@ mod tests {
         // CLI `--shim-module` applies when runtime is External.
         let cli_ext = BuildCliOptions {
             runtime: Some(RuntimeMode::External),
-            shim_module: Some("topcoat-dom".to_owned()),
+            shim_module: Some("host-dom".to_owned()),
             ..Default::default()
         };
         let cfg_ext = merge_config(
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(
             cfg_ext.runtime,
             ResolvedRuntime::External {
-                shim_module: "topcoat-dom".to_owned()
+                shim_module: "host-dom".to_owned()
             }
         );
     }
@@ -1763,7 +1763,7 @@ mod tests {
         let raw = serde_json::json!({
             "mires": {
                 "cfgs": [
-                    "topcoat_client",
+                    "web_client",
                     "getrandom_backend=\"unsupported\"",
                     "mode=\"ssr\""
                 ]
@@ -1773,7 +1773,7 @@ mod tests {
         assert_eq!(
             meta.cfgs,
             vec![
-                CfgSpec::parse("topcoat_client").unwrap(),
+                CfgSpec::parse("web_client").unwrap(),
                 CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap(),
                 CfgSpec::parse("mode=\"ssr\"").unwrap(),
             ]
@@ -1783,7 +1783,7 @@ mod tests {
             cfgs: vec![
                 CfgSpec::parse("mode=\"csr\"").unwrap(),
                 CfgSpec::parse("extra_flag").unwrap(),
-                CfgSpec::parse("topcoat_client").unwrap(),
+                CfgSpec::parse("web_client").unwrap(),
             ],
             ..Default::default()
         };
@@ -1792,7 +1792,7 @@ mod tests {
         assert_eq!(
             resolved.cfgs,
             vec![
-                CfgSpec::parse("topcoat_client").unwrap(),
+                CfgSpec::parse("web_client").unwrap(),
                 CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap(),
                 CfgSpec::parse("mode=\"csr\"").unwrap(),
                 CfgSpec::parse("extra_flag").unwrap(),

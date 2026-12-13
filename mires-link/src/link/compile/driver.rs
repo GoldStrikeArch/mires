@@ -613,7 +613,7 @@ fn install_bigint_support_items<'a>(
             }
             std::collections::btree_map::Entry::Occupied(slot) => {
                 dcx.err(format!(
-                    "rustc_codegen_js: the BigInt constant hoist allocated the name `{}`, \
+                    "mires: the BigInt constant hoist allocated the name `{}`, \
                      which the program already defines; this is a compiler bug, please report it",
                     slot.key().as_str()
                 ));
@@ -630,7 +630,7 @@ fn emit_lowering_declined_diag(
     debug_path: Option<&str>,
 ) {
     let mut diag = dcx.struct_err(format!(
-        "rustc_codegen_js: JIR lowering of `{}` failed ({decline:?})",
+        "mires: JIR lowering of `{}` failed ({decline:?})",
         name.as_str(),
     ));
     if let Some(path) = debug_path {
@@ -2900,7 +2900,7 @@ fn lower_partition_miss_batch(
                 if let Some(item) = table.get_mut(h) {
                     if let Err(err) = item.jir.decode() {
                         dcx.err(format!(
-                            "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                            "mires: {err}; rebuild the sysroot and dependencies \
                              (`cargo mires sysroot --clean`)"
                         ));
                     }
@@ -4869,7 +4869,7 @@ impl LaneCore<'_> {
             }
             std::collections::btree_map::Entry::Occupied(slot) => {
                 self.dcx.err(format!(
-                    "rustc_codegen_js: {pass_label} allocated the name `{}`, which the \
+                    "mires: {pass_label} allocated the name `{}`, which the \
                      program already defines; this is a compiler bug, please report it",
                     slot.key().as_str()
                 ));
@@ -9439,7 +9439,7 @@ fn refusal(
     if !std::ptr::eq(refs, &lowered.refs) && refs != &lowered.refs {
         return Err((
             format!(
-                "rustc_codegen_js: the JIR lowering of `{}` declared references its declaration \
+                "mires: the JIR lowering of `{}` declared references its declaration \
                  does not make; this is a compiler bug, please report it",
                 item.name.as_str()
             ),
@@ -9455,7 +9455,7 @@ fn refusal(
     if !unprepared.is_empty() {
         return Err((
             format!(
-                "rustc_codegen_js: the JIR lowering of `{}` references {unprepared:?}, which the \
+                "mires: the JIR lowering of `{}` references {unprepared:?}, which the \
                  link step did not prepare: not reachable, and not referenced by the baseline \
                  either. This is a compiler bug, please report it",
                 item.name.as_str(),
@@ -9956,7 +9956,7 @@ mod phase_state_tests {
             for bytes in [entry_bytes, helper_bytes.as_slice()] {
                 let read = read_object(bytes)
                     .expect("valid object")
-                    .expect("rcgjs object");
+                    .expect("mires object");
                 for item in read.items {
                     table.insert(item.name.clone(), item);
                 }
@@ -10483,7 +10483,7 @@ mod phase_state_tests {
         );
         let read = read_object(&bytes)
             .expect("valid object")
-            .expect("rcgjs object");
+            .expect("mires object");
         let mut table = BTreeMap::new();
         for mut item in read.items {
             assert!(item.jir.decode().expect("decode"));
@@ -11047,7 +11047,7 @@ mod phase_state_tests {
         for bytes in [&core_bytes, &app_bytes] {
             let read = read_object(bytes)
                 .expect("valid object")
-                .expect("rcgjs object");
+                .expect("mires object");
             for mut item in read.items {
                 assert!(item.jir.decode().expect("decode"));
                 table.insert(item.name.clone(), item);
@@ -11840,7 +11840,7 @@ mod phase_state_tests {
         );
         let read = read_object(&obj_bytes)
             .expect("valid object")
-            .expect("rcgjs object");
+            .expect("mires object");
         let mut pristine: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         for mut item in read.items {
             assert!(item.jir.decode_with_origins(true).expect("decode"));

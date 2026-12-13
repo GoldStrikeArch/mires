@@ -36,45 +36,36 @@ pub(crate) struct RawMap {
 /// `new Map()`.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host Map marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host Map marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.map.new"))]
 #[inline(never)]
 pub(crate) fn map_new() -> RawMap {
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `map.size`.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host Map marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host Map marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.map.len"))]
 #[inline(never)]
 pub(crate) fn map_len(map: RawMap) -> usize {
     let _ = map;
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `map.clear()`.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host Map marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host Map marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.map.clear"))]
 #[inline(never)]
 pub(crate) fn map_clear(map: RawMap) {
     let _ = map;
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `map.has(key)`.
@@ -85,46 +76,37 @@ pub(crate) fn map_clear(map: RawMap) {
 /// string class with nothing to pass.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host Map marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host Map marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.map.has"))]
 #[inline(never)]
 pub(crate) fn map_has<Q: ?Sized>(map: RawMap, key: &Q) -> bool {
     let _ = (map, key);
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `map.set(key, value)`.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host Map marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host Map marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.map.set"))]
 #[inline(never)]
 pub(crate) fn map_set<Q: ?Sized, V>(map: RawMap, key: &Q, value: V) {
     let _ = (map, key, value);
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `map.delete(key)`, answering whether the key was present.
 #[cfg_attr(
     mires,
-    allow(
-        unsafe_code,
-        reason = "host Map marker link_section lowered by rustc_codegen_js"
-    )
+    allow(unsafe_code, reason = "host Map marker link_section lowered by mires")
 )]
 #[cfg_attr(mires, unsafe(link_section = "mires.map.del"))]
 #[inline(never)]
 pub(crate) fn map_del<Q: ?Sized>(map: RawMap, key: &Q) -> bool {
     let _ = (map, key);
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `map.get(key)`, as a shared reference to the stored value, or `None` if absent.
@@ -142,7 +124,7 @@ pub(crate) fn map_del<Q: ?Sized>(map: RawMap, key: &Q) -> bool {
 #[inline(never)]
 pub(crate) unsafe fn map_try_get<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> Option<&'a V> {
     let _ = (map, key);
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `map.get(key)`, as a mutable reference to the stored value, or `None` if absent.
@@ -161,7 +143,7 @@ pub(crate) unsafe fn map_try_get<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> Opti
 #[inline(never)]
 pub(crate) unsafe fn map_try_get_mut<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> Option<&'a mut V> {
     let _ = (map, key);
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `[...map.keys()]`, the keys as they are right now.
@@ -184,7 +166,7 @@ pub(crate) unsafe fn map_try_get_mut<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> 
 #[inline(never)]
 pub(crate) unsafe fn map_keys<'a, S>(map: RawMap) -> &'a [S] {
     let _ = map;
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }
 
 /// `[...map.values()]`, the stored entry references in the exact insertion order of [`map_keys`].
@@ -202,5 +184,5 @@ pub(crate) unsafe fn map_keys<'a, S>(map: RawMap) -> &'a [S] {
 #[inline(never)]
 pub(crate) unsafe fn map_values<'a, V>(map: RawMap) -> &'a [&'a V] {
     let _ = map;
-    unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
+    unreachable!("mires collection markers are only meaningful to mires")
 }

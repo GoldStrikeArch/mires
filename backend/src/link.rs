@@ -86,9 +86,8 @@ pub(crate) fn link(
                     LinkRlibError::NotFound { .. } => "a dependency's rlib is missing",
                     LinkRlibError::OnlyRmetaFound { .. } => "a dependency has metadata but no rlib",
                 };
-                sess.dcx().err(format!(
-                    "rustc_codegen_js cannot read the linked rlibs: {reason}"
-                ));
+                sess.dcx()
+                    .err(format!("mires cannot read the linked rlibs: {reason}"));
             }
 
             let out = out_filename(sess, crate_type, outputs, crate_info.local_crate_name);
@@ -119,7 +118,7 @@ pub(crate) fn link(
     // items the downstream crate is about to ask for. Refresh this member even when every codegen
     // unit came from the incremental cache.
     let crate_name = sess.opts.crate_name.as_deref().unwrap_or_default();
-    let name = format!("{crate_name}.rcgjs-sources");
+    let name = format!("{crate_name}.mires-sources");
     let path = outputs.temp_path_for_cgu(OutputType::Object, &name);
     let bytes = crate::item::write_object(
         &[],
@@ -215,24 +214,21 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
     let bytes = match postcard::to_allocvec(&manifest) {
         Ok(bytes) => bytes,
         Err(err) => {
-            sess.dcx().err(format!(
-                "rustc_codegen_js: cannot encode the link manifest: {err}"
-            ));
+            sess.dcx()
+                .err(format!("mires: cannot encode the link manifest: {err}"));
             return;
         }
     };
     let path = outputs.temp_path_for_diagnostic("mires-link-manifest");
     if let Err(err) = std::fs::write(&path, &bytes) {
-        sess.dcx().err(format!(
-            "rustc_codegen_js: cannot write `{}`: {err}",
-            path.display()
-        ));
+        sess.dcx()
+            .err(format!("mires: cannot write `{}`: {err}", path.display()));
         return;
     }
 
     let Some(binary) = binary(sess) else {
         sess.dcx().err(format!(
-            "rustc_codegen_js: cannot find the `mires-link` binary. Build it with \
+            "mires: cannot find the `mires-link` binary. Build it with \
              `cargo build --release -p mires-link`, or name it with `{BIN_ENV}=<path>`"
         ));
         return;
@@ -245,14 +241,11 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
     match status {
         Ok(status) if status.success() => {}
         Ok(_) => {
-            sess.dcx()
-                .err("rustc_codegen_js: the link step reported errors");
+            sess.dcx().err("mires: the link step reported errors");
         }
         Err(err) => {
-            sess.dcx().err(format!(
-                "rustc_codegen_js: cannot run `{}`: {err}",
-                binary.display()
-            ));
+            sess.dcx()
+                .err(format!("mires: cannot run `{}`: {err}", binary.display()));
         }
     }
 }

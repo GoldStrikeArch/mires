@@ -402,7 +402,7 @@ impl<'a> JsCx<'a> {
         }
         if value::is_str(table, pointee) {
             return Ok(vec![jsast::expr_stmt(self.zombie(
-                "mutating a `&mut str` is not supported by rustc_codegen_js".to_owned(),
+                "mutating a `&mut str` is not supported by mires".to_owned(),
             ))]);
         }
         if self.opts.is_optimized() || self.flat_i64_array_info(pointee).is_some() {
@@ -430,7 +430,7 @@ impl<'a> JsCx<'a> {
         }
         if value::is_str(table, pointee) {
             return Ok(vec![jsast::expr_stmt(self.zombie(
-                "mutating a `&mut str` is not supported by rustc_codegen_js".to_owned(),
+                "mutating a `&mut str` is not supported by mires".to_owned(),
             ))]);
         }
         let heap = self.heap();
