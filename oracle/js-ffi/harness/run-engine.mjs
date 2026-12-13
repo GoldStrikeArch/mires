@@ -1036,15 +1036,25 @@ await runCase("chunks_shared_state_and_isolation", "chunks", async () => {
 
   // Validate package.json "exports" map structure and live subpath import resolution!
   const pkgJson = JSON.parse(fs.readFileSync(path.join(chunksDir, "package.json"), "utf8"));
-  assert.deepEqual(pkgJson.exports["./alpha"], { types: "./alpha.d.mts", import: "./alpha.mjs" });
-  assert.deepEqual(pkgJson.exports["./beta"], { types: "./beta.d.mts", import: "./beta.mjs" });
+  assert.deepEqual(pkgJson.exports["./alpha"], {
+    types: "./alpha.d.mts",
+    import: "./alpha.mjs",
+    default: "./alpha.mjs",
+  });
+  assert.deepEqual(pkgJson.exports["./beta"], {
+    types: "./beta.d.mts",
+    import: "./beta.mjs",
+    default: "./beta.mjs",
+  });
   assert.deepEqual(pkgJson.exports["./counter_widget"], {
     types: "./counter_widget.d.mts",
     import: "./counter_widget.mjs",
+    default: "./counter_widget.mjs",
   });
   assert.deepEqual(pkgJson.exports["./worker_rpc"], {
     types: "./worker_rpc.d.mts",
     import: "./worker_rpc.mjs",
+    default: "./worker_rpc.mjs",
   });
   assert.equal(pkgJson.exports["./shared"], undefined, "./shared must not be a public subpath");
 

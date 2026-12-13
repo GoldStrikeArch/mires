@@ -5,7 +5,7 @@
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/GoldStrikeArch/mires.git",
+    "url": "git+https://github.com/GoldStrikeArch/mires.git",
     "directory": "packages/vite-plugin-mires"
   },
   "engines": {

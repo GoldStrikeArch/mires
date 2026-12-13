@@ -2071,8 +2071,14 @@ fn normalize_source_map_entry(raw: &str, out_dir: &Path, workspace_root: &Path) 
     if raw.starts_with('<') || raw.contains("://") {
         return raw.to_owned();
     }
+    let posix_raw = raw.replace('\\', "/");
     let candidate = Path::new(raw);
-    let abs_path = if candidate.is_absolute() {
+    let looks_windows_abs = posix_raw.len() >= 3
+        && posix_raw.as_bytes()[0].is_ascii_alphabetic()
+        && posix_raw.as_bytes()[1] == b':'
+        && posix_raw.as_bytes()[2] == b'/';
+    let is_abs = candidate.is_absolute() || posix_raw.starts_with('/') || looks_windows_abs;
+    let abs_path = if is_abs {
         candidate.to_path_buf()
     } else {
         workspace_root.join(candidate)
@@ -2087,22 +2093,22 @@ fn normalize_source_map_entry(raw: &str, out_dir: &Path, workspace_root: &Path) 
             return rel;
         }
     }
-    if candidate.is_absolute() {
+    if is_abs {
         // Avoid leaking local user home directories / absolute filesystem paths.
-        if let Some(marker_pos) = raw.find("/registry/src/") {
-            let tail = &raw[marker_pos + "/registry/src/".len()..];
+        if let Some(marker_pos) = posix_raw.find("/registry/src/") {
+            let tail = &posix_raw[marker_pos + "/registry/src/".len()..];
             if let Some((_, crate_rel)) = tail.split_once('/') {
                 return format!("cargo://{crate_rel}");
             }
         }
-        if let Some(marker_pos) = raw.find("/library/") {
-            return format!("rustc://{}", &raw[marker_pos + 1..]);
+        if let Some(marker_pos) = posix_raw.find("/library/") {
+            return format!("rustc://{}", &posix_raw[marker_pos + 1..]);
         }
-        if let Some(name) = candidate.file_name().and_then(|n| n.to_str()) {
+        if let Some(name) = posix_raw.rsplit('/').next().filter(|s| !s.is_empty()) {
             return format!("<external>/{name}");
         }
     }
-    raw.replace('\\', "/")
+    posix_raw
 }
 
 fn relative_posix_path(from_dir: &Path, to_file: &Path) -> Option<String> {
@@ -2208,7 +2214,7 @@ export function add(a, b) { return a + b; }
 
     #[test]
     fn rewrites_file_field_inside_source_map_json() {
-        let raw = r#"{"version":3,"file":"my_crate.wasm","sources":["src/lib.rs","/Users/dev/.cargo/registry/src/index/foo/src/lib.rs"],"sourcesContent":["fn a() {}"],"mappings":"AAAA"}"#;
+        let raw = r#"{"version":3,"file":"my_crate.wasm","sources":["src/lib.rs","/Users/dev/.cargo/registry/src/index/foo/src/lib.rs","C:\\Users\\dev\\.cargo\\registry\\src\\index\\bar\\src\\lib.rs"],"sourcesContent":["fn a() {}"],"mappings":"AAAA"}"#;
         let ws = PathBuf::from("ws");
         let out_dir = ws.join("target").join("mires");
         let updated =
@@ -2218,7 +2224,11 @@ export function add(a, b) { return a + b; }
         assert_eq!(parsed["file"], "my_crate.mjs");
         assert_eq!(
             parsed["sources"],
-            serde_json::json!(["../../src/lib.rs", "cargo://foo/src/lib.rs"])
+            serde_json::json!([
+                "../../src/lib.rs",
+                "cargo://foo/src/lib.rs",
+                "cargo://bar/src/lib.rs"
+            ])
         );
         assert!(parsed.get("sourcesContent").is_none());
         assert_eq!(parsed["mappings"], "AAAA");

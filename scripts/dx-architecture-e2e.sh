@@ -1055,6 +1055,7 @@ assert.deepEqual(pkgJson.peerDependencies, { "mock-solid": ">=1.0.0" });
 assert.deepEqual(pkgJson.exports["./lazy_panel"], {
   types: "./lazy_panel.d.mts",
   import: "./lazy_panel.mjs",
+  default: "./lazy_panel.mjs",
 });
 
 // Verify `.artifacts.json` lists `"./lazy_panel.mjs": "lazy_panel.mjs"` in `imports`.

@@ -10,9 +10,14 @@ on:
         description: "Release version for dry-run builds (e.g. 0.1.0). Defaults to cargo-mires/Cargo.toml version."
         required: false
         type: string
+      publish_registries:
+        description: "Also publish crates.io and npm packages via OIDC Trusted Publishing (default: false for safe dry-runs)."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -230,6 +235,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -362,3 +369,249 @@ jobs:
             release-assets/install.sh
             release-assets/install.ps1
             release-assets/cargo-mires.rb
+
+  publish-crates:
+    name: publish-crates (Trusted Publishing)
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_registries == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve and verify crate versions
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            raw="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            raw="${INPUT_VERSION}"
+          else
+            raw=$(grep -m1 -E '^version[[:space:]]*=' cargo-mires/Cargo.toml | cut -d'"' -f2)
+          fi
+          version="${raw#v}"
+          if [ -z "${version}" ]; then
+            echo "::error::Could not determine release version" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+          manifests=(
+            mires-marker-abi/Cargo.toml
+            mires-config/Cargo.toml
+            ecosystem/mires-bindgen/Cargo.toml
+            ecosystem/mires-react-macro/Cargo.toml
+            mires-macro/Cargo.toml
+            mires-build/Cargo.toml
+            cargo-mires/Cargo.toml
+            mires/Cargo.toml
+            ecosystem/mires-web/Cargo.toml
+            ecosystem/mires-react/Cargo.toml
+          )
+          for mf in "${manifests[@]}"; do
+            crate_ver=$(grep -m1 -E '^version[[:space:]]*=' "$mf" | cut -d'"' -f2)
+            if [ "${crate_ver}" != "${version}" ]; then
+              echo "::error::${mf} has version=${crate_ver}, expected ${version}" >&2
+              exit 1
+            fi
+          done
+          echo "Verified all 10 public crates match version ${version}"
+
+      - name: Pre-compile publishable crates before minting short-lived OIDC token
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          set -euo pipefail
+          cargo check -p mires-marker-abi -p mires-config -p mires-macro -p mires -p mires-build -p cargo-mires
+          cargo check --manifest-path ecosystem/Cargo.toml --workspace
+
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      - name: Publish crates in topological order
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          set -euo pipefail
+
+          is_published() {
+            local crate="$1"
+            local ver="$2"
+            local code
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "User-Agent: mires-release-workflow/${VERSION}" \
+              "https://crates.io/api/v1/crates/${crate}/${ver}")
+            [ "${code}" = "200" ]
+          }
+
+          wait_for_crate() {
+            local crate="$1"
+            local ver="$2"
+            for attempt in $(seq 1 24); do
+              if is_published "${crate}" "${ver}"; then
+                return 0
+              fi
+              echo "Waiting for ${crate}@${ver} to appear on crates.io (attempt ${attempt}/24)..."
+              sleep 5
+            done
+            echo "::warning::Timed out waiting for ${crate}@${ver} API visibility; continuing with publish retries"
+          }
+
+          publish_one() {
+            local manifest="$1"
+            local crate="$2"
+            if is_published "${crate}" "${VERSION}"; then
+              echo "Skipping ${crate}@${VERSION} (already published on crates.io)"
+              return 0
+            fi
+            local args=(-p "${crate}")
+            if [ "${manifest}" != "Cargo.toml" ]; then
+              args=(--manifest-path "${manifest}" -p "${crate}")
+            fi
+            for attempt in $(seq 1 8); do
+              echo "Publishing ${crate}@${VERSION} (attempt ${attempt}/8)..."
+              if cargo publish "${args[@]}"; then
+                wait_for_crate "${crate}" "${VERSION}"
+                return 0
+              fi
+              if is_published "${crate}" "${VERSION}"; then
+                echo "${crate}@${VERSION} is now visible on crates.io"
+                return 0
+              fi
+              echo "Publish attempt ${attempt} failed for ${crate}; retrying in 15s (index propagation)..."
+              sleep 15
+            done
+            echo "::error::Failed to publish ${crate}@${VERSION} after retries" >&2
+            exit 1
+          }
+
+          # Layer 1 (no internal crate dependencies)
+          publish_one Cargo.toml mires-marker-abi
+          publish_one Cargo.toml mires-config
+          publish_one ecosystem/Cargo.toml mires-bindgen
+          publish_one ecosystem/Cargo.toml mires-react-macro
+          sleep 15
+
+          # Layer 2 (depends on Layer 1)
+          publish_one Cargo.toml mires-macro
+          publish_one Cargo.toml mires-build
+          publish_one Cargo.toml cargo-mires
+          sleep 15
+
+          # Layer 3 (depends on Layer 2)
+          publish_one Cargo.toml mires
+          sleep 15
+
+          # Layer 4 (depends on Layer 1 + Layer 3)
+          publish_one ecosystem/Cargo.toml mires-web
+          publish_one ecosystem/Cargo.toml mires-react
+
+  publish-npm:
+    name: publish-npm (Trusted Publishing)
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_registries == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install -g npm@latest
+          npm --version
+
+      - name: Verify npm package versions and run unit tests
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            raw="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            raw="${INPUT_VERSION}"
+          else
+            raw=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/unplugin-mires/package.json","utf8")).version')
+          fi
+          version="${raw#v}"
+          if [ -z "${version}" ]; then
+            echo "::error::Could not determine release version" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+          for pkg_json in packages/unplugin-mires/package.json packages/vite-plugin-mires/package.json; do
+            pkg_ver=$(node -p "JSON.parse(require('node:fs').readFileSync('${pkg_json}','utf8')).version")
+            if [ "${pkg_ver}" != "${version}" ]; then
+              echo "::error::${pkg_json} has version=${pkg_ver}, expected ${version}" >&2
+              exit 1
+            fi
+          done
+
+          node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+
+      - name: Publish npm packages via OIDC Trusted Publishing
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          unset NODE_AUTH_TOKEN
+
+          publish_npm_pkg() {
+            local dir="$1"
+            local name="$2"
+            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${name}@${VERSION} (already published on npm)"
+              return 0
+            fi
+            echo "Publishing ${name}@${VERSION} from ${dir}..."
+            local tag_args=()
+            if [[ "${VERSION}" == *-* ]]; then
+              tag_args=(--tag next)
+            fi
+            (cd "${dir}" && npm publish --access public --provenance "${tag_args[@]}")
+          }
+
+          publish_npm_pkg packages/unplugin-mires unplugin-mires
+          for attempt in $(seq 1 12); do
+            if npm view "unplugin-mires@${VERSION}" version >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
+          publish_npm_pkg packages/vite-plugin-mires vite-plugin-mires

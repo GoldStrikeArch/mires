@@ -456,14 +456,17 @@ const pkgJson = JSON.parse(fs.readFileSync(islandsBuild.package_json, "utf8"));
 assert.deepEqual(pkgJson.exports["./counter"], {
   types: "./counter.d.mts",
   import: "./counter.mjs",
+  default: "./counter.mjs",
 });
 assert.deepEqual(pkgJson.exports["./search"], {
   types: "./search.d.mts",
   import: "./search.mjs",
+  default: "./search.mjs",
 });
 assert.deepEqual(pkgJson.exports["./widget"], {
   types: "./widget.d.mts",
   import: "./widget.mjs",
+  default: "./widget.mjs",
 });
 assert.equal(pkgJson.exports["./shared"], undefined, "shared internal chunk must not be a public subpath export");
 
