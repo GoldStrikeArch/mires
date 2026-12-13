@@ -660,6 +660,17 @@ fn set_value_flag(flags: &mut IndexVec<ValueId, u16>, v: ValueId, bit: u16) {
     flags[v] |= bit;
 }
 
+/// Typed SSA placement of boxed-cell (`let c = [];`) allocations into non-cycle dominating blocks
+/// (e.g., cold panic branches and non-entry `if`/`switch` arms), folding dominating first
+/// `CellStore`s directly to `c = [v];` and eliding prelude `= []` initializers for dead cells.
+#[derive(Default)]
+pub(super) struct BoxedCellInits {
+    pub(super) prelude_elided: BTreeSet<CellId>,
+    pub(super) at_block_start: BTreeMap<RBlockId, Vec<CellId>>,
+    pub(super) before_op: BTreeMap<(RBlockId, u32), Vec<CellId>>,
+    pub(super) fold_store: BTreeMap<(RBlockId, u32), CellId>,
+}
+
 /// Mutable per-function emission state accumulated while lowering a body.
 #[derive(Default)]
 pub(super) struct EmitState {
@@ -721,6 +732,8 @@ pub(super) struct EmitState {
     /// Per-block cached immutable `(lo16, hi16)` 16-bit split temps for `i128_limbs` multiply
     /// operands, keyed by `(canonical_ssa_value, limb_idx)` and cleared at every block boundary.
     pub(super) mul128_u16_halves: BTreeMap<(ValueId, u8), (String, String)>,
+    /// Typed SSA boxed-cell initialization placement computed before structured emission.
+    pub(super) boxed_cell_inits: BoxedCellInits,
 }
 
 impl EmitState {
@@ -3253,6 +3266,161 @@ impl<'a> JsCx<'a> {
     /// Records the exact JavaScript formal parameter names in the emitted signature.
     pub(super) fn set_formal_param_names(&mut self, names: HashSet<String>) {
         self.state.formal_param_names = names;
+    }
+
+    /// Computes typed SSA placement for boxed-cell (`let c = [];`) initializations: drops dead
+    /// prelude `= []` initializers, sinks non-entry boxed cells into their deepest non-cycle
+    /// dominator block (including cold diverging panic blocks inside loops, which have no path
+    /// back into any cycle), and folds dominating first plain `CellStore`s directly to `c = [v];`.
+    pub(super) fn init_boxed_cell_inits(&mut self, formal_param_names: &HashSet<String>) {
+        if !self.opts.is_optimized() || self.func.cells.is_empty() {
+            return;
+        }
+        let mut eligible: Vec<CellId> = Vec::new();
+        for (cell, name) in &self.plan.cell_names {
+            if !self.cell_boxed(*cell)
+                || self
+                    .pair_arrays()
+                    .get(i64_pair::PairArrayRoot::Cell(*cell))
+                    .is_some()
+                || formal_param_names.contains(name)
+            {
+                continue;
+            }
+            eligible.push(*cell);
+        }
+        if eligible.is_empty() {
+            return;
+        }
+
+        let n_cells = self.func.cells.len();
+        let mut is_eligible = vec![false; n_cells];
+        for &c in &eligible {
+            is_eligible[c.0 as usize] = true;
+        }
+        let mut has_raw_view = vec![false; n_cells];
+        let mut used_in_entry = vec![false; n_cells];
+        let mut use_blocks: Vec<Vec<RBlockId>> = vec![Vec::new(); n_cells];
+        let mut first_use_in_block: BTreeMap<(RBlockId, CellId), (u32, bool)> = BTreeMap::new();
+
+        for (bb, block) in self.func.blocks.iter_enumerated() {
+            for (oi, op) in block.all_ops().enumerate() {
+                let (cell, is_raw, can_fold_store) = match &op.kind {
+                    OpKind::CellLoad(c) => (*c, false, false),
+                    OpKind::CellStore { cell, v } => {
+                        let foldable = !block.is_invoke_op(oi)
+                            && !self.plan.param_cells.get(cell).is_some_and(|p| p == v)
+                            && !self.is_dead_encode_utf8_scratch_cell(*cell);
+                        (*cell, false, foldable)
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    } => (*c, false, false),
+                    OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => (*c, true, false),
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue,
+                        ..
+                    } if !matches!(glue, mires_object::jir::semantic::DropGlue::None) => {
+                        (*c, false, false)
+                    }
+                    OpKind::CellAlloc(c) if self.plan.fresh_allocs.contains(&(bb, oi as u32)) => {
+                        (*c, false, false)
+                    }
+                    _ => continue,
+                };
+                let ci = cell.0 as usize;
+                if ci >= n_cells || !is_eligible[ci] {
+                    continue;
+                }
+                if is_raw {
+                    has_raw_view[ci] = true;
+                }
+                if bb == RBlockId(0) {
+                    used_in_entry[ci] = true;
+                }
+                let blocks = &mut use_blocks[ci];
+                if blocks.last().copied() != Some(bb) {
+                    blocks.push(bb);
+                }
+                first_use_in_block
+                    .entry((bb, cell))
+                    .or_insert((oi as u32, can_fold_store));
+            }
+        }
+
+        // Fast skip: if every boxed cell is used in `ENTRY`, none can be sunk or dropped, so skip
+        // building `Cfg` and SCC cycles.
+        if eligible.iter().all(|&c| used_in_entry[c.0 as usize]) {
+            return;
+        }
+
+        let cfg = crate::opt::cfg::Cfg::of(self.func);
+        let in_cycle = cfg.looping_blocks();
+        let mut inits = BoxedCellInits::default();
+
+        for cell in eligible {
+            let ci = cell.0 as usize;
+            if used_in_entry[ci] {
+                continue;
+            }
+            let mut lca: Option<RBlockId> = None;
+            for &bb in &use_blocks[ci] {
+                if cfg.doms.order.get(bb).copied().flatten().is_none() {
+                    continue;
+                }
+                lca = Some(match lca {
+                    None => bb,
+                    Some(prev) => cfg.dom_lca(prev, bb).unwrap_or(RBlockId(0)),
+                });
+            }
+            let Some(mut target_bb) = lca else {
+                // Reachably unused boxed cell: omit prelude `= []`.
+                if !has_raw_view[ci] {
+                    inits.prelude_elided.insert(cell);
+                }
+                continue;
+            };
+            while target_bb != RBlockId(0) && in_cycle[target_bb.0 as usize] {
+                target_bb = cfg.doms.idom[target_bb].unwrap_or(RBlockId(0));
+            }
+            if target_bb == RBlockId(0) {
+                continue;
+            }
+            let first_use = first_use_in_block.get(&(target_bb, cell)).copied();
+            // Cells with a `RawView` (such as `MaybeUninit<CopyStruct>` buffers consumed by
+            // `pod_init_slot`) stay in the prelude unless their dominating first use is a plain
+            // `CellStore` (e.g. `mem::swap` on an initialized local), which never uses
+            // `pod_init_slot` and safely folds directly to `c = [v];`.
+            if has_raw_view[ci] && !matches!(first_use, Some((_, true))) {
+                continue;
+            }
+            inits.prelude_elided.insert(cell);
+            match first_use {
+                Some((store_op, true)) => {
+                    inits.fold_store.insert((target_bb, store_op), cell);
+                }
+                Some((before_op, false)) => {
+                    inits
+                        .before_op
+                        .entry((target_bb, before_op))
+                        .or_default()
+                        .push(cell);
+                }
+                None => {
+                    inits
+                        .at_block_start
+                        .entry(target_bb)
+                        .or_default()
+                        .push(cell);
+                }
+            }
+        }
+        self.state.boxed_cell_inits = inits;
     }
 
     /// Whether `name` is bound directly by a formal parameter in the emitted JS parameter list.

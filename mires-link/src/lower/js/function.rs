@@ -664,6 +664,7 @@ fn lower_body_regions(
     unpacked_i64_params: Vec<(String, String, String)>,
     unpacked_i128_params: Vec<(String, [String; 4])>,
 ) -> Result<LoweredBody, Decline> {
+    cx.init_boxed_cell_inits(formal_param_names);
     let (mut body, structure_temps) = emit::emit(cx, region)?;
     if let Some(last) = body.iter().rposition(|stmt| !matches!(stmt, Stmt::Loc(_))) {
         if matches!(body[last], Stmt::Return(None)) {
@@ -795,7 +796,9 @@ fn lower_body_regions(
         if !declared.insert(name.clone()) {
             continue;
         }
-        let init = cx.cell_boxed(*cell).then(|| jsast::array(Vec::new()));
+        let init = (cx.cell_boxed(*cell)
+            && !cx.state.boxed_cell_inits.prelude_elided.contains(cell))
+        .then(|| jsast::array(Vec::new()));
         declarations.push((name.clone(), init));
     }
     for info in cx.pair_arrays().arrays.values() {

@@ -527,7 +527,36 @@ impl<'a> JsCx<'a> {
             out.reserve(op_count as usize);
             let has_fresh_allocs = !self.plan.fresh_allocs.is_empty();
             let has_invoke = self.has_invoke();
+            if let Some(start_cells) = self.state.boxed_cell_inits.at_block_start.get(&id).cloned()
+            {
+                for cell in start_cells {
+                    let cell_name = self.cell_name(cell)?;
+                    out.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(cell_name),
+                        jsast::array(Vec::new()),
+                    ));
+                }
+            }
+            let has_before_op_cells = !self.state.boxed_cell_inits.before_op.is_empty();
+            let has_fold_store_cells = !self.state.boxed_cell_inits.fold_store.is_empty();
             for index in 0..op_count {
+                if has_before_op_cells {
+                    if let Some(cells) = self
+                        .state
+                        .boxed_cell_inits
+                        .before_op
+                        .get(&(id, index))
+                        .cloned()
+                    {
+                        for cell in cells {
+                            let cell_name = self.cell_name(cell)?;
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(cell_name),
+                                jsast::array(Vec::new()),
+                            ));
+                        }
+                    }
+                }
                 let op = self.op(id, index)?;
                 self.at(super::super::plan::origin_opt(op.origin));
                 if has_invoke && self.func.blocks[id].is_invoke_op(index as usize) {
@@ -586,6 +615,18 @@ impl<'a> JsCx<'a> {
                         if has_fresh_allocs && self.plan.fresh_allocs.contains(&(id, index)) =>
                     {
                         out.extend(self.fresh_container(cell)?);
+                    }
+                    OpKind::CellStore { cell, v }
+                        if has_fold_store_cells
+                            && self.state.boxed_cell_inits.fold_store.get(&(id, index))
+                                == Some(&cell) =>
+                    {
+                        let value = self.expr_of(v)?;
+                        let cell_name = self.cell_name(cell)?;
+                        out.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(cell_name),
+                            jsast::array(vec![value]),
+                        ));
                     }
                     _ => self.op_stmts_into(op, out)?,
                 }

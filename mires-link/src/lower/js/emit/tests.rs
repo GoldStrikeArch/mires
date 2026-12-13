@@ -2036,3 +2036,328 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
         "expected only the single param entry unpack (lo + hi), no field-read re-unpack:\n{js}"
     );
 }
+
+#[test]
+fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carried() {
+    use crate::jir::CallerLocation;
+    use crate::lower::plan::NO_ORIGIN;
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, Root, SwitchCase};
+    use mires_object::item::ItemSummary;
+    use mires_object::jir::semantic::{
+        AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature,
+    };
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let unit_ty = TypeId(3);
+    let ref_u32 = TypeId(4);
+    let raw_u32 = TypeId(5);
+    let align1 = std::num::NonZeroU64::new(1).expect("non-zero");
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+
+    let mk_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let mut u32_js = mk_js(u32_ty);
+    u32_js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: u32_js,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, align1),
+        js: mk_js(bool_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: mk_js(unit_ty),
+    });
+    let mut ref_js = mk_js(ref_u32);
+    ref_js.pointer_form = Some(PointerForm::Slot);
+    interns.intern_type(TypeDescriptor {
+        id: ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: u32_ty,
+        },
+        layout: LayoutFacts::sized(8, align8),
+        js: ref_js,
+    });
+    let mut raw_js = mk_js(raw_u32);
+    raw_js.pointer_form = Some(PointerForm::Slot);
+    interns.intern_type(TypeDescriptor {
+        id: raw_u32,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: true,
+            pointee: u32_ty,
+        },
+        layout: LayoutFacts::sized(8, align8),
+        js: raw_js,
+    });
+
+    let use_fn_str = interns.intern_str("use_box");
+    let panic_fn_str = interns.intern_str("panic_box");
+    let sig = Signature {
+        arguments: vec![bool_ty, u32_ty],
+        result: unit_ty,
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+    };
+    let mut fb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        },
+        sig,
+    );
+    let cond = fb.param(bool_ty, NO_ORIGIN);
+    let val = fb.param(u32_ty, NO_ORIGIN);
+    let dead_cell = fb.cell(u32_ty, true, NO_ORIGIN);
+    let cold_cell = fb.cell(u32_ty, true, NO_ORIGIN);
+    let hot_cell = fb.cell(u32_ty, true, NO_ORIGIN);
+    let raw_store_cell = fb.cell(u32_ty, true, NO_ORIGIN);
+
+    let entry = FuncBuilder::ENTRY;
+    fb.effect(entry, OpKind::CellAlloc(dead_cell), NO_ORIGIN);
+    fb.effect(entry, OpKind::CellAlloc(cold_cell), NO_ORIGIN);
+    fb.effect(entry, OpKind::CellAlloc(hot_cell), NO_ORIGIN);
+    fb.effect(entry, OpKind::CellAlloc(raw_store_cell), NO_ORIGIN);
+
+    let header = fb.block();
+    let panic_bb = fb.block();
+    let body = fb.block();
+    let exit = fb.block();
+    fb.terminate(entry, RTerm::Goto(BlockTarget::bare(header)));
+
+    fb.terminate(
+        header,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(1, panic_bb)],
+            default: BlockTarget::bare(body),
+        },
+    );
+
+    // Cold diverging panic block inside the loop: `cold_cell` must sink and fold to `c = [val]`.
+    fb.effect(
+        panic_bb,
+        OpKind::CellStore {
+            cell: cold_cell,
+            v: val,
+        },
+        NO_ORIGIN,
+    );
+    let cold_ref = fb.op(
+        panic_bb,
+        OpKind::BorrowView {
+            root: Root::Cell(cold_cell),
+            path: Vec::new(),
+            mutable: false,
+        },
+        ref_u32,
+        NO_ORIGIN,
+    );
+    fb.effect(
+        panic_bb,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 100,
+                    },
+                    instantiation: 0,
+                },
+                link_name: panic_fn_str,
+            },
+            semantic: CallSemantic::Ordinary,
+            args: vec![cold_ref],
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    fb.terminate(panic_bb, RTerm::Unreachable);
+
+    // Loop body (`in_cycle == true`): `hot_cell` must stay hoisted in prelude (`= []`).
+    fb.effect(
+        body,
+        OpKind::CellStore {
+            cell: hot_cell,
+            v: val,
+        },
+        NO_ORIGIN,
+    );
+    let hot_ref = fb.op(
+        body,
+        OpKind::BorrowView {
+            root: Root::Cell(hot_cell),
+            path: Vec::new(),
+            mutable: false,
+        },
+        ref_u32,
+        NO_ORIGIN,
+    );
+    fb.effect(
+        body,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 101,
+                    },
+                    instantiation: 0,
+                },
+                link_name: use_fn_str,
+            },
+            semantic: CallSemantic::Ordinary,
+            args: vec![hot_ref],
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    fb.terminate(
+        body,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(header),
+        },
+    );
+
+    // Post-loop exit block (`in_cycle == false`): `raw_store_cell` has a `RawView` AFTER its
+    // dominating first `CellStore`, so it must still sink and fold to `c = [val]`.
+    fb.effect(
+        exit,
+        OpKind::CellStore {
+            cell: raw_store_cell,
+            v: val,
+        },
+        NO_ORIGIN,
+    );
+    let raw_ptr = fb.op(
+        exit,
+        OpKind::RawView {
+            root: Root::Cell(raw_store_cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        raw_u32,
+        NO_ORIGIN,
+    );
+    fb.effect(
+        exit,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 102,
+                    },
+                    instantiation: 0,
+                },
+                link_name: use_fn_str,
+            },
+            semantic: CallSemantic::Ordinary,
+            args: vec![raw_ptr],
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    let unit = fb.op(exit, OpKind::Const(ConstTree::Unit), unit_ty, NO_ORIGIN);
+    fb.terminate(exit, RTerm::Return(Some(unit)));
+
+    let func = fb.finish();
+    let opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::Opts::default()
+    };
+    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let region = crate::lower::structure::structure(&func, &plan, &interns.types)
+        .expect("structure must succeed")
+        .region;
+    let name = JsName::from("boxed_cell_placement");
+    let summary = ItemSummary::synthetic_available(name.clone(), None);
+    let body_item =
+        mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+            item: func.item,
+            locals: mires_object::index_vec::IndexVec::new(),
+            blocks: mires_object::index_vec::IndexVec::new(),
+            semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+    let input = crate::lower::LowerInput {
+        name: &name,
+        summary: &summary,
+        body: crate::item::BodyRef::Decoded(&body_item),
+        origins: None,
+        interns: &interns,
+        table: &interns.types,
+        opts: &opts,
+        items: super::super::host::EMPTY_ITEMS,
+        drop_glue: super::super::host::EMPTY_DROP_GLUE,
+        vtables: &super::super::unsize::EMPTY_VTABLES,
+        phase: crate::lower::LoweringPhase::BuildOnly,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        heap: None,
+        nested_clone: crate::lower::NestedClone::default(),
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        track_panic_unwind: false,
+    };
+    let lowered = super::super::function::lower(&input, &func, &plan, region)
+        .expect("function::lower must succeed");
+    let js = jsast::stmt_to_string(&lowered.decl);
+
+    // Only `hot_cell` remains `= []` in the prelude; `dead_cell` is dropped, and both `cold_cell`
+    // and `raw_store_cell` sink and fold directly into `[val]`.
+    assert_eq!(
+        js.matches("= []").count(),
+        1,
+        "only loop-carried hot_cell may remain `= []` in prelude:\n{js}"
+    );
+    assert_eq!(
+        js.matches("= [$v1]").count(),
+        2,
+        "cold_cell and raw_store_cell must both sink and fold into `= [$v1]`:\n{js}"
+    );
+}

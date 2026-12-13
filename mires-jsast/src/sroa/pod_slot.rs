@@ -130,7 +130,7 @@ fn match_index_zero(expr: &Expr) -> Option<&str> {
 }
 
 /// Matches `arr[0]` on an [`AssignTarget`] and returns `arr`.
-pub(super) fn match_index_zero_target(target: &AssignTarget) -> Option<&str> {
+fn match_index_zero_target(target: &AssignTarget) -> Option<&str> {
     let AssignTarget::Index(obj, idx) = target else {
         return None;
     };

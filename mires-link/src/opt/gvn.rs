@@ -132,7 +132,7 @@ pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescript
 /// Fast O(Ops), zero-allocation pre-check: returns `false` when `func` cannot possibly trigger
 /// any GVN expression deduplication, pure-load CSE, direct identity substitution, or dominated
 /// switch fold.
-fn has_gvn_work(func: &Func) -> bool {
+fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let entry_params = func.params();
     let mut bin_ops = 0u8;
     let mut un_ops = 0u8;
@@ -197,7 +197,8 @@ fn has_gvn_work(func: &Func) -> bool {
                     }
                 }
                 OpKind::Cast { kind, from, to, .. }
-                    if op.result.is_some() && PureCastKind::from_cast(*kind).is_some() =>
+                    if op.result.is_some()
+                        && PureCastKind::from_cast_typed(table, *kind, *from, *to).is_some() =>
                 {
                     if matches!(kind, CastKind::IntToInt | CastKind::Subtype) && from == to {
                         return true;
@@ -267,7 +268,7 @@ pub fn run_with_interns_and_effects(
     effects: Option<&EffectsSummaries>,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
-    if func.blocks.is_empty() || !has_gvn_work(func) {
+    if func.blocks.is_empty() || !has_gvn_work(func, table) {
         return false;
     }
 
@@ -656,16 +657,69 @@ enum PureCastKind {
     FloatToFloat,
     IntToFloat,
     Subtype,
+    StrToBytes,
+}
+
+/// Whether `kind` converts an immutable `&str` reference into an immutable byte-slice or raw byte
+/// pointer (`&[u8]`, `*const [u8]`, `*const u8`). Rust `&str` is guaranteed valid, immutable UTF-8,
+/// so viewing its bytes is pure, non-trapping, and invariant across memory mutations.
+pub(super) fn is_pure_str_to_bytes_cast(
+    table: &TypeTable,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    if !matches!(kind, CastKind::Transmute | CastKind::PtrToPtr) {
+        return false;
+    }
+    let Some(TypeKind::Reference {
+        mutable: false,
+        pointee: from_pt,
+    }) = peeled_desc(table, from).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if !matches!(
+        peeled_desc(table, *from_pt).map(|d| &d.kind),
+        Some(TypeKind::Str)
+    ) {
+        return false;
+    }
+    let to_pt = match peeled_desc(table, to).map(|d| &d.kind) {
+        Some(TypeKind::Reference {
+            mutable: false,
+            pointee,
+        })
+        | Some(TypeKind::RawPointer {
+            mutable: false,
+            pointee,
+        }) => *pointee,
+        _ => return false,
+    };
+    match peeled_desc(table, to_pt).map(|d| &d.kind) {
+        Some(TypeKind::Slice(elem)) => table.byte_element(*elem),
+        _ => table.byte_element(to_pt),
+    }
 }
 
 impl PureCastKind {
-    fn from_cast(kind: CastKind) -> Option<Self> {
+    fn from_cast_typed(
+        table: &TypeTable,
+        kind: CastKind,
+        from: TypeId,
+        to: TypeId,
+    ) -> Option<Self> {
         Some(match kind {
             CastKind::IntToInt => Self::IntToInt,
             CastKind::FloatToInt => Self::FloatToInt,
             CastKind::FloatToFloat => Self::FloatToFloat,
             CastKind::IntToFloat => Self::IntToFloat,
             CastKind::Subtype => Self::Subtype,
+            CastKind::Transmute | CastKind::PtrToPtr
+                if is_pure_str_to_bytes_cast(table, kind, from, to) =>
+            {
+                Self::StrToBytes
+            }
             CastKind::PointerExposeProvenance
             | CastKind::PointerWithExposedProvenance
             | CastKind::PointerCoercion
@@ -740,6 +794,7 @@ pub(super) enum StdReadOp {
     StringCapacity,
     StringAsStr,
     StrLen,
+    StrIsAscii,
     BTreeMapLen,
     BTreeMapIsEmpty,
 }
@@ -755,6 +810,7 @@ impl StdReadOp {
             StandardOperation::StringCapacity => Self::StringCapacity,
             StandardOperation::StringAsStr => Self::StringAsStr,
             StandardOperation::StrLen => Self::StrLen,
+            StandardOperation::StrIsAscii => Self::StrIsAscii,
             StandardOperation::BTreeMapLen => Self::BTreeMapLen,
             StandardOperation::BTreeMapIsEmpty => Self::BTreeMapIsEmpty,
             _ => return None,
@@ -1371,7 +1427,8 @@ impl GvnState<'_> {
                             | BinaryOp::SubWithOverflow
                             | BinaryOp::MulWithOverflow
                     ) => {}
-            OpKind::Cast { kind, .. } if PureCastKind::from_cast(*kind).is_some() => {}
+            OpKind::Cast { kind, from, to, .. }
+                if PureCastKind::from_cast_typed(self.table, *kind, *from, *to).is_some() => {}
             OpKind::Drop {
                 glue: DropGlue::None,
                 ..
@@ -1843,7 +1900,7 @@ impl GvnState<'_> {
         let &OpKind::Cast { kind, v, from, to } = op_kind else {
             return;
         };
-        let Some(pure_kind) = PureCastKind::from_cast(kind) else {
+        let Some(pure_kind) = PureCastKind::from_cast_typed(self.table, kind, from, to) else {
             return;
         };
         if matches!(pure_kind, PureCastKind::IntToInt | PureCastKind::Subtype)
@@ -2211,7 +2268,9 @@ pub(super) fn places_provably_disjoint(
     path_b: &[ProjKey],
 ) -> bool {
     if root_a != root_b {
-        return false;
+        return matches!((root_a, root_b), (PlaceRoot::Cell(_), PlaceRoot::Cell(_)))
+            && !path_a.contains(&ProjKey::Deref)
+            && !path_b.contains(&ProjKey::Deref);
     }
     let mut cur_ty = place_root_ty(func, root_a);
     let mut pending_variant: Option<u32> = None;
@@ -2376,7 +2435,11 @@ pub(super) fn may_mutate_memory(
         } => match semantic {
             CallSemantic::Host(_) | CallSemantic::GlobalAllocator => true,
             CallSemantic::Standard(std_op) => {
-                if matches!(std_op, StandardOperation::StrLen) || std_op.is_type_id_cmp() {
+                if matches!(
+                    std_op,
+                    StandardOperation::StrLen | StandardOperation::StrIsAscii
+                ) || std_op.is_type_id_cmp()
+                {
                     return false;
                 }
                 !semantic_ops::call_effect_mask(*std_op, Some(table), func, op.result, args)

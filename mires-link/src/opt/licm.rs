@@ -27,9 +27,9 @@ use mires_runtime::rt_helper::EffectMask;
 
 use super::cfg::Cfg;
 use super::gvn::{
-    is_cse_result_ty, is_safe_ref_place, may_mutate_memory, normalize_place_path, peeled_desc,
-    places_provably_disjoint, scan_defs_and_flags, DefsTable, OperandKey, PlaceRoot, ProjKey,
-    StdReadOp, FLAG_MUTATED, FLAG_WRITTEN,
+    is_cse_result_ty, is_pure_str_to_bytes_cast, is_safe_ref_place, may_mutate_memory,
+    normalize_place_path, peeled_desc, places_provably_disjoint, scan_defs_and_flags, DefsTable,
+    OperandKey, PlaceRoot, ProjKey, StdReadOp, FLAG_MUTATED, FLAG_WRITTEN,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -168,13 +168,17 @@ pub fn run(
                 let is_guaranteed_exec = op_idx < guar_limit;
 
                 pending_consts.clear();
-                if !operands_invariant_or_single_const(
+                if !operands_invariant_or_single_helper(
                     func,
+                    table,
                     op,
                     &def_block,
                     &defs,
                     &use_counts,
+                    &val_flags,
+                    &moved_vals,
                     &loop_blocks,
+                    &loop_fx,
                     &hoisted_sites,
                     &mut pending_consts,
                 ) {
@@ -399,6 +403,22 @@ fn func_has_non_trivial_drop(func: &Func) -> bool {
     })
 }
 
+fn is_loop_local_fresh_agg(
+    func: &Func,
+    defs: &DefsTable,
+    loop_blocks: &BTreeSet<RBlockId>,
+    v: ValueId,
+) -> bool {
+    let Some((bb, _)) = defs.get(v).copied().flatten() else {
+        return false;
+    };
+    loop_blocks.contains(&bb)
+        && matches!(
+            def_kind(func, defs, v),
+            Some(OpKind::Aggregate { .. } | OpKind::Repeat { .. })
+        )
+}
+
 fn analyze_loop_effects(
     func: &Func,
     table: &TypeTable,
@@ -421,15 +441,29 @@ fn analyze_loop_effects(
                     fx.written_cells.insert(*cell);
                 }
                 OpKind::StoreThrough { ptr, .. } => {
+                    let place = if !fx.has_opaque_write {
+                        resolve_safe_deref_place(func, table, defs, *ptr)
+                    } else {
+                        None
+                    };
+                    if let Some((PlaceRoot::Value(base), ref path)) = place {
+                        if is_loop_local_fresh_agg(func, defs, loop_blocks, base)
+                            && !path.contains(&ProjKey::Deref)
+                        {
+                            fx.mutated_values.insert(base);
+                            continue;
+                        }
+                    }
                     fx.has_any_store_through = true;
                     if !fx.has_opaque_write {
-                        let place = resolve_safe_deref_place(func, table, defs, *ptr);
                         fx.store_through_places.push(place);
                     }
                 }
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
                     fx.mutated_values.insert(*base);
-                    fx.has_opaque_write = true;
+                    if !is_loop_local_fresh_agg(func, defs, loop_blocks, *base) {
+                        fx.has_opaque_write = true;
+                    }
                 }
                 OpKind::BorrowView {
                     root,
@@ -569,10 +603,15 @@ fn op_may_trap_or_diverge(
                 | BinaryOp::ShlUnchecked
                 | BinaryOp::ShrUnchecked
         ),
-        OpKind::Cast { kind, .. } => !matches!(
-            kind,
-            CastKind::IntToInt | CastKind::FloatToFloat | CastKind::IntToFloat | CastKind::Subtype
-        ),
+        OpKind::Cast { kind, from, to, .. } => {
+            !matches!(
+                kind,
+                CastKind::IntToInt
+                    | CastKind::FloatToFloat
+                    | CastKind::IntToFloat
+                    | CastKind::Subtype
+            ) && !is_pure_str_to_bytes_cast(table, *kind, *from, *to)
+        }
         OpKind::Call {
             callee,
             semantic,
@@ -580,7 +619,11 @@ fn op_may_trap_or_diverge(
             ..
         } => match semantic {
             CallSemantic::Standard(std_op) => {
-                if matches!(std_op, StandardOperation::StrLen) || std_op.is_type_id_cmp() {
+                if matches!(
+                    std_op,
+                    StandardOperation::StrLen | StandardOperation::StrIsAscii
+                ) || std_op.is_type_id_cmp()
+                {
                     return false;
                 }
                 !semantic_ops::call_effect_mask(*std_op, Some(table), func, op.result, args)
@@ -619,18 +662,75 @@ fn is_primitive_const(op: &Op) -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "checks loop invariance and collects single-use constant operands without allocations"
+    reason = "checks loop invariance and collects single-use helper operands without allocations"
 )]
-fn operands_invariant_or_single_const(
+fn operands_invariant_or_single_helper(
     func: &Func,
+    table: &TypeTable,
     op: &Op,
     def_block: &IndexVec<ValueId, Option<RBlockId>>,
     defs: &DefsTable,
     use_counts: &IndexVec<ValueId, u32>,
+    val_flags: &IndexVec<ValueId, u8>,
+    moved_vals: &IndexVec<ValueId, bool>,
     loop_blocks: &BTreeSet<RBlockId>,
+    loop_fx: &LoopEffects,
     hoisted_sites: &BTreeSet<(RBlockId, usize)>,
-    pending_consts: &mut Vec<(RBlockId, usize, ValueId)>,
+    pending_helpers: &mut Vec<(RBlockId, usize, ValueId)>,
 ) -> bool {
+    // A single-use immutable `BorrowView` (e.g. a `PointerForm::Slot` field borrow) whose sole
+    // consumer is `Deref(ptr)` can hoist right before the `Deref` into the preheader so `fuse.rs`
+    // folds both into one direct field load with zero `{$b, $o}` slot allocation.
+    if let OpKind::Deref(ptr) = op.kind {
+        if let Some(bb) = def_block[ptr] {
+            if loop_blocks.contains(&bb) {
+                if use_counts[ptr] != 1 || (val_flags[ptr] & FLAG_MUTATED) != 0 || moved_vals[ptr] {
+                    return false;
+                }
+                let Some((b_bb, b_idx_u32)) = defs[ptr] else {
+                    return false;
+                };
+                let b_idx = b_idx_u32 as usize;
+                if hoisted_sites.contains(&(b_bb, b_idx)) {
+                    return false;
+                }
+                let Some(b_op) = func.blocks[b_bb].plain_ops.get(b_idx) else {
+                    return false;
+                };
+                let OpKind::BorrowView {
+                    root,
+                    path,
+                    mutable: false,
+                } = &b_op.kind
+                else {
+                    return false;
+                };
+                let ptr_def = func.values[ptr];
+                if ptr_def.carrier != Carrier::Baseline
+                    || table.is_zst(ptr_def.ty)
+                    || path.is_empty()
+                    || !path
+                        .iter()
+                        .all(|step| matches!(step, Proj::Deref | Proj::Field { .. }))
+                {
+                    return false;
+                }
+                let root_invariant = match root {
+                    Root::Value(r) => {
+                        def_block[*r].is_none_or(|rb| !loop_blocks.contains(&rb))
+                            && !loop_fx.mutated_values.contains(r)
+                    }
+                    Root::Cell(c) => !loop_fx.written_cells.contains(c),
+                };
+                if !root_invariant {
+                    return false;
+                }
+                pending_helpers.push((b_bb, b_idx, ptr));
+                return true;
+            }
+        }
+    }
+
     let mut ok = true;
     op.kind.for_each_use(|v| {
         if !ok {
@@ -650,11 +750,11 @@ fn operands_invariant_or_single_const(
                 if let Some(c_op) = func.blocks[c_bb].plain_ops.get(c_idx) {
                     if is_primitive_const(c_op)
                         && !hoisted_sites.contains(&(c_bb, c_idx))
-                        && !pending_consts
+                        && !pending_helpers
                             .iter()
                             .any(|&(b, i, _)| b == c_bb && i == c_idx)
                     {
-                        pending_consts.push((c_bb, c_idx, v));
+                        pending_helpers.push((c_bb, c_idx, v));
                         return;
                     }
                 }
@@ -737,7 +837,7 @@ fn can_hoist_op(
             }
         }
 
-        OpKind::Cast { kind, .. } => {
+        OpKind::Cast { kind, from, to, .. } => {
             if !is_cse_result_ty(table, res_def) {
                 return false;
             }
@@ -747,8 +847,22 @@ fn can_hoist_op(
                 | CastKind::IntToFloat
                 | CastKind::Subtype => true,
                 CastKind::FloatToInt => is_guaranteed_exec,
+                CastKind::Transmute | CastKind::PtrToPtr
+                    if is_pure_str_to_bytes_cast(table, *kind, *from, *to) =>
+                {
+                    true
+                }
                 _ => false,
             }
+        }
+
+        OpKind::SliceView { .. } => {
+            res_def.carrier == Carrier::Baseline
+                && is_cse_result_ty(table, res_def)
+                && !matches!(
+                    peeled_desc(table, res_def.ty).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: true, .. })
+                )
         }
 
         OpKind::Field { base, variant, .. } => {
@@ -888,7 +1002,10 @@ fn can_hoist_op(
                 return false;
             }
             let recv = args[0];
-            if *std_op == StandardOperation::StrLen {
+            if matches!(
+                std_op,
+                StandardOperation::StrLen | StandardOperation::StrIsAscii
+            ) {
                 return is_guaranteed_exec
                     || matches!(
                         peeled_desc(table, func.values[recv].ty).map(|d| &d.kind),
@@ -1627,6 +1744,216 @@ mod tests {
         assert!(func.blocks[header].plain_ops.iter().any(
             |op| op.result == Some(len_moved) && matches!(op.kind, OpKind::Copy(v) if v == len)
         ));
+    }
+
+    #[test]
+    fn hoists_str_to_bytes_transmute_slice_view_and_ignores_loop_local_set_field() {
+        let mut table = test_table();
+        let align1 = std::num::NonZeroU64::new(1).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        const U8: TypeId = TypeId(9);
+        const STR: TypeId = TypeId(10);
+        const REF_STR: TypeId = TypeId(11);
+        const SLICE_U8: TypeId = TypeId(12);
+        const REF_SLICE_U8: TypeId = TypeId(13);
+
+        let mut u8_js = base_js(U8);
+        u8_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W8,
+        });
+        u8_js.byte_element = true;
+        table.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, align1),
+            js: u8_js,
+        });
+        table.insert(TypeDescriptor {
+            id: STR,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, align1),
+            js: base_js(STR),
+        });
+        let mut ref_str_js = base_js(REF_STR);
+        ref_str_js.pointer_form = Some(PointerForm::Str);
+        table.insert(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: STR,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: ref_str_js,
+        });
+        table.insert(TypeDescriptor {
+            id: SLICE_U8,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::unsized_layout(0, align1),
+            js: base_js(SLICE_U8),
+        });
+        let mut ref_slice_u8_js = base_js(REF_SLICE_U8);
+        ref_slice_u8_js.pointer_form = Some(PointerForm::FatSlice);
+        table.insert(TypeDescriptor {
+            id: REF_SLICE_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: SLICE_U8,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: ref_slice_u8_js,
+        });
+
+        // Loop with a loop-local `Pair` aggregate mutated via `SetField`, while reading
+        // `transmute::<&str, &[u8]>(s)` + `PtrMetadata` + `SliceView` + `Deref(ref_pair)`.
+        let mut b = builder(vec![REF_STR, REF_PAIR, REF_U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let s = b.param(REF_STR, ORIGIN);
+        let ref_pair = b.param(REF_PAIR, ORIGIN);
+        let elem_ptr = b.param(REF_U32, ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let header = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+
+        let body = b.block();
+        let exit = b.block();
+        let bytes = b.op(
+            header,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: REF_STR,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            ORIGIN,
+        );
+        let len = b.op(
+            header,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: bytes,
+                ty: REF_SLICE_U8,
+            },
+            U32,
+            ORIGIN,
+        );
+        let view = b.op(
+            header,
+            OpKind::SliceView { ptr: elem_ptr, len },
+            REF_SLICE_U32,
+            ORIGIN,
+        );
+        let view_len = b.op(
+            header,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: view,
+                ty: REF_SLICE_U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let pair_f0_ptr = b.op(
+            header,
+            OpKind::BorrowView {
+                root: Root::Value(ref_pair),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let pair_f0 = b.op(header, OpKind::Deref(pair_f0_ptr), U32, ORIGIN);
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: view_len,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let local_agg = b.op(
+            body,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                fields: vec![i, pair_f0],
+                active_field: None,
+            },
+            PAIR,
+            ORIGIN,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::SetField {
+                base: local_agg,
+                variant: None,
+                field: 0,
+                v: next_i,
+            },
+            ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(Some(pair_f0)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("initial IR valid");
+        assert!(run(&mut func, &table, None, None));
+        func.verify(&table).expect("post-LICM IR valid");
+        for hoisted in [bytes, len, view, view_len, pair_f0_ptr, pair_f0] {
+            assert!(
+                func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(hoisted)),
+                "expected value {hoisted:?} to hoist into preheader across loop-local SetField"
+            );
+        }
     }
 
     mod corpus {

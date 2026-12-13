@@ -22,7 +22,6 @@
 
 mod alias;
 mod analyze;
-mod box_sink;
 mod pod_slot;
 mod rewrite;
 
@@ -38,7 +37,6 @@ use mires_object::opts::{EcmaTarget, OptimizerMode};
 
 use self::alias::{forward_stable_aliases_in_place, AliasPassOutcome, FreshAllocations};
 use self::analyze::{TryCatchOpaqueCache, MAX_ARRAY_LEN};
-use self::box_sink::sink_boxed_array_inits_in_place;
 use self::pod_slot::{is_single_slot_array_init, scalarize_pod_init_slots_in_place};
 use self::rewrite::{split_locals_in_place, SplitOutcome};
 
@@ -73,9 +71,8 @@ pub fn optimize_jir_for_speed_tracked(
         && presence.has_pod_init_slot;
     let mut may_alias = presence.has_uninit_local && presence.has_alias_cand;
     let mut may_split = presence.has_uninit_local && presence.has_split_literal_assign;
-    let may_box_sink = presence.has_empty_array_init;
 
-    if !may_pod && !may_alias && !may_split && !may_box_sink {
+    if !may_pod && !may_alias && !may_split {
         return (decl, false);
     }
 
@@ -224,14 +221,7 @@ pub fn optimize_jir_for_speed_tracked(
             }
         }
     }
-    let rolled_back = matches!(best, BestState::SavedBest { .. });
-    let mut result = best.finish(rewritten);
-    if rolled_back {
-        try_cache.invalidate();
-    }
-    if may_box_sink {
-        sink_boxed_array_inits_in_place(&mut result, &mut try_cache);
-    }
+    let result = best.finish(rewritten);
     (result, any_accepted)
 }
 
@@ -354,7 +344,6 @@ fn is_pod_init_slot_call(callee: &Expr) -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 struct SroaPresence {
     has_uninit_local: bool,
-    has_empty_array_init: bool,
     has_single_slot_array_init: bool,
     has_pod_init_slot: bool,
     has_try_catch: bool,
@@ -369,26 +358,18 @@ impl SroaPresence {
             match stmt {
                 Stmt::Let(_, None) => p.has_uninit_local = true,
                 Stmt::Let(n, Some(init)) => {
-                    if !params.contains(n) {
-                        if matches!(init, Expr::Array(xs) if xs.is_empty()) {
-                            p.has_empty_array_init = true;
-                            p.has_single_slot_array_init = true;
-                        } else if is_single_slot_array_init(init) {
-                            p.has_single_slot_array_init = true;
-                        }
+                    if !params.contains(n) && is_single_slot_array_init(init) {
+                        p.has_single_slot_array_init = true;
                     }
                 }
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
                         match init {
                             None => p.has_uninit_local = true,
-                            Some(init) if !params.contains(n) => {
-                                if matches!(init, Expr::Array(xs) if xs.is_empty()) {
-                                    p.has_empty_array_init = true;
-                                    p.has_single_slot_array_init = true;
-                                } else if is_single_slot_array_init(init) {
-                                    p.has_single_slot_array_init = true;
-                                }
+                            Some(init)
+                                if !params.contains(n) && is_single_slot_array_init(init) =>
+                            {
+                                p.has_single_slot_array_init = true;
                             }
                             _ => {}
                         }
@@ -487,11 +468,10 @@ impl SroaPresence {
 
     #[cfg(test)]
     const fn has_any_candidate(self) -> bool {
-        self.has_empty_array_init
-            || (self.has_uninit_local
-                && (self.has_alias_cand
-                    || self.has_split_literal_assign
-                    || (self.has_single_slot_array_init && self.has_pod_init_slot)))
+        self.has_uninit_local
+            && (self.has_alias_cand
+                || self.has_split_literal_assign
+                || (self.has_single_slot_array_init && self.has_pod_init_slot))
     }
 }
 
