@@ -1991,6 +1991,7 @@ fn is_pure_leaf_rt_helper(member: &str) -> bool {
             | ShimHelper::ArrayRef
             | ShimHelper::ByteSliceRef
             | ShimHelper::Register
+            | ShimHelper::SyncBoxes
     )
 }
 

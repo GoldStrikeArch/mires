@@ -462,7 +462,17 @@ pub(crate) fn classify_op_throw<'a>(
             ..
         } => {
             if let CallSemantic::Host(hp) = semantic {
-                return if host_payload_cannot_throw(hp, interns) {
+                return if host_payload_cannot_throw(hp, interns)
+                    || crate::analysis::effects::classify_pure_js_string_op(
+                        func,
+                        &interns.types,
+                        interns,
+                        semantic,
+                        args,
+                        op.result,
+                    )
+                    .is_some()
+                {
                     OpThrow::CannotThrow
                 } else {
                     OpThrow::DirectThrow(DirectThrowReason::HostPayload)

@@ -207,7 +207,27 @@ fn is_zero_offset_byte_arr_path(path: &[Proj], min_len: u32) -> bool {
 
 /// Like [`op_purity`], consulting `interns` and `table` to classify strictly pure sysroot runtime
 /// helpers and scalar-int -> byte-array transmute intrinsics without loosening general intrinsics.
-fn op_purity_with_ctx(kind: &OpKind, interns: &Interns, table: &TypeTable) -> Purity {
+fn op_purity_with_ctx(
+    func: &Func,
+    op: &crate::jir::repr::Op,
+    interns: &Interns,
+    table: &TypeTable,
+) -> Purity {
+    let kind = &op.kind;
+    if let OpKind::Call {
+        semantic: semantic @ CallSemantic::Host(_),
+        args,
+        ..
+    } = kind
+    {
+        if crate::analysis::effects::classify_pure_js_string_op(
+            func, table, interns, semantic, args, op.result,
+        )
+        .is_some()
+        {
+            return Purity::Const;
+        }
+    }
     if let OpKind::Intrinsic {
         name, types, args, ..
     } = kind
@@ -1341,7 +1361,7 @@ impl<'a> Planner<'a> {
         for &block_id in rpo {
             let block = &self.func.blocks[block_id];
             for (index, op) in block.all_ops().enumerate() {
-                let mut purity = op_purity_with_ctx(&op.kind, self.interns, self.table);
+                let mut purity = op_purity_with_ctx(self.func, op, self.interns, self.table);
                 if purity != Purity::Effect {
                     op.kind.for_each_use(|v| {
                         let idx = v.0 as usize;
@@ -1435,7 +1455,7 @@ impl<'a> Planner<'a> {
     /// when the op sits between its definition and its use, since the op's evaluation — or the
     /// evaluation of what it inlines — happens there.
     fn bound(&mut self, op: &crate::jir::repr::Op, epoch: u32, depth: usize) -> Purity {
-        let mut purity = op_purity_with_ctx(&op.kind, self.interns, self.table);
+        let mut purity = op_purity_with_ctx(self.func, op, self.interns, self.table);
         if purity == Purity::Effect || depth > 32 {
             return Purity::Effect;
         }

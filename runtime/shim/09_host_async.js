@@ -328,12 +328,47 @@ globalThis.__rt.i2f32_big = (x) => {
   return Math.fround(neg ? -scaled : scaled);
 };
 
+// sync_boxes(buf, off, len): re-indexes `_boxes` entries for `buf[off..off+len]`
+// after an indirect slice permutation, skipping all `_boxes` writes when none of
+// the elements in the slice are tracked in `buf`.
+globalThis.__rt.sync_boxes = (buf, off, len) => {
+  const boxes = globalThis.__rt._boxes;
+  if (boxes === null) return;
+  let hasAny = false;
+  let es;
+  for (let i = 0; i < len; i++) {
+    const val = buf[off + i];
+    if (val !== null && typeof val === "object") {
+      const prev = boxes.peek(val);
+      if (prev !== undefined && prev.$b === buf && prev.$o >= off && prev.$o < off + len) {
+        hasAny = true;
+        if (prev.$es !== undefined) {
+          es = prev.$es;
+          break;
+        }
+      }
+    }
+  }
+  if (!hasAny) return;
+  for (let i = 0; i < len; i++) {
+    const val = buf[off + i];
+    if (val !== null && typeof val === "object") {
+      boxes.set(
+        val,
+        es !== undefined
+          ? { $b: buf, $o: off + i, $es: es }
+          : { $b: buf, $o: off + i },
+      );
+    }
+  }
+};
+
 // slice_sort_val(buf, off, len, isLess, cmpFn): monomorphic direct (non-indirect)
 // host-delegated `slice::sort*` / `slice::sort_unstable*` with zero `isIndirect`
 // branches and zero `_boxes` checks. Uses a spec-stable zero-alloc find-then-shift
 // insertion sort for `len <= 16` (leaving `buf` an exact valid permutation on
 // comparator throw with live interior mutability and full re-entrancy), and an
-// iterative bottom-up merge sort over an `Int32Array` index array for `len > 16`.
+// iterative bottom-up merge sort over an element-slot array for `len > 16`.
 globalThis.__rt.slice_sort_val = (buf, off, len, isLess, cmpFn) => {
   if (len < 2) return;
   if (len === 2) {
@@ -363,6 +398,17 @@ globalThis.__rt.slice_sort_val = (buf, off, len, isLess, cmpFn) => {
     }
     return;
   }
+  let sorted = true;
+  let prev = { $b: buf, $o: off };
+  for (let i = off + 1, end = off + len; i < end; i++) {
+    const cur = { $b: buf, $o: i };
+    if (cmpFn(isLess, cur, prev)) {
+      sorted = false;
+      break;
+    }
+    prev = cur;
+  }
+  if (sorted) return;
   let a = new Array(len);
   for (let i = 0; i < len; i++) a[i] = { $b: buf, $o: off + i };
   let changed = false;
@@ -384,28 +430,26 @@ globalThis.__rt.slice_sort_val = (buf, off, len, isLess, cmpFn) => {
       }
     }
   }
-  if (len > RUN) {
-    let b = new Array(len);
-    for (let w = RUN; w < len; w *= 2) {
-      for (let lo = 0; lo < len; lo += 2 * w) {
-        const mid = lo + w < len ? lo + w : len;
-        const hi = lo + 2 * w < len ? lo + 2 * w : len;
-        let i = lo;
-        let j = mid;
-        let k = lo;
-        if (mid < hi && cmpFn(isLess, a[mid], a[mid - 1])) {
-          changed = true;
-          while (i < mid && j < hi) {
-            b[k++] = cmpFn(isLess, a[j], a[i]) ? a[j++] : a[i++];
-          }
+  let b = new Array(len);
+  for (let w = RUN; w < len; w *= 2) {
+    for (let lo = 0; lo < len; lo += 2 * w) {
+      const mid = lo + w < len ? lo + w : len;
+      const hi = lo + 2 * w < len ? lo + 2 * w : len;
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      if (mid < hi && cmpFn(isLess, a[mid], a[mid - 1])) {
+        changed = true;
+        while (i < mid && j < hi) {
+          b[k++] = cmpFn(isLess, a[j], a[i]) ? a[j++] : a[i++];
         }
-        while (i < mid) b[k++] = a[i++];
-        while (j < hi) b[k++] = a[j++];
       }
-      const t = a;
-      a = b;
-      b = t;
+      while (i < mid) b[k++] = a[i++];
+      while (j < hi) b[k++] = a[j++];
     }
+    const t = a;
+    a = b;
+    b = t;
   }
   if (!changed) return;
   const isTyped = ArrayBuffer.isView(buf) && !(buf instanceof DataView);
@@ -429,30 +473,40 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
     if (cmpFn(isLess, v1, v0)) {
       buf[off] = v1;
       buf[off + 1] = v0;
-      const boxes = globalThis.__rt._boxes;
-      if (boxes !== null) {
-        if (v1 !== null && typeof v1 === "object") {
-          const p1 = boxes.get(v1);
-          boxes.set(
-            v1,
-            p1 !== undefined && p1.$b === buf && p1.$es !== undefined
-              ? { $b: buf, $o: off, $es: p1.$es }
-              : { $b: buf, $o: off },
-          );
-        }
-        if (v0 !== null && typeof v0 === "object") {
-          const p0 = boxes.get(v0);
-          boxes.set(
-            v0,
-            p0 !== undefined && p0.$b === buf && p0.$es !== undefined
-              ? { $b: buf, $o: off + 1, $es: p0.$es }
-              : { $b: buf, $o: off + 1 },
-          );
-        }
-      }
+      globalThis.__rt.sync_boxes(buf, off, 2);
     }
     return;
   }
+  if (len <= 16) {
+    const end = off + len;
+    let changed = false;
+    try {
+      for (let i = off + 1; i < end; i++) {
+        const vi = buf[i];
+        if (cmpFn(isLess, vi, buf[i - 1])) {
+          let j = i - 2;
+          while (j >= off) {
+            if (!cmpFn(isLess, vi, buf[j])) break;
+            j--;
+          }
+          changed = true;
+          for (let k = i; k > j + 1; k--) buf[k] = buf[k - 1];
+          buf[j + 1] = vi;
+        }
+      }
+    } finally {
+      if (changed) globalThis.__rt.sync_boxes(buf, off, len);
+    }
+    return;
+  }
+  let sorted = true;
+  for (let i = 1; i < len; i++) {
+    if (cmpFn(isLess, buf[off + i], buf[off + i - 1])) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) return;
   let a = new Array(len);
   for (let i = 0; i < len; i++) a[i] = buf[off + i];
   let changed = false;
@@ -474,58 +528,30 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
       }
     }
   }
-  if (len > RUN) {
-    let b = new Array(len);
-    for (let w = RUN; w < len; w *= 2) {
-      for (let lo = 0; lo < len; lo += 2 * w) {
-        const mid = lo + w < len ? lo + w : len;
-        const hi = lo + 2 * w < len ? lo + 2 * w : len;
-        let i = lo;
-        let j = mid;
-        let k = lo;
-        if (mid < hi && cmpFn(isLess, a[mid], a[mid - 1])) {
-          changed = true;
-          while (i < mid && j < hi) {
-            b[k++] = cmpFn(isLess, a[j], a[i]) ? a[j++] : a[i++];
-          }
+  let b = new Array(len);
+  for (let w = RUN; w < len; w *= 2) {
+    for (let lo = 0; lo < len; lo += 2 * w) {
+      const mid = lo + w < len ? lo + w : len;
+      const hi = lo + 2 * w < len ? lo + 2 * w : len;
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      if (mid < hi && cmpFn(isLess, a[mid], a[mid - 1])) {
+        changed = true;
+        while (i < mid && j < hi) {
+          b[k++] = cmpFn(isLess, a[j], a[i]) ? a[j++] : a[i++];
         }
-        while (i < mid) b[k++] = a[i++];
-        while (j < hi) b[k++] = a[j++];
       }
-      const t = a;
-      a = b;
-      b = t;
+      while (i < mid) b[k++] = a[i++];
+      while (j < hi) b[k++] = a[j++];
     }
+    const t = a;
+    a = b;
+    b = t;
   }
   if (!changed) return;
-  const boxes = globalThis.__rt._boxes;
-  if (boxes !== null) {
-    let es;
-    for (let i = 0; i < len; i++) {
-      const val = buf[off + i];
-      if (val !== null && typeof val === "object") {
-        const prev = boxes.get(val);
-        if (prev !== undefined && prev.$b === buf && prev.$es !== undefined) {
-          es = prev.$es;
-          break;
-        }
-      }
-    }
-    for (let i = 0; i < len; i++) {
-      const val = a[i];
-      buf[off + i] = val;
-      if (val !== null && typeof val === "object") {
-        boxes.set(
-          val,
-          es !== undefined
-            ? { $b: buf, $o: off + i, $es: es }
-            : { $b: buf, $o: off + i },
-        );
-      }
-    }
-  } else {
-    for (let i = 0; i < len; i++) buf[off + i] = a[i];
-  }
+  for (let i = 0; i < len; i++) buf[off + i] = a[i];
+  globalThis.__rt.sync_boxes(buf, off, len);
 };
 
 // slice_sort_str(buf, off, len, isNativeString): specialized spec-stable sort
@@ -562,6 +588,14 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
       }
       return;
     }
+    let sorted = true;
+    for (let i = 1; i < len; i++) {
+      if (buf[off + i] < buf[off + i - 1]) {
+        sorted = false;
+        break;
+      }
+    }
+    if (sorted) return;
     let a = new Array(len);
     for (let i = 0; i < len; i++) a[i] = buf[off + i];
     let changed = false;
@@ -622,52 +656,20 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
     const v0 = buf[off];
     const v1 = buf[off + 1];
     if (v1.s < v0.s) {
-      const boxes = globalThis.__rt._boxes;
-      let es;
-      if (boxes !== null) {
-        const p0 = boxes.get(v0);
-        if (p0 !== undefined && p0.$b === buf && p0.$es !== undefined) {
-          es = p0.$es;
-        } else {
-          const p1 = boxes.get(v1);
-          if (p1 !== undefined && p1.$b === buf && p1.$es !== undefined) {
-            es = p1.$es;
-          }
-        }
-      }
       buf[off] = v1;
       buf[off + 1] = v0;
-      if (boxes !== null) {
-        boxes.set(v1, es !== undefined ? { $b: buf, $o: off, $es: es } : { $b: buf, $o: off });
-        boxes.set(v0, es !== undefined ? { $b: buf, $o: off + 1, $es: es } : { $b: buf, $o: off + 1 });
-      }
+      globalThis.__rt.sync_boxes(buf, off, 2);
     }
     return;
   }
   if (len <= 16) {
     const end = off + len;
     let changed = false;
-    let es;
-    const boxes = globalThis.__rt._boxes;
     for (let i = off + 1; i < end; i++) {
       const v = buf[i];
       const sv = v.s;
       if (sv < buf[i - 1].s) {
-        if (!changed) {
-          changed = true;
-          if (boxes !== null) {
-            for (let m = off; m < end; m++) {
-              const mv = buf[m];
-              if (mv !== null && typeof mv === "object") {
-                const prev = boxes.get(mv);
-                if (prev !== undefined && prev.$b === buf && prev.$es !== undefined) {
-                  es = prev.$es;
-                  break;
-                }
-              }
-            }
-          }
-        }
+        changed = true;
         let j = i - 1;
         buf[j + 1] = buf[j];
         j--;
@@ -678,21 +680,17 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
         buf[j + 1] = v;
       }
     }
-    if (changed && boxes !== null) {
-      for (let i = 0; i < len; i++) {
-        const val = buf[off + i];
-        if (val !== null && typeof val === "object") {
-          boxes.set(
-            val,
-            es !== undefined
-              ? { $b: buf, $o: off + i, $es: es }
-              : { $b: buf, $o: off + i },
-          );
-        }
-      }
-    }
+    if (changed) globalThis.__rt.sync_boxes(buf, off, len);
     return;
   }
+  let sorted = true;
+  for (let i = 1; i < len; i++) {
+    if (buf[off + i].s < buf[off + i - 1].s) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) return;
   let a = new Array(len);
   for (let i = 0; i < len; i++) a[i] = buf[off + i];
   let changed = false;
@@ -751,34 +749,8 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
     b = t;
   }
   if (!changed) return;
-  if (globalThis.__rt._boxes !== null) {
-    const boxes = globalThis.__rt._boxes;
-    let es;
-    for (let i = 0; i < len; i++) {
-      const val = buf[off + i];
-      if (val !== null && typeof val === "object") {
-        const prev = boxes.get(val);
-        if (prev !== undefined && prev.$b === buf && prev.$es !== undefined) {
-          es = prev.$es;
-          break;
-        }
-      }
-    }
-    for (let i = 0; i < len; i++) {
-      const val = a[i];
-      buf[off + i] = val;
-      if (val !== null && typeof val === "object") {
-        boxes.set(
-          val,
-          es !== undefined
-            ? { $b: buf, $o: off + i, $es: es }
-            : { $b: buf, $o: off + i },
-        );
-      }
-    }
-  } else {
-    for (let i = 0; i < len; i++) buf[off + i] = a[i];
-  }
+  for (let i = 0; i < len; i++) buf[off + i] = a[i];
+  globalThis.__rt.sync_boxes(buf, off, len);
 };
 
 // Host-delegated Unicode case mapping for `alloc::str::{to_lowercase,to_uppercase}`.

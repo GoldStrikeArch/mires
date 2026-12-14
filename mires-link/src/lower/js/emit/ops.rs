@@ -50,6 +50,13 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
+        if self.has_scalar_compare_eq_skipped {
+            if let Some(result) = op.result {
+                if self.scalar_compare_eq().skipped_ops.contains(&result) {
+                    return Ok(());
+                }
+            }
+        }
         if !self.plan.physical_slices.is_empty() || !self.plan.physical_slots.is_empty() {
             if let Some(stmts) = self.try_physical_lane_op_stmts(op)? {
                 out.extend(stmts);
@@ -350,6 +357,13 @@ impl<'a> JsCx<'a> {
                 }) = self.ptr_to_int().roots.get(&result).copied()
                 {
                     self.emit_ptr_align_mask_expr(source, mask)
+                } else if let Some(super::super::ptr::PtrToIntRootPlan::OddTagOnly {
+                    source,
+                    signed,
+                    ..
+                }) = self.ptr_to_int().roots.get(&result).copied()
+                {
+                    self.emit_ptr_odd_tag_only_expr(source, signed)
                 } else if self.is_direct_ref_copy_cast(result)
                     || self.is_direct_swap_bare_arg(result)
                 {

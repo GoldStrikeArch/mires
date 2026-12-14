@@ -1146,6 +1146,11 @@ fn try_lower_slice_sort_verified(
         vec![jsast::expr_stmt(call)]
     } else if !is_indirect && input.opts.is_optimized() {
         build_monomorphized_direct_slice_sort(&cmp_name, &capture_params)
+    } else if is_indirect
+        && input.opts.is_optimized()
+        && input.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+    {
+        build_monomorphized_indirect_slice_sort(&cmp_name, &capture_params)
     } else {
         let helper = if is_indirect {
             "slice_sort_ind"
@@ -1420,10 +1425,30 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[Strin
         ],
     );
 
+    // len > 16: O(N) zero-alloc already-sorted pre-check before allocating Int32Array buffers
+    let sorted_precheck = vec![
+        jsast::let_("_sord", jsast::boolean(true)),
+        jsast::let_("_si", num(1.0)),
+        jsast::while_(
+            bin(BinOp::Lt, id("_si"), id("_sl")),
+            vec![
+                jsast::let_("_sp", bin(BinOp::Add, id("_so"), id("_si"))),
+                set_ra(id("_sp")),
+                set_rb(bin(BinOp::Sub, id("_sp"), num(1.0))),
+                jsast::if_(
+                    cmp_call("_sra", "_srb"),
+                    vec![set_id("_sord", jsast::boolean(false)), Stmt::Break(None)],
+                ),
+                add_assign("_si", num(1.0)),
+            ],
+        ),
+        jsast::if_(id("_sord"), vec![jsast::ret_void()]),
+    ];
+
     // len > 16: index-based 16-element insertion runs + iterative bottom-up merge sort
     let init_indices = vec![
         jsast::let_("_sa", jsast::new(id("Int32Array"), vec![id("_sl")])),
-        jsast::let_("_si", num(0.0)),
+        set_id("_si", num(0.0)),
         jsast::while_(
             bin(BinOp::Lt, id("_si"), id("_sl")),
             vec![
@@ -1670,7 +1695,363 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[Strin
         len2_if,
         small_if,
     ];
+    stmts.extend(sorted_precheck);
     stmts.extend(init_indices);
+    stmts.extend(run_sort);
+    stmts.extend(merge_sort);
+    stmts.extend(writeback);
+    stmts
+}
+
+/// Emits a monomorphized, spec-stable, panic-safe, re-entrant inline sort for indirect
+/// (`is_indirect`) slices under optimized non-`ReleaseSize` profiles, passing direct element
+/// object references (`_sb[i]`) straight to `cmp_name` with zero `{ $b, $o }` wrapper allocations
+/// and syncing `_boxes` via `__rt.sync_boxes`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "structured JS AST emission for monomorphized indirect insertion + bottom-up merge sort"
+)]
+fn build_monomorphized_indirect_slice_sort(cmp_name: &str, capture_params: &[String]) -> Vec<Stmt> {
+    use jsast::{AssignTarget, BinOp, CompoundOp};
+    use mires_jsast::ptr::{BUF, LEN, OFF};
+
+    fn id(s: &str) -> jsast::Expr {
+        jsast::id(s)
+    }
+    let num = jsast::num;
+    let bin = jsast::binary;
+    let idx = jsast::index;
+    let set_id = |var: &str, rhs: jsast::Expr| jsast::assign_stmt(AssignTarget::ident(var), rhs);
+    let set_idx = |arr: &str, i: jsast::Expr, rhs: jsast::Expr| {
+        jsast::assign_stmt(AssignTarget::index(id(arr), i), rhs)
+    };
+    let add_assign = |var: &str, rhs: jsast::Expr| {
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            AssignTarget::ident(var),
+            rhs,
+        ))
+    };
+    let sub_assign = |var: &str, rhs: jsast::Expr| {
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            AssignTarget::ident(var),
+            rhs,
+        ))
+    };
+    let cmp_call = |a: jsast::Expr, b: jsast::Expr| {
+        let mut args: Vec<jsast::Expr> = capture_params.iter().map(|p| id(p)).collect();
+        args.push(a);
+        args.push(b);
+        jsast::call(id(cmp_name), args)
+    };
+    let sync_boxes = |len_expr: jsast::Expr| {
+        jsast::expr_stmt(jsast::rt_call(
+            mires_runtime::rt_helper::ShimHelper::SyncBoxes.js_name(),
+            vec![id("_sb"), id("_so"), len_expr],
+        ))
+    };
+
+    // len === 2 fast path
+    let len2_if = jsast::if_(
+        bin(BinOp::StrictEq, id("_sl"), num(2.0)),
+        vec![
+            jsast::let_("_s0", idx(id("_sb"), id("_so"))),
+            jsast::let_("_s1", idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0)))),
+            jsast::if_(
+                cmp_call(id("_s1"), id("_s0")),
+                vec![
+                    set_idx("_sb", id("_so"), id("_s1")),
+                    set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_s0")),
+                    sync_boxes(num(2.0)),
+                ],
+            ),
+            jsast::ret_void(),
+        ],
+    );
+
+    // len <= 16 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on throw;
+    // syncs `_boxes` only when mutated, including on unwind before rethrowing).
+    let small_loop = vec![
+        jsast::let_("_si", bin(BinOp::Add, id("_so"), num(1.0))),
+        jsast::while_(
+            bin(BinOp::Lt, id("_si"), id("_se")),
+            vec![
+                jsast::let_("_sv", idx(id("_sb"), id("_si"))),
+                jsast::if_(
+                    cmp_call(
+                        id("_sv"),
+                        idx(id("_sb"), bin(BinOp::Sub, id("_si"), num(1.0))),
+                    ),
+                    vec![
+                        jsast::let_("_sj", bin(BinOp::Sub, id("_si"), num(2.0))),
+                        jsast::while_(
+                            bin(BinOp::Ge, id("_sj"), id("_so")),
+                            vec![
+                                jsast::if_(
+                                    jsast::not(cmp_call(id("_sv"), idx(id("_sb"), id("_sj")))),
+                                    vec![Stmt::Break(None)],
+                                ),
+                                sub_assign("_sj", num(1.0)),
+                            ],
+                        ),
+                        set_id("_sch", jsast::boolean(true)),
+                        jsast::let_("_sk", id("_si")),
+                        jsast::while_(
+                            bin(BinOp::Gt, id("_sk"), bin(BinOp::Add, id("_sj"), num(1.0))),
+                            vec![
+                                set_idx(
+                                    "_sb",
+                                    id("_sk"),
+                                    idx(id("_sb"), bin(BinOp::Sub, id("_sk"), num(1.0))),
+                                ),
+                                sub_assign("_sk", num(1.0)),
+                            ],
+                        ),
+                        set_idx("_sb", bin(BinOp::Add, id("_sj"), num(1.0)), id("_sv")),
+                    ],
+                ),
+                add_assign("_si", num(1.0)),
+            ],
+        ),
+    ];
+    let small_if = jsast::if_(
+        bin(BinOp::Le, id("_sl"), num(16.0)),
+        vec![
+            jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
+            jsast::let_("_sch", jsast::boolean(false)),
+            Stmt::TryCatch {
+                body: small_loop,
+                binding: "_sex".to_owned(),
+                handler: vec![
+                    jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
+                    jsast::throw(id("_sex")),
+                ],
+            },
+            jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
+            jsast::ret_void(),
+        ],
+    );
+
+    // len > 16: O(N) zero-alloc already-sorted pre-check before allocating element arrays
+    let sorted_precheck = vec![
+        jsast::let_("_sord", jsast::boolean(true)),
+        jsast::let_("_si", num(1.0)),
+        jsast::while_(
+            bin(BinOp::Lt, id("_si"), id("_sl")),
+            vec![
+                jsast::let_("_sp", bin(BinOp::Add, id("_so"), id("_si"))),
+                jsast::if_(
+                    cmp_call(
+                        idx(id("_sb"), id("_sp")),
+                        idx(id("_sb"), bin(BinOp::Sub, id("_sp"), num(1.0))),
+                    ),
+                    vec![set_id("_sord", jsast::boolean(false)), Stmt::Break(None)],
+                ),
+                add_assign("_si", num(1.0)),
+            ],
+        ),
+        jsast::if_(id("_sord"), vec![jsast::ret_void()]),
+    ];
+
+    let init_elems = vec![
+        jsast::let_("_sa", jsast::new(id("Array"), vec![id("_sl")])),
+        set_id("_si", num(0.0)),
+        jsast::while_(
+            bin(BinOp::Lt, id("_si"), id("_sl")),
+            vec![
+                set_idx(
+                    "_sa",
+                    id("_si"),
+                    idx(id("_sb"), bin(BinOp::Add, id("_so"), id("_si"))),
+                ),
+                add_assign("_si", num(1.0)),
+            ],
+        ),
+    ];
+
+    let run_sort = vec![
+        jsast::let_("_sch", jsast::boolean(false)),
+        jsast::let_("_ss", num(0.0)),
+        jsast::while_(
+            bin(BinOp::Lt, id("_ss"), id("_sl")),
+            vec![
+                jsast::let_(
+                    "_se",
+                    jsast::cond(
+                        bin(BinOp::Lt, bin(BinOp::Add, id("_ss"), num(16.0)), id("_sl")),
+                        bin(BinOp::Add, id("_ss"), num(16.0)),
+                        id("_sl"),
+                    ),
+                ),
+                jsast::let_("_si", bin(BinOp::Add, id("_ss"), num(1.0))),
+                jsast::while_(
+                    bin(BinOp::Lt, id("_si"), id("_se")),
+                    vec![
+                        jsast::let_("_sv", idx(id("_sa"), id("_si"))),
+                        jsast::let_("_sj", bin(BinOp::Sub, id("_si"), num(1.0))),
+                        jsast::if_(
+                            cmp_call(id("_sv"), idx(id("_sa"), id("_sj"))),
+                            vec![
+                                set_id("_sch", jsast::boolean(true)),
+                                set_idx(
+                                    "_sa",
+                                    bin(BinOp::Add, id("_sj"), num(1.0)),
+                                    idx(id("_sa"), id("_sj")),
+                                ),
+                                sub_assign("_sj", num(1.0)),
+                                jsast::while_(
+                                    bin(BinOp::Ge, id("_sj"), id("_ss")),
+                                    vec![
+                                        jsast::if_(
+                                            jsast::not(cmp_call(
+                                                id("_sv"),
+                                                idx(id("_sa"), id("_sj")),
+                                            )),
+                                            vec![Stmt::Break(None)],
+                                        ),
+                                        set_idx(
+                                            "_sa",
+                                            bin(BinOp::Add, id("_sj"), num(1.0)),
+                                            idx(id("_sa"), id("_sj")),
+                                        ),
+                                        sub_assign("_sj", num(1.0)),
+                                    ],
+                                ),
+                                set_idx("_sa", bin(BinOp::Add, id("_sj"), num(1.0)), id("_sv")),
+                            ],
+                        ),
+                        add_assign("_si", num(1.0)),
+                    ],
+                ),
+                add_assign("_ss", num(16.0)),
+            ],
+        ),
+    ];
+
+    let merge_sort = vec![
+        jsast::let_("_sc", jsast::new(id("Array"), vec![id("_sl")])),
+        jsast::let_("_sw", num(16.0)),
+        jsast::while_(
+            bin(BinOp::Lt, id("_sw"), id("_sl")),
+            vec![
+                jsast::let_("_s2w", bin(BinOp::Mul, id("_sw"), num(2.0))),
+                jsast::let_("_slo", num(0.0)),
+                jsast::while_(
+                    bin(BinOp::Lt, id("_slo"), id("_sl")),
+                    vec![
+                        jsast::let_(
+                            "_smid",
+                            jsast::cond(
+                                bin(BinOp::Lt, bin(BinOp::Add, id("_slo"), id("_sw")), id("_sl")),
+                                bin(BinOp::Add, id("_slo"), id("_sw")),
+                                id("_sl"),
+                            ),
+                        ),
+                        jsast::let_(
+                            "_shi",
+                            jsast::cond(
+                                bin(
+                                    BinOp::Lt,
+                                    bin(BinOp::Add, id("_slo"), id("_s2w")),
+                                    id("_sl"),
+                                ),
+                                bin(BinOp::Add, id("_slo"), id("_s2w")),
+                                id("_sl"),
+                            ),
+                        ),
+                        jsast::let_("_si", id("_slo")),
+                        jsast::let_("_sj", id("_smid")),
+                        jsast::let_("_sk", id("_slo")),
+                        jsast::if_(
+                            bin(BinOp::Lt, id("_smid"), id("_shi")),
+                            vec![jsast::if_(
+                                cmp_call(
+                                    idx(id("_sa"), id("_smid")),
+                                    idx(id("_sa"), bin(BinOp::Sub, id("_smid"), num(1.0))),
+                                ),
+                                vec![
+                                    set_id("_sch", jsast::boolean(true)),
+                                    jsast::while_(
+                                        bin(
+                                            BinOp::And,
+                                            bin(BinOp::Lt, id("_si"), id("_smid")),
+                                            bin(BinOp::Lt, id("_sj"), id("_shi")),
+                                        ),
+                                        vec![
+                                            jsast::let_("_sai", idx(id("_sa"), id("_si"))),
+                                            jsast::let_("_saj", idx(id("_sa"), id("_sj"))),
+                                            jsast::if_else(
+                                                cmp_call(id("_saj"), id("_sai")),
+                                                vec![
+                                                    set_idx("_sc", id("_sk"), id("_saj")),
+                                                    add_assign("_sj", num(1.0)),
+                                                ],
+                                                vec![
+                                                    set_idx("_sc", id("_sk"), id("_sai")),
+                                                    add_assign("_si", num(1.0)),
+                                                ],
+                                            ),
+                                            add_assign("_sk", num(1.0)),
+                                        ],
+                                    ),
+                                ],
+                            )],
+                        ),
+                        jsast::while_(
+                            bin(BinOp::Lt, id("_si"), id("_smid")),
+                            vec![
+                                set_idx("_sc", id("_sk"), idx(id("_sa"), id("_si"))),
+                                add_assign("_si", num(1.0)),
+                                add_assign("_sk", num(1.0)),
+                            ],
+                        ),
+                        jsast::while_(
+                            bin(BinOp::Lt, id("_sj"), id("_shi")),
+                            vec![
+                                set_idx("_sc", id("_sk"), idx(id("_sa"), id("_sj"))),
+                                add_assign("_sj", num(1.0)),
+                                add_assign("_sk", num(1.0)),
+                            ],
+                        ),
+                        add_assign("_slo", id("_s2w")),
+                    ],
+                ),
+                jsast::let_("_st", id("_sa")),
+                set_id("_sa", id("_sc")),
+                set_id("_sc", id("_st")),
+                set_id("_sw", id("_s2w")),
+            ],
+        ),
+    ];
+
+    let writeback = vec![
+        jsast::if_(jsast::not(id("_sch")), vec![jsast::ret_void()]),
+        set_id("_si", num(0.0)),
+        jsast::while_(
+            bin(BinOp::Lt, id("_si"), id("_sl")),
+            vec![
+                set_idx(
+                    "_sb",
+                    bin(BinOp::Add, id("_so"), id("_si")),
+                    idx(id("_sa"), id("_si")),
+                ),
+                add_assign("_si", num(1.0)),
+            ],
+        ),
+        sync_boxes(id("_sl")),
+    ];
+
+    let mut stmts = vec![
+        jsast::let_("_sl", jsast::member(id("_v"), LEN)),
+        jsast::if_(bin(BinOp::Lt, id("_sl"), num(2.0)), vec![jsast::ret_void()]),
+        jsast::let_("_sb", jsast::member(id("_v"), BUF)),
+        jsast::let_("_so", jsast::member(id("_v"), OFF)),
+        len2_if,
+        small_if,
+    ];
+    stmts.extend(sorted_precheck);
+    stmts.extend(init_elems);
     stmts.extend(run_sort);
     stmts.extend(merge_sort);
     stmts.extend(writeback);
@@ -3040,7 +3421,10 @@ mod tests {
             fields: Vec::new(),
         };
 
-        let run_case = |is_indirect: bool, optimizer: OptimizerMode| -> String {
+        let run_case = |is_indirect: bool,
+                        optimizer: OptimizerMode,
+                        profile: Option<crate::opts::Profile>|
+         -> String {
             let mut interns = Interns::new();
             let sort_cmp_str = interns.intern_str("mires_sort_cmp");
 
@@ -3186,6 +3570,7 @@ mod tests {
                 } else {
                     crate::opts::OptimizerConfig::default()
                 },
+                profile,
                 ..crate::opts::Opts::default()
             };
             let drop_glue = DropGlueIndex::default();
@@ -3219,27 +3604,52 @@ mod tests {
             jsast::stmt_to_string(&lowered.decl)
         };
 
-        // Positive: non-indirect element with OptimizerMode::On emits monomorphized direct sort.
-        let opt_direct = run_case(false, OptimizerMode::On);
+        // Positive 1: non-indirect element with OptimizerMode::On emits monomorphized direct sort
+        // with zero-alloc already-sorted pre-check before `Int32Array`.
+        let opt_direct = run_case(false, OptimizerMode::On, None);
         assert!(
             opt_direct.contains("mires_sort_cmp(_is_less,")
                 && !opt_direct.contains("__rt.slice_sort(")
-                && opt_direct.contains("new Int32Array("),
-            "expected monomorphized direct slice sort, got:\n{opt_direct}"
+                && opt_direct.contains("new Int32Array(")
+                && opt_direct.contains("_sord"),
+            "expected monomorphized direct slice sort with sorted pre-check, got:\n{opt_direct}"
         );
 
-        // Negative 1: OptimizerMode::Off stays on __rt.slice_sort_val.
-        let unopt = run_case(false, OptimizerMode::Off);
+        // Positive 2: indirect element with OptimizerMode::On (non-ReleaseSize / ReleaseSpeed)
+        // emits monomorphized indirect sort with direct comparator calls and `__rt.sync_boxes`.
+        for prof in [None, Some(crate::opts::Profile::ReleaseSpeed)] {
+            let opt_indirect = run_case(true, OptimizerMode::On, prof);
+            assert!(
+                opt_indirect.contains("mires_sort_cmp(_is_less,")
+                    && opt_indirect.contains("__rt.sync_boxes(")
+                    && !opt_indirect.contains("__rt.slice_sort_ind(")
+                    && !opt_indirect.contains("new Int32Array("),
+                "expected monomorphized indirect slice sort for profile={prof:?}, got:\n{opt_indirect}"
+            );
+        }
+
+        // Negative 1: OptimizerMode::Off stays on __rt.slice_sort_val / __rt.slice_sort_ind.
+        let unopt = run_case(false, OptimizerMode::Off, None);
         assert!(
             unopt.contains("__rt.slice_sort_val("),
             "unoptimized direct sort must stay on __rt.slice_sort_val:\n{unopt}"
         );
-
-        // Negative 2: indirect element stays on __rt.slice_sort_ind.
-        let indirect = run_case(true, OptimizerMode::On);
+        let unopt_ind = run_case(true, OptimizerMode::Off, None);
         assert!(
-            indirect.contains("__rt.slice_sort_ind("),
-            "indirect element sort must stay on __rt.slice_sort_ind:\n{indirect}"
+            unopt_ind.contains("__rt.slice_sort_ind("),
+            "unoptimized indirect sort must stay on __rt.slice_sort_ind:\n{unopt_ind}"
+        );
+
+        // Negative 2: ReleaseSize keeps indirect element sort compact on __rt.slice_sort_ind.
+        let size_indirect = run_case(
+            true,
+            OptimizerMode::On,
+            Some(crate::opts::Profile::ReleaseSize),
+        );
+        assert!(
+            size_indirect.contains("__rt.slice_sort_ind(")
+                && !size_indirect.contains("__rt.sync_boxes("),
+            "ReleaseSize indirect element sort must stay on __rt.slice_sort_ind:\n{size_indirect}"
         );
     }
 
@@ -3248,9 +3658,11 @@ mod tests {
         use crate::lower::NestedClone;
         use mires_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
         // Flattened multi-capture comparator (`capture_count == 2`): forwards both capture
-        // lanes directly into `my_flat_cmp(_is_less_0, _is_less_1, _sra, _srb)` with zero
-        // wrapper in optimized direct mode, and adapts cleanly for indirect fallback.
-        let run_flat_cmp_case = |indirect_elem: bool| -> String {
+        // lanes directly into `my_flat_cmp(_is_less_0, _is_less_1, ...)` with zero adapter in
+        // optimized direct and non-ReleaseSize indirect modes, and adapts cleanly for ReleaseSize.
+        let run_flat_cmp_case = |indirect_elem: bool,
+                                 profile: Option<crate::opts::Profile>|
+         -> String {
             use mires_object::jir::types::{IntFacts, IntWidth};
             const F_UNIT: TypeId = TypeId(1);
             const F_ELEM: TypeId = TypeId(2);
@@ -3375,6 +3787,7 @@ mod tests {
             });
             let mut opts = Opts::default();
             opts.optimizer = crate::opts::OptimizerConfig::on();
+            opts.profile = profile;
             let items: ItemIndex = BTreeMap::new();
             let drop_glue = DropGlueIndex::default();
             let vtables = VtableIndex::default();
@@ -3407,17 +3820,133 @@ mod tests {
             jsast::stmt_to_string(&lowered.decl)
         };
 
-        let flat_opt_js = run_flat_cmp_case(false);
+        let flat_opt_js = run_flat_cmp_case(false, None);
         assert!(
             flat_opt_js.contains("function test_flat_sort(_v, _is_less_0, _is_less_1)")
                 && flat_opt_js.contains("my_flat_cmp(_is_less_0, _is_less_1, _sra, _srb)"),
             "optimized flattened slice sort must pass capture lanes directly:\n{flat_opt_js}"
         );
-        let flat_ind_js = run_flat_cmp_case(true);
+        let flat_ind_speed_js = run_flat_cmp_case(true, Some(crate::opts::Profile::ReleaseSpeed));
         assert!(
-            flat_ind_js.contains("__rt.slice_sort_ind(")
-                && flat_ind_js.contains("my_flat_cmp(_is_less_0, _is_less_1, _a, _b)"),
-            "indirect flattened slice sort must forward capture lanes through adapter:\n{flat_ind_js}"
+            flat_ind_speed_js.contains("my_flat_cmp(_is_less_0, _is_less_1,")
+                && flat_ind_speed_js.contains("__rt.sync_boxes(")
+                && !flat_ind_speed_js.contains("__rt.slice_sort_ind("),
+            "ReleaseSpeed indirect flattened slice sort must monomorphize directly:\n{flat_ind_speed_js}"
+        );
+        let flat_ind_size_js = run_flat_cmp_case(true, Some(crate::opts::Profile::ReleaseSize));
+        assert!(
+            flat_ind_size_js.contains("__rt.slice_sort_ind(")
+                && flat_ind_size_js.contains("my_flat_cmp(_is_less_0, _is_less_1, _a, _b)"),
+            "ReleaseSize indirect flattened slice sort must forward capture lanes through adapter:\n{flat_ind_size_js}"
+        );
+    }
+
+    #[test]
+    fn monomorphized_direct_and_indirect_slice_sort_execute_soundly_in_node() {
+        let dir_decl = jsast::function(
+            "sort_dir",
+            vec!["_v".to_owned(), "_is_less".to_owned()],
+            build_monomorphized_direct_slice_sort("cmp_dir", &["_is_less".to_owned()]),
+        );
+        let ind_decl = jsast::function(
+            "sort_ind",
+            vec!["_v".to_owned(), "_is_less".to_owned()],
+            build_monomorphized_indirect_slice_sort("cmp_ind", &["_is_less".to_owned()]),
+        );
+        crate::lower::js::verify_ast::verify_decl(
+            &dir_decl,
+            &crate::lower::js::verify_ast::VerifyConfig::default(),
+        )
+        .expect("monomorphized direct sort AST verifies");
+        crate::lower::js::verify_ast::verify_decl(
+            &ind_decl,
+            &crate::lower::js::verify_ast::VerifyConfig::default(),
+        )
+        .expect("monomorphized indirect sort AST verifies");
+
+        let dir_js = jsast::stmt_to_string(&dir_decl);
+        let ind_js = jsast::stmt_to_string(&ind_decl);
+        let shim_js = mires_runtime::runtime_emit::emit_full_shim(false);
+        let script = format!(
+            "{shim_js}\n\
+             const __rt = globalThis.__rt;\n\
+             let dirCmps = 0;\n\
+             function cmp_dir(_il, a, b) {{ dirCmps++; return a.$b[a.$o] < b.$b[b.$o]; }}\n\
+             let indCmps = 0;\n\
+             let indThrowAt = 0;\n\
+             function cmp_ind(_il, a, b) {{\n\
+               indCmps++;\n\
+               if (indThrowAt > 0 && indCmps === indThrowAt) throw new Error('cmp-boom');\n\
+               return a.k < b.k;\n\
+             }}\n\
+             {dir_js}\n\
+             {ind_js}\n\
+             // 1. Direct sort across all sizes + already-sorted pre-check.\n\
+             for (const len of [0, 1, 2, 5, 16, 17, 36]) {{\n\
+               const raw = Array.from({{ length: len }}, (_, i) => ((len - i) * 7) % 13);\n\
+               const buf = [999, ...raw, -999];\n\
+               sort_dir({{ $b: buf, $o: 1, $l: len }}, null);\n\
+               const want = [...raw].sort((x, y) => x - y);\n\
+               if (buf[0] !== 999 || buf[len + 1] !== -999) throw new Error('dir sentinel');\n\
+               for (let i = 0; i < len; i++) if (buf[1 + i] !== want[i]) throw new Error('dir order ' + len);\n\
+             }}\n\
+             const preDir = Array.from({{ length: 32 }}, (_, i) => i);\n\
+             dirCmps = 0;\n\
+             sort_dir({{ $b: preDir, $o: 0, $l: 32 }}, null);\n\
+             if (dirCmps !== 31) throw new Error('dir precheck cmps=' + dirCmps);\n\
+             // 2. Indirect sort stability, tracked _boxes, untracked zero-symbol, already-sorted, and panic safety.\n\
+             for (const len of [0, 1, 2, 6, 16, 17, 40]) {{\n\
+               const pad = {{ k: -999, id: -1 }};\n\
+               const items = Array.from({{ length: len }}, (_, i) => ({{ k: (len - i) % 5, id: i }}));\n\
+               const buf = [pad, ...items, pad];\n\
+               sort_ind({{ $b: buf, $o: 1, $l: len }}, null);\n\
+               if (buf[0] !== pad || buf[len + 1] !== pad) throw new Error('ind sentinel');\n\
+               for (let i = 0; i < len; i++) {{\n\
+                 if (Object.getOwnPropertySymbols(buf[1 + i]).length !== 0) throw new Error('untracked sym');\n\
+                 if (i > 0) {{\n\
+                   const p = buf[i], c = buf[1 + i];\n\
+                   if (!(p.k < c.k || (p.k === c.k && p.id < c.id))) throw new Error('ind unstable ' + len);\n\
+                 }}\n\
+               }}\n\
+             }}\n\
+             for (const len of [2, 6, 20]) {{\n\
+               let seq = 0;\n\
+               const nv = __rt.nv_zeroed_arr_fn_tracked(len, 8, 100, () => ({{ k: len - seq, id: seq++ }}));\n\
+               __rt.erase_indirect({{ $b: nv.buf, $o: 1 }}, 16);\n\
+               sort_ind({{ $b: nv.buf, $o: 0, $l: len }}, null);\n\
+               for (let i = 0; i < len; i++) {{\n\
+                 const slot = __rt._boxes.get(nv.buf[i]);\n\
+                 if (!slot || slot.$b !== nv.buf || slot.$o !== i || slot.$es !== 16) throw new Error('ind boxes ' + len);\n\
+               }}\n\
+             }}\n\
+             const preInd = Array.from({{ length: 32 }}, (_, i) => ({{ k: i >> 1, id: i }}));\n\
+             indCmps = 0;\n\
+             sort_ind({{ $b: preInd, $o: 0, $l: 32 }}, null);\n\
+             if (indCmps !== 31) throw new Error('ind precheck cmps=' + indCmps);\n\
+             let pSeq = 0;\n\
+             const panicVec = __rt.nv_zeroed_arr_fn_tracked(8, 8, 100, () => ({{ k: 8 - pSeq, id: pSeq++ }}));\n\
+             indCmps = 0; indThrowAt = 5;\n\
+             let caught = false;\n\
+             try {{ sort_ind({{ $b: panicVec.buf, $o: 0, $l: 8 }}, null); }} catch (e) {{ caught = String(e).includes('cmp-boom'); }}\n\
+             indThrowAt = 0;\n\
+             if (!caught) throw new Error('ind panic not thrown');\n\
+             const ids = panicVec.buf.map((x) => x.id).sort((a, b) => a - b);\n\
+             for (let i = 0; i < 8; i++) {{\n\
+               if (ids[i] !== i) throw new Error('ind panic perm');\n\
+               const slot = __rt._boxes.get(panicVec.buf[i]);\n\
+               if (!slot || slot.$b !== panicVec.buf || slot.$o !== i) throw new Error('ind panic boxes');\n\
+             }}\n"
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("spawn node");
+        assert!(
+            output.status.success(),
+            "node verification of monomorphized slice_sort failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }

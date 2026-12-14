@@ -588,8 +588,10 @@ pub struct LowerEnv<'a> {
     /// Dense O(1) mirror of `plan.cell_names` (empty when `plan.cell_names` is empty).
     cell_names: IndexVec<CellId, Option<&'a str>>,
     /// Per-function typed SSA `PtrToInt` lowering plan (`ptr_align_mask`, `addr_zero_eq`,
-    /// `addr_diff`).
+    /// `addr_diff`, `odd_tag_only`).
     ptr_to_int: ptr::PtrToIntAnalysis,
+    /// Per-function typed SSA scalar `compare_bytes == 0 / != 0` lowering plan.
+    scalar_compare_eq: ptr::ScalarCompareEqAnalysis,
     /// `js-str=bytes`: dense O(1) table of `as_bytes()` views this body holds as the string itself
     /// ([`LowerEnv::byte_view`]), empty when none exist.
     byte_string_views: IndexVec<ValueId, Option<ByteView>>,
@@ -623,6 +625,8 @@ pub struct LowerEnv<'a> {
     pub(super) has_i128_limbs: bool,
     /// Whether `emit::places::try_ptr_to_int_op_stmts` can match any op in this function.
     pub(super) has_ptr_to_int_ops: bool,
+    /// Whether `scalar_compare_eq` has any skipped cast/length ops in this function.
+    pub(super) has_scalar_compare_eq_skipped: bool,
 }
 
 const VF_ZST: u16 = 1 << 0;
@@ -1306,14 +1310,20 @@ impl<'a> LowerEnv<'a> {
     }
 
     /// Per-function typed SSA `PtrToInt` lowering plan (`ptr_align_mask`, `addr_zero_eq`,
-    /// `addr_diff`).
+    /// `addr_diff`, `odd_tag_only`).
     fn ptr_to_int(&self) -> &ptr::PtrToIntAnalysis {
         &self.ptr_to_int
     }
 
-    /// Whether `value` is a deferred `PtrToInt` root or alias whose `let` binding can be skipped.
+    /// Per-function typed SSA scalar `compare_bytes == 0 / != 0` lowering plan.
+    fn scalar_compare_eq(&self) -> &ptr::ScalarCompareEqAnalysis {
+        &self.scalar_compare_eq
+    }
+
+    /// Whether `value` is a deferred `PtrToInt` or scalar `compare_bytes` op whose `let` binding
+    /// can be skipped.
     pub(super) fn is_skipped_ptr_to_int_decl(&self, value: ValueId) -> bool {
-        self.ptr_to_int.is_skipped_decl(value)
+        self.ptr_to_int.is_skipped_decl(value) || self.scalar_compare_eq.is_skipped_decl(value)
     }
 
     /// Whether byte-slice references need the `__rt.byte_slice_ref` runtime barrier.
@@ -2761,6 +2771,7 @@ impl<'a> JsCx<'a> {
         let mut has_invoke = false;
         let mut has_overflow_binary = false;
         let mut has_ptr_to_int_candidate = false;
+        let mut has_compare_bytes = false;
         let mut has_any_call = false;
         let mut has_i64_binary = false;
         let mut has_bswap = false;
@@ -2847,6 +2858,13 @@ impl<'a> JsCx<'a> {
                         if !has_bswap && interns.str(*name) == Some("bswap") {
                             has_bswap = true;
                         }
+                        if !has_compare_bytes
+                            && args.len() == 3
+                            && op.result.is_some()
+                            && interns.str(*name) == Some("compare_bytes")
+                        {
+                            has_compare_bytes = true;
+                        }
                         if op.result.is_some() && args.len() == 1 {
                             has_ptr_to_int_candidate = true;
                             if bstr_check && !has_byte_view_seed && types.len() == 2 {
@@ -2928,6 +2946,7 @@ impl<'a> JsCx<'a> {
                 &defs,
                 &byte_string_views_map,
                 &carried_pairs,
+                plans.byte_views,
             )
         } else {
             ptr::PtrToIntAnalysis::default()
@@ -2940,6 +2959,21 @@ impl<'a> JsCx<'a> {
             dense
         } else {
             IndexVec::new()
+        };
+        let scalar_compare_eq = if has_compare_bytes {
+            ptr::analyze_scalar_compare_eq(
+                func,
+                plan,
+                table,
+                interns,
+                opts,
+                effective_heap,
+                plans.byte_views,
+                &defs,
+                &byte_string_views,
+            )
+        } else {
+            ptr::ScalarCompareEqAnalysis::default()
         };
         let (unboxed_map_key_cells, unboxed_map_key_views) = if has_map_call {
             compute_unboxed_map_keys(func, plan, table, interns)
@@ -3010,6 +3044,7 @@ impl<'a> JsCx<'a> {
             || !ptr_to_int.roots.is_empty()
             || !ptr_to_int.addr_diffs.is_empty()
             || !ptr_to_int.addr_zero_eqs.is_empty();
+        let has_scalar_compare_eq_skipped = !scalar_compare_eq.skipped_ops.is_empty();
         let mut loc_files: BTreeMap<StrId, Arc<str>> = BTreeMap::new();
         if emit_locs {
             if let Some(origins) = plans.origins {
@@ -3070,6 +3105,7 @@ impl<'a> JsCx<'a> {
                 value_names,
                 cell_names,
                 ptr_to_int,
+                scalar_compare_eq,
                 byte_string_views,
                 unboxed_map_key_cells,
                 unboxed_map_key_views,
@@ -3083,6 +3119,7 @@ impl<'a> JsCx<'a> {
                 has_i64_ops,
                 has_i128_limbs,
                 has_ptr_to_int_ops,
+                has_scalar_compare_eq_skipped,
             },
             state: EmitState::default(),
         }
@@ -3152,6 +3189,18 @@ impl<'a> JsCx<'a> {
         pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     ) -> Self {
         self.env.pod_flat = pod_flat;
+        self.env.scalar_compare_eq = ptr::analyze_scalar_compare_eq(
+            self.env.func,
+            self.env.plan,
+            self.env.table,
+            self.env.interns,
+            self.env.opts,
+            self.env.heap(),
+            self.env.byte_views,
+            &self.env.defs,
+            &self.env.byte_string_views,
+        );
+        self.env.has_scalar_compare_eq_skipped = !self.env.scalar_compare_eq.skipped_ops.is_empty();
         self.state.direct_ref_copy_casts = None;
         self.state.pod_flat_alias_fields = None;
         self
@@ -3183,6 +3232,18 @@ impl<'a> JsCx<'a> {
                 set_value_flag(&mut self.env.value_flags, v, VF_STRICT_I32_U32);
             }
         }
+        self.env.scalar_compare_eq = ptr::analyze_scalar_compare_eq(
+            self.env.func,
+            self.env.plan,
+            self.env.table,
+            self.env.interns,
+            self.env.opts,
+            self.env.heap(),
+            self.env.byte_views,
+            &self.env.defs,
+            &self.env.byte_string_views,
+        );
+        self.env.has_scalar_compare_eq_skipped = !self.env.scalar_compare_eq.skipped_ops.is_empty();
         self.state.direct_ref_copy_casts = None;
         self.state.direct_swap_bare_args = None;
         self.state.ptr_use_index = None;

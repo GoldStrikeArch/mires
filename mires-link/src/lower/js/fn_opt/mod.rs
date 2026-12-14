@@ -368,7 +368,7 @@ pub(super) fn run_local_passes(
     let presence = scanner.flags;
     if cfg.ast_dce {
         let has_uninit = declarations.iter().any(|(_, init)| init.is_none());
-        let need_box = has_uninit && presence.has(FnOptPresence::RT_BOX);
+        let need_box = presence.has(FnOptPresence::RT_BOX);
         let need_zero_add = presence.has(FnOptPresence::ZERO_ADD);
         let need_slot_derefs = has_uninit
             && (presence.has(FnOptPresence::SLOT_OBJ) || need_box)
@@ -383,7 +383,7 @@ pub(super) fn run_local_passes(
                 .collect();
             if need_box {
                 crate::profile::time("fn_opt.ephemeral_box", || {
-                    misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals);
+                    misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals, local_names);
                 });
             }
             if need_zero_add {
@@ -463,6 +463,24 @@ fn collect_uninit_top_locals(body: &[Stmt]) -> HashSet<String> {
     uninit
 }
 
+fn collect_all_top_locals(params: &[String], body: &[Stmt]) -> HashSet<String> {
+    let mut locals: HashSet<String> = params.iter().cloned().collect();
+    for stmt in body {
+        match stmt {
+            Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                locals.insert(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    locals.insert(n.clone());
+                }
+            }
+            _ => break,
+        }
+    }
+    locals
+}
+
 /// Runs post-SROA slot/offset/dead-write/single-slot cleanup passes inside
 /// [`super::function::finish`].
 pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
@@ -482,6 +500,7 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
         let flags = scanner.flags;
         let has_uninit = flags.has(FnOptPresence::LEADING_UNINIT_LOCAL);
         let will_mutate_before_dead = flags.has(FnOptPresence::ZERO_ADD)
+            || flags.has(FnOptPresence::RT_BOX)
             || (has_uninit
                 && flags.has(FnOptPresence::SLOT_OBJ)
                 && flags.has(FnOptPresence::SLOT_PROP_READ))
@@ -511,21 +530,28 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
             };
         (flags, prescan_dead)
     };
-    let need_zero_add = presence.has(FnOptPresence::ZERO_ADD);
-    if need_zero_add {
-        crate::profile::time("fn_opt.zero_offset", || {
-            slot_fold::fold_zero_offset_arith(body);
-        });
-    }
     let has_uninit = presence.has(FnOptPresence::LEADING_UNINIT_LOCAL);
+    let need_box = presence.has(FnOptPresence::RT_BOX);
+    let need_zero_add = presence.has(FnOptPresence::ZERO_ADD);
     let need_slot_derefs = has_uninit
-        && presence.has(FnOptPresence::SLOT_OBJ)
+        && (presence.has(FnOptPresence::SLOT_OBJ) || need_box)
         && presence.has(FnOptPresence::SLOT_PROP_READ);
     let need_sfp = has_uninit && presence.has(FnOptPresence::RT_SFP);
     let need_dead_writes = presence.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
-        || (need_slot_derefs && presence.has(FnOptPresence::EXPR_STMT));
-    if need_slot_derefs || need_sfp {
+        || ((need_slot_derefs || need_box) && presence.has(FnOptPresence::EXPR_STMT));
+    if need_box || need_slot_derefs || need_sfp {
         let uninit_locals = collect_uninit_top_locals(body);
+        if need_box {
+            let all_locals = collect_all_top_locals(params, body);
+            crate::profile::time("fn_opt.ephemeral_box", || {
+                misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals, &all_locals);
+            });
+        }
+        if need_zero_add {
+            crate::profile::time("fn_opt.zero_offset", || {
+                slot_fold::fold_zero_offset_arith(body);
+            });
+        }
         if need_slot_derefs {
             crate::profile::time("fn_opt.slot_derefs", || {
                 slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
@@ -536,9 +562,13 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
                 slot_fold::fold_sfp_deref_only(body, &uninit_locals);
             });
         }
+    } else if need_zero_add {
+        crate::profile::time("fn_opt.zero_offset", || {
+            slot_fold::fold_zero_offset_arith(body);
+        });
     }
     if need_dead_writes {
-        if need_zero_add || need_slot_derefs || need_sfp {
+        if need_zero_add || need_box || need_slot_derefs || need_sfp {
             crate::profile::time("fn_opt.dead_writes", || {
                 misc::eliminate_dead_local_writes_in_body(params, body);
             });
@@ -672,5 +702,61 @@ mod tests {
         assert_eq!(untouched, before);
         run_post_speed_cleanup_if_changed(&[], &mut untouched, true);
         assert!(!jsast::stmt_to_string(&Stmt::Block(untouched)).contains("dead ="));
+
+        // Post-SROA pass collapses both inline `(tmp = __rt.box(x), tmp.$b[tmp.$o])` and
+        // param-overwritten `d = { $p: (d = __rt.box(d), d.$b[d.$o]), $m: v }`.
+        let mut post_box = vec![
+            jsast::lets(vec![("t".to_owned(), None), ("out".to_owned(), None)]),
+            jsast::assign_stmt(
+                AssignTarget::ident("out"),
+                jsast::object_of(vec![
+                    (
+                        "$p",
+                        Expr::Seq(vec![
+                            Expr::Assign(
+                                AssignTarget::ident("t"),
+                                Box::new(ast_util::call_rt(ShimHelper::Box, vec![jsast::id("d")])),
+                            ),
+                            ptr::slot_element(jsast::id("t")),
+                        ]),
+                    ),
+                    ("$m", jsast::id("v")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        run_post_sroa_passes(&["d".to_owned(), "v".to_owned()], &mut post_box);
+        let post_box_js = jsast::stmt_to_string(&Stmt::Block(post_box));
+        assert!(
+            !post_box_js.contains("__rt.box") && post_box_js.contains("$p: d"),
+            "post-SROA must collapse ephemeral __rt.box deref:\n{post_box_js}"
+        );
+
+        let mut post_param_box = vec![
+            jsast::assign_stmt(AssignTarget::ident("d"), jsast::array(vec![jsast::id("d")])),
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::object_of(vec![
+                    (
+                        "$p",
+                        Expr::Seq(vec![
+                            Expr::Assign(
+                                AssignTarget::ident("d"),
+                                Box::new(ast_util::call_rt(ShimHelper::Box, vec![jsast::id("d")])),
+                            ),
+                            ptr::slot_element(jsast::id("d")),
+                        ]),
+                    ),
+                    ("$m", jsast::id("v")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("d"))),
+        ];
+        run_post_sroa_passes(&["d".to_owned(), "v".to_owned()], &mut post_param_box);
+        let post_param_js = jsast::stmt_to_string(&Stmt::Block(post_param_box));
+        assert!(
+            !post_param_js.contains("__rt.box") && post_param_js.contains("$p: d"),
+            "post-SROA must collapse param-overwritten ephemeral __rt.box even with zero uninit lets:\n{post_param_js}"
+        );
     }
 }

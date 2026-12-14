@@ -2549,6 +2549,7 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
             &defs,
             &empty_bv,
             &empty_cp,
+            crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
         )
     };
     let analysis = run_p2i(&interns, &f_sink);
@@ -8899,5 +8900,647 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
         cx_local_esc.field_raw_view_mode(ValueId(1)),
         FieldRawViewMode::General,
         "local escape of erased ZST pointer must stay General"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end positive and fail-closed tests for OddTagOnly aligned pointer PtrToInt lowering"
+)]
+fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{
+        BlockTarget, Carrier, Func, RBlock, RBlockId, RTerm, SwitchCase, ValueDef,
+    };
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, ConstTree, FnBody, ItemId, Signature,
+    };
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, PointerForm,
+    };
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{LowerInput, LowerPassPlans, LoweringPhase, StrWireRepr};
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let i32_ty = TypeId(2);
+    let bool_ty = TypeId(3);
+    let arg_ty = TypeId(4); // size=8, align=4 (like core::fmt::rt::Argument)
+    let ptr_arg_ty = TypeId(5);
+    let args_holder_ty = TypeId(6); // struct { args: *const Arg }
+    let ref_holder_ty = TypeId(7);
+    let u8_ty = TypeId(8);
+    let ptr_u8_ty = TypeId(9); // stride=1, align=1 -> MUST reject
+    let packed2_ty = TypeId(10); // size=2, align=1 -> MUST reject
+    let ptr_packed2_ty = TypeId(11);
+
+    let k_args = interns.intern_str("args");
+    let n_arg = interns.intern_str("Arg");
+    let n_holder = interns.intern_str("Arguments");
+    let n_packed = interns.intern_str("Packed2");
+
+    let mut u32_desc = make_usize_desc(u32_ty.0);
+    u32_desc.js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.intern_type(u32_desc);
+
+    let mut i32_desc = make_usize_desc(i32_ty.0);
+    i32_desc.kind = TypeKind::Integer {
+        signed: true,
+        width: IntWidth::W32,
+    };
+    i32_desc.js.int = Some(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    interns.intern_type(i32_desc);
+
+    interns.intern_type(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: bool_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: true,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: arg_ty,
+        name: Some(n_arg),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 701,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: n_arg,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: arg_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ptr_arg_ty,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: arg_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ptr_arg_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Slot),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: args_holder_ty,
+        name: Some(n_holder),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 702,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: n_holder,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(k_args),
+                    ty: ptr_arg_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: args_holder_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Name(k_args),
+                ty: ptr_arg_ty,
+                offset: 0,
+            }],
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_holder_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: args_holder_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ref_holder_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Thin),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: u8_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: u8_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: true,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ptr_u8_ty,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: u8_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ptr_u8_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Slot),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: packed2_ty,
+        name: Some(n_packed),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 703,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: n_packed,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(2, NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: packed2_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ptr_packed2_ty,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: packed2_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ptr_packed2_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Slot),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+        result,
+        origin: OriginId(0),
+        kind,
+    };
+    let c_u32 = |v: u128| OpKind::Const(ConstTree::Scalar { bits: v, bytes: 4 });
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 9,
+            local_hash: 710,
+        },
+        instantiation: 1,
+    };
+
+    // Positive 1: mirrors `rust_begin_unwind` (`e = d.args as usize; if (e & 1) == 1 { return e >> 1 } else { return 0 }`)
+    // where `d.args` is an inline `OpKind::Field` read of stride 8, align 4.
+    let f_unwind = Func {
+        item,
+        sig: Signature {
+            arguments: vec![args_holder_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(args_holder_ty), // v0: d
+            vdef(ptr_arg_ty),     // v1: d.args (inline Field!)
+            vdef(u32_ty),         // v2: e = v1 as usize
+            vdef(u32_ty),         // v3: const 1
+            vdef(u32_ty),         // v4: e & 1
+            vdef(u32_ty),         // v5: const 1
+            vdef(bool_ty),        // v6: (e & 1) == 1
+            vdef(u32_ty),         // v7: const 0 (even arm)
+            vdef(u32_ty),         // v8: const 1 (odd arm)
+            vdef(u32_ty),         // v9: e >> 1 (odd arm)
+        ]),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(ValueId(1)),
+                        OpKind::Field {
+                            base: ValueId(0),
+                            variant: None,
+                            field: 0,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(2)),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(1),
+                            from: ptr_arg_ty,
+                            to: u32_ty,
+                        },
+                    ),
+                    mk_op(Some(ValueId(3)), c_u32(1)),
+                    mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Binary {
+                            op: BinaryOp::BitAnd,
+                            l: ValueId(2),
+                            r: ValueId(3),
+                            ty: u32_ty,
+                        },
+                    ),
+                    mk_op(Some(ValueId(5)), c_u32(1)),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: ValueId(4),
+                            r: ValueId(5),
+                            ty: u32_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId(6),
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::new(1, BlockTarget::bare(RBlockId(2)))],
+                    default: BlockTarget::bare(RBlockId(1)),
+                },
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![mk_op(Some(ValueId(7)), c_u32(0))],
+                term: RTerm::Return(Some(ValueId(7))),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(Some(ValueId(8)), c_u32(1)),
+                    mk_op(
+                        Some(ValueId(9)),
+                        OpKind::Binary {
+                            op: BinaryOp::Shr,
+                            l: ValueId(2),
+                            r: ValueId(8),
+                            ty: u32_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(9))),
+            },
+        ]),
+    };
+
+    let opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(mires_object::opts::Profile::ReleaseSize),
+        ..crate::opts::Opts::default()
+    };
+    let run_p2i = |f: &Func, bv: ByteViewPlan| {
+        let plan = crate::lower::fuse::plan(f, None, &interns.types, &interns, &opts);
+        let mut defs = IndexVec::from_elem(None, f.values.len());
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            for (oi, op) in blk.all_ops().enumerate() {
+                if let Some(r) = op.result {
+                    defs[r] = Some((bi as u32, oi as u32));
+                }
+            }
+        }
+        let empty_bv = BTreeMap::new();
+        let empty_cp = BTreeMap::new();
+        super::ptr_to_int::analyze_ptr_to_int(
+            f,
+            &plan,
+            &interns.types,
+            &interns,
+            &defs,
+            &empty_bv,
+            &empty_cp,
+            bv,
+        )
+    };
+
+    let a_unwind = run_p2i(&f_unwind, ByteViewPlan::ProxyFreeElideScalar);
+    assert!(
+        matches!(
+            a_unwind.roots.get(&ValueId(2)),
+            Some(super::ptr_to_int::PtrToIntRootPlan::OddTagOnly { signed: false, .. })
+        ),
+        "stride=8 align=4 inline Field odd-tag PtrToInt must classify as OddTagOnly: {:?}",
+        a_unwind.roots
+    );
+
+    // Lower `f_unwind` end-to-end and verify ZERO `__rt.addr` / `__rt.ptr_align_mask` + Node run.
+    let plan_u = crate::lower::fuse::plan(&f_unwind, None, &interns.types, &interns, &opts);
+    let struct_u =
+        crate::lower::structure::structure(&f_unwind, &plan_u, &interns.types).expect("structure");
+    let body = Body::Function(FnBody {
+        item: f_unwind.item,
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+        semantic: BodySemantic::Ordinary,
+        signature: f_unwind.sig.clone(),
+    });
+    let js_name = JsName::new("decode_odd_tag".to_owned());
+    let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+    let input = LowerInput {
+        name: &js_name,
+        body: crate::item::BodyRef::Decoded(&body),
+        table: &interns.types,
+        interns: &interns,
+        opts: &opts,
+        summary: &summary,
+        origins: None,
+        items: host::EMPTY_ITEMS,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables: &unsize::EMPTY_VTABLES,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        phase: LoweringPhase::BuildOnly,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: None,
+        nested_clone: crate::lower::NestedClone::default(),
+        str_repr: StrWireRepr::default(),
+        track_panic_unwind: false,
+    };
+    let lowered = crate::lower::js::function::lower_with_pass_plans(
+        &input,
+        &f_unwind,
+        &plan_u,
+        struct_u.region,
+        LowerPassPlans::default(),
+    )
+    .expect("lower");
+    let js = jsast::stmt_to_string(&lowered.decl);
+    assert!(
+        js.contains("typeof") && !js.contains("__rt.addr") && !js.contains("__rt.ptr_align_mask"),
+        "OddTagOnly lowering must emit typeof guard with zero __rt.addr:\n{js}"
+    );
+    if let Ok(output) = std::process::Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            "{js}\n\
+             if (decode_odd_tag({{ args: 35 }}) !== 17) throw new Error('odd35');\n\
+             if (decode_odd_tag({{ args: 4 }}) !== 0) throw new Error('even4');\n\
+             if (decode_odd_tag({{ args: {{ $b: [{{}}], $o: 0 }} }}) !== 0) throw new Error('live_ptr');\n\
+             if (decode_odd_tag({{ args: null }}) !== 0) throw new Error('null');\n\
+             if (decode_odd_tag({{ args: undefined }}) !== 0) throw new Error('undef');\n"
+        ))
+        .output()
+    {
+        assert!(
+            output.status.success(),
+            "Node verification failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Negative 1: `raw_byte_derefs == true` MUST NOT classify as `OddTagOnly`.
+    let a_raw = run_p2i(&f_unwind, ByteViewPlan::RawByteDerefs);
+    assert!(
+        !matches!(
+            a_raw.roots.get(&ValueId(2)),
+            Some(super::ptr_to_int::PtrToIntRootPlan::OddTagOnly { .. })
+        ),
+        "raw_byte_derefs == true must disable OddTagOnly"
+    );
+
+    // Negative 2: non-parity use in `even_arm` MUST NOT classify as `OddTagOnly`.
+    let mut f_even_use = f_unwind;
+    f_even_use.blocks[RBlockId(1)].plain_ops = vec![mk_op(
+        Some(ValueId(7)),
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: ValueId(2),
+            r: ValueId(3),
+            ty: u32_ty,
+        },
+    )];
+    let a_even = run_p2i(&f_even_use, ByteViewPlan::ProxyFreeElideScalar);
+    assert!(
+        !matches!(
+            a_even.roots.get(&ValueId(2)),
+            Some(super::ptr_to_int::PtrToIntRootPlan::OddTagOnly { .. })
+        ),
+        "use of PtrToInt in even arm must disable OddTagOnly"
+    );
+
+    // Helper for raw-param negative tests (stride == 1 and align == 1).
+    let mk_raw_param_fn = |ptr_ty: TypeId| Func {
+        item,
+        sig: Signature {
+            arguments: vec![ptr_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(ptr_ty),
+            vdef(u32_ty),
+            vdef(u32_ty),
+            vdef(u32_ty),
+            vdef(u32_ty),
+            vdef(u32_ty),
+            vdef(u32_ty),
+        ]),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(ValueId(1)),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(0),
+                            from: ptr_ty,
+                            to: u32_ty,
+                        },
+                    ),
+                    mk_op(Some(ValueId(2)), c_u32(1)),
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::Binary {
+                            op: BinaryOp::BitAnd,
+                            l: ValueId(1),
+                            r: ValueId(2),
+                            ty: u32_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId(3),
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::new(0, BlockTarget::bare(RBlockId(1)))],
+                    default: BlockTarget::bare(RBlockId(2)),
+                },
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![mk_op(Some(ValueId(4)), c_u32(0))],
+                term: RTerm::Return(Some(ValueId(4))),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(Some(ValueId(5)), c_u32(1)),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Binary {
+                            op: BinaryOp::Shr,
+                            l: ValueId(1),
+                            r: ValueId(5),
+                            ty: u32_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(6))),
+            },
+        ]),
+    };
+
+    // Negative 3: `stride == 1` (`*const u8`) MUST NOT classify as `OddTagOnly`.
+    let f_u8 = mk_raw_param_fn(ptr_u8_ty);
+    let a_u8 = run_p2i(&f_u8, ByteViewPlan::ProxyFreeElideScalar);
+    assert!(
+        !matches!(
+            a_u8.roots.get(&ValueId(1)),
+            Some(super::ptr_to_int::PtrToIntRootPlan::OddTagOnly { .. })
+        ),
+        "stride == 1 pointer must NOT classify as OddTagOnly"
+    );
+
+    // Negative 4: `size == 2, align == 1` (`*const Packed2`) MUST NOT classify as `OddTagOnly`.
+    let f_packed = mk_raw_param_fn(ptr_packed2_ty);
+    let a_packed = run_p2i(&f_packed, ByteViewPlan::ProxyFreeElideScalar);
+    assert!(
+        !matches!(
+            a_packed.roots.get(&ValueId(1)),
+            Some(super::ptr_to_int::PtrToIntRootPlan::OddTagOnly { .. })
+        ),
+        "align == 1 pointer (odd dangling/field offset hazard) must NOT classify as OddTagOnly"
     );
 }

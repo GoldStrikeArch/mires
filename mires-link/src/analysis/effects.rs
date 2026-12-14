@@ -27,7 +27,7 @@ use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::graph::Lattice;
 use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
-use crate::descriptor::{Descriptor, ObservationFact};
+use crate::descriptor::{Descriptor, JsOp, MemberRoot, ObservationFact, ReturnKind};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
@@ -36,8 +36,78 @@ use crate::jir::semantic::{
     CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId, StandardOperation,
     TypeId,
 };
-use crate::jir::types::{AllocatorIdentity, TypeKind, TypeTable};
+use crate::jir::types::{AllocatorIdentity, BoundaryKind, IntRepr, TypeKind, TypeTable};
 use crate::lower::semantic_ops;
+
+/// Strictly pure, immutable host operations on a canonical [`BoundaryKind::JsString`] receiver.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum PureJsStringOp {
+    /// `s.length` (`#[js(get = "length")]` on `JsString`).
+    Len,
+    /// `s.charCodeAt(idx)` (`#[js(method = "charCodeAt")]` on `JsString` with numeric integer `idx`).
+    CharCodeAt,
+}
+
+#[inline]
+pub(crate) fn is_js_string_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table
+        .get(ty)
+        .is_some_and(|desc| desc.boundary_kind() == BoundaryKind::JsString)
+}
+
+/// Classifies a `#[js_extern]` call as a strictly pure immutable `JsString` operation, failing
+/// closed on non-`JsString` receivers (such as `JsObject`/`JsArray`/`JsValue`), non-`Number`
+/// indices, non-argument roots, variadic/nullable/fallible/throwing descriptors, or `str`-crossing
+/// return conversions.
+pub(crate) fn classify_pure_js_string_op(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    semantic: &CallSemantic,
+    args: &[ValueId],
+    result: Option<ValueId>,
+) -> Option<PureJsStringOp> {
+    let CallSemantic::Host(HostPayload::Extern(bytes_id)) = semantic else {
+        return None;
+    };
+    if let Some(res_ty) = result.and_then(|r| func.ty(r)) {
+        if crate::lower::bstr::reaches_str(table, res_ty) {
+            return None;
+        }
+    }
+    let text = std::str::from_utf8(interns.bytes(*bytes_id)?).ok()?;
+    let desc = Descriptor::decode(text).ok()?;
+    if desc
+        .slots
+        .values()
+        .any(|facts| facts.has_observation(ObservationFact::Throws))
+    {
+        return None;
+    }
+    match &desc.op {
+        JsOp::Get {
+            root: MemberRoot::Argument,
+            return_kind: ReturnKind::Plain,
+        } if desc.name == "length" && args.len() == 1 => {
+            let recv_ty = func.ty(args[0])?;
+            is_js_string_ty(table, recv_ty).then_some(PureJsStringOp::Len)
+        }
+        JsOp::Method {
+            root: MemberRoot::Argument,
+            return_kind: ReturnKind::Plain,
+            variadic: false,
+        } if desc.name == "charCodeAt" && args.len() == 2 => {
+            let recv_ty = func.ty(args[0])?;
+            let idx_ty = func.ty(args[1])?;
+            let idx_is_num_int = table
+                .int_facts(idx_ty)
+                .is_some_and(|int| int.repr() == IntRepr::Number);
+            (is_js_string_ty(table, recv_ty) && idx_is_num_int)
+                .then_some(PureJsStringOp::CharCodeAt)
+        }
+        _ => None,
+    }
+}
 
 /// Whether the caller's world can observe a call to the function.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -620,6 +690,8 @@ enum CallKind<'a> {
     /// A registry-covered standard operation: its canonical effect mask stands in for the body.
     Registry(StandardOperation, EffectMask),
     GlobalAllocator,
+    /// A strictly pure, immutable host operation on `JsString` (`length` / `charCodeAt`).
+    PureJsString,
     /// A host call, with the decoded `#[js_extern]` descriptor where one exists. `None` is raw
     /// JavaScript, a marker, or an undecodable declaration: fully unknown.
     Host(Option<Descriptor>),
@@ -671,6 +743,13 @@ impl<'a> EffectScanCx<'a> {
             return CallKind::GlobalAllocator;
         }
         if let CallSemantic::Host(host) = semantic {
+            if let (Some(interns), Some(types)) = (self.interns, self.types) {
+                if classify_pure_js_string_op(self.func, types, interns, semantic, args, result)
+                    .is_some()
+                {
+                    return CallKind::PureJsString;
+                }
+            }
             let descriptor = match host {
                 HostPayload::Extern(bytes) => self
                     .interns
@@ -1086,7 +1165,7 @@ impl Facts {
 
     fn call(&mut self, scan: &EffectScanCx<'_>, kind: &CallKind<'_>, args: &[ValueId]) {
         match kind {
-            CallKind::Nop => {}
+            CallKind::Nop | CallKind::PureJsString => {}
             CallKind::Registry(operation, mask) => {
                 self.purity(if mask.writes_heap() {
                     Purity::Effect

@@ -26,14 +26,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash, Hasher};
 
-use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
+use crate::analysis::effects::{
+    classify_pure_js_string_op, is_js_string_ty, PureJsStringOp, Purity as EffectsPurity,
+    Summaries as EffectsSummaries,
+};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
     BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef,
     ValueId,
 };
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, HostPayload, StandardOperation, TypeId,
+    UnaryOp,
 };
 use crate::jir::types::{AdtKind, TypeDescriptor, TypeKind};
 use crate::jir::TypeTable;
@@ -141,6 +145,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let mut place_loads = 0u8;
     let mut discr_ops = 0u8;
     let mut std_reads = 0u8;
+    let mut js_str_ops = 0u8;
     let mut has_slice_view = false;
     let mut has_ptr_metadata = false;
     let mut has_eq_ne = false;
@@ -239,6 +244,19 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                 {
                     std_reads += 1;
                     if std_reads >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Extern(_)),
+                    args,
+                    ..
+                } if op.result.is_some()
+                    && matches!(args.len(), 1 | 2)
+                    && is_js_string_ty(table, func.values[args[0]].ty) =>
+                {
+                    js_str_ops += 1;
+                    if js_str_ops >= 2 {
                         return true;
                     }
                 }
@@ -795,6 +813,15 @@ enum ExprKey {
         v: OperandKey,
         from: TypeId,
         to: TypeId,
+    },
+    JsStringLen {
+        s: OperandKey,
+        res_ty: TypeId,
+    },
+    JsStringCharCodeAt {
+        s: OperandKey,
+        idx: OperandKey,
+        res_ty: TypeId,
     },
 }
 
@@ -1590,6 +1617,13 @@ impl GvnState<'_> {
                     .interns
                     .and_then(|i| i.str(*name))
                     .is_some_and(is_pure_total_intrinsic) => {}
+            OpKind::Call {
+                semantic: semantic @ CallSemantic::Host(_),
+                args,
+                ..
+            } if self.interns.is_some_and(|i| {
+                classify_pure_js_string_op(func, self.table, i, semantic, args, op.result).is_some()
+            }) => {}
             OpKind::BorrowView { root, path, .. } => {
                 // `Proj::Deref` after step 0 (or at step 0 of a `Cell`) loads an intermediate
                 // pointer from memory; flush conservatively in that case.
@@ -1905,6 +1939,13 @@ impl GvnState<'_> {
                 has_cached_loads
                     || !may_mutate_memory(op, func, self.table, self.interns, self.effects)
             }
+            OpKind::Call {
+                semantic: semantic @ CallSemantic::Host(_),
+                args,
+                ..
+            } => self.interns.is_some_and(|i| {
+                classify_pure_js_string_op(func, self.table, i, semantic, args, Some(res)).is_some()
+            }),
             _ => false,
         };
         if !is_cse_op || self.is_excluded(res) || !is_cse_result_ty(self.table, res_def) {
@@ -1976,6 +2017,28 @@ impl GvnState<'_> {
                         ty: res_def.ty,
                     };
                     self.record_or_subst_load(func, bb, idx, key, res);
+                }
+            }
+            OpKind::Call {
+                semantic: semantic @ CallSemantic::Host(_),
+                args,
+                ..
+            } => {
+                if let Some(pure_op) = self.interns.and_then(|i| {
+                    classify_pure_js_string_op(func, self.table, i, semantic, args, Some(res))
+                }) {
+                    let key = match pure_op {
+                        PureJsStringOp::Len => ExprKey::JsStringLen {
+                            s: self.operand_key(func, args[0]),
+                            res_ty: res_def.ty,
+                        },
+                        PureJsStringOp::CharCodeAt => ExprKey::JsStringCharCodeAt {
+                            s: self.operand_key(func, args[0]),
+                            idx: self.operand_key(func, args[1]),
+                            res_ty: res_def.ty,
+                        },
+                    };
+                    self.record_or_subst_expr(key, res);
                 }
             }
             _ => {}
@@ -2627,7 +2690,10 @@ pub(super) fn may_mutate_memory(
             args,
             ..
         } => match semantic {
-            CallSemantic::Host(_) | CallSemantic::GlobalAllocator => true,
+            CallSemantic::Host(_) => !interns.is_some_and(|i| {
+                classify_pure_js_string_op(func, table, i, semantic, args, op.result).is_some()
+            }),
+            CallSemantic::GlobalAllocator => true,
             CallSemantic::Standard(std_op) => {
                 if matches!(
                     std_op,
@@ -5451,5 +5517,552 @@ mod tests {
         assert!(run(&mut func2, &table, None));
         func2.verify(&table).expect("post verify");
         assert_eq!(func2.blocks[e2].term, RTerm::Return(Some(c4_2)));
+    }
+
+    const JS_STRING_TY: TypeId = TypeId(30);
+    const U16_TY: TypeId = TypeId(31);
+    const U64_TY: TypeId = TypeId(32);
+    const JS_OBJECT_TY: TypeId = TypeId(33);
+    const JS_VALUE_TY: TypeId = TypeId(34);
+
+    struct PureJsStringFixture {
+        interns: Interns,
+        len_bytes: crate::jir::interns::BytesId,
+        cc_bytes: crate::jir::interns::BytesId,
+        len_link: crate::jir::interns::StrId,
+        cc_link: crate::jir::interns::StrId,
+    }
+
+    impl PureJsStringFixture {
+        fn new() -> Self {
+            use crate::descriptor::{Descriptor, JsOp, MemberRoot, ReturnKind};
+            use crate::jir::types::{AdtMeta, BoundaryKind, IntWidth};
+
+            let mut interns = Interns::new();
+            interns.types = make_table();
+            let align4 = std::num::NonZeroU64::new(4).unwrap();
+            let align2 = std::num::NonZeroU64::new(2).unwrap();
+            let align8 = std::num::NonZeroU64::new(8).unwrap();
+
+            let mut u16_js = base_js(U16_TY);
+            u16_js.int = Some(IntFacts {
+                signed: false,
+                width: IntWidth::W16,
+            });
+            interns.types.insert(TypeDescriptor {
+                id: U16_TY,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W16,
+                },
+                layout: LayoutFacts::sized(2, align2),
+                js: u16_js,
+            });
+            let mut u64_js = base_js(U64_TY);
+            u64_js.int = Some(IntFacts {
+                signed: false,
+                width: IntWidth::W64,
+            });
+            interns.types.insert(TypeDescriptor {
+                id: U64_TY,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W64,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: u64_js,
+            });
+            for (ty_id, bk, hash) in [
+                (JS_STRING_TY, BoundaryKind::JsString, 300u64),
+                (JS_OBJECT_TY, BoundaryKind::JsObject, 301u64),
+                (JS_VALUE_TY, BoundaryKind::HostAny, 302u64),
+            ] {
+                let name = interns.intern_str("Host");
+                interns.types.insert(TypeDescriptor {
+                    id: ty_id,
+                    name: None,
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 1,
+                            local_hash: hash,
+                        },
+                        args: Vec::new(),
+                        kind: AdtKind::Struct {
+                            name,
+                            fields: Vec::new(),
+                        },
+                        meta: AdtMeta {
+                            boundary_kind: bk,
+                            ..AdtMeta::default()
+                        },
+                    },
+                    layout: LayoutFacts::sized(4, align4),
+                    js: base_js(ty_id),
+                });
+            }
+
+            let len_desc = Descriptor {
+                op: JsOp::Get {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                },
+                name: "length".to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let cc_desc = Descriptor {
+                op: JsOp::Method {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                name: "charCodeAt".to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let len_body = len_desc
+                .strip_prefix(crate::descriptor::PREFIX)
+                .expect("descriptor prefix");
+            let cc_body = cc_desc
+                .strip_prefix(crate::descriptor::PREFIX)
+                .expect("descriptor prefix");
+            let len_bytes = interns.intern_bytes(len_body.as_bytes());
+            let cc_bytes = interns.intern_bytes(cc_body.as_bytes());
+            let len_link = interns.intern_str("string_len");
+            let cc_link = interns.intern_str("string_char_code_at");
+
+            Self {
+                interns,
+                len_bytes,
+                cc_bytes,
+                len_link,
+                cc_link,
+            }
+        }
+
+        fn extern_call(
+            bytes_id: crate::jir::interns::BytesId,
+            link_name: crate::jir::interns::StrId,
+            args: Vec<ValueId>,
+        ) -> OpKind {
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 310,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name,
+                },
+                args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes_id)),
+            }
+        }
+    }
+
+    #[test]
+    fn pure_js_string_gvn_folds_redundant_bounds_and_sweeps_dead_char_code_at() {
+        let fx = PureJsStringFixture::new();
+        let interns = &fx.interns;
+
+        // Positive case: `z = s.len(); if i < z { *slot = i; if i < s.len() { s.charCodeAt(i) + s.charCodeAt(i); dead s.charCodeAt(0); } }`
+        let mut b = builder(vec![JS_STRING_TY, U32, MUT_REF_U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let then_bb = b.block();
+        let else_bb = b.block();
+        let hit_bb = b.block();
+        let dead_bb = b.block();
+
+        let s = b.param(JS_STRING_TY, O);
+        let i = b.param(U32, O);
+        let slot = b.param(MUT_REF_U32, O);
+
+        let z = b.op(
+            entry,
+            PureJsStringFixture::extern_call(fx.len_bytes, fx.len_link, vec![s]),
+            U32,
+            O,
+        );
+        let c1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: z,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: c1,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, then_bb)],
+                default: BlockTarget::bare(else_bb),
+            },
+        );
+
+        b.effect(then_bb, OpKind::StoreThrough { ptr: slot, v: i }, O);
+        let len2 = b.op(
+            then_bb,
+            PureJsStringFixture::extern_call(fx.len_bytes, fx.len_link, vec![s]),
+            U32,
+            O,
+        );
+        let c2 = b.op(
+            then_bb,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: len2,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            then_bb,
+            RTerm::Switch {
+                scrut: c2,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, hit_bb)],
+                default: BlockTarget::bare(dead_bb),
+            },
+        );
+
+        let cu1 = b.op(
+            hit_bb,
+            PureJsStringFixture::extern_call(fx.cc_bytes, fx.cc_link, vec![s, i]),
+            U16_TY,
+            O,
+        );
+        let cu2 = b.op(
+            hit_bb,
+            PureJsStringFixture::extern_call(fx.cc_bytes, fx.cc_link, vec![s, i]),
+            U16_TY,
+            O,
+        );
+        let zero = b.op(
+            hit_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        let _dead_cu = b.op(
+            hit_bb,
+            PureJsStringFixture::extern_call(fx.cc_bytes, fx.cc_link, vec![s, zero]),
+            U16_TY,
+            O,
+        );
+        let sum_u16 = b.op(
+            hit_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cu1,
+                r: cu2,
+                ty: U16_TY,
+            },
+            U16_TY,
+            O,
+        );
+        let sum_u32 = b.op(
+            hit_bb,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: sum_u16,
+                from: U16_TY,
+                to: U32,
+            },
+            U32,
+            O,
+        );
+        let one = b.op(
+            hit_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let next_i = b.op(
+            hit_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let ret_val = b.op(
+            hit_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: sum_u32,
+                r: next_i,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(hit_bb, RTerm::Return(Some(ret_val)));
+
+        let dead_const = b.op(
+            dead_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(dead_bb, RTerm::Return(Some(dead_const)));
+
+        let zero_else = b.op(
+            else_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(else_bb, RTerm::Return(Some(zero_else)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-GVN verifies");
+
+        // Verify range SMI analysis proves `i + 1` under `i < s.len()` fits in `[0, i32::MAX]`.
+        let smi_vals = range::nonneg_i31_u32_values(&func, &interns.types, interns);
+        assert!(
+            smi_vals.contains(&next_i),
+            "i + 1 under i < JsString::len() must be proven non-negative i31"
+        );
+
+        let mut witnesses = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            &interns.types,
+            Some(interns),
+            None,
+            &mut witnesses,
+        ));
+        func.verify(&interns.types).expect("post-GVN verifies");
+        witness::check_all_with_interns(&witnesses, &func, &interns.types, Some(interns), None)
+            .expect("GVN BranchFold witness verifies");
+
+        // Inner redundant `i < s.len()` switch must fold directly into `Goto(hit_bb)`.
+        assert_eq!(
+            func.blocks[then_bb].term,
+            RTerm::Goto(BlockTarget::bare(hit_bb))
+        );
+        assert!(
+            func.blocks[hit_bb].plain_ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l,
+                    r,
+                    ..
+                } if l == cu1 && r == cu1
+            )),
+            "duplicate JsString::charCodeAt must be GVN-substituted"
+        );
+
+        // DCE sweeps dead `len2`, dead `cu2`, dead `charCodeAt(0)`, and dead `dead_bb`.
+        let mut fresh_cache = crate::opt::copy_elide::FreshOwnedTypeCache::default();
+        let mut dce_ws = dce::DceWorkspace::default();
+        let mut dce_witnesses = Vec::new();
+        dce::run_scoped_with_workspace_and_interns(
+            &mut func,
+            &interns.types,
+            Some(interns),
+            &dce::Options::default(),
+            dce::DceScope::default(),
+            &mut fresh_cache,
+            &mut dce_witnesses,
+            &mut dce_ws,
+        );
+        func.verify(&interns.types).expect("post-DCE verifies");
+        let host_calls = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        semantic: CallSemantic::Host(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            host_calls, 2,
+            "only one JsString::len and one live JsString::charCodeAt should remain after GVN+DCE"
+        );
+
+        // Effects analysis classifies a pure JsString::len + charCodeAt body as Const, !may_unwind.
+        let mut pure_b = builder(vec![JS_STRING_TY, U32], U16_TY);
+        let pe = FuncBuilder::ENTRY;
+        let ps = pure_b.param(JS_STRING_TY, O);
+        let pi = pure_b.param(U32, O);
+        let _pl = pure_b.op(
+            pe,
+            PureJsStringFixture::extern_call(fx.len_bytes, fx.len_link, vec![ps]),
+            U32,
+            O,
+        );
+        let pc = pure_b.op(
+            pe,
+            PureJsStringFixture::extern_call(fx.cc_bytes, fx.cc_link, vec![ps, pi]),
+            U16_TY,
+            O,
+        );
+        pure_b.terminate(pe, RTerm::Return(Some(pc)));
+        let pure_func = pure_b.finish();
+        let mut funcs_map: BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>> =
+            BTreeMap::new();
+        let pure_name = JsName::new("pure_js_str".to_owned());
+        funcs_map.insert(pure_name.clone(), Ok(pure_func));
+        let mut interns_map = BTreeMap::new();
+        interns_map.insert(pure_name.clone(), interns);
+        let cg = callgraph::build(&funcs_map, &interns_map);
+        let summaries = effects::compute(&funcs_map, &interns_map, &cg);
+        let sum = summaries.usable(&pure_name).expect("pure summary");
+        assert_eq!(sum.purity, effects::Purity::Const);
+        assert!(!sum.may_unwind);
+    }
+
+    #[test]
+    fn non_js_string_and_bigint_index_extern_ops_fail_closed_in_gvn_dce_and_effects() {
+        let fx = PureJsStringFixture::new();
+        let interns = &fx.interns;
+        let mut fresh_cache = crate::opt::copy_elide::FreshOwnedTypeCache::default();
+
+        // Negative tests: JsObject/JsValue `get("length")` must fail closed in effects, GVN, and DCE.
+        for bad_ty in [JS_OBJECT_TY, JS_VALUE_TY] {
+            let mut nb = builder(vec![bad_ty], U32);
+            let ne = FuncBuilder::ENTRY;
+            let obj = nb.param(bad_ty, O);
+            let l1 = nb.op(
+                ne,
+                PureJsStringFixture::extern_call(fx.len_bytes, fx.len_link, vec![obj]),
+                U32,
+                O,
+            );
+            let l2 = nb.op(
+                ne,
+                PureJsStringFixture::extern_call(fx.len_bytes, fx.len_link, vec![obj]),
+                U32,
+                O,
+            );
+            let _dead = nb.op(
+                ne,
+                PureJsStringFixture::extern_call(fx.len_bytes, fx.len_link, vec![obj]),
+                U32,
+                O,
+            );
+            let sum = nb.op(
+                ne,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: l1,
+                    r: l2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            nb.terminate(ne, RTerm::Return(Some(sum)));
+            let mut bad_func = nb.finish();
+
+            let mut f_map = BTreeMap::new();
+            let b_name = JsName::new("bad_host".to_owned());
+            f_map.insert(b_name.clone(), Ok(bad_func.clone()));
+            let mut i_map = BTreeMap::new();
+            i_map.insert(b_name.clone(), interns);
+            let bad_cg = callgraph::build(&f_map, &i_map);
+            let bad_sums = effects::compute(&f_map, &i_map, &bad_cg);
+            assert_eq!(
+                bad_sums.get(&b_name).unwrap().as_summary().purity,
+                effects::Purity::Effect,
+                "get(\"length\") on {bad_ty:?} must stay Effect"
+            );
+
+            let mut bad_w = Vec::new();
+            assert!(!run_with_interns_and_effects(
+                &mut bad_func,
+                &interns.types,
+                Some(interns),
+                None,
+                &mut bad_w,
+            ));
+            let mut bad_ws = dce::DceWorkspace::default();
+            dce::run_scoped_with_workspace_and_interns(
+                &mut bad_func,
+                &interns.types,
+                Some(interns),
+                &dce::Options::default(),
+                dce::DceScope::default(),
+                &mut fresh_cache,
+                &mut bad_w,
+                &mut bad_ws,
+            );
+            let remaining = bad_func.blocks[ne]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                .count();
+            assert_eq!(
+                remaining, 3,
+                "DCE must NOT delete get(\"length\") on non-JsString receiver {bad_ty:?}"
+            );
+        }
+
+        // Negative: `charCodeAt` with BigInt (`u64`) or `JsValue` index must NOT be pure.
+        for bad_idx_ty in [U64_TY, JS_VALUE_TY] {
+            let mut nb = builder(vec![JS_STRING_TY, bad_idx_ty], U16_TY);
+            let ne = FuncBuilder::ENTRY;
+            let str_v = nb.param(JS_STRING_TY, O);
+            let idx_v = nb.param(bad_idx_ty, O);
+            let c1 = nb.op(
+                ne,
+                PureJsStringFixture::extern_call(fx.cc_bytes, fx.cc_link, vec![str_v, idx_v]),
+                U16_TY,
+                O,
+            );
+            let c2 = nb.op(
+                ne,
+                PureJsStringFixture::extern_call(fx.cc_bytes, fx.cc_link, vec![str_v, idx_v]),
+                U16_TY,
+                O,
+            );
+            let sum = nb.op(
+                ne,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: c1,
+                    r: c2,
+                    ty: U16_TY,
+                },
+                U16_TY,
+                O,
+            );
+            nb.terminate(ne, RTerm::Return(Some(sum)));
+            let mut bad_func = nb.finish();
+            let mut bad_w = Vec::new();
+            assert!(
+                !run_with_interns_and_effects(
+                    &mut bad_func,
+                    &interns.types,
+                    Some(interns),
+                    None,
+                    &mut bad_w,
+                ),
+                "charCodeAt with non-Number index {bad_idx_ty:?} must NOT GVN"
+            );
+        }
     }
 }

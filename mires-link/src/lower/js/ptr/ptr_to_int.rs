@@ -326,12 +326,22 @@ pub(in super::super) fn ptr_addr_stride(table: &TypeTable, pointee: TypeId) -> u
         .max(1)
 }
 
-/// Source pointer and byte stride of a 32-bit `PtrToInt` SSA op (`PointerExposeProvenance` or
-/// thin raw-pointer / non-boxing-ref `Transmute` to a 32-bit `Number` integer).
+fn ptr_addr_align(table: &TypeTable, pointee: TypeId) -> u64 {
+    let elem = match value::kind(table, table.peeled(pointee)) {
+        Some(TypeKind::Slice(el)) => *el,
+        _ => pointee,
+    };
+    value::align_of(table, elem).unwrap_or(1).max(1)
+}
+
+/// Source pointer, byte stride, and alignment of a 32-bit `PtrToInt` SSA op
+/// (`PointerExposeProvenance` or thin raw-pointer / non-boxing-ref `Transmute` to a 32-bit
+/// `Number` integer).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in super::super) struct PtrToIntSource {
     pub ptr: ValueId,
     pub stride: u64,
+    pub align: u64,
 }
 
 /// How an SSA `PtrToInt` root op is lowered instead of eager `__rt.addr(ptr, stride)`.
@@ -342,6 +352,15 @@ pub(in super::super) enum PtrToIntRootPlan {
     AlignMask {
         source: PtrToIntSource,
         mask: u32,
+        /// For inline `Intrinsic` transmutes with a downstream effect before the use site.
+        eager_temp: bool,
+    },
+    /// Emit `typeof p === "number" ? (p >>> 0 | p | 0) : 0` in place at the `PtrToInt` site when
+    /// `stride >= 2`, `stride % 2 == 0`, `align >= 2`, `align % 2 == 0`, `!raw_byte_derefs`, and
+    /// every non-parity use is strictly dominated by the private odd-parity (`(v & 1) === 1`) arm.
+    OddTagOnly {
+        source: PtrToIntSource,
+        signed: bool,
         /// For inline `Intrinsic` transmutes with a downstream effect before the use site.
         eager_temp: bool,
     },
@@ -396,7 +415,7 @@ impl PtrToIntAnalysis {
     }
 }
 
-fn is_32_num_int(table: &TypeTable, ty: TypeId) -> Option<bool> {
+pub(super) fn is_32_num_int(table: &TypeTable, ty: TypeId) -> Option<bool> {
     if table.int_repr(ty) != IntRepr::Number {
         return None;
     }
@@ -431,12 +450,22 @@ fn ptr_to_int_source(
             if byte_views.contains_key(v) {
                 return None;
             }
-            let stride = match value::pointee_of(table, *from) {
-                Some(pointee) => ptr_addr_stride(table, pointee),
-                None if matches!(value::kind(table, *from), Some(TypeKind::FnPtr { .. })) => 1,
+            let (stride, align) = match value::pointee_of(table, *from) {
+                Some(pointee) => (
+                    ptr_addr_stride(table, pointee),
+                    ptr_addr_align(table, pointee),
+                ),
+                None if matches!(value::kind(table, *from), Some(TypeKind::FnPtr { .. })) => (1, 1),
                 None => return None,
             };
-            Some((result, PtrToIntSource { ptr: *v, stride }))
+            Some((
+                result,
+                PtrToIntSource {
+                    ptr: *v,
+                    stride,
+                    align,
+                },
+            ))
         }
         OpKind::Cast {
             kind: CastKind::Transmute,
@@ -476,7 +505,11 @@ fn thin_transmute_ptr_source(
         value::kind(table, peeled_from),
         Some(TypeKind::FnPtr { .. })
     ) {
-        return Some(PtrToIntSource { ptr: v, stride: 1 });
+        return Some(PtrToIntSource {
+            ptr: v,
+            stride: 1,
+            align: 1,
+        });
     }
     let pointee = value::pointee_of(table, from)?;
     let peeled_pointee = table.peeled(pointee);
@@ -497,10 +530,11 @@ fn thin_transmute_ptr_source(
     Some(PtrToIntSource {
         ptr: v,
         stride: ptr_addr_stride(table, pointee),
+        align: ptr_addr_align(table, pointee),
     })
 }
 
-fn is_non_mutating_between(op: &Op, interns: &Interns) -> bool {
+pub(super) fn is_non_mutating_between(op: &Op, interns: &Interns) -> bool {
     match &op.kind {
         OpKind::Drop {
             glue: DropGlue::None,
@@ -546,7 +580,7 @@ fn is_non_mutating_between(op: &Op, interns: &Interns) -> bool {
     }
 }
 
-fn has_intervening_effect(
+pub(super) fn has_intervening_effect(
     func: &Func,
     interns: &Interns,
     block: RBlockId,
@@ -564,7 +598,7 @@ fn has_intervening_effect(
     false
 }
 
-fn const_scalar_u32(
+pub(super) fn const_scalar_u32(
     func: &Func,
     table: &TypeTable,
     defs: &IndexVec<ValueId, Option<(u32, u32)>>,
@@ -677,6 +711,23 @@ impl PtrToIntCx<'_> {
 
     fn const_u32(&self, v: ValueId) -> Option<u32> {
         const_scalar_u32(self.func, self.table, self.defs, v)
+    }
+
+    fn const_bool(&self, mut v: ValueId) -> Option<bool> {
+        for _ in 0..8 {
+            let (bi, oi) = self.defs.get(v).copied().flatten()?;
+            let op = self.func.blocks[RBlockId(bi)].op(oi as usize)?;
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, .. })
+                    if value::is_bool(self.table, self.func.values[v].ty) =>
+                {
+                    return Some(*bits != 0);
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// If `op` at `(ub, ui)` is a pure same-block 32-bit `Copy`/`Move`/`IntToInt` alias of `cur`
@@ -1425,6 +1476,309 @@ impl PtrToIntCx<'_> {
         }
         true
     }
+
+    /// Pass 4a: Odd-tagged even-aligned pointer `PtrToInt` lowering.
+    ///
+    /// When `!byte_views_plan.raw_byte_derefs()`, `source.stride >= 2 && source.stride % 2 == 0`,
+    /// and `source.align >= 2 && source.align % 2 == 0`, every live non-integer pointer object
+    /// (`{ $b, $o }`, `null`, `undefined`, or aligned `_dangling`) has an EVEN address, so ONLY a
+    /// bare JS number (`typeof p === "number"`) can satisfy `(addr(p, stride) & 1) === 1`.
+    ///
+    /// When every use of `root_v` (and its same-block 32-bit aliases) is either a parity mask
+    /// (`v & 1` or unsigned `v % 2`) feeding `root_blk`'s `Switch` terminator OR strictly
+    /// dominated by the unique private `odd_arm` where `(v & 1) === 1` holds, we emit
+    /// `typeof p === "number" ? (p >>> 0) : 0` (or `| 0` when signed) IN PLACE at `root_v`,
+    /// eliminating `__rt.addr` and `__rt.ptr_align_mask` completely.
+    fn classify_odd_tag_only(
+        &self,
+        root_v: ValueId,
+        root_blk: RBlockId,
+        root_idx: usize,
+        source: PtrToIntSource,
+        doms: &Dominators,
+        preds: &IndexVec<RBlockId, Vec<RBlockId>>,
+    ) -> Option<bool> {
+        if source.stride < 2
+            || (source.stride & 1) != 0
+            || source.align < 2
+            || (source.align & 1) != 0
+        {
+            return None;
+        }
+        let root_signed = is_32_num_int(self.table, self.func.values[root_v].ty)?;
+
+        let RTerm::Switch { scrut, .. } = &self.func.blocks[root_blk].term else {
+            return None;
+        };
+
+        let is_parity_op = |op: &Op, cur: ValueId| -> Option<ValueId> {
+            let res = op.result?;
+            let res_ty = self.func.values[res].ty;
+            if self.table.int_repr(res_ty) != IntRepr::Number {
+                return None;
+            }
+            let (res_signed, res_bits) = self.table.int_info(res_ty)?;
+            if res_bits > 32 {
+                return None;
+            }
+            match &op.kind {
+                OpKind::Binary {
+                    op: BinaryOp::BitAnd,
+                    l,
+                    r,
+                    ..
+                } if (*l == cur) ^ (*r == cur) => {
+                    let other = if *l == cur { *r } else { *l };
+                    (self.const_u32(other) == Some(1)).then_some(res)
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Rem,
+                    l,
+                    r,
+                    ..
+                } if !res_signed && *l == cur && *r != cur => {
+                    (self.const_u32(*r) == Some(2)).then_some(res)
+                }
+                _ => None,
+            }
+        };
+
+        let mut visited: BTreeSet<ValueId> = BTreeSet::from([root_v]);
+        let mut queue: VecDeque<ValueId> = VecDeque::from([root_v]);
+        let mut parity_vals: BTreeSet<ValueId> = BTreeSet::new();
+        let mut other_op_uses: Vec<(RBlockId, usize)> = Vec::new();
+        let mut other_term_uses: Vec<(RBlockId, ValueId)> = Vec::new();
+
+        while let Some(cur) = queue.pop_front() {
+            for &(ub, ui) in &self.op_uses[cur] {
+                let op = self.func.blocks[ub].op(ui)?;
+                if matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if ub == root_blk {
+                    if ui <= root_idx {
+                        return None;
+                    }
+                    let same_block_32_alias = match &op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                            op.result.filter(|&r| {
+                                is_32_num_int(self.table, self.func.values[r].ty).is_some()
+                            })
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::IntToInt,
+                            v: src,
+                            to,
+                            ..
+                        } if *src == cur && is_32_num_int(self.table, *to).is_some() => {
+                            op.result.filter(|&r| {
+                                is_32_num_int(self.table, self.func.values[r].ty).is_some()
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(res) = same_block_32_alias {
+                        if visited.insert(res) {
+                            queue.push_back(res);
+                        }
+                        continue;
+                    }
+                    if let Some(p_res) = is_parity_op(op, cur) {
+                        parity_vals.insert(p_res);
+                        continue;
+                    }
+                    // Narrowing unsigned cast `(v as u8/u16)` whose only uses are parity ops in `root_blk`.
+                    if let OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: src,
+                        to,
+                        ..
+                    } = &op.kind
+                    {
+                        if *src == cur
+                            && self.table.int_repr(*to) == IntRepr::Number
+                            && matches!(self.table.int_info(*to), Some((false, 8 | 16)))
+                        {
+                            let res = op.result?;
+                            if self.term_uses[res].is_empty() && !self.op_uses[res].is_empty() {
+                                let mut sub_parity = Vec::new();
+                                let all_parity = self.op_uses[res].iter().all(|&(mb, mi)| {
+                                    mb == root_blk
+                                        && mi > ui
+                                        && self.func.blocks[mb]
+                                            .op(mi)
+                                            .and_then(|mop| is_parity_op(mop, res))
+                                            .is_some_and(|pr| {
+                                                sub_parity.push(pr);
+                                                true
+                                            })
+                                });
+                                if all_parity {
+                                    parity_vals.extend(sub_parity);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // Any non-parity op use in `root_blk` executes before the branch.
+                    return None;
+                }
+                other_op_uses.push((ub, ui));
+            }
+            for &tb in &self.term_uses[cur] {
+                if tb == root_blk && *scrut == cur {
+                    return None;
+                }
+                other_term_uses.push((tb, cur));
+            }
+        }
+
+        if parity_vals.is_empty() || (other_op_uses.is_empty() && other_term_uses.is_empty()) {
+            return None;
+        }
+
+        let odd_arm = self.resolve_private_odd_arm(root_blk, parity_vals, doms, preds)?;
+        let ops_ok = other_op_uses
+            .iter()
+            .all(|&(ub, _)| doms.dominates(odd_arm, ub));
+        if !ops_ok {
+            return None;
+        }
+        let terms_ok = other_term_uses.iter().all(|&(tb, val)| {
+            if tb == root_blk {
+                self.func.blocks[root_blk]
+                    .term
+                    .edges()
+                    .into_iter()
+                    .all(|(t, args)| !args.contains(&val) || t == odd_arm)
+            } else {
+                doms.dominates(odd_arm, tb)
+            }
+        });
+        terms_ok.then_some(root_signed)
+    }
+
+    /// Propagates `{0, 1}` parity polarity from `parity_vals` inside `root_blk` to its `Switch`
+    /// scrutinee and returns the unique private `odd_arm` entered exclusively when `(root_v & 1) == 1`.
+    fn resolve_private_odd_arm(
+        &self,
+        root_blk: RBlockId,
+        parity_vals: BTreeSet<ValueId>,
+        doms: &Dominators,
+        preds: &IndexVec<RBlockId, Vec<RBlockId>>,
+    ) -> Option<RBlockId> {
+        let RTerm::Switch {
+            scrut,
+            cases,
+            default,
+            ..
+        } = &self.func.blocks[root_blk].term
+        else {
+            return None;
+        };
+
+        let mut signal: BTreeMap<ValueId, bool> = BTreeMap::new();
+        let mut sig_q: VecDeque<(ValueId, bool)> = VecDeque::new();
+        for pv in parity_vals {
+            if signal.insert(pv, true).is_none() {
+                sig_q.push_back((pv, true));
+            }
+        }
+        while let Some((sv, odd_is_one)) = sig_q.pop_front() {
+            if sv == *scrut {
+                break;
+            }
+            for &(ub, ui) in &self.op_uses[sv] {
+                if ub != root_blk {
+                    continue;
+                }
+                let Some(op) = self.func.blocks[ub].op(ui) else {
+                    continue;
+                };
+                let Some(res) = op.result else {
+                    continue;
+                };
+                let next_odd = match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) if *s == sv => Some(odd_is_one),
+                    OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: s,
+                        to,
+                        ..
+                    } if *s == sv
+                        && self.table.int_repr(*to) == IntRepr::Number
+                        && self.table.int_info(*to).is_some_and(|(_, b)| b <= 32) =>
+                    {
+                        Some(odd_is_one)
+                    }
+                    OpKind::Unary {
+                        op: UnaryOp::Not,
+                        v: s,
+                        ty,
+                    } if *s == sv && value::is_bool(self.table, *ty) => Some(!odd_is_one),
+                    OpKind::Binary {
+                        op: bin @ (BinaryOp::Eq | BinaryOp::Ne),
+                        l,
+                        r,
+                        ty,
+                    } if (*l == sv) ^ (*r == sv) => {
+                        let other = if *l == sv { *r } else { *l };
+                        let cmp_bit = if value::is_bool(self.table, *ty) {
+                            self.const_bool(other).map(u32::from)
+                        } else {
+                            self.const_u32(other).filter(|&c| c <= 1)
+                        };
+                        cmp_bit.map(|c| {
+                            let eq_one = c == 1;
+                            let matches_one = if *bin == BinaryOp::Eq {
+                                eq_one
+                            } else {
+                                !eq_one
+                            };
+                            if matches_one {
+                                odd_is_one
+                            } else {
+                                !odd_is_one
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(pol) = next_odd {
+                    if signal.insert(res, pol).is_none() {
+                        sig_q.push_back((res, pol));
+                    }
+                }
+            }
+        }
+
+        let &odd_is_one = signal.get(scrut)?;
+        let odd_val = u128::from(odd_is_one);
+        let even_val = 1u128 - odd_val;
+        let target_for = |wanted: u128| {
+            cases
+                .iter()
+                .find(|c| c.value == wanted)
+                .map_or(default.block, |c| c.target.block)
+        };
+        let odd_arm = target_for(odd_val);
+        let even_arm = target_for(even_val);
+        if odd_arm == even_arm || odd_arm == root_blk || !doms.is_reachable(odd_arm) {
+            return None;
+        }
+        // Private successor: `odd_arm` is entered solely from `root_blk` (and only via `odd_val`,
+        // since `scrut` is proven in `{0, 1}` and `even_val` routes to `even_arm != odd_arm`).
+        if preds[odd_arm].is_empty() || preds[odd_arm].iter().any(|&p| p != root_blk) {
+            return None;
+        }
+        Some(odd_arm)
+    }
 }
 
 struct ZeroEqPlan {
@@ -1450,6 +1804,10 @@ struct BranchSinkPlan {
 ///    `simplify_addr_zero_eq` (`__rt.ptr_is_null` / guarded `ptr_align_mask`);
 /// 3. Same-stride address differences (`Sub` / `wrapping_sub` / `unchecked_sub`) directly via
 ///    `__rt.addr_diff(p1, p2[, stride])`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares precomputed per-function SSA defs, byte-view maps, and whole-program ByteViewPlan from LowerEnv"
+)]
 pub(in super::super) fn analyze_ptr_to_int(
     func: &Func,
     plan: &super::super::Plan,
@@ -1458,6 +1816,7 @@ pub(in super::super) fn analyze_ptr_to_int(
     defs: &IndexVec<ValueId, Option<(u32, u32)>>,
     byte_views: &BTreeMap<ValueId, super::super::ByteView>,
     carried_pairs: &BTreeMap<ValueId, super::super::rvalue::CarriedPair>,
+    byte_views_plan: crate::analysis::byte_views::ByteViewPlan,
 ) -> PtrToIntAnalysis {
     let mut candidates: Vec<(ValueId, RBlockId, usize, PtrToIntSource, bool)> = Vec::new();
     for (bi, block) in func.blocks.iter_enumerated() {
@@ -1642,8 +2001,11 @@ pub(in super::super) fn analyze_ptr_to_int(
         }
     }
 
-    // Pass 4: Branch-guarded tagged-pointer `PtrToInt` sinking (`(v & mask) ==/!= C` into a
-    // `Switch` where all non-mask uses are dominated by a single private successor arm).
+    // Pass 4a & 4b: Branch-guarded tagged-pointer lowering.
+    // - Pass 4a (`OddTagOnly`): when `!byte_views_plan.raw_byte_derefs()` and `stride`/`align` are
+    //   even (`>= 2`), odd-only uses dominated by `(v & 1) === 1` lower in place to
+    //   `typeof p === "number" ? (p >>> 0) : 0`, eliminating `__rt.addr` completely.
+    // - Pass 4b (`sunk_addrs`): general branch-guarded sinking for wider masks / raw byte derefs.
     let has_remaining = candidates
         .iter()
         .any(|&(root_v, _, _, _, _)| !out.roots.contains_key(&root_v));
@@ -1659,6 +2021,28 @@ pub(in super::super) fn analyze_ptr_to_int(
                 let list = &mut preds[target];
                 if !list.contains(&bi) {
                     list.push(bi);
+                }
+            }
+        }
+        if !byte_views_plan.raw_byte_derefs() {
+            for &(root_v, root_blk, root_idx, source, is_intrinsic) in &candidates {
+                if out.roots.contains_key(&root_v) {
+                    continue;
+                }
+                if let Some(signed) =
+                    cx.classify_odd_tag_only(root_v, root_blk, root_idx, source, &doms, &preds)
+                {
+                    let eager_temp = is_intrinsic
+                        && plan.inline.contains(&root_v)
+                        && cx.has_effect_after_inline_def(root_blk, root_idx, root_v);
+                    out.roots.insert(
+                        root_v,
+                        PtrToIntRootPlan::OddTagOnly {
+                            source,
+                            signed,
+                            eager_temp,
+                        },
+                    );
                 }
             }
         }

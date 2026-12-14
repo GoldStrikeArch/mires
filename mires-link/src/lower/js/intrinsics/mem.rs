@@ -848,6 +848,182 @@ fn unwrap_inline_rt_box(expr: Expr) -> Result<(Vec<Expr>, Expr), Expr> {
     }
 }
 
+/// Lowers a proven zero-equality-only `compare_bytes` on same-type bijective scalar
+/// (`i8`/`u8`/`i16`/`u16`/`i32`/`u32`/`bool`/`char`) pointers/slices directly to an inline element
+/// equality loop without `__rt.scale` or `__rt.compare_bytes`.
+pub(super) fn lower_scalar_compare_eq(
+    cx: &mut JsCx<'_>,
+    plan: super::super::ptr::ScalarCompareEqPlan,
+) -> Res<super::super::call::Lowered> {
+    use super::super::call::Lowered;
+    use super::super::ptr::ScalarCompareLen;
+
+    if plan.len == ScalarCompareLen::Const(0) {
+        return Ok(Lowered::Value(Vec::new(), jsast::num(0)));
+    }
+
+    let mut prelude = Vec::new();
+    let len_expr = match plan.len {
+        ScalarCompareLen::Const(k) => jsast::num(f64::from(k)),
+        ScalarCompareLen::Value(lv) => cx.expr_of(lv)?,
+        ScalarCompareLen::SliceLen(sv) => {
+            let s = cx.expr_of(sv)?;
+            match &s {
+                Expr::Object(entries) if entries.iter().all(|(_, v)| jsast::is_droppable(v)) => {
+                    entries
+                        .iter()
+                        .find(|(k, _)| k == ptr::LEN)
+                        .map_or_else(|| ptr::slot_len(s.clone()), |(_, v)| v.clone())
+                }
+                _ => ptr::slot_len(s),
+            }
+        }
+        ScalarCompareLen::ShiftedValue { bytes_v, shift } => jsast::binary(
+            BinOp::UShr,
+            cx.expr_of(bytes_v)?,
+            jsast::num(f64::from(shift)),
+        ),
+    };
+    let len = if matches!(len_expr, Expr::Ident(_) | Expr::Num(_)) {
+        len_expr
+    } else {
+        let (bind, id) = cx.temp(len_expr);
+        prelude.push(bind);
+        id
+    };
+
+    let src_a_expr = cx.expr_of(plan.src_a)?;
+    let src_b_expr = cx.expr_of(plan.src_b)?;
+
+    let (bind_res, res_name) = cx.temp_var(jsast::num(0));
+    prelude.push(bind_res);
+
+    let mut inner_stmts = Vec::new();
+    let mut extract_buf_off =
+        |expr: Expr, outer_prelude: &mut Vec<Stmt>, inner: &mut Vec<Stmt>| -> (Expr, Expr) {
+            if let Expr::Object(ref entries) = expr {
+                if entries.iter().all(|(_, v)| jsast::is_droppable(v)) {
+                    let buf_opt = entries
+                        .iter()
+                        .find(|(k, _)| k == ptr::BUF)
+                        .map(|(_, v)| v.clone());
+                    let off_opt = entries
+                        .iter()
+                        .find(|(k, _)| k == ptr::OFF)
+                        .map(|(_, v)| v.clone());
+                    if let (Some(buf_e), Some(off_e)) = (buf_opt, off_opt) {
+                        let buf = if matches!(buf_e, Expr::Ident(_)) {
+                            buf_e
+                        } else {
+                            let (b, id) = cx.temp(buf_e);
+                            inner.push(b);
+                            id
+                        };
+                        let off = if matches!(off_e, Expr::Ident(_) | Expr::Num(_)) {
+                            off_e
+                        } else {
+                            let (b, id) = cx.temp(off_e);
+                            inner.push(b);
+                            id
+                        };
+                        return (buf, off);
+                    }
+                }
+            }
+            let p = cx.bind_temp_if_needed(expr, outer_prelude);
+            let (bind_b, buf) = cx.temp(ptr::slot_buf(p.clone()));
+            let (bind_o, off) = cx.temp(ptr::slot_off(p));
+            inner.push(bind_b);
+            inner.push(bind_o);
+            (buf, off)
+        };
+
+    let (ab, ao) = extract_buf_off(src_a_expr, &mut prelude, &mut inner_stmts);
+    let (bb, bo) = extract_buf_off(src_b_expr, &mut prelude, &mut inner_stmts);
+
+    let elem1_check = jsast::if_(
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::index(ab.clone(), ao.clone()),
+            jsast::index(bb.clone(), bo.clone()),
+        ),
+        vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_name.clone()),
+            jsast::num(1),
+        )],
+    );
+
+    let build_loop = |cx: &mut JsCx<'_>| -> Vec<Stmt> {
+        let (bind_i, idx_name) = cx.temp_var(jsast::num(0));
+        let idx = jsast::id(idx_name.clone());
+        let a_idx = if matches!(ao, Expr::Num(n) if n == 0.0) {
+            idx.clone()
+        } else {
+            jsast::binary(BinOp::Add, ao.clone(), idx.clone())
+        };
+        let b_idx = if matches!(bo, Expr::Num(n) if n == 0.0) {
+            idx.clone()
+        } else {
+            jsast::binary(BinOp::Add, bo.clone(), idx.clone())
+        };
+        let loop_body = vec![
+            jsast::if_(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::index(ab.clone(), a_idx),
+                    jsast::index(bb.clone(), b_idx),
+                ),
+                vec![
+                    jsast::assign_stmt(jsast::AssignTarget::ident(res_name.clone()), jsast::num(1)),
+                    Stmt::Break(None),
+                ],
+            ),
+            jsast::expr_stmt(jsast::compound_assign(
+                jsast::CompoundOp::Add,
+                jsast::AssignTarget::ident(idx_name),
+                jsast::num(1),
+            )),
+        ];
+        vec![
+            bind_i,
+            jsast::while_(jsast::binary(BinOp::Lt, idx, len.clone()), loop_body),
+        ]
+    };
+
+    let cmp_body = match plan.len {
+        ScalarCompareLen::Const(1) => vec![elem1_check],
+        ScalarCompareLen::Const(_) => build_loop(cx),
+        _ => {
+            let loop_stmts = build_loop(cx);
+            vec![jsast::if_else(
+                jsast::binary(BinOp::StrictEq, len.clone(), jsast::num(1)),
+                vec![elem1_check],
+                loop_stmts,
+            )]
+        }
+    };
+
+    inner_stmts.push(jsast::if_(
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::StrictNe, ab, bb),
+            jsast::binary(BinOp::StrictNe, ao, bo),
+        ),
+        cmp_body,
+    ));
+
+    if matches!(plan.len, ScalarCompareLen::Const(_)) {
+        prelude.extend(inner_stmts);
+    } else {
+        prelude.push(jsast::if_(
+            jsast::binary(BinOp::StrictNe, len, jsast::num(0)),
+            inner_stmts,
+        ));
+    }
+
+    Ok(Lowered::Value(prelude, jsast::id(res_name)))
+}
+
 impl Intrinsic<'_, '_> {
     // -----------------------------------------------------------------------------------------
     // Types and layout
@@ -2637,5 +2813,607 @@ mod tests {
             eq_js.contains("r0.every(($e, $i) => $e === ") && !eq_js.contains("parent1"),
             "PodFlat raw_eq must use .every without struct props: {eq_js}"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end positive and fail-closed test matrix for scalar compare_bytes equality"
+    )]
+    fn scalar_compare_bytes_eq_elides_scale_and_compare_bytes_and_fails_closed() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, BodySemantic, CastKind, ConstTree, DefinitionId, FnBody,
+            ItemId, Signature, UnaryOp,
+        };
+        use mires_object::jir::types::{
+            FloatWidth, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+            TypeId, TypeKind,
+        };
+        use mires_object::opts::{OptimizerConfig, Opts, Profile};
+
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::{HeapPlan, TypedHeapMode};
+        use crate::lower::js::{host, unsize, JsCx, ProgramPlans};
+        use crate::lower::{LowerInput, LowerPassPlans, LoweringPhase, StrWireRepr};
+
+        let mut interns = Interns::new();
+        let cmp_name = interns.intern_str("compare_bytes");
+
+        let mk_scalar =
+            |id: u128, kind: TypeKind, size: u64, int: Option<IntFacts>| TypeDescriptor {
+                id: TypeId(id),
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(size).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: TypeId(id),
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: size == 1,
+                    fields: Vec::new(),
+                },
+            };
+        let mk_slice = |id: u128, elem: TypeId| TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind: TypeKind::Slice(elem),
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: TypeId(id),
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let mk_ptr = |id: u128, pointee: TypeId, raw: bool, form: PointerForm| TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind: if raw {
+                TypeKind::RawPointer {
+                    pointee,
+                    mutable: false,
+                }
+            } else {
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                }
+            },
+            layout: LayoutFacts::sized(
+                if form == PointerForm::FatSlice { 8 } else { 4 },
+                NonZeroU64::new(4).unwrap(),
+            ),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: TypeId(id),
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: Some(form),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+
+        let u32_ty = TypeId(1);
+        let i32_ty = TypeId(2);
+        let u8_ty = TypeId(3);
+        let i8_ty = TypeId(4);
+        let bool_ty = TypeId(5);
+        let char_ty = TypeId(6);
+        let f32_ty = TypeId(7);
+        let slice_i32 = TypeId(10);
+        let ref_slice_i32 = TypeId(11);
+        let ptr_u8 = TypeId(12);
+        let slice_u8 = TypeId(13);
+        let ref_slice_u8 = TypeId(14);
+        let slice_bool = TypeId(15);
+        let ref_slice_bool = TypeId(16);
+        let slice_char = TypeId(17);
+        let ref_slice_char = TypeId(18);
+        let slice_f32 = TypeId(19);
+        let ref_slice_f32 = TypeId(20);
+        let slice_i8 = TypeId(21);
+        let ref_slice_i8 = TypeId(22);
+        let ptr_i32 = TypeId(23);
+
+        for d in [
+            mk_scalar(
+                u32_ty.0,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+            ),
+            mk_scalar(
+                i32_ty.0,
+                TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                4,
+                Some(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+            ),
+            mk_scalar(
+                u8_ty.0,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                1,
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+            ),
+            mk_scalar(
+                i8_ty.0,
+                TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W8,
+                },
+                1,
+                Some(IntFacts {
+                    signed: true,
+                    width: IntWidth::W8,
+                }),
+            ),
+            mk_scalar(bool_ty.0, TypeKind::Bool, 1, None),
+            mk_scalar(char_ty.0, TypeKind::Char, 4, None),
+            mk_scalar(f32_ty.0, TypeKind::Float(FloatWidth::F32), 4, None),
+            mk_slice(slice_i32.0, i32_ty),
+            mk_ptr(ref_slice_i32.0, slice_i32, false, PointerForm::FatSlice),
+            mk_ptr(ptr_u8.0, u8_ty, true, PointerForm::Slot),
+            mk_slice(slice_u8.0, u8_ty),
+            mk_ptr(ref_slice_u8.0, slice_u8, false, PointerForm::FatSlice),
+            mk_slice(slice_bool.0, bool_ty),
+            mk_ptr(ref_slice_bool.0, slice_bool, false, PointerForm::FatSlice),
+            mk_slice(slice_char.0, char_ty),
+            mk_ptr(ref_slice_char.0, slice_char, false, PointerForm::FatSlice),
+            mk_slice(slice_f32.0, f32_ty),
+            mk_ptr(ref_slice_f32.0, slice_f32, false, PointerForm::FatSlice),
+            mk_slice(slice_i8.0, i8_ty),
+            mk_ptr(ref_slice_i8.0, slice_i8, false, PointerForm::FatSlice),
+            mk_ptr(ptr_i32.0, i32_ty, true, PointerForm::Slot),
+        ] {
+            interns.types.insert(d);
+        }
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+            result,
+            origin: OriginId(0),
+            kind,
+        };
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 501,
+            },
+            instantiation: 1,
+        };
+
+        let heap_unreg = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: TypedHeapMode::Unregistered,
+            non_rc_raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+        let opts_size = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSize),
+            ..Opts::default()
+        };
+
+        let lower_fn = |func: &Func, opts: &Opts, bv_plan: ByteViewPlan| -> String {
+            let plan = crate::lower::fuse::plan(func, None, &interns.types, &interns, opts);
+            let structured =
+                crate::lower::structure::structure(func, &plan, &interns.types).expect("structure");
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let js_name = JsName::new("cmp_eq".to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let input = LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&body),
+                table: &interns.types,
+                interns: &interns,
+                opts,
+                summary: &summary,
+                origins: None,
+                items: host::EMPTY_ITEMS,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &unsize::EMPTY_VTABLES,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                phase: LoweringPhase::BuildOnly,
+                byte_views: bv_plan,
+                heap: Some(&heap_unreg),
+                nested_clone: crate::lower::NestedClone::default(),
+                str_repr: StrWireRepr::default(),
+                track_panic_unwind: false,
+            };
+            let lowered = crate::lower::js::function::lower_with_pass_plans(
+                &input,
+                func,
+                &plan,
+                structured.region,
+                LowerPassPlans::default(),
+            )
+            .expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let build_slice_eq =
+            |slice_ty: TypeId, stride: u64, cmp_op: BinaryOp, const_bytes: Option<u128>| -> Func {
+                let mut values = vec![
+                    vdef(slice_ty), // v0: a
+                    vdef(slice_ty), // v1: b
+                    vdef(ptr_u8),   // v2: a as *const u8
+                    vdef(ptr_u8),   // v3: b as *const u8
+                    vdef(u32_ty),   // v4: len / const bytes
+                    vdef(u32_ty),   // v5: const stride (unused if const_bytes or stride==1)
+                    vdef(u32_ty),   // v6: bytes
+                    vdef(i32_ty),   // v7: cmp = compare_bytes(v2, v3, v6)
+                    vdef(i32_ty),   // v8: const 0
+                    vdef(bool_ty),  // v9: cmp == 0 (or < 0)
+                ];
+                let _ = &mut values;
+                let mut ops = vec![
+                    mk_op(
+                        Some(ValueId(2)),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: slice_ty,
+                            to: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: slice_ty,
+                            to: ptr_u8,
+                        },
+                    ),
+                ];
+                let byte_arg = if let Some(bytes) = const_bytes {
+                    ops.push(mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: bytes,
+                            bytes: 4,
+                        }),
+                    ));
+                    ValueId(6)
+                } else if stride == 1 {
+                    ops.push(mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v: ValueId(0),
+                            ty: slice_ty,
+                        },
+                    ));
+                    ValueId(4)
+                } else {
+                    ops.push(mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v: ValueId(0),
+                            ty: slice_ty,
+                        },
+                    ));
+                    ops.push(mk_op(
+                        Some(ValueId(5)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(stride),
+                            bytes: 4,
+                        }),
+                    ));
+                    ops.push(mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Binary {
+                            op: BinaryOp::Mul,
+                            l: ValueId(4),
+                            r: ValueId(5),
+                            ty: u32_ty,
+                        },
+                    ));
+                    ValueId(6)
+                };
+                ops.push(mk_op(
+                    Some(ValueId(7)),
+                    OpKind::Intrinsic {
+                        name: cmp_name,
+                        types: Vec::new(),
+                        fallback: None,
+                        args: vec![ValueId(2), ValueId(3), byte_arg],
+                        track_caller: CallerLocation::None,
+                    },
+                ));
+                ops.push(mk_op(
+                    Some(ValueId(8)),
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                ));
+                ops.push(mk_op(
+                    Some(ValueId(9)),
+                    OpKind::Binary {
+                        op: cmp_op,
+                        l: ValueId(7),
+                        r: ValueId(8),
+                        ty: i32_ty,
+                    },
+                ));
+                Func {
+                    item,
+                    sig: Signature {
+                        arguments: vec![slice_ty, slice_ty],
+                        result: bool_ty,
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                    },
+                    cells: IndexVec::new(),
+                    values: IndexVec::from(values),
+                    blocks: IndexVec::from(vec![RBlock {
+                        params: vec![ValueId(0), ValueId(1)],
+                        plain_ops: ops,
+                        term: RTerm::Return(Some(ValueId(9))),
+                    }]),
+                }
+            };
+
+        // Positive 1: `&[i32]` under ReleaseSize -> zero `__rt.scale`, zero `__rt.compare_bytes`!
+        let f_i32 = build_slice_eq(ref_slice_i32, 4, BinaryOp::Eq, None);
+        let js_i32 = lower_fn(&f_i32, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            !js_i32.contains("__rt.scale") && !js_i32.contains("__rt.compare_bytes"),
+            "i32 slice eq must eliminate __rt.scale and __rt.compare_bytes even under ReleaseSize:\n{js_i32}"
+        );
+
+        // Positive 2: `&[u8]` (S == 1) -> zero `__rt.compare_bytes`.
+        let f_u8 = build_slice_eq(ref_slice_u8, 1, BinaryOp::Eq, None);
+        let js_u8 = lower_fn(&f_u8, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            !js_u8.contains("__rt.compare_bytes") && !js_u8.contains("__rt.scale"),
+            "u8 slice eq must eliminate __rt.compare_bytes:\n{js_u8}"
+        );
+
+        // Positive 3: `&[bool]` -> zero `__rt.scale`, zero `__rt.compare_bytes`.
+        let f_bool = build_slice_eq(ref_slice_bool, 1, BinaryOp::Ne, None);
+        let js_bool = lower_fn(&f_bool, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            !js_bool.contains("__rt.compare_bytes") && !js_bool.contains("__rt.scale"),
+            "bool slice ne must eliminate __rt.compare_bytes:\n{js_bool}"
+        );
+
+        // Positive 4: `&[char]` with const byte count 8 (2 elements) -> zero `__rt.scale` / `compare_bytes`.
+        let f_char = build_slice_eq(ref_slice_char, 4, BinaryOp::Eq, Some(8));
+        let js_char = lower_fn(&f_char, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            !js_char.contains("__rt.compare_bytes") && !js_char.contains("__rt.scale"),
+            "char slice const-len eq must eliminate __rt.scale and __rt.compare_bytes:\n{js_char}"
+        );
+
+        // Positive 5: raw `*const i32` with dynamic `Mul` (non-PtrMetadata) uses `>>> 2` wrap-safe shift.
+        let f_raw_i32 = Func {
+            item,
+            sig: Signature {
+                arguments: vec![ptr_i32, ptr_i32, u32_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(ptr_i32), // v0: a
+                vdef(ptr_i32), // v1: b
+                vdef(u32_ty),  // v2: len
+                vdef(ptr_u8),  // v3: a as *const u8
+                vdef(ptr_u8),  // v4: b as *const u8
+                vdef(u32_ty),  // v5: const 4
+                vdef(u32_ty),  // v6: len * 4
+                vdef(i32_ty),  // v7: compare_bytes
+                vdef(i32_ty),  // v8: const 0
+                vdef(bool_ty), // v9: cmp == 0
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: ptr_i32,
+                            to: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: ptr_i32,
+                            to: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(5)),
+                        OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    ),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Binary {
+                            op: BinaryOp::Mul,
+                            l: ValueId(2),
+                            r: ValueId(5),
+                            ty: u32_ty,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(7)),
+                        OpKind::Intrinsic {
+                            name: cmp_name,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![ValueId(3), ValueId(4), ValueId(6)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(8)),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    ),
+                    mk_op(
+                        Some(ValueId(9)),
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: ValueId(7),
+                            r: ValueId(8),
+                            ty: i32_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(9))),
+            }]),
+        };
+        let js_raw_i32 = lower_fn(&f_raw_i32, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            !js_raw_i32.contains("__rt.scale") && !js_raw_i32.contains("__rt.compare_bytes"),
+            "raw i32 ptr eq must eliminate __rt.scale and __rt.compare_bytes:\n{js_raw_i32}"
+        );
+
+        // Execute lowered `i32` slice & raw-ptr equality in Node to verify len===0 dangling safety,
+        // len===1 string field-key safety, multi-element equality, and u32 Mul wrapping safety.
+        if let Ok(output) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(format!(
+                "{js_i32}\n\
+                 const f_raw = (function() {{ {js_raw_i32}; return cmp_eq; }})();\n\
+                 if (cmp_eq({{ $b: null, $o: 0, $l: 0 }}, {{ $b: null, $o: 0, $l: 0 }}) !== true) throw new Error('empty');\n\
+                 if (cmp_eq({{ $b: new Int32Array([1, 2, 3]), $o: 0, $l: 3 }}, {{ $b: [1, 2, 3], $o: 0, $l: 3 }}) !== true) throw new Error('eq3');\n\
+                 if (cmp_eq({{ $b: new Int32Array([1, 2, 3]), $o: 0, $l: 3 }}, {{ $b: [1, 2, 4], $o: 0, $l: 3 }}) !== false) throw new Error('ne3');\n\
+                 if (cmp_eq({{ $b: {{ x: 42 }}, $o: 'x', $l: 1 }}, {{ $b: {{ y: 42 }}, $o: 'y', $l: 1 }}) !== true) throw new Error('field_eq1');\n\
+                 if (cmp_eq({{ $b: {{ x: 42 }}, $o: 'x', $l: 1 }}, {{ $b: {{ y: 99 }}, $o: 'y', $l: 1 }}) !== false) throw new Error('field_ne1');\n\
+                 if (f_raw({{ $b: null, $o: 0 }}, {{ $b: null, $o: 0 }}, 0x40000000) !== true) throw new Error('wrap0');\n"
+            ))
+            .output()
+        {
+            assert!(
+                output.status.success(),
+                "Node verification failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Negative 1: `f32` MUST fail closed (`-0.0 === +0.0`, `NaN !== NaN`).
+        let f_f32 = build_slice_eq(ref_slice_f32, 4, BinaryOp::Eq, None);
+        let js_f32 = lower_fn(&f_f32, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            js_f32.contains("__rt.compare_bytes"),
+            "f32 compare_bytes MUST fail closed:\n{js_f32}"
+        );
+
+        // Negative 2: ordering comparison (`cmp < 0`) MUST fail closed.
+        let f_ord = build_slice_eq(ref_slice_i32, 4, BinaryOp::Lt, None);
+        let js_ord = lower_fn(&f_ord, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            js_ord.contains("__rt.compare_bytes") && js_ord.contains("__rt.scale"),
+            "ordering compare_bytes (< 0) MUST fail closed:\n{js_ord}"
+        );
+
+        // Negative 3: `raw_byte_derefs == true` MUST fail closed.
+        let js_raw_bv = lower_fn(&f_i32, &opts_size, ByteViewPlan::RawByteDerefs);
+        assert!(
+            js_raw_bv.contains("__rt.compare_bytes") && js_raw_bv.contains("__rt.scale"),
+            "raw_byte_derefs == true MUST fail closed:\n{js_raw_bv}"
+        );
+
+        // Negative 4: unaligned byte count (6 bytes for i32) MUST fail closed.
+        let f_unaligned = build_slice_eq(ref_slice_i32, 4, BinaryOp::Eq, Some(6));
+        let js_unaligned = lower_fn(&f_unaligned, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            js_unaligned.contains("__rt.compare_bytes"),
+            "unaligned byte count MUST fail closed:\n{js_unaligned}"
+        );
+
+        // Negative 5: mismatched element types (`&[i8]` vs `&[u8]`) MUST fail closed.
+        let mut f_mismatch = build_slice_eq(ref_slice_i8, 1, BinaryOp::Eq, None);
+        f_mismatch.sig.arguments[1] = ref_slice_u8;
+        f_mismatch.values[ValueId(1)].ty = ref_slice_u8;
+        if let OpKind::Cast { from, .. } = &mut f_mismatch.blocks[RBlockId(0)].plain_ops[1].kind {
+            *from = ref_slice_u8;
+        }
+        let js_mismatch = lower_fn(&f_mismatch, &opts_size, ByteViewPlan::ProxyFreeElideScalar);
+        assert!(
+            js_mismatch.contains("__rt.compare_bytes"),
+            "mismatched i8 vs u8 slice compare_bytes MUST fail closed:\n{js_mismatch}"
+        );
+
+        // Sanity: `JsCx::with_heap` also refreshes `scalar_compare_eq` in test builders.
+        let plan_i32 = crate::lower::fuse::plan(&f_i32, None, &interns.types, &interns, &opts_size);
+        let summary = ItemSummary::synthetic_available(JsName::new("cmp_eq".to_owned()), None);
+        let cx_with_heap = JsCx::with_plans(
+            &f_i32,
+            &plan_i32,
+            &interns.types,
+            &interns,
+            &opts_size,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                ..ProgramPlans::default()
+            },
+        )
+        .with_heap(Some(&heap_unreg));
+        assert!(cx_with_heap.is_skipped_ptr_to_int_decl(ValueId(2)));
     }
 }

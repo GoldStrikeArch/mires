@@ -575,7 +575,7 @@ impl Analysis {
                 .and_then(|(i, e)| e.callee(i, link_name))
                 .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
         };
-        let is_len_safe_op = |kind: &OpKind| match kind {
+        let is_len_safe_op = |op: &Op| match &op.kind {
             OpKind::Assert { .. }
             | OpKind::Drop {
                 glue: DropGlue::None,
@@ -593,9 +593,18 @@ impl Analysis {
                 .pointee(func.values[*ptr].ty)
                 .is_none_or(|pt| !is_global_vec_ty(table, pt)),
             OpKind::Call {
-                callee, semantic, ..
+                callee,
+                semantic,
+                args,
+                ..
             } => {
                 is_vec_len_preserving_call(semantic)
+                    || interns.is_some_and(|i| {
+                        crate::analysis::effects::classify_pure_js_string_op(
+                            func, table, i, semantic, args, op.result,
+                        )
+                        .is_some()
+                    })
                     || (matches!(semantic, CallSemantic::Ordinary)
                         && match callee {
                             RCallee::Nop => true,
@@ -603,10 +612,9 @@ impl Analysis {
                             _ => false,
                         })
             }
-            _ => is_pure_intrinsic(kind),
+            kind => is_pure_intrinsic(kind),
         };
-        let effectful =
-            |op: &Op| op_purity(&op.kind) == Purity::Effect && !is_len_safe_op(&op.kind);
+        let effectful = |op: &Op| op_purity(&op.kind) == Purity::Effect && !is_len_safe_op(op);
         let start_block = &func.blocks[start];
         if start == block {
             return start_block

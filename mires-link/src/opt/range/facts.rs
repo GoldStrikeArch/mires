@@ -118,6 +118,8 @@ pub(super) enum SimpleGvnKey {
     Binary(u8, u32, u32, TypeId),
     Unary(u8, u32, TypeId),
     Cast((u8, Option<u32>), u32, TypeId, TypeId),
+    JsStringLen(u32, TypeId),
+    JsStringCharCodeAt(u32, u32, TypeId),
 }
 
 impl Analysis {

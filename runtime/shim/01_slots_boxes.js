@@ -48,6 +48,14 @@ globalThis.__rt._boxes = (() => {
       if (v !== undefined && v.$b !== undefined && v.$b[v.$o] === k) return v;
       return undefined;
     },
+    peek: (k) => {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
+      if (_fb !== null) {
+        const fv = _fb.get(k);
+        if (fv !== undefined) return fv;
+      }
+      return k[_sym];
+    },
     has: (k) => {
       if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
       if (_fb !== null && _fb.has(k)) return true;

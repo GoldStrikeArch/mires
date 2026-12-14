@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
-use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
+use crate::analysis::effects::{
+    classify_pure_js_string_op, Purity as EffectsPurity, Summaries as EffectsSummaries,
+};
 use crate::analysis::graph::natural_loops;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
@@ -780,7 +782,10 @@ fn op_may_trap_or_diverge(
                     .is_some_and(|s| s.purity <= EffectsPurity::Read && !s.may_unwind),
                 _ => true,
             },
-            CallSemantic::Host(_) | CallSemantic::GlobalAllocator => true,
+            CallSemantic::Host(_) => !interns.is_some_and(|i| {
+                classify_pure_js_string_op(func, table, i, semantic, args, op.result).is_some()
+            }),
+            CallSemantic::GlobalAllocator => true,
         },
         OpKind::Drop { glue, .. } => !matches!(glue, DropGlue::None),
         OpKind::Repeat { .. }
@@ -1130,11 +1135,59 @@ fn can_hoist_op(
             is_guaranteed_exec || cell_initialized_before(func, cfg, *cell, dom_anchor)
         }
 
-        OpKind::Call {
-            semantic: CallSemantic::Standard(std_op),
-            args,
-            ..
-        } if args.len() == 1 && StdReadOp::from_standard(*std_op).is_some() => {
+        OpKind::Call { .. } => can_hoist_call(
+            func,
+            table,
+            interns,
+            effects,
+            cfg,
+            defs,
+            entry_params,
+            func_has_drop,
+            loop_fx,
+            dom_anchor,
+            op,
+            res,
+            is_guaranteed_exec,
+        ),
+
+        _ => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "soundness predicate for hoisting pure/read-only calls consults loop and dominator summaries"
+)]
+fn can_hoist_call(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    cfg: &Cfg,
+    defs: &DefsTable,
+    entry_params: &BTreeSet<ValueId>,
+    func_has_drop: bool,
+    loop_fx: &LoopEffects,
+    dom_anchor: RBlockId,
+    op: &Op,
+    res: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    let res_def = func.values[res];
+    let OpKind::Call { semantic, args, .. } = &op.kind else {
+        return false;
+    };
+    match semantic {
+        CallSemantic::Host(_) => {
+            is_cse_result_ty(table, res_def)
+                && interns.is_some_and(|i| {
+                    classify_pure_js_string_op(func, table, i, semantic, args, Some(res)).is_some()
+                })
+        }
+        CallSemantic::Standard(std_op)
+            if args.len() == 1 && StdReadOp::from_standard(*std_op).is_some() =>
+        {
             if !is_cse_result_ty(table, res_def)
                 || may_mutate_memory(op, func, table, interns, effects)
             {
@@ -1178,7 +1231,6 @@ fn can_hoist_op(
             }
             is_guaranteed_deref_place(func, table, entry_params, func_has_drop, rr, &rp)
         }
-
         _ => false,
     }
 }
@@ -2264,6 +2316,190 @@ mod tests {
                 ssa::check::Verdict::Skipped(_) => Some(None),
                 ssa::check::Verdict::Mismatch(why) => Some(Some(why)),
             }
+        }
+    }
+
+    #[test]
+    fn hoists_pure_js_string_len_out_of_loop_and_rejects_js_object_or_value() {
+        use crate::descriptor::{Descriptor, JsOp, MemberRoot, ReturnKind};
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::HostPayload;
+        use crate::jir::types::BoundaryKind;
+
+        const JS_STRING: TypeId = TypeId(20);
+        const JS_OBJECT: TypeId = TypeId(21);
+        const JS_ARRAY: TypeId = TypeId(22);
+        const JS_VALUE: TypeId = TypeId(23);
+
+        let mut interns = Interns::new();
+        interns.types = test_table();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        for (ty_id, bk, hash) in [
+            (JS_STRING, BoundaryKind::JsString, 100u64),
+            (JS_OBJECT, BoundaryKind::JsObject, 101u64),
+            (JS_ARRAY, BoundaryKind::JsArray, 102u64),
+            (JS_VALUE, BoundaryKind::HostAny, 103u64),
+        ] {
+            let name = interns.intern_str("Host");
+            interns.types.insert(TypeDescriptor {
+                id: ty_id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: Vec::new(),
+                    },
+                    meta: AdtMeta {
+                        boundary_kind: bk,
+                        ..AdtMeta::default()
+                    },
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: base_js(ty_id),
+            });
+        }
+        let len_desc = Descriptor {
+            op: JsOp::Get {
+                root: MemberRoot::Argument,
+                return_kind: ReturnKind::Plain,
+            },
+            name: "length".to_owned(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        let len_body = len_desc
+            .strip_prefix(crate::descriptor::PREFIX)
+            .expect("descriptor prefix");
+        let len_bytes = interns.intern_bytes(len_body.as_bytes());
+        let len_link = interns.intern_str("string_len");
+
+        let build_loop = |recv_ty: TypeId| {
+            let mut b = builder(vec![recv_ty, REF_MUT_U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let recv = b.param(recv_ty, ORIGIN);
+            let out_ptr = b.param(REF_MUT_U32, ORIGIN);
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let header = b.block();
+            let i = b.block_param(header, U32, ORIGIN);
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+
+            let body = b.block();
+            let exit = b.block();
+
+            let len = b.op(
+                header,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 200,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: len_link,
+                    },
+                    args: vec![recv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(len_bytes)),
+                },
+                U32,
+                ORIGIN,
+            );
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+
+            // Mutate memory inside the loop body to prove immutable JsString::len still hoists.
+            b.effect(body, OpKind::StoreThrough { ptr: out_ptr, v: i }, ORIGIN);
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+            (b.finish(), entry, header, len)
+        };
+
+        // Positive: `JsString::len` hoists out of the loop header into the entry preheader.
+        let (mut str_func, entry, header, len_val) = build_loop(JS_STRING);
+        str_func.verify(&interns.types).expect("pre-LICM verifies");
+        assert!(
+            run(&mut str_func, &interns.types, Some(&interns), None),
+            "LICM must hoist JsString::len out of loop"
+        );
+        str_func.verify(&interns.types).expect("post-LICM verifies");
+        assert!(
+            str_func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(len_val)),
+            "JsString::len must be hoisted into entry preheader"
+        );
+        assert!(
+            !str_func.blocks[header]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(len_val)),
+            "JsString::len must be removed from loop header"
+        );
+
+        // Negative: JsObject / JsArray / JsValue `get("length")` must NEVER hoist.
+        for bad_ty in [JS_OBJECT, JS_ARRAY, JS_VALUE] {
+            let (mut bad_func, bad_entry, bad_header, bad_len) = build_loop(bad_ty);
+            bad_func.verify(&interns.types).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut bad_func, &interns.types, Some(&interns), None),
+                "LICM must NOT hoist get(\"length\") on non-JsString receiver {bad_ty:?}"
+            );
+            assert!(bad_func.blocks[bad_header]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(bad_len)));
+            assert!(!bad_func.blocks[bad_entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(bad_len)));
         }
     }
 }

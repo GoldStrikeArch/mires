@@ -390,6 +390,8 @@ struct ElidableTable {
 const TAIL_REF_BOXES_READERS: &[&str] = &[
     "retype_rc",
     "box",
+    "addr",
+    "ptr_align_mask",
     "_addr_resolve",
     "resolve_addr",
     "ptr_eq",
@@ -449,8 +451,6 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
             "nv_box_track_arr",
             "nv_zeroed_arr_fn_tracked",
             "nv_zeroed_arr_fn_tracked_p",
-            "t_box_new_tracked",
-            "t_box_new_blk_tracked",
             "t_alloc_arr",
             "t_alloc_z",
             "_put_tracked",

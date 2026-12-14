@@ -48,7 +48,10 @@ fn is_pure_host_marker(payload: &HostPayload, interns: &Interns) -> bool {
 }
 
 fn is_deletable_value_op(
+    func: &Func,
+    table: &TypeTable,
     kind: &OpKind,
+    result: ValueId,
     pure_call: Option<&dyn Fn(&RCallee) -> bool>,
     interns: Option<&Interns>,
 ) -> bool {
@@ -57,7 +60,8 @@ fn is_deletable_value_op(
         // payload, a `mires.host.*`/`mires.map.*` marker, raw JavaScript — is summarized by its
         // Rust stub body, which is NOT what runs at lowering time. The inliner's `collect_sites`
         // spells the same refusal. Pure, non-throwing host markers (`Erase`, `Undefined`, `Null`,
-        // `IsString`, ...) are safe to sweep when their result is unused.
+        // `IsString`, ...) and pure immutable `JsString` extern ops (`length`, `charCodeAt`) are
+        // safe to sweep when their result is unused.
         OpKind::Call {
             callee,
             semantic:
@@ -65,9 +69,21 @@ fn is_deletable_value_op(
             ..
         } => pure_call.is_some_and(|oracle| oracle(callee)),
         OpKind::Call {
-            semantic: CallSemantic::Host(payload),
+            semantic: semantic @ CallSemantic::Host(payload),
+            args,
             ..
-        } => interns.is_some_and(|interns| is_pure_host_marker(payload, interns)),
+        } => interns.is_some_and(|interns| {
+            is_pure_host_marker(payload, interns)
+                || crate::analysis::effects::classify_pure_js_string_op(
+                    func,
+                    table,
+                    interns,
+                    semantic,
+                    args,
+                    Some(result),
+                )
+                .is_some()
+        }),
         OpKind::Call { .. } => false,
         kind => op_purity(kind) != Purity::Effect,
     }
@@ -190,6 +206,7 @@ fn push_dead(
 )]
 pub(super) fn remove_dead_ops(
     func: &mut Func,
+    table: &TypeTable,
     pure_call: Option<&dyn Fn(&RCallee) -> bool>,
     interns: Option<&Interns>,
     scratch: &mut DceScratch,
@@ -281,7 +298,7 @@ pub(super) fn remove_dead_ops(
                             seen_defs += 1;
                         }
                     }
-                    if is_deletable_value_op(&op.kind, pure_call, interns) {
+                    if is_deletable_value_op(func, table, &op.kind, result, pure_call, interns) {
                         if let (Some(slot), Some(loc)) = (
                             deletable_def.get_mut(result),
                             DefLoc::from_pair(block_id, op_idx),
@@ -310,6 +327,19 @@ pub(super) fn remove_dead_ops(
                         }
                     }
                     kind if is_dead_nop_call(kind) => initial_dead.push((block_id, op_idx)),
+                    OpKind::Call {
+                        semantic: semantic @ CallSemantic::Host(_),
+                        args,
+                        ..
+                    } if interns.is_some_and(|i| {
+                        crate::analysis::effects::classify_pure_js_string_op(
+                            func, table, i, semantic, args, None,
+                        )
+                        .is_some()
+                    }) =>
+                    {
+                        initial_dead.push((block_id, op_idx));
+                    }
                     _ => {}
                 },
             }

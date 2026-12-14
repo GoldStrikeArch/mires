@@ -479,7 +479,7 @@ impl Witness {
         table: &TypeTable,
         arena_facts: Option<&ProgramBoundsFacts>,
     ) -> Result<(), WitnessFailure> {
-        self.check_with_cx(&WitnessCheckCx::new(func, table), arena_facts)
+        self.check_with_cx(&WitnessCheckCx::new(func, table, None), arena_facts)
     }
 
     fn check_with_cx(
@@ -563,11 +563,11 @@ pub fn check_all_with_effects(
     witnesses: &[Witness],
     func: &Func,
     table: &TypeTable,
-    _interns: Option<&Interns>,
+    interns: Option<&Interns>,
     arena_facts: Option<&ProgramBoundsFacts>,
     _effects: Option<&EffectsSummaries>,
 ) -> Result<(), RecordedWitnessError> {
-    let cx = WitnessCheckCx::new(func, table);
+    let cx = WitnessCheckCx::new(func, table, interns);
     for witness in witnesses {
         witness
             .check_with_cx(&cx, arena_facts)
@@ -788,15 +788,17 @@ fn width_max(bits: u32) -> u128 {
 struct WitnessCheckCx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
+    interns: Option<&'a Interns>,
     cfg: OnceCell<Cfg>,
     def_use: OnceCell<DefUse>,
 }
 
 impl<'a> WitnessCheckCx<'a> {
-    fn new(func: &'a Func, table: &'a TypeTable) -> Self {
+    fn new(func: &'a Func, table: &'a TypeTable, interns: Option<&'a Interns>) -> Self {
         Self {
             func,
             table,
+            interns,
             cfg: OnceCell::new(),
             def_use: OnceCell::new(),
         }
@@ -1511,6 +1513,44 @@ fn same_ssa_value(cx: &WitnessCheckCx<'_>, a: ValueId, b: ValueId, depth: usize)
             .iter()
             .zip(a2.iter())
             .all(|(&x, &y)| same_ssa_value(cx, x, y, depth + 1)),
+        (
+            Some(OpKind::Call {
+                semantic: s1 @ CallSemantic::Host(_),
+                args: a1,
+                ..
+            }),
+            Some(OpKind::Call {
+                semantic: s2 @ CallSemantic::Host(_),
+                args: a2,
+                ..
+            }),
+        ) if a1.len() == a2.len() => {
+            let Some(interns) = cx.interns else {
+                return false;
+            };
+            let p1 = crate::analysis::effects::classify_pure_js_string_op(
+                cx.func,
+                cx.table,
+                interns,
+                s1,
+                a1,
+                Some(pa),
+            );
+            let p2 = crate::analysis::effects::classify_pure_js_string_op(
+                cx.func,
+                cx.table,
+                interns,
+                s2,
+                a2,
+                Some(pb),
+            );
+            p1.is_some()
+                && p1 == p2
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(&x, &y)| same_ssa_value(cx, x, y, depth + 1))
+        }
         _ => false,
     }
 }

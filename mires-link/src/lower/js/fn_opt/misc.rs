@@ -501,53 +501,883 @@ fn tally_local_ident_mentions<'a>(
     mentions
 }
 
-/// Collapses ephemeral `(tmp = __rt.box(inner), tmp.$b[tmp.$o])` expressions into `inner`.
-pub(super) fn collapse_ephemeral_rt_box_deref(body: &mut [Stmt], locals: &HashSet<String>) {
-    let mentions = tally_local_ident_mentions(body, locals);
-    if !mentions.values().any(|&c| c == 3) {
-        return;
+fn match_rt_box_call(expr: &Expr) -> Option<&Expr> {
+    match rt_shim_call(expr) {
+        Some((ShimHelper::Box, [ArgOrElem::Value(inner)])) => Some(inner),
+        _ => None,
     }
-    struct Collapser<'a>(&'a HashMap<&'a str, usize>);
-    impl VisitMut for Collapser<'_> {
+}
+
+fn match_box_slot_deref_name(expr: &Expr) -> Option<&str> {
+    let Expr::Index(buf, off) = expr else {
+        return None;
+    };
+    let name = ast_util::ident_member(buf, ptr::BUF)?;
+    (ast_util::ident_member(off, ptr::OFF) == Some(name)).then_some(name)
+}
+
+fn collect_closure_idents_and_raw(stmts: &[Stmt]) -> (HashSet<String>, bool) {
+    struct Scan {
+        in_closure: bool,
+        closure_idents: HashSet<String>,
+        has_raw: bool,
+    }
+    impl Visit for Scan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::FunctionDecl { body, .. } = stmt {
+                let prev = self.in_closure;
+                self.in_closure = true;
+                self.visit_stmts(body);
+                self.in_closure = prev;
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Raw(_) => {
+                    self.has_raw = true;
+                }
+                Expr::Ident(name) => {
+                    if self.in_closure {
+                        self.closure_idents.insert(name.clone());
+                    }
+                }
+                Expr::Arrow(_, _) => {
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    walk_expr(self, expr);
+                    self.in_closure = prev;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                if self.in_closure {
+                    self.closure_idents.insert(name.clone());
+                }
+            } else {
+                walk_assign_target(self, target);
+            }
+        }
+    }
+    let mut scan = Scan {
+        in_closure: false,
+        closure_idents: HashSet::new(),
+        has_raw: false,
+    };
+    scan.visit_stmts(stmts);
+    (scan.closure_idents, scan.has_raw)
+}
+
+fn try_collapse_seq_rt_box_for(expr: &mut Expr, expected_tmp: Option<&str>) -> bool {
+    let Expr::Seq(items) = expr else {
+        return false;
+    };
+    if items.len() < 2 {
+        return false;
+    }
+    let n = items.len();
+    let ok = matches!(
+        (&items[n - 2], &items[n - 1]),
+        (Expr::Assign(AssignTarget::Ident(tmp), rhs), deref)
+            if expected_tmp.is_none_or(|e| e == tmp.as_str())
+                && match_rt_box_call(rhs).is_some()
+                && match_box_slot_deref_name(deref) == Some(tmp.as_str())
+    );
+    if !ok {
+        return false;
+    }
+    items.pop();
+    if let Some(Expr::Assign(_, rhs)) = items.pop() {
+        if let Expr::Call(_, mut args) = *rhs {
+            if let Some(ArgOrElem::Value(arg)) = args.pop() {
+                items.push(arg);
+            }
+        }
+    }
+    if items.len() == 1 {
+        *expr = items.pop().expect("single");
+    }
+    true
+}
+
+/// Walks `rhs` of `lhs = rhs` in reverse JS evaluation order to collapse
+/// `(lhs = __rt.box(inner), lhs.$b[lhs.$o])` -> `inner` whenever `lhs` is never read again before
+/// the enclosing assignment overwrites `lhs`.
+fn collapse_overwritten_box_in_rhs(expr: &mut Expr, lhs: &str, lhs_read_later: &mut bool) {
+    match expr {
+        Expr::Object(entries) => {
+            for (_, val) in entries.iter_mut().rev() {
+                collapse_overwritten_box_in_rhs(val, lhs, lhs_read_later);
+            }
+        }
+        Expr::Array(items) => {
+            for item in items.iter_mut().rev() {
+                match item {
+                    ArgOrElem::Value(val) => {
+                        collapse_overwritten_box_in_rhs(val, lhs, lhs_read_later);
+                    }
+                    ArgOrElem::Spread(val) => {
+                        if ast_util::expr_mentions_ident(val, lhs) {
+                            *lhs_read_later = true;
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Seq(_) => {
+            if !*lhs_read_later {
+                let _ = try_collapse_seq_rt_box_for(expr, Some(lhs));
+            }
+            if ast_util::expr_mentions_ident(expr, lhs) {
+                *lhs_read_later = true;
+            }
+        }
+        other => {
+            if ast_util::expr_mentions_ident(other, lhs) {
+                *lhs_read_later = true;
+            }
+        }
+    }
+}
+
+fn collapse_overwritten_rt_box_stmts(
+    stmts: &mut [Stmt],
+    all_locals: &HashSet<String>,
+    closure_idents: &HashSet<String>,
+    in_try: bool,
+) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))
+                if !in_try
+                    && all_locals.contains(lhs.as_str())
+                    && !closure_idents.contains(lhs.as_str()) =>
+            {
+                let mut lhs_read_later = false;
+                collapse_overwritten_box_in_rhs(rhs, lhs.as_str(), &mut lhs_read_later);
+            }
+            Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                collapse_overwritten_rt_box_stmts(b, all_locals, closure_idents, in_try);
+            }
+            Stmt::If(_, tb, eb) => {
+                collapse_overwritten_rt_box_stmts(tb, all_locals, closure_idents, in_try);
+                if let Some(eb) = eb {
+                    collapse_overwritten_rt_box_stmts(eb, all_locals, closure_idents, in_try);
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                for case in cases {
+                    collapse_overwritten_rt_box_stmts(
+                        case.body_mut(),
+                        all_locals,
+                        closure_idents,
+                        in_try,
+                    );
+                }
+            }
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                    collapse_overwritten_rt_box_stmts(b, all_locals, closure_idents, in_try);
+                }
+                Stmt::Switch(_, cases) => {
+                    for case in cases {
+                        collapse_overwritten_rt_box_stmts(
+                            case.body_mut(),
+                            all_locals,
+                            closure_idents,
+                            in_try,
+                        );
+                    }
+                }
+                _ => {}
+            },
+            Stmt::TryCatch { body, handler, .. } => {
+                collapse_overwritten_rt_box_stmts(body, all_locals, closure_idents, true);
+                collapse_overwritten_rt_box_stmts(handler, all_locals, closure_idents, in_try);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct BoxStmtUsage {
+    writes: usize,
+    box_defs: usize,
+    deref_reads: usize,
+    other: usize,
+}
+
+fn is_readonly_box_callee(callee: &Expr, allow_panic: bool) -> bool {
+    (allow_panic && ast_util::is_panic_callee(callee))
+        || ast_util::is_pure_math_callee(callee)
+        || matches!(
+            ast_util::rt_shim_member(callee),
+            Some(
+                ShimHelper::Sfp
+                    | ShimHelper::SliceFromParts
+                    | ShimHelper::Unwindow
+                    | ShimHelper::BstrBytes
+                    | ShimHelper::BstrBytesConst
+                    | ShimHelper::AddrDiff
+                    | ShimHelper::PtrAlignMask
+                    | ShimHelper::PtrIsNull
+            )
+        )
+}
+
+fn is_box_inner_atom(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ident(_))
+        || matches!(expr, Expr::Member(obj, _) if matches!(obj.as_ref(), Expr::Ident(_)))
+}
+
+fn box_stmt_count_derefs(stmt: &Stmt, name: &str) -> usize {
+    struct Counter<'a>(&'a str, usize);
+    impl Visit for Counter<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if match_box_slot_deref_name(expr) == Some(self.0) {
+                self.1 += 1;
+                return;
+            }
+            if !matches!(expr, Expr::Arrow(..)) {
+                walk_expr(self, expr);
+            }
+        }
+    }
+    let mut c = Counter(name, 0);
+    c.visit_stmt(stmt);
+    c.1
+}
+
+/// Checks in exact JS left-to-right evaluation order that while `remaining > 0` reads of
+/// `target.$b[target.$o]` remain, no write to `deps`, no heap write (`obj.p =` / `arr[i] =` that
+/// could alias `_boxes.get(inner)`), and no non-readonly call/constructor executes.
+fn expr_safe_before_box_reads(
+    expr: &Expr,
+    target: &str,
+    deps: &[String],
+    in_try: bool,
+    remaining: &mut usize,
+) -> bool {
+    if *remaining == 0 {
+        return true;
+    }
+    if match_box_slot_deref_name(expr) == Some(target) {
+        *remaining -= 1;
+        return true;
+    }
+    match expr {
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_) => true,
+        Expr::Raw(_) | Expr::Arrow(..) => false,
+        Expr::Unary(_, inner) | Expr::Member(inner, _) => {
+            expr_safe_before_box_reads(inner, target, deps, in_try, remaining)
+        }
+        Expr::Index(obj, key) => {
+            expr_safe_before_box_reads(obj, target, deps, in_try, remaining)
+                && expr_safe_before_box_reads(key, target, deps, in_try, remaining)
+        }
+        Expr::Binary(op, l, r) => {
+            if matches!(
+                op,
+                mires_jsast::jsast::BinOp::And | mires_jsast::jsast::BinOp::Or
+            ) {
+                return expr_has_no_clobber_for_box(expr, deps, in_try);
+            }
+            expr_safe_before_box_reads(l, target, deps, in_try, remaining)
+                && expr_safe_before_box_reads(r, target, deps, in_try, remaining)
+        }
+        Expr::Cond(..) => expr_has_no_clobber_for_box(expr, deps, in_try),
+        Expr::Array(items) => items
+            .iter()
+            .all(|item| expr_safe_before_box_reads(item.expr(), target, deps, in_try, remaining)),
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|(_, val)| expr_safe_before_box_reads(val, target, deps, in_try, remaining)),
+        Expr::Seq(items) => items
+            .iter()
+            .all(|item| expr_safe_before_box_reads(item, target, deps, in_try, remaining)),
+        Expr::Call(callee, args) => {
+            if !expr_safe_before_box_reads(callee, target, deps, in_try, remaining) {
+                return false;
+            }
+            for arg in args {
+                if !expr_safe_before_box_reads(arg.expr(), target, deps, in_try, remaining) {
+                    return false;
+                }
+            }
+            *remaining == 0 || is_readonly_box_callee(callee, !in_try)
+        }
+        Expr::New(callee, args) => {
+            if !expr_safe_before_box_reads(callee, target, deps, in_try, remaining) {
+                return false;
+            }
+            for arg in args {
+                if !expr_safe_before_box_reads(arg.expr(), target, deps, in_try, remaining) {
+                    return false;
+                }
+            }
+            *remaining == 0
+        }
+        Expr::Assign(lhs, rhs) => match lhs {
+            AssignTarget::Ident(id) => {
+                if !expr_safe_before_box_reads(rhs, target, deps, in_try, remaining) {
+                    return false;
+                }
+                *remaining == 0 || !deps.iter().any(|d| d == id)
+            }
+            AssignTarget::Member(obj, _) => {
+                if !expr_safe_before_box_reads(obj, target, deps, in_try, remaining)
+                    || !expr_safe_before_box_reads(rhs, target, deps, in_try, remaining)
+                {
+                    return false;
+                }
+                *remaining == 0
+            }
+            AssignTarget::Index(obj, key) => {
+                if !expr_safe_before_box_reads(obj, target, deps, in_try, remaining)
+                    || !expr_safe_before_box_reads(key, target, deps, in_try, remaining)
+                    || !expr_safe_before_box_reads(rhs, target, deps, in_try, remaining)
+                {
+                    return false;
+                }
+                *remaining == 0
+            }
+        },
+        Expr::CompoundAssign(_, lhs, rhs) => match lhs {
+            AssignTarget::Ident(id) => {
+                if !expr_safe_before_box_reads(rhs, target, deps, in_try, remaining) {
+                    return false;
+                }
+                *remaining == 0 || !deps.iter().any(|d| d == id)
+            }
+            AssignTarget::Member(obj, _) => {
+                expr_safe_before_box_reads(obj, target, deps, in_try, remaining)
+                    && expr_safe_before_box_reads(rhs, target, deps, in_try, remaining)
+                    && *remaining == 0
+            }
+            AssignTarget::Index(obj, key) => {
+                expr_safe_before_box_reads(obj, target, deps, in_try, remaining)
+                    && expr_safe_before_box_reads(key, target, deps, in_try, remaining)
+                    && expr_safe_before_box_reads(rhs, target, deps, in_try, remaining)
+                    && *remaining == 0
+            }
+        },
+    }
+}
+
+fn expr_has_no_clobber_for_box(expr: &Expr, deps: &[String], in_try: bool) -> bool {
+    !jsast::any_expr(expr, |e| match e {
+        Expr::Raw(_) | Expr::New(..) => true,
+        Expr::Call(c, _) => !is_readonly_box_callee(c, !in_try),
+        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
+            AssignTarget::Ident(id) => deps.iter().any(|d| d == id),
+            AssignTarget::Member(..) | AssignTarget::Index(..) => true,
+        },
+        _ => false,
+    })
+}
+
+fn stmt_has_no_clobber_for_box(stmt: &Stmt, deps: &[String], in_try: bool) -> bool {
+    struct Check<'a> {
+        deps: &'a [String],
+        in_try: bool,
+        clobbered: bool,
+    }
+    impl Visit for Check<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.clobbered {
+                return;
+            }
+            match stmt {
+                Stmt::Let(n, init) => {
+                    if self.deps.iter().any(|d| d == n) {
+                        self.clobbered = true;
+                        return;
+                    }
+                    if let Some(e) = init {
+                        self.visit_expr(e);
+                    }
+                }
+                Stmt::Const(n, e) => {
+                    if self.deps.iter().any(|d| d == n) {
+                        self.clobbered = true;
+                        return;
+                    }
+                    self.visit_expr(e);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if self.deps.iter().any(|d| d == n) {
+                            self.clobbered = true;
+                            return;
+                        }
+                        if let Some(e) = init {
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    if self.deps.iter().any(|d| d == binding) {
+                        self.clobbered = true;
+                        return;
+                    }
+                    let prev = self.in_try;
+                    self.in_try = true;
+                    self.visit_stmts(body);
+                    self.in_try = prev;
+                    self.visit_stmts(handler);
+                }
+                Stmt::FunctionDecl { name, .. } => {
+                    if self.deps.iter().any(|d| d == name) {
+                        self.clobbered = true;
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.clobbered {
+                return;
+            }
+            match expr {
+                Expr::Raw(_) | Expr::New(..) => {
+                    self.clobbered = true;
+                }
+                Expr::Arrow(..) => {}
+                Expr::Call(c, _) => {
+                    if !is_readonly_box_callee(c, !self.in_try) {
+                        self.clobbered = true;
+                        return;
+                    }
+                    walk_expr(self, expr);
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    match lhs {
+                        AssignTarget::Ident(id) => {
+                            if self.deps.iter().any(|d| d == id) {
+                                self.clobbered = true;
+                                return;
+                            }
+                        }
+                        AssignTarget::Member(..) | AssignTarget::Index(..) => {
+                            self.clobbered = true;
+                            return;
+                        }
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut check = Check {
+        deps,
+        in_try,
+        clobbered: false,
+    };
+    check.visit_stmt(stmt);
+    !check.clobbered
+}
+
+fn stmt_safe_for_box_last(
+    stmt: &Stmt,
+    target: &str,
+    deps: &[String],
+    inner_is_ident: bool,
+    reads_in_last: usize,
+    in_try: bool,
+) -> bool {
+    let mut remaining = reads_in_last;
+    match stmt {
+        Stmt::ExprStmt(expr)
+        | Stmt::Let(_, Some(expr))
+        | Stmt::Const(_, expr)
+        | Stmt::Return(Some(expr))
+        | Stmt::Throw(expr) => {
+            expr_safe_before_box_reads(expr, target, deps, in_try, &mut remaining) && remaining == 0
+        }
+        other => inner_is_ident && stmt_has_no_clobber_for_box(other, deps, in_try),
+    }
+}
+
+fn replace_box_derefs_in_stmts(stmts: &mut [Stmt], name: &str, replacement: &Expr) {
+    struct Replacer<'a>(&'a str, &'a Expr);
+    impl VisitMut for Replacer<'_> {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
             if !matches!(stmt, Stmt::FunctionDecl { .. }) {
                 walk_stmt_mut(self, stmt);
             }
         }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            walk_expr_mut(self, expr);
-            let Expr::Seq(items) = expr else { return };
-            if items.len() < 2 {
+            if match_box_slot_deref_name(expr) == Some(self.0) {
+                *expr = self.1.clone();
                 return;
             }
-            let n = items.len();
-            let ok = matches!(
-                (&items[n - 2], &items[n - 1]),
-                (Expr::Assign(AssignTarget::Ident(tmp), rhs), Expr::Index(buf, off))
-                    if self.0.get(tmp.as_str()).copied() == Some(3)
-                        && matches!(
-                            rt_shim_call(rhs),
-                            Some((ShimHelper::Box, [ArgOrElem::Value(_)]))
-                        )
-                        && ast_util::ident_member(buf, ptr::BUF) == Some(tmp.as_str())
-                        && ast_util::ident_member(off, ptr::OFF) == Some(tmp.as_str())
-            );
-            if ok {
-                items.pop();
-                if let Some(Expr::Assign(_, rhs)) = items.pop() {
-                    if let Expr::Call(_, mut args) = *rhs {
-                        if let Some(ArgOrElem::Value(arg)) = args.pop() {
-                            items.push(arg);
-                        }
-                    }
-                }
-                if items.len() == 1 {
-                    *expr = items.pop().expect("single");
-                }
+            if !matches!(expr, Expr::Arrow(..)) {
+                walk_expr_mut(self, expr);
             }
         }
     }
-    Collapser(&mentions).visit_stmts_mut(body);
+    Replacer(name, replacement).visit_stmts_mut(stmts);
+}
+
+fn scan_ephemeral_rt_box_usage(
+    body: &[Stmt],
+    locals: &HashSet<String>,
+) -> Option<HashMap<String, usize>> {
+    let mut usage: HashMap<&str, BoxStmtUsage> = HashMap::with_capacity(locals.len());
+    for name in locals {
+        usage.insert(name.as_str(), BoxStmtUsage::default());
+    }
+    struct Scan<'a> {
+        usage: HashMap<&'a str, BoxStmtUsage>,
+        in_closure: bool,
+        has_raw: bool,
+    }
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) if !self.in_closure => {
+                    if let Some(u) = self.usage.get_mut(n.as_str()) {
+                        u.writes += 1;
+                        if u.writes == 1 && u.other == 0 && match_rt_box_call(rhs).is_some() {
+                            u.box_defs += 1;
+                        }
+                    }
+                    self.visit_expr(rhs);
+                }
+                Stmt::Let(n, init) => {
+                    if let Some(u) = self.usage.get_mut(n.as_str()) {
+                        if self.in_closure {
+                            u.other += 1;
+                        } else if let Some(rhs) = init {
+                            u.writes += 1;
+                            if u.writes == 1 && u.other == 0 && match_rt_box_call(rhs).is_some() {
+                                u.box_defs += 1;
+                            }
+                        }
+                    }
+                    if let Some(rhs) = init {
+                        self.visit_expr(rhs);
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(u) = self.usage.get_mut(n.as_str()) {
+                            if self.in_closure || init.is_some() {
+                                u.other += 1;
+                            }
+                        }
+                        if let Some(rhs) = init {
+                            self.visit_expr(rhs);
+                        }
+                    }
+                }
+                Stmt::Const(n, rhs) => {
+                    if let Some(u) = self.usage.get_mut(n.as_str()) {
+                        u.other += 1;
+                    }
+                    self.visit_expr(rhs);
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    if let Some(u) = self.usage.get_mut(binding.as_str()) {
+                        u.other += 1;
+                    }
+                    self.visit_stmts(body);
+                    self.visit_stmts(handler);
+                }
+                Stmt::FunctionDecl { name, body, .. } => {
+                    if let Some(u) = self.usage.get_mut(name.as_str()) {
+                        u.other += 1;
+                    }
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    self.visit_stmts(body);
+                    self.in_closure = prev;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(n) = target {
+                if let Some(u) = self.usage.get_mut(n.as_str()) {
+                    u.other += 1;
+                }
+            } else {
+                walk_assign_target(self, target);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Raw(_)) {
+                self.has_raw = true;
+                return;
+            }
+            if !self.in_closure {
+                if let Expr::Call(callee, args) = expr {
+                    if let Some(n) = match_box_slot_deref_name(callee) {
+                        if let Some(u) = self.usage.get_mut(n) {
+                            u.other += 1;
+                        }
+                    } else {
+                        self.visit_expr(callee);
+                    }
+                    for arg in args {
+                        self.visit_expr(arg.expr());
+                    }
+                    return;
+                }
+                if let Some(n) = match_box_slot_deref_name(expr) {
+                    if let Some(u) = self.usage.get_mut(n) {
+                        u.deref_reads += 1;
+                        return;
+                    }
+                }
+            }
+            match expr {
+                Expr::Ident(n) => {
+                    if let Some(u) = self.usage.get_mut(n.as_str()) {
+                        u.other += 1;
+                    }
+                }
+                Expr::Arrow(_, _) => {
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    walk_expr(self, expr);
+                    self.in_closure = prev;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scan = Scan {
+        usage,
+        in_closure: false,
+        has_raw: false,
+    };
+    scan.visit_stmts(body);
+    if scan.has_raw {
+        return None;
+    }
+    Some(
+        scan.usage
+            .into_iter()
+            .filter(|(_, u)| u.writes == 1 && u.box_defs == 1 && u.deref_reads >= 1 && u.other == 0)
+            .map(|(n, u)| (n.to_owned(), u.deref_reads))
+            .collect(),
+    )
+}
+
+fn walk_fold_ephemeral_rt_box_stmts(
+    stmts: &mut Vec<Stmt>,
+    eligible: &HashMap<String, usize>,
+    in_try: bool,
+    changed: &mut bool,
+) {
+    let mut i = 0;
+    while i < stmts.len() {
+        let matched = match &stmts[i] {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
+                eligible.get(n.as_str()).and_then(|&total| {
+                    match_rt_box_call(rhs).map(|inner| (n.clone(), total, inner.clone()))
+                })
+            }
+            Stmt::Let(n, Some(rhs)) => eligible.get(n.as_str()).and_then(|&total| {
+                match_rt_box_call(rhs).map(|inner| (n.clone(), total, inner.clone()))
+            }),
+            _ => None,
+        };
+        let Some((name, total_reads, inner)) = matched else {
+            i += 1;
+            continue;
+        };
+        let inner_is_ident = matches!(inner, Expr::Ident(_));
+        let inner_ok = if inner_is_ident {
+            true
+        } else if is_box_inner_atom(&inner) || is_strictly_pure_expr(&inner) {
+            total_reads == 1
+        } else {
+            false
+        };
+        if !inner_ok {
+            i += 1;
+            continue;
+        }
+        let mut deps = Vec::new();
+        visit_expr_idents(&inner, &mut |id| {
+            if !deps.iter().any(|d| d == id) {
+                deps.push(id.to_owned());
+            }
+        });
+        let (mut last_use, mut seen, mut reads_in_last) = (None, 0usize, 0usize);
+        for (j, s) in stmts.iter().enumerate().skip(i + 1) {
+            let c = box_stmt_count_derefs(s, &name);
+            if c > 0 {
+                seen += c;
+                last_use = Some(j);
+                reads_in_last = c;
+                if seen == total_reads {
+                    break;
+                }
+            }
+        }
+        if let Some(last) = last_use {
+            let mid_ok = stmts[i + 1..last]
+                .iter()
+                .all(|s| stmt_has_no_clobber_for_box(s, &deps, in_try));
+            let last_ok = mid_ok
+                && seen == total_reads
+                && stmt_safe_for_box_last(
+                    &stmts[last],
+                    &name,
+                    &deps,
+                    inner_is_ident,
+                    reads_in_last,
+                    in_try,
+                );
+            if last_ok {
+                replace_box_derefs_in_stmts(&mut stmts[i + 1..=last], &name, &inner);
+                stmts.remove(i);
+                *changed = true;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                walk_fold_ephemeral_rt_box_stmts(b, eligible, in_try, changed);
+            }
+            Stmt::If(_, tb, eb) => {
+                walk_fold_ephemeral_rt_box_stmts(tb, eligible, in_try, changed);
+                if let Some(eb) = eb {
+                    walk_fold_ephemeral_rt_box_stmts(eb, eligible, in_try, changed);
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                for case in cases {
+                    walk_fold_ephemeral_rt_box_stmts(case.body_mut(), eligible, in_try, changed);
+                }
+            }
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                    walk_fold_ephemeral_rt_box_stmts(b, eligible, in_try, changed);
+                }
+                Stmt::Switch(_, cases) => {
+                    for case in cases {
+                        walk_fold_ephemeral_rt_box_stmts(
+                            case.body_mut(),
+                            eligible,
+                            in_try,
+                            changed,
+                        );
+                    }
+                }
+                _ => {}
+            },
+            Stmt::TryCatch { body, handler, .. } => {
+                walk_fold_ephemeral_rt_box_stmts(body, eligible, true, changed);
+                walk_fold_ephemeral_rt_box_stmts(handler, eligible, in_try, changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fold_ephemeral_rt_box_stmts(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
+    for _round in 0..2 {
+        let Some(eligible) = scan_ephemeral_rt_box_usage(body, locals) else {
+            return;
+        };
+        if eligible.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        walk_fold_ephemeral_rt_box_stmts(body, &eligible, false, &mut changed);
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Collapses ephemeral `__rt.box` derefs into `inner`:
+/// 1. Inline `(tmp = __rt.box(inner), tmp.$b[tmp.$o])` when `tmp` is a single-use local or
+///    immediately overwritten by the enclosing assignment `tmp = { ... }` with no intervening read;
+/// 2. Separate-statement `tmp = __rt.box(inner); ... tmp.$b[tmp.$o]` when `tmp` never escapes and
+///    no intervening heap write, call, or dependency clobber precedes the last `tmp.$b[tmp.$o]`.
+pub(super) fn collapse_ephemeral_rt_box_deref(
+    body: &mut Vec<Stmt>,
+    uninit_locals: &HashSet<String>,
+    all_locals: &HashSet<String>,
+) {
+    let mentions = tally_local_ident_mentions(body, uninit_locals);
+    if mentions.values().any(|&c| c == 3) {
+        struct Collapser<'a>(&'a HashMap<&'a str, usize>);
+        impl VisitMut for Collapser<'_> {
+            fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+                if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                    walk_stmt_mut(self, stmt);
+                }
+            }
+            fn visit_expr_mut(&mut self, expr: &mut Expr) {
+                walk_expr_mut(self, expr);
+                let Expr::Seq(items) = expr else { return };
+                if items.len() < 2 {
+                    return;
+                }
+                let n = items.len();
+                let target_ok = match &items[n - 2] {
+                    Expr::Assign(AssignTarget::Ident(tmp), _) => {
+                        self.0.get(tmp.as_str()).copied() == Some(3)
+                    }
+                    _ => false,
+                };
+                if target_ok {
+                    let _ = try_collapse_seq_rt_box_for(expr, None);
+                }
+            }
+        }
+        Collapser(&mentions).visit_stmts_mut(body);
+    }
+
+    let (closure_idents, has_raw) = collect_closure_idents_and_raw(body);
+    if !has_raw && !all_locals.is_empty() {
+        collapse_overwritten_rt_box_stmts(body, all_locals, &closure_idents, false);
+    }
+
+    let mut stmt_candidates = uninit_locals.clone();
+    for stmt in body.iter() {
+        if let Stmt::Let(n, Some(rhs)) = stmt {
+            if match_rt_box_call(rhs).is_some() {
+                stmt_candidates.insert(n.clone());
+            }
+        }
+    }
+    if !stmt_candidates.is_empty() {
+        fold_ephemeral_rt_box_stmts(body, &stmt_candidates);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -979,7 +1809,8 @@ mod tests {
             ),
             Stmt::Return(Some(jsast::id("g"))),
         ];
-        collapse_ephemeral_rt_box_deref(&mut box_body, &["f".to_owned()].into_iter().collect());
+        let box_locals: HashSet<String> = ["f".to_owned()].into_iter().collect();
+        collapse_ephemeral_rt_box_deref(&mut box_body, &box_locals, &box_locals);
         assert!(jsast::stmt_to_string(&Stmt::Block(box_body)).contains("g = obj.v;"));
 
         let mut unbox_body = vec![
@@ -999,5 +1830,167 @@ mod tests {
         unbox_single_slot_array_locals_in_body(&mut unbox_body, &["a1".to_owned()]);
         let ujs = jsast::stmt_to_string(&Stmt::Block(unbox_body));
         assert!(ujs.contains("m = a1;") && !ujs.contains("m[0]") && ujs.contains("esc = []"));
+    }
+
+    #[test]
+    fn ephemeral_rt_box_deref_collapses_stmt_and_overwritten_seq_and_fails_closed() {
+        // Positive 1: separate-statement `t = __rt.box(x); y = { $p: t.$b[t.$o], $m: v };`
+        let mut sep_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("t"),
+                call_rt(ShimHelper::Box, vec![jsast::id("x")]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("y"),
+                jsast::object_of(vec![
+                    ("$p", ptr::slot_element(jsast::id("t"))),
+                    ("$m", jsast::id("v")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("y"))),
+        ];
+        let uninit: HashSet<String> = ["t", "y"].into_iter().map(str::to_owned).collect();
+        let all: HashSet<String> = ["t", "y", "x", "v"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        collapse_ephemeral_rt_box_deref(&mut sep_body, &uninit, &all);
+        let sep_js = jsast::stmt_to_string(&Stmt::Block(sep_body));
+        assert!(
+            !sep_js.contains("__rt.box") && sep_js.contains("$p: x"),
+            "separate-statement ephemeral __rt.box must collapse:\n{sep_js}"
+        );
+
+        // Positive 2: separate-statement feeding argument of outer call `return __rt.box_new({ $p: t.$b[t.$o], $m: v });`
+        let mut call_arg_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("t"),
+                call_rt(ShimHelper::Box, vec![jsast::id("d")]),
+            ),
+            Stmt::Return(Some(call_rt(
+                ShimHelper::BoxNew,
+                vec![jsast::object_of(vec![
+                    ("$p", ptr::slot_element(jsast::id("t"))),
+                    ("$m", jsast::id("v")),
+                ])],
+            ))),
+        ];
+        collapse_ephemeral_rt_box_deref(&mut call_arg_body, &uninit, &all);
+        let call_arg_js = jsast::stmt_to_string(&Stmt::Block(call_arg_body));
+        assert!(
+            !call_arg_js.contains("__rt.box(") && call_arg_js.contains("$p: d"),
+            "ephemeral __rt.box read before outer call invocation must collapse:\n{call_arg_js}"
+        );
+
+        // Positive 3: overwritten local/param `d = { $p: (d = __rt.box(d), d.$b[d.$o]), $m: v };`
+        let mut ovw_body = vec![
+            jsast::assign_stmt(AssignTarget::ident("d"), jsast::array(vec![jsast::id("d")])),
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::object_of(vec![
+                    (
+                        "$p",
+                        Expr::Seq(vec![
+                            Expr::Assign(
+                                AssignTarget::ident("d"),
+                                Box::new(call_rt(ShimHelper::Box, vec![jsast::id("d")])),
+                            ),
+                            ptr::slot_element(jsast::id("d")),
+                        ]),
+                    ),
+                    ("$m", jsast::id("v")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("d"))),
+        ];
+        let empty_uninit: HashSet<String> = HashSet::new();
+        let param_all: HashSet<String> = ["d", "v"].into_iter().map(str::to_owned).collect();
+        collapse_ephemeral_rt_box_deref(&mut ovw_body, &empty_uninit, &param_all);
+        let ovw_js = jsast::stmt_to_string(&Stmt::Block(ovw_body));
+        assert!(
+            !ovw_js.contains("__rt.box") && ovw_js.contains("$p: d"),
+            "overwritten enclosing assignment ephemeral __rt.box must collapse:\n{ovw_js}"
+        );
+
+        // Negative 1: `t` escapes -> MUST NOT collapse.
+        let mut esc_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("t"),
+                call_rt(ShimHelper::Box, vec![jsast::id("x")]),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![jsast::id("t")])),
+            Stmt::Return(Some(ptr::slot_element(jsast::id("t")))),
+        ];
+        collapse_ephemeral_rt_box_deref(&mut esc_body, &uninit, &all);
+        let esc_js = jsast::stmt_to_string(&Stmt::Block(esc_body));
+        assert!(
+            esc_js.contains("__rt.box"),
+            "escaping __rt.box local MUST NOT collapse:\n{esc_js}"
+        );
+
+        // Negative 2: mutated through `$b` (`t.$b[t.$o] = z`) -> MUST NOT collapse.
+        let mut mut_slot_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("t"),
+                call_rt(ShimHelper::Box, vec![jsast::id("x")]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::index(ptr::slot_buf(jsast::id("t")), ptr::slot_off(jsast::id("t"))),
+                jsast::id("z"),
+            ),
+            Stmt::Return(Some(ptr::slot_element(jsast::id("t")))),
+        ];
+        collapse_ephemeral_rt_box_deref(&mut mut_slot_body, &uninit, &all);
+        let mut_slot_js = jsast::stmt_to_string(&Stmt::Block(mut_slot_body));
+        assert!(
+            mut_slot_js.contains("__rt.box"),
+            "mutated __rt.box slot MUST NOT collapse:\n{mut_slot_js}"
+        );
+
+        // Negative 3: intervening heap write before `t.$b[t.$o]` -> MUST NOT collapse (`_boxes` aliasing).
+        let mut heap_write_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("t"),
+                call_rt(ShimHelper::Box, vec![jsast::id("x")]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("arr"), jsast::num(0.0)),
+                jsast::id("z"),
+            ),
+            Stmt::Return(Some(ptr::slot_element(jsast::id("t")))),
+        ];
+        collapse_ephemeral_rt_box_deref(&mut heap_write_body, &uninit, &all);
+        let heap_write_js = jsast::stmt_to_string(&Stmt::Block(heap_write_body));
+        assert!(
+            heap_write_js.contains("__rt.box"),
+            "intervening heap write before __rt.box read MUST NOT collapse:\n{heap_write_js}"
+        );
+
+        // Negative 4: overwritten `d` read later in sibling property `$m: d` -> MUST NOT collapse.
+        let mut sibling_read_body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::object_of(vec![
+                    (
+                        "$p",
+                        Expr::Seq(vec![
+                            Expr::Assign(
+                                AssignTarget::ident("d"),
+                                Box::new(call_rt(ShimHelper::Box, vec![jsast::id("d")])),
+                            ),
+                            ptr::slot_element(jsast::id("d")),
+                        ]),
+                    ),
+                    ("$m", jsast::id("d")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("d"))),
+        ];
+        collapse_ephemeral_rt_box_deref(&mut sibling_read_body, &empty_uninit, &param_all);
+        let sibling_js = jsast::stmt_to_string(&Stmt::Block(sibling_read_body));
+        assert!(
+            sibling_js.contains("__rt.box"),
+            "subsequent sibling read of overwritten local MUST NOT collapse:\n{sibling_js}"
+        );
     }
 }

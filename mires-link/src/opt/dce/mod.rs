@@ -1210,7 +1210,8 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
                 }
             }
             if cache.presence(func, table).has(OpPresence::PLAIN_OPS) {
-                let outcome = cleanup::remove_dead_ops(func, policy.pure_call, interns, scratch);
+                let outcome =
+                    cleanup::remove_dead_ops(func, table, policy.pure_call, interns, scratch);
                 dead_ops_changed = cache.record_ops(outcome.changed, 0);
                 deleted_any |= dead_ops_changed;
                 all_values_alive = outcome.all_values_alive;

@@ -935,8 +935,9 @@ test("slice_sort is spec-stable, updates _boxes on heap blocks, preserves buf on
   }
   rt.dealloc(raw, 32, 8);
 
-  // 3. Throwing comparator leaves buf completely untouched with interior mutations preserved
+  // 3. Throwing comparator leaves buf as a valid permutation with interior mutations preserved
   const items = [{ k: 3, seen: 0 }, { k: 1, seen: 0 }, { k: 2, seen: 0 }];
+  const itemsSnap = items.slice();
   let calls = 0;
   assert.throws(() => {
     rt.slice_sort_ind(
@@ -952,7 +953,9 @@ test("slice_sort is spec-stable, updates _boxes on heap blocks, preserves buf on
         return a.k < b.k;
       });
   }, /cmp-throw/);
-  assert.deepEqual(items.map((x) => x.k), [3, 1, 2]);
+  assert.deepEqual(items.map((x) => x.k).sort((a, b) => a - b), [1, 2, 3]);
+  assert.equal(new Set(items).size, 3);
+  for (const el of itemsSnap) assert.ok(items.includes(el));
   assert.equal(items.reduce((acc, x) => acc + x.seen, 0), 4);
 
   // 4. _bsub_* parent-slice propagation in bstr_get / bstr_get_from / bstr_get_to
@@ -1250,7 +1253,8 @@ test("slice_sort direct-value sort preserves stability, panic safety, and _boxes
   rt.slice_sort_val(nums, 1, 5, null, (_, a, b) => a.$b[a.$o] < b.$b[b.$o]);
   assert.deepEqual(nums, [99, 1, 2, 3, 4, 5, 88]);
 
-  // 3. Exception safety: comparator throwing midway must not partially mutate `buf`.
+  // 3. Exception safety: comparator throwing midway leaves a valid permutation on `len <= 16`
+  //    and leaves `buf` untouched on `len > 16`.
   const orig = [
     { k: 3, id: 0 },
     { k: 1, id: 1 },
@@ -1270,7 +1274,20 @@ test("slice_sort direct-value sort preserves stability, panic safety, and _boxes
         return a.k < b.k;
       });
   }, /boom/);
-  assert.deepEqual(orig, snap);
+  assert.equal(orig.length, snap.length);
+  assert.equal(new Set(orig).size, snap.length);
+  for (const el of snap) assert.ok(orig.includes(el));
+
+  const origLarge = Array.from({ length: 20 }, (_, i) => ({ k: 20 - i, id: i }));
+  const snapLarge = origLarge.slice();
+  let largeCalls = 0;
+  assert.throws(() => {
+    rt.slice_sort_ind(origLarge, 0, origLarge.length, null, (_, a, b) => {
+      if (++largeCalls === 5) throw new Error("boom-large");
+      return a.k < b.k;
+    });
+  }, /boom-large/);
+  assert.deepEqual(origLarge, snapLarge);
 
   // 4. Heap-allocated indirect slice updates `_boxes` after permutation.
   const cloneObj = (o) => ({ k: o.k, id: o.id });
@@ -2642,6 +2659,84 @@ test("Wave 1A: slice_sort preserves recorded pointer identities and updates _box
       assert.equal(slot.$o, i);
       assert.equal(rt.ptr_eq(stack[i], { $b: stack, $o: i }), true);
     }
+
+    // 2d. Untracked NativeVec must NOT get `_boxes` symbols attached during `slice_sort_ind`.
+    let uSeq = 0;
+    const untracked = rt.nv_zeroed_arr_fn(len, 8, 100, () => ({ k: len - uSeq, id: uSeq++ }));
+    rt.slice_sort_ind(untracked.buf, 0, len, null, (_, a, b) => a.k < b.k);
+    for (let i = 0; i < len; i++) {
+      assert.equal(untracked.buf[i].k, i + 1);
+      assert.deepEqual(
+        Object.getOwnPropertySymbols(untracked.buf[i]),
+        [],
+        `untracked NativeVec len=${len} idx=${i} must not attach _boxes symbols`,
+      );
+      assert.equal(rt._boxes.get(untracked.buf[i]), undefined);
+    }
+  }
+
+  // 3. Already-sorted slices (len > 16) return cleanly without permuting across val/ind/str.
+  const sortedVals = Array.from({ length: 32 }, (_, i) => i * 2);
+  let valCmps = 0;
+  rt.slice_sort_val(sortedVals, 0, 32, null, (_, a, b) => {
+    valCmps++;
+    return a.$b[a.$o] < b.$b[b.$o];
+  });
+  assert.equal(valCmps, 31);
+  assert.deepEqual(sortedVals, Array.from({ length: 32 }, (_, i) => i * 2));
+
+  const sortedInds = Array.from({ length: 32 }, (_, i) => ({ k: i >> 1, id: i }));
+  let indCmps = 0;
+  rt.slice_sort_ind(sortedInds, 0, 32, null, (_, a, b) => {
+    indCmps++;
+    return a.k < b.k;
+  });
+  assert.equal(indCmps, 31);
+  assert.deepEqual(
+    sortedInds.map((x) => x.id),
+    Array.from({ length: 32 }, (_, i) => i),
+  );
+
+  const sortedStrs = Array.from({ length: 32 }, (_, i) => String(i).padStart(3, "0"));
+  rt.slice_sort_str(sortedStrs, 0, 32, false);
+  assert.deepEqual(
+    sortedStrs,
+    Array.from({ length: 32 }, (_, i) => String(i).padStart(3, "0")),
+  );
+
+  const sortedNstrs = Array.from({ length: 32 }, (_, i) => ({
+    s: String(i).padStart(3, "0"),
+    cap: i,
+  }));
+  rt.slice_sort_str(sortedNstrs, 0, 32, true);
+  assert.deepEqual(
+    sortedNstrs.map((x) => x.cap),
+    Array.from({ length: 32 }, (_, i) => i),
+  );
+  for (const x of sortedNstrs) {
+    assert.deepEqual(Object.getOwnPropertySymbols(x), []);
+  }
+
+  // 4. Panic-safe `len <= 16` indirect sort keeps a valid permutation and synced `_boxes` on throw.
+  let pSeq = 0;
+  const panicVec = rt.nv_zeroed_arr_fn_tracked(8, 8, 100, () => ({ k: 8 - pSeq, id: pSeq++ }));
+  let cmpCalls = 0;
+  assert.throws(
+    () =>
+      rt.slice_sort_ind(panicVec.buf, 0, 8, null, (_, a, b) => {
+        if (++cmpCalls === 5) throw new Error("boom");
+        return a.k < b.k;
+      }),
+    /boom/,
+  );
+  assert.deepEqual(
+    panicVec.buf.map((x) => x.id).sort((a, b) => a - b),
+    [0, 1, 2, 3, 4, 5, 6, 7],
+  );
+  for (let i = 0; i < 8; i++) {
+    const slot = rt._boxes.get(panicVec.buf[i]);
+    assert.equal(slot.$b, panicVec.buf);
+    assert.equal(slot.$o, i);
   }
 });
 

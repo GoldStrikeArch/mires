@@ -4921,7 +4921,7 @@ fn worklist_dead_op_sweep_cascades_deep_value_and_cell_chains_in_one_call() {
     func.verify(&tbl).expect("initial IR verifies");
 
     let mut scratch = super::DceScratch::default();
-    assert!(cleanup::remove_dead_ops(&mut func, None, None, &mut scratch).changed);
+    assert!(cleanup::remove_dead_ops(&mut func, &tbl, None, None, &mut scratch).changed);
     cleanup::compact_values(&mut func);
     func.verify(&tbl).expect("swept IR verifies");
     assert_eq!(func.blocks[entry].plain_ops.len(), 1);
@@ -4931,7 +4931,7 @@ fn worklist_dead_op_sweep_cascades_deep_value_and_cell_chains_in_one_call() {
     ));
     assert_eq!(func.values.len(), 1);
     // Second sweep is a clean no-op.
-    assert!(!cleanup::remove_dead_ops(&mut func, None, None, &mut scratch).changed);
+    assert!(!cleanup::remove_dead_ops(&mut func, &tbl, None, None, &mut scratch).changed);
 }
 
 #[test]

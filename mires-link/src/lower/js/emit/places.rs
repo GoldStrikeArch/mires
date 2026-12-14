@@ -130,6 +130,28 @@ impl<'a> JsCx<'a> {
                     self.bind_scalar_result(result, Vec::new(), expr, false)
                         .map(Some)
                 }
+                super::super::ptr::PtrToIntRootPlan::OddTagOnly {
+                    source,
+                    signed,
+                    eager_temp,
+                } => {
+                    if self.is_inline(result) {
+                        if !matches!(op.kind, OpKind::Intrinsic { .. }) {
+                            return Ok(Some(Vec::new()));
+                        }
+                        let expr = self.emit_ptr_odd_tag_only_expr(source, signed)?;
+                        if eager_temp {
+                            let (bind, tmp) = self.temp(expr);
+                            self.cache_expr(result, tmp);
+                            return Ok(Some(vec![bind]));
+                        }
+                        self.cache_expr(result, expr);
+                        return Ok(Some(Vec::new()));
+                    }
+                    let expr = self.emit_ptr_odd_tag_only_expr(source, signed)?;
+                    self.bind_scalar_result(result, Vec::new(), expr, false)
+                        .map(Some)
+                }
             };
         }
         if let Some(&info) = self.ptr_to_int().addr_diffs.get(&result) {
@@ -183,6 +205,33 @@ impl<'a> JsCx<'a> {
                 jsast::num(source.stride as f64),
                 jsast::num(f64::from(mask)),
             ],
+        ))
+    }
+
+    pub(super) fn emit_ptr_odd_tag_only_expr(
+        &mut self,
+        source: super::super::ptr::PtrToIntSource,
+        signed: bool,
+    ) -> Res<Expr> {
+        let ptr_expr = self.expr_of(source.ptr)?;
+        let (setup, dup_ptr) = if super::super::ptr::is_duplicable_ptr(&ptr_expr) {
+            (None, ptr_expr)
+        } else {
+            self.reread(ptr_expr, &[])
+        };
+        let is_num = jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(jsast::UnOp::TypeOf, dup_ptr.clone()),
+            jsast::string("number"),
+        );
+        let wrapped = if signed {
+            jsast::i32_wrap(dup_ptr)
+        } else {
+            jsast::u32_wrap(dup_ptr)
+        };
+        Ok(super::super::ptr::sequenced(
+            setup,
+            jsast::cond(is_num, wrapped, jsast::num(0.0)),
         ))
     }
 

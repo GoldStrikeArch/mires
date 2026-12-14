@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::arena::{find_counted_push_loop_len, ReturnVecLen};
+use crate::analysis::effects::{classify_pure_js_string_op, PureJsStringOp};
 use crate::analysis::heap::{is_direct_global_vec_ty, is_global_vec_ty, is_vec_len_field};
 use crate::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
@@ -702,38 +703,7 @@ impl Analysis {
             }
 
             for op in func.blocks[block].all_ops() {
-                // Track `CellStore` exact lengths for unmutated local `Vec` cells, and invalidate
-                // `block_root_len` on any length-mutating op!
-                match &op.kind {
-                    OpKind::CellStore { cell, v }
-                        if is_global_vec_ty(table, func.cells[*cell].ty) =>
-                    {
-                        let cv = self.canon(*v);
-                        tracker.store_to_cell(*cell, *v, cv);
-                    }
-                    OpKind::Call { semantic, .. } if !is_vec_len_preserving_call(semantic) => {
-                        tracker.block_root_len.clear();
-                    }
-                    OpKind::Intrinsic { .. } => {
-                        tracker.block_root_len.clear();
-                    }
-                    OpKind::SetField { .. } | OpKind::StoreThrough { .. }
-                        if matches!(
-                            &op.kind,
-                            OpKind::SetField { base, .. }
-                                if is_global_vec_ty(table, func.values[*base].ty)
-                        ) || matches!(
-                            &op.kind,
-                            OpKind::StoreThrough { ptr, .. }
-                                if table
-                                    .pointee(func.values[*ptr].ty)
-                                    .is_some_and(|pt| is_global_vec_ty(table, pt))
-                        ) =>
-                    {
-                        tracker.block_root_len.clear();
-                    }
-                    _ => {}
-                }
+                self.update_vec_tracker_for_op(ctx, tracker, op);
 
                 let Some(result) = op.result else {
                     continue;
@@ -847,8 +817,14 @@ impl Analysis {
                         continue;
                     }
                     OpKind::Call { .. } => {
-                        self.number_vec_call(ctx, tracker, result, &op.kind);
-                        continue;
+                        if let Some(key) =
+                            self.number_pure_js_string_call(ctx, result, ty, &op.kind)
+                        {
+                            key
+                        } else {
+                            self.number_vec_call(ctx, tracker, result, &op.kind);
+                            continue;
+                        }
                     }
                     OpKind::Unary {
                         op: UnaryOp::PtrMetadata,
@@ -903,6 +879,72 @@ impl Analysis {
                 self.canon[result] = *entry;
             }
         }
+    }
+
+    fn update_vec_tracker_for_op(
+        &self,
+        ctx: RangeInputs<'_>,
+        tracker: &mut VecLenTracker,
+        op: &mires_jir_ssa::repr::Op,
+    ) {
+        let func = ctx.func;
+        let table = ctx.table;
+        let interns = ctx.interns;
+        match &op.kind {
+            OpKind::CellStore { cell, v } if is_global_vec_ty(table, func.cells[*cell].ty) => {
+                let cv = self.canon(*v);
+                tracker.store_to_cell(*cell, *v, cv);
+            }
+            OpKind::Call { semantic, args, .. }
+                if !is_vec_len_preserving_call(semantic)
+                    && !interns.is_some_and(|i| {
+                        classify_pure_js_string_op(func, table, i, semantic, args, op.result)
+                            .is_some()
+                    }) =>
+            {
+                tracker.block_root_len.clear();
+            }
+            OpKind::Intrinsic { .. } => {
+                tracker.block_root_len.clear();
+            }
+            OpKind::SetField { .. } | OpKind::StoreThrough { .. }
+                if matches!(
+                    &op.kind,
+                    OpKind::SetField { base, .. }
+                        if is_global_vec_ty(table, func.values[*base].ty)
+                ) || matches!(
+                    &op.kind,
+                    OpKind::StoreThrough { ptr, .. }
+                        if table
+                            .pointee(func.values[*ptr].ty)
+                            .is_some_and(|pt| is_global_vec_ty(table, pt))
+                ) =>
+            {
+                tracker.block_root_len.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn number_pure_js_string_call(
+        &self,
+        ctx: RangeInputs<'_>,
+        result: ValueId,
+        ty: TypeId,
+        kind: &OpKind,
+    ) -> Option<SimpleGvnKey> {
+        let OpKind::Call { semantic, args, .. } = kind else {
+            return None;
+        };
+        let interns = ctx.interns?;
+        let pure_op =
+            classify_pure_js_string_op(ctx.func, ctx.table, interns, semantic, args, Some(result))?;
+        Some(match pure_op {
+            PureJsStringOp::Len => SimpleGvnKey::JsStringLen(self.canon(args[0]).0, ty),
+            PureJsStringOp::CharCodeAt => {
+                SimpleGvnKey::JsStringCharCodeAt(self.canon(args[0]).0, self.canon(args[1]).0, ty)
+            }
+        })
     }
 
     fn number_vec_call(

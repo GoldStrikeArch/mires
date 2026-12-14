@@ -2314,21 +2314,38 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         grow_no_addr.names
     );
 
-    // 4. `_track_elem` / `_track_field` elide `_boxes` without readers and keep `_boxes` with `addr`.
+    // 4. `_track_elem` / `_track_field` / `t_box_new_tracked` elide `_boxes` without readers and
+    //    keep `_boxes` with `addr` or `dyn_from_raw`.
     let track_no_reader = bundle::emit_minimal_shim_from_with_options(
         runtime_shim::shim(),
-        &set(&["_track_elem", "_track_field"]),
+        &set(&["_track_elem", "_track_field", "t_box_new_tracked"]),
         RuntimeFormat::EsmModule,
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::NonEnumerable,
         },
     )
-    .expect("emit _track_elem + _track_field without addr");
+    .expect("emit _track_elem + _track_field + t_box_new_tracked without reader");
     assert!(
         track_no_reader.source.contains("const $rt__boxes = null;"),
         "without _boxes readers, _boxes must elide to null:\n{}",
         track_no_reader.source
+    );
+    let track_no_reader_min = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["_track_elem", "_track_field", "t_box_new_tracked"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit minified _track_elem + _track_field + t_box_new_tracked without reader");
+    assert!(
+        !track_no_reader_min.names.iter().any(|n| n == "_boxes")
+            && !track_no_reader_min.names.iter().any(|n| n == "_boxed"),
+        "minified without _boxes readers must prune _boxes and _boxed completely: {:?}",
+        track_no_reader_min.names
     );
     let track_with_addr = bundle::emit_minimal_shim_from_with_options(
         runtime_shim::shim(),
@@ -2344,5 +2361,55 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         !track_with_addr.source.contains("const $rt__boxes = null;"),
         "with addr present, _track_elem must keep live _boxes:\n{}",
         track_with_addr.source
+    );
+    let box_with_dyn = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["t_box_new_tracked", "dyn_from_raw"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit t_box_new_tracked + dyn_from_raw");
+    assert!(
+        box_with_dyn.names.iter().any(|n| n == "_boxes")
+            && !box_with_dyn.source.contains("const $rt__boxes = null;"),
+        "with dyn_from_raw present, t_box_new_tracked must keep live _boxes:\n{}",
+        box_with_dyn.source
+    );
+
+    // 5. `sync_boxes` specializes to an empty no-op and prunes `_boxes` when no `_boxes` writer
+    //    is reachable, while keeping live `_boxes` when a writer (`erase_indirect`) is present.
+    let sync_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["sync_boxes"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit sync_boxes alone");
+    assert!(
+        !sync_only.names.iter().any(|n| n == "_boxes"),
+        "sync_boxes alone must prune _boxes completely: {:?}",
+        sync_only.names
+    );
+    let sync_with_writer = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["sync_boxes", "erase_indirect"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit sync_boxes + erase_indirect");
+    assert!(
+        sync_with_writer.names.iter().any(|n| n == "_boxes")
+            && !sync_with_writer.source.contains("const $rt__boxes = null;"),
+        "sync_boxes with erase_indirect must keep live _boxes:\n{}",
+        sync_with_writer.source
     );
 }

@@ -13,7 +13,7 @@ use super::super::value::{self, is_slot_pointee, size_of};
 use super::super::{match_shim_member, shim_call, JsCx, Res};
 use super::{
     is_non_object_literal, parse_slot_literal, peel_seq, peel_seq_ref, peel_seq_stmts, prop_access,
-    sequenced_vec, slot_element_unwrapped, unwrap_offset_cond, unwrap_rt_box, RawPtrExpr, SlotExpr,
+    sequenced_vec, slot_element_read, unwrap_offset_cond, unwrap_rt_box, RawPtrExpr, SlotExpr,
     SlotLiteralKind,
 };
 
@@ -1289,7 +1289,7 @@ impl<'a> JsCx<'a> {
                 return inlined;
             }
         }
-        slot_element_unwrapped(self, pointer)
+        slot_element_read(self, pointer)
     }
 
     /// Rewrites a syntactic `__rt.unscale_scalar(src, size, mk, kind[, tfp])` read using the

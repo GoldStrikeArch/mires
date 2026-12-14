@@ -66,6 +66,7 @@ enum SpecializationGuard {
     TailRefBoxes,
     Rc,
     Blocks,
+    Boxes,
 }
 
 pub(super) struct ElidedSpecialization {
@@ -106,6 +107,41 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
         replacement: ElidedMember::ExprFn {
             params: "()",
             expr: "undefined",
+            paren_in_arrow: false,
+        },
+    },
+    ElidedSpecialization {
+        member: "sync_boxes",
+        guard: SpecializationGuard::Boxes,
+        replacement: ElidedMember::BlockFn {
+            params: "()",
+            body: "",
+        },
+    },
+    ElidedSpecialization {
+        member: "t_box_new_tracked",
+        guard: SpecializationGuard::Boxes,
+        replacement: ElidedMember::ExprFn {
+            params: "(x)",
+            expr: "{ $b: [x], $o: 0 }",
+            paren_in_arrow: true,
+        },
+    },
+    ElidedSpecialization {
+        member: "_track_elem",
+        guard: SpecializationGuard::Boxes,
+        replacement: ElidedMember::ExprFn {
+            params: "(buf, idx)",
+            expr: "buf[idx]",
+            paren_in_arrow: false,
+        },
+    },
+    ElidedSpecialization {
+        member: "_track_field",
+        guard: SpecializationGuard::Boxes,
+        replacement: ElidedMember::ExprFn {
+            params: "(obj, key)",
+            expr: "typeof key === \"string\" && !Object.prototype.hasOwnProperty.call(obj, key) ? undefined : obj[key]",
             paren_in_arrow: false,
         },
     },
@@ -150,7 +186,9 @@ impl ElisionPlan {
                         || ((has("tail_ref")
                             || has("_track_elem")
                             || has("_track_field")
-                            || has("array_ref"))
+                            || has("array_ref")
+                            || has("t_box_new_tracked")
+                            || has("t_box_new_blk_tracked"))
                             && !elide_tail_ref_boxes)
                         || (has("tail_slice") && !elide_rc)
                 }
@@ -189,6 +227,7 @@ impl ElisionPlan {
             SpecializationGuard::TailRefBoxes => self.elide_tail_ref_boxes,
             SpecializationGuard::Rc => self.elide_rc,
             SpecializationGuard::Blocks => self.elide_blocks,
+            SpecializationGuard::Boxes => self.elide_boxes,
         }
     }
 

@@ -82,6 +82,13 @@ pub fn lower(
             return Ok(Lowered::Done(stmts));
         }
     }
+    if name == "compare_bytes" && args.len() == 3 {
+        if let Some(result) = op.result {
+            if let Some(plan) = cx.scalar_compare_eq().compare_ops.get(&result).copied() {
+                return mem::lower_scalar_compare_eq(cx, plan);
+            }
+        }
+    }
     let result_ty = op.result.map(|result| cx.ty_of(result)).transpose()?;
     let int32_only = op.result.is_some_and(|result| cx.is_int32_only(result));
     let smi_i31 = op.result.is_some_and(|result| cx.is_smi_i31_u32(result));

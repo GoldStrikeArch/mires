@@ -700,6 +700,21 @@ impl Analysis {
                             .unwrap_or(func.values[args[0]].ty);
                         self.vec_len_bound(table, vec_ty, bits).or(top)
                     }
+                    CallSemantic::Host(_)
+                        if bits >= 32
+                            && ctx.interns.is_some_and(|interns| {
+                                crate::analysis::effects::classify_pure_js_string_op(
+                                    func,
+                                    table,
+                                    interns,
+                                    semantic,
+                                    args,
+                                    Some(result),
+                                ) == Some(crate::analysis::effects::PureJsStringOp::Len)
+                            }) =>
+                    {
+                        Some(Iv::full(width_max(bits - 1)))
+                    }
                     _ => top,
                 }
             }

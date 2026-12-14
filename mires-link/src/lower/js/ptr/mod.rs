@@ -19,6 +19,7 @@ pub(crate) mod cast_partition_facts;
 mod offset;
 mod ptr_to_int;
 mod read_write;
+mod scalar_cmp;
 mod str_hybrid;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,9 @@ pub(super) use ptr_to_int::{
 pub(super) use read_write::{
     flat_byte_buf_guard, le_byte_load_32, le_byte_load_64_pair, le_byte_store_stmts, offset_plus,
     scalar_int_le_spec,
+};
+pub(super) use scalar_cmp::{
+    analyze_scalar_compare_eq, ScalarCompareEqAnalysis, ScalarCompareEqPlan, ScalarCompareLen,
 };
 pub(super) use use_index::PtrUseIndex;
 pub(super) use window::{parse_slice_literal, parse_slot_literal, SlotLiteralKind};
