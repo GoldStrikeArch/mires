@@ -775,6 +775,266 @@ mod cell_demotion_tests {
     }
 
     #[test]
+    fn promotes_loop_carried_read_only_cell_borrow_and_rejects_mixed_or_reallocated() {
+        let interns = world();
+        let table = &interns.types;
+        let sig = Signature {
+            arguments: vec![I32, I32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+
+        // 1. Positive: loop-carried `&cell` across a loop header `BlockParam` with read-only
+        //    `Deref` promotes to `CellLoad`, lets DCE prune the dead `BlockParam` + `BorrowView`,
+        //    and lets `unbox_cells` unbox the cell completely.
+        {
+            let mut b = FuncBuilder::new(item(901), sig.clone());
+            let init_v = b.param(I32, O);
+            let n = b.param(I32, O);
+            let cell = b.cell(I32, true, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: init_v }, O);
+            let r0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                O,
+            );
+            let zero = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                I32,
+                O,
+            );
+            let lp = b.block();
+            let exit = b.block();
+            let p_ref = b.block_param(lp, REF_I32, O);
+            let p_i = b.block_param(lp, I32, O);
+            let p_acc = b.block_param(lp, I32, O);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Goto(BlockTarget {
+                    block: lp,
+                    args: vec![r0, zero, zero],
+                }),
+            );
+            let loaded = b.op(lp, OpKind::Deref(p_ref), I32, O);
+            let next_acc = b.op(
+                lp,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p_acc,
+                    r: loaded,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            let one = b.op(
+                lp,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                I32,
+                O,
+            );
+            let next_i = b.op(
+                lp,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p_i,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            let cond = b.op(
+                lp,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: next_i,
+                    r: n,
+                    ty: I32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                lp,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: lp,
+                            args: vec![p_ref, next_i, next_acc],
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: exit,
+                        args: vec![next_acc],
+                    },
+                },
+            );
+            let out = b.block_param(exit, I32, O);
+            b.terminate(exit, RTerm::Return(Some(out)));
+
+            let mut func = b.finish();
+            func.verify(table).expect("pre verify");
+            assert!(super::super::promote_cell_borrows(&mut func, table));
+            func.verify(table).expect("post promote verify");
+            let mut witnesses = Vec::new();
+            let _ = crate::opt::dce::run_with_interns(
+                &mut func,
+                table,
+                &interns,
+                &crate::opt::dce::Options::default(),
+                &mut witnesses,
+            );
+            func.verify(table).expect("post dce verify");
+            crate::opt::witness::check_all(&witnesses, &func, table).expect("witnesses check");
+            let _ = super::super::unbox_cells(&mut func, table);
+            func.verify(table).expect("post unbox verify");
+            assert!(
+                !func.cells[CellId(0)].boxed,
+                "loop-carried read-only cell borrow must unbox after promotion + DCE"
+            );
+        }
+
+        // 2. Negative: block param merging borrows of TWO DIFFERENT cells must NOT promote.
+        {
+            let mut b = FuncBuilder::new(item(902), sig.clone());
+            let a = b.param(I32, O);
+            let c_arg = b.param(I32, O);
+            let c0 = b.cell(I32, true, O);
+            let c1 = b.cell(I32, true, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c0), O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell: c0, v: a }, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c1), O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore { cell: c1, v: c_arg },
+                O,
+            );
+            let r0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Cell(c0),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                O,
+            );
+            let r1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Cell(c1),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                O,
+            );
+            let join = b.block();
+            let p_ref = b.block_param(join, REF_I32, O);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: a,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase {
+                        value: 0,
+                        target: BlockTarget {
+                            block: join,
+                            args: vec![r0],
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: join,
+                        args: vec![r1],
+                    },
+                },
+            );
+            let v = b.op(join, OpKind::Deref(p_ref), I32, O);
+            b.terminate(join, RTerm::Return(Some(v)));
+            let mut func = b.finish();
+            func.verify(table).expect("pre mixed verify");
+            assert!(
+                !super::super::promote_cell_borrows(&mut func, table),
+                "merging two distinct cells into a BlockParam must NOT promote"
+            );
+        }
+
+        // 3. Negative: `CellAlloc(cell)` inside the loop carrying an older borrow must NOT promote.
+        {
+            let mut b = FuncBuilder::new(item(903), sig);
+            let a = b.param(I32, O);
+            let n = b.param(I32, O);
+            let cell = b.cell(I32, true, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: a }, O);
+            let r0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                O,
+            );
+            let lp = b.block();
+            let exit = b.block();
+            let p_ref = b.block_param(lp, REF_I32, O);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Goto(BlockTarget {
+                    block: lp,
+                    args: vec![r0],
+                }),
+            );
+            let v = b.op(lp, OpKind::Deref(p_ref), I32, O);
+            // Re-allocating `cell` inside the loop while `p_ref` still points to the old box!
+            b.effect(lp, OpKind::CellAlloc(cell), O);
+            b.effect(lp, OpKind::CellStore { cell, v: n }, O);
+            b.terminate(
+                lp,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: lp,
+                            args: vec![p_ref],
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: exit,
+                        args: vec![v],
+                    },
+                },
+            );
+            let out = b.block_param(exit, I32, O);
+            b.terminate(exit, RTerm::Return(Some(out)));
+            let mut func = b.finish();
+            func.verify(table).expect("pre realloc verify");
+            assert!(
+                !super::super::promote_cell_borrows(&mut func, table),
+                "re-allocating cell on loop backedge while borrow is live must NOT promote"
+            );
+        }
+    }
+
+    #[test]
     fn pure_packaging_exit_array_keeps_loop_carried_pair_virtual() {
         const PAIR_ARR2: TypeId = TypeId(99);
         let mut interns = world();

@@ -16,6 +16,7 @@ pub struct JsString {
 
 impl crate::host::sealed::Sealed for JsString {}
 impl HostValue for JsString {
+    #[inline(always)]
     fn accepts(value: JsValue) -> bool {
         value.is_string()
     }
@@ -23,6 +24,7 @@ impl HostValue for JsString {
 
 impl JsString {
     /// Copies a Rust string into a native JavaScript string.
+    #[inline(always)]
     #[must_use]
     pub fn new(value: &str) -> Self {
         JsValue::erase(value).read()
@@ -30,6 +32,7 @@ impl JsString {
 
     /// Converts any JavaScript host value into a native JavaScript string via `String(value)`
     /// without pulling Rust's `core::fmt` formatting machinery into the compiled bundle.
+    #[inline(always)]
     #[must_use]
     pub fn from_js_value(value: JsValue) -> Self {
         js_string_from_value(value)
@@ -38,6 +41,7 @@ impl JsString {
     /// Converts a Rust [`HostValue`] (such as `i32`, `u32`, `u64`, `usize`, `f64`, `bool`, or
     /// `&str`) directly into a native JavaScript string via `String(value)` with zero `core::fmt`
     /// overhead.
+    #[inline(always)]
     #[must_use]
     pub fn from_host<T: HostValue>(value: T) -> Self {
         js_string_from_value(JsValue::erase(value))
@@ -45,54 +49,67 @@ impl JsString {
 
     /// Converts a Rust Unicode scalar value (`char`) into a native JavaScript string via
     /// `String.fromCodePoint(codePoint)` with zero `core::fmt` overhead.
+    #[inline(always)]
     #[must_use]
     pub fn from_char(value: char) -> Self {
         string_from_code_point(value as u32)
     }
 
     /// Returns the number of UTF-16 code units.
+    #[inline(always)]
     #[must_use]
     pub fn len(&self) -> usize {
         string_len(*self)
     }
 
     /// Whether the string has no UTF-16 code units.
+    #[inline(always)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Returns one UTF-16 code unit, or `None` when `index` is out of bounds.
+    #[inline(always)]
     #[must_use]
     pub fn code_unit_at(&self, index: usize) -> Option<u16> {
-        (index < self.len()).then(|| string_char_code_at(*self, index))
+        if index < self.len() {
+            Some(string_char_code_at(*self, index))
+        } else {
+            None
+        }
     }
 
     /// Returns the native substring between two UTF-16 indices.
+    #[inline(always)]
     #[must_use]
     pub fn slice(&self, start: usize, end: usize) -> Self {
         string_slice(*self, start, end)
     }
 
     /// Returns the concatenation of two native strings.
+    #[inline(always)]
     #[must_use]
     pub fn concat(&self, other: Self) -> Self {
         string_concat(*self, other)
     }
 
     /// Returns the concatenation of this native string and a Rust `&str`.
+    #[inline(always)]
     #[must_use]
     pub fn concat_str(&self, other: &str) -> Self {
         self.concat(Self::new(other))
     }
 
     /// Copies this native JavaScript string into an owned Rust [`alloc::string::String`].
+    #[inline(always)]
     #[must_use]
     pub fn to_rust_string(self) -> alloc::string::String {
         alloc::string::String::from(self.as_value().read::<&str>())
     }
 
     /// Erases the string to an opaque host value.
+    #[inline(always)]
     #[must_use]
     pub fn as_value(self) -> JsValue {
         JsValue::erase(self)
@@ -100,30 +117,35 @@ impl JsString {
 }
 
 impl From<JsString> for alloc::string::String {
+    #[inline(always)]
     fn from(value: JsString) -> Self {
         value.to_rust_string()
     }
 }
 
 impl From<&str> for JsString {
+    #[inline(always)]
     fn from(value: &str) -> Self {
         Self::new(value)
     }
 }
 
 impl From<&alloc::string::String> for JsString {
+    #[inline(always)]
     fn from(value: &alloc::string::String) -> Self {
         Self::new(value.as_str())
     }
 }
 
 impl From<alloc::string::String> for JsString {
+    #[inline(always)]
     fn from(value: alloc::string::String) -> Self {
         Self::new(value.as_str())
     }
 }
 
 impl From<char> for JsString {
+    #[inline(always)]
     fn from(value: char) -> Self {
         Self::from_char(value)
     }
@@ -133,6 +155,7 @@ macro_rules! impl_js_string_from_host {
     ($($ty:ty),* $(,)?) => {
         $(
             impl From<$ty> for JsString {
+                #[inline(always)]
                 fn from(value: $ty) -> Self {
                     Self::from_host(value)
                 }
@@ -146,6 +169,7 @@ impl_js_string_from_host!(
 );
 
 impl From<JsString> for JsValue {
+    #[inline(always)]
     fn from(value: JsString) -> Self {
         value.as_value()
     }
@@ -154,6 +178,7 @@ impl From<JsString> for JsValue {
 impl TryFrom<JsValue> for JsString {
     type Error = JsValue;
 
+    #[inline(always)]
     fn try_from(value: JsValue) -> Result<Self, Self::Error> {
         value.try_read()
     }
@@ -173,6 +198,7 @@ pub struct JsArray<T> {
 }
 
 impl<T> Clone for JsArray<T> {
+    #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
@@ -182,6 +208,7 @@ impl<T> Copy for JsArray<T> {}
 
 impl crate::host::sealed::Sealed for JsArray<JsValue> {}
 impl HostValue for JsArray<JsValue> {
+    #[inline(always)]
     fn accepts(value: JsValue) -> bool {
         array_is_array(value)
     }
@@ -189,24 +216,28 @@ impl HostValue for JsArray<JsValue> {
 
 impl<T> JsArray<T> {
     /// Creates an empty native array.
+    #[inline(always)]
     #[must_use]
     pub fn new() -> Self {
         Self::from_value_unchecked(array_new().as_value())
     }
 
     /// Returns the array length.
+    #[inline(always)]
     #[must_use]
     pub fn len(&self) -> usize {
         array_len(self.as_untyped())
     }
 
     /// Whether the array has no elements.
+    #[inline(always)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Erases the element type marker, viewing this array as `JsArray<JsValue>`.
+    #[inline(always)]
     #[must_use]
     pub fn as_untyped(self) -> JsArray<JsValue> {
         JsArray {
@@ -216,12 +247,14 @@ impl<T> JsArray<T> {
     }
 
     /// Erases the array to an opaque host value.
+    #[inline(always)]
     #[must_use]
     pub fn as_value(self) -> JsValue {
         self.handle.as_value()
     }
 
     /// Wraps an opaque [`JsValue`] as a typed `JsArray<T>` without runtime element checks.
+    #[inline(always)]
     #[must_use]
     pub fn from_value_unchecked(value: JsValue) -> Self {
         Self {
@@ -266,6 +299,7 @@ impl<T: HostValue> JsArray<T> {
     ///
     /// For `JsArray<JsValue>`, a missing index returns JavaScript `undefined`. For typed
     /// elements (`JsString`, `i32`, etc.), validates the element type via [`JsValue::read`].
+    #[inline(always)]
     #[must_use]
     pub fn get(&self, index: usize) -> T {
         array_get(self.as_untyped(), index).read()
@@ -273,6 +307,7 @@ impl<T: HostValue> JsArray<T> {
 
     /// Reads an index as `Option<T>`, returning `None` when out of bounds, `undefined`, or of an
     /// unexpected runtime type.
+    #[inline(always)]
     #[must_use]
     pub fn get_checked(&self, index: usize) -> Option<T> {
         let raw = array_get(self.as_untyped(), index);
@@ -286,6 +321,7 @@ impl<T: HostValue> JsArray<T> {
     /// Reads an index as `T`, distinguishing out-of-bounds indices ([`JsArrayGetError::OutOfBounds`])
     /// from elements whose runtime JavaScript value does not match `T`
     /// ([`JsArrayGetError::TypeMismatch`]).
+    #[inline(always)]
     pub fn try_get_checked(&self, index: usize) -> Result<T, JsArrayGetError> {
         if index >= self.len() {
             return Err(JsArrayGetError::OutOfBounds);
@@ -295,16 +331,19 @@ impl<T: HostValue> JsArray<T> {
     }
 
     /// Writes an index using JavaScript array semantics.
+    #[inline(always)]
     pub fn set(&mut self, index: usize, value: T) {
         array_set(self.as_untyped(), index, JsValue::erase(value));
     }
 
     /// Appends one value and returns the new length.
+    #[inline(always)]
     pub fn push(&mut self, value: T) -> usize {
         array_push(self.as_untyped(), JsValue::erase(value))
     }
 
     /// Removes and returns the final element, or `None` if empty / `undefined` / mismatched type.
+    #[inline(always)]
     #[must_use]
     pub fn pop_checked(&mut self) -> Option<T> {
         let raw = array_pop(self.as_untyped());
@@ -318,18 +357,21 @@ impl<T: HostValue> JsArray<T> {
 
 impl JsArray<JsValue> {
     /// Removes and returns the final value. An empty array returns JavaScript `undefined`.
+    #[inline(always)]
     pub fn pop(&mut self) -> JsValue {
         array_pop(*self)
     }
 }
 
 impl<T> Default for JsArray<T> {
+    #[inline(always)]
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl<T> From<JsArray<T>> for JsValue {
+    #[inline(always)]
     fn from(value: JsArray<T>) -> Self {
         value.as_value()
     }
@@ -338,6 +380,7 @@ impl<T> From<JsArray<T>> for JsValue {
 impl TryFrom<JsValue> for JsArray<JsValue> {
     type Error = JsValue;
 
+    #[inline(always)]
     fn try_from(value: JsValue) -> Result<Self, Self::Error> {
         value.try_read()
     }

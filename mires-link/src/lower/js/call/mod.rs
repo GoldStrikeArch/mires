@@ -240,7 +240,7 @@ impl JsCx<'_> {
         // compile and abort at run time. Async markers with safe Rust bodies remain ordinary calls
         // unless the future-poller pass applies (`host::intercepts`).
         if host::intercepts(self, op) {
-            return host::lower_call(self, op).map(Lowered::value).map(Some);
+            return host::lower_call_lowered(self, op).map(Some);
         }
 
         if let Some(lowered) =

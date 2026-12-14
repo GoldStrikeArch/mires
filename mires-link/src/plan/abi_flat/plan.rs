@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use crate::analysis::effects::{Purity, Summaries};
-use crate::analysis::param_use::{self, ParamKind, ParamUse, WrittenFields};
+use crate::analysis::param_use::{self, ParamKind, ParamUse, WriteAccess, WrittenFields};
 use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::refs;
 use crate::analysis::type_escape::TypeTableKey;
@@ -17,8 +17,8 @@ use crate::jir::repr::{
     ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId, TypeId,
-    UnaryOp,
+    BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId,
+    StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::summary::{self, ItemClass};
 use crate::jir::types::{TypeKind, TypeTable};
@@ -31,12 +31,13 @@ use mires_object::ident::push_json_string as push_string;
 
 use super::rewrite::{rewrite_callee_with, rewrite_calls, unbox_scalar_ref_cells};
 use super::shapes::{
-    build_ref_pointees, find_u32_type, flat_param_with_opaque, flat_result_with_opaque,
-    has_store_view_ty, niche_payload_needs_clone, niche_product_result_shape_with_opaque,
-    recursive_shape_with_opaque, scalar_leaf_op, scalar_leaf_result, sentinel_result_shape,
-    shape_agrees_with_ref_check, signature_shape, slice_param_with_u32, slice_result_shape,
-    tagged_shape_with_opaque, FlatParam, FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode,
-    FlatSig, LaneComponent, NicheProductResultShape, ParamAccess, ProductNode, SentinelResultShape,
+    build_ref_pointees, find_u32_type, flat_param_fallback_without_closure_flat,
+    flat_param_with_opaque, flat_result_with_opaque, has_store_view_ty, niche_payload_needs_clone,
+    niche_product_result_shape_with_opaque, recursive_shape_with_opaque, scalar_leaf_op,
+    scalar_leaf_result, sentinel_result_shape, shape_agrees_with_ref_check, signature_shape,
+    slice_param_with_u32, slice_result_shape, tagged_shape_with_opaque, ClosureNode, FlatParam,
+    FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent,
+    NicheProductResultShape, ParamAccess, ProductNode, SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
 use super::{FastMap, FastSet};
@@ -1934,6 +1935,8 @@ impl AbiPlan {
             let flat = solve_params_and_written_masks(
                 &index,
                 &call_scan.callers,
+                &call_scan.invoke_call_sites,
+                effects,
                 opaque_types,
                 &mut candidates,
             );
@@ -2822,7 +2825,9 @@ fn param_kinds_for_shapes(shapes: &[Option<FlatParam>]) -> Vec<Option<ParamKind>
         .iter()
         .map(|shape| {
             shape.as_ref().and_then(|shape| match &shape.kind {
-                FlatParamKind::I64Pair | FlatParamKind::ByteStr { .. } => None,
+                FlatParamKind::I64Pair
+                | FlatParamKind::ByteStr { .. }
+                | FlatParamKind::ClosureFlat { .. } => None,
                 FlatParamKind::Slice { .. } => Some(ParamKind::Slice),
                 FlatParamKind::MutEnum { .. } => Some(ParamKind::ByRefEnum),
                 FlatParamKind::ScalarRef { .. } => Some(ParamKind::ByRefScalar),
@@ -2950,14 +2955,30 @@ fn filter_param_shapes(
     if copy_back_unsafe {
         let mut dropped_written_mut_ref = false;
         for (shape, use_) in shapes.iter_mut().zip(uses) {
-            let written = matches!(
-                use_,
-                ParamUse::FieldOnly { access, .. } if access.is_written()
-            );
+            let local_or_non_deferrable_write = match use_ {
+                ParamUse::FieldOnly {
+                    access: WriteAccess::ForwardedOnly,
+                    written_fields: WrittenFields::NONE,
+                    whole_forwards,
+                    ..
+                } if !whole_forwards.is_empty()
+                    && matches!(
+                        shape.as_ref().map(|s| &s.kind),
+                        Some(FlatParamKind::Aggregate {
+                            access: ParamAccess::MutRef { .. },
+                            ..
+                        })
+                    ) =>
+                {
+                    false
+                }
+                ParamUse::FieldOnly { access, .. } => access.is_written(),
+                ParamUse::Escapes => false,
+            };
             if shape
                 .as_ref()
                 .is_some_and(|shape| shape.by_ref() && shape.mutable())
-                && written
+                && local_or_non_deferrable_write
             {
                 *shape = None;
                 dropped_written_mut_ref = true;
@@ -3128,14 +3149,52 @@ fn evaluate_initial_candidate<'a>(
         semantic,
         Some(BodySemantic::Standard(op)) if cx.op_policy.is_intercepted_call_site(op)
     );
-    let eval_res = evaluate_result_candidate(
-        cx,
-        func,
-        types,
-        table_idx,
-        cx.allow_sentinel && !item_intercepted_standard,
-    );
-    if potential.is_none() && eval_res.result.is_none() {
+    let slice_sort_allowed_param = match semantic {
+        Some(BodySemantic::Standard(StandardOperation::SliceSort)) => Some(1usize),
+        Some(BodySemantic::Standard(StandardOperation::SliceSortCmp)) => Some(0usize),
+        _ => None,
+    };
+    let mut eval_res = if slice_sort_allowed_param.is_some() {
+        EvaluatedResult {
+            result: None,
+            forwards: BTreeSet::new(),
+            forward_sites: 0,
+            hot_forward: false,
+            reason: None,
+        }
+    } else {
+        evaluate_result_candidate(
+            cx,
+            func,
+            types,
+            table_idx,
+            cx.allow_sentinel && !item_intercepted_standard,
+        )
+    };
+    let mut shapes = potential
+        .cloned()
+        .unwrap_or_else(|| vec![None; func.params().len()]);
+    if let Some(allowed_pos) = slice_sort_allowed_param {
+        for (idx, slot) in shapes.iter_mut().enumerate() {
+            let keep = idx == allowed_pos
+                && slot.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.kind,
+                        FlatParamKind::Aggregate { .. }
+                            | FlatParamKind::ScalarRef { .. }
+                            | FlatParamKind::ClosureFlat { .. }
+                    )
+                });
+            if !keep {
+                *slot = None;
+            }
+        }
+        eval_res.result = None;
+        eval_res.forwards.clear();
+        if shapes.iter().all(Option::is_none) {
+            return InitialCandidate::Skip;
+        }
+    } else if potential.is_none() && eval_res.result.is_none() {
         return match eval_res.reason {
             Some(reason) => InitialCandidate::RejectReason(reason),
             None => InitialCandidate::Skip,
@@ -3153,9 +3212,6 @@ fn evaluate_initial_candidate<'a>(
         }
     };
 
-    let shapes = potential
-        .cloned()
-        .unwrap_or_else(|| vec![None; func.params().len()]);
     InitialCandidate::Pending(Box::new(PendingCandidate {
         name: entry.name,
         item,
@@ -3166,6 +3222,270 @@ fn evaluate_initial_candidate<'a>(
         eval_res,
         canonical,
     }))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ClosureTrack<'a> {
+    /// Holds the outer Rust type of `node` (`&Closure`/`&mut Closure` if `by_ref.is_some()`,
+    /// `Closure` if `by_ref.is_none()`, or `&Scalar` for `ScalarRef`).
+    Node(&'a ClosureNode),
+    /// Holds a dereferenced `Closure` aggregate value from a `by_ref: Some(_)` node.
+    ClosureVal(&'a ClosureNode),
+    /// Holds a reference (`BorrowView`) pointing to a `by_ref: None` closure node.
+    BorrowedClosure(&'a ClosureNode),
+    /// Holds a reference pointing to a `by_ref: Some(_)` closure or `ScalarRef` field (`&&T`).
+    RefToRef(&'a ClosureNode),
+    /// Holds a reference pointing to a `Value`/`Zst` leaf field (read-only `Deref` only).
+    RefToValue,
+}
+
+fn walk_closure_borrow_path<'a>(
+    start: ClosureTrack<'a>,
+    path: &[Proj],
+) -> Option<ClosureTrack<'a>> {
+    // Track whether the current place is behind a pointer (requiring `Proj::Deref` before fields)
+    // or directly an aggregate value (accepting `Proj::Field`).
+    #[derive(Clone, Copy)]
+    enum Place<'a> {
+        Ptr(&'a ClosureNode),
+        Val(&'a ClosureNode),
+        PtrToRef(&'a ClosureNode),
+        PtrToVal,
+        LeafVal,
+    }
+    let mut cur = match start {
+        ClosureTrack::Node(
+            n @ ClosureNode::Closure {
+                by_ref: Some(_), ..
+            },
+        ) => Place::Ptr(n),
+        ClosureTrack::Node(n @ ClosureNode::Closure { by_ref: None, .. })
+        | ClosureTrack::ClosureVal(n) => Place::Val(n),
+        ClosureTrack::Node(n @ ClosureNode::ScalarRef { .. }) => Place::Ptr(n),
+        ClosureTrack::BorrowedClosure(n) => Place::Ptr(n),
+        ClosureTrack::RefToRef(n) => Place::PtrToRef(n),
+        ClosureTrack::RefToValue => Place::PtrToVal,
+        ClosureTrack::Node(ClosureNode::Value { .. } | ClosureNode::Zst { .. }) => Place::LeafVal,
+    };
+    for proj in path {
+        cur = match (cur, proj) {
+            (Place::Ptr(n @ ClosureNode::Closure { .. }), Proj::Deref) => Place::Val(n),
+            (Place::Ptr(ClosureNode::ScalarRef { .. }), Proj::Deref) => Place::LeafVal,
+            (Place::PtrToRef(n), Proj::Deref) => Place::Ptr(n),
+            (Place::PtrToVal, Proj::Deref) => Place::LeafVal,
+            (Place::Val(ClosureNode::Closure { upvars, .. }), Proj::Field { field, .. }) => {
+                let child = upvars.get(*field as usize)?;
+                match child {
+                    ClosureNode::Closure { by_ref: None, .. } => Place::Val(child),
+                    ClosureNode::Closure {
+                        by_ref: Some(_), ..
+                    }
+                    | ClosureNode::ScalarRef { .. } => Place::Ptr(child),
+                    ClosureNode::Value { .. } | ClosureNode::Zst { .. } => Place::LeafVal,
+                }
+            }
+            _ => return None,
+        };
+    }
+    // `BorrowView` takes the address of the place we landed on.
+    match cur {
+        Place::Val(
+            n @ ClosureNode::Closure {
+                by_ref: Some(_), ..
+            },
+        ) => Some(ClosureTrack::Node(n)),
+        Place::Val(n @ ClosureNode::Closure { by_ref: None, .. }) => {
+            Some(ClosureTrack::BorrowedClosure(n))
+        }
+        Place::Ptr(
+            n @ ClosureNode::Closure {
+                by_ref: Some(_), ..
+            },
+        )
+        | Place::Ptr(n @ ClosureNode::ScalarRef { .. }) => Some(ClosureTrack::RefToRef(n)),
+        Place::LeafVal => {
+            // Reborrowing a `ScalarRef` via `[Proj::Deref]` yields the `ScalarRef` itself!
+            if matches!(start, ClosureTrack::Node(ClosureNode::ScalarRef { .. }))
+                && path == [Proj::Deref]
+            {
+                Some(start)
+            } else {
+                Some(ClosureTrack::RefToValue)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Strictly audits that a `FlatParamKind::ClosureFlat` parameter is read-only and non-escaping
+/// through every nested closure and `ScalarRef` leaf, returning its direct-call `whole_forwards`.
+fn audit_closure_flat_param<'a>(
+    func: &Func,
+    _table: &TypeTable,
+    param: ValueId,
+    root_node: &'a ClosureNode,
+) -> Option<BTreeSet<(ItemId, usize)>> {
+    let mut ops_by_val: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
+    let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
+    for (bi, block) in func.blocks.iter_enumerated() {
+        block.term.for_each_use(|v| {
+            term_uses.insert(v);
+        });
+        for (oi, op) in block.all_ops().enumerate() {
+            op.kind.for_each_use(|v| {
+                let list = ops_by_val.entry(v).or_default();
+                if list.last().copied() != Some((bi, oi)) {
+                    list.push((bi, oi));
+                }
+            });
+        }
+    }
+
+    let mut tracked: BTreeMap<ValueId, ClosureTrack<'a>> = BTreeMap::new();
+    let mut queue: Vec<ValueId> = Vec::new();
+    tracked.insert(param, ClosureTrack::Node(root_node));
+    queue.push(param);
+    let mut whole_forwards: BTreeSet<(ItemId, usize)> = BTreeSet::new();
+
+    let record = |tracked: &mut BTreeMap<ValueId, ClosureTrack<'a>>,
+                  queue: &mut Vec<ValueId>,
+                  res: Option<ValueId>,
+                  state: ClosureTrack<'a>|
+     -> bool {
+        let Some(res) = res else {
+            return false;
+        };
+        match tracked.get(&res) {
+            Some(&prev) => prev == state,
+            None => {
+                tracked.insert(res, state);
+                queue.push(res);
+                true
+            }
+        }
+    };
+
+    while let Some(v) = queue.pop() {
+        if term_uses.contains(&v) {
+            return None;
+        }
+        let state = tracked[&v];
+        let Some(sites) = ops_by_val.get(&v) else {
+            continue;
+        };
+        for &(bi, oi) in sites {
+            let op = func.blocks[bi].op(oi)?;
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                    if !record(&mut tracked, &mut queue, op.result, state) {
+                        return None;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(root),
+                    path,
+                    glue: DropGlue::None,
+                } if *root == v && path.is_empty() => {}
+                OpKind::Call {
+                    callee: RCallee::Direct { item, .. },
+                    args,
+                    semantic,
+                    ..
+                } if !semantic.is_host() && state == ClosureTrack::Node(root_node) => {
+                    let mut matched = false;
+                    for (pos, &arg) in args.iter().enumerate() {
+                        if arg == v {
+                            whole_forwards.insert((*item, pos));
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        return None;
+                    }
+                }
+                OpKind::Deref(ptr) if *ptr == v => match state {
+                    ClosureTrack::Node(ClosureNode::ScalarRef { .. })
+                    | ClosureTrack::RefToValue => {}
+                    ClosureTrack::Node(
+                        n @ ClosureNode::Closure {
+                            by_ref: Some(_), ..
+                        },
+                    ) => {
+                        if !record(
+                            &mut tracked,
+                            &mut queue,
+                            op.result,
+                            ClosureTrack::ClosureVal(n),
+                        ) {
+                            return None;
+                        }
+                    }
+                    ClosureTrack::BorrowedClosure(n) => {
+                        if !record(&mut tracked, &mut queue, op.result, ClosureTrack::Node(n)) {
+                            return None;
+                        }
+                    }
+                    ClosureTrack::RefToRef(child) => {
+                        if !record(
+                            &mut tracked,
+                            &mut queue,
+                            op.result,
+                            ClosureTrack::Node(child),
+                        ) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if *base == v => {
+                    let ClosureNode::Closure { upvars, .. } = (match state {
+                        ClosureTrack::Node(n @ ClosureNode::Closure { by_ref: None, .. })
+                        | ClosureTrack::ClosureVal(n @ ClosureNode::Closure { .. }) => n,
+                        _ => return None,
+                    }) else {
+                        return None;
+                    };
+                    let child = upvars.get(*field as usize)?;
+                    match child {
+                        ClosureNode::Zst { .. } | ClosureNode::Value { .. } => {}
+                        ClosureNode::ScalarRef { .. } | ClosureNode::Closure { .. } => {
+                            if !record(
+                                &mut tracked,
+                                &mut queue,
+                                op.result,
+                                ClosureTrack::Node(child),
+                            ) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(root),
+                    path,
+                    mutable,
+                } if *root == v => {
+                    // Reject mutable reborrow of an immutable `ScalarRef`.
+                    if *mutable
+                        && matches!(state, ClosureTrack::Node(ClosureNode::ScalarRef { .. }))
+                    {
+                        return None;
+                    }
+                    let next = walk_closure_borrow_path(state, path)?;
+                    if !record(&mut tracked, &mut queue, op.result, next) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    Some(whole_forwards)
 }
 
 fn finalize_pending_candidate(
@@ -3198,6 +3518,73 @@ fn finalize_pending_candidate(
     }
 
     let mut shapes = entry.shapes.clone();
+    let is_slice_sort_item = matches!(
+        entry.item.and_then(|item| item.jir.semantic()),
+        Some(BodySemantic::Standard(
+            StandardOperation::SliceSort | StandardOperation::SliceSortCmp
+        ))
+    );
+    let mut fallback_positions: Vec<usize> = Vec::new();
+    for (pos, shape_opt) in shapes.iter_mut().enumerate() {
+        let Some(FlatParam {
+            kind: FlatParamKind::ClosureFlat { node, .. },
+            ..
+        }) = shape_opt.as_ref()
+        else {
+            continue;
+        };
+        let Some(&param_val) = entry.func.params().get(pos) else {
+            *shape_opt = None;
+            continue;
+        };
+        if let Some(whole_forwards) =
+            audit_closure_flat_param(entry.func, entry.types, param_val, node)
+        {
+            let access = if whole_forwards.is_empty() {
+                WriteAccess::ReadOnly
+            } else {
+                WriteAccess::ForwardedOnly
+            };
+            uses[pos] = ParamUse::field_only(
+                access,
+                WrittenFields::NONE,
+                whole_forwards.clone(),
+                whole_forwards,
+            );
+        } else {
+            let fallback = flat_param_fallback_without_closure_flat(
+                entry.types,
+                entry.func.values[param_val].ty,
+                true,
+                cx.opaque_types,
+            )
+            .filter(|s| {
+                !is_slice_sort_item
+                    || matches!(
+                        s.kind,
+                        FlatParamKind::Aggregate { .. } | FlatParamKind::ScalarRef { .. }
+                    )
+            });
+            *shape_opt = fallback;
+            if shape_opt.is_some() {
+                fallback_positions.push(pos);
+            } else {
+                uses[pos] = ParamUse::escapes();
+            }
+        }
+    }
+    if !fallback_positions.is_empty() {
+        let mut fb_kinds = vec![None; shapes.len()];
+        let all_kinds = param_kinds_for_shapes(&shapes);
+        for &pos in &fallback_positions {
+            fb_kinds[pos] = all_kinds[pos];
+        }
+        let fb_uses = param_use::summarize(entry.func, entry.types, &fb_kinds);
+        for pos in fallback_positions {
+            uses[pos] = fb_uses[pos].clone();
+        }
+    }
+
     let result_flag = ResultKindFlag::of(entry.eval_res.result.as_ref());
     let clear_result = match filter_param_shapes(
         cx,
@@ -3681,6 +4068,10 @@ fn canonical_clone_allowed(
             semantic,
             Some(BodySemantic::Standard(operation))
                 if InterceptedOpPolicy::is_abi_flat_pinned(operation)
+                    || matches!(
+                        operation,
+                        StandardOperation::SliceSort | StandardOperation::SliceSortCmp
+                    )
         )
 }
 
@@ -3868,29 +4259,109 @@ fn all_callers_agree_initial(
 fn solve_params_and_written_masks(
     index: &PartitionIndex<'_>,
     callers: &FastMap<ItemId, Vec<usize>>,
+    invoke_call_sites: &FastSet<ItemId>,
+    effects: &Summaries,
     opaque_types: Option<&BTreeSet<TypeId>>,
     candidates: &mut BTreeMap<ItemId, Candidate>,
 ) -> FastMap<ItemId, Vec<bool>> {
+    // Map each `SliceSortCmp` item to the `SliceSort` items that call it so we never flatten a
+    // comparator whose `SliceSort` wrapper could not flatten its matching `is_less` parameter.
+    let mut sort_cmp_callers: FastMap<ItemId, Vec<ItemId>> = FastMap::default();
+    for entry in &index.entries {
+        if !matches!(
+            entry.item.and_then(|it| it.jir.semantic()),
+            Some(BodySemantic::Standard(StandardOperation::SliceSort))
+        ) {
+            continue;
+        }
+        let Ok(func) = entry.func else { continue };
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { item, .. },
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                    ..
+                } = &op.kind
+                {
+                    let list = sort_cmp_callers.entry(*item).or_default();
+                    if !list.contains(&func.item) {
+                        list.push(func.item);
+                    }
+                }
+            }
+        }
+    }
+
     loop {
         let flat = close_over_forwards_fast(candidates);
         propagate_mut_ref_written_masks(candidates, &flat);
 
         // Verify caller `store_view_ty` agreement on the narrowed `written_mask` of every
-        // surviving `&mut Struct` parameter; drop any failing parameter and re-close if needed.
+        // surviving `&mut Struct` parameter, drop any surviving written `&mut` on `copy_back_unsafe`
+        // or `SliceSort`/`SliceSortCmp` callees, and keep `SliceSort`/`SliceSortCmp` comparator
+        // flattening synchronized 1:1.
         let mut dropped = Vec::new();
         for (&item, candidate) in candidates.iter() {
-            let Some(item_callers) = callers.get(&item) else {
-                continue;
-            };
-            let callee_table_idx = index
-                .item_to_entry
-                .get(&item)
-                .and_then(|&ei| index.entries[ei].table_idx);
+            let entry_opt = index.item_to_entry.get(&item).map(|&ei| &index.entries[ei]);
+            let semantic = entry_opt
+                .and_then(|e| e.item)
+                .and_then(|it| it.jir.semantic());
+            let is_slice_sort = matches!(
+                semantic,
+                Some(BodySemantic::Standard(
+                    StandardOperation::SliceSort | StandardOperation::SliceSortCmp
+                ))
+            );
+            let copy_back_unsafe = !effects
+                .usable(&candidate.name)
+                .is_some_and(|summary| !summary.may_unwind)
+                || invoke_call_sites.contains(&item);
+            let item_callers = callers.get(&item);
+            let callee_table_idx = entry_opt.and_then(|e| e.table_idx);
             for (pos, (shape_opt, &kept)) in candidate.shapes.iter().zip(&flat[&item]).enumerate() {
                 if !kept {
                     continue;
                 }
                 let Some(shape) = shape_opt else { continue };
+                if matches!(
+                    semantic,
+                    Some(BodySemantic::Standard(StandardOperation::SliceSortCmp))
+                ) && pos == 0
+                {
+                    if let Some(sort_items) = sort_cmp_callers.get(&item) {
+                        let all_sort_callers_flat = sort_items.iter().all(|sort_item| {
+                            flat.get(sort_item)
+                                .and_then(|flags| flags.get(1))
+                                .copied()
+                                .unwrap_or(false)
+                                && candidates
+                                    .get(sort_item)
+                                    .and_then(|c| c.shapes.get(1))
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|s| s == shape)
+                        });
+                        if !all_sort_callers_flat {
+                            dropped.push((item, pos));
+                            continue;
+                        }
+                    }
+                }
+                let has_written_copy_back = matches!(
+                    shape.kind,
+                    FlatParamKind::Aggregate {
+                        access: ParamAccess::MutRef { written_mask },
+                        ..
+                    } if written_mask != 0
+                ) || matches!(
+                    shape.kind,
+                    FlatParamKind::ScalarRef {
+                        access: super::shapes::ScalarRefAccess::MutWritten,
+                    } | FlatParamKind::MutEnum { written: true, .. }
+                );
+                if has_written_copy_back && (copy_back_unsafe || is_slice_sort) {
+                    dropped.push((item, pos));
+                    continue;
+                }
                 if !matches!(
                     shape.kind,
                     FlatParamKind::Aggregate {
@@ -3900,6 +4371,9 @@ fn solve_params_and_written_masks(
                 ) {
                     continue;
                 }
+                let Some(item_callers) = item_callers else {
+                    continue;
+                };
                 let mut seen_tables = SmallTableSet::new();
                 let ok = item_callers.iter().all(|&caller_idx| {
                     let Some(table_idx) = index.entries[caller_idx].table_idx else {
@@ -4923,14 +5397,28 @@ fn close_over_forwards_fast(
                 {
                     continue;
                 }
+                let is_closure_flat = candidate.shapes[position]
+                    .as_ref()
+                    .is_some_and(FlatParam::is_closure_flat);
                 let keeps = matches!(
                     use_,
                     ParamUse::FieldOnly { forwards, .. }
                         if forwards.iter().all(|(callee, argument)| {
-                            flat.get(callee)
+                            let callee_kept = flat.get(callee)
                                 .and_then(|params| params.get(*argument))
                                 .copied()
-                                .unwrap_or(false)
+                                .unwrap_or(false);
+                            if !callee_kept {
+                                return false;
+                            }
+                            if is_closure_flat {
+                                candidates
+                                    .get(callee)
+                                    .and_then(|c| c.shapes.get(*argument))
+                                    .is_some_and(|cs| cs == &candidate.shapes[position])
+                            } else {
+                                true
+                            }
                         })
                 );
                 if !keeps {

@@ -1,0 +1,8 @@
+{
+  "name": "react-workload",
+  "sources": ["res"],
+  "jsx": {"version":4},
+  "package-specs": [{"module":"esmodule", "in-source":true}],
+  "suffix":".res.js",
+  "dependencies":["@rescript/react"]
+}

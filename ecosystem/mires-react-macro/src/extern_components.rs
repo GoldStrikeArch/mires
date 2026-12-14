@@ -642,58 +642,15 @@ fn emit_extern_component(
     }
     let has_required = !req_type_params.is_empty();
 
-    let marker_structs = if has_required {
-        let mut req_traits = Vec::new();
-        for (idx, param) in item.params.iter().enumerate() {
-            if req_slots[idx].is_some() {
-                let prop_raw = strip_raw_ident(&param.ident);
-                let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
-                let diag_msg =
-                    format!("missing required prop `{prop_raw}` on component `<{raw_name} />`");
-                let diag_label = format!("pass `{prop_raw}={{...}}` to `<{raw_name} />`");
-                req_traits.push(quote! {
-                    #(#cfg_attrs)*
-                    #[doc(hidden)]
-                    #[diagnostic::on_unimplemented(
-                        message = #diag_msg,
-                        label = #diag_label
-                    )]
-                    #[allow(
-                        non_camel_case_types,
-                        dead_code,
-                        reason = "diagnostic marker trait for missing required external component prop"
-                    )]
-                    #vis trait #trait_ident {}
-
-                    #(#cfg_attrs)*
-                    impl #trait_ident for #set_ident {}
-                });
-            }
-        }
-        quote! {
-            #(#cfg_attrs)*
-            #[doc(hidden)]
-            #[allow(
-                non_camel_case_types,
-                dead_code,
-                reason = "typestate marker for missing required external component prop"
-            )]
-            #vis struct #missing_ident {}
-
-            #(#cfg_attrs)*
-            #[doc(hidden)]
-            #[allow(
-                non_camel_case_types,
-                dead_code,
-                reason = "typestate marker for satisfied required external component prop"
-            )]
-            #vis struct #set_ident {}
-
-            #(#req_traits)*
-        }
-    } else {
-        quote! {}
-    };
+    let marker_structs = emit_extern_marker_structs(
+        item,
+        &raw_name,
+        vis,
+        cfg_attrs,
+        &missing_ident,
+        &set_ident,
+        &req_slots,
+    );
 
     let builder_generics = if has_required {
         quote! { <#(#req_type_params),*> }
@@ -744,9 +701,10 @@ fn emit_extern_component(
             reason = "called by rsx! {...spread} expansion on external components"
         )]
         pub fn __mires_spread(
-            self,
+            mut self,
             __mires_extra: impl ::core::convert::Into<::mires_react::__private::mires::JsValue>,
         ) -> Self {
+            self.has_spread = true;
             ::mires_react::__private::props_assign(&self.props, __mires_extra);
             self
         }
@@ -760,45 +718,29 @@ fn emit_extern_component(
         }
     };
 
-    let build_impl = if has_required {
-        let mut where_preds = Vec::new();
-        for (idx, param) in item.params.iter().enumerate() {
-            if let Some(slot) = req_slots[idx] {
-                let tp = &req_type_params[slot];
-                let prop_raw = strip_raw_ident(&param.ident);
-                let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
-                where_preds.push(quote! { #tp: #trait_ident });
-            }
-        }
-        quote! {
-            #(#cfg_attrs)*
-            impl #builder_generics #builder_ident #builder_generics {
-                #[doc(hidden)]
-                #[inline]
-                #[allow(dead_code, reason = "called by rsx! macro expansion")]
-                pub fn build(self) -> ::mires_react::__private::mires::JsObject
-                where
-                    #(#where_preds,)*
-                {
-                    self.props
-                }
-            }
-        }
-    } else {
-        quote! {
-            #(#cfg_attrs)*
-            impl #builder_ident {
-                #[doc(hidden)]
-                #[inline]
-                #[allow(dead_code, reason = "called by rsx! macro expansion")]
-                pub fn build(self) -> ::mires_react::__private::mires::JsObject {
-                    self.props
-                }
-            }
-        }
-    };
+    let build_impl = emit_extern_build_impl(
+        item,
+        &raw_name,
+        cfg_attrs,
+        &builder_ident,
+        &builder_generics,
+        &req_slots,
+        &req_type_params,
+    );
 
+    let declared_js_keys: Vec<String> = item
+        .params
+        .iter()
+        .map(|param| {
+            let raw_prop = strip_raw_ident(&param.ident);
+            param
+                .js_rename
+                .clone()
+                .unwrap_or_else(|| map_prop_key(&raw_prop, rename_mode))
+        })
+        .collect();
     let render_methods = emit_extern_render_methods(&getter_ident);
+    let keyed_cached_body = emit_extern_keyed_cached_body(&declared_js_keys);
 
     Ok(quote! {
         #(#cfg_attrs)*
@@ -815,6 +757,7 @@ fn emit_extern_component(
         )]
         #vis struct #builder_ident #builder_generics {
             props: ::mires_react::__private::mires::JsObject,
+            has_spread: bool,
             #(#builder_phantom_fields,)*
         }
 
@@ -848,6 +791,7 @@ fn emit_extern_component(
             pub fn __mires_props_builder() -> #init_builder_ty {
                 #builder_ident {
                     props: ::mires_react::__private::props_new(),
+                    has_spread: false,
                     #(#builder_phantom_inits,)*
                 }
             }
@@ -860,17 +804,16 @@ fn emit_extern_component(
             pub fn __mires_render_keyed_cached(
                 cache: &::mires_react::__private::ActiveKeyedList<'_>,
                 key: ::mires_react::__private::mires::JsValue,
-                props: ::mires_react::__private::mires::JsObject,
+                props: (::mires_react::__private::mires::JsObject, bool),
             ) -> ::mires_react::__private::Element {
-                let _ = cache;
-                Self::__mires_render_keyed(props, key)
+                #keyed_cached_body
             }
 
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn __mires_render(
-                props: ::mires_react::__private::mires::JsObject,
+                props: (::mires_react::__private::mires::JsObject, bool),
                 key: ::core::option::Option<::mires_react::__private::mires::JsValue>,
             ) -> ::mires_react::__private::Element {
                 match key {
@@ -883,12 +826,187 @@ fn emit_extern_component(
             #[inline]
             #[allow(dead_code, reason = "external npm components fall back to react-dom/server during SSR")]
             pub fn __mires_ssr_render(
-                _props: ::mires_react::__private::mires::JsObject,
+                _props: (::mires_react::__private::mires::JsObject, bool),
             ) -> ::mires_react::__private::SsrHtml {
                 ::mires_react::__private::ssr_bailout()
             }
         }
     })
+}
+
+fn emit_extern_marker_structs(
+    item: &ExternComponentItem,
+    raw_name: &str,
+    vis: &syn::Visibility,
+    cfg_attrs: &[Attribute],
+    missing_ident: &Ident,
+    set_ident: &Ident,
+    req_slots: &[Option<usize>],
+) -> TokenStream {
+    if !req_slots.iter().any(Option::is_some) {
+        return quote! {};
+    }
+    let mut req_traits = Vec::new();
+    for (idx, param) in item.params.iter().enumerate() {
+        if req_slots[idx].is_some() {
+            let prop_raw = strip_raw_ident(&param.ident);
+            let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
+            let diag_msg =
+                format!("missing required prop `{prop_raw}` on component `<{raw_name} />`");
+            let diag_label = format!("pass `{prop_raw}={{...}}` to `<{raw_name} />`");
+            req_traits.push(quote! {
+                #(#cfg_attrs)*
+                #[doc(hidden)]
+                #[diagnostic::on_unimplemented(
+                    message = #diag_msg,
+                    label = #diag_label
+                )]
+                #[allow(
+                    non_camel_case_types,
+                    dead_code,
+                    reason = "diagnostic marker trait for missing required external component prop"
+                )]
+                #vis trait #trait_ident {}
+
+                #(#cfg_attrs)*
+                impl #trait_ident for #set_ident {}
+            });
+        }
+    }
+    quote! {
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "typestate marker for missing required external component prop"
+        )]
+        #vis struct #missing_ident {}
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "typestate marker for satisfied required external component prop"
+        )]
+        #vis struct #set_ident {}
+
+        #(#req_traits)*
+    }
+}
+
+fn emit_extern_build_impl(
+    item: &ExternComponentItem,
+    raw_name: &str,
+    cfg_attrs: &[Attribute],
+    builder_ident: &Ident,
+    builder_generics: &TokenStream,
+    req_slots: &[Option<usize>],
+    req_type_params: &[Ident],
+) -> TokenStream {
+    if !req_type_params.is_empty() {
+        let mut where_preds = Vec::new();
+        for (idx, param) in item.params.iter().enumerate() {
+            if let Some(slot) = req_slots[idx] {
+                let tp = &req_type_params[slot];
+                let prop_raw = strip_raw_ident(&param.ident);
+                let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
+                where_preds.push(quote! { #tp: #trait_ident });
+            }
+        }
+        quote! {
+            #(#cfg_attrs)*
+            impl #builder_generics #builder_ident #builder_generics {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(dead_code, reason = "called by rsx! macro expansion")]
+                pub fn build(self) -> (::mires_react::__private::mires::JsObject, bool)
+                where
+                    #(#where_preds,)*
+                {
+                    (self.props, self.has_spread)
+                }
+            }
+        }
+    } else {
+        quote! {
+            #(#cfg_attrs)*
+            impl #builder_ident {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(dead_code, reason = "called by rsx! macro expansion")]
+                pub fn build(self) -> (::mires_react::__private::mires::JsObject, bool) {
+                    (self.props, self.has_spread)
+                }
+            }
+        }
+    }
+}
+
+fn emit_extern_keyed_cached_body(js_keys: &[String]) -> TokenStream {
+    let val_vars: Vec<Ident> = (0..js_keys.len())
+        .map(|i| format_ident!("__mires_v{i}", span = Span::mixed_site()))
+        .collect();
+
+    let (read_stmts, hit_cond, entry_arr) = if js_keys.is_empty() {
+        (
+            quote! {},
+            quote! { !__mires_prev.is_undefined() },
+            crate::memo::emit_js_array_expr(&[quote! { __mires_el.as_value() }]),
+        )
+    } else {
+        let gets = js_keys.iter().zip(&val_vars).map(|(k, v)| {
+            quote! {
+                let #v = ::mires_react::__private::mires::js_prop_get(__mires_obj, #k);
+            }
+        });
+        let eq_checks = val_vars.iter().enumerate().map(|(i, v)| {
+            let slot = (1 + i) as u32;
+            quote! {
+                ::mires_react::__private::mires::js_slot_get(__mires_prev, #slot).strictly_equals(#v)
+            }
+        });
+        let mut elems = Vec::with_capacity(1 + val_vars.len());
+        elems.push(quote! { __mires_el.as_value() });
+        for v in &val_vars {
+            elems.push(quote! { #v });
+        }
+        (
+            quote! {
+                let __mires_obj = props.0.as_value();
+                #(#gets)*
+            },
+            quote! { !__mires_prev.is_undefined() && #(#eq_checks)&&* },
+            crate::memo::emit_js_array_expr(&elems),
+        )
+    };
+
+    quote! {
+        #[allow(unexpected_cfgs, reason = "mires target cfg")]
+        {
+            #[cfg(not(all(mires, not(debug_assertions))))]
+            {
+                let _ = cache;
+                Self::__mires_render_keyed(props, key)
+            }
+            #[cfg(all(mires, not(debug_assertions)))]
+            {
+                if props.1 {
+                    return Self::__mires_render_keyed(props, key);
+                }
+                let __mires_prev = cache.get_prev(key);
+                #read_stmts
+                if #hit_cond {
+                    cache.touch_hit(key);
+                    return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
+                }
+                let __mires_el = Self::__mires_render_keyed(props, key);
+                cache.put_next(key, #entry_arr);
+                __mires_el
+            }
+        }
+    }
 }
 
 fn emit_extern_render_methods(getter_ident: &Ident) -> TokenStream {
@@ -897,26 +1015,26 @@ fn emit_extern_render_methods(getter_ident: &Ident) -> TokenStream {
         #[inline]
         #[allow(dead_code, reason = "called by rsx! macro expansion")]
         pub fn __mires_render_unkeyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
         ) -> ::mires_react::__private::Element {
-            ::mires_react::__private::jsx_type_unkeyed(#getter_ident(), props)
+            ::mires_react::__private::jsx_type_unkeyed(#getter_ident(), props.0)
         }
 
         #[doc(hidden)]
         #[inline]
         #[allow(dead_code, reason = "called by rsx! macro expansion")]
         pub fn __mires_render_keyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
             key: ::mires_react::__private::mires::JsValue,
         ) -> ::mires_react::__private::Element {
-            ::mires_react::__private::jsx_type_keyed(#getter_ident(), props, key)
+            ::mires_react::__private::jsx_type_keyed(#getter_ident(), props.0, key)
         }
 
         #[doc(hidden)]
         #[inline]
         #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
         pub fn __mires_render_boundary_unkeyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
         ) -> ::mires_react::__private::Element {
             Self::__mires_render_unkeyed(props)
         }
@@ -925,7 +1043,7 @@ fn emit_extern_render_methods(getter_ident: &Ident) -> TokenStream {
         #[inline]
         #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
         pub fn __mires_render_boundary_keyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
             key: ::mires_react::__private::mires::JsValue,
         ) -> ::mires_react::__private::Element {
             Self::__mires_render_keyed(props, key)
@@ -935,26 +1053,26 @@ fn emit_extern_render_methods(getter_ident: &Ident) -> TokenStream {
         #[inline]
         #[allow(dead_code, reason = "called by rsx! multi-child expansion (jsxs)")]
         pub fn __mires_render_many_unkeyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
         ) -> ::mires_react::__private::Element {
-            ::mires_react::__private::jsxs_type_unkeyed(#getter_ident(), props)
+            ::mires_react::__private::jsxs_type_unkeyed(#getter_ident(), props.0)
         }
 
         #[doc(hidden)]
         #[inline]
         #[allow(dead_code, reason = "called by rsx! multi-child expansion (jsxs)")]
         pub fn __mires_render_many_keyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
             key: ::mires_react::__private::mires::JsValue,
         ) -> ::mires_react::__private::Element {
-            ::mires_react::__private::jsxs_type_keyed(#getter_ident(), props, key)
+            ::mires_react::__private::jsxs_type_keyed(#getter_ident(), props.0, key)
         }
 
         #[doc(hidden)]
         #[inline]
         #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
         pub fn __mires_render_boundary_many_unkeyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
         ) -> ::mires_react::__private::Element {
             Self::__mires_render_many_unkeyed(props)
         }
@@ -963,7 +1081,7 @@ fn emit_extern_render_methods(getter_ident: &Ident) -> TokenStream {
         #[inline]
         #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
         pub fn __mires_render_boundary_many_keyed(
-            props: ::mires_react::__private::mires::JsObject,
+            props: (::mires_react::__private::mires::JsObject, bool),
             key: ::mires_react::__private::mires::JsValue,
         ) -> ::mires_react::__private::Element {
             Self::__mires_render_many_keyed(props, key)
@@ -984,6 +1102,7 @@ fn emit_required_prop_methods(
     let ret_val = quote! {
         #builder_ident {
             props: self.props,
+            has_spread: self.has_spread,
             #(#phantom_inits,)*
         }
     };
@@ -1086,7 +1205,7 @@ fn emit_required_prop_methods(
                 ::mires_react::__private::prop_set(
                     &self.props,
                     #js_key,
-                    ::mires_react::__private::marshal_prop_val(&__mires_num),
+                    ::mires_react::__private::mires::JsValue::erase(__mires_num),
                 );
                 #ret_val
             }
@@ -1147,7 +1266,7 @@ fn emit_required_prop_methods(
             ::mires_react::__private::prop_set(
                 &self.props,
                 #js_key,
-                ::mires_react::__private::marshal_prop_val(&__mires_value),
+                ::mires_react::__private::extern_prop_probe(__mires_value).into_extern_prop(),
             );
             #ret_val
         }
@@ -1309,7 +1428,7 @@ fn emit_optional_prop_methods(
                     ::mires_react::__private::prop_set(
                         &self.props,
                         #js_key,
-                        ::mires_react::__private::marshal_prop_val(&__mires_num),
+                        ::mires_react::__private::mires::JsValue::erase(__mires_num),
                     );
                 }
                 self
@@ -1381,7 +1500,7 @@ fn emit_optional_prop_methods(
                 ::mires_react::__private::prop_set(
                     &self.props,
                     #js_key,
-                    ::mires_react::__private::marshal_prop_val(&__mires_v),
+                    ::mires_react::__private::extern_prop_probe(__mires_v).into_extern_prop(),
                 );
             }
             self
@@ -1668,6 +1787,49 @@ mod tests {
         assert!(out.contains("pub fn as_component ()"), "{out}");
         assert!(out.contains("pub fn __mires_spread"), "{out}");
         assert!(out.contains("ssr_bailout ()"), "{out}");
+        assert!(!out.contains("marshal_prop_val"), "{out}");
+        assert!(out.contains("extern_prop_probe"), "{out}");
+        assert!(out.contains("into_extern_prop"), "{out}");
+        assert!(out.contains("has_spread : bool"), "{out}");
+        assert!(out.contains("cache . touch_hit (key)"), "{out}");
+    }
+
+    #[test]
+    fn extern_components_use_zero_boxing_numeric_props_and_wide_keyed_cache() {
+        let out = expand_ok(
+            r#"
+            module = "charts";
+
+            pub fn WideChart(
+                width: f64,
+                height: Option<f64>,
+                a: String,
+                b: String,
+                c: String,
+                d: String,
+                e: String,
+                f: String,
+                g: String,
+                h: String,
+                i: String,
+                j: String,
+                k: String,
+                l: String,
+                m: String,
+                n: String,
+                o: String,
+            );
+            "#,
+        );
+        assert!(!out.contains("marshal_prop_val"), "{out}");
+        assert!(out.contains("JsValue :: erase (__mires_num)"), "{out}");
+        assert!(out.contains("extern_prop_probe"), "{out}");
+        assert!(out.contains("if props . 1"), "{out}");
+        assert!(out.contains("cache . touch_hit (key)"), "{out}");
+        assert!(
+            out.contains("JsArray :: < :: mires_react :: __private :: mires :: JsValue > :: new ()"),
+            "extern component with >15 props should build KeyedCache entry via JsArray::new:\n{out}"
+        );
     }
 
     #[test]

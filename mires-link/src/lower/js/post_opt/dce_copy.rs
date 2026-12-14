@@ -11,10 +11,10 @@ use mires_runtime::rt_helper::ShimHelper;
 use super::super::ast_util::{
     any_local_expr_in_stmts, any_local_stmt, exact_f64_lit, exact_int_lit, exact_u32,
     expr_has_call, expr_has_side_effect, expr_mentions_ident, expr_reads_ident,
-    has_unlabeled_switch_break, is_pure_math_callee, rt_shim_call, rt_shim_member,
-    scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut,
-    visit_local_writes_expr_with, visit_local_writes_stmts, LocalRwSummary, LocalRwUsage,
-    LocalWrite, TypedArrayKind, WriteScanMode,
+    has_unlabeled_switch_break, is_pure_math_callee, negate_bool_expr, rt_shim_call,
+    rt_shim_member, scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts,
+    visit_local_blocks_mut, visit_local_writes_expr_with, visit_local_writes_stmts, LocalRwSummary,
+    LocalRwUsage, LocalWrite, TypedArrayKind, WriteScanMode,
 };
 use super::fold::{
     fold_stmt_list_with_hint, is_already_i32_expr, is_guaranteed_int_expr,
@@ -784,19 +784,39 @@ fn strip_dead_else_in_stmts(stmts: &mut Vec<Stmt>) -> bool {
     let mut i = 0usize;
     while i < stmts.len() {
         changed |= strip_dead_else_in_stmt_children(&mut stmts[i]);
-        let can_unwrap = match &stmts[i] {
-            Stmt::If(_, then_b, Some(else_b)) => {
-                stmts_unconditionally_terminate(then_b) && !stmts_have_top_level_decl_or_raw(else_b)
+        let unwrap_kind = match &stmts[i] {
+            Stmt::If(_, then_b, Some(else_b))
+                if stmts_unconditionally_terminate(then_b)
+                    && !stmts_have_top_level_decl_or_raw(else_b) =>
+            {
+                1u8
             }
-            _ => false,
+            Stmt::If(_, then_b, Some(else_b))
+                if matches!(else_b.as_slice(), [Stmt::Throw(_)])
+                    && !stmts_have_top_level_decl_or_raw(then_b) =>
+            {
+                2u8
+            }
+            _ => 0u8,
         };
-        if can_unwrap {
+        if unwrap_kind == 1 {
             let Stmt::If(_, _, else_opt) = &mut stmts[i] else {
                 unreachable!()
             };
             let else_stmts = else_opt.take().expect("checked Some");
             if !else_stmts.is_empty() {
                 stmts.splice(i + 1..i + 1, else_stmts);
+            }
+            changed = true;
+        } else if unwrap_kind == 2 {
+            let Stmt::If(cond, then_b, else_opt) = &mut stmts[i] else {
+                unreachable!()
+            };
+            let else_stmts = else_opt.take().expect("checked Some");
+            let orig_then = std::mem::replace(then_b, else_stmts);
+            *cond = negate_bool_expr(cond);
+            if !orig_then.is_empty() {
+                stmts.splice(i + 1..i + 1, orig_then);
             }
             changed = true;
         }

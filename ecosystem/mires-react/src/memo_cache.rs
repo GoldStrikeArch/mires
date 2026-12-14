@@ -1,14 +1,21 @@
 //! React 19 `react/compiler-runtime` (`c(N)` / `useMemoCache`) runtime support with
-//! autoref-dispatched dependency key extraction ([`MemoDep`] / [`MemoDepProbe`]) and cached slot
-//! storage ([`MemoSlot`] / [`MemoSlotProbe`] / [`MemoEvalProbe`]).
+//! Deref-chain dependency comparison ([`MemoEqProbe`] / [`MemoDep`]), cached slot evaluation
+//! ([`MemoEvalProbe`] / [`MemoSlot`]), and generation-tagged keyed list caching ([`KeyedCache`]).
 
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
+use core::ops::Deref;
 
-use mires::{js_bindings, HostBox, HostHandle, JsObject, JsString, JsValue};
+use mires::{js_bindings, HostBox, HostHandle, JsArray, JsObject, JsString, JsValue};
 
-use crate::__private::{js_map_clear, js_map_get, js_map_new, js_map_set, js_map_size, symbol_for};
+use crate::__private::symbol_for;
+#[cfg(mires)]
+use crate::__private::{
+    js_map_clear, js_map_delete, js_map_for_each, js_map_get, js_map_new, js_map_set, js_map_size,
+};
 use crate::element::{Component, Element, ReactNode};
 use crate::events::Callback;
 use crate::hooks::{Context, Dispatch, Memo, NodeRef, Ref, State, StateSetter, TransitionStarter};
@@ -19,6 +26,15 @@ js_bindings! {
 
     #[js(call = "c")]
     fn raw_use_memo_cache(size: u32) -> JsValue;
+}
+
+#[cfg(mires)]
+js_bindings! {
+    #[js(new = "Array", global)]
+    fn js_array_new_len(len: u32) -> JsValue;
+
+    #[js(method = "fill")]
+    fn js_array_fill(arr: JsValue, val: JsValue) -> JsValue;
 }
 
 /// Returns React 19's `Symbol.for("react.memo_cache_sentinel")`, cached once per module via
@@ -126,11 +142,34 @@ impl MemoCache {
         Self(raw_use_memo_cache(size))
     }
 
+    /// Allocates a standalone `size`-slot cache array filled with `memo_sentinel()` (used for
+    /// per-key inner caches of flattened components).
+    #[inline(always)]
+    #[must_use]
+    pub fn new_detached(size: u32) -> Self {
+        #[cfg(mires)]
+        {
+            Self(js_array_fill(js_array_new_len(size), memo_sentinel()))
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = size;
+            Self(host_stub_value())
+        }
+    }
+
     /// Reads `$[slot]`.
     #[inline(always)]
     #[must_use]
     pub(crate) fn get_raw(&self, slot: u32) -> JsValue {
         mires::js_slot_get(self.0, slot)
+    }
+
+    /// Reads raw `$[slot]` for O(1) producer-slot identity checks.
+    #[inline(always)]
+    #[must_use]
+    pub fn get_slot_raw(&self, slot: u32) -> JsValue {
+        self.get_raw(slot)
     }
 
     /// Writes `$[slot] = val`.
@@ -223,6 +262,49 @@ impl MemoCache {
         self.set_raw(slot.index(), cb.dep_value());
     }
 
+    /// Evaluates and caches a [`Callback<T>`] in `$[slot]`, allocating a fresh handle when `dirty`.
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_callback<T: 'static, F: Fn(T) + 'static>(
+        &self,
+        slot: ValueSlot<Callback<T>>,
+        dirty: bool,
+        f: impl FnOnce() -> F,
+    ) -> Callback<T> {
+        if dirty {
+            let cb = Callback::new(f());
+            self.set_callback(slot, &cb);
+            cb
+        } else {
+            self.get_callback(slot)
+        }
+    }
+
+    /// Evaluates an event [`Callback<T>`] in `$[slot]`, updating its closure in place on re-renders
+    /// so the handle's JS `===` identity remains stable across state changes.
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_event_callback<T: 'static, F: Fn(T) + 'static>(
+        &self,
+        slot: ValueSlot<Callback<T>>,
+        dirty: bool,
+        f: impl FnOnce() -> F,
+    ) -> Callback<T> {
+        if dirty {
+            if self.is_sentinel(slot) {
+                let cb = Callback::new(f());
+                self.set_callback(slot, &cb);
+                cb
+            } else {
+                let cb = self.get_callback(slot);
+                cb.update_in_place(f());
+                cb
+            }
+        } else {
+            self.get_callback(slot)
+        }
+    }
+
     /// Returns the raw underlying JS slot array value.
     #[inline(always)]
     #[must_use]
@@ -231,12 +313,33 @@ impl MemoCache {
     }
 }
 
-/// Parent-owned double-buffered keyed element cache (`{ p: Map, n: Map }`) stored in a single
-/// [`MemoCache`] [`KeyedSlot`] for flattened pure hook-free components rendered in keyed lists.
+#[cfg(mires)]
+const DENSE_KEY_LIMIT: u32 = 4096;
+
+#[cfg(mires)]
+#[inline(always)]
+fn dense_key_index(key: JsValue) -> Option<u32> {
+    if !key.is_number() {
+        return None;
+    }
+    let n = key.read::<f64>();
+    if n >= 0.0 && n < (DENSE_KEY_LIMIT as f64) {
+        let idx = n as u32;
+        if (idx as f64) == n {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Parent-owned generation-tagged keyed element cache (`{ g, a, ag, dc, m }`) stored in a
+/// single [`MemoCache`] [`KeyedSlot`] for keyed lists.
 ///
-/// Calling [`begin_list`](Self::begin_list) returns an RAII [`ActiveKeyedList`] guard whose `Drop`
-/// implementation swaps `p` and `n` and clears unmounted keys automatically, even across early
-/// returns or panics.
+/// Dense integer keys `0..4096` bypass `Map` completely via parallel arrays `a` (entries) and `ag`
+/// (generation tags); all other keys lazily allocate `m: Map<key, [gen, entry]>`. `dc` tracks the
+/// exact count of occupied slots in `ag`, so steady-state renders finish in O(1) when `ds == dc`
+/// and `ms == m.size`, while [`ActiveKeyedList::drop`] sweeps unmounted keys even on early return
+/// or unwind.
 #[derive(Clone, Copy)]
 pub struct KeyedCache(JsValue);
 
@@ -255,35 +358,72 @@ impl KeyedCache {
         }
     }
 
-    /// Allocates a standalone double-buffered `KeyedCache` (used for nested child caches inside a
+    /// Allocates a standalone generation-tagged `KeyedCache` (used for nested child caches inside a
     /// flattened component's cache entry).
-    #[inline(always)]
+    #[inline(never)]
     #[must_use]
     pub fn new_detached() -> Self {
-        Self(mires::js_obj2("p", js_map_new(), "n", js_map_new()).as_value())
+        #[cfg(mires)]
+        {
+            Self(
+                mires::js_obj5(
+                    "g",
+                    JsValue::erase(0_u32),
+                    "a",
+                    mires::js_arr0(),
+                    "ag",
+                    mires::js_arr0(),
+                    "dc",
+                    JsValue::erase(0_u32),
+                    "m",
+                    JsValue::null(),
+                )
+                .as_value(),
+            )
+        }
+        #[cfg(not(mires))]
+        {
+            Self(host_stub_value())
+        }
     }
 
-    /// Ensures the staging `next` map is empty and returns an RAII [`ActiveKeyedList`] guard that
-    /// automatically promotes `next` to `prev` when dropped.
-    #[inline(always)]
+    /// Advances the active generation and returns an RAII [`ActiveKeyedList`] guard that evicts
+    /// unvisited keys automatically when dropped.
+    #[inline(never)]
     pub fn begin_list(&self) -> ActiveKeyedList<'_> {
-        let next = mires::js_prop_get(self.0, "n");
-        if js_map_size(next) != 0 {
-            js_map_clear(next);
+        #[cfg(mires)]
+        {
+            let mut next_g = mires::js_prop_get(self.0, "g")
+                .read::<u32>()
+                .wrapping_add(1);
+            if next_g == 0 {
+                next_g = 1;
+                mires::js_prop_set(self.0, "a", mires::js_arr0());
+                mires::js_prop_set(self.0, "ag", mires::js_arr0());
+                mires::js_prop_set(self.0, "dc", JsValue::erase(0_u32));
+                mires::js_prop_set(self.0, "m", JsValue::null());
+            }
+            mires::js_prop_set(self.0, "g", JsValue::erase(next_g));
+            let arr = mires::js_prop_get(self.0, "a");
+            let ages = mires::js_prop_get(self.0, "ag");
+            let map = mires::js_prop_get(self.0, "m");
+            let dc = mires::js_prop_get(self.0, "dc").read::<u32>();
+            ActiveKeyedList {
+                cache: self,
+                gen: next_g,
+                arr,
+                ages,
+                map: Cell::new(map),
+                orig_dc: dc,
+                dc: Cell::new(dc),
+                ds: Cell::new(0),
+                ms: Cell::new(0),
+            }
         }
-        ActiveKeyedList(self)
-    }
-
-    /// Promotes `next` to `prev` and clears the old `prev` map so unmounted keys are reclaimed.
-    #[inline(always)]
-    fn finish_list(&self) {
-        let old_prev = mires::js_prop_get(self.0, "p");
-        let next = mires::js_prop_get(self.0, "n");
-        mires::js_prop_set(self.0, "p", next);
-        if js_map_size(old_prev) != 0 {
-            js_map_clear(old_prev);
+        #[cfg(not(mires))]
+        {
+            ActiveKeyedList { cache: self }
         }
-        mires::js_prop_set(self.0, "n", old_prev);
     }
 
     /// Extracts the cached [`Element`] at slot `0` of a cache entry array.
@@ -308,19 +448,52 @@ impl KeyedCache {
     #[inline(always)]
     #[must_use]
     pub fn entry_child_cache(prev_entry: JsValue, sub_idx: u32) -> Self {
-        if !prev_entry.is_undefined() {
-            let subs = mires::js_slot_get(prev_entry, 1);
-            if !subs.is_undefined() {
-                let existing = mires::js_slot_get(subs, sub_idx);
-                if !existing.is_undefined() {
-                    return Self(existing);
+        #[cfg(mires)]
+        {
+            if !prev_entry.is_undefined() {
+                let subs = mires::js_slot_get(prev_entry, 1);
+                if !subs.is_undefined() {
+                    let existing = mires::js_slot_get(subs, sub_idx);
+                    if !existing.is_undefined() {
+                        return Self(existing);
+                    }
                 }
             }
+            Self::new_detached()
         }
-        Self::new_detached()
+        #[cfg(not(mires))]
+        {
+            let _ = (prev_entry, sub_idx);
+            Self::new_detached()
+        }
     }
 
-    /// Returns the raw underlying JS `{ p, n }` object value.
+    /// Reuses an existing per-key inner [`MemoCache`] stored in `prev_entry[1][sub_idx]` (when
+    /// present), or allocates a fresh detached `size`-slot [`MemoCache`].
+    #[inline(always)]
+    #[must_use]
+    pub fn entry_inner_cache(prev_entry: JsValue, sub_idx: u32, size: u32) -> MemoCache {
+        #[cfg(mires)]
+        {
+            if !prev_entry.is_undefined() {
+                let subs = mires::js_slot_get(prev_entry, 1);
+                if !subs.is_undefined() {
+                    let existing = mires::js_slot_get(subs, sub_idx);
+                    if !existing.is_undefined() {
+                        return MemoCache(existing);
+                    }
+                }
+            }
+            MemoCache::new_detached(size)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (prev_entry, sub_idx);
+            MemoCache::new_detached(size)
+        }
+    }
+
+    /// Returns the raw underlying JS cache object value.
     #[inline(always)]
     #[must_use]
     pub fn as_value(&self) -> JsValue {
@@ -330,38 +503,201 @@ impl KeyedCache {
 
 /// RAII guard for an active keyed-list pass over a [`KeyedCache`].
 ///
-/// Created by [`KeyedCache::begin_list`]. Automatically swaps the `prev` / `next` buffers and
-/// evicts unmounted keys when dropped, so forgetting to finish or unwinding early can never
-/// corrupt double-buffered state.
-#[must_use = "ActiveKeyedList swaps the keyed cache buffers on drop; keep it alive for the list pass"]
-pub struct ActiveKeyedList<'a>(&'a KeyedCache);
+/// Created by [`KeyedCache::begin_list`]. Automatically sweeps unmounted keys when dropped so
+/// early returns or panics never leak stale entries or nested child caches.
+#[must_use = "ActiveKeyedList sweeps evicted keyed cache entries on drop; keep it alive for the list pass"]
+pub struct ActiveKeyedList<'a> {
+    cache: &'a KeyedCache,
+    #[cfg(mires)]
+    gen: u32,
+    #[cfg(mires)]
+    arr: JsValue,
+    #[cfg(mires)]
+    ages: JsValue,
+    #[cfg(mires)]
+    map: Cell<JsValue>,
+    #[cfg(mires)]
+    orig_dc: u32,
+    #[cfg(mires)]
+    dc: Cell<u32>,
+    #[cfg(mires)]
+    ds: Cell<u32>,
+    #[cfg(mires)]
+    ms: Cell<u32>,
+}
 
 impl ActiveKeyedList<'_> {
-    /// Looks up the previous render's cached entry for `key`, returning `undefined` immediately on
-    /// initial mount (`p.size === 0`).
-    #[inline(always)]
+    /// Looks up the previous render's cached entry for `key`, returning `undefined` on initial
+    /// mount, unmounted keys, or duplicate keys already claimed in the current generation.
+    #[inline(never)]
     #[must_use]
     pub fn get_prev(&self, key: JsValue) -> JsValue {
-        let prev = mires::js_prop_get(self.0 .0, "p");
-        if js_map_size(prev) == 0 {
-            JsValue::undefined()
-        } else {
-            js_map_get(prev, key)
+        #[cfg(mires)]
+        {
+            if let Some(idx) = dense_key_index(key) {
+                let tag = mires::js_slot_get(self.ages, idx);
+                if tag.is_undefined() || tag.strictly_equals(JsValue::erase(self.gen)) {
+                    return JsValue::undefined();
+                }
+                return mires::js_slot_get(self.arr, idx);
+            }
+            let map = self.map.get();
+            if map.is_null() {
+                return JsValue::undefined();
+            }
+            let boxed = js_map_get(map, key);
+            if boxed.is_undefined()
+                || mires::js_slot_get(boxed, 0).strictly_equals(JsValue::erase(self.gen))
+            {
+                return JsValue::undefined();
+            }
+            mires::js_slot_get(boxed, 1)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = key;
+            host_stub_value()
         }
     }
 
-    /// Stores `entry` in the active render's `next` map under `key`.
-    #[inline(always)]
+    /// Marks an unchanged cached `key` alive in the current generation without rewriting its entry.
+    #[inline(never)]
+    pub fn touch_hit(&self, key: JsValue) {
+        #[cfg(mires)]
+        {
+            let cur_g = JsValue::erase(self.gen);
+            if let Some(idx) = dense_key_index(key) {
+                let prev_tag = mires::js_slot_get(self.ages, idx);
+                if !prev_tag.strictly_equals(cur_g) {
+                    if prev_tag.is_undefined() {
+                        self.dc.set(self.dc.get() + 1);
+                    }
+                    mires::js_slot_set(self.ages, idx, cur_g);
+                    self.ds.set(self.ds.get() + 1);
+                }
+                return;
+            }
+            let map = self.map.get();
+            if !map.is_null() {
+                let boxed = js_map_get(map, key);
+                if !boxed.is_undefined() && !mires::js_slot_get(boxed, 0).strictly_equals(cur_g) {
+                    mires::js_slot_set(boxed, 0, cur_g);
+                    self.ms.set(self.ms.get() + 1);
+                }
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = key;
+        }
+    }
+
+    /// Stores `entry` under `key` and marks it alive in the current generation.
+    #[inline(never)]
     pub fn put_next(&self, key: JsValue, entry: JsValue) {
-        let next = mires::js_prop_get(self.0 .0, "n");
-        let _ = js_map_set(next, key, entry);
+        #[cfg(mires)]
+        {
+            let cur_g = JsValue::erase(self.gen);
+            if let Some(idx) = dense_key_index(key) {
+                let prev_tag = mires::js_slot_get(self.ages, idx);
+                if !prev_tag.strictly_equals(cur_g) {
+                    if prev_tag.is_undefined() {
+                        self.dc.set(self.dc.get() + 1);
+                    }
+                    mires::js_slot_set(self.ages, idx, cur_g);
+                    self.ds.set(self.ds.get() + 1);
+                }
+                mires::js_slot_set(self.arr, idx, entry);
+                return;
+            }
+            let mut map = self.map.get();
+            if map.is_null() {
+                map = js_map_new();
+                self.map.set(map);
+                mires::js_prop_set(self.cache.0, "m", map);
+            }
+            let existing = js_map_get(map, key);
+            if existing.is_undefined() {
+                let _ = js_map_set(map, key, mires::js_arr2(cur_g, entry));
+                self.ms.set(self.ms.get() + 1);
+            } else {
+                if !mires::js_slot_get(existing, 0).strictly_equals(cur_g) {
+                    mires::js_slot_set(existing, 0, cur_g);
+                    self.ms.set(self.ms.get() + 1);
+                }
+                mires::js_slot_set(existing, 1, entry);
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (key, entry);
+        }
+    }
+
+    #[inline(never)]
+    fn finish_list(&self) {
+        #[cfg(mires)]
+        {
+            let ds = self.ds.get();
+            let dc = self.dc.get();
+            if ds < dc {
+                let len = JsArray::<JsValue>::from_value_unchecked(self.ages).len() as u32;
+                let cur_g = JsValue::erase(self.gen);
+                let undef = JsValue::undefined();
+                let mut last_live = 0_u32;
+                for i in 0..len {
+                    let tag = mires::js_slot_get(self.ages, i);
+                    if tag.strictly_equals(cur_g) {
+                        last_live = i + 1;
+                    } else if !tag.is_undefined() {
+                        mires::js_slot_set(self.ages, i, undef);
+                        mires::js_slot_set(self.arr, i, undef);
+                    }
+                }
+                if last_live < len {
+                    let next_len = JsValue::erase(last_live);
+                    mires::js_prop_set(self.ages, "length", next_len);
+                    mires::js_prop_set(self.arr, "length", next_len);
+                }
+            }
+            if ds != self.orig_dc {
+                mires::js_prop_set(self.cache.0, "dc", JsValue::erase(ds));
+            }
+
+            let ms = self.ms.get();
+            let map = self.map.get();
+            if !map.is_null() {
+                let map_len = js_map_size(map);
+                if ms == 0 {
+                    if map_len != 0 {
+                        js_map_clear(map);
+                    }
+                } else if ms < map_len {
+                    let cur_g = JsValue::erase(self.gen);
+                    mires::with_scoped_fn(
+                        |boxed: JsValue, k: JsValue| {
+                            if !mires::js_slot_get(boxed, 0).strictly_equals(cur_g) {
+                                let _ = js_map_delete(map, k);
+                            }
+                        },
+                        |cb: mires::JsFn<(JsValue, JsValue), ()>| {
+                            js_map_for_each(map, cb.as_value());
+                        },
+                    );
+                }
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = self.cache;
+        }
     }
 }
 
 impl Drop for ActiveKeyedList<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.0.finish_list();
+        self.finish_list();
     }
 }
 
@@ -479,6 +815,34 @@ macro_rules! impl_memo_dep_as_value {
 }
 
 impl_memo_dep_as_value!(JsString, JsObject, Element, ReactNode, HostHandle);
+
+impl<T> MemoDep for JsArray<T> {
+    #[inline(always)]
+    fn to_memo_dep(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            host_stub_value()
+        }
+    }
+}
+
+impl MemoDep for () {
+    #[inline(always)]
+    fn to_memo_dep(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            JsValue::undefined()
+        }
+        #[cfg(not(mires))]
+        {
+            host_stub_value()
+        }
+    }
+}
 
 impl<T> MemoDep for NodeRef<T> {
     #[inline(always)]
@@ -648,6 +1012,586 @@ impl<T: ?Sized> MemoDepFallback for MemoDepProbe<'_, T> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 8-tier Deref-chain MemoEqProbe (`memo_eq_probe`) + zero-tag check carriers
+// ---------------------------------------------------------------------------------------------
+
+/// Zero-tag dependency check carrier for Tier 1 (`MemoDep` direct JS `===`).
+#[derive(Clone, Copy)]
+pub struct DirectCheck {
+    key: JsValue,
+    changed: bool,
+}
+
+impl DirectCheck {
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_dirty(self) -> bool {
+        self.changed
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_untracked(self) -> bool {
+        false
+    }
+}
+
+/// Zero-tag dependency check carrier for value-equality tiers (`Vec<Element>` / `PartialEq`).
+#[derive(Clone, Copy)]
+pub struct ByValueCheck {
+    changed: bool,
+}
+
+impl ByValueCheck {
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_dirty(self) -> bool {
+        self.changed
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_untracked(self) -> bool {
+        false
+    }
+}
+
+/// Zero-sized check carrier for untracked fallback tiers (`is_untracked() == true` folds statically).
+#[derive(Clone, Copy)]
+pub struct UntrackedCheck;
+
+impl UntrackedCheck {
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_dirty(self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_untracked(self) -> bool {
+        true
+    }
+}
+
+#[inline(always)]
+fn untracked_entry_val() -> JsValue {
+    #[cfg(mires)]
+    {
+        JsValue::undefined()
+    }
+    #[cfg(not(mires))]
+    {
+        host_stub_value()
+    }
+}
+
+#[cfg(mires)]
+trait NodeHandle {
+    fn node_js_val(&self) -> JsValue;
+}
+
+#[cfg(mires)]
+impl NodeHandle for Element {
+    #[inline(always)]
+    fn node_js_val(&self) -> JsValue {
+        self.as_value()
+    }
+}
+
+#[cfg(mires)]
+impl NodeHandle for ReactNode {
+    #[inline(always)]
+    fn node_js_val(&self) -> JsValue {
+        self.as_value()
+    }
+}
+
+#[cfg(mires)]
+#[inline]
+fn vec_nodes_changed<T: NodeHandle>(prev: JsValue, slice: &[T]) -> bool {
+    if prev.strictly_equals(memo_sentinel()) || prev.is_undefined() {
+        return true;
+    }
+    let arr = JsArray::<JsValue>::from_value_unchecked(prev);
+    if arr.len() != slice.len() {
+        return true;
+    }
+    for (i, item) in slice.iter().enumerate() {
+        if !mires::js_slot_get(prev, i as u32).strictly_equals(item.node_js_val()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(mires)]
+#[inline]
+fn vec_nodes_to_js<T: NodeHandle>(slice: &[T]) -> JsValue {
+    let arr = mires::js_arr0();
+    for (i, item) in slice.iter().enumerate() {
+        mires::js_slot_set(arr, i as u32, item.node_js_val());
+    }
+    arr
+}
+
+#[cfg(mires)]
+#[inline]
+fn by_value_changed<T: PartialEq + 'static>(prev: JsValue, val: &T) -> bool {
+    if prev.strictly_equals(memo_sentinel()) || prev.is_undefined() {
+        return true;
+    }
+    !HostBox::<T>::from_value_unchecked(prev).with_ref_fn(|p| *p == *val)
+}
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEqFallback<'a, T: ?Sized>(&'a T);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEqByValue<'a, T: ?Sized>(MemoEqFallback<'a, T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEqOptRefBypass<'a, T: ?Sized>(MemoEqByValue<'a, T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEqRefBypass<'a, T: ?Sized>(MemoEqOptRefBypass<'a, T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEqRefByValue<'a, T: ?Sized>(MemoEqRefBypass<'a, T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEqDoubleRefBypass<'a, T: ?Sized>(MemoEqRefByValue<'a, T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEqVecNode<'a, T: ?Sized>(MemoEqDoubleRefBypass<'a, T>);
+
+/// 8-tier Deref-chain dependency comparison probe avoiding `&&` autoref borrows and non-`'static`
+/// lifetime probe failures.
+#[repr(transparent)]
+pub struct MemoEqProbe<'a, T: ?Sized>(MemoEqVecNode<'a, T>);
+
+impl<'a, T: ?Sized> Deref for MemoEqProbe<'a, T> {
+    type Target = MemoEqVecNode<'a, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T: ?Sized> Deref for MemoEqVecNode<'a, T> {
+    type Target = MemoEqDoubleRefBypass<'a, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T: ?Sized> Deref for MemoEqDoubleRefBypass<'a, T> {
+    type Target = MemoEqRefByValue<'a, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T: ?Sized> Deref for MemoEqRefByValue<'a, T> {
+    type Target = MemoEqRefBypass<'a, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T: ?Sized> Deref for MemoEqRefBypass<'a, T> {
+    type Target = MemoEqOptRefBypass<'a, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T: ?Sized> Deref for MemoEqOptRefBypass<'a, T> {
+    type Target = MemoEqByValue<'a, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T: ?Sized> Deref for MemoEqByValue<'a, T> {
+    type Target = MemoEqFallback<'a, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Wraps `&T` in an 8-tier [`MemoEqProbe`] Deref chain for zero-annotation dependency tracking.
+#[inline(always)]
+#[must_use]
+pub const fn memo_eq_probe<T: ?Sized>(val: &T) -> MemoEqProbe<'_, T> {
+    MemoEqProbe(MemoEqVecNode(MemoEqDoubleRefBypass(MemoEqRefByValue(
+        MemoEqRefBypass(MemoEqOptRefBypass(MemoEqByValue(MemoEqFallback(val)))),
+    ))))
+}
+
+impl<'a, T: ?Sized> MemoEqFallback<'a, T> {
+    #[inline(always)]
+    const fn inner(&self) -> &'a T {
+        self.0
+    }
+}
+
+// Tier 1: Direct O(1) JS `===` via `MemoDep`.
+impl<T: MemoDep + ?Sized> MemoEqProbe<'_, T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn check_dep(&self, cache: MemoCache, slot: DepSlot) -> DirectCheck {
+        let key = self.inner().to_memo_dep();
+        let changed = cache.dep_changed(slot, key);
+        DirectCheck { key, changed }
+    }
+
+    #[inline(always)]
+    pub fn store_dep(&self, cache: MemoCache, slot: DepSlot, check: DirectCheck) {
+        if check.changed {
+            cache.set_dep(slot, check.key);
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn check_entry(&self, prev_entry: JsValue, slot: u32) -> DirectCheck {
+        let key = self.inner().to_memo_dep();
+        let changed =
+            prev_entry.is_undefined() || !mires::js_slot_get(prev_entry, slot).strictly_equals(key);
+        DirectCheck { key, changed }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn encode_entry(&self, _prev_entry: JsValue, _slot: u32, check: DirectCheck) -> JsValue {
+        check.key
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn eq_tier(&self) -> u8 {
+        1
+    }
+}
+
+// Tier 2: Element-by-element JS `===` on `Vec<Element>` / `Vec<ReactNode>` (owned or borrowed).
+macro_rules! impl_memo_eq_vec_node {
+    ($ty:ty) => {
+        impl MemoEqVecNode<'_, $ty> {
+            #[inline(always)]
+            #[must_use]
+            pub fn check_dep(&self, cache: MemoCache, slot: DepSlot) -> ByValueCheck {
+                #[cfg(mires)]
+                {
+                    let slice = self.inner().as_slice();
+                    ByValueCheck {
+                        changed: vec_nodes_changed(cache.get_raw(slot.index()), slice),
+                    }
+                }
+                #[cfg(not(mires))]
+                {
+                    let _ = (cache, slot);
+                    ByValueCheck { changed: true }
+                }
+            }
+
+            #[inline(always)]
+            pub fn store_dep(&self, cache: MemoCache, slot: DepSlot, check: ByValueCheck) {
+                #[cfg(mires)]
+                {
+                    if check.changed {
+                        let slice = self.inner().as_slice();
+                        cache.set_raw(slot.index(), vec_nodes_to_js(slice));
+                    }
+                }
+                #[cfg(not(mires))]
+                {
+                    let _ = (cache, slot, check);
+                }
+            }
+
+            #[inline(always)]
+            #[must_use]
+            pub fn check_entry(&self, prev_entry: JsValue, slot: u32) -> ByValueCheck {
+                #[cfg(mires)]
+                {
+                    let changed = if prev_entry.is_undefined() {
+                        true
+                    } else {
+                        let slice = self.inner().as_slice();
+                        vec_nodes_changed(mires::js_slot_get(prev_entry, slot), slice)
+                    };
+                    ByValueCheck { changed }
+                }
+                #[cfg(not(mires))]
+                {
+                    let _ = (prev_entry, slot);
+                    ByValueCheck { changed: true }
+                }
+            }
+
+            #[inline(always)]
+            #[must_use]
+            pub fn encode_entry(
+                &self,
+                prev_entry: JsValue,
+                slot: u32,
+                check: ByValueCheck,
+            ) -> JsValue {
+                #[cfg(mires)]
+                {
+                    if !check.changed && !prev_entry.is_undefined() {
+                        mires::js_slot_get(prev_entry, slot)
+                    } else {
+                        let slice = self.inner().as_slice();
+                        vec_nodes_to_js(slice)
+                    }
+                }
+                #[cfg(not(mires))]
+                {
+                    let _ = (prev_entry, slot, check);
+                    host_stub_value()
+                }
+            }
+
+            #[inline(always)]
+            #[must_use]
+            pub const fn eq_tier(&self) -> u8 {
+                2
+            }
+        }
+    };
+}
+
+impl_memo_eq_vec_node!(Vec<Element>);
+impl_memo_eq_vec_node!(&Vec<Element>);
+impl_memo_eq_vec_node!(Vec<ReactNode>);
+impl_memo_eq_vec_node!(&Vec<ReactNode>);
+
+macro_rules! impl_memo_eq_untracked {
+    ($tier:literal, $struct:ident, $ty:ty) => {
+        impl<U: ?Sized> $struct<'_, $ty> {
+            #[inline(always)]
+            #[must_use]
+            pub fn check_dep(&self, _cache: MemoCache, _slot: DepSlot) -> UntrackedCheck {
+                UntrackedCheck
+            }
+
+            #[inline(always)]
+            pub fn store_dep(&self, _cache: MemoCache, _slot: DepSlot, _check: UntrackedCheck) {}
+
+            #[inline(always)]
+            #[must_use]
+            pub fn check_entry(&self, _prev_entry: JsValue, _slot: u32) -> UntrackedCheck {
+                UntrackedCheck
+            }
+
+            #[inline(always)]
+            #[must_use]
+            pub fn encode_entry(
+                &self,
+                _prev_entry: JsValue,
+                _slot: u32,
+                _check: UntrackedCheck,
+            ) -> JsValue {
+                untracked_entry_val()
+            }
+
+            #[inline(always)]
+            #[must_use]
+            pub const fn eq_tier(&self) -> u8 {
+                $tier
+            }
+        }
+    };
+}
+
+// Tier 3: Double-reference, `&Option<&U>`, and `&Vec<&U>` bypass before Tier 4's `'static` bound.
+impl_memo_eq_untracked!(3, MemoEqDoubleRefBypass, &&U);
+impl_memo_eq_untracked!(3, MemoEqDoubleRefBypass, &Option<&U>);
+impl_memo_eq_untracked!(3, MemoEqDoubleRefBypass, &Vec<&U>);
+
+// Tier 4: Borrowed `&U` where `U: PartialEq + Clone + 'static` (zero-clone hit via `HostBox`).
+impl<U: PartialEq + Clone + 'static> MemoEqRefByValue<'_, &U> {
+    #[inline(always)]
+    #[must_use]
+    pub fn check_dep(&self, cache: MemoCache, slot: DepSlot) -> ByValueCheck {
+        #[cfg(mires)]
+        {
+            let val: &U = *self.inner();
+            ByValueCheck {
+                changed: by_value_changed(cache.get_raw(slot.index()), val),
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (cache, slot);
+            ByValueCheck { changed: true }
+        }
+    }
+
+    #[inline(always)]
+    pub fn store_dep(&self, cache: MemoCache, slot: DepSlot, check: ByValueCheck) {
+        #[cfg(mires)]
+        {
+            if check.changed {
+                let val: &U = *self.inner();
+                cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (cache, slot, check);
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn check_entry(&self, prev_entry: JsValue, slot: u32) -> ByValueCheck {
+        #[cfg(mires)]
+        {
+            let changed = if prev_entry.is_undefined() {
+                true
+            } else {
+                let val: &U = *self.inner();
+                by_value_changed(mires::js_slot_get(prev_entry, slot), val)
+            };
+            ByValueCheck { changed }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (prev_entry, slot);
+            ByValueCheck { changed: true }
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn encode_entry(&self, prev_entry: JsValue, slot: u32, check: ByValueCheck) -> JsValue {
+        #[cfg(mires)]
+        {
+            if !check.changed && !prev_entry.is_undefined() {
+                mires::js_slot_get(prev_entry, slot)
+            } else {
+                let val: &U = *self.inner();
+                HostBox::new(val.clone()).as_value()
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (prev_entry, slot, check);
+            host_stub_value()
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn eq_tier(&self) -> u8 {
+        4
+    }
+}
+
+// Tier 5: Catch-all single reference bypass (`&[T]`, `&NonEq`, etc.).
+impl_memo_eq_untracked!(5, MemoEqRefBypass, &U);
+
+// Tier 6: `Option<&'local U>` and `Vec<&'local U>` bypass before Tier 7's `'static` bound.
+impl_memo_eq_untracked!(6, MemoEqOptRefBypass, Option<&U>);
+impl_memo_eq_untracked!(6, MemoEqOptRefBypass, Vec<&U>);
+
+// Tier 7: Owned `T: PartialEq + Clone + 'static` (zero-clone hit via `HostBox`).
+impl<T: PartialEq + Clone + 'static> MemoEqByValue<'_, T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn check_dep(&self, cache: MemoCache, slot: DepSlot) -> ByValueCheck {
+        #[cfg(mires)]
+        {
+            ByValueCheck {
+                changed: by_value_changed(cache.get_raw(slot.index()), self.inner()),
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (cache, slot);
+            ByValueCheck { changed: true }
+        }
+    }
+
+    #[inline(always)]
+    pub fn store_dep(&self, cache: MemoCache, slot: DepSlot, check: ByValueCheck) {
+        #[cfg(mires)]
+        {
+            if check.changed {
+                cache.set_raw(slot.index(), HostBox::new(self.inner().clone()).as_value());
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (cache, slot, check);
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn check_entry(&self, prev_entry: JsValue, slot: u32) -> ByValueCheck {
+        #[cfg(mires)]
+        {
+            let changed = if prev_entry.is_undefined() {
+                true
+            } else {
+                by_value_changed(mires::js_slot_get(prev_entry, slot), self.inner())
+            };
+            ByValueCheck { changed }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (prev_entry, slot);
+            ByValueCheck { changed: true }
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn encode_entry(&self, prev_entry: JsValue, slot: u32, check: ByValueCheck) -> JsValue {
+        #[cfg(mires)]
+        {
+            if !check.changed && !prev_entry.is_undefined() {
+                mires::js_slot_get(prev_entry, slot)
+            } else {
+                HostBox::new(self.inner().clone()).as_value()
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (prev_entry, slot, check);
+            host_stub_value()
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn eq_tier(&self) -> u8 {
+        7
+    }
+}
+
+// Tier 8: Final fallback for all other types (`!PartialEq`, `!Clone`, unsized).
+impl_memo_eq_untracked!(8, MemoEqFallback, U);
+
+// ---------------------------------------------------------------------------------------------
 // Autoref-dispatched MemoSlot + MemoSlotProbe + MemoEvalProbe
 // ---------------------------------------------------------------------------------------------
 
@@ -802,6 +1746,42 @@ impl<T: 'static> MemoSlot for Callback<T> {
     }
 }
 
+impl<T> MemoSlot for JsArray<T> {
+    #[inline(always)]
+    fn to_memo_slot(&self) -> JsValue {
+        self.as_value()
+    }
+
+    #[inline(always)]
+    fn from_memo_slot(raw: JsValue) -> Self {
+        Self::from_value_unchecked(raw)
+    }
+}
+
+impl MemoSlot for JsObject {
+    #[inline(always)]
+    fn to_memo_slot(&self) -> JsValue {
+        self.as_value()
+    }
+
+    #[inline(always)]
+    fn from_memo_slot(raw: JsValue) -> Self {
+        Self::from_value_unchecked(raw)
+    }
+}
+
+impl MemoSlot for HostHandle {
+    #[inline(always)]
+    fn to_memo_slot(&self) -> JsValue {
+        self.as_value()
+    }
+
+    #[inline(always)]
+    fn from_memo_slot(raw: JsValue) -> Self {
+        Self::from_value(raw)
+    }
+}
+
 macro_rules! impl_memo_slot_tuple {
     ($arr:ident, $(($idx:tt, $ty:ident)),+ $(,)?) => {
         impl<$($ty: MemoSlot),+> MemoSlot for ($($ty,)+) {
@@ -941,33 +1921,150 @@ impl<T: Clone + 'static> MemoSlotBoxed<T> for MemoSlotProbe<T> {
     }
 }
 
-/// Autoref probe wrapping a lazy computation `F: FnOnce() -> T` so macro expansions can evaluate
-/// and cache expressions of inferred type `T` without writing explicit type annotations.
-pub struct MemoEvalProbe<F, T>(F, PhantomData<fn() -> T>);
+// ---------------------------------------------------------------------------------------------
+// 5-tier Deref-chain MemoEvalProbe (`memo_eval_probe`) with PartialEq HostBox retention
+// ---------------------------------------------------------------------------------------------
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalFallback<F, T>(Cell<Option<F>>, PhantomData<fn() -> T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalBoxedInner<F, T>(MemoEvalFallback<F, T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalPartialEq<F, T>(MemoEvalBoxedInner<F, T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalDirect<F, T>(MemoEvalPartialEq<F, T>);
+
+/// 5-tier Deref-chain probe wrapping a lazy computation `F: FnOnce() -> T` so macro expansions
+/// evaluate and cache expressions of inferred type `T` without type annotations or borrowck issues.
+#[repr(transparent)]
+pub struct MemoEvalProbe<F, T>(MemoEvalDirect<F, T>);
+
+impl<F, T> Deref for MemoEvalProbe<F, T> {
+    type Target = MemoEvalDirect<F, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<F, T> Deref for MemoEvalDirect<F, T> {
+    type Target = MemoEvalPartialEq<F, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<F, T> Deref for MemoEvalPartialEq<F, T> {
+    type Target = MemoEvalBoxedInner<F, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<F, T> Deref for MemoEvalBoxedInner<F, T> {
+    type Target = MemoEvalFallback<F, T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Wraps a lazy computation `f` into a [`MemoEvalProbe`] whose return type `T` is inferred from `f`.
 #[inline(always)]
 #[must_use]
 pub fn memo_eval_probe<T, F: FnOnce() -> T>(f: F) -> MemoEvalProbe<F, T> {
-    MemoEvalProbe(f, PhantomData)
+    MemoEvalProbe(MemoEvalDirect(MemoEvalPartialEq(MemoEvalBoxedInner(
+        MemoEvalFallback(Cell::new(Some(f)), PhantomData),
+    ))))
 }
 
-impl<F: FnOnce() -> T, T: MemoSlot> MemoEvalProbe<F, T> {
-    /// Priority-1 direct JS slot evaluation: recomputes and caches when `dirty`, otherwise loads
-    /// directly from `$[slot]` without `HostBox`.
+// Tier 1: Borrowed `&U` and `Option<&U>` bypass — never demands `'static` or touches the cache.
+impl<'a, F: FnOnce() -> &'a U, U: ?Sized> MemoEvalProbe<F, &'a U> {
     #[inline(always)]
     #[must_use]
-    pub fn eval_slot(self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T {
+    pub fn eval_slot(&self, _cache: MemoCache, _slot: ValueSlot<&'a U>, _dirty: bool) -> &'a U {
+        self.call()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_direct_eval(&self) -> bool {
+        false
+    }
+}
+
+impl<'a, F: FnOnce() -> Option<&'a U>, U: ?Sized> MemoEvalProbe<F, Option<&'a U>> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot(
+        &self,
+        _cache: MemoCache,
+        _slot: ValueSlot<Option<&'a U>>,
+        _dirty: bool,
+    ) -> Option<&'a U> {
+        self.call()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_direct_eval(&self) -> bool {
+        false
+    }
+}
+
+impl<'a, F: FnOnce() -> Vec<&'a U>, U: ?Sized> MemoEvalProbe<F, Vec<&'a U>> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot(
+        &self,
+        _cache: MemoCache,
+        _slot: ValueSlot<Vec<&'a U>>,
+        _dirty: bool,
+    ) -> Vec<&'a U> {
+        self.call()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_direct_eval(&self) -> bool {
+        false
+    }
+}
+
+// Tier 2: Direct JS slot storage (`MemoSlot`), zero `HostBox` overhead.
+impl<F: FnOnce() -> T, T: MemoSlot> MemoEvalDirect<F, T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot(&self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T {
         if dirty {
-            let val = (self.0)();
+            let val = self.call();
+            #[cfg(mires)]
             cache.set_raw(slot.index(), val.to_memo_slot());
+            #[cfg(not(mires))]
+            let _ = (cache, slot);
             val
         } else {
-            T::from_memo_slot(cache.get_raw(slot.index()))
+            #[cfg(mires)]
+            {
+                T::from_memo_slot(cache.get_raw(slot.index()))
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (cache, slot);
+                self.call()
+            }
         }
     }
 
-    /// Reports `true` (direct JS-value [`MemoSlot`] path).
     #[inline(always)]
     #[must_use]
     pub const fn is_direct_eval(&self) -> bool {
@@ -975,30 +2072,325 @@ impl<F: FnOnce() -> T, T: MemoSlot> MemoEvalProbe<F, T> {
     }
 }
 
-/// Priority-2 autoref fallback for [`MemoEvalProbe`] when `T` does not implement [`MemoSlot`].
-pub trait MemoEvalBoxed<T> {
-    /// Recomputes and stores `HostBox::new(val.clone())` when `dirty`, otherwise clones from the
-    /// boxed slot.
-    fn eval_slot(self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T;
-
-    /// Reports `false` (boxed fallback path).
-    fn is_direct_eval(&self) -> bool;
-}
-
-impl<F: FnOnce() -> T, T: Clone + 'static> MemoEvalBoxed<T> for MemoEvalProbe<F, T> {
+// Tier 3: `PartialEq + Clone + 'static` with `HostBox` identity retention when recomputed value
+// equals the previously cached value (skips clone+alloc and preserves `$[slot]` JS `===`).
+impl<F: FnOnce() -> T, T: PartialEq + Clone + 'static> MemoEvalPartialEq<F, T> {
     #[inline(always)]
-    fn eval_slot(self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T {
+    #[must_use]
+    pub fn eval_slot(&self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T {
         if dirty {
-            let val = (self.0)();
-            cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
+            let val = self.call();
+            #[cfg(mires)]
+            {
+                let prev_raw = cache.get_raw(slot.index());
+                let keep_prev = !prev_raw.strictly_equals(memo_sentinel())
+                    && HostBox::<T>::from_value_unchecked(prev_raw).with_ref_fn(|p| *p == val);
+                if !keep_prev {
+                    cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
+                }
+            }
+            #[cfg(not(mires))]
+            let _ = (cache, slot);
             val
         } else {
-            HostBox::<T>::from_value_unchecked(cache.get_raw(slot.index())).get_cloned()
+            #[cfg(mires)]
+            {
+                HostBox::<T>::from_value_unchecked(cache.get_raw(slot.index())).get_cloned()
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (cache, slot);
+                self.call()
+            }
         }
     }
 
     #[inline(always)]
-    fn is_direct_eval(&self) -> bool {
+    #[must_use]
+    pub const fn is_direct_eval(&self) -> bool {
         false
+    }
+}
+
+// Tier 4: `Clone + 'static` boxed storage without `PartialEq`.
+impl<F: FnOnce() -> T, T: Clone + 'static> MemoEvalBoxedInner<F, T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot(&self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T {
+        if dirty {
+            let val = self.call();
+            #[cfg(mires)]
+            cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
+            #[cfg(not(mires))]
+            let _ = (cache, slot);
+            val
+        } else {
+            #[cfg(mires)]
+            {
+                HostBox::<T>::from_value_unchecked(cache.get_raw(slot.index())).get_cloned()
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (cache, slot);
+                self.call()
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_direct_eval(&self) -> bool {
+        false
+    }
+}
+
+// Tier 5: Catch-all fallback for `!Clone` owned values — evaluates directly without caching.
+impl<F: FnOnce() -> T, T> MemoEvalFallback<F, T> {
+    #[inline(always)]
+    fn call(&self) -> T {
+        let f = self
+            .0
+            .take()
+            .expect("invariant: MemoEvalProbe evaluated more than once");
+        f()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot(&self, _cache: MemoCache, _slot: ValueSlot<T>, _dirty: bool) -> T {
+        self.call()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_direct_eval(&self) -> bool {
+        false
+    }
+}
+
+/// Marker trait retained for backwards compatibility with macro prologues importing
+/// `MemoEvalBoxed as _`; [`MemoEvalProbe`] now dispatches through its 5-tier `Deref` chain.
+pub trait MemoEvalBoxed<T> {}
+
+// ---------------------------------------------------------------------------------------------
+// Zero-sized 5-tier Deref-chain MemoEvalProbeFor (`memo_eval_probe_for`) — zero Cell/Option/panic
+// ---------------------------------------------------------------------------------------------
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalForFallback<T>(PhantomData<fn() -> T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalForBoxed<T>(MemoEvalForFallback<T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalForPartialEq<T>(MemoEvalForBoxed<T>);
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct MemoEvalForDirect<T>(MemoEvalForPartialEq<T>);
+
+/// Zero-sized 5-tier Deref-chain probe for evaluating and caching a closure `f: FnOnce() -> T`
+/// passed by value to [`eval_slot`](Self::eval_slot), avoiding `Cell<Option<F>>` boxing and panic
+/// branches.
+#[repr(transparent)]
+pub struct MemoEvalProbeFor<T>(MemoEvalForDirect<T>);
+
+impl<T> Deref for MemoEvalProbeFor<T> {
+    type Target = MemoEvalForDirect<T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> Deref for MemoEvalForDirect<T> {
+    type Target = MemoEvalForPartialEq<T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> Deref for MemoEvalForPartialEq<T> {
+    type Target = MemoEvalForBoxed<T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> Deref for MemoEvalForBoxed<T> {
+    type Target = MemoEvalForFallback<T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Returns a zero-sized [`MemoEvalProbeFor<T>`] whose return type `T` is inferred from `_f`.
+#[inline(always)]
+#[must_use]
+pub const fn memo_eval_probe_for<T, F: FnOnce() -> T>(_f: &F) -> MemoEvalProbeFor<T> {
+    MemoEvalProbeFor(MemoEvalForDirect(MemoEvalForPartialEq(MemoEvalForBoxed(
+        MemoEvalForFallback(PhantomData),
+    ))))
+}
+
+impl<'a, U: ?Sized> MemoEvalProbeFor<&'a U> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot<F: FnOnce() -> &'a U>(
+        &self,
+        _cache: MemoCache,
+        _slot: ValueSlot<&'a U>,
+        _dirty: bool,
+        f: F,
+    ) -> &'a U {
+        f()
+    }
+}
+
+impl<'a, U: ?Sized> MemoEvalProbeFor<Option<&'a U>> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot<F: FnOnce() -> Option<&'a U>>(
+        &self,
+        _cache: MemoCache,
+        _slot: ValueSlot<Option<&'a U>>,
+        _dirty: bool,
+        f: F,
+    ) -> Option<&'a U> {
+        f()
+    }
+}
+
+impl<'a, U: ?Sized> MemoEvalProbeFor<Vec<&'a U>> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot<F: FnOnce() -> Vec<&'a U>>(
+        &self,
+        _cache: MemoCache,
+        _slot: ValueSlot<Vec<&'a U>>,
+        _dirty: bool,
+        f: F,
+    ) -> Vec<&'a U> {
+        f()
+    }
+}
+
+impl<T: MemoSlot> MemoEvalForDirect<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot<F: FnOnce() -> T>(
+        &self,
+        cache: MemoCache,
+        slot: ValueSlot<T>,
+        dirty: bool,
+        f: F,
+    ) -> T {
+        if dirty {
+            let val = f();
+            #[cfg(mires)]
+            cache.set_raw(slot.index(), val.to_memo_slot());
+            #[cfg(not(mires))]
+            let _ = (cache, slot);
+            val
+        } else {
+            #[cfg(mires)]
+            {
+                T::from_memo_slot(cache.get_raw(slot.index()))
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (cache, slot);
+                f()
+            }
+        }
+    }
+}
+
+impl<T: PartialEq + Clone + 'static> MemoEvalForPartialEq<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot<F: FnOnce() -> T>(
+        &self,
+        cache: MemoCache,
+        slot: ValueSlot<T>,
+        dirty: bool,
+        f: F,
+    ) -> T {
+        if dirty {
+            let val = f();
+            #[cfg(mires)]
+            {
+                let prev_raw = cache.get_raw(slot.index());
+                let keep_prev = !prev_raw.strictly_equals(memo_sentinel())
+                    && HostBox::<T>::from_value_unchecked(prev_raw).with_ref_fn(|p| *p == val);
+                if !keep_prev {
+                    cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
+                }
+            }
+            #[cfg(not(mires))]
+            let _ = (cache, slot);
+            val
+        } else {
+            #[cfg(mires)]
+            {
+                HostBox::<T>::from_value_unchecked(cache.get_raw(slot.index())).get_cloned()
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (cache, slot);
+                f()
+            }
+        }
+    }
+}
+
+impl<T: Clone + 'static> MemoEvalForBoxed<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot<F: FnOnce() -> T>(
+        &self,
+        cache: MemoCache,
+        slot: ValueSlot<T>,
+        dirty: bool,
+        f: F,
+    ) -> T {
+        if dirty {
+            let val = f();
+            #[cfg(mires)]
+            cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
+            #[cfg(not(mires))]
+            let _ = (cache, slot);
+            val
+        } else {
+            #[cfg(mires)]
+            {
+                HostBox::<T>::from_value_unchecked(cache.get_raw(slot.index())).get_cloned()
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (cache, slot);
+                f()
+            }
+        }
+    }
+}
+
+impl<T> MemoEvalForFallback<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_slot<F: FnOnce() -> T>(
+        &self,
+        _cache: MemoCache,
+        _slot: ValueSlot<T>,
+        _dirty: bool,
+        f: F,
+    ) -> T {
+        f()
     }
 }

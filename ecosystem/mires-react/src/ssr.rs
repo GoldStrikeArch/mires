@@ -1,20 +1,25 @@
 //! Compiled direct-to-HTML SSR runtime support for `mires-react`.
 //!
 //! When `mires_react::server::render_to_string` receives an [`Element`] whose component function
-//! carries a compiled `__miresSsr` renderer, it renders directly to an HTML string without
+//! is registered with a compiled SSR renderer, it renders directly to an HTML string without
 //! allocating React VDOM objects or entering React's fiber/stream SSR engine. Any unsupported
 //! dynamic construct (such as `use_id()` or a foreign JS component) throws an internal bailout
 //! sentinel that cleanly falls back to `react-dom/server`'s `renderToString`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
+#[cfg(mires)]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(mires)]
 use mires::HostBox;
 use mires::{js_bindings, HostHandle, JsArray, JsFn, JsObject, JsString, JsValue};
 
 #[cfg(mires)]
-use crate::__private::{js_map_delete, js_map_get, js_map_has, js_map_new, js_map_set, symbol_for};
+use crate::__private::{
+    js_map_delete, js_map_get, js_map_has, js_map_new, js_map_set, js_weakmap_get, js_weakmap_new,
+    js_weakmap_set, symbol_for,
+};
 use crate::element::{Component, Element, NumOrStr, ReactNode};
 #[cfg(mires)]
 use crate::hooks::State;
@@ -35,9 +40,30 @@ js_bindings! {
 }
 
 #[cfg(mires)]
+static SSR_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(mires)]
 #[inline(always)]
-fn ssr_state() -> JsValue {
-    mires::js_once(|| mires::js_obj2("a", JsValue::erase(false), "m", js_map_new()).as_value())
+fn ssr_ctx_map() -> JsValue {
+    mires::js_once(js_map_new)
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn ssr_registry() -> JsValue {
+    mires::js_once(js_weakmap_new)
+}
+
+#[inline(always)]
+pub(crate) fn register_ssr_renderer(comp: JsValue, ssr: JsValue) {
+    #[cfg(mires)]
+    {
+        let _ = js_weakmap_set(ssr_registry(), comp, ssr);
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (comp, ssr);
+    }
 }
 
 #[cfg(mires)]
@@ -52,7 +78,7 @@ fn ssr_bailout_sentinel() -> JsValue {
 pub(crate) fn is_ssr_active() -> bool {
     #[cfg(mires)]
     {
-        mires::js_prop_get(ssr_state(), "a").is_truthy()
+        SSR_ACTIVE.load(Ordering::Relaxed)
     }
     #[cfg(not(mires))]
     {
@@ -132,7 +158,7 @@ fn escape_html_js(val: JsValue) -> JsValue {
 }
 
 /// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) into a JS string value.
-#[inline(always)]
+#[inline(never)]
 #[must_use]
 pub fn escape_html_str(text: &str) -> JsValue {
     #[cfg(mires)]
@@ -351,7 +377,7 @@ pub fn ssr_with_context<T, C: SsrContext<T>, R: SsrCarrier>(
 ) -> R {
     #[cfg(mires)]
     {
-        let map = mires::js_prop_get(ssr_state(), "m");
+        let map = ssr_ctx_map();
         let key = ctx.ssr_context_key();
         let had = js_map_has(map, key);
         let prev = if had {
@@ -389,7 +415,7 @@ pub fn ssr_with_context<T, C: SsrContext<T>, R: SsrCarrier>(
 #[cfg(mires)]
 #[must_use]
 pub(crate) fn ssr_read_context<T: 'static>(ctx: &Context<T>) -> State<T> {
-    let map = mires::js_prop_get(ssr_state(), "m");
+    let map = ssr_ctx_map();
     let key = ctx.as_value();
     let raw = if js_map_has(map, key) {
         js_map_get(map, key)
@@ -406,7 +432,7 @@ pub(crate) fn ssr_read_context<T: 'static>(ctx: &Context<T>) -> State<T> {
 #[cfg(mires)]
 #[must_use]
 pub(crate) fn ssr_read_js_context_raw<T>(ctx: &JsContext<T>) -> JsValue {
-    let map = mires::js_prop_get(ssr_state(), "m");
+    let map = ssr_ctx_map();
     let key = ctx.as_value();
     if js_map_has(map, key) {
         js_map_get(map, key)
@@ -425,11 +451,11 @@ pub(crate) fn ssr_read_js_context<T>(ctx: &JsContext<T>) -> T {
     mires::marshal_from_js_unchecked(ssr_read_js_context_raw(ctx))
 }
 
-/// Attempts to render `element` using its attached compiled `__miresSsr` function.
+/// Attempts to render `element` using its registered compiled SSR function.
 ///
-/// Returns `Ok(Some(html))` on direct SSR success, `None` when `element` does not carry a compiled
-/// SSR entry point or bailed out (e.g. `use_id()` or foreign JS component), and rethrows any real
-/// application exception.
+/// Returns `Some(html)` on direct SSR success, `None` when `element` does not have a registered
+/// compiled SSR entry point or bailed out (e.g. `use_id()` or foreign JS component), and rethrows
+/// any real application exception.
 #[cfg(mires)]
 #[must_use]
 pub(crate) fn try_compiled_ssr(element: Element) -> Option<JsString> {
@@ -441,16 +467,14 @@ pub(crate) fn try_compiled_ssr(element: Element) -> Option<JsString> {
     if !el_type.is_function() {
         return None;
     }
-    let ssr_fn = mires::js_prop_get(el_type, "__miresSsr");
+    let ssr_fn = js_weakmap_get(ssr_registry(), el_type);
     if !ssr_fn.is_function() {
         return None;
     }
     let props = mires::js_prop_get(el_val, "props");
-    let state = ssr_state();
-    let prev_active = mires::js_prop_get(state, "a");
-    mires::js_prop_set(state, "a", JsValue::erase(true));
+    let prev_active = SSR_ACTIVE.swap(true, Ordering::Relaxed);
     let res = mires::try_host(move || js_fn_call1(ssr_fn, JsValue::undefined(), props));
-    mires::js_prop_set(state, "a", prev_active);
+    SSR_ACTIVE.store(prev_active, Ordering::Relaxed);
     match res {
         Ok(html) if html.is_string() => Some(html.read::<JsString>()),
         Ok(_) => None,

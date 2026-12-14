@@ -1073,6 +1073,7 @@ fn run_thin_lto_misses(
         run_whole_program_post_o_refresh(
             table,
             &live,
+            &item_index,
             &drop_glue_index,
             &mut part_pre_abi,
             &mut extra_pre_abi,
@@ -1512,11 +1513,12 @@ fn collect_base_abi_excluded(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "refreshes post-Phase-O str_prov, byte_views, HeapPlan, and whole-program coinductive prune_drops in bounded B1 mode"
+    reason = "refreshes post-Phase-O str_prov, byte_views, HeapPlan, dead_static_once, prune_drops, and react_memo in bounded B1 mode"
 )]
 fn run_whole_program_post_o_refresh(
-    table: &BTreeMap<JsName, LinkItem>,
+    table: &mut BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
+    item_index: &ItemIndex,
     drop_glue_index: &DropGlueIndex,
     part_pre_abi: &mut [PartitionPreAbi],
     extra_pre_abi: &mut PreAbiFuncMap,
@@ -1526,6 +1528,34 @@ fn run_whole_program_post_o_refresh(
     opts: &Opts,
     stats: &mut ThinLtoAccumulatedStats,
 ) -> u32 {
+    if opts.is_optimized() {
+        let mut owner_part_pos: BTreeMap<JsName, usize> = BTreeMap::new();
+        let mut all_funcs: PreAbiFuncMap = BTreeMap::new();
+        for (pos, entry) in part_pre_abi.iter_mut().enumerate() {
+            for (name, res) in std::mem::take(&mut entry.funcs) {
+                owner_part_pos.insert(name.clone(), pos);
+                all_funcs.insert(name, res);
+            }
+        }
+        for (name, res) in std::mem::take(extra_pre_abi) {
+            all_funcs.insert(name, res);
+        }
+        let dso_touched = crate::profile::time("thin_lto.b1_dead_static_once", || {
+            crate::opt::dead_static_once::run(table, &mut all_funcs, live, opts, item_index)
+        });
+        if !dso_touched.is_empty() {
+            stats.dce_items.extend(dso_touched.iter().cloned());
+            repr.touched.extend(dso_touched);
+        }
+        for (name, res) in all_funcs {
+            if let Some(&pos) = owner_part_pos.get(&name) {
+                part_pre_abi[pos].funcs.insert(name, res);
+            } else {
+                extra_pre_abi.insert(name, res);
+            }
+        }
+    }
+
     crate::profile::time("thin_lto.b1_post_o_heap", || {
         let all_refs = collect_all_pre_abi_refs(part_pre_abi, extra_pre_abi);
         if plan.str_prov.is_fat_decoupled() {
@@ -1631,6 +1661,15 @@ fn run_whole_program_post_o_refresh(
             stats.witnesses_recorded += u64::from(pruned.witnesses_recorded);
             stats.witnesses_failed += u64::from(pruned.witnesses_failed);
             witnesses_failed = pruned.witnesses_failed;
+        }
+    }
+
+    if opts.is_optimized() {
+        let memo_touched = crate::profile::time("thin_lto.b1_react_memo", || {
+            crate::opt::react_memo::run(table, &mut all_funcs, live, item_index)
+        });
+        if !memo_touched.is_empty() {
+            repr.touched.extend(memo_touched);
         }
     }
 

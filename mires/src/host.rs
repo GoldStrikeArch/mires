@@ -34,6 +34,7 @@ macro_rules! number_values {
             impl sealed::Sealed for $ty {}
 
             impl HostValue for $ty {
+                #[inline(always)]
                 fn accepts(value: JsValue) -> bool {
                     value.is_number()
                 }
@@ -50,6 +51,7 @@ macro_rules! integer_values {
             impl sealed::Sealed for $ty {}
 
             impl HostValue for $ty {
+                #[inline(always)]
                 fn accepts(value: JsValue) -> bool {
                     if !value.is_number() || !host_is_integer(value) {
                         return false;
@@ -70,6 +72,7 @@ macro_rules! bigint_values {
             impl sealed::Sealed for $ty {}
 
             impl HostValue for $ty {
+                #[inline(always)]
                 fn accepts(value: JsValue) -> bool {
                     host_is_bigint(value)
                         && host_bigint_range(
@@ -88,6 +91,7 @@ bigint_values!(i64, i128, u64, u128);
 impl sealed::Sealed for bool {}
 
 impl HostValue for bool {
+    #[inline(always)]
     fn accepts(value: JsValue) -> bool {
         value.is_boolean()
     }
@@ -96,6 +100,7 @@ impl HostValue for bool {
 impl sealed::Sealed for char {}
 
 impl HostValue for char {
+    #[inline(always)]
     fn accepts(value: JsValue) -> bool {
         if !value.is_number() || !host_is_integer(value) {
             return false;
@@ -109,6 +114,7 @@ impl HostValue for char {
 impl sealed::Sealed for &str {}
 
 impl HostValue for &str {
+    #[inline(always)]
     fn accepts(value: JsValue) -> bool {
         value.is_string()
     }
@@ -150,6 +156,7 @@ impl JsValue {
 
 impl sealed::Sealed for crate::HostHandle {}
 impl HostValue for crate::HostHandle {
+    #[inline(always)]
     fn accepts(_: JsValue) -> bool {
         true
     }
@@ -157,6 +164,7 @@ impl HostValue for crate::HostHandle {
 
 impl sealed::Sealed for JsValue {}
 impl HostValue for JsValue {
+    #[inline(always)]
     fn accepts(_: JsValue) -> bool {
         true
     }
@@ -166,6 +174,7 @@ macro_rules! impl_js_value_from_host {
     ($($ty:ty),* $(,)?) => {
         $(
             impl From<$ty> for JsValue {
+                #[inline(always)]
                 fn from(value: $ty) -> Self {
                     Self::erase(value)
                 }
@@ -317,6 +326,7 @@ impl JsValue {
     ///
     /// Unlike [`read`](Self::read), a type mismatch returns `Err(self)` instead of throwing a
     /// `TypeError`.
+    #[inline(always)]
     pub fn try_read<T: HostValue>(self) -> Result<T, Self> {
         match T::accepts(self) {
             true => Ok(host_read(self)),
@@ -329,6 +339,7 @@ impl JsValue {
     /// The caller chooses one of the sealed [`HostValue`] representations; typed
     /// [`js_bindings`](crate::js_bindings) should be preferred when the host shape is known
     /// statically.
+    #[inline(always)]
     #[must_use]
     pub fn read<T: HostValue>(self) -> T {
         match T::accepts(self) {
@@ -350,12 +361,14 @@ pub trait HostReturn: sealed::Sealed {
 
 impl sealed::Sealed for () {}
 impl HostReturn for () {
+    #[inline(always)]
     fn into_js_value(self) -> JsValue {
         JsValue::undefined()
     }
 }
 
 impl<T: HostValue> HostReturn for T {
+    #[inline(always)]
     fn into_js_value(self) -> JsValue {
         JsValue::erase(self)
     }
@@ -762,18 +775,22 @@ pub trait HostCallReturn: sealed::Sealed + Sized {
 }
 
 impl HostCallReturn for () {
+    #[inline(always)]
     fn from_js_value(_: JsValue) {}
 
+    #[inline(always)]
     fn try_from_js_value(_: JsValue) -> Result<Self, JsValue> {
         Ok(())
     }
 }
 
 impl<T: HostValue> HostCallReturn for T {
+    #[inline(always)]
     fn from_js_value(value: JsValue) -> Self {
         value.read()
     }
 
+    #[inline(always)]
     fn try_from_js_value(value: JsValue) -> Result<Self, JsValue> {
         value.try_read()
     }
@@ -799,6 +816,7 @@ macro_rules! impl_js_fn_args {
         impl<$($ty: HostValue),*> sealed::SealedArgs for ($($ty,)*) {}
 
         impl<$($ty: HostValue),*> JsFnArgs for ($($ty,)*) {
+            #[inline(always)]
             fn invoke_raw(self, func: JsValue) -> JsValue {
                 invoke(func, JsValue::undefined(), &[$(JsValue::erase(self.$idx)),*])
             }
@@ -830,6 +848,7 @@ pub struct JsFn<Args, Ret = ()> {
 }
 
 impl<Args, Ret> Clone for JsFn<Args, Ret> {
+    #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
@@ -840,6 +859,7 @@ impl<Args, Ret> Copy for JsFn<Args, Ret> {}
 impl<Args, Ret> sealed::Sealed for JsFn<Args, Ret> {}
 
 impl<Args, Ret> HostValue for JsFn<Args, Ret> {
+    #[inline(always)]
     fn accepts(value: JsValue) -> bool {
         value.is_function()
     }
@@ -929,6 +949,7 @@ impl<Args, Ret> JsFn<Args, Ret> {
         with_scoped_fn_once(f, scope)
     }
 
+    #[inline(always)]
     fn from_callback_value(value: JsValue) -> Self {
         #[cfg(mires)]
         {
@@ -944,24 +965,28 @@ impl<Args, Ret> JsFn<Args, Ret> {
     }
 
     /// Erases this typed function handle to an opaque [`JsValue`].
+    #[inline(always)]
     #[must_use]
     pub fn as_value(self) -> JsValue {
         self.handle.as_value()
     }
 
     /// Consumes this typed function handle and returns it as a [`JsValue`].
+    #[inline(always)]
     #[must_use]
     pub fn into_value(self) -> JsValue {
         self.as_value()
     }
 
     /// Wraps a [`JsValue`] as a typed [`JsFn`] if `typeof value === "function"`.
+    #[inline(always)]
     #[must_use]
     pub fn from_value(value: JsValue) -> Option<Self> {
         value.try_read().ok()
     }
 
     /// Invokes this JavaScript function with tuple `args` and converts its return value to `Ret`.
+    #[inline(always)]
     pub fn call(self, args: Args) -> Ret
     where
         Args: JsFnArgs,
@@ -985,6 +1010,7 @@ macro_rules! impl_js_fn_call {
     ($call:ident, $try_call:ident, $arity:literal $(, $arg:ident: $ty:ident)* $(,)?) => {
         impl<$($ty: HostValue,)* Ret: HostCallReturn> JsFn<($($ty,)*), Ret> {
             #[doc = concat!("Invokes a ", $arity, "-argument JavaScript function.")]
+            #[inline(always)]
             pub fn $call(self $(, $arg: $ty)*) -> Ret {
                 self.call(($($arg,)*))
             }
@@ -1008,6 +1034,7 @@ impl_js_fn_call!(call3, try_call3, "three", a0: A0, a1: A1, a2: A2);
 impl_js_fn_call!(call4, try_call4, "four", a0: A0, a1: A1, a2: A2, a3: A3);
 
 impl<Args, Ret> From<JsFn<Args, Ret>> for JsValue {
+    #[inline(always)]
     fn from(value: JsFn<Args, Ret>) -> Self {
         value.as_value()
     }
@@ -1016,6 +1043,7 @@ impl<Args, Ret> From<JsFn<Args, Ret>> for JsValue {
 impl<Args, Ret> TryFrom<JsValue> for JsFn<Args, Ret> {
     type Error = JsValue;
 
+    #[inline(always)]
     fn try_from(value: JsValue) -> Result<Self, Self::Error> {
         value.try_read()
     }

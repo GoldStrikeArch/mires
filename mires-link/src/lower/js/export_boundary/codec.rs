@@ -80,11 +80,24 @@ impl MarshalEmitter<'_, '_> {
             "n",
             expr,
             |v| {
-                or_all([
-                    typeof_ne(v.clone(), "number"),
-                    not_finite_int_expr(v.clone()),
-                    out_of_range_expr(v, jsast::num(min_val), jsast::num(max_val)),
-                ])
+                if bits == 32 {
+                    let coerced = if signed {
+                        jsast::i32_wrap(v.clone())
+                    } else {
+                        jsast::u32_wrap(v.clone())
+                    };
+                    jsast::binary(
+                        BinOp::Or,
+                        typeof_ne(v.clone(), "number"),
+                        jsast::binary(BinOp::StrictNe, coerced, v),
+                    )
+                } else {
+                    or_all([
+                        typeof_ne(v.clone(), "number"),
+                        not_finite_int_expr(v.clone()),
+                        out_of_range_expr(v, jsast::num(min_val), jsast::num(max_val)),
+                    ])
+                }
             },
             format!("expected number for {type_label}"),
             |_, v| {

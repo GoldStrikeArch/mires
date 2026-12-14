@@ -561,8 +561,12 @@ fn a_loop_becomes_block_parameters_and_edge_copies() {
     let (func, plan) = check_body(&interns, &sum_body());
     // The header carries `i` and `acc` as parameters; the entry and the latch pass them.
     assert_eq!(func.blocks[RBlockId(1)].params.len(), 2);
-    assert!(plan.copies.contains_key(&(RBlockId(0), RBlockId(1))));
-    assert!(plan.copies.contains_key(&(RBlockId(2), RBlockId(1))));
+    assert!(plan
+        .copies
+        .contains_key(&super::super::plan::EdgeKey::goto(RBlockId(0))));
+    assert!(plan
+        .copies
+        .contains_key(&super::super::plan::EdgeKey::goto(RBlockId(2))));
     // The condition is inline into the switch; the increments are inline into the copies.
     let cond = func.blocks[RBlockId(1)]
         .plain_ops

@@ -41,6 +41,7 @@ impl<T> Copy for State<T> {}
 
 impl<T: 'static> State<T> {
     /// Borrows the state value immutably for the duration of `f`.
+    #[inline(always)]
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         #[cfg(mires)]
         {
@@ -54,6 +55,7 @@ impl<T: 'static> State<T> {
     }
 
     /// Clones and returns the current state value.
+    #[inline(always)]
     #[must_use]
     pub fn get(&self) -> T
     where
@@ -130,6 +132,7 @@ impl<T> Copy for StateSetter<T> {}
 
 impl<T: 'static> StateSetter<T> {
     /// Schedules a React state update replacing the state with `next`.
+    #[inline(always)]
     pub fn set(&self, next: T) {
         self.0.call1(HostBox::new(next).as_value());
     }
@@ -138,6 +141,7 @@ impl<T: 'static> StateSetter<T> {
     ///
     /// Because `f` borrows the previous value immutably (`&T`), updates remain immune to stale
     /// closures and React StrictMode double-invocation.
+    #[inline(always)]
     pub fn update(&self, f: impl Fn(&T) -> T + 'static) {
         let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
             let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
@@ -894,6 +898,7 @@ impl<T> Copy for Memo<T> {}
 
 impl<T: 'static> Memo<T> {
     /// Borrows the memoized value immutably for the duration of `f`.
+    #[inline(always)]
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         #[cfg(mires)]
         {
@@ -907,6 +912,7 @@ impl<T: 'static> Memo<T> {
     }
 
     /// Clones and returns the memoized value.
+    #[inline(always)]
     #[must_use]
     pub fn get(&self) -> T
     where

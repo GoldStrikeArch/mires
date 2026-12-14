@@ -449,7 +449,14 @@ impl Emitter<'_, '_> {
             Region::Break(label) => out.push(Stmt::Break(label.map(label_name))),
             Region::Continue(label) => out.push(Stmt::Continue(label.map(label_name))),
             Region::Return => out.push(self.cx.return_stmt()?),
-            Region::Unreachable => out.push(jsast::throw_abort("mires: entered unreachable code")),
+            Region::Unreachable => {
+                if !matches!(
+                    out.iter().rev().find(|s| !matches!(s, Stmt::Loc(_))),
+                    Some(Stmt::Throw(_))
+                ) {
+                    out.push(jsast::throw_abort("mires: entered unreachable code"));
+                }
+            }
             Region::Throw if self.cx.has_invoke() => {}
             Region::Throw => out.push(jsast::throw_abort("mires: unwinding is not supported")),
         }

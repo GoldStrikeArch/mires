@@ -748,6 +748,9 @@ fn run<T: PipelineTarget>(
             &mut any_changed,
         )?;
     }
+    if runs_dce {
+        target = run_memo_slots(target, cx, &dce_options, stats, &mut any_changed)?;
+    }
     if runs_pea && cx.mode.sinks_pure_ops() {
         let (next, sunk) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
             let sunk = crate::profile::time("opt.sink_pure", || {
@@ -766,6 +769,33 @@ fn run<T: PipelineTarget>(
         }
     }
     Ok((target, any_changed))
+}
+
+/// Compacts dead React memo-cache slots and follows up with cleanup DCE when slots were removed.
+fn run_memo_slots<T: PipelineTarget>(
+    mut target: T,
+    cx: &PipelineCx<'_>,
+    dce_options: &dce::Options<'_>,
+    stats: &mut OptStats,
+    any_changed: &mut bool,
+) -> Result<T, Decline> {
+    let (next, memo_changed) = target.run_step(cx, JirPass::Dce, any_changed, |func| {
+        let changed = crate::profile::time("opt.memo_slots", || {
+            super::memo_slots::run(func, cx.table, cx.interns)
+        });
+        if changed {
+            PassResult::Changed(true)
+        } else {
+            PassResult::Unchanged(false)
+        }
+    })?;
+    target = next;
+    if memo_changed {
+        stats.ast_dce_changed = true;
+        let (next, _) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+        target = next;
+    }
+    Ok(target)
 }
 
 /// Runs trailing cell-borrow promotion, cleanup DCE (if promoted), and cell unboxing when late

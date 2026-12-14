@@ -901,11 +901,14 @@ fn record_cell_alias(
     if res_def.carrier != Carrier::Baseline || table.pointee(res_def.ty) != Some(target.1) {
         return false;
     }
-    if let std::collections::hash_map::Entry::Vacant(slot) = aliases.entry(res) {
-        slot.insert(target);
-        queue.push(res);
+    match aliases.entry(res) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(target);
+            queue.push(res);
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(slot) => slot.get() == &target,
     }
-    true
 }
 
 struct NonEmptyProj {
@@ -940,6 +943,10 @@ fn is_direct_non_cloning_cell(table: &TypeTable, ty: TypeId) -> bool {
         .is_none_or(|d| !d.js.is_indirect && !d.js.needs_clone)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass cell borrow alias, block-param incoming agreement, and realloc audit"
+)]
 pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     let n_cells = func.cells.len();
     let mut stack_eligible = [false; 64];
@@ -976,13 +983,40 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     }
 
     let n_values = func.values.len();
-    let mut term_uses: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    let mut non_edge_term_uses: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    let mut edge_arg_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_values);
+    let mut param_incoming: IndexVec<ValueId, Vec<ValueId>> =
+        IndexVec::from_elem(Vec::new(), n_values);
     let mut value_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), n_values);
     for (block_id, block) in func.blocks.iter_enumerated() {
-        block.term.for_each_use(|v| {
-            if let Some(slot) = term_uses.get_mut(v) {
-                *slot = true;
+        match &block.term {
+            RTerm::Switch { scrut, .. } => {
+                if let Some(slot) = non_edge_term_uses.get_mut(*scrut) {
+                    *slot = true;
+                }
+            }
+            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                if let Some(slot) = non_edge_term_uses.get_mut(*v) {
+                    *slot = true;
+                }
+            }
+            _ => {}
+        }
+        block.term.for_each_target(|target| {
+            let target_params = &func.blocks[target.block].params;
+            for (pos, &arg) in target.args.iter().enumerate() {
+                if let Some(list) = edge_arg_uses.get_mut(arg) {
+                    if !list.contains(&(target.block, pos)) {
+                        list.push((target.block, pos));
+                    }
+                }
+                if let Some(&param) = target_params.get(pos) {
+                    if let Some(in_list) = param_incoming.get_mut(param) {
+                        in_list.push(arg);
+                    }
+                }
             }
         });
         for (op_idx, op) in block.all_ops().enumerate() {
@@ -996,9 +1030,10 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
         }
     }
 
+    let mut preds_cache: Option<IndexVec<RBlockId, Vec<RBlockId>>> = None;
     let mut rewrites: BTreeMap<(RBlockId, usize), CellRewrite> = BTreeMap::new();
-    for block in &func.blocks {
-        for op in block.all_ops() {
+    for (root_block, block) in func.blocks.iter_enumerated() {
+        for (root_op_idx, op) in block.plain_ops.iter().enumerate() {
             let OpKind::BorrowView {
                 root: Root::Cell(cell),
                 path,
@@ -1032,18 +1067,55 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
             let mut queue: Vec<ValueId> = Vec::new();
             aliases.insert(root_val, (root_steps, root_ty));
             queue.push(root_val);
+            let mut visited_block_params: Vec<ValueId> = Vec::new();
             let mut derefs: Vec<(RBlockId, usize, Vec<CellProjStep>)> = Vec::new();
             let mut stores: Vec<(RBlockId, usize, ValueId)> = Vec::new();
             let mut ok = true;
 
             while let Some(ptr) = queue.pop() {
-                if term_uses.get(ptr).copied().unwrap_or(false) {
+                if non_edge_term_uses.get(ptr).copied().unwrap_or(false) {
                     ok = false;
                     break;
                 }
                 let Some((ptr_steps, ptr_ty)) = aliases.get(&ptr).cloned() else {
                     continue;
                 };
+                if let Some(targets) = edge_arg_uses.get(ptr) {
+                    for &(target_bb, pos) in targets {
+                        // Entry block params receive external function arguments; never promote
+                        // through an entry block backedge.
+                        if target_bb == FuncBuilder::ENTRY {
+                            ok = false;
+                            break;
+                        }
+                        let Some(&target_param) = func.blocks[target_bb].params.get(pos) else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some(existing) = aliases.get(&target_param) {
+                            if existing.0 != ptr_steps || existing.1 != ptr_ty {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            if !record_cell_alias(
+                                func,
+                                table,
+                                Some(target_param),
+                                (ptr_steps.clone(), ptr_ty),
+                                &mut aliases,
+                                &mut queue,
+                            ) {
+                                ok = false;
+                                break;
+                            }
+                            visited_block_params.push(target_param);
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
                 let Some(uses) = value_uses.get(ptr) else {
                     continue;
                 };
@@ -1138,6 +1210,52 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                 }
             }
 
+            // When tracing through `BlockParam`s (e.g. loop-carried iterator captures):
+            // 1. Keep promotions strictly read-only (no `StoreThrough`).
+            // 2. Verify EVERY incoming edge to every visited `BlockParam` carries an alias of this
+            //    exact `(cell, steps, ty)` (rejecting joins with other cells/values).
+            // 3. Verify no `CellAlloc(cell)` can execute on any path between `root_op` and any
+            //    promoted `Deref` (which would re-allocate the cell while an older borrow is live).
+            if ok && !visited_block_params.is_empty() {
+                if !stores.is_empty() {
+                    ok = false;
+                }
+                if ok {
+                    for &bp in &visited_block_params {
+                        let Some(expected) = aliases.get(&bp) else {
+                            ok = false;
+                            break;
+                        };
+                        let incomings = &param_incoming[bp];
+                        if incomings.is_empty()
+                            || !incomings
+                                .iter()
+                                .all(|in_v| aliases.get(in_v) == Some(expected))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !derefs.is_empty() {
+                    let preds = preds_cache.get_or_insert_with(|| {
+                        let mut p: IndexVec<RBlockId, Vec<RBlockId>> =
+                            IndexVec::from_elem(Vec::new(), func.blocks.len());
+                        for (bi, blk) in func.blocks.iter_enumerated() {
+                            blk.term.for_each_succ(|succ| {
+                                if !p[succ].contains(&bi) {
+                                    p[succ].push(bi);
+                                }
+                            });
+                        }
+                        p
+                    });
+                    if cell_realloc_between(func, preds, *cell, root_block, root_op_idx, &derefs) {
+                        ok = false;
+                    }
+                }
+            }
+
             if !ok || (derefs.is_empty() && stores.is_empty()) {
                 continue;
             }
@@ -1168,6 +1286,65 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     apply_cell_borrow_rewrites(func, rewrites);
     guard_mutated_param_cells(func, table);
     true
+}
+
+/// Returns `true` if any CFG path from `(root_block, root_op_idx)` to any `(b_id, o_idx)` in
+/// `derefs` passes through `OpKind::CellAlloc(cell)` without passing through `(root_block,
+/// root_op_idx)` again first.
+fn cell_realloc_between(
+    func: &Func,
+    preds: &IndexVec<RBlockId, Vec<RBlockId>>,
+    cell: CellId,
+    root_block: RBlockId,
+    root_op_idx: usize,
+    derefs: &[(RBlockId, usize, Vec<CellProjStep>)],
+) -> bool {
+    let mut visited_from_end: Vec<bool> = vec![false; func.blocks.len()];
+    let mut work: Vec<RBlockId> = Vec::new();
+    for &(b_id, o_idx, _) in derefs {
+        let mut hit_root = false;
+        let ops = &func.blocks[b_id].plain_ops;
+        let start = o_idx.min(ops.len());
+        for idx in (0..start).rev() {
+            if b_id == root_block && idx == root_op_idx {
+                hit_root = true;
+                break;
+            }
+            if matches!(ops[idx].kind, OpKind::CellAlloc(c) if c == cell) {
+                return true;
+            }
+        }
+        if !hit_root {
+            for &pred in &preds[b_id] {
+                if !visited_from_end[pred.0 as usize] {
+                    visited_from_end[pred.0 as usize] = true;
+                    work.push(pred);
+                }
+            }
+        }
+    }
+    while let Some(bb) = work.pop() {
+        let mut hit_root = false;
+        let ops = &func.blocks[bb].plain_ops;
+        for idx in (0..ops.len()).rev() {
+            if bb == root_block && idx == root_op_idx {
+                hit_root = true;
+                break;
+            }
+            if matches!(ops[idx].kind, OpKind::CellAlloc(c) if c == cell) {
+                return true;
+            }
+        }
+        if !hit_root {
+            for &pred in &preds[bb] {
+                if !visited_from_end[pred.0 as usize] {
+                    visited_from_end[pred.0 as usize] = true;
+                    work.push(pred);
+                }
+            }
+        }
+    }
+    false
 }
 
 fn apply_cell_borrow_rewrites(func: &mut Func, rewrites: BTreeMap<(RBlockId, usize), CellRewrite>) {

@@ -35,3 +35,10 @@ pub(crate) fn get_cloned<V: Clone + 'static>(key: ArenaKey) -> V {
             .clone()
     })
 }
+
+pub(crate) fn replace<V: 'static>(key: ArenaKey, value: V) {
+    ARENA.with(|arena| {
+        let mut slots = arena.borrow_mut();
+        slots[key.0 as usize] = Box::new(value);
+    });
+}

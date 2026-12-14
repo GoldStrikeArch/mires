@@ -1,28 +1,73 @@
 //! Dead op/cell sweeping, trivial and dead block-parameter elimination, and value compaction.
 
+use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
+use crate::jir::interns::Interns;
 use crate::jir::repr::{
     Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
-use crate::jir::semantic::{CallSemantic, ConstTree, DropGlue, TypeId};
+use crate::jir::semantic::{CallSemantic, ConstTree, DropGlue, HostPayload, TypeId};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
 use super::{is_rematerializable_const_ty, reset_index_vec, substitute, DceScratch};
 
-fn is_deletable_value_op(kind: &OpKind, pure_call: Option<&dyn Fn(&RCallee) -> bool>) -> bool {
+fn is_pure_host_marker(payload: &HostPayload, interns: &Interns) -> bool {
+    let HostPayload::Marker {
+        section, helpers, ..
+    } = payload
+    else {
+        return false;
+    };
+    if !helpers.is_empty() {
+        return false;
+    }
+    interns
+        .str(*section)
+        .and_then(HostIntrinsic::from_section)
+        .is_some_and(|intrinsic| {
+            matches!(
+                intrinsic,
+                HostIntrinsic::Undefined
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::Truthy
+                    | HostIntrinsic::StrictEq
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsBigInt
+                    | HostIntrinsic::IsString
+                    | HostIntrinsic::IsFunction
+                    | HostIntrinsic::IsObject
+                    | HostIntrinsic::IsInteger
+                    | HostIntrinsic::Erase
+            )
+        })
+}
+
+fn is_deletable_value_op(
+    kind: &OpKind,
+    pure_call: Option<&dyn Fn(&RCallee) -> bool>,
+    interns: Option<&Interns>,
+) -> bool {
     match kind {
         // Only a plain call is the oracle's to vouch for. A call the lowering intercepts — a host
         // payload, a `mires.host.*`/`mires.map.*` marker, raw JavaScript — is summarized by its
         // Rust stub body, which is NOT what runs at lowering time. The inliner's `collect_sites`
-        // spells the same refusal.
+        // spells the same refusal. Pure, non-throwing host markers (`Erase`, `Undefined`, `Null`,
+        // `IsString`, ...) are safe to sweep when their result is unused.
         OpKind::Call {
             callee,
             semantic:
                 CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::GlobalAllocator,
             ..
         } => pure_call.is_some_and(|oracle| oracle(callee)),
+        OpKind::Call {
+            semantic: CallSemantic::Host(payload),
+            ..
+        } => interns.is_some_and(|interns| is_pure_host_marker(payload, interns)),
         OpKind::Call { .. } => false,
         kind => op_purity(kind) != Purity::Effect,
     }
@@ -146,6 +191,7 @@ fn push_dead(
 pub(super) fn remove_dead_ops(
     func: &mut Func,
     pure_call: Option<&dyn Fn(&RCallee) -> bool>,
+    interns: Option<&Interns>,
     scratch: &mut DceScratch,
 ) -> DeadOpsOutcome {
     let n_values = func.values.len();
@@ -235,7 +281,7 @@ pub(super) fn remove_dead_ops(
                             seen_defs += 1;
                         }
                     }
-                    if is_deletable_value_op(&op.kind, pure_call) {
+                    if is_deletable_value_op(&op.kind, pure_call, interns) {
                         if let (Some(slot), Some(loc)) = (
                             deletable_def.get_mut(result),
                             DefLoc::from_pair(block_id, op_idx),

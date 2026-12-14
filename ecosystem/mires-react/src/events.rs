@@ -269,6 +269,7 @@ impl<T> fmt::Debug for Callback<T> {
 
 impl<T: 'static> Callback<T> {
     /// Creates a new [`Callback`] wrapping a `'static` closure.
+    #[inline(always)]
     #[must_use]
     pub fn new(f: impl Fn(T) + 'static) -> Self {
         #[cfg(mires)]
@@ -284,6 +285,7 @@ impl<T: 'static> Callback<T> {
     }
 
     /// Invokes this callback with `value`.
+    #[inline(always)]
     pub fn emit(&self, value: T) {
         #[cfg(mires)]
         {
@@ -294,6 +296,22 @@ impl<T: 'static> Callback<T> {
         {
             let rc: Rc<dyn Fn(T)> = crate::native_arena::get_cloned(self.0);
             rc(value);
+        }
+    }
+
+    /// Replaces the closure inside this callback handle in place while preserving JS `===`
+    /// identity (used by `MemoCache::eval_event_callback` for latest-closure event handlers).
+    #[inline(always)]
+    pub(crate) fn update_in_place(&self, f: impl Fn(T) + 'static) {
+        #[cfg(mires)]
+        {
+            HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(self.0.as_value())
+                .with_mut(|slot| *slot = Box::new(f));
+        }
+        #[cfg(not(mires))]
+        {
+            let rc: Rc<dyn Fn(T)> = Rc::new(f);
+            crate::native_arena::replace(self.0, rc);
         }
     }
 
@@ -321,11 +339,18 @@ impl<T: 'static> Callback<T> {
     pub fn to_js_fn_value(self) -> JsValue {
         #[cfg(mires)]
         {
-            JsFn::new(move |arg: JsValue| {
+            let raw = self.0.as_value();
+            let cached = mires::js_prop_get(raw, "__js");
+            if !cached.is_undefined() {
+                return cached;
+            }
+            let fn_val = JsFn::new(move |arg: JsValue| {
                 let value: T = mires::marshal_from_js_unchecked(arg);
                 self.emit(value);
             })
-            .as_value()
+            .as_value();
+            mires::js_prop_set(raw, "__js", fn_val);
+            fn_val
         }
         #[cfg(not(mires))]
         {
@@ -445,8 +470,23 @@ impl<E: HostValue + Copy + 'static, F: Fn(E) + 'static> IntoEventHandler<E> for 
 
 impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Callback<E> {
     fn into_event_handler(self) -> JsValue {
-        let cb = self;
-        JsFn::new(move |e: E| cb.emit(e)).into()
+        #[cfg(mires)]
+        {
+            let raw = self.0.as_value();
+            let cached = mires::js_prop_get(raw, "__ev");
+            if !cached.is_undefined() {
+                return cached;
+            }
+            let cb = self;
+            let fn_val: JsValue = JsFn::new(move |e: E| cb.emit(e)).into();
+            mires::js_prop_set(raw, "__ev", fn_val);
+            fn_val
+        }
+        #[cfg(not(mires))]
+        {
+            let cb = self;
+            JsFn::new(move |e: E| cb.emit(e)).into()
+        }
     }
 }
 

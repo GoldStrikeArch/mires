@@ -147,6 +147,42 @@ fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
         && !crate::lower::bstr::reaches_str(cx.table, elem_ty)
 }
 
+/// Lowers a host call, returning direct throwing statements (`Lowered::Done`) for non-returning
+/// `BadRead` / `Throw` markers when not inlined into an expression position.
+pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowered> {
+    let OpKind::Call { args, .. } = &op.kind else {
+        return Err(decline(OpClass::Host, "not a call"));
+    };
+    if !op.result.is_some_and(|r| cx.is_inline(r)) {
+        match family(cx, op) {
+            Some(Family::Host(HostIntrinsic::BadRead)) => {
+                if !args.is_empty() {
+                    return Err(decline(
+                        OpClass::Host,
+                        format!("`{}` takes no arguments", HostIntrinsic::BadRead),
+                    ));
+                }
+                return Ok(super::call::Lowered::Done(vec![jsast::throw(
+                    jsast::rt_call(ShimHelper::HostBadRead.js_name(), Vec::new()),
+                )]));
+            }
+            Some(Family::Host(HostIntrinsic::Throw)) => {
+                let [arg] = args.as_slice() else {
+                    return Err(decline(
+                        OpClass::Host,
+                        format!("`{}` takes one argument", HostIntrinsic::Throw),
+                    ));
+                };
+                let expr = cx.expr_of(*arg)?;
+                let val = host_argument(cx, *arg, expr)?;
+                return Ok(super::call::Lowered::Done(vec![jsast::throw(val)]));
+            }
+            _ => {}
+        }
+    }
+    lower_call(cx, op).map(super::call::Lowered::value)
+}
+
 /// Lowers a call the JavaScript lowering intercepts instead of calling the callee's body.
 ///
 /// `op.kind` is an `OpKind::Call`; its `host` is the payload when the encoder recorded one.
@@ -400,12 +436,10 @@ fn host_marker(
             if !values.is_empty() {
                 return wrong("takes no arguments");
             }
-            Ok(throw_expr(jsast::new(
-                jsast::id("TypeError"),
-                vec![jsast::string(
-                    "host value does not match its Rust representation",
-                )],
-            )))
+            Ok(jsast::rt_call(
+                ShimHelper::HostBadRead.js_name(),
+                Vec::new(),
+            ))
         }
         // A JavaScript Number has f64 precision. Reading one as Rust `f32` must round at the
         // boundary, before a comparison or move can observe extra precision.
@@ -4042,5 +4076,111 @@ console.log("FAST_AST_MARKERS_OK");
             jsast::expr_to_string(&lower_call(&mut cx_on, &ops[0]).unwrap()),
             "__rt.nv_to_arr(v)"
         );
+    }
+
+    #[test]
+    fn bad_read_and_throw_lower_directly_without_iife_or_dead_unreachable() {
+        use crate::lower::js::call::Lowered;
+
+        const NEVER: TypeId = TypeId(10);
+        const JS_VAL: TypeId = TypeId(11);
+
+        let mut interns = Interns::new();
+        interns.intern_type(type_desc(NEVER, TypeKind::Never, false, false));
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+
+        let s_bad = interns.intern_str("mires.host.badread");
+        let s_throw = interns.intern_str("mires.host.throw");
+        let s_fn = interns.intern_str("dummy");
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![JS_VAL],
+            result: NEVER,
+        };
+        let mut b = FuncBuilder::new(item(920), sig);
+        let p_val = b.param(JS_VAL, NO_ORIGIN);
+        let _bad = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(921),
+                    link_name: s_fn,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_bad,
+                    def: def(921),
+                    helpers: Vec::new(),
+                }),
+            },
+            NEVER,
+            NO_ORIGIN,
+        );
+        let _thr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(922),
+                    link_name: s_fn,
+                },
+                args: vec![p_val],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_throw,
+                    def: def(922),
+                    helpers: Vec::new(),
+                }),
+            },
+            NEVER,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(p_val, "err".to_owned());
+        let opts = Opts::default();
+        let summary = empty_summary();
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+        let ops = &func.blocks[RBlockId(0)].plain_ops;
+        match lower_call_lowered(&mut cx, &ops[0]).unwrap() {
+            Lowered::Done(stmts) => {
+                assert_eq!(stmts.len(), 1);
+                assert_eq!(
+                    jsast::stmt_to_string(&stmts[0]).trim(),
+                    "throw __rt.host_bad_read();"
+                );
+            }
+            _ => panic!("expected Lowered::Done for BadRead"),
+        }
+        match lower_call_lowered(&mut cx, &ops[1]).unwrap() {
+            Lowered::Done(stmts) => {
+                assert_eq!(stmts.len(), 1);
+                assert_eq!(jsast::stmt_to_string(&stmts[0]).trim(), "throw err;");
+            }
+            _ => panic!("expected Lowered::Done for Throw"),
+        }
     }
 }

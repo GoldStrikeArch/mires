@@ -38,6 +38,10 @@ pub(crate) trait NodeExpander: Sized {
         quote! { #expr }
     }
 
+    fn expand_for(&mut self, rsx_for: &RsxFor) -> TokenStream {
+        expand_rsx_for_default(rsx_for, self)
+    }
+
     /// When `true` (inside `<ErrorBoundary>` or `<Suspense>`), child components emit deferred
     /// React elements instead of eagerly flattening into the parent's render body.
     fn defer_components(&self) -> bool {
@@ -988,6 +992,22 @@ fn expand_html_event_value<E: NodeExpander>(
 }
 
 fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStream {
+    expand_html_inner(el, expander, None)
+}
+
+pub(crate) fn expand_html_with_precomputed_key<E: NodeExpander>(
+    el: &HtmlElement,
+    key_ident: &Ident,
+    expander: &mut E,
+) -> TokenStream {
+    expand_html_inner(el, expander, Some(key_ident))
+}
+
+fn expand_html_inner<E: NodeExpander>(
+    el: &HtmlElement,
+    expander: &mut E,
+    precomputed_key: Option<&Ident>,
+) -> TokenStream {
     let many_children = el.children.len() >= 2;
     let has_spread = el.attrs.iter().any(|a| matches!(a, HtmlAttr::Spread(_)));
     let has_ref = has_spread
@@ -1048,8 +1068,9 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
                 }
             }
         };
-        let (key_stmt, key_arg) = match el.key.as_ref() {
-            Some(k) => {
+        let (key_stmt, key_arg) = match (precomputed_key, el.key.as_ref()) {
+            (Some(key_ident), _) => (quote! {}, Some(quote! { #key_ident })),
+            (None, Some(k)) => {
                 let key_ident = Ident::new("__mires_key", Span::mixed_site());
                 let key_expr = expand_key_val(k, expander);
                 (
@@ -1057,7 +1078,7 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
                     Some(quote! { #key_ident }),
                 )
             }
-            None => (quote! {}, None),
+            (None, None) => (quote! {}, None),
         };
         let jsx_call = emit_html_jsx_call(
             &el.tag,
@@ -1075,8 +1096,9 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         }};
     }
 
-    let (key_stmt, key_arg) = match el.key.as_ref() {
-        Some(k) => {
+    let (key_stmt, key_arg) = match (precomputed_key, el.key.as_ref()) {
+        (Some(key_ident), _) => (None, Some(quote! { #key_ident })),
+        (None, Some(k)) => {
             let key_ident = Ident::new("__mires_key", Span::mixed_site());
             let key_expr = expand_key_val(k, expander);
             (
@@ -1084,7 +1106,7 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
                 Some(quote! { #key_ident }),
             )
         }
-        None => (None, None),
+        (None, None) => (None, None),
     };
 
     let mut entries: Vec<(String, TokenStream)> = Vec::with_capacity(el.attrs.len() + 1);
@@ -1267,8 +1289,31 @@ fn expand_fragment<E: NodeExpander>(frag: &Fragment, expander: &mut E) -> TokenS
     }
 }
 
+pub(crate) fn is_boundary_component(comp: &ComponentElement) -> bool {
+    comp.path
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident == "ErrorBoundary" || seg.ident == "Suspense")
+}
+
 pub(crate) fn expand_component_props<E: NodeExpander>(
     comp: &ComponentElement,
+    expander: &mut E,
+) -> TokenStream {
+    expand_component_props_inner(comp, None, expander)
+}
+
+pub(crate) fn expand_component_props_with_children<E: NodeExpander>(
+    comp: &ComponentElement,
+    children_expr: TokenStream,
+    expander: &mut E,
+) -> TokenStream {
+    expand_component_props_inner(comp, Some(children_expr), expander)
+}
+
+fn expand_component_props_inner<E: NodeExpander>(
+    comp: &ComponentElement,
+    custom_children: Option<TokenStream>,
     expander: &mut E,
 ) -> TokenStream {
     let path = &comp.path;
@@ -1298,13 +1343,9 @@ pub(crate) fn expand_component_props<E: NodeExpander>(
         })
         .collect();
 
-    let is_boundary = comp
-        .path
-        .segments
-        .last()
-        .is_some_and(|seg| seg.ident == "ErrorBoundary" || seg.ident == "Suspense");
-
-    let children_call = if is_boundary && !comp.children.is_empty() {
+    let children_call = if let Some(ch_expr) = custom_children {
+        quote! { .children(#ch_expr) }
+    } else if is_boundary_component(comp) && !comp.children.is_empty() {
         let mut expand_expr = |expr: &Expr| expander.expand_expr(expr);
         let mut deferred = DeferredExpander(&mut expand_expr);
         expand_component_children(&comp.children, &mut deferred)
@@ -1416,7 +1457,7 @@ pub(crate) fn expand_key_val<E: NodeExpander>(key: &KeyValue, expander: &mut E) 
     }
 }
 
-fn expand_children_to_react_node<E: NodeExpander>(
+pub(crate) fn expand_children_to_react_node<E: NodeExpander>(
     children: &[RsxChild],
     expander: &mut E,
 ) -> TokenStream {
@@ -1476,7 +1517,10 @@ fn expand_rsx_if_react_node<E: NodeExpander>(rsx_if: &RsxIf, expander: &mut E) -
     }
 }
 
-fn expand_rsx_for_react_node<E: NodeExpander>(rsx_for: &RsxFor, expander: &mut E) -> TokenStream {
+pub(crate) fn expand_rsx_for_default<E: NodeExpander>(
+    rsx_for: &RsxFor,
+    expander: &mut E,
+) -> TokenStream {
     let pat = &rsx_for.pat;
     let iter = expander.expand_expr(&rsx_for.iter);
     let arr_ident = Ident::new("__mires_for_arr", Span::mixed_site());
@@ -1519,7 +1563,7 @@ fn expand_child_node_val<E: NodeExpander>(child: &RsxChild, expander: &mut E) ->
             quote! { (#node).as_value() }
         }
         RsxChild::For(rsx_for) => {
-            let node = expand_rsx_for_react_node(rsx_for, expander);
+            let node = expander.expand_for(rsx_for);
             quote! { (#node).as_value() }
         }
     }
@@ -1542,7 +1586,7 @@ fn expand_child_into_react_node<E: NodeExpander>(
             quote! { ::mires_react::__private::into_react_node(#lit) }
         }
         RsxChild::If(rsx_if) => expand_rsx_if_react_node(rsx_if, expander),
-        RsxChild::For(rsx_for) => expand_rsx_for_react_node(rsx_for, expander),
+        RsxChild::For(rsx_for) => expander.expand_for(rsx_for),
     }
 }
 

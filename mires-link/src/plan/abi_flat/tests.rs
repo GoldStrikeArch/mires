@@ -5982,3 +5982,493 @@ fn bstr_abi_prunes_param_dependent_on_unmatched_cloned_callee_site() {
         "two_arg should still receive a ByteStr clone for entry's matched site"
     );
 }
+
+#[test]
+fn slice_sort_and_nested_readonly_closure_flatten_and_eliminate_cell_boxing() {
+    use crate::jir::semantic::{BasicBlock, CallSemantic, StandardOperation, Terminator};
+    use crate::jir::types::{FieldDescriptor, FieldKey, IntFacts, JsFacts, PointerForm};
+    use crate::jir::{Body, FnBody, ItemSummary, PhysicalSummary};
+    use crate::opt::partial_escape;
+
+    const O: OriginId = OriginId(0);
+    const T_UNIT: TypeId = TypeId(1);
+    const T_BOOL: TypeId = TypeId(2);
+    const T_U32: TypeId = TypeId(3);
+    const T_REF_BOOL: TypeId = TypeId(4);
+    const T_REF_U32: TypeId = TypeId(5);
+    const T_INNER_CLOS: TypeId = TypeId(6);
+    const T_OUTER_CLOS: TypeId = TypeId(7);
+    const T_MUT_OUTER: TypeId = TypeId(8);
+    const T_SLICE_U32: TypeId = TypeId(9);
+    const T_MUT_SLICE_U32: TypeId = TypeId(10);
+
+    let plain_js = |id: TypeId, is_indirect: bool, ptr: Option<PointerForm>| JsFacts {
+        int: None,
+        is_indirect,
+        needs_clone: is_indirect,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: ptr,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let mut interns = Interns::new();
+    let s_sort = interns.intern_str("sort_fn");
+    let s_cmp = interns.intern_str("cmp_fn");
+    let s_path = interns.intern_str("sort_test.rs");
+    interns.intern_type(TypeDescriptor {
+        id: T_UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: plain_js(T_UNIT, false, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: plain_js(T_BOOL, false, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_U32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..plain_js(T_U32, false, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_REF_BOOL,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: T_BOOL,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(T_REF_BOOL, false, Some(PointerForm::Slot)),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_REF_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: T_U32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(T_REF_U32, false, Some(PointerForm::Slot)),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_INNER_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 710,
+            },
+            upvars: vec![T_REF_BOOL, T_U32],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: T_REF_BOOL,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: T_U32,
+                    offset: 4,
+                },
+            ],
+            ..plain_js(T_INNER_CLOS, true, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_OUTER_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 711,
+            },
+            upvars: vec![T_INNER_CLOS],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: T_INNER_CLOS,
+                offset: 0,
+            }],
+            ..plain_js(T_OUTER_CLOS, true, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_MUT_OUTER,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: T_OUTER_CLOS,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(T_MUT_OUTER, false, Some(PointerForm::Thin)),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_SLICE_U32,
+        name: None,
+        kind: TypeKind::Slice(T_U32),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(T_SLICE_U32, false, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: T_MUT_SLICE_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: T_SLICE_U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(T_MUT_SLICE_U32, false, Some(PointerForm::FatSlice)),
+    });
+
+    let id_cmp = item(701);
+    let id_sort = item(702);
+    let id_caller = item(703);
+
+    // 1. `cmp_fn(is_less: &mut OuterClosure, a: &u32, b: &u32) -> bool` (`SliceSortCmp`)
+    let mut b_cmp = FuncBuilder::new(
+        id_cmp,
+        Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+            arguments: vec![T_MUT_OUTER, T_REF_U32, T_REF_U32],
+            result: T_BOOL,
+        },
+    );
+    let ce = FuncBuilder::ENTRY;
+    let p_clos = b_cmp.param(T_MUT_OUTER, O);
+    let p_a = b_cmp.param(T_REF_U32, O);
+    let p_b = b_cmp.param(T_REF_U32, O);
+    let outer_v = b_cmp.op(ce, OpKind::Deref(p_clos), T_OUTER_CLOS, O);
+    let inner_v = b_cmp.op(
+        ce,
+        OpKind::Field {
+            base: outer_v,
+            variant: None,
+            field: 0,
+        },
+        T_INNER_CLOS,
+        O,
+    );
+    let desc_ref = b_cmp.op(
+        ce,
+        OpKind::Field {
+            base: inner_v,
+            variant: None,
+            field: 0,
+        },
+        T_REF_BOOL,
+        O,
+    );
+    let desc_val = b_cmp.op(ce, OpKind::Deref(desc_ref), T_BOOL, O);
+    let _k = b_cmp.op(
+        ce,
+        OpKind::Field {
+            base: inner_v,
+            variant: None,
+            field: 1,
+        },
+        T_U32,
+        O,
+    );
+    let _va = b_cmp.op(ce, OpKind::Deref(p_a), T_U32, O);
+    let _vb = b_cmp.op(ce, OpKind::Deref(p_b), T_U32, O);
+    b_cmp.terminate(ce, RTerm::Return(Some(desc_val)));
+    let f_cmp = b_cmp.finish();
+    f_cmp.verify(&interns.types).expect("cmp verifies");
+
+    // 2. `sort_fn(v: &mut [u32], is_less: &mut OuterClosure)` (`SliceSort`)
+    let mut b_sort = FuncBuilder::new(
+        id_sort,
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![T_MUT_SLICE_U32, T_MUT_OUTER],
+            result: T_UNIT,
+        },
+    );
+    let se = FuncBuilder::ENTRY;
+    let _sv = b_sort.param(T_MUT_SLICE_U32, O);
+    let s_clos = b_sort.param(T_MUT_OUTER, O);
+    let sc0 = b_sort.cell(T_U32, true, O);
+    b_sort.effect(se, OpKind::CellAlloc(sc0), O);
+    let z = b_sort.op(
+        se,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        T_U32,
+        O,
+    );
+    b_sort.effect(se, OpKind::CellStore { cell: sc0, v: z }, O);
+    let r_elem = b_sort.op(
+        se,
+        OpKind::BorrowView {
+            root: Root::Cell(sc0),
+            path: Vec::new(),
+            mutable: false,
+        },
+        T_REF_U32,
+        O,
+    );
+    let _cmp_res = b_sort.op(
+        se,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: id_cmp,
+                link_name: s_cmp,
+            },
+            args: vec![s_clos, r_elem, r_elem],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+        },
+        T_BOOL,
+        O,
+    );
+    b_sort.terminate(se, RTerm::Return(None));
+    let f_sort = b_sort.finish();
+    f_sort.verify(&interns.types).expect("sort verifies");
+
+    // 3. `caller(v: &mut [u32], desc: bool, key: u32)` allocates cell for `desc` (`&desc`), builds
+    //    `OuterClosure(InnerClosure(&desc, key))`, calls `sort_fn(v, &mut outer)`.
+    let mut b_caller = FuncBuilder::new(
+        id_caller,
+        Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+            arguments: vec![T_MUT_SLICE_U32, T_BOOL, T_U32],
+            result: T_UNIT,
+        },
+    );
+    let ke = FuncBuilder::ENTRY;
+    let k_slice = b_caller.param(T_MUT_SLICE_U32, O);
+    let k_desc = b_caller.param(T_BOOL, O);
+    let k_key = b_caller.param(T_U32, O);
+    let desc_cell = b_caller.cell(T_BOOL, true, O);
+    b_caller.effect(ke, OpKind::CellAlloc(desc_cell), O);
+    b_caller.effect(
+        ke,
+        OpKind::CellStore {
+            cell: desc_cell,
+            v: k_desc,
+        },
+        O,
+    );
+    let r_desc = b_caller.op(
+        ke,
+        OpKind::BorrowView {
+            root: Root::Cell(desc_cell),
+            path: Vec::new(),
+            mutable: false,
+        },
+        T_REF_BOOL,
+        O,
+    );
+    let inner = b_caller.op(
+        ke,
+        OpKind::Aggregate {
+            ty: T_INNER_CLOS,
+            variant: 0,
+            active_field: None,
+            fields: vec![r_desc, k_key],
+        },
+        T_INNER_CLOS,
+        O,
+    );
+    let outer = b_caller.op(
+        ke,
+        OpKind::Aggregate {
+            ty: T_OUTER_CLOS,
+            variant: 0,
+            active_field: None,
+            fields: vec![inner],
+        },
+        T_OUTER_CLOS,
+        O,
+    );
+    let r_outer = b_caller.op(
+        ke,
+        OpKind::BorrowView {
+            root: Root::Value(outer),
+            path: Vec::new(),
+            mutable: true,
+        },
+        T_MUT_OUTER,
+        O,
+    );
+    b_caller.effect(
+        ke,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: id_sort,
+                link_name: s_sort,
+            },
+            args: vec![k_slice, r_outer],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::SliceSort),
+        },
+        O,
+    );
+    b_caller.terminate(ke, RTerm::Return(None));
+    let mut f_caller = b_caller.finish();
+    f_caller.verify(&interns.types).expect("caller verifies");
+
+    let shared = std::sync::Arc::new(interns);
+    let mk_sort_item = |name: &str,
+                        id: ItemId,
+                        sig: Signature,
+                        semantic: BodySemantic,
+                        exported: bool,
+                        refs: &[&str]|
+     -> LinkItem {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic,
+            signature: sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = crate::item::LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(s_path),
+            shared.clone(),
+        );
+        it
+    };
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::new("cmp_fn".to_owned()),
+        mk_sort_item(
+            "cmp_fn",
+            id_cmp,
+            f_cmp.sig.clone(),
+            BodySemantic::Standard(StandardOperation::SliceSortCmp),
+            false,
+            &[],
+        ),
+    );
+    table.insert(
+        JsName::new("sort_fn".to_owned()),
+        mk_sort_item(
+            "sort_fn",
+            id_sort,
+            f_sort.sig.clone(),
+            BodySemantic::Standard(StandardOperation::SliceSort),
+            false,
+            &["cmp_fn"],
+        ),
+    );
+    table.insert(
+        JsName::new("caller".to_owned()),
+        mk_sort_item(
+            "caller",
+            id_caller,
+            f_caller.sig.clone(),
+            BodySemantic::Ordinary,
+            true,
+            &["sort_fn"],
+        ),
+    );
+
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::new("cmp_fn".to_owned()), Ok(f_cmp.clone()));
+    funcs.insert(JsName::new("sort_fn".to_owned()), Ok(f_sort.clone()));
+    funcs.insert(JsName::new("caller".to_owned()), Ok(f_caller.clone()));
+
+    let opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        flat_abi: true,
+        ..crate::opts::Opts::default()
+    };
+    let planned = plan_excluding(&table, &funcs, &opts, &BTreeSet::new());
+
+    // Both `sort_fn` (param 1) and `cmp_fn` (param 0) must flatten with matching `ClosureFlat`,
+    // leaving `sort_fn` param 0 (`&mut [u32]`) and `cmp_fn` params 1..=2 (`&u32`, `&u32`) untouched.
+    let sort_sig = planned
+        .call_signature(id_sort)
+        .expect("SliceSort comparator param 1 must flatten");
+    assert!(sort_sig.params[0].is_none());
+    assert!(
+        sort_sig.params[1]
+            .as_ref()
+            .is_some_and(FlatParam::is_closure_flat),
+        "expected ClosureFlat on SliceSort param 1, got {:?}",
+        sort_sig.params[1]
+    );
+    let cmp_sig = planned
+        .call_signature(id_cmp)
+        .expect("SliceSortCmp capture param 0 must flatten");
+    assert_eq!(cmp_sig.params[0], sort_sig.params[1]);
+    assert!(cmp_sig.params[1].is_none() && cmp_sig.params[2].is_none());
+
+    // Rewrite caller, sort, and cmp, verify JIR, then optimize caller and confirm `desc_cell` unboxes!
+    let mut f_cmp_rw = f_cmp;
+    rewrite_callee(&mut f_cmp_rw, cmp_sig);
+    f_cmp_rw.verify(&shared.types).expect("cmp_rw verifies");
+    assert_eq!(f_cmp_rw.params().len(), 4, "2 flat capture lanes + a + b");
+
+    let mut f_sort_rw = f_sort;
+    rewrite_callee(&mut f_sort_rw, sort_sig);
+    rewrite_calls(&mut f_sort_rw, &planned, Some(&shared.types));
+    f_sort_rw.verify(&shared.types).expect("sort_rw verifies");
+    assert_eq!(f_sort_rw.params().len(), 3, "slice + 2 flat capture lanes");
+
+    rewrite_calls(&mut f_caller, &planned, Some(&shared.types));
+    f_caller.verify(&shared.types).expect("caller_rw verifies");
+    let mut opt_stats = crate::opt::OptStats::default();
+    crate::opt::optimize(&mut f_caller, &shared.types, &shared, &opts, &mut opt_stats)
+        .expect("caller optimizes cleanly");
+    f_caller.verify(&shared.types).expect("caller_opt verifies");
+    let _ = partial_escape::unbox_cells(&mut f_caller, &shared.types);
+    assert!(
+        f_caller.cells.iter().all(|c| !c.boxed),
+        "caller `desc_cell` must completely unbox with zero `[{{$b, $o}}]` allocation"
+    );
+}

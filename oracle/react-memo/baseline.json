@@ -1,0 +1,562 @@
+{
+  "list-stateful-parent": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "swap two items": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "remove one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-prop-parent": {
+    "unrelated prop": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-early-return": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-rsx-for": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-imperative-push": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-filter-map": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "toggle filter": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-enumerate": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-helper-fn": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 198, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 199, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-inline-items": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 198, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 199, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-inline-handlers": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "pick one row": {
+      "rc": "rebuilds 198, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 199, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-string-keys": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-wide-row": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "list-nested": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 3, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 4, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-stateful": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "toggle one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-callbacks": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "item handler": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-callbacks-apart": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "item handler": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-struct-prop": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-struct-fields": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-collection-prop": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-option-prop": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-enum-prop": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-children": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 198, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 199, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "item-extern-component": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 198, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 199, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "derived-helper": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 1",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change helper input": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "derived-chain": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 3",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change order only": {
+      "rc": "rebuilds 0, compute 2",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change filter": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "derived-custom-hook": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change hook state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "derived-struct-state": {
+    "change unread field": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change read field": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "derived-js-prop": {
+    "move selection": {
+      "rc": "rebuilds 0, compute 1",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change helper input": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "new array from JS": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "derived-value-equal": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit leaves result equal": {
+      "rc": "rebuilds 0, compute 1",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit changes result": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "siblings-stateful": {
+    "change first sibling": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change second sibling": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "siblings-prop-parent": {
+    "change first sibling": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change second sibling": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "static-subtree": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "static-collection-prop": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "conditional-branch": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 1, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "swap branch": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "children-passthrough": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change wrapper prop": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "context-consumers": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change unread context field": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change read context field": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "reducer-dispatch": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "item handler": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "effect-and-ref": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "manual-memo": {
+    "unrelated state": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "move selection": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change helper input": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "edit one item": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  },
+  "handler-reads-latest": {
+    "item handler": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "change state the handler reads": {
+      "rc": "rebuilds 200, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    },
+    "item handler again": {
+      "rc": "rebuilds 0, compute 0",
+      "mires": "rebuilds 0, compute 0"
+    }
+  }
+}

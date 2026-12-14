@@ -31,6 +31,21 @@ pub(crate) fn contains_early_return(block: &Block) -> bool {
     block.stmts.iter().any(stmt_has_early_return)
 }
 
+pub(crate) fn hooks_precede_early_returns(block: &Block) -> bool {
+    let mut saw_early_return = false;
+    for stmt in &block.stmts {
+        let has_hook = stmt_has_hook(stmt);
+        let has_ret = stmt_has_early_return(stmt);
+        if has_hook && (saw_early_return || has_ret) {
+            return false;
+        }
+        if has_ret {
+            saw_early_return = true;
+        }
+    }
+    true
+}
+
 pub(super) fn stmt_has_early_return(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
@@ -533,6 +548,10 @@ pub(super) fn expr_contains_rsx(expr: &Expr) -> bool {
     match expr {
         Expr::Macro(m) => is_rsx_macro(m),
         Expr::Call(c) => c.args.iter().any(expr_contains_rsx),
+        Expr::MethodCall(mc) => {
+            expr_contains_rsx(&mc.receiver) || mc.args.iter().any(expr_contains_rsx)
+        }
+        Expr::Closure(cl) => expr_contains_rsx(&cl.body),
         Expr::If(ei) => {
             ei.then_branch.stmts.iter().any(stmt_contains_rsx)
                 || ei
@@ -542,6 +561,9 @@ pub(super) fn expr_contains_rsx(expr: &Expr) -> bool {
         }
         Expr::Match(em) => em.arms.iter().any(|a| expr_contains_rsx(&a.body)),
         Expr::Block(eb) => eb.block.stmts.iter().any(stmt_contains_rsx),
+        Expr::ForLoop(ef) => ef.body.stmts.iter().any(stmt_contains_rsx),
+        Expr::Tuple(et) => et.elems.iter().any(expr_contains_rsx),
+        Expr::Array(ea) => ea.elems.iter().any(expr_contains_rsx),
         Expr::Paren(p) => expr_contains_rsx(&p.expr),
         Expr::Group(g) => expr_contains_rsx(&g.expr),
         _ => false,
@@ -705,4 +727,172 @@ pub(super) fn is_bare_ident_expr(expr: &Expr) -> bool {
         Expr::Path(p)
             if p.qself.is_none() && p.path.leading_colon.is_none() && p.path.segments.len() == 1
     )
+}
+
+pub(super) fn expr_has_mut_ref_or_closure(expr: &Expr) -> bool {
+    match expr {
+        Expr::Closure(_) => true,
+        Expr::Reference(er) => er.mutability.is_some() || expr_has_mut_ref_or_closure(&er.expr),
+        Expr::Call(ec) => {
+            expr_has_mut_ref_or_closure(&ec.func) || ec.args.iter().any(expr_has_mut_ref_or_closure)
+        }
+        Expr::MethodCall(mc) => {
+            expr_has_mut_ref_or_closure(&mc.receiver)
+                || mc.args.iter().any(expr_has_mut_ref_or_closure)
+        }
+        Expr::Block(eb) => eb.block.stmts.iter().any(|s| match s {
+            Stmt::Local(l) => l
+                .init
+                .as_ref()
+                .is_some_and(|i| expr_has_mut_ref_or_closure(&i.expr)),
+            Stmt::Expr(e, _) => expr_has_mut_ref_or_closure(e),
+            _ => false,
+        }),
+        Expr::If(ei) => {
+            expr_has_mut_ref_or_closure(&ei.cond)
+                || ei.then_branch.stmts.iter().any(|s| match s {
+                    Stmt::Local(l) => l
+                        .init
+                        .as_ref()
+                        .is_some_and(|i| expr_has_mut_ref_or_closure(&i.expr)),
+                    Stmt::Expr(e, _) => expr_has_mut_ref_or_closure(e),
+                    _ => false,
+                })
+                || ei
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_has_mut_ref_or_closure(e))
+        }
+        Expr::Tuple(et) => et.elems.iter().any(expr_has_mut_ref_or_closure),
+        Expr::Array(ea) => ea.elems.iter().any(expr_has_mut_ref_or_closure),
+        Expr::Binary(eb) => {
+            expr_has_mut_ref_or_closure(&eb.left) || expr_has_mut_ref_or_closure(&eb.right)
+        }
+        Expr::Unary(eu) => expr_has_mut_ref_or_closure(&eu.expr),
+        Expr::Paren(ep) => expr_has_mut_ref_or_closure(&ep.expr),
+        Expr::Group(eg) => expr_has_mut_ref_or_closure(&eg.expr),
+        Expr::Field(ef) => expr_has_mut_ref_or_closure(&ef.base),
+        Expr::Index(ei) => {
+            expr_has_mut_ref_or_closure(&ei.expr) || expr_has_mut_ref_or_closure(&ei.index)
+        }
+        Expr::Cast(ec) => expr_has_mut_ref_or_closure(&ec.expr),
+        Expr::Struct(es) => {
+            es.fields
+                .iter()
+                .any(|f| expr_has_mut_ref_or_closure(&f.expr))
+                || es
+                    .rest
+                    .as_ref()
+                    .is_some_and(|r| expr_has_mut_ref_or_closure(r))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn stmts_mutate_ident(stmts: &[Stmt], target: &str) -> bool {
+    let mut target_set = BTreeSet::new();
+    target_set.insert(target.to_owned());
+    stmts.iter().any(|s| stmt_mutates_any(s, &target_set))
+}
+
+fn stmt_mutates_any(stmt: &Stmt, targets: &BTreeSet<String>) -> bool {
+    match stmt {
+        Stmt::Local(l) => l.init.as_ref().is_some_and(|i| {
+            expr_mutates_any(&i.expr, targets)
+                || i.diverge
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_mutates_any(e, targets))
+        }),
+        Stmt::Expr(e, _) => expr_mutates_any(e, targets),
+        Stmt::Item(_) | Stmt::Macro(_) => false,
+    }
+}
+
+fn expr_mutates_any(expr: &Expr, targets: &BTreeSet<String>) -> bool {
+    match expr {
+        Expr::Assign(ea) => {
+            expr_targets_only_local_mut(&ea.left, targets)
+                || expr_mutates_any(&ea.left, targets)
+                || expr_mutates_any(&ea.right, targets)
+        }
+        Expr::Binary(eb) => {
+            (is_assign_binop(&eb.op) && expr_targets_only_local_mut(&eb.left, targets))
+                || expr_mutates_any(&eb.left, targets)
+                || expr_mutates_any(&eb.right, targets)
+        }
+        Expr::Reference(er) => {
+            (er.mutability.is_some() && expr_targets_only_local_mut(&er.expr, targets))
+                || expr_mutates_any(&er.expr, targets)
+        }
+        Expr::MethodCall(mc) => {
+            let mname = mc.method.to_string();
+            let mutating = matches!(
+                mname.as_str(),
+                "push"
+                    | "pop"
+                    | "insert"
+                    | "remove"
+                    | "clear"
+                    | "sort"
+                    | "sort_by"
+                    | "sort_unstable"
+                    | "extend"
+                    | "retain"
+                    | "append"
+                    | "swap"
+                    | "reverse"
+                    | "truncate"
+                    | "drain"
+                    | "iter_mut"
+            );
+            (mutating && expr_targets_only_local_mut(&mc.receiver, targets))
+                || expr_mutates_any(&mc.receiver, targets)
+                || mc.args.iter().any(|a| expr_mutates_any(a, targets))
+        }
+        Expr::Call(ec) => {
+            expr_mutates_any(&ec.func, targets)
+                || ec.args.iter().any(|a| expr_mutates_any(a, targets))
+        }
+        Expr::Block(eb) => eb.block.stmts.iter().any(|s| stmt_mutates_any(s, targets)),
+        Expr::If(ei) => {
+            expr_mutates_any(&ei.cond, targets)
+                || ei
+                    .then_branch
+                    .stmts
+                    .iter()
+                    .any(|s| stmt_mutates_any(s, targets))
+                || ei
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_mutates_any(e, targets))
+        }
+        Expr::Match(em) => {
+            expr_mutates_any(&em.expr, targets)
+                || em.arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|(_, g)| expr_mutates_any(g, targets))
+                        || expr_mutates_any(&a.body, targets)
+                })
+        }
+        Expr::ForLoop(ef) => {
+            expr_mutates_any(&ef.expr, targets)
+                || ef.body.stmts.iter().any(|s| stmt_mutates_any(s, targets))
+        }
+        Expr::While(ew) => {
+            expr_mutates_any(&ew.cond, targets)
+                || ew.body.stmts.iter().any(|s| stmt_mutates_any(s, targets))
+        }
+        Expr::Loop(el) => el.body.stmts.iter().any(|s| stmt_mutates_any(s, targets)),
+        Expr::Closure(cl) => expr_mutates_any(&cl.body, targets),
+        Expr::Paren(ep) => expr_mutates_any(&ep.expr, targets),
+        Expr::Group(eg) => expr_mutates_any(&eg.expr, targets),
+        Expr::Tuple(et) => et.elems.iter().any(|e| expr_mutates_any(e, targets)),
+        Expr::Array(ea) => ea.elems.iter().any(|e| expr_mutates_any(e, targets)),
+        Expr::Field(ef) => expr_mutates_any(&ef.base, targets),
+        Expr::Index(ei) => {
+            expr_mutates_any(&ei.expr, targets) || expr_mutates_any(&ei.index, targets)
+        }
+        _ => false,
+    }
 }

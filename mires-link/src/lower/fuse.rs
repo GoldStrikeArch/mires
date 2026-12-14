@@ -45,7 +45,7 @@ use crate::jsast;
 use crate::opts::Opts;
 
 use super::plan::{
-    origin_opt, CopyOperand, EdgeCopy, InvokePlan, Plan, RScrut, CALLER_LOCATION_NAME,
+    origin_opt, CopyOperand, EdgeCopy, EdgeKey, InvokePlan, Plan, RScrut, CALLER_LOCATION_NAME,
 };
 
 /// How freely an expression may be moved.
@@ -828,26 +828,32 @@ impl<'a> Planner<'a> {
                     }
                     if any_args {
                         has_edge_args = true;
-                        let mut seen_small: Vec<RBlockId> = Vec::new();
-                        let mut seen_large: Option<HashSet<RBlockId>> = None;
+                        // Deduplicate only edges with identical `(target, args)`: parallel edges
+                        // to the same target with different arguments need distinct copy runs and
+                        // must each record their argument uses.
+                        let mut seen_small: Vec<(RBlockId, &[ValueId])> = Vec::new();
+                        let mut seen_large: Option<HashSet<(RBlockId, &[ValueId])>> = None;
                         for (target, args) in cases
                             .iter()
                             .map(|case| (case.target.block, case.target.args.as_slice()))
                             .chain(std::iter::once((default.block, default.args.as_slice())))
                         {
-                            // The same target from several cases carries the same arguments: one
-                            // copy run, one use.
+                            if args.is_empty() {
+                                continue;
+                            }
+                            let key = (target, args);
                             let is_new = if let Some(ref mut set) = seen_large {
-                                set.insert(target)
-                            } else if seen_small.contains(&target) {
+                                set.insert(key)
+                            } else if seen_small.contains(&key) {
                                 false
                             } else if seen_small.len() >= 16 {
-                                let mut set: HashSet<RBlockId> = seen_small.drain(..).collect();
-                                let inserted = set.insert(target);
+                                let mut set: HashSet<(RBlockId, &[ValueId])> =
+                                    seen_small.drain(..).collect();
+                                let inserted = set.insert(key);
                                 seen_large = Some(set);
                                 inserted
                             } else {
-                                seen_small.push(target);
+                                seen_small.push(key);
                                 true
                             };
                             if !is_new {
@@ -2522,55 +2528,37 @@ impl<'a> Planner<'a> {
     }
 
     fn copies(&mut self) {
-        let mut edges: Vec<(RBlockId, RBlockId, &'a [ValueId])> = Vec::new();
+        let mut edges: Vec<(EdgeKey, RBlockId, &'a [ValueId])> = Vec::new();
         for (block_id, block) in self.func.blocks.iter_enumerated() {
-            match &block.term {
-                RTerm::Goto(target) => {
-                    if !target.args.is_empty() {
-                        edges.push((block_id, target.block, target.args.as_slice()));
-                    }
+            let mut edge_idx = 0u32;
+            block.term.for_each_target(|edge| {
+                if !edge.args.is_empty() {
+                    edges.push((
+                        EdgeKey::new(block_id, edge_idx),
+                        edge.block,
+                        edge.args.as_slice(),
+                    ));
                 }
-                RTerm::Invoke { normal, unwind, .. } => {
-                    if !normal.args.is_empty() {
-                        edges.push((block_id, normal.block, normal.args.as_slice()));
-                    }
-                    if !unwind.args.is_empty()
-                        && (normal.args.is_empty() || unwind.block != normal.block)
-                    {
-                        edges.push((block_id, unwind.block, unwind.args.as_slice()));
-                    }
-                }
-                RTerm::Switch { cases, default, .. } => {
-                    let mut seen_small: Vec<RBlockId> = Vec::new();
-                    let mut seen_large: Option<HashSet<RBlockId>> = None;
-                    block.term.for_each_target(|edge| {
-                        if edge.args.is_empty() {
-                            return;
-                        }
-                        let target = edge.block;
-                        let is_new = if let Some(ref mut set) = seen_large {
-                            set.insert(target)
-                        } else if seen_small.contains(&target) {
-                            false
-                        } else if seen_small.len() >= 16 {
-                            let mut set: HashSet<RBlockId> = seen_small.drain(..).collect();
-                            let inserted = set.insert(target);
-                            seen_large = Some(set);
-                            inserted
-                        } else {
-                            seen_small.push(target);
-                            true
-                        };
-                        if is_new {
-                            edges.push((block_id, target, edge.args.as_slice()));
-                        }
-                    });
-                    let _ = (cases, default);
-                }
-                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
-            }
+                edge_idx += 1;
+            });
         }
-        for (from, to, args) in edges {
+        // Group consecutive edges from the same block sharing identical `(to, args)` so large
+        // switches only sequentialize each distinct copy list once while still populating every
+        // `EdgeKey` (allowing `structure.rs` to look up cases in any order, e.g. bool switches).
+        type EdgeCopyCache<'a> = Vec<((RBlockId, &'a [ValueId]), Vec<EdgeCopy>)>;
+        let mut prev_block: Option<RBlockId> = None;
+        let mut block_cache: EdgeCopyCache<'a> = Vec::new();
+        for (edge_key, to, args) in edges {
+            if prev_block != Some(edge_key.from) {
+                prev_block = Some(edge_key.from);
+                block_cache.clear();
+            }
+            if let Some((_, cached)) = block_cache.iter().find(|(k, _)| *k == (to, args)) {
+                if !cached.is_empty() {
+                    self.plan.copies.insert(edge_key, cached.clone());
+                }
+                continue;
+            }
             let params: &'a [ValueId] = self.func.blocks[to].params.as_slice();
             // Retry after un-inlining a source that would need a temporary.
             let sequence = loop {
@@ -2584,7 +2572,10 @@ impl<'a> Planner<'a> {
                     }
                 }
             };
-            self.plan.copies.insert((from, to), sequence);
+            block_cache.push(((to, args), sequence.clone()));
+            if !sequence.is_empty() {
+                self.plan.copies.insert(edge_key, sequence);
+            }
         }
     }
 

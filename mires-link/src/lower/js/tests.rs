@@ -30,7 +30,9 @@ use mires_object::jir::types::{
 use mires_object::opts::Opts;
 use structurizer::{CaseValues, Region, Scrut, SwitchArm, Test};
 
-use super::super::plan::{self, BlockPayload, CopyOperand, EdgeCopy, Plan, RScrut, NO_ORIGIN};
+use super::super::plan::{
+    self, BlockPayload, CopyOperand, EdgeCopy, EdgeKey, Plan, RScrut, NO_ORIGIN,
+};
 use super::super::LowerInput;
 use super::function;
 
@@ -471,9 +473,9 @@ fn body_of(_: FnKind, sig: Signature) -> Body {
 /// A builder-side helper: the whole of a block's ops as a payload.
 fn payload(func: &Func, block: u32, edge: Option<(u32, u32)>) -> BlockPayload {
     let id = RBlockId(block);
-    let trailing_edge = edge.map(|(from, to)| {
+    let trailing_edge = edge.map(|(from, _to)| {
         assert_eq!(from, block, "block payload edge must originate at `block`");
-        RBlockId(to)
+        EdgeKey::goto(id)
     });
     BlockPayload::Block {
         id,
@@ -1953,7 +1955,7 @@ fn enum_switch_matches_the_18_enum_shapes_golden() {
     plan.tag_values.insert(d);
     for (from, src) in [(b1, zero), (b2, n), (b3, sum), (b4, area)] {
         plan.copies.insert(
-            (from, b6),
+            EdgeKey::goto(from),
             vec![EdgeCopy {
                 dst: CopyOperand::Value(ret),
                 src: CopyOperand::Value(src),
@@ -2040,7 +2042,7 @@ fn fieldless_tag_and_number_enums_switch_on_the_value() {
     plan.tag_values.insert(d);
     for (from, src) in [(b1, f), (b2, t)] {
         plan.copies.insert(
-            (from, b4),
+            EdgeKey::goto(from),
             vec![EdgeCopy {
                 dst: CopyOperand::Value(ret),
                 src: CopyOperand::Value(src),
@@ -2184,14 +2186,14 @@ fn if_and_while_regions_spell_tests_and_loops() {
     let func = b.finish();
     let mut plan = plan_of(&func, &[(0, "n"), (i.0, "i")]);
     plan.copies.insert(
-        (e, head),
+        EdgeKey::goto(e),
         vec![EdgeCopy {
             dst: CopyOperand::Value(i),
             src: CopyOperand::Value(zero),
         }],
     );
     plan.copies.insert(
-        (body_block, head),
+        EdgeKey::goto(body_block),
         vec![EdgeCopy {
             dst: CopyOperand::Value(i),
             src: CopyOperand::Value(next),
@@ -13522,6 +13524,95 @@ fn bytes_expr_to_i64_pair_peels_seq_array_and_elides_known_u8_masks() {
     assert!(
         !lo_js.contains("& 255") && !hi_js.contains("& 255"),
         "known &[u8] bytes must omit redundant & 255 masks: lo={lo_js}, hi={hi_js}"
+    );
+}
+
+#[test]
+fn parallel_switch_edges_to_same_target_preserve_distinct_args() {
+    let interns = world();
+    // Shape produced after `collapse_forwarders` on `Ordering::then`:
+    //   Switch(scrut: i32) { 0 => merge(b), _ => merge(a) }
+    // Both edges jump to `merge` with different block arguments.
+    let mut b = FuncBuilder::new(item(1), signature(vec![I32, I32], I32));
+    let a = b.param(I32, NO_ORIGIN);
+    let other = b.param(I32, NO_ORIGIN);
+    let e = FuncBuilder::ENTRY;
+    let merge = b.block();
+    let res = b.block_param(merge, I32, NO_ORIGIN);
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: a,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::new(0, BlockTarget::new(merge, vec![other]))],
+            default: BlockTarget::new(merge, vec![a]),
+        },
+    );
+    b.terminate(merge, RTerm::Return(Some(res)));
+    let func = b.finish();
+    let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+    assert!(
+        plan.copies.contains_key(&EdgeKey::new(e, 0))
+            && plan.copies.contains_key(&EdgeKey::new(e, 1)),
+        "both outgoing switch edges must retain their own copy sequences: {:?}",
+        plan.copies
+    );
+    let structured = super::super::structure::structure(&func, &plan, &interns.types)
+        .expect("structuring parallel switch edges succeeds");
+    let body = body_of(fn_body_kind(), func.sig.clone());
+    let js = lower(
+        &interns,
+        "pick_int",
+        &[],
+        &body,
+        &func,
+        &plan,
+        structured.region,
+    );
+    assert!(
+        js.contains("if (") || js.contains("switch ("),
+        "parallel switch edges with distinct args must not collapse into unconditional jump:\n{js}"
+    );
+    assert!(
+        js.contains("= $v0;") && js.contains("= $v1;"),
+        "both $v0 and $v1 assignments must survive:\n{js}"
+    );
+
+    // Same invariant for `bool` switches lowered via `Term::Cond`.
+    let mut b2 = FuncBuilder::new(item(2), signature(vec![BOOL, I32, I32], I32));
+    let cond = b2.param(BOOL, NO_ORIGIN);
+    let x = b2.param(I32, NO_ORIGIN);
+    let y = b2.param(I32, NO_ORIGIN);
+    let e2 = FuncBuilder::ENTRY;
+    let m2 = b2.block();
+    let r2 = b2.block_param(m2, I32, NO_ORIGIN);
+    b2.terminate(
+        e2,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::new(0, BlockTarget::new(m2, vec![y]))],
+            default: BlockTarget::new(m2, vec![x]),
+        },
+    );
+    b2.terminate(m2, RTerm::Return(Some(r2)));
+    let func2 = b2.finish();
+    let plan2 = super::super::fuse::plan(&func2, None, &interns.types, &interns, &Opts::default());
+    let structured2 = super::super::structure::structure(&func2, &plan2, &interns.types)
+        .expect("structuring bool parallel switch edges succeeds");
+    let body2 = body_of(fn_body_kind(), func2.sig.clone());
+    let js2 = lower(
+        &interns,
+        "pick_bool",
+        &[],
+        &body2,
+        &func2,
+        &plan2,
+        structured2.region,
+    );
+    assert!(
+        js2.contains("if (") && js2.contains("= $v1;") && js2.contains("= $v2;"),
+        "bool switch with parallel distinct-arg edges must keep both arms:\n{js2}"
     );
 }
 

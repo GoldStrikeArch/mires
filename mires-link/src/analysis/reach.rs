@@ -357,12 +357,15 @@ impl InterceptedOpPolicy {
 
     /// Whether `op` is structurally pinned to the canonical calling convention and must never
     /// have its signature flattened by `plan/abi_flat`.
+    ///
+    /// `SliceSort` / `SliceSortCmp` are NOT globally pinned here: `plan/abi_flat` allows
+    /// flattening only their read-only comparator capture parameter (`SliceSort` param 1 /
+    /// `SliceSortCmp` param 0) while keeping the slice/element parameters canonical.
     pub(crate) const fn is_abi_flat_pinned(op: StandardOperation) -> bool {
         matches!(
             Self::classify(op),
             OpInterception::HostDelegatedFloatParse
                 | OpInterception::FormatMachinery
-                | OpInterception::SliceSort
                 | OpInterception::TypedHeapHook
         )
     }
@@ -579,7 +582,7 @@ mod tests {
                             );
                             assert_eq!(
                                 InterceptedOpPolicy::is_abi_flat_pinned(op),
-                                is_float || is_fmt || is_sort || op.is_typed_heap(),
+                                is_float || is_fmt || op.is_typed_heap(),
                                 "is_abi_flat_pinned({op:?})"
                             );
                         }

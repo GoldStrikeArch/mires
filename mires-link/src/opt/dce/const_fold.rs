@@ -3,11 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX};
 use mires_object::index_vec::IndexVec;
 
+use crate::descriptor::{BindingRoot, Descriptor, JsOp, ReturnKind};
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueDef, ValueId};
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
+use crate::jir::repr::{
+    Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
+};
+use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, HostPayload, TypeId, UnaryOp};
 use crate::jir::types::{AdtKind, EnumRepr, FloatWidth, IntWidth, TypeKind};
 use crate::jir::TypeTable;
 
@@ -2892,9 +2896,356 @@ fn static_discriminant(table: &TypeTable, ty: TypeId) -> Option<i128> {
     )
 }
 
-/// Whether a type is uninhabited (`!`, a 0-variant enum, or an aggregate containing one).
+/// Uninhabited check helper.
 fn uninhabited(table: &TypeTable, ty: TypeId) -> bool {
     crate::lower::js::value::is_uninhabited(table, ty)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KnownJsType {
+    Undefined,
+    Null,
+    Boolean,
+    Integer,
+    Number,
+    BigInt,
+    String,
+    Function,
+    Object,
+}
+
+impl KnownJsType {
+    fn from_unpeeled_rust_ty(table: &TypeTable, ty: TypeId) -> Option<Self> {
+        // Inspect the UNPEELED descriptor so `#[repr(transparent)]` host wrappers
+        // (`JsValue`, `HostHandle`, `JsString`, ...) over `u32` are never misclassified as `Integer`.
+        let desc = table.get(ty)?;
+        match desc.kind {
+            TypeKind::Bool => Some(Self::Boolean),
+            TypeKind::Char => Some(Self::Integer),
+            TypeKind::Integer { width, .. } => match width {
+                IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => Some(Self::Integer),
+                IntWidth::W64 | IntWidth::W128 => Some(Self::BigInt),
+            },
+            TypeKind::Float(_) => Some(Self::Number),
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } => matches!(table.get(pointee).map(|d| &d.kind), Some(TypeKind::Str))
+                .then_some(Self::String),
+            _ => None,
+        }
+    }
+
+    fn disjoint_from(self, other: Self) -> bool {
+        if self == other {
+            return false;
+        }
+        !matches!(
+            (self, other),
+            (Self::Integer, Self::Number) | (Self::Number, Self::Integer)
+        )
+    }
+}
+
+fn call_host_intrinsic(op: &Op, interns: &Interns) -> Option<HostIntrinsic> {
+    let OpKind::Call {
+        callee, semantic, ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    match semantic.host_payload() {
+        Some(HostPayload::Marker { section, .. }) => {
+            interns.str(*section).and_then(HostIntrinsic::from_section)
+        }
+        None => {
+            let RCallee::Direct { link_name, .. } = callee else {
+                return None;
+            };
+            interns
+                .str(*link_name)?
+                .strip_prefix(HOST_PREFIX)
+                .and_then(HostIntrinsic::from_host_marker)
+        }
+        _ => None,
+    }
+}
+
+fn known_js_from_call(
+    op: &Op,
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    known: &IndexVec<ValueId, Option<KnownJsType>>,
+) -> Option<KnownJsType> {
+    let OpKind::Call { args, semantic, .. } = &op.kind else {
+        return None;
+    };
+    if let Some(intrinsic) = call_host_intrinsic(op, interns) {
+        return match intrinsic {
+            HostIntrinsic::Undefined => Some(KnownJsType::Undefined),
+            HostIntrinsic::Null => Some(KnownJsType::Null),
+            HostIntrinsic::ObjLit | HostIntrinsic::ArrLit | HostIntrinsic::BoxNew => {
+                Some(KnownJsType::Object)
+            }
+            HostIntrinsic::Callback0
+            | HostIntrinsic::Callback1
+            | HostIntrinsic::Callback2
+            | HostIntrinsic::Callback3
+            | HostIntrinsic::Callback4
+            | HostIntrinsic::CallbackMut
+            | HostIntrinsic::CallbackOnce
+            | HostIntrinsic::CallbackDisposable => Some(KnownJsType::Function),
+            HostIntrinsic::Erase => {
+                let &[arg] = args.as_slice() else {
+                    return None;
+                };
+                known[arg]
+                    .or_else(|| KnownJsType::from_unpeeled_rust_ty(table, func.values[arg].ty))
+            }
+            HostIntrinsic::Read => {
+                let &[arg] = args.as_slice() else {
+                    return None;
+                };
+                let k = known[arg]?;
+                let res = op.result?;
+                if k == KnownJsType::Integer
+                    && matches!(
+                        table.get(func.values[res].ty).map(|d| &d.kind),
+                        Some(TypeKind::Float(_))
+                    )
+                {
+                    Some(KnownJsType::Number)
+                } else {
+                    Some(k)
+                }
+            }
+            _ => None,
+        };
+    }
+    if let Some(HostPayload::Extern(bytes_id)) = semantic.host_payload() {
+        let text = std::str::from_utf8(interns.bytes(*bytes_id)?).ok()?;
+        let desc = Descriptor::decode(text).ok()?;
+        return match desc.op {
+            JsOp::Call {
+                root: BindingRoot::Global | BindingRoot::ExplicitGlobal,
+                return_kind: ReturnKind::Plain,
+                ..
+            } if desc.name == "String" || desc.name == "String.fromCodePoint" => {
+                Some(KnownJsType::String)
+            }
+            JsOp::New {
+                root: BindingRoot::Global | BindingRoot::ExplicitGlobal,
+                return_kind: ReturnKind::Plain,
+                ..
+            } if desc.name == "Array" => Some(KnownJsType::Object),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn eval_host_predicate(
+    intrinsic: HostIntrinsic,
+    args: &[ValueId],
+    known: &IndexVec<ValueId, Option<KnownJsType>>,
+) -> Option<bool> {
+    match intrinsic {
+        HostIntrinsic::IsUndefined => {
+            let &[v] = args else { return None };
+            Some(known[v]? == KnownJsType::Undefined)
+        }
+        HostIntrinsic::IsNull => {
+            let &[v] = args else { return None };
+            Some(known[v]? == KnownJsType::Null)
+        }
+        HostIntrinsic::IsBoolean => {
+            let &[v] = args else { return None };
+            Some(known[v]? == KnownJsType::Boolean)
+        }
+        HostIntrinsic::IsNumber => {
+            let &[v] = args else { return None };
+            Some(matches!(
+                known[v]?,
+                KnownJsType::Integer | KnownJsType::Number
+            ))
+        }
+        HostIntrinsic::IsInteger => {
+            let &[v] = args else { return None };
+            match known[v]? {
+                KnownJsType::Integer => Some(true),
+                KnownJsType::Number => None,
+                _ => Some(false),
+            }
+        }
+        HostIntrinsic::IsBigInt => {
+            let &[v] = args else { return None };
+            Some(known[v]? == KnownJsType::BigInt)
+        }
+        HostIntrinsic::IsString => {
+            let &[v] = args else { return None };
+            Some(known[v]? == KnownJsType::String)
+        }
+        HostIntrinsic::IsFunction => {
+            let &[v] = args else { return None };
+            Some(known[v]? == KnownJsType::Function)
+        }
+        HostIntrinsic::IsObject => {
+            let &[v] = args else { return None };
+            Some(known[v]? == KnownJsType::Object)
+        }
+        HostIntrinsic::Truthy => {
+            let &[v] = args else { return None };
+            match known[v]? {
+                KnownJsType::Undefined | KnownJsType::Null => Some(false),
+                KnownJsType::Function | KnownJsType::Object => Some(true),
+                _ => None,
+            }
+        }
+        HostIntrinsic::StrictEq => {
+            let &[a, b] = args else { return None };
+            let (ka, kb) = (known[a]?, known[b]?);
+            if ka.disjoint_from(kb) {
+                Some(false)
+            } else if (ka == KnownJsType::Undefined && kb == KnownJsType::Undefined)
+                || (ka == KnownJsType::Null && kb == KnownJsType::Null)
+            {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Folds host type predicates (`IsString`, `IsObject`, `IsNumber`, `IsBoolean`, `IsInteger`,
+/// `IsBigInt`, `IsFunction`, `IsUndefined`, `IsNull`, `Truthy`, `StrictEq`) whose operands have a
+/// statically proven JavaScript runtime type from a local producer (`Erase`, `ObjLit`, `ArrLit`,
+/// `BoxNew`, `Undefined`, `Null`, `Callback*`, or `String(...)` / `new Array()`).
+///
+/// Strictly fail-closed: unknown `JsValue` parameters or host calls without a guaranteed JS type
+/// remain `None` and are never folded.
+pub(super) fn fold_tautological_host_predicates(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> bool {
+    let n_values = func.values.len();
+    let mut known: IndexVec<ValueId, Option<KnownJsType>> = IndexVec::from_elem(None, n_values);
+    let mut predicates: Vec<(RBlockId, usize, HostIntrinsic)> = Vec::new();
+    let mut any_known = false;
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            if let Some(intrinsic) = call_host_intrinsic(op, interns) {
+                if matches!(
+                    intrinsic,
+                    HostIntrinsic::IsUndefined
+                        | HostIntrinsic::IsNull
+                        | HostIntrinsic::IsBoolean
+                        | HostIntrinsic::IsNumber
+                        | HostIntrinsic::IsInteger
+                        | HostIntrinsic::IsBigInt
+                        | HostIntrinsic::IsString
+                        | HostIntrinsic::IsFunction
+                        | HostIntrinsic::IsObject
+                        | HostIntrinsic::Truthy
+                        | HostIntrinsic::StrictEq
+                ) && op.result.is_some()
+                {
+                    predicates.push((block_id, op_idx, intrinsic));
+                }
+            }
+            if let Some(res) = op.result {
+                if let Some(k) = known_js_from_call(op, func, table, interns, &known) {
+                    known[res] = Some(k);
+                    any_known = true;
+                }
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            if let Some(res) = inv.result {
+                if let Some(k) = known_js_from_call(inv, func, table, interns, &known) {
+                    known[res] = Some(k);
+                    any_known = true;
+                }
+            }
+        }
+    }
+
+    if predicates.is_empty() {
+        return false;
+    }
+
+    // Propagate known JS types through copies, moves, transparent newtypes, and multi-block
+    // `Erase`/`Read` chains up to a short fixpoint.
+    for _ in 0..4 {
+        let mut progress = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if known[res].is_some() {
+                    continue;
+                }
+                let next = match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => known[*src],
+                    OpKind::Aggregate { fields, .. } => table
+                        .transparent_field(func.values[res].ty)
+                        .and_then(|tf| fields.get(tf.field as usize).copied())
+                        .and_then(|v| known[v]),
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => table
+                        .transparent_field(func.values[*base].ty)
+                        .filter(|tf| tf.field == *field)
+                        .and_then(|_| known[*base]),
+                    OpKind::Call { .. } => known_js_from_call(op, func, table, interns, &known),
+                    _ => None,
+                };
+                if let Some(k) = next {
+                    known[res] = Some(k);
+                    any_known = true;
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    if !any_known {
+        return false;
+    }
+
+    let mut changed = false;
+    for (block_id, op_idx, intrinsic) in predicates {
+        let op = &mut func.blocks[block_id].plain_ops[op_idx];
+        let Some(res) = op.result else { continue };
+        let res_def = func.values[res];
+        if res_def.carrier != Carrier::Baseline
+            || !matches!(
+                peeled_desc(table, res_def.ty).map(|d| &d.kind),
+                Some(TypeKind::Bool)
+            )
+        {
+            continue;
+        }
+        let OpKind::Call { args, .. } = &op.kind else {
+            continue;
+        };
+        if let Some(value) = eval_host_predicate(intrinsic, args, &known) {
+            op.kind = OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(value),
+                bytes: 1,
+            });
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -3161,5 +3512,247 @@ mod tests {
                 bytes: 1
             })
         ));
+    }
+
+    #[test]
+    fn folds_tautological_host_predicates_and_fails_closed_on_unknown_js_value() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::{CallSemantic, HostPayload};
+        use crate::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, FloatWidth, TransparentField,
+        };
+        use mires_object::jir::StrId;
+
+        const STR_TY: TypeId = TypeId(10);
+        const REF_STR: TypeId = TypeId(11);
+        const F64: TypeId = TypeId(12);
+        const JS_VAL: TypeId = TypeId(13);
+
+        let mut interns = Interns::new();
+        for desc in test_table().iter().cloned() {
+            interns.intern_type(desc);
+        }
+        interns.intern_type(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: STR_TY,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: REF_STR,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: F64,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: F64,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        // `JsValue` transparently wraps `u32` (just like `HostHandle(u32)` in `mires`):
+        // erasing an unknown `JsValue` parameter MUST NOT be mistaken for an integer!
+        interns.intern_type(TypeDescriptor {
+            id: JS_VAL,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 99,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField { field: 0, ty: U32 }),
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let mut mk_host = |sec: &str, args: Vec<ValueId>| {
+            let s = interns.intern_str(sec);
+            let dummy = interns.intern_str("host_marker");
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 100,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: dummy,
+                },
+                args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s,
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 100,
+                    },
+                    helpers: Vec::new(),
+                }),
+            }
+        };
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![REF_STR, U32, F64, JS_VAL],
+                result: BOOL,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p_str = b.param(REF_STR, O);
+        let p_u32 = b.param(U32, O);
+        let p_f64 = b.param(F64, O);
+        let p_unknown = b.param(JS_VAL, O);
+
+        let erased_str = b.op(e, mk_host("mires.host.erase", vec![p_str]), JS_VAL, O);
+        let is_str = b.op(e, mk_host("mires.host.isstring", vec![erased_str]), BOOL, O);
+        let erased_u32 = b.op(e, mk_host("mires.host.erase", vec![p_u32]), JS_VAL, O);
+        let is_int_u32 = b.op(
+            e,
+            mk_host("mires.host.isinteger", vec![erased_u32]),
+            BOOL,
+            O,
+        );
+        let erased_f64 = b.op(e, mk_host("mires.host.erase", vec![p_f64]), JS_VAL, O);
+        let is_num_f64 = b.op(e, mk_host("mires.host.isnumber", vec![erased_f64]), BOOL, O);
+        let is_int_f64 = b.op(
+            e,
+            mk_host("mires.host.isinteger", vec![erased_f64]),
+            BOOL,
+            O,
+        );
+        let obj = b.op(e, mk_host("mires.host.objlit", vec![]), JS_VAL, O);
+        let is_obj = b.op(e, mk_host("mires.host.isobject", vec![obj]), BOOL, O);
+        let undef = b.op(e, mk_host("mires.host.undefined", vec![]), JS_VAL, O);
+        let is_undef = b.op(e, mk_host("mires.host.isundefined", vec![undef]), BOOL, O);
+        let eq_disjoint = b.op(e, mk_host("mires.host.stricteq", vec![undef, obj]), BOOL, O);
+        let erased_unk = b.op(e, mk_host("mires.host.erase", vec![p_unknown]), JS_VAL, O);
+        let is_num_unk = b.op(e, mk_host("mires.host.isnumber", vec![erased_unk]), BOOL, O);
+        let is_str_unk = b.op(e, mk_host("mires.host.isstring", vec![p_unknown]), BOOL, O);
+        let _ = (
+            is_str,
+            is_int_u32,
+            is_num_f64,
+            is_int_f64,
+            is_obj,
+            is_undef,
+            eq_disjoint,
+            is_num_unk,
+        );
+        b.terminate(e, RTerm::Return(Some(is_str_unk)));
+        let mut func = b.finish();
+
+        assert!(fold_tautological_host_predicates(
+            &mut func,
+            &interns.types,
+            &interns
+        ));
+        func.verify(&interns.types).expect("folded func verifies");
+
+        let ops = &func.blocks[e].plain_ops;
+        assert!(matches!(
+            ops[1].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })
+        ));
+        assert!(matches!(
+            ops[3].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })
+        ));
+        assert!(matches!(
+            ops[5].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })
+        ));
+        // `f64` may be fractional/NaN/Infinity: `IsInteger` MUST NOT fold!
+        assert!(matches!(ops[6].kind, OpKind::Call { .. }));
+        assert!(matches!(
+            ops[8].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })
+        ));
+        assert!(matches!(
+            ops[10].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })
+        ));
+        assert!(matches!(
+            ops[11].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })
+        ));
+        // Unknown `JsValue` parameter MUST fail closed even after `Erase`!
+        assert!(matches!(ops[13].kind, OpKind::Call { .. }));
+        assert!(matches!(ops[14].kind, OpKind::Call { .. }));
     }
 }

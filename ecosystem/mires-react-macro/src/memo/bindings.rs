@@ -6,7 +6,7 @@ use syn::{
     Expr, ExprCall, FnArg, GenericArgument, Ident, Local, Pat, PathArguments, Signature, Stmt, Type,
 };
 
-use crate::rsx::{HtmlAttr, RsxChild, RsxNode};
+use crate::rsx::RsxNode;
 
 use super::places::{
     collect_free_places_expr, collect_pat_idents, is_rsx_macro, path_ends_with, single_type_arg,
@@ -14,6 +14,24 @@ use super::places::{
 };
 use super::purity::{direct_hook_callee_name, expr_contains_rsx, expr_is_impure, is_assign_binop};
 use super::{BindingEnv, BindingState, DepPlace, FnParam};
+
+pub(super) struct DerivedLocalMeta {
+    pub(super) has_mut_pat: bool,
+    pub(super) memoized_deps: Option<Vec<DepPlace>>,
+    pub(super) producer_slot: Option<u32>,
+    pub(super) is_value_derived: bool,
+}
+
+impl DerivedLocalMeta {
+    pub(super) fn unmemoized(has_mut_pat: bool) -> Self {
+        Self {
+            has_mut_pat,
+            memoized_deps: None,
+            producer_slot: None,
+            is_value_derived: false,
+        }
+    }
+}
 
 impl BindingEnv {
     pub(super) fn clone_for_child_block(&self) -> Self {
@@ -76,7 +94,10 @@ pub(super) fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) 
             "use_state" | "use_reducer" | "use_transition" => {
                 if let Some((state_id, setter_id)) = extract_tuple2_idents(pat) {
                     env.register_reactive_root(state_id.to_string(), false);
-                    env.register_state(setter_id.to_string(), BindingState::Stable);
+                    env.register_state(
+                        setter_id.to_string(),
+                        BindingState::Stable { is_setter: true },
+                    );
                     return;
                 }
             }
@@ -108,11 +129,6 @@ pub(super) fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) 
         }
     }
 
-    // Complex expression containing a nested hook (e.g. `#[cfg(feature = "memo")] let (...) = { ... use_memo ... };`
-    // or `let currency = use_context(&ctx).get();`).
-    // A hook reads React fiber/context state beyond its syntactic arguments, so NEVER attach
-    // syntactic `provenance_deps` from its arguments (e.g. `&ctx` is a constant Context handle
-    // while `use_context(&ctx).get()` changes on every provider update!).
     let known = env.known_locals();
     let places = collect_free_places_expr(expr, &known);
     let mut ids = Vec::new();
@@ -145,7 +161,6 @@ pub(super) fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) 
             my_roots.insert(name.clone());
             env.all_root_sources.insert(name.clone());
         }
-        // Merge root sources if the binding already exists (e.g. sibling `#[cfg]` arms).
         if let Some(BindingState::Reactive { root_sources, .. }) = env.bindings.get_mut(&name) {
             root_sources.extend(my_roots);
         } else {
@@ -156,6 +171,10 @@ pub(super) fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) 
                     root_sources: my_roots,
                     fallback_origin: None,
                     provenance_deps: None,
+                    producer_slot: None,
+                    raw_js_dep: None,
+                    is_value_derived: false,
+                    is_closure: false,
                 },
             );
         }
@@ -175,13 +194,26 @@ pub(super) fn register_pat_as_unknown(pat: &Pat, env: &mut BindingEnv) {
     }
 }
 
+pub(super) fn expr_is_value_narrowing(expr: &Expr) -> bool {
+    match unwrap_expr(expr) {
+        Expr::MethodCall(mc) => {
+            matches!(
+                mc.method.to_string().as_str(),
+                "with" | "collect" | "fold" | "sum" | "count" | "len" | "is_empty"
+            ) || expr_contains_rsx(expr)
+        }
+        Expr::Call(call) => !is_trivial_constructor_call(call),
+        Expr::If(_) | Expr::Match(_) | Expr::Block(_) => true,
+        other => expr_contains_rsx(other),
+    }
+}
+
 pub(super) fn register_derived_local(
     pat: &Pat,
     init_expr: &Expr,
     raw_places: &[DepPlace],
     env: &mut BindingEnv,
-    has_mut_pat: bool,
-    memoized_deps: Option<Vec<DepPlace>>,
+    meta: DerivedLocalMeta,
 ) {
     let mut ids = Vec::new();
     collect_pat_idents(pat, &mut ids);
@@ -212,10 +244,14 @@ pub(super) fn register_derived_local(
     }
 
     let fallback_origin = detect_fallback_origin(init_expr, raw_places, env);
+    let is_closure = matches!(unwrap_expr(init_expr), Expr::Closure(_));
     let ty_non_dep = extract_pat_type(pat).is_some_and(|ty| !is_known_memo_dep_type(ty));
-    let known_non_dep = ty_non_dep || matches!(unwrap_expr(init_expr), Expr::Closure(_));
+    let known_non_dep = ty_non_dep || is_closure;
+    let is_value_derived = meta.is_value_derived
+        || meta.producer_slot.is_some()
+        || (!is_closure && expr_is_value_narrowing(init_expr));
 
-    let prov = memoized_deps.or_else(|| {
+    let prov = meta.memoized_deps.or_else(|| {
         if !refs_impure_or_mut && !expr_impure {
             env.resolve_effective_deps(raw_places)
                 .filter(|e| !e.places.is_empty())
@@ -227,21 +263,24 @@ pub(super) fn register_derived_local(
 
     for (id, is_mut) in ids {
         let name = id.to_string();
-        let state = if is_mut || has_mut_pat {
+        let state = if is_mut || meta.has_mut_pat {
             BindingState::Mutable
         } else if is_ref_clone {
             BindingState::ImpureRef
         } else if refs_impure_or_mut || expr_impure {
             BindingState::ImpureDerived
         } else if roots.is_empty() && is_pure_constant_expr(init_expr) {
-            BindingState::Stable
+            BindingState::Stable { is_setter: false }
         } else {
-            // Preserve union of root sources and fallback origin across sibling `#[cfg]` arms.
             let mut my_roots = roots.clone();
             let mut my_fallback = fallback_origin.clone();
+            let mut my_producer = meta.producer_slot;
+            let mut my_derived = is_value_derived;
             if let Some(BindingState::Reactive {
                 root_sources: existing_roots,
                 fallback_origin: existing_fallback,
+                producer_slot: existing_producer,
+                is_value_derived: existing_derived,
                 ..
             }) = env.bindings.get(&name)
             {
@@ -249,12 +288,20 @@ pub(super) fn register_derived_local(
                 if my_fallback.is_none() {
                     my_fallback.clone_from(existing_fallback);
                 }
+                if my_producer.is_none() {
+                    my_producer = *existing_producer;
+                }
+                my_derived |= *existing_derived;
             }
             BindingState::Reactive {
                 known_non_dep,
                 root_sources: my_roots,
                 fallback_origin: my_fallback,
                 provenance_deps: prov.clone(),
+                producer_slot: my_producer,
+                raw_js_dep: None,
+                is_value_derived: my_derived,
+                is_closure,
             }
         };
 
@@ -262,9 +309,6 @@ pub(super) fn register_derived_local(
     }
 }
 
-/// Finds a single unmoved `MemoDep`-capable ancestor ident for `init_expr` (for example `filter`
-/// for `let current_filter = filter.get()`, `form` for `let evaluation = form.with(...)`, or
-/// `revision` for `let sheet = evaluate_sheet(rev_val)`).
 pub(super) fn detect_fallback_origin(
     expr: &Expr,
     raw_places: &[DepPlace],
@@ -291,11 +335,16 @@ pub(super) fn detect_fallback_origin(
     let BindingState::Reactive {
         known_non_dep,
         fallback_origin,
+        raw_js_dep,
         ..
     } = env.bindings.get(&dep_name)?
     else {
         return None;
     };
+    // Never fall back to an expensive exported prop (which may be sunk into a dirty branch).
+    if raw_js_dep.is_some() && *known_non_dep {
+        return None;
+    }
     if env.is_unmoved(&dep_name) && !known_non_dep {
         return Some(dep_id.clone());
     }
@@ -329,7 +378,7 @@ pub(super) fn detect_state_get_origin(expr: &Expr, env: &BindingEnv) -> Option<I
 }
 
 // ---------------------------------------------------------------------------------------------
-// Classification heuristics (syntactic — always guarded by autoref probes)
+// Classification heuristics (syntactic — always guarded by deref-chain probes)
 // ---------------------------------------------------------------------------------------------
 
 pub(super) fn extract_fn_params(sig: &Signature) -> Vec<FnParam<'_>> {
@@ -372,14 +421,12 @@ pub(super) fn is_known_memo_dep_type(ty: &Type) -> bool {
             match ident.as_str() {
                 "bool" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
                 | "usize" | "f32" | "f64" | "char" | "String" | "JsString" | "JsValue"
-                | "JsObject" | "Element" | "ReactNode" | "NodeRef" | "HostHandle" | "Callback"
-                | "State" | "Memo" | "StateSetter" | "Context" | "Component" => true,
+                | "JsObject" | "JsArray" | "Element" | "ReactNode" | "NodeRef" | "HostHandle"
+                | "Callback" | "State" | "Memo" | "StateSetter" | "Context" | "Component" => true,
                 "Option" => {
                     let Some(inner) = single_type_arg(&last.arguments) else {
                         return false;
                     };
-                    // Exclude Option<Option<_>> and Option<JsValue> to prevent `None` / `undefined`
-                    // collisions.
                     !is_option_or_js_value(inner) && is_known_memo_dep_type(inner)
                 }
                 _ => false,
@@ -427,27 +474,27 @@ pub(super) fn is_known_static_owned_type(ty: &Type) -> bool {
     }
 }
 
-pub(super) fn is_worth_and_safe_to_memoize(local: &Local, component_has_hooks: bool) -> bool {
+pub(super) fn is_worth_and_safe_to_memoize(
+    local: &Local,
+    env: &BindingEnv,
+    raw_places: &[DepPlace],
+) -> bool {
     let Some(init) = &local.init else {
         return false;
     };
     let expr = unwrap_expr(&init.expr);
 
-    // Never wrap closures, bare references, or borrowing methods (`trim`, `as_str`, `iter`, etc.).
     if matches!(expr, Expr::Closure(_) | Expr::Reference(_)) || is_borrowing_expr(expr) {
         return false;
     }
 
-    // If the binding has an explicit owned `'static` type annotation and non-trivial work,
-    // allow memoizing (e.g. `let todo_rows: Vec<Element> = ...;`).
     if let Some(ty) = extract_pat_type(&local.pat) {
         if !is_known_static_owned_type(ty) {
             return false;
         }
-        return is_nontrivial_expr(expr);
+        return is_nontrivial_expr(expr) || env.has_expensive_export_dep(raw_places);
     }
 
-    // Multi-statement `{ ... }` block whose tail expression is owned (not a ref/closure).
     if let Expr::Block(eb) = expr {
         if eb.label.is_none() && eb.block.stmts.len() >= 2 {
             if let Some(Stmt::Expr(tail, None)) = eb.block.stmts.last() {
@@ -457,127 +504,47 @@ pub(super) fn is_worth_and_safe_to_memoize(local: &Local, component_has_hooks: b
         }
     }
 
-    // Expressions constructing `rsx!(...)` (including `if cond { Some(rsx!{...}) } else { None }`).
     if expr_contains_rsx(expr) {
         return true;
     }
 
-    // `state.with(...)` / `memo.with(...)` reading a HostBox state without returning a local ref.
     if let Expr::MethodCall(mc) = expr {
         if mc.method == "with" && mc.args.len() == 1 && !method_closure_returns_ref(&mc.args[0]) {
             return true;
         }
+        if mc.method == "collect" && mc.args.is_empty() {
+            return true;
+        }
     }
 
-    // Inside stateful components, memoize direct function calls with owned/Copy arguments (such as
-    // `evaluate_sheet(rev_val)`), excluding tiny constructors and hookless leaf formatters.
-    if component_has_hooks {
-        if let Expr::Call(call) = expr {
-            if !call.args.is_empty()
-                && !is_trivial_constructor_call(call)
-                && call
-                    .args
-                    .iter()
-                    .all(|a| !matches!(unwrap_expr(a), Expr::Reference(_)))
-            {
-                return true;
-            }
+    // Pure function calls with 1+ arguments (including immutable `&expr` args, since
+    // `MemoEvalProbe` safely bypasses `&'b U` / `Option<&'b U>` return types).
+    if let Expr::Call(call) = expr {
+        if !call.args.is_empty()
+            && !is_trivial_constructor_call(call)
+            && call
+                .args
+                .iter()
+                .all(|a| !matches!(unwrap_expr(a), Expr::Reference(r) if r.mutability.is_some()))
+        {
+            return true;
         }
+    }
+
+    // Any non-borrowing read of an expensive JS-exported prop (e.g. `let count = tabs.len();`)
+    // is worth memoizing so the prop itself can be sunk cleanly into dirty branches.
+    if env.has_expensive_export_dep(raw_places) {
+        return true;
     }
 
     false
 }
 
-/// Returns `true` when `node` is substantial enough to justify Case 3B dynamic slot caching
-/// (custom components, event-handler elements, multi-child / nested-element subtrees, or elements
-/// rendering formatted/collection expressions).
-pub(super) fn rsx_node_worth_dynamic_cache(node: &RsxNode, env: &BindingEnv) -> bool {
+pub(super) fn rsx_node_worth_dynamic_cache(node: &RsxNode) -> bool {
     match node {
         RsxNode::Component(_) => true,
         RsxNode::Fragment(f) => f.children.len() >= 2,
-        RsxNode::Html(el) => {
-            if el
-                .attrs
-                .iter()
-                .any(|a| matches!(a, HtmlAttr::Event { .. } | HtmlAttr::Spread(_)))
-            {
-                return true;
-            }
-            if el.children.len() >= 2 {
-                return true;
-            }
-            match el.children.as_slice() {
-                [RsxChild::Node(_) | RsxChild::If(_) | RsxChild::For(_)] => true,
-                [RsxChild::Expr(e)] => {
-                    // Cache single-expr children that invoke macros/calls (e.g. `format!(...)`)
-                    // or render a cached collection/element (`{todo_rows}`, `{sidebar_el}`).
-                    if matches!(
-                        unwrap_expr(e),
-                        Expr::Macro(_) | Expr::Call(_) | Expr::MethodCall(_)
-                    ) {
-                        return true;
-                    }
-                    if let Expr::Path(p) = unwrap_expr(e) {
-                        if p.qself.is_none()
-                            && p.path.leading_colon.is_none()
-                            && p.path.segments.len() == 1
-                        {
-                            let name = p.path.segments[0].ident.to_string();
-                            if let Some(BindingState::Reactive {
-                                known_non_dep,
-                                provenance_deps,
-                                ..
-                            }) = env.bindings.get(&name)
-                            {
-                                return *known_non_dep || provenance_deps.is_some();
-                            }
-                        }
-                    }
-                    false
-                }
-                _ => false,
-            }
-        }
-    }
-}
-
-/// Detects `base.collection_field.iter() / .into_iter()` when `base` has no `fallback_origin`,
-/// avoiding wasted always-miss memo slots on non-`MemoDep` collection fields like `evaluation.errors`.
-pub(super) fn expr_iterates_unbacked_field(expr: &Expr, env: &BindingEnv) -> bool {
-    match unwrap_expr(expr) {
-        Expr::MethodCall(mc) => {
-            if matches!(mc.method.to_string().as_str(), "iter" | "into_iter") {
-                if let Expr::Field(ef) = unwrap_expr(&mc.receiver) {
-                    if let Expr::Path(p) = unwrap_expr(&ef.base) {
-                        if p.qself.is_none()
-                            && p.path.leading_colon.is_none()
-                            && p.path.segments.len() == 1
-                        {
-                            let base_name = p.path.segments[0].ident.to_string();
-                            if env
-                                .bindings
-                                .get(&base_name)
-                                .is_some_and(|b| b.fallback_origin().is_none())
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            expr_iterates_unbacked_field(&mc.receiver, env)
-                || mc.args.iter().any(|a| expr_iterates_unbacked_field(a, env))
-        }
-        Expr::Block(eb) => eb.block.stmts.iter().any(|s| match s {
-            Stmt::Local(l) => l
-                .init
-                .as_ref()
-                .is_some_and(|i| expr_iterates_unbacked_field(&i.expr, env)),
-            Stmt::Expr(e, _) => expr_iterates_unbacked_field(e, env),
-            _ => false,
-        }),
-        Expr::Call(ec) => ec.args.iter().any(|a| expr_iterates_unbacked_field(a, env)),
-        _ => false,
+        RsxNode::Html(el) => !el.attrs.is_empty() || !el.children.is_empty(),
     }
 }
 
@@ -601,6 +568,10 @@ pub(super) fn is_borrowing_expr(expr: &Expr) -> bool {
             | "lines"
             | "split"
             | "get"
+            | "first"
+            | "last"
+            | "deref"
+            | "borrow"
     )
 }
 
@@ -626,6 +597,7 @@ pub(super) fn is_nontrivial_expr(expr: &Expr) -> bool {
                     .as_ref()
                     .is_some_and(|(_, e)| is_nontrivial_expr(e))
         }
+        Expr::Match(em) => em.arms.iter().any(|a| is_nontrivial_expr(&a.body)),
         _ => false,
     }
 }
@@ -715,9 +687,10 @@ pub(super) fn is_simple_ident_or_tuple_pat(pat: &Pat) -> bool {
         Pat::Ident(pi) => pi.by_ref.is_none() && pi.subpat.is_none(),
         Pat::Tuple(pt) => {
             !pt.elems.is_empty()
-                && pt.elems.iter().all(
-                    |e| matches!(e, Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none()),
-                )
+                && pt.elems.iter().all(|e| {
+                    matches!(e, Pat::Wild(_))
+                        || matches!(e, Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none())
+                })
         }
         _ => false,
     }

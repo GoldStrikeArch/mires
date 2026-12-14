@@ -17,9 +17,10 @@ pub use crate::events::{
     SyntheticEvent,
 };
 pub use crate::memo_cache::{
-    memo_eval_probe, memo_sentinel, ActiveKeyedList, DepSlot, KeyedCache, KeyedSlot, MemoCache,
-    MemoDep, MemoDepFallback, MemoDepProbe, MemoEvalBoxed, MemoEvalProbe, MemoSlot, MemoSlotBoxed,
-    MemoSlotProbe, ValueSlot,
+    memo_eq_probe, memo_eval_probe, memo_eval_probe_for, memo_sentinel, ActiveKeyedList,
+    ByValueCheck, DepSlot, DirectCheck, KeyedCache, KeyedSlot, MemoCache, MemoDep, MemoDepFallback,
+    MemoDepProbe, MemoEqProbe, MemoEvalBoxed, MemoEvalProbe, MemoEvalProbeFor, MemoSlot,
+    MemoSlotBoxed, MemoSlotProbe, UntrackedCheck, ValueSlot,
 };
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,
@@ -47,6 +48,12 @@ mires::js_bindings! {
     #[js(call = "Symbol.for", global)]
     pub(crate) fn symbol_for(key: &str) -> mires::JsValue;
 
+    #[js(call = "Object.assign", global)]
+    fn js_object_assign(target: mires::JsValue, source: mires::JsValue) -> mires::JsValue;
+}
+
+#[cfg(mires)]
+mires::js_bindings! {
     #[js(new = "Map", global)]
     pub(crate) fn js_map_new() -> mires::JsValue;
 
@@ -66,17 +73,27 @@ mires::js_bindings! {
     #[js(method = "clear")]
     pub(crate) fn js_map_clear(map: mires::JsValue);
 
-    #[js(call = "Object.assign", global)]
-    fn js_object_assign(target: mires::JsValue, source: mires::JsValue) -> mires::JsValue;
-}
-
-#[cfg(mires)]
-mires::js_bindings! {
     #[js(method = "has")]
     pub(crate) fn js_map_has(map: mires::JsValue, key: mires::JsValue) -> bool;
 
     #[js(method = "delete")]
     pub(crate) fn js_map_delete(map: mires::JsValue, key: mires::JsValue) -> bool;
+
+    #[js(method = "forEach")]
+    pub(crate) fn js_map_for_each(map: mires::JsValue, cb: mires::JsValue);
+
+    #[js(new = "WeakMap", global)]
+    pub(crate) fn js_weakmap_new() -> mires::JsValue;
+
+    #[js(method = "get")]
+    pub(crate) fn js_weakmap_get(map: mires::JsValue, key: mires::JsValue) -> mires::JsValue;
+
+    #[js(method = "set")]
+    pub(crate) fn js_weakmap_set(
+        map: mires::JsValue,
+        key: mires::JsValue,
+        val: mires::JsValue,
+    ) -> mires::JsValue;
 }
 
 #[inline(always)]
@@ -231,6 +248,184 @@ pub fn js_callback0_to_callback(cb: mires::JsCallback<(), ()>) -> Callback<()> {
 #[must_use]
 pub fn marshal_prop_val<T: ?Sized>(value: &T) -> mires::JsValue {
     mires::marshal_to_js(value)
+}
+
+/// Zero-copy opaque wrapper carrying a JS props object typed as `T` in TypeScript `.d.ts` output
+/// without eagerly unmarshaling every field on entry.
+///
+/// Implements `Copy` unconditionally so `!Clone` exported prop structs still satisfy `HostValue`.
+#[mires::js_opaque(ts = "T")]
+pub struct RawExportProps<T>(mires::HostHandle, core::marker::PhantomData<fn(T)>);
+
+impl<T> Clone for RawExportProps<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for RawExportProps<T> {}
+
+/// Validates fail-closed that `raw` is a JS object (throwing a standard `TypeError` otherwise).
+#[inline(always)]
+pub fn assert_props_object(raw: mires::JsValue) {
+    #[cfg(mires)]
+    {
+        let _: mires::JsObject = mires::marshal_from_js_unchecked(raw);
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = raw;
+    }
+}
+
+/// Decodes a single JS prop value into `T` via compiler-driven marshaling.
+#[inline(always)]
+#[must_use]
+pub fn export_decode_prop<T>(raw: mires::JsValue) -> T {
+    mires::marshal_from_js_unchecked(raw)
+}
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct ExportDecodeFallback<T>(core::marker::PhantomData<fn() -> T>);
+
+/// 2-tier Deref-chain probe for per-prop cached decoding on `#[component(export)]`: caches
+/// decoded `T: Clone + 'static` in `MemoCache` keyed by JS `===`, and falls back to uncached
+/// decoding for `!Clone` types.
+#[repr(transparent)]
+pub struct ExportDecodeProbe<T>(ExportDecodeFallback<T>);
+
+impl<T> core::ops::Deref for ExportDecodeProbe<T> {
+    type Target = ExportDecodeFallback<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[inline(always)]
+#[must_use]
+pub const fn export_decode_probe<T>() -> ExportDecodeProbe<T> {
+    ExportDecodeProbe(ExportDecodeFallback(core::marker::PhantomData))
+}
+
+impl<T: Clone + 'static> ExportDecodeProbe<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_cached(
+        &self,
+        cache: MemoCache,
+        dep: DepSlot,
+        val: ValueSlot<T>,
+        raw: mires::JsValue,
+    ) -> T {
+        #[cfg(mires)]
+        {
+            if cache.dep_changed(dep, raw) {
+                let decoded: T = mires::marshal_from_js_unchecked(raw);
+                cache.set_dep(dep, raw);
+                cache.set_raw(val.index(), mires::HostBox::new(decoded.clone()).as_value());
+                decoded
+            } else {
+                mires::HostBox::<T>::from_value_unchecked(cache.get_raw(val.index())).get_cloned()
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (cache, dep, val);
+            export_decode_prop::<T>(raw)
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_cached(&self) -> bool {
+        true
+    }
+}
+
+impl<T> ExportDecodeFallback<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn decode_cached(
+        &self,
+        _cache: MemoCache,
+        _dep: DepSlot,
+        _val: ValueSlot<T>,
+        raw: mires::JsValue,
+    ) -> T {
+        export_decode_prop::<T>(raw)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_cached(&self) -> bool {
+        false
+    }
+}
+
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct ExternPropFallback<T>(core::cell::Cell<Option<T>>);
+
+/// 2-tier Deref-chain probe for `extern_components!` prop lowering: uses direct zero-copy
+/// `IntoPropValue` when available, falling back to `mires::marshal_to_js` for arbitrary Rust
+/// structs and collections.
+#[repr(transparent)]
+pub struct ExternPropProbe<T>(ExternPropFallback<T>);
+
+impl<T> core::ops::Deref for ExternPropProbe<T> {
+    type Target = ExternPropFallback<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[inline(always)]
+#[must_use]
+pub fn extern_prop_probe<T>(val: T) -> ExternPropProbe<T> {
+    ExternPropProbe(ExternPropFallback(core::cell::Cell::new(Some(val))))
+}
+
+impl<T: IntoPropValue> ExternPropProbe<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn into_extern_prop(&self) -> mires::JsValue {
+        let val = self
+            .0
+             .0
+            .take()
+            .expect("invariant: ExternPropProbe consumed more than once");
+        val.into_prop_value()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_direct_prop(&self) -> bool {
+        true
+    }
+}
+
+impl<T> ExternPropFallback<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn into_extern_prop(&self) -> mires::JsValue {
+        let val = self
+            .0
+            .take()
+            .expect("invariant: ExternPropProbe consumed more than once");
+        mires::marshal_to_js(&val)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_direct_prop(&self) -> bool {
+        false
+    }
 }
 
 /// Helper trait allowing `Option<T>` props in `extern_components!` to accept either `T` or
@@ -582,12 +777,9 @@ pub fn unpack_rust_props<P: 'static, R>(raw: mires::JsValue, mut f: impl FnMut(&
 /// Attaches `displayName` and registers a React component function with React Fast Refresh when
 /// a Fast Refresh hook is present on `globalThis`.
 #[must_use]
-pub fn register_component<P>(
-    func: mires::JsFn<(mires::JsValue,), Element>,
-    name: &str,
-    refresh_id: &str,
-) -> Component<P> {
-    let registered = mires::js!(
+#[inline(never)]
+fn register_component_raw(func: mires::JsValue, name: &str, refresh_id: &str) -> mires::JsValue {
+    mires::js!(
         r#"((fn, name, id) => {
   fn.displayName = name;
   if (typeof globalThis.__miresRefreshRegister === "function") {
@@ -597,12 +789,20 @@ pub fn register_component<P>(
   }
   return fn;
 })(#{func}, #{name}, #{refresh_id})"#
-    );
-    Component::<P>::from_value(registered)
+    )
 }
 
-/// Like [`register_component`], also attaching the compiled direct-to-HTML SSR renderer
-/// (`fn.__miresSsr`) invoked automatically by `mires_react::server::render_to_string`.
+#[must_use]
+pub fn register_component<P>(
+    func: mires::JsFn<(mires::JsValue,), Element>,
+    name: &str,
+    refresh_id: &str,
+) -> Component<P> {
+    Component::<P>::from_value(register_component_raw(func.as_value(), name, refresh_id))
+}
+
+/// Like [`register_component`], also registering the compiled direct-to-HTML SSR renderer in
+/// the module `WeakMap` registry invoked by `mires_react::server::render_to_string`.
 #[must_use]
 pub fn register_component_with_ssr<P>(
     func: mires::JsFn<(mires::JsValue,), Element>,
@@ -610,19 +810,9 @@ pub fn register_component_with_ssr<P>(
     name: &str,
     refresh_id: &str,
 ) -> Component<P> {
-    let registered = mires::js!(
-        r#"((fn, ssr, name, id) => {
-  fn.displayName = name;
-  fn.__miresSsr = ssr;
-  if (typeof globalThis.__miresRefreshRegister === "function") {
-    globalThis.__miresRefreshRegister(fn, id);
-  } else if (typeof globalThis.$RefreshReg$ === "function") {
-    globalThis.$RefreshReg$(fn, id);
-  }
-  return fn;
-})(#{func}, #{ssr_func}, #{name}, #{refresh_id})"#
-    );
-    Component::<P>::from_value(registered)
+    let comp = register_component(func, name, refresh_id);
+    crate::ssr::register_ssr_renderer(comp.as_value(), ssr_func.as_value());
+    comp
 }
 
 /// Registers a React Fast Refresh hook signature on a component handle during debug builds so

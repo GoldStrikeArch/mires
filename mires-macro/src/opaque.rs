@@ -264,6 +264,7 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         (
             quote! {
                 /// Wraps a [`JsValue`] as this opaque host handle without runtime type checks.
+                #[inline(always)]
                 #[must_use]
                 pub fn from_value_unchecked(value: #rt::JsValue) -> Self {
                     Self(#rt::HostHandle::from_value(value) #(, #phantom_inits)*)
@@ -272,6 +273,7 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
             quote! {
                 impl #impl_generics #rt::HostSealed for #ident #ty_generics #hv_where {}
                 impl #impl_generics #rt::HostValue for #ident #ty_generics #hv_where {
+                    #[inline(always)]
                     fn accepts(_value: #rt::JsValue) -> bool {
                         true
                     }
@@ -300,6 +302,7 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
             #ts_import_const
 
             /// Erases this opaque host handle to a [`JsValue`].
+            #[inline(always)]
             #[must_use]
             pub fn as_value(self) -> #rt::JsValue {
                 self.0.as_value()
@@ -309,6 +312,7 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         }
 
         impl #impl_generics ::core::convert::From<#ident #ty_generics> for #rt::JsValue #where_clause {
+            #[inline(always)]
             fn from(value: #ident #ty_generics) -> Self {
                 value.as_value()
             }

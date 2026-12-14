@@ -10,10 +10,10 @@ use mires_jsast::jsast::{
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::ast_util::{
-    any_local_expr_in_stmts, exact_i32, exact_int_lit, exact_u32, expr_has_side_effect,
-    has_unlabeled_switch_break, is_pos_zero, is_pure_math_callee, math_member, negate_bool_expr,
-    num_expr_i32, rt_shim_member, scan_local_rw_usage, to_i32_bits, visit_local_writes_stmts,
-    LocalWrite, TypedArrayKind,
+    any_local_expr_in_stmts, exact_f64_lit, exact_i32, exact_int_lit, exact_u32,
+    expr_has_side_effect, has_unlabeled_switch_break, is_pos_zero, is_pure_math_callee,
+    math_member, negate_bool_expr, num_expr_i32, rt_shim_member, scan_local_rw_usage, to_i32_bits,
+    visit_local_writes_stmts, LocalWrite, TypedArrayKind,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -1072,6 +1072,281 @@ fn fold_rel_cmp(op: BinOp, l: &Expr, r: &Expr) -> Option<Expr> {
     None
 }
 
+/// Matches `typeof <ident> === "number"` (in either operand order) and returns the identifier name.
+fn match_typeof_number<'a>(expr: &'a Expr, expect_eq: bool) -> Option<&'a str> {
+    if !expect_eq {
+        if let Expr::Unary(UnOp::Not, inner) = expr {
+            return match_typeof_number(inner, true);
+        }
+    }
+    let Expr::Binary(op, l, r) = expr else {
+        return None;
+    };
+    let ok_op = if expect_eq {
+        matches!(op, BinOp::StrictEq | BinOp::Eq)
+    } else {
+        matches!(op, BinOp::StrictNe | BinOp::Ne)
+    };
+    if !ok_op {
+        return None;
+    }
+    let check = |ty_expr: &'a Expr, lit: &'a Expr| -> Option<&'a str> {
+        let Expr::Unary(UnOp::TypeOf, target) = ty_expr else {
+            return None;
+        };
+        let Expr::Ident(name) = target.as_ref() else {
+            return None;
+        };
+        matches!(lit, Expr::Str(s) if s == "number").then_some(name.as_str())
+    };
+    check(l, r).or_else(|| check(r, l))
+}
+
+fn match_number_method_ident(expr: &Expr, method: &str, ident: &str) -> bool {
+    let Expr::Call(callee, args) = expr else {
+        return false;
+    };
+    let Expr::Member(recv, prop) = callee.as_ref() else {
+        return false;
+    };
+    if !matches!(recv.as_ref(), Expr::Ident(id) if id == "Number") || prop != method {
+        return false;
+    }
+    matches!(
+        args.as_slice(),
+        [ArgOrElem::Value(Expr::Ident(arg))] if arg == ident
+    )
+}
+
+fn match_math_floor_ne_ident(expr: &Expr, ident: &str) -> bool {
+    let Expr::Binary(BinOp::StrictNe, l, r) = expr else {
+        return false;
+    };
+    let is_floor = |e: &Expr| -> bool {
+        let Expr::Call(callee, args) = e else {
+            return false;
+        };
+        math_member(callee) == Some("floor")
+            && matches!(args.as_slice(), [ArgOrElem::Value(Expr::Ident(a))] if a == ident)
+    };
+    (is_floor(l) && matches!(r.as_ref(), Expr::Ident(a) if a == ident))
+        || (is_floor(r) && matches!(l.as_ref(), Expr::Ident(a) if a == ident))
+}
+
+/// Matches a lower-bound comparison `ident >= c` (or `c <= ident`) when `positive == true`,
+/// or its negation `ident < c` / `c > ident` / `!(ident >= c)` / `!(c <= ident)` when `positive == false`.
+fn match_bound_cmp(expr: &Expr, ident: &str, is_lower: bool, positive: bool) -> Option<f64> {
+    if !positive {
+        if let Expr::Unary(UnOp::Not, inner) = expr {
+            return match_bound_cmp(inner, ident, is_lower, true);
+        }
+    }
+    let Expr::Binary(op, l, r) = expr else {
+        return None;
+    };
+    let (want_lr, want_rl) = match (is_lower, positive) {
+        (true, true) => (BinOp::Ge, BinOp::Le),
+        (false, true) => (BinOp::Le, BinOp::Ge),
+        (true, false) => (BinOp::Lt, BinOp::Gt),
+        (false, false) => (BinOp::Gt, BinOp::Lt),
+    };
+    if *op == want_lr && matches!(l.as_ref(), Expr::Ident(a) if a == ident) {
+        return exact_f64_lit(r);
+    }
+    if *op == want_rl && matches!(r.as_ref(), Expr::Ident(a) if a == ident) {
+        return exact_f64_lit(l);
+    }
+    None
+}
+
+fn exact_int32_check_expr(ident: &str, signed: bool, eq: bool) -> Expr {
+    let coerced = if signed {
+        jsast::binary(BinOp::BitOr, jsast::id(ident), Expr::Num(0.0))
+    } else {
+        jsast::binary(BinOp::UShr, jsast::id(ident), Expr::Num(0.0))
+    };
+    jsast::binary(
+        if eq { BinOp::StrictEq } else { BinOp::StrictNe },
+        coerced,
+        jsast::id(ident),
+    )
+}
+
+fn flatten_logical<'a>(op: BinOp, expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary(inner_op, l, r) = expr {
+        if *inner_op == op {
+            flatten_logical(op, l, out);
+            flatten_logical(op, r, out);
+            return;
+        }
+    }
+    out.push(expr);
+}
+
+fn rebuild_logical(op: BinOp, mut terms: Vec<Expr>) -> Expr {
+    let mut iter = terms.drain(..);
+    let first = iter.next().expect("non-empty logical chain");
+    iter.fold(first, |acc, rhs| jsast::binary(op, acc, rhs))
+}
+
+/// Folds `typeof x === "number" && Number.isInteger(x) && x >= MIN && x <= MAX` for exact
+/// 32-bit signed (`i32`: `-2147483648..=2147483647`) and unsigned (`u32`: `0..=4294967295`) ranges
+/// into `typeof x === "number" && (x | 0) === x` / `typeof x === "number" && (x >>> 0) === x`,
+/// and the corresponding De Morgan `||` guard chains into `typeof x !== "number" || (x | 0) !== x`
+/// / `typeof x !== "number" || (x >>> 0) !== x`.
+///
+/// Always keeps the leading `typeof x === "number"` / `typeof x !== "number"` guard so BigInt,
+/// Symbol, and objects with `valueOf` never throw or run user code inside `| 0` / `>>> 0`.
+fn fold_exact_int32_logical_chain(op: BinOp, l: &Expr, r: &Expr) -> Option<Expr> {
+    let mut terms: Vec<&Expr> = Vec::new();
+    flatten_logical(op, l, &mut terms);
+    flatten_logical(op, r, &mut terms);
+    if terms.len() < 4 {
+        return None;
+    }
+    let is_and = op == BinOp::And;
+    let mut i = 0usize;
+    let mut rewritten: Option<Vec<Expr>> = None;
+    while i < terms.len() {
+        if let Some(ident) = match_typeof_number(terms[i], is_and) {
+            // Check 4-term `Number.isInteger(x)` pattern (for both `&&` and `||`).
+            if i + 3 < terms.len() {
+                let mut saw_is_int = false;
+                let mut lo: Option<f64> = None;
+                let mut hi: Option<f64> = None;
+                let mut ok = true;
+                for &t in &terms[i + 1..=i + 3] {
+                    let is_int = if is_and {
+                        match_number_method_ident(t, "isInteger", ident)
+                    } else {
+                        matches!(t, Expr::Unary(UnOp::Not, inner) if match_number_method_ident(inner, "isInteger", ident))
+                    };
+                    if is_int && !saw_is_int {
+                        saw_is_int = true;
+                    } else if lo.is_none() {
+                        if let Some(c) = match_bound_cmp(t, ident, true, is_and) {
+                            lo = Some(c);
+                        } else if hi.is_none() {
+                            if let Some(c) = match_bound_cmp(t, ident, false, is_and) {
+                                hi = Some(c);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if hi.is_none() {
+                        if let Some(c) = match_bound_cmp(t, ident, false, is_and) {
+                            hi = Some(c);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                let signed_opt = if ok && saw_is_int {
+                    match (lo, hi) {
+                        (Some(a), Some(b)) if a == -2147483648.0 && b == 2147483647.0 => Some(true),
+                        (Some(a), Some(b)) if a == 0.0 && b == 4294967295.0 => Some(false),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(signed) = signed_opt {
+                    let out = rewritten
+                        .get_or_insert_with(|| terms[..i].iter().map(|e| (*e).clone()).collect());
+                    out.push(if is_and {
+                        terms[i].clone()
+                    } else {
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::unary(UnOp::TypeOf, jsast::id(ident)),
+                            jsast::string("number"),
+                        )
+                    });
+                    out.push(exact_int32_check_expr(ident, signed, is_and));
+                    i += 4;
+                    continue;
+                }
+            }
+            // Check 5-term `!Number.isFinite(x) || Math.floor(x) !== x || x < MIN || x > MAX`
+            // pattern for `||` guards.
+            if !is_and && i + 4 < terms.len() {
+                let mut saw_finite = false;
+                let mut saw_floor = false;
+                let mut lo: Option<f64> = None;
+                let mut hi: Option<f64> = None;
+                let mut ok = true;
+                for &t in &terms[i + 1..=i + 4] {
+                    if !saw_finite
+                        && matches!(t, Expr::Unary(UnOp::Not, inner) if match_number_method_ident(inner, "isFinite", ident))
+                    {
+                        saw_finite = true;
+                    } else if !saw_floor && match_math_floor_ne_ident(t, ident) {
+                        saw_floor = true;
+                    } else if lo.is_none() {
+                        if let Some(c) = match_bound_cmp(t, ident, true, false) {
+                            lo = Some(c);
+                        } else if hi.is_none() {
+                            if let Some(c) = match_bound_cmp(t, ident, false, false) {
+                                hi = Some(c);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if hi.is_none() {
+                        if let Some(c) = match_bound_cmp(t, ident, false, false) {
+                            hi = Some(c);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                let signed_opt = if ok && saw_finite && saw_floor {
+                    match (lo, hi) {
+                        (Some(a), Some(b)) if a == -2147483648.0 && b == 2147483647.0 => Some(true),
+                        (Some(a), Some(b)) if a == 0.0 && b == 4294967295.0 => Some(false),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(signed) = signed_opt {
+                    let out = rewritten
+                        .get_or_insert_with(|| terms[..i].iter().map(|e| (*e).clone()).collect());
+                    out.push(jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::unary(UnOp::TypeOf, jsast::id(ident)),
+                        jsast::string("number"),
+                    ));
+                    out.push(exact_int32_check_expr(ident, signed, false));
+                    i += 5;
+                    continue;
+                }
+            }
+        }
+        if let Some(out) = rewritten.as_mut() {
+            out.push(terms[i].clone());
+        }
+        i += 1;
+    }
+    rewritten.map(|out| rebuild_logical(op, out))
+}
+
 fn fold_binary(
     op: BinOp,
     l: &mut Expr,
@@ -1086,7 +1361,7 @@ fn fold_binary(
             (Expr::Bool(true), _) => Some(std::mem::replace(r, Expr::Undefined)),
             (Expr::Bool(false), _) => Some(Expr::Bool(false)),
             (_, Expr::Bool(true)) if is_bool_expr(l) => Some(std::mem::replace(l, Expr::Undefined)),
-            _ => None,
+            _ => fold_exact_int32_logical_chain(BinOp::And, l, r),
         },
         BinOp::Or => match (&*l, &*r) {
             (Expr::Bool(false) | Expr::Null | Expr::Undefined, _) => {
@@ -1097,7 +1372,7 @@ fn fold_binary(
             (_, Expr::Bool(false)) if is_bool_expr(l) => {
                 Some(std::mem::replace(l, Expr::Undefined))
             }
-            _ => None,
+            _ => fold_exact_int32_logical_chain(BinOp::Or, l, r),
         },
         BinOp::BitOr => match (to_i32_bits(l), to_i32_bits(r)) {
             (Some(a), Some(b)) => Some(num_expr_i32(a | b)),
@@ -1770,6 +2045,26 @@ impl VisitMut for StmtFolder<'_> {
                 Stmt::If(_, _, Some(else_b)) if else_b.is_empty() => {
                     if let Stmt::If(_, _, eb) = &mut stmts[i] {
                         *eb = None;
+                    }
+                    self.changed = true;
+                    continue;
+                }
+                // Merge adjacent identical early-exit `if` guards:
+                // `if (c1) { throw/return ... } if (c2) { throw/return ... }` -> `if (c1 || c2) { ... }`.
+                Stmt::If(_, then1, None)
+                    if i + 1 < stmts.len()
+                        && matches!(then1.as_slice(), [Stmt::Throw(_) | Stmt::Return(_)])
+                        && matches!(&stmts[i + 1], Stmt::If(_, then2, None) if then2 == then1) =>
+                {
+                    let next = stmts.remove(i + 1);
+                    let Stmt::If(c2, _, None) = next else {
+                        unreachable!()
+                    };
+                    if let Stmt::If(c1, _, None) = &mut stmts[i] {
+                        let prev_c1 = std::mem::replace(c1, Expr::Undefined);
+                        let mut combined = jsast::binary(BinOp::Or, prev_c1, c2);
+                        fold_expr_with_zeros(&mut combined, self.zero_locals);
+                        *c1 = combined;
                     }
                     self.changed = true;
                     continue;
@@ -2500,5 +2795,126 @@ mod tests {
             )],
         );
         assert!(!fold_expr(&mut signed_bsr));
+    }
+
+    #[test]
+    fn folds_exact_i32_and_u32_host_accepts_chains_with_node_equivalence() {
+        let typeof_eq = |x: &str| {
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, jsast::id(x)),
+                jsast::string("number"),
+            )
+        };
+        let is_int = |x: &str| {
+            jsast::call(
+                jsast::member(jsast::id("Number"), "isInteger"),
+                vec![jsast::id(x)],
+            )
+        };
+        let i32_and = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, typeof_eq("x"), is_int("x")),
+                jsast::binary(BinOp::Ge, jsast::id("x"), Expr::Num(-2147483648.0)),
+            ),
+            jsast::binary(BinOp::Le, jsast::id("x"), Expr::Num(2147483647.0)),
+        );
+        let i32_folded = fold_str(i32_and);
+        assert_eq!(i32_folded, "typeof x === \"number\" && (x | 0) === x");
+
+        let u32_and = jsast::binary(
+            BinOp::And,
+            typeof_eq("x"),
+            jsast::binary(
+                BinOp::And,
+                is_int("x"),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::Ge, jsast::id("x"), Expr::Num(0.0)),
+                    jsast::binary(BinOp::Le, jsast::id("x"), Expr::Num(4294967295.0)),
+                ),
+            ),
+        );
+        let u32_folded = fold_str(u32_and);
+        assert_eq!(u32_folded, "typeof x === \"number\" && x >>> 0 === x");
+
+        // Adjacent guard `if` statements merge and collapse to a single `typeof !== "number" || (x | 0) !== x`.
+        let bad = vec![jsast::throw(jsast::rt_call("host_bad_read", vec![]))];
+        let mut stmts = vec![
+            jsast::if_(jsast::not(typeof_eq("x")), bad.clone()),
+            jsast::if_(jsast::not(is_int("x")), bad.clone()),
+            jsast::if_(
+                jsast::not(jsast::binary(
+                    BinOp::Ge,
+                    jsast::id("x"),
+                    Expr::Num(-2147483648.0),
+                )),
+                bad.clone(),
+            ),
+            jsast::if_(
+                jsast::not(jsast::binary(
+                    BinOp::Le,
+                    jsast::id("x"),
+                    Expr::Num(2147483647.0),
+                )),
+                bad,
+            ),
+        ];
+        assert!(fold_stmt_list_with_hint(
+            &mut stmts,
+            &HashSet::new(),
+            Some(false)
+        ));
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(
+            jsast::stmt_to_string(&stmts[0]).trim(),
+            "if (typeof x !== \"number\" || (x | 0) !== x) {\n  throw __rt.host_bad_read();\n}"
+        );
+
+        // Non-32-bit range (e.g. i16) MUST NOT fold to `(x | 0) === x`.
+        let i16_and = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, typeof_eq("x"), is_int("x")),
+                jsast::binary(BinOp::Ge, jsast::id("x"), Expr::Num(-32768.0)),
+            ),
+            jsast::binary(BinOp::Le, jsast::id("x"), Expr::Num(32767.0)),
+        );
+        assert!(fold_str(i16_and).contains("Number.isInteger"));
+
+        // Exhaustive Node.js equivalence check covering NaN, +/-Infinity, 1.5, -1, -0,
+        // 2147483648, 4294967296, BigInt, Symbol, and throwing `valueOf`.
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+const i32Ref = (x) => typeof x === 'number' && Number.isInteger(x) && x >= -2147483648 && x <= 2147483647;
+const i32Opt = (x) => {i32_folded};
+const u32Ref = (x) => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= 4294967295;
+const u32Opt = (x) => {u32_folded};
+const samples = [
+  NaN, Infinity, -Infinity, 1.5, -1.5, -0, 0, 1, -1, 42,
+  -2147483649, -2147483648, 2147483647, 2147483648,
+  4294967295, 4294967296, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER,
+  null, undefined, true, false, '', '0', '42', 0n, 1n, Symbol('s'),
+  {{ valueOf() {{ throw new Error('side effect'); }} }},
+];
+for (const v of samples) {{
+  assert.strictEqual(i32Opt(v), i32Ref(v), `i32 mismatch for ${{String(v)}}`);
+  assert.strictEqual(u32Opt(v), u32Ref(v), `u32 mismatch for ${{String(v)}}`);
+}}
+"#
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("node executes");
+        assert!(
+            out.status.success(),
+            "node equivalence failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

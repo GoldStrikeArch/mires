@@ -1,0 +1,29 @@
+{
+  "name": "react-workload",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@babel/core": "7.29.19",
+    "@radix-ui/react-toggle-group": "1.2.4",
+    "@rescript/react": "0.15.0",
+    "@tanstack/react-table": "8.21.3",
+    "@types/react": "19.3.3",
+    "babel-plugin-react-compiler": "1.0.0",
+    "esbuild": "0.25.12",
+    "lucide-react": "1.91.0",
+    "playwright": "1.65.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-hook-form": "7.93.0",
+    "recharts": "3.11.3",
+    "rescript": "12.3.0",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "build": "bash build.sh",
+    "smoke": "node run.mjs --smoke",
+    "bench": "node run.mjs && node report.mjs",
+    "diagnose": "node run.mjs --diagnose && node report.mjs build/diagnose.json",
+    "paced": "node run.mjs --paced && node report.mjs build/paced.json"
+  }
+}

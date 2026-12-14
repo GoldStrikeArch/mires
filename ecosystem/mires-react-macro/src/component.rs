@@ -63,27 +63,32 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             && !crate::memo::is_diverging_tail(&orig_fn.block.stmts);
 
         let (flatten_plan, cached_companion) = if can_flatten {
-            let mut cached_block = orig_fn.block.clone();
-            let count = crate::memo::rewrite_keyed_lists_with_caches(&mut cached_block);
-            let (sub_caches, companion) = if count > 0 && count <= 14 {
-                let cached_fn_ident = format_ident!("__mires_cached_{fn_raw_name}");
-                let companion = emit_cached_companion(
-                    &orig_fn,
-                    &cached_fn_ident,
-                    *cached_block,
-                    count,
-                    &cfg_attrs,
-                );
-                (
-                    Some(SubCachePlan {
-                        count,
-                        cached_fn_ident,
-                    }),
-                    companion,
-                )
-            } else {
-                (None, quote! {})
-            };
+            let mut cached_fn = orig_fn.clone();
+            let inner_plan =
+                crate::memo::apply_auto_memo_inner_only(&mut cached_fn, "__mires_inner_c");
+            let (sub_caches, companion) =
+                if inner_plan.sub_cache_count > 0 || inner_plan.inner_slots > 0 {
+                    let cached_fn_ident = format_ident!("__mires_cached_{fn_raw_name}");
+                    let companion = emit_cached_companion(
+                        &orig_fn,
+                        &cached_fn_ident,
+                        *cached_fn.block,
+                        inner_plan.sub_cache_count,
+                        inner_plan.inner_slots > 0,
+                        &cfg_attrs,
+                    );
+                    (
+                        Some(SubCachePlan {
+                            sub_cache_count: inner_plan.sub_cache_count,
+                            inner_slots: inner_plan.inner_slots,
+                            cached_fn_ident,
+                            tail_fresh_unkeyed_html: inner_plan.tail_fresh_unkeyed_html,
+                        }),
+                        companion,
+                    )
+                } else {
+                    (None, quote! {})
+                };
             let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
             let leaf_deps =
                 crate::memo::collect_param_leaf_deps(&param_idents_owned, &orig_fn.block);
@@ -100,6 +105,20 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             (None, quote! {})
         };
         is_flattened = flatten_plan.is_some();
+
+        let stateful_keyed_deps = if !is_flattened
+            && !parsed_attr.no_memo
+            && !orig_fn.block.stmts.is_empty()
+            && !crate::memo::is_diverging_tail(&orig_fn.block.stmts)
+        {
+            let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
+            Some(crate::memo::collect_param_leaf_deps(
+                &param_idents_owned,
+                &orig_fn.block,
+            ))
+        } else {
+            None
+        };
 
         let export_sig_marker = if parsed_attr.is_exported() {
             hook_sig
@@ -118,20 +137,19 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 )
             } else {
                 direct_export_sig_marker = None;
-                (
-                    quote! {},
-                    emit_export_props_wrapper(
-                        vis,
-                        fn_ident,
-                        &fn_raw_name,
-                        &display_name,
-                        &parsed_attr,
-                        &params,
-                        &cfg_attrs,
-                        &doc_attrs,
-                        export_sig_marker.as_deref(),
-                    ),
-                )
+                let export_ctx = ExportWrapperCtx {
+                    vis,
+                    fn_ident,
+                    fn_raw_name: &fn_raw_name,
+                    display_name: &display_name,
+                    attr: &parsed_attr,
+                    params: &params,
+                    orig_fn: &orig_fn,
+                    cfg_attrs: &cfg_attrs,
+                    doc_attrs: &doc_attrs,
+                    sig_marker: export_sig_marker.as_deref(),
+                };
+                (quote! {}, emit_export_props_wrapper(&export_ctx))
             }
         } else {
             direct_export_sig_marker = None;
@@ -148,6 +166,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 hook_sig.as_deref(),
                 &cfg_attrs,
                 flatten_plan.as_ref(),
+                stateful_keyed_deps.is_some(),
                 ssr_plan.as_ref(),
             )
         } else {
@@ -161,6 +180,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 &params,
                 &cfg_attrs,
                 flatten_plan.as_ref(),
+                stateful_keyed_deps.as_deref(),
                 ssr_plan.as_ref(),
             )
         };
@@ -440,6 +460,7 @@ struct ComponentParam {
     option_inner: Option<Type>,
     doc_attrs: Vec<Attribute>,
     into: bool,
+    is_mut: bool,
     default: Option<PropDefault>,
 }
 
@@ -731,11 +752,11 @@ fn extract_params(item_fn: &mut ItemFn) -> syn::Result<Vec<ComponentParam>> {
                 ));
             }
             FnArg::Typed(pat_type) => {
-                let ident = match pat_type.pat.as_ref() {
+                let (ident, is_mut) = match pat_type.pat.as_ref() {
                     Pat::Ident(pat_ident)
                         if pat_ident.by_ref.is_none() && pat_ident.subpat.is_none() =>
                     {
-                        pat_ident.ident.clone()
+                        (pat_ident.ident.clone(), pat_ident.mutability.is_some())
                     }
                     other => {
                         return Err(syn::Error::new(
@@ -765,6 +786,7 @@ fn extract_params(item_fn: &mut ItemFn) -> syn::Result<Vec<ComponentParam>> {
                     option_inner,
                     doc_attrs,
                     into,
+                    is_mut,
                     default,
                 });
             }
@@ -894,21 +916,230 @@ fn build_js_export_attr(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "exported props wrapper codegen takes component metadata and parsed params"
-)]
-fn emit_export_props_wrapper(
-    vis: &syn::Visibility,
-    fn_ident: &Ident,
-    fn_raw_name: &str,
-    display_name: &str,
-    attr: &ComponentAttr,
-    params: &[ComponentParam],
-    cfg_attrs: &[&Attribute],
-    doc_attrs: &[&Attribute],
-    sig_marker: Option<&str>,
-) -> TokenStream {
+struct ExportWrapperCtx<'a> {
+    vis: &'a syn::Visibility,
+    fn_ident: &'a Ident,
+    fn_raw_name: &'a str,
+    display_name: &'a str,
+    attr: &'a ComponentAttr,
+    params: &'a [ComponentParam],
+    orig_fn: &'a ItemFn,
+    cfg_attrs: &'a [&'a Attribute],
+    doc_attrs: &'a [&'a Attribute],
+    sig_marker: Option<&'a str>,
+}
+
+struct ExportPropPlan {
+    struct_field: TokenStream,
+    fwd_expr: TokenStream,
+    none_expr: Option<TokenStream>,
+    decode_field_ty: TokenStream,
+    wrap: crate::memo::ExportDecodeWrap,
+}
+
+fn build_export_prop_plan(p: &ComponentParam) -> ExportPropPlan {
+    let id = &p.ident;
+    let p_docs = &p.doc_attrs;
+    let default_expr_tokens = p.default.as_ref().map(|d| match d {
+        PropDefault::DefaultTrait => quote! { ::core::default::Default::default() },
+        PropDefault::Expr(expr) => quote! { (#expr) },
+    });
+
+    if let Some(opt_inner) = &p.option_inner {
+        let (field, base_fwd, field_ty, base_wrap) = match callback_arg_type(opt_inner) {
+            Some(CallbackArg::Unit) => (
+                quote! {
+                    #(#p_docs)*
+                    pub #id: ::core::option::Option<
+                        ::mires_react::__private::mires::JsCallback<(), ()>
+                    >
+                },
+                quote! {
+                    __mires_props.#id.map(::mires_react::__private::js_callback0_to_callback)
+                },
+                quote! {
+                    ::core::option::Option<::mires_react::__private::mires::JsCallback<(), ()>>
+                },
+                crate::memo::ExportDecodeWrap::OptionCallback0 {
+                    default: default_expr_tokens.clone(),
+                },
+            ),
+            Some(CallbackArg::Typed(arg_ty)) => (
+                quote! {
+                    #(#p_docs)*
+                    pub #id: ::core::option::Option<
+                        ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
+                    >
+                },
+                quote! {
+                    __mires_props.#id.map(::mires_react::__private::js_callback_to_callback)
+                },
+                quote! {
+                    ::core::option::Option<
+                        ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
+                    >
+                },
+                crate::memo::ExportDecodeWrap::OptionCallback1 {
+                    default: default_expr_tokens.clone(),
+                },
+            ),
+            None => {
+                let ty = &p.ty;
+                let wrap = match &default_expr_tokens {
+                    Some(def) => crate::memo::ExportDecodeWrap::OptionDefault {
+                        default: def.clone(),
+                    },
+                    None => crate::memo::ExportDecodeWrap::Direct,
+                };
+                (
+                    quote! {
+                        #(#p_docs)*
+                        pub #id: #ty
+                    },
+                    quote! { __mires_props.#id },
+                    quote! { #ty },
+                    wrap,
+                )
+            }
+        };
+        let (fwd, none_val) = match &default_expr_tokens {
+            Some(def) => (
+                quote! {
+                    match #base_fwd {
+                        ::core::option::Option::Some(__mires_v) => ::core::option::Option::Some(__mires_v),
+                        ::core::option::Option::None => #def,
+                    }
+                },
+                def.clone(),
+            ),
+            None => (base_fwd, quote! { ::core::option::Option::None }),
+        };
+        return ExportPropPlan {
+            struct_field: field,
+            fwd_expr: fwd,
+            none_expr: Some(none_val),
+            decode_field_ty: field_ty,
+            wrap: base_wrap,
+        };
+    }
+
+    if let Some(def) = &default_expr_tokens {
+        let (field, base_opt, field_ty, wrap) = match callback_arg_type(&p.ty) {
+            Some(CallbackArg::Unit) => (
+                quote! {
+                    #(#p_docs)*
+                    pub #id: ::core::option::Option<
+                        ::mires_react::__private::mires::JsCallback<(), ()>
+                    >
+                },
+                quote! {
+                    __mires_props.#id.map(::mires_react::__private::js_callback0_to_callback)
+                },
+                quote! {
+                    ::core::option::Option<::mires_react::__private::mires::JsCallback<(), ()>>
+                },
+                crate::memo::ExportDecodeWrap::DefaultCallback0 {
+                    default: def.clone(),
+                },
+            ),
+            Some(CallbackArg::Typed(arg_ty)) => (
+                quote! {
+                    #(#p_docs)*
+                    pub #id: ::core::option::Option<
+                        ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
+                    >
+                },
+                quote! {
+                    __mires_props.#id.map(::mires_react::__private::js_callback_to_callback)
+                },
+                quote! {
+                    ::core::option::Option<
+                        ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
+                    >
+                },
+                crate::memo::ExportDecodeWrap::DefaultCallback1 {
+                    default: def.clone(),
+                },
+            ),
+            None => {
+                let ty = &p.ty;
+                (
+                    quote! {
+                        #(#p_docs)*
+                        pub #id: ::core::option::Option<#ty>
+                    },
+                    quote! { __mires_props.#id },
+                    quote! { ::core::option::Option<#ty> },
+                    crate::memo::ExportDecodeWrap::Default {
+                        default: def.clone(),
+                    },
+                )
+            }
+        };
+        return ExportPropPlan {
+            struct_field: field,
+            fwd_expr: quote! { #base_opt.unwrap_or_else(|| #def) },
+            none_expr: Some(def.clone()),
+            decode_field_ty: field_ty,
+            wrap,
+        };
+    }
+
+    let (field, fwd, field_ty, wrap) = match callback_arg_type(&p.ty) {
+        Some(CallbackArg::Unit) => (
+            quote! {
+                #(#p_docs)*
+                pub #id: ::mires_react::__private::mires::JsCallback<(), ()>
+            },
+            quote! {
+                ::mires_react::__private::js_callback0_to_callback(__mires_props.#id)
+            },
+            quote! { ::mires_react::__private::mires::JsCallback<(), ()> },
+            crate::memo::ExportDecodeWrap::Callback0,
+        ),
+        Some(CallbackArg::Typed(arg_ty)) => (
+            quote! {
+                #(#p_docs)*
+                pub #id: ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
+            },
+            quote! {
+                ::mires_react::__private::js_callback_to_callback(__mires_props.#id)
+            },
+            quote! { ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()> },
+            crate::memo::ExportDecodeWrap::Callback1,
+        ),
+        None => {
+            let ty = &p.ty;
+            (
+                quote! {
+                    #(#p_docs)*
+                    pub #id: #ty
+                },
+                quote! { __mires_props.#id },
+                quote! { #ty },
+                crate::memo::ExportDecodeWrap::Direct,
+            )
+        }
+    };
+    ExportPropPlan {
+        struct_field: field,
+        fwd_expr: fwd,
+        none_expr: None,
+        decode_field_ty: field_ty,
+        wrap,
+    }
+}
+
+fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
+    let vis = ctx.vis;
+    let fn_ident = ctx.fn_ident;
+    let fn_raw_name = ctx.fn_raw_name;
+    let display_name = ctx.display_name;
+    let attr = ctx.attr;
+    let params = ctx.params;
+    let cfg_attrs = ctx.cfg_attrs;
+    let doc_attrs = ctx.doc_attrs;
+
     let props_struct_ident = format_ident!("{display_name}Props");
     let internal_props_ident = format_ident!("__MiresProps_{fn_raw_name}");
     let wrapper_ident = format_ident!("__mires_export_{fn_raw_name}");
@@ -935,161 +1166,53 @@ fn emit_export_props_wrapper(
     let mut forwarded_args = Vec::with_capacity(params.len());
     let mut from_fields = Vec::with_capacity(params.len());
     let mut none_args = Vec::with_capacity(params.len());
+    let mut export_memo_params = Vec::with_capacity(params.len());
     let all_optional = params.iter().all(ComponentParam::is_optional);
 
     for p in params {
         let id = &p.ident;
-        let p_docs = &p.doc_attrs;
-        let default_expr_tokens = p.default.as_ref().map(|d| match d {
-            PropDefault::DefaultTrait => quote! { ::core::default::Default::default() },
-            PropDefault::Expr(expr) => quote! { (#expr) },
-        });
+        let raw_prop_name = strip_raw_ident(id);
+        let raw_ident = format_ident!("__mires_raw_{raw_prop_name}", span = Span::mixed_site());
+        let plan = build_export_prop_plan(p);
 
-        let (field_tokens, fwd_expr, none_expr) = if let Some(opt_inner) = &p.option_inner {
-            let (field, base_fwd) = match callback_arg_type(opt_inner) {
-                Some(CallbackArg::Unit) => (
-                    quote! {
-                        #(#p_docs)*
-                        pub #id: ::core::option::Option<
-                            ::mires_react::__private::mires::JsCallback<(), ()>
-                        >
-                    },
-                    quote! {
-                        __mires_props.#id.map(::mires_react::__private::js_callback0_to_callback)
-                    },
-                ),
-                Some(CallbackArg::Typed(arg_ty)) => (
-                    quote! {
-                        #(#p_docs)*
-                        pub #id: ::core::option::Option<
-                            ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
-                        >
-                    },
-                    quote! {
-                        __mires_props.#id.map(::mires_react::__private::js_callback_to_callback)
-                    },
-                ),
-                None => {
-                    let ty = &p.ty;
-                    (
-                        quote! {
-                            #(#p_docs)*
-                            pub #id: #ty
-                        },
-                        quote! { __mires_props.#id },
-                    )
-                }
-            };
-            let (fwd, none_val) = match &default_expr_tokens {
-                Some(def) => (
-                    quote! {
-                        match #base_fwd {
-                            ::core::option::Option::Some(__mires_v) => ::core::option::Option::Some(__mires_v),
-                            ::core::option::Option::None => #def,
-                        }
-                    },
-                    def.clone(),
-                ),
-                None => (base_fwd, quote! { ::core::option::Option::None }),
-            };
-            (field, fwd, Some(none_val))
-        } else if let Some(def) = &default_expr_tokens {
-            let (field, base_opt) = match callback_arg_type(&p.ty) {
-                Some(CallbackArg::Unit) => (
-                    quote! {
-                        #(#p_docs)*
-                        pub #id: ::core::option::Option<
-                            ::mires_react::__private::mires::JsCallback<(), ()>
-                        >
-                    },
-                    quote! {
-                        __mires_props.#id.map(::mires_react::__private::js_callback0_to_callback)
-                    },
-                ),
-                Some(CallbackArg::Typed(arg_ty)) => (
-                    quote! {
-                        #(#p_docs)*
-                        pub #id: ::core::option::Option<
-                            ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
-                        >
-                    },
-                    quote! {
-                        __mires_props.#id.map(::mires_react::__private::js_callback_to_callback)
-                    },
-                ),
-                None => {
-                    let ty = &p.ty;
-                    (
-                        quote! {
-                            #(#p_docs)*
-                            pub #id: ::core::option::Option<#ty>
-                        },
-                        quote! { __mires_props.#id },
-                    )
-                }
-            };
-            let fwd = quote! { #base_opt.unwrap_or_else(|| #def) };
-            (field, fwd, Some(def.clone()))
-        } else {
-            let (field, fwd) = match callback_arg_type(&p.ty) {
-                Some(CallbackArg::Unit) => (
-                    quote! {
-                        #(#p_docs)*
-                        pub #id: ::mires_react::__private::mires::JsCallback<(), ()>
-                    },
-                    quote! {
-                        ::mires_react::__private::js_callback0_to_callback(__mires_props.#id)
-                    },
-                ),
-                Some(CallbackArg::Typed(arg_ty)) => (
-                    quote! {
-                        #(#p_docs)*
-                        pub #id: ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
-                    },
-                    quote! {
-                        ::mires_react::__private::js_callback_to_callback(__mires_props.#id)
-                    },
-                ),
-                None => {
-                    let ty = &p.ty;
-                    (
-                        quote! {
-                            #(#p_docs)*
-                            pub #id: #ty
-                        },
-                        quote! { __mires_props.#id },
-                    )
-                }
-            };
-            (field, fwd, None)
-        };
-
-        struct_fields.push(field_tokens);
+        let fwd_expr = plan.fwd_expr;
+        struct_fields.push(plan.struct_field);
         from_fields.push(quote! { #id: #fwd_expr });
         forwarded_args.push(fwd_expr);
-        if let Some(n) = none_expr {
+        if let Some(n) = plan.none_expr {
             none_args.push(n);
         }
+        export_memo_params.push(crate::memo::ExportMemoParam {
+            ident: id.clone(),
+            ty: &p.ty,
+            is_mut: p.is_mut,
+            raw_ident,
+            is_cheap_o1: is_cheap_o1_export_prop(&p.ty),
+            decode_field_ty: plan.decode_field_ty,
+            wrap: plan.wrap,
+        });
     }
 
-    let sig_stmt = sig_marker.map(|marker| {
+    let sig_stmt = ctx.sig_marker.map(|marker| {
         quote! {
             #[cfg(debug_assertions)]
             ::mires_react::__private::mark_hook_sig(#marker);
         }
     });
 
-    let wrapper_fn = if all_optional {
+    let wrapper_fn_host = if all_optional {
         quote! {
             #(#cfg_attrs)*
-            #(#doc_attrs)*
-            #js_export_fn_attr
-            #[doc(hidden)]
             #[allow(
+                unexpected_cfgs,
                 non_snake_case,
                 dead_code,
                 reason = "JS-exported React component props-object wrapper"
             )]
+            #[cfg(not(mires))]
+            #(#doc_attrs)*
+            #js_export_fn_attr
+            #[doc(hidden)]
             #vis fn #wrapper_ident(
                 props: ::core::option::Option<#props_struct_ident>,
             ) -> ::mires_react::__private::Element {
@@ -1103,14 +1226,16 @@ fn emit_export_props_wrapper(
     } else {
         quote! {
             #(#cfg_attrs)*
-            #(#doc_attrs)*
-            #js_export_fn_attr
-            #[doc(hidden)]
             #[allow(
+                unexpected_cfgs,
                 non_snake_case,
                 dead_code,
                 reason = "JS-exported React component props-object wrapper"
             )]
+            #[cfg(not(mires))]
+            #(#doc_attrs)*
+            #js_export_fn_attr
+            #[doc(hidden)]
             #vis fn #wrapper_ident(
                 props: #props_struct_ident,
             ) -> ::mires_react::__private::Element {
@@ -1120,6 +1245,17 @@ fn emit_export_props_wrapper(
             }
         }
     };
+
+    let wrapper_fn_mires = emit_export_mires_wrapper(
+        ctx,
+        &props_struct_ident,
+        &wrapper_ident,
+        &js_export_fn_attr,
+        rename_props,
+        all_optional,
+        &export_memo_params,
+        sig_stmt.as_ref(),
+    );
 
     quote! {
         #(#cfg_attrs)*
@@ -1144,13 +1280,232 @@ fn emit_export_props_wrapper(
             }
         }
 
-        #wrapper_fn
+        #wrapper_fn_host
+        #wrapper_fn_mires
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mires-target export wrapper emits raw-prop extraction and cached inlined body"
+)]
+fn emit_export_mires_wrapper(
+    ctx: &ExportWrapperCtx<'_>,
+    props_struct_ident: &Ident,
+    wrapper_ident: &Ident,
+    js_export_fn_attr: &TokenStream,
+    rename_props: RenameProps,
+    all_optional: bool,
+    export_memo_params: &[crate::memo::ExportMemoParam<'_>],
+    sig_stmt: Option<&TokenStream>,
+) -> TokenStream {
+    let vis = ctx.vis;
+    let fn_ident = ctx.fn_ident;
+    let cfg_attrs = ctx.cfg_attrs;
+    let doc_attrs = ctx.doc_attrs;
+
+    let (param_sig, raw_obj_init, raw_extracts) = if all_optional {
+        let extracts: Vec<TokenStream> = export_memo_params
+            .iter()
+            .map(|p| {
+                let raw_ident = &p.raw_ident;
+                let js_key = rename_export_prop_key(&p.ident, rename_props);
+                quote! {
+                    let #raw_ident = if __mires_has_props {
+                        ::mires_react::__private::mires::js_prop_get(__mires_raw_props, #js_key)
+                    } else {
+                        ::mires_react::__private::mires::JsValue::undefined()
+                    };
+                }
+            })
+            .collect();
+        (
+            quote! {
+                props: ::core::option::Option<
+                    ::mires_react::__private::RawExportProps<#props_struct_ident>
+                >
+            },
+            quote! {
+                let (__mires_has_props, __mires_raw_props) = match props {
+                    ::core::option::Option::Some(__mires_p) => {
+                        let __mires_v = __mires_p.as_value();
+                        ::mires_react::__private::assert_props_object(__mires_v);
+                        (true, __mires_v)
+                    }
+                    ::core::option::Option::None => {
+                        (false, ::mires_react::__private::mires::JsValue::undefined())
+                    }
+                };
+            },
+            extracts,
+        )
+    } else {
+        let extracts: Vec<TokenStream> = export_memo_params
+            .iter()
+            .map(|p| {
+                let raw_ident = &p.raw_ident;
+                let js_key = rename_export_prop_key(&p.ident, rename_props);
+                quote! {
+                    let #raw_ident =
+                        ::mires_react::__private::mires::js_prop_get(__mires_raw_props, #js_key);
+                }
+            })
+            .collect();
+        (
+            quote! { props: ::mires_react::__private::RawExportProps<#props_struct_ident> },
+            quote! {
+                let __mires_raw_props = props.as_value();
+                ::mires_react::__private::assert_props_object(__mires_raw_props);
+            },
+            extracts,
+        )
+    };
+
+    let body_tokens = if !ctx.attr.no_memo {
+        let mut inlined_block = ctx.orig_fn.block.clone();
+        if crate::memo::apply_auto_memo_export(&mut inlined_block, export_memo_params, "__mires_c")
+        {
+            let stmts = &inlined_block.stmts;
+            quote! { #(#stmts)* }
+        } else {
+            emit_uncached_export_forward(fn_ident, export_memo_params)
+        }
+    } else {
+        emit_uncached_export_forward(fn_ident, export_memo_params)
+    };
+
+    quote! {
+        #(#cfg_attrs)*
+        #[allow(
+            unexpected_cfgs,
+            non_snake_case,
+            dead_code,
+            unused_variables,
+            reason = "JS-exported React component raw-prop wrapper with cached decoding"
+        )]
+        #[cfg(mires)]
+        #(#doc_attrs)*
+        #js_export_fn_attr
+        #[doc(hidden)]
+        #vis fn #wrapper_ident(
+            #param_sig,
+        ) -> ::mires_react::__private::Element {
+            #sig_stmt
+            #raw_obj_init
+            #(#raw_extracts)*
+            #body_tokens
+        }
+    }
+}
+
+fn emit_uncached_export_forward(
+    fn_ident: &Ident,
+    params: &[crate::memo::ExportMemoParam<'_>],
+) -> TokenStream {
+    let decoded_args = params.iter().map(|p| {
+        let field_ty = &p.decode_field_ty;
+        let raw_ident = &p.raw_ident;
+        p.wrap
+            .wrap(quote! { ::mires_react::__private::export_decode_prop::<#field_ty>(#raw_ident) })
+    });
+    quote! { #fn_ident(#(#decoded_args),*) }
+}
+
+fn rename_export_prop_key(ident: &Ident, mode: RenameProps) -> String {
+    let clean = strip_raw_ident(ident);
+    if mode == RenameProps::None {
+        return clean;
+    }
+    if clean.contains('_') {
+        let leading = clean.bytes().take_while(|&b| b == b'_').count();
+        let rest = &clean[leading..];
+        if rest.is_empty() {
+            return clean;
+        }
+        let trailing = rest.bytes().rev().take_while(|&b| b == b'_').count();
+        let core = &rest[..rest.len() - trailing];
+        let mut out = String::with_capacity(clean.len());
+        out.push_str(&clean[..leading]);
+        let mut first_segment = true;
+        for part in core.split('_') {
+            if part.is_empty() {
+                continue;
+            }
+            if first_segment {
+                out.push_str(part);
+                first_segment = false;
+            } else {
+                let mut chars = part.chars();
+                if let Some(first) = chars.next() {
+                    out.push(first.to_ascii_uppercase());
+                    out.push_str(chars.as_str());
+                }
+            }
+        }
+        out.push_str(&rest[rest.len() - trailing..]);
+        return out;
+    }
+    let bytes = clean.as_bytes();
+    let mut words = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        let split = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_digit() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase() && curr.is_ascii_uppercase() && next_lower);
+        if split {
+            words.push(&clean[start..i]);
+            start = i;
+        }
+    }
+    if start < bytes.len() {
+        words.push(&clean[start..]);
+    }
+    if words.is_empty() {
+        return clean;
+    }
+    let mut out = String::with_capacity(clean.len());
+    for (idx, word) in words.iter().enumerate() {
+        if idx == 0 {
+            out.push_str(&word.to_ascii_lowercase());
+        } else {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                out.push_str(&chars.as_str().to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+fn is_cheap_o1_export_prop(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let Some(last) = tp.path.segments.last() else {
+        return false;
+    };
+    match last.ident.to_string().as_str() {
+        "bool" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
+        | "usize" | "f32" | "f64" | "char" | "JsValue" | "JsString" | "JsObject" | "JsArray"
+        | "Element" | "ReactNode" | "NodeRef" | "HostHandle" | "Callback" | "Component"
+        | "Style" => true,
+        "Option" => option_inner_type(ty).is_some_and(is_cheap_o1_export_prop),
+        _ => false,
     }
 }
 
 struct SubCachePlan {
-    count: usize,
+    sub_cache_count: usize,
+    inner_slots: u32,
     cached_fn_ident: Ident,
+    tail_fresh_unkeyed_html: bool,
 }
 
 struct FlattenPlan {
@@ -1169,6 +1524,7 @@ fn emit_cached_companion(
     cached_fn_ident: &Ident,
     cached_block: syn::Block,
     sub_cache_count: usize,
+    has_inner_cache: bool,
     cfg_attrs: &[&Attribute],
 ) -> TokenStream {
     let mut cached_fn = orig_fn.clone();
@@ -1184,6 +1540,12 @@ fn emit_cached_companion(
         };
         cached_fn.sig.inputs.push(arg);
     }
+    if has_inner_cache {
+        let arg: FnArg = syn::parse_quote! {
+            __mires_inner_c: ::mires_react::__private::MemoCache
+        };
+        cached_fn.sig.inputs.push(arg);
+    }
     *cached_fn.block = cached_block;
 
     quote! {
@@ -1194,7 +1556,7 @@ fn emit_cached_companion(
             non_snake_case,
             unused_variables,
             dead_code,
-            reason = "generated flattened component companion with parent-owned child KeyedCaches"
+            reason = "generated flattened component companion with parent-owned KeyedCaches and inner MemoCache"
         )]
         #cached_fn
     }
@@ -1212,132 +1574,136 @@ fn emit_keyed_cached_body(
         };
     };
 
-    let key_helper = if flatten.fresh_html_tail {
-        quote! { ::mires_react::__private::set_fresh_element_key }
-    } else {
-        quote! { ::mires_react::__private::clone_element_with_key }
-    };
-
     let call_args: Vec<TokenStream> = param_idents.iter().map(|id| quote! { props.#id }).collect();
-
-    let sub_count = flatten.sub_caches.as_ref().map_or(0, |s| s.count);
+    let props_ident = Ident::new("props", Span::call_site());
     let dep_count = flatten.leaf_deps.len();
     let header_slots: usize = if flatten.sub_caches.is_some() { 2 } else { 1 };
 
-    // Overflow (> 16 entry slots in `arr16`): render flattened without KeyedCache entry.
-    if header_slots + dep_count > 16 || sub_count > 16 {
-        return quote! {
-            #[cfg(debug_assertions)]
-            {
-                let _ = cache;
-                Self::__mires_render_keyed(props, key)
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                let _ = cache;
-                #key_helper(#fn_ident(#(#call_args),*), key)
-            }
-        };
-    }
-
-    let dep_vars: Vec<Ident> = (0..dep_count)
-        .map(|i| format_ident!("__mires_d{i}", span = Span::mixed_site()))
+    let check_vars: Vec<Ident> = (0..dep_count)
+        .map(|i| format_ident!("__mires_c{i}", span = Span::mixed_site()))
         .collect();
-    let val_vars: Vec<Ident> = (0..dep_count)
-        .map(|i| format_ident!("__mires_v{i}", span = Span::mixed_site()))
+    let enc_vars: Vec<Ident> = (0..dep_count)
+        .map(|i| format_ident!("__mires_e{i}", span = Span::mixed_site()))
         .collect();
 
-    let probe_stmts: Vec<TokenStream> = flatten
+    let check_stmts: Vec<TokenStream> = flatten
         .leaf_deps
         .iter()
-        .zip(&dep_vars)
-        .map(|(place, dv)| match place {
-            crate::memo::DepPlace::Ident(id) => quote! {
-                let #dv = ::mires_react::__private::MemoDepProbe(&props.#id).__mires_dep_key();
-            },
-            crate::memo::DepPlace::Field(base, field) => quote! {
-                let #dv = ::mires_react::__private::MemoDepProbe(&props.#base.#field).__mires_dep_key();
-            },
-        })
-        .collect();
-
-    let hit_checks: Vec<TokenStream> = dep_vars
-        .iter()
+        .zip(&check_vars)
         .enumerate()
-        .map(|(i, dv)| {
+        .map(|(i, (place, cv))| {
             let slot = (header_slots + i) as u32;
-            quote! { ::mires_react::__private::KeyedCache::entry_dep_eq(__mires_prev, #slot, #dv) }
+            let place_expr = place.to_props_expr_tokens(&props_ident);
+            quote! {
+                let #cv = ::mires_react::__private::memo_eq_probe(&#place_expr)
+                    .check_entry(__mires_prev, #slot);
+            }
         })
         .collect();
 
-    let hit_cond = if hit_checks.is_empty() {
+    let hit_cond = if check_vars.is_empty() {
         quote! { !__mires_prev.is_undefined() }
     } else {
-        quote! { !__mires_prev.is_undefined() && #(#hit_checks)&&* }
+        quote! { !__mires_prev.is_undefined() && #(!#check_vars.is_dirty())&&* }
     };
 
-    let arr_fn = format_ident!("arr{}", header_slots + dep_count);
+    let encode_stmts: Vec<TokenStream> = flatten
+        .leaf_deps
+        .iter()
+        .enumerate()
+        .map(|(i, place)| {
+            let slot = (header_slots + i) as u32;
+            let place_expr = place.to_props_expr_tokens(&props_ident);
+            let cv = &check_vars[i];
+            let ev = &enc_vars[i];
+            quote! {
+                let #ev = ::mires_react::__private::memo_eq_probe(&#place_expr)
+                    .encode_entry(__mires_prev, #slot, #cv);
+            }
+        })
+        .collect();
+
     let render_and_store = if let Some(sub_plan) = &flatten.sub_caches {
-        let sub_idents: Vec<Ident> = (0..sub_plan.count)
+        let key_helper = if sub_plan.tail_fresh_unkeyed_html {
+            quote! { ::mires_react::__private::set_fresh_element_key }
+        } else {
+            quote! { ::mires_react::__private::clone_element_with_key }
+        };
+        let sub_idents: Vec<Ident> = (0..sub_plan.sub_cache_count)
             .map(|i| format_ident!("__mires_sub{i}", span = Span::mixed_site()))
             .collect();
-        let sub_inits = sub_idents.iter().enumerate().map(|(i, sid)| {
-            let idx = i as u32;
-            quote! {
-                let #sid = ::mires_react::__private::KeyedCache::entry_child_cache(__mires_prev, #idx);
-            }
-        });
-        let cached_fn = &sub_plan.cached_fn_ident;
-        let sub_arr_fn = format_ident!("arr{}", sub_plan.count);
-        let sub_vals = sub_idents.iter().map(|sid| quote! { #sid.as_value() });
-        let store_stmt = if dep_count == 0 {
-            quote! {
-                cache.put_next(
-                    key,
-                    ::mires_react::__private::#arr_fn(
-                        __mires_el.as_value(),
-                        ::mires_react::__private::#sub_arr_fn(#(#sub_vals),*),
-                    ),
-                );
-            }
-        } else {
-            quote! {
-                if let (#(::core::option::Option::Some(#val_vars),)*) = (#(#dep_vars,)*) {
-                    cache.put_next(
-                        key,
-                        ::mires_react::__private::#arr_fn(
-                            __mires_el.as_value(),
-                            ::mires_react::__private::#sub_arr_fn(#(#sub_vals),*),
-                            #(#val_vars),*
-                        ),
-                    );
+        let sub_inits: Vec<TokenStream> = sub_idents
+            .iter()
+            .enumerate()
+            .map(|(i, sid)| {
+                let idx = i as u32;
+                quote! {
+                    let #sid = ::mires_react::__private::KeyedCache::entry_child_cache(__mires_prev, #idx);
                 }
-            }
+            })
+            .collect();
+        let (inner_init, inner_arg, inner_val) = if sub_plan.inner_slots > 0 {
+            let inner_idx = sub_plan.sub_cache_count as u32;
+            let inner_size = sub_plan.inner_slots;
+            (
+                quote! {
+                    let __mires_inner_c = ::mires_react::__private::KeyedCache::entry_inner_cache(
+                        __mires_prev,
+                        #inner_idx,
+                        #inner_size,
+                    );
+                },
+                quote! { __mires_inner_c },
+                Some(quote! { __mires_inner_c.as_value() }),
+            )
+        } else {
+            (quote! {}, quote! {}, None)
         };
+        let mut extra_call_args: Vec<TokenStream> =
+            sub_idents.iter().map(|sid| quote! { #sid }).collect();
+        if sub_plan.inner_slots > 0 {
+            extra_call_args.push(inner_arg);
+        }
+        let mut sub_vals: Vec<TokenStream> = sub_idents
+            .iter()
+            .map(|sid| quote! { #sid.as_value() })
+            .collect();
+        if let Some(iv) = inner_val {
+            sub_vals.push(iv);
+        }
+        let subs_arr = crate::memo::emit_js_array_expr(&sub_vals);
+        let mut entry_elems = Vec::with_capacity(2 + enc_vars.len());
+        entry_elems.push(quote! { __mires_el.as_value() });
+        entry_elems.push(subs_arr);
+        for ev in &enc_vars {
+            entry_elems.push(quote! { #ev });
+        }
+        let entry_arr = crate::memo::emit_js_array_expr(&entry_elems);
+        let cached_fn = &sub_plan.cached_fn_ident;
         quote! {
+            #(#encode_stmts)*
             #(#sub_inits)*
-            let __mires_el = #key_helper(#cached_fn(#(#call_args,)* #(#sub_idents),*), key);
-            #store_stmt
+            #inner_init
+            let __mires_el = #key_helper(#cached_fn(#(#call_args,)* #(#extra_call_args),*), key);
+            cache.put_next(key, #entry_arr);
             __mires_el
         }
     } else {
-        let store_stmt = if dep_count == 0 {
-            quote! {
-                cache.put_next(key, ::mires_react::__private::arr1(__mires_el.as_value()));
-            }
+        let key_helper = if flatten.fresh_html_tail {
+            quote! { ::mires_react::__private::set_fresh_element_key }
         } else {
-            quote! {
-                if let (#(::core::option::Option::Some(#val_vars),)*) = (#(#dep_vars,)*) {
-                    cache.put_next(
-                        key,
-                        ::mires_react::__private::#arr_fn(__mires_el.as_value(), #(#val_vars),*),
-                    );
-                }
-            }
+            quote! { ::mires_react::__private::clone_element_with_key }
         };
+        let mut entry_elems = Vec::with_capacity(1 + enc_vars.len());
+        entry_elems.push(quote! { __mires_el.as_value() });
+        for ev in &enc_vars {
+            entry_elems.push(quote! { #ev });
+        }
+        let entry_arr = crate::memo::emit_js_array_expr(&entry_elems);
         quote! {
+            #(#encode_stmts)*
             let __mires_el = #key_helper(#fn_ident(#(#call_args),*), key);
-            #store_stmt
+            cache.put_next(key, #entry_arr);
             __mires_el
         }
     };
@@ -1350,15 +1716,10 @@ fn emit_keyed_cached_body(
         }
         #[cfg(not(debug_assertions))]
         {
-            #[allow(
-                unused_imports,
-                reason = "autoref fallback trait for keyed component caching"
-            )]
-            use ::mires_react::__private::MemoDepFallback as _;
-            #(#probe_stmts)*
             let __mires_prev = cache.get_prev(key);
+            #(#check_stmts)*
             if #hit_cond {
-                cache.put_next(key, __mires_prev);
+                cache.touch_hit(key);
                 return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
             }
             #render_and_store
@@ -1366,64 +1727,93 @@ fn emit_keyed_cached_body(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "zero-param component support codegen takes metadata and optimization plans"
-)]
-fn emit_zero_param_support(
-    vis: &syn::Visibility,
-    fn_ident: &Ident,
-    fn_raw_name: &str,
-    display_name: &str,
-    refresh_suffix: &str,
-    hook_sig: Option<&str>,
-    cfg_attrs: &[&Attribute],
-    flatten: Option<&FlattenPlan>,
-    ssr: Option<&SsrPlan>,
+fn emit_stateful_keyed_cached_body(
+    props_ident: &Ident,
+    leaf_deps: &[crate::memo::DepPlace],
 ) -> TokenStream {
-    let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
+    let owned_ident = Ident::new("__mires_owned", Span::mixed_site());
+    let dep_count = leaf_deps.len();
+    let check_vars: Vec<Ident> = (0..dep_count)
+        .map(|i| format_ident!("__mires_c{i}", span = Span::mixed_site()))
+        .collect();
+    let enc_vars: Vec<Ident> = (0..dep_count)
+        .map(|i| format_ident!("__mires_e{i}", span = Span::mixed_site()))
+        .collect();
 
-    let raw_register = if let Some(ssr_plan) = ssr.filter(|s| s.register_root_ssr) {
-        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        quote! {{
-            let __mires_ssr_func = ::mires_react::__private::mires::JsFn::<
-                (::mires_react::__private::mires::JsValue,),
-                ::mires_react::__private::mires::JsValue,
-            >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident().as_value());
-            ::mires_react::__private::register_component_with_ssr::<()>(
-                __mires_func,
-                __mires_ssr_func,
-                #display_name,
-                ::core::concat!(::core::module_path!(), #refresh_suffix),
-            )
-        }}
+    let check_stmts: Vec<TokenStream> = leaf_deps
+        .iter()
+        .zip(&check_vars)
+        .enumerate()
+        .map(|(i, (place, cv))| {
+            let slot = (1 + i) as u32;
+            let place_expr = place.to_props_expr_tokens(&owned_ident);
+            quote! {
+                let #cv = ::mires_react::__private::memo_eq_probe(&#place_expr)
+                    .check_entry(__mires_prev, #slot);
+            }
+        })
+        .collect();
+
+    let hit_cond = if check_vars.is_empty() {
+        quote! { !__mires_prev.is_undefined() }
     } else {
-        quote! {
-            ::mires_react::__private::register_component::<()>(
-                __mires_func,
-                #display_name,
-                ::core::concat!(::core::module_path!(), #refresh_suffix),
-            )
+        quote! { !__mires_prev.is_undefined() && #(!#check_vars.is_dirty())&&* }
+    };
+
+    let encode_stmts: Vec<TokenStream> = leaf_deps
+        .iter()
+        .enumerate()
+        .map(|(i, place)| {
+            let slot = (1 + i) as u32;
+            let place_expr = place.to_props_expr_tokens(&owned_ident);
+            let cv = &check_vars[i];
+            let ev = &enc_vars[i];
+            quote! {
+                let #ev = ::mires_react::__private::memo_eq_probe(&#place_expr)
+                    .encode_entry(__mires_prev, #slot, #cv);
+            }
+        })
+        .collect();
+
+    let mut entry_elems = Vec::with_capacity(1 + enc_vars.len());
+    entry_elems.push(quote! { __mires_el.as_value() });
+    for ev in &enc_vars {
+        entry_elems.push(quote! { #ev });
+    }
+    let entry_arr = crate::memo::emit_js_array_expr(&entry_elems);
+
+    quote! {
+        #[allow(unexpected_cfgs, reason = "mires target cfg")]
+        {
+            #[cfg(not(mires))]
+            {
+                let _ = cache;
+                Self::__mires_render_keyed(props, key)
+            }
+            #[cfg(mires)]
+            {
+                let #owned_ident: &#props_ident = ::core::borrow::Borrow::borrow(&props);
+                let __mires_prev = cache.get_prev(key);
+                #(#check_stmts)*
+                if #hit_cond {
+                    cache.touch_hit(key);
+                    return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
+                }
+                #(#encode_stmts)*
+                let __mires_el = Self::__mires_render_keyed(props, key);
+                cache.put_next(key, #entry_arr);
+                __mires_el
+            }
         }
-    };
-    let register_call = if let Some(sig) = hook_sig {
-        quote! {
-            ::mires_react::__private::register_component_sig(#raw_register, #sig)
-        }
-    } else {
-        raw_register
-    };
+    }
+}
 
-    let ssr_render_body = if let Some(ssr_plan) = ssr {
-        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        quote! { #ssr_fn_ident() }
-    } else {
-        quote! { ::mires_react::__private::ssr_bailout() }
-    };
-
-    let (render_unkeyed_body, render_keyed_body, render_keyed_cached_body) = if let Some(flatten) =
-        flatten
-    {
+fn emit_zero_param_render_bodies(
+    fn_ident: &Ident,
+    flatten: Option<&FlattenPlan>,
+    enable_stateful_keyed_cache: bool,
+) -> (TokenStream, TokenStream, TokenStream) {
+    if let Some(flatten) = flatten {
         let key_helper = if flatten.fresh_html_tail {
             quote! { ::mires_react::__private::set_fresh_element_key }
         } else {
@@ -1467,7 +1857,7 @@ fn emit_zero_param_support(
                 {
                     let __mires_prev = cache.get_prev(key);
                     if !__mires_prev.is_undefined() {
-                        cache.put_next(key, __mires_prev);
+                        cache.touch_hit(key);
                         return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
                     }
                     let __mires_el = #key_helper(#fn_ident(), key);
@@ -1477,6 +1867,34 @@ fn emit_zero_param_support(
             },
         )
     } else {
+        let cached_body = if enable_stateful_keyed_cache {
+            quote! {
+                #[allow(unexpected_cfgs, reason = "mires target cfg")]
+                {
+                    #[cfg(not(mires))]
+                    {
+                        let _ = cache;
+                        Self::__mires_render_keyed(_props, key)
+                    }
+                    #[cfg(mires)]
+                    {
+                        let __mires_prev = cache.get_prev(key);
+                        if !__mires_prev.is_undefined() {
+                            cache.touch_hit(key);
+                            return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
+                        }
+                        let __mires_el = Self::__mires_render_keyed(_props, key);
+                        cache.put_next(key, ::mires_react::__private::arr1(__mires_el.as_value()));
+                        __mires_el
+                    }
+                }
+            }
+        } else {
+            quote! {
+                let _ = cache;
+                Self::__mires_render_keyed(_props, key)
+            }
+        };
         (
             quote! {
                 ::mires_react::__private::jsx_component_unkeyed(
@@ -1491,12 +1909,69 @@ fn emit_zero_param_support(
                     key,
                 )
             },
-            quote! {
-                let _ = cache;
-                Self::__mires_render_keyed(_props, key)
-            },
+            cached_body,
         )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-param component support codegen takes metadata and optimization plans"
+)]
+fn emit_zero_param_support(
+    vis: &syn::Visibility,
+    fn_ident: &Ident,
+    fn_raw_name: &str,
+    display_name: &str,
+    refresh_suffix: &str,
+    hook_sig: Option<&str>,
+    cfg_attrs: &[&Attribute],
+    flatten: Option<&FlattenPlan>,
+    enable_stateful_keyed_cache: bool,
+    ssr: Option<&SsrPlan>,
+) -> TokenStream {
+    let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
+
+    let raw_register = if let Some(ssr_plan) = ssr.filter(|s| s.register_root_ssr) {
+        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+        quote! {{
+            let __mires_ssr_func = ::mires_react::__private::mires::JsFn::<
+                (::mires_react::__private::mires::JsValue,),
+                ::mires_react::__private::mires::JsValue,
+            >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident().as_value());
+            ::mires_react::__private::register_component_with_ssr::<()>(
+                __mires_func,
+                __mires_ssr_func,
+                #display_name,
+                ::core::concat!(::core::module_path!(), #refresh_suffix),
+            )
+        }}
+    } else {
+        quote! {
+            ::mires_react::__private::register_component::<()>(
+                __mires_func,
+                #display_name,
+                ::core::concat!(::core::module_path!(), #refresh_suffix),
+            )
+        }
     };
+    let register_call = if let Some(sig) = hook_sig {
+        quote! {
+            ::mires_react::__private::register_component_sig(#raw_register, #sig)
+        }
+    } else {
+        raw_register
+    };
+
+    let ssr_render_body = if let Some(ssr_plan) = ssr {
+        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+        quote! { #ssr_fn_ident() }
+    } else {
+        quote! { ::mires_react::__private::ssr_bailout() }
+    };
+
+    let (render_unkeyed_body, render_keyed_body, render_keyed_cached_body) =
+        emit_zero_param_render_bodies(fn_ident, flatten, enable_stateful_keyed_cache);
 
     let many_methods = emit_component_many_render_methods(None);
 
@@ -1652,6 +2127,7 @@ fn emit_props_support(
     params: &[ComponentParam],
     cfg_attrs: &[&Attribute],
     flatten: Option<&FlattenPlan>,
+    stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
 ) -> TokenStream {
     let props_ident = format_ident!("__MiresProps_{fn_raw_name}");
@@ -1833,6 +2309,7 @@ fn emit_props_support(
         hook_sig,
         cfg_attrs,
         flatten,
+        stateful_keyed_deps,
         ssr,
     );
 
@@ -1947,6 +2424,7 @@ fn emit_props_marker_impl(
     hook_sig: Option<&str>,
     cfg_attrs: &[&Attribute],
     flatten: Option<&FlattenPlan>,
+    stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
 ) -> TokenStream {
     let register_call = emit_props_register_call(
@@ -1968,88 +2446,14 @@ fn emit_props_marker_impl(
         }
     };
 
-    let (render_unkeyed_body, render_keyed_body) = if let Some(flatten) = flatten {
-        let key_helper = if flatten.fresh_html_tail {
-            quote! { ::mires_react::__private::set_fresh_element_key }
-        } else {
-            quote! { ::mires_react::__private::clone_element_with_key }
-        };
-        (
-            quote! {
-                #[cfg(debug_assertions)]
-                {
-                    ::mires_react::__private::jsx_component_unkeyed(
-                        Self::__mires_component::<__MiresP>(),
-                        ::mires_react::__private::pack_rust_props(props),
-                    )
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    let props: #props_ident = ::core::convert::Into::into(props);
-                    #fn_ident(#(props.#param_idents),*)
-                }
-            },
-            quote! {
-                #[cfg(debug_assertions)]
-                {
-                    ::mires_react::__private::jsx_component_keyed(
-                        Self::__mires_component::<__MiresP>(),
-                        ::mires_react::__private::pack_rust_props(props),
-                        key,
-                    )
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    let props: #props_ident = ::core::convert::Into::into(props);
-                    #key_helper(#fn_ident(#(props.#param_idents),*), key)
-                }
-            },
-        )
-    } else {
-        (
-            quote! {
-                ::mires_react::__private::jsx_component_unkeyed(
-                    Self::__mires_component::<__MiresP>(),
-                    ::mires_react::__private::pack_rust_props(props),
-                )
-            },
-            quote! {
-                ::mires_react::__private::jsx_component_keyed(
-                    Self::__mires_component::<__MiresP>(),
-                    ::mires_react::__private::pack_rust_props(props),
-                    key,
-                )
-            },
-        )
-    };
-
-    let render_keyed_cached_body = emit_keyed_cached_body(fn_ident, param_idents, flatten);
-    let keyed_cached_signature = if flatten.is_some() {
-        quote! {
-            pub fn __mires_render_keyed_cached(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                props: #props_ident,
-            ) -> ::mires_react::__private::Element
-            {
-                #render_keyed_cached_body
-            }
-        }
-    } else {
-        quote! {
-            pub fn __mires_render_keyed_cached<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                props: __MiresP,
-            ) -> ::mires_react::__private::Element
-            {
-                let _ = cache;
-                Self::__mires_render_keyed(props, key)
-            }
-        }
-    };
+    let (render_unkeyed_body, render_keyed_body, keyed_cached_signature) =
+        emit_props_render_and_keyed_bodies(
+            fn_ident,
+            props_ident,
+            param_idents,
+            flatten,
+            stateful_keyed_deps,
+        );
 
     let many_methods = emit_component_many_render_methods(Some(props_ident));
 
@@ -2186,6 +2590,120 @@ fn emit_props_marker_impl(
             }
         }
     }
+}
+
+fn emit_props_render_and_keyed_bodies(
+    fn_ident: &Ident,
+    props_ident: &Ident,
+    param_idents: &[&Ident],
+    flatten: Option<&FlattenPlan>,
+    stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
+) -> (TokenStream, TokenStream, TokenStream) {
+    let (render_unkeyed_body, render_keyed_body) = if let Some(flatten) = flatten {
+        let key_helper = if flatten.fresh_html_tail {
+            quote! { ::mires_react::__private::set_fresh_element_key }
+        } else {
+            quote! { ::mires_react::__private::clone_element_with_key }
+        };
+        (
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    ::mires_react::__private::jsx_component_unkeyed(
+                        Self::__mires_component::<__MiresP>(),
+                        ::mires_react::__private::pack_rust_props(props),
+                    )
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    let props: #props_ident = ::core::convert::Into::into(props);
+                    #fn_ident(#(props.#param_idents),*)
+                }
+            },
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    ::mires_react::__private::jsx_component_keyed(
+                        Self::__mires_component::<__MiresP>(),
+                        ::mires_react::__private::pack_rust_props(props),
+                        key,
+                    )
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    let props: #props_ident = ::core::convert::Into::into(props);
+                    #key_helper(#fn_ident(#(props.#param_idents),*), key)
+                }
+            },
+        )
+    } else {
+        (
+            quote! {
+                ::mires_react::__private::jsx_component_unkeyed(
+                    Self::__mires_component::<__MiresP>(),
+                    ::mires_react::__private::pack_rust_props(props),
+                )
+            },
+            quote! {
+                ::mires_react::__private::jsx_component_keyed(
+                    Self::__mires_component::<__MiresP>(),
+                    ::mires_react::__private::pack_rust_props(props),
+                    key,
+                )
+            },
+        )
+    };
+
+    let render_keyed_cached_body = emit_keyed_cached_body(fn_ident, param_idents, flatten);
+    let keyed_cached_signature = if flatten.is_some() {
+        quote! {
+            pub fn __mires_render_keyed_cached(
+                cache: &::mires_react::__private::ActiveKeyedList<'_>,
+                key: ::mires_react::__private::mires::JsValue,
+                props: #props_ident,
+            ) -> ::mires_react::__private::Element
+            {
+                #render_keyed_cached_body
+            }
+        }
+    } else if let Some(stateful_deps) = stateful_keyed_deps {
+        let stateful_body = emit_stateful_keyed_cached_body(props_ident, stateful_deps);
+        quote! {
+            pub fn __mires_render_keyed_cached<
+                __MiresP: ::core::clone::Clone
+                    + ::core::convert::Into<#props_ident>
+                    + ::core::borrow::Borrow<#props_ident>
+                    + 'static,
+            >(
+                cache: &::mires_react::__private::ActiveKeyedList<'_>,
+                key: ::mires_react::__private::mires::JsValue,
+                props: __MiresP,
+            ) -> ::mires_react::__private::Element
+            {
+                #stateful_body
+            }
+        }
+    } else {
+        quote! {
+            pub fn __mires_render_keyed_cached<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                cache: &::mires_react::__private::ActiveKeyedList<'_>,
+                key: ::mires_react::__private::mires::JsValue,
+                props: __MiresP,
+            ) -> ::mires_react::__private::Element
+            {
+                let _ = cache;
+                Self::__mires_render_keyed(props, key)
+            }
+        }
+    };
+
+    (
+        render_unkeyed_body,
+        render_keyed_body,
+        keyed_cached_signature,
+    )
 }
 
 fn emit_component_many_render_methods(props_ident: Option<&Ident>) -> TokenStream {
@@ -2735,8 +3253,13 @@ mod tests {
             "{exported_memo}"
         );
         assert!(
-            exported_memo
-                .contains("dep_key_changed (:: mires_react :: __private :: DepSlot :: new (0u32)"),
+            exported_memo.contains("memo_eq_probe (& label)"),
+            "{exported_memo}"
+        );
+        assert!(
+            exported_memo.contains(
+                "check_dep (__mires_c , :: mires_react :: __private :: DepSlot :: new (0u32))"
+            ),
             "{exported_memo}"
         );
         assert!(
@@ -2749,10 +3272,18 @@ mod tests {
                 .contains("get_element (:: mires_react :: __private :: ValueSlot :: new (1u32))"),
             "{exported_memo}"
         );
+        assert!(
+            exported_memo.contains("RawExportProps < StatCardExportProps >"),
+            "{exported_memo}"
+        );
+        assert!(
+            exported_memo.contains("assert_props_object"),
+            "{exported_memo}"
+        );
         let bump_pos = exported_memo
             .find(r#"bump_counter ("StatCardExport")"#)
             .unwrap();
-        let dep_pos = exported_memo.find("dep_key_changed").unwrap();
+        let dep_pos = exported_memo.find("memo_eq_probe (& label)").unwrap();
         let cache_pos = exported_memo.find("MemoCache :: new").unwrap();
         assert!(
             cache_pos < bump_pos && bump_pos < dep_pos,
@@ -2836,9 +3367,11 @@ mod tests {
             "MemoCache::new must precede hooks:\n{out}"
         );
 
-        // Stable Callback cached once on sentinel.
-        assert!(out.contains("set_callback"), "{out}");
-        assert!(out.contains("get_callback"), "{out}");
+        // Stable Callback cached once on sentinel via inline `set_callback`/`get_callback`.
+        assert!(
+            out.contains("set_callback") && out.contains("get_callback"),
+            "{out}"
+        );
 
         // Pure reactive scope `summary_el` memoized via `memo_eval_probe`.
         assert!(out.contains("memo_eval_probe"), "{out}");
@@ -2879,18 +3412,20 @@ mod tests {
             }"#,
         );
         // Must NOT probe `&props.row` whole; MUST probe every accessed field leaf inside KeyedCache!
-        assert!(!out.contains("MemoDepProbe (& props . row)"), "{out}");
-        assert!(out.contains("MemoDepProbe (& props . row . id)"), "{out}");
+        assert!(!out.contains("memo_eq_probe (& props . row)"), "{out}");
+        assert!(out.contains("memo_eq_probe (& props . row . id)"), "{out}");
         assert!(
-            out.contains("MemoDepProbe (& props . row . title)"),
+            out.contains("memo_eq_probe (& props . row . title)"),
             "{out}"
         );
         assert!(
-            out.contains("MemoDepProbe (& props . row . region)"),
+            out.contains("memo_eq_probe (& props . row . region)"),
             "{out}"
         );
-        assert!(out.contains("MemoDepProbe (& props . selected)"), "{out}");
-        assert!(out.contains("MemoDepProbe (& props . on_select)"), "{out}");
+        assert!(out.contains("memo_eq_probe (& props . selected)"), "{out}");
+        assert!(out.contains("memo_eq_probe (& props . on_select)"), "{out}");
+        assert!(out.contains("cache . touch_hit (key)"), "{out}");
+        assert!(out.contains("entry_inner_cache"), "{out}");
         assert!(!out.contains("MemoCache :: new"), "{out}");
         // Compiled SSR companion fuses static tags and omits `on_click` closures completely.
         assert!(out.contains("__mires_ssr_DataRow"), "{out}");
@@ -2919,9 +3454,11 @@ mod tests {
             "{row_out}"
         );
         assert!(
-            row_out.contains("MemoDepProbe (& props . row . vals)"),
+            row_out.contains("memo_eq_probe (& props . row . vals)"),
             "{row_out}"
         );
+        assert!(row_out.contains("cache . touch_hit (key)"), "{row_out}");
+        assert!(row_out.contains("entry_inner_cache"), "{row_out}");
 
         let ctx_out = expand_ok(
             "export",
@@ -2971,6 +3508,256 @@ mod tests {
             }"#,
         );
         assert!(!out.contains("MemoCache"), "{out}");
+
+        // Hook AFTER an early return MUST bail out of auto-memoization.
+        let hook_after = expand_ok(
+            "",
+            r#"fn HookAfterReturn(ready: bool, label: String) -> Element {
+                if !ready {
+                    return rsx! { <span /> };
+                }
+                let (n, _set_n) = use_state(|| 0_i32);
+                rsx! { <div><span>{label}</span><span>{n.get()}</span></div> }
+            }"#,
+        );
+        assert!(!hook_after.contains("MemoCache"), "{hook_after}");
+
+        // Hooks BEFORE an early return allow Transforms 2 & 3 on post-return code.
+        let hook_before = expand_ok(
+            "",
+            r#"fn HookBeforeReturn(items: Vec<RowData>) -> Element {
+                let (sel, _set_sel) = use_state(|| 0_i32);
+                let (other, _set_other) = use_state(|| 0_i32);
+                if items.is_empty() {
+                    return rsx! { <p>"empty"</p> };
+                }
+                let rows: Vec<Element> = items
+                    .iter()
+                    .map(|it| rsx! { <Row key={it.id} item={it.clone()} selected={it.id == sel.get()} /> })
+                    .collect();
+                rsx! { <div><span>{other.get()}</span><ul>{rows}</ul></div> }
+            }"#,
+        );
+        assert!(hook_before.contains("MemoCache :: new"), "{hook_before}");
+        assert!(
+            hook_before.contains("KeyedCache :: from_slot"),
+            "{hook_before}"
+        );
+        let cache_pos = hook_before.find("MemoCache :: new").unwrap();
+        let hook_pos = hook_before.find("use_state").unwrap();
+        let ret_pos = hook_before.find("if items . is_empty ()").unwrap();
+        assert!(cache_pos < hook_pos && hook_pos < ret_pos, "{hook_before}");
+    }
+
+    #[test]
+    fn memo_overhaul_composes_transforms_preserves_fusion_boundaries_and_tracks_producers() {
+        // 1. Prop-only exported component composes Transforms 2 & 3 inside Transform 1 on one cache,
+        //    supports tuple destructuring with producer-slot O(1) `get_slot_raw`, and sinks
+        //    single-use expensive export props into dirty branches on `#[cfg(mires)]`.
+        let analytics = expand_ok(
+            "export",
+            r#"pub fn Analytics(
+                data: Vec<Record>,
+                subtitle: String,
+                descending: bool,
+                unrelated: i32,
+            ) -> Element {
+                let (groups, months) = aggregate(&data);
+                let ordered = ranked(&groups, descending);
+                rsx! {
+                    <div>
+                        <p>{subtitle.clone()}</p>
+                        <span>{unrelated}</span>
+                        <span>{subtitle}</span>
+                        <span>{months.len()}</span>
+                        <span>{ordered.len()}</span>
+                    </div>
+                }
+            }"#,
+        );
+        assert!(analytics.contains("get_slot_raw"), "{analytics}");
+        assert!(
+            analytics.contains("RawExportProps < AnalyticsProps >"),
+            "{analytics}"
+        );
+        assert!(analytics.contains("export_decode_prop"), "{analytics}");
+        assert!(analytics.contains("export_decode_probe"), "{analytics}");
+        assert!(analytics.contains("decode_cached"), "{analytics}");
+        // `groups` and `ordered` must NOT be fused because `deps(groups) ⊂ deps(ordered)`.
+        assert!(
+            analytics.matches("memo_eval_probe").count() >= 4,
+            "expected separate memo_eval_probe scopes for `(groups, months)` and `ordered` in both bodies:\n{analytics}"
+        );
+
+        // 2. Reactive `Callback::new` is cached via `set_callback`/`get_callback` and NOT fused into `rows`.
+        let cb_not_fused = expand_ok(
+            "export",
+            r#"pub fn ItemCallbacks(items: Vec<Row>) -> Element {
+                let (step, set_step) = use_state(|| 1_i32);
+                let (other, _set_other) = use_state(|| 0_i32);
+                let on_bump = Callback::new(move |id: i32| set_step.update(move |s| s + id));
+                let rows: Vec<Element> = items
+                    .iter()
+                    .map(|it| rsx! { <RowItem key={it.id} label={it.label.clone()} on_click={on_bump} /> })
+                    .collect();
+                rsx! { <div><span>{step.get()}</span><span>{other.get()}</span>{rows}</div> }
+            }"#,
+        );
+        assert!(
+            cb_not_fused.contains("set_callback") && cb_not_fused.contains("get_callback"),
+            "{cb_not_fused}"
+        );
+        assert!(
+            cb_not_fused.contains("KeyedCache :: from_slot"),
+            "{cb_not_fused}"
+        );
+
+        // 3. `state.with(|b| rank(&b.items, b.desk))` checks projected fields inside `.with`.
+        let struct_state = expand_ok(
+            "export",
+            r#"pub fn Board() -> Element {
+                let (board, _set_board) = use_state(init_board);
+                let ranked = board.with(|b| rank(&b.items, b.desk));
+                rsx! { <div>{ranked.len()}</div> }
+            }"#,
+        );
+        assert!(
+            struct_state.contains("memo_eq_probe (& b . items)"),
+            "{struct_state}"
+        );
+        assert!(
+            struct_state.contains("memo_eq_probe (& b . desk)"),
+            "{struct_state}"
+        );
+
+        // 4. Branch-scoped `if` memoization + 0-dep local sentinel caching.
+        let branches = expand_ok(
+            "export",
+            r#"pub fn PanelView(open: bool, current: i32) -> Element {
+                let static_list: Vec<i32> = (0..10).collect();
+                let detail = if open {
+                    rsx! { <Detail current={current} /> }
+                } else {
+                    rsx! { <p>"collapsed"</p> }
+                };
+                rsx! { <div><span>{static_list.len()}</span>{detail}</div> }
+            }"#,
+        );
+        assert!(branches.contains("is_sentinel"), "{branches}");
+        assert!(branches.contains("js_once"), "{branches}");
+
+        // 5. Struct destructuring extracts leaf deps cleanly in flattened `KeyedCache`.
+        let destructured = expand_ok(
+            "",
+            r#"fn StructRow(item: Item, selected: bool) -> Element {
+                let Item { id, label, score } = item;
+                rsx! { <li data-id={id} data-sel={selected}><span>{label}</span><span>{score}</span></li> }
+            }"#,
+        );
+        assert!(
+            !destructured.contains("memo_eq_probe (& props . item)"),
+            "{destructured}"
+        );
+        assert!(
+            destructured.contains("memo_eq_probe (& props . item . id)"),
+            "{destructured}"
+        );
+        assert!(
+            destructured.contains("memo_eq_probe (& props . item . label)"),
+            "{destructured}"
+        );
+        assert!(
+            destructured.contains("memo_eq_probe (& props . item . score)"),
+            "{destructured}"
+        );
+    }
+
+    #[test]
+    fn keyed_cache_covers_wide_rows_stateful_components_for_push_inline_helper_and_children() {
+        // 1. >16 prop flattened row builds entry via `JsArray::new()` (no 16-slot cliff).
+        let wide = expand_ok(
+            "",
+            r#"fn WideRow(
+                p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32, p7: i32,
+                p8: i32, p9: i32, p10: i32, p11: i32, p12: i32, p13: i32, p14: i32, p15: i32,
+                p16: i32,
+            ) -> Element {
+                rsx! { <tr><td>{p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14 + p15 + p16}</td></tr> }
+            }"#,
+        );
+        assert!(
+            wide.contains(
+                "JsArray :: < :: mires_react :: __private :: mires :: JsValue > :: new ()"
+            ),
+            "{wide}"
+        );
+        assert!(wide.contains("cache . touch_hit (key)"), "{wide}");
+
+        // 2. Non-flattened stateful component gets a real `KeyedCache` with deferred `Clone` bound.
+        let stateful = expand_ok(
+            "",
+            r#"fn ToggleRow(id: i32, label: String, selected: bool) -> Element {
+                let (open, set_open) = use_state(|| false);
+                rsx! { <li data-id={id} data-sel={selected} on_click={move |_| set_open.update(|v| !*v)}>{label}{open.get()}</li> }
+            }"#,
+        );
+        assert!(stateful.contains("cache . touch_hit (key)"), "{stateful}");
+        assert!(
+            stateful.contains(":: core :: borrow :: Borrow < __MiresProps_ToggleRow >"),
+            "{stateful}"
+        );
+
+        // 3. Universal KeyedCache patterns: `for` in `rsx!`, imperative `push`, inline HTML + handler,
+        //    plain helper fn returning `Element`, and keyed component with inline children.
+        let patterns = expand_ok(
+            "export",
+            r#"pub fn ListPatterns(items: Vec<Item>) -> Element {
+                let (sel, set_sel) = use_state(|| 0_i32);
+                let current = sel.get();
+
+                let mut pushed: Vec<Element> = Vec::new();
+                for item in &items {
+                    pushed.push(rsx! { <Row key={item.id} label={item.label.clone()} active={item.id == current} /> });
+                }
+
+                let inline_html: Vec<Element> = items
+                    .iter()
+                    .map(|item| {
+                        let id = item.id;
+                        let cls = if id == current { "on" } else { "off" };
+                        rsx! { <li key={id} class={cls} on_click={move |_| set_sel.set(id)}>{item.label.clone()}</li> }
+                    })
+                    .collect();
+
+                let helper_rows: Vec<Element> = items.iter().map(|item| render_row(item, current)).collect();
+
+                let card_rows: Vec<Element> = items
+                    .iter()
+                    .map(|item| rsx! { <Card key={item.id} title={item.label.clone()}><span>{item.score}</span></Card> })
+                    .collect();
+
+                rsx! {
+                    <div>
+                        <ul>
+                            for item in &items {
+                                <Row key={item.id} label={item.label.clone()} active={item.id == current} />
+                            }
+                        </ul>
+                        <ul>{pushed}</ul>
+                        <ul>{inline_html}</ul>
+                        <ul>{helper_rows}</ul>
+                        <ul>{card_rows}</ul>
+                    </div>
+                }
+            }"#,
+        );
+        assert!(
+            patterns.matches("KeyedCache :: from_slot").count() >= 6,
+            "expected KeyedCache::from_slot for for-loop, push-loop, inline HTML, helper fn, component, and children companion:\n{patterns}"
+        );
+        assert!(patterns.contains("__mires_kc_ch"), "{patterns}");
+        assert!(patterns.contains("__mires_kidx"), "{patterns}");
+        assert!(patterns.contains("touch_hit"), "{patterns}");
     }
 
     #[test]

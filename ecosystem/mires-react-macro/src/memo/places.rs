@@ -28,6 +28,39 @@ pub(super) fn collect_free_places_rsx(node: &RsxNode, known: &BTreeSet<String>) 
     col.places
 }
 
+pub(super) fn collect_free_places_rsx_children(
+    children: &[RsxChild],
+    known: &BTreeSet<String>,
+) -> Vec<DepPlace> {
+    let mut col = PlaceCollector::new(known);
+    for child in children {
+        col.visit_rsx_child(child);
+    }
+    col.places
+}
+
+pub(super) fn collect_free_places_rsx_html_body(
+    el: &HtmlElement,
+    known: &BTreeSet<String>,
+) -> Vec<DepPlace> {
+    let mut col = PlaceCollector::new(known);
+    for attr in &el.attrs {
+        match attr {
+            HtmlAttr::Prop {
+                value: AttrValue::Expr(e),
+                ..
+            } => col.visit_expr(e),
+            HtmlAttr::Prop { .. } => {}
+            HtmlAttr::Event { handler, .. } => col.visit_expr(handler),
+            HtmlAttr::Spread(e) => col.visit_expr(e),
+        }
+    }
+    for child in &el.children {
+        col.visit_rsx_child(child);
+    }
+    col.places
+}
+
 pub(super) struct PlaceCollector<'a> {
     pub(super) known: &'a BTreeSet<String>,
     pub(super) shadowed: Vec<BTreeSet<String>>,
@@ -73,7 +106,11 @@ impl<'a> PlaceCollector<'a> {
         match stmt {
             Stmt::Local(l) => {
                 if let Some(init) = &l.init {
-                    self.visit_expr(&init.expr);
+                    let handled_destructure = init.diverge.is_none()
+                        && self.try_record_destructure_leaf_deps(&l.pat, &init.expr);
+                    if !handled_destructure {
+                        self.visit_expr(&init.expr);
+                    }
                     if let Some((_, div)) = &init.diverge {
                         self.visit_expr(div);
                     }
@@ -100,23 +137,82 @@ impl<'a> PlaceCollector<'a> {
         }
     }
 
+    fn try_record_destructure_leaf_deps(&mut self, pat: &Pat, expr: &Expr) -> bool {
+        let base_expr = match unwrap_expr(expr) {
+            Expr::Reference(er) if er.mutability.is_none() => unwrap_expr(&er.expr),
+            other => other,
+        };
+        let Expr::Path(p) = base_expr else {
+            return false;
+        };
+        if p.qself.is_some() || p.path.leading_colon.is_some() || p.path.segments.len() != 1 {
+            return false;
+        }
+        let base_ident = &p.path.segments[0].ident;
+        if !self.is_free_local(&base_ident.to_string()) {
+            return false;
+        }
+        match unwrap_pat(pat) {
+            Pat::Struct(ps) => {
+                for field_pat in &ps.fields {
+                    if matches!(unwrap_pat(&field_pat.pat), Pat::Wild(_)) {
+                        continue;
+                    }
+                    match &field_pat.member {
+                        Member::Named(field_ident) => {
+                            self.record_place(DepPlace::Field(
+                                base_ident.clone(),
+                                field_ident.clone(),
+                            ));
+                        }
+                        Member::Unnamed(idx) => {
+                            self.record_place(DepPlace::TupleIndex(base_ident.clone(), idx.index));
+                        }
+                    }
+                }
+                true
+            }
+            Pat::Tuple(pt) => {
+                for (idx, elem_pat) in pt.elems.iter().enumerate() {
+                    if matches!(unwrap_pat(elem_pat), Pat::Wild(_)) {
+                        continue;
+                    }
+                    if let Ok(idx_u32) = u32::try_from(idx) {
+                        self.record_place(DepPlace::TupleIndex(base_ident.clone(), idx_u32));
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn visit_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Field(ef) => {
-                if let (Expr::Path(p), Member::Named(field_ident)) =
-                    (unwrap_expr(&ef.base), &ef.member)
-                {
+                if let Expr::Path(p) = unwrap_expr(&ef.base) {
                     if p.qself.is_none()
                         && p.path.leading_colon.is_none()
                         && p.path.segments.len() == 1
                     {
                         let base_ident = &p.path.segments[0].ident;
                         if self.is_free_local(&base_ident.to_string()) {
-                            self.record_place(DepPlace::Field(
-                                base_ident.clone(),
-                                field_ident.clone(),
-                            ));
-                            return;
+                            match &ef.member {
+                                Member::Named(field_ident) => {
+                                    self.record_place(DepPlace::Field(
+                                        base_ident.clone(),
+                                        field_ident.clone(),
+                                    ));
+                                    return;
+                                }
+                                Member::Unnamed(idx) => {
+                                    self.record_place(DepPlace::TupleIndex(
+                                        base_ident.clone(),
+                                        idx.index,
+                                    ));
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -515,6 +611,44 @@ pub(super) fn collect_pat_idents(pat: &Pat, out: &mut Vec<(Ident, bool)>) {
     }
 }
 
+pub(super) fn unwrap_pat(mut pat: &Pat) -> &Pat {
+    loop {
+        match pat {
+            Pat::Type(pt) => pat = &pt.pat,
+            Pat::Reference(pr) => pat = &pr.pat,
+            Pat::Paren(pp) => pat = &pp.pat,
+            _ => return pat,
+        }
+    }
+}
+
+pub(super) fn is_vec_element_type(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let Some(last) = tp.path.segments.last() else {
+        return false;
+    };
+    if last.ident != "Vec" {
+        return false;
+    }
+    let Some(inner) = single_type_arg(&last.arguments) else {
+        return false;
+    };
+    let Type::Path(inner_tp) = unwrap_type(inner) else {
+        return false;
+    };
+    inner_tp.qself.is_none()
+        && inner_tp
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Element")
+}
+
 pub(super) fn unwrap_expr(mut expr: &Expr) -> &Expr {
     loop {
         match expr {
@@ -597,9 +731,11 @@ pub(crate) fn collect_param_leaf_deps(params: &[Ident], block: &Block) -> Vec<De
         return Vec::new();
     }
     let mut collector = PlaceCollector::new(&known);
+    collector.shadowed.push(BTreeSet::new());
     for stmt in &block.stmts {
         collector.visit_stmt(stmt);
     }
+    collector.shadowed.pop();
     collector.places
 }
 

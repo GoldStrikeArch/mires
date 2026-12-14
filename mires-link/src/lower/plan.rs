@@ -192,35 +192,49 @@ pub struct EdgeCopy {
     pub src: CopyOperand,
 }
 
+/// Identifies one outgoing terminator edge of a JIR-R block in `for_each_target` order
+/// (`Goto`: `0`; `Switch`: `0..cases.len()` for cases and `cases.len()` for default;
+/// `Invoke`: `0` for normal and `1` for unwind).
+///
+/// Keying edge copies by `(from, edge)` rather than `(from, to)` preserves distinct block
+/// argument lists when multiple arms of a `Switch` (or `Invoke`) target the same block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct EdgeKey {
+    pub from: RBlockId,
+    pub edge: u32,
+}
+
+impl EdgeKey {
+    pub const fn new(from: RBlockId, edge: u32) -> Self {
+        Self { from, edge }
+    }
+
+    pub const fn goto(from: RBlockId) -> Self {
+        Self { from, edge: 0 }
+    }
+}
+
 /// The statement payload of one structurizer block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockPayload {
     /// A JIR-R block whose ops `0..op_count` run in order (inline definitions included: the
     /// emitter skips those), followed by its terminator statements and optional trailing `Goto`
-    /// edge copies `(id, target)`.
+    /// edge copies.
     Block {
         id: RBlockId,
         op_count: u32,
-        trailing_edge: Option<RBlockId>,
+        trailing_edge: Option<EdgeKey>,
     },
-    /// A synthesized critical-edge split block carrying only the edge copies `(from, to)`.
-    EdgeSplit { from: RBlockId, to: RBlockId },
+    /// A synthesized critical-edge split block carrying only the copies for one outgoing edge.
+    EdgeSplit(EdgeKey),
 }
 
 impl BlockPayload {
-    /// The `(from, to)` edge whose copies ([`Plan::copies`]) run at the end of this payload.
-    pub fn edge(self) -> Option<(RBlockId, RBlockId)> {
+    /// The outgoing edge whose copies ([`Plan::copies`]) run at the end of this payload.
+    pub fn edge(self) -> Option<EdgeKey> {
         match self {
-            Self::Block {
-                id,
-                trailing_edge: Some(to),
-                ..
-            } => Some((id, to)),
-            Self::Block {
-                trailing_edge: None,
-                ..
-            } => None,
-            Self::EdgeSplit { from, to } => Some((from, to)),
+            Self::Block { trailing_edge, .. } => trailing_edge,
+            Self::EdgeSplit(edge) => Some(edge),
         }
     }
 }
@@ -274,8 +288,8 @@ pub struct Plan {
     pub cell_names: BTreeMap<CellId, String>,
     /// The temporaries the edge copies use, by index; all need a `let`.
     pub copy_temps: Vec<String>,
-    /// The out-of-SSA assignments per edge, already sequentialized.
-    pub copies: BTreeMap<(RBlockId, RBlockId), Vec<EdgeCopy>>,
+    /// The out-of-SSA assignments per outgoing terminator edge, already sequentialized.
+    pub copies: BTreeMap<EdgeKey, Vec<EdgeCopy>>,
     /// The values that need a `let`: not inline, not entry parameters. Deterministic order.
     pub declared_order: Vec<ValueId>,
     /// The scrutinee of every `Switch` block, by block.

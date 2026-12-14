@@ -321,6 +321,7 @@ impl OpPresence {
     const PTR_COERCION: u32 = 1 << 24;
     const INTRINSIC: u32 = 1 << 25;
     const BYTE_SLICE_STR_CAST: u32 = 1 << 26;
+    const HOST_CALL: u32 = 1 << 27;
 
     #[inline]
     pub(super) const fn has(self, flag: u32) -> bool {
@@ -500,6 +501,9 @@ impl OpPresence {
                     }
                     OpKind::Intrinsic { .. } => {
                         bits |= Self::INTRINSIC;
+                    }
+                    OpKind::Call { semantic, .. } if semantic.host_payload().is_some() => {
+                        bits |= Self::HOST_CALL;
                     }
                     OpKind::Field {
                         variant: Some(_), ..
@@ -1001,6 +1005,13 @@ fn run_pre_comparison_folds(
         );
     }
     let p = cache.presence(func, table);
+    if p.has(OpPresence::HOST_CALL) {
+        if let Some(interns) = interns {
+            let step = const_fold::fold_tautological_host_predicates(func, table, interns);
+            round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
+        }
+    }
+    let p = cache.presence(func, table);
     if p.has(OpPresence::BITAND) && p.has(OpPresence::SCALAR_CONST) {
         let step = const_fold::fold_bitand_and_aligned_ptrs(
             func,
@@ -1199,7 +1210,7 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
                 }
             }
             if cache.presence(func, table).has(OpPresence::PLAIN_OPS) {
-                let outcome = cleanup::remove_dead_ops(func, policy.pure_call, scratch);
+                let outcome = cleanup::remove_dead_ops(func, policy.pure_call, interns, scratch);
                 dead_ops_changed = cache.record_ops(outcome.changed, 0);
                 deleted_any |= dead_ops_changed;
                 all_values_alive = outcome.all_values_alive;

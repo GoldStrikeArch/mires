@@ -1,0 +1,19 @@
+{
+  "name": "mires-react-memo-oracle",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "matrix": "node run.mjs"
+  },
+  "devDependencies": {
+    "@babel/core": "8.1.7",
+    "@babel/plugin-syntax-jsx": "8.1.5",
+    "@babel/preset-typescript": "8.1.5",
+    "@happy-dom/global-registrator": "21.0.4",
+    "babel-plugin-react-compiler": "1.0.0",
+    "esbuild": "0.28.2",
+    "happy-dom": "21.0.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

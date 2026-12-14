@@ -29,10 +29,10 @@ use std::collections::BTreeMap;
 use structurizer::{Block, BlockId, Cfg, Options, Term};
 
 use crate::jir::decline::{Decline, LowerDecline, OpClass};
-use crate::jir::repr::{Func, RBlockId, RTerm};
+use crate::jir::repr::{BlockTarget, Func, RBlockId, RTerm, ValueId};
 use crate::jir::types::{TypeKind, TypeTable};
 
-use super::plan::{encode, BlockPayload, Plan, RScrut, Structured};
+use super::plan::{encode, BlockPayload, EdgeKey, Plan, RScrut, Structured};
 
 /// Structures `func` under `plan` using default structurizer options.
 pub fn structure(func: &Func, plan: &Plan, table: &TypeTable) -> Result<Structured, Decline> {
@@ -75,8 +75,8 @@ fn decline(detail: String) -> Decline {
 
 /// The structurizer's graph: the function's blocks by number, then one split block per switch
 /// edge that carries copies.
-fn build_cfg(
-    func: &Func,
+fn build_cfg<'a>(
+    func: &'a Func,
     plan: &Plan,
     table: &TypeTable,
 ) -> Result<Cfg<BlockPayload, RScrut>, Decline> {
@@ -87,16 +87,19 @@ fn build_cfg(
     let mut blocks: Vec<Block<BlockPayload, RScrut>> = Vec::with_capacity(n);
     let mut splits: Vec<Block<BlockPayload, RScrut>> = Vec::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
-        let has_copies = |target: RBlockId| {
+        let has_copies = |edge: EdgeKey| {
             plan.copies
-                .get(&(block_id, target))
+                .get(&edge)
                 .is_some_and(|copies| !copies.is_empty())
         };
         let (trailing_edge, term) = match &block.term {
-            RTerm::Goto(target) => (
-                has_copies(target.block).then_some(target.block),
-                Term::Goto(BlockId(target.block.0)),
-            ),
+            RTerm::Goto(target) => {
+                let edge = EdgeKey::goto(block_id);
+                (
+                    has_copies(edge).then_some(edge),
+                    Term::Goto(BlockId(target.block.0)),
+                )
+            }
             RTerm::Switch {
                 scrut,
                 scrut_ty,
@@ -112,40 +115,47 @@ fn build_cfg(
                         ty: *scrut_ty,
                         tag_enum: None,
                     });
-                // A switch edge with copies goes through a split block; the same target from
-                // several cases shares one.
-                let mut split_of: BTreeMap<RBlockId, BlockId> = BTreeMap::new();
-                let mut edge_block =
-                    |target: RBlockId, splits: &mut Vec<Block<BlockPayload, RScrut>>| -> BlockId {
-                        if !has_copies(target) {
-                            return BlockId(target.0);
-                        }
-                        if let Some(&split) = split_of.get(&target) {
-                            return split;
-                        }
-                        let id = BlockId((n + splits.len()) as u32);
-                        splits.push(Block {
-                            stmts: BlockPayload::EdgeSplit {
-                                from: block_id,
-                                to: target,
-                            },
-                            term: Term::Goto(BlockId(target.0)),
-                        });
-                        split_of.insert(target, id);
-                        id
-                    };
+                // A switch edge with copies goes through a split block. Cases with identical
+                // `(target.block, target.args)` share one split block, while parallel edges to
+                // the same block with different arguments MUST get distinct split blocks.
+                let mut split_of: BTreeMap<(RBlockId, &'a [ValueId]), BlockId> = BTreeMap::new();
+                let mut edge_block = |edge_idx: u32,
+                                      target: &'a BlockTarget,
+                                      splits: &mut Vec<Block<BlockPayload, RScrut>>|
+                 -> BlockId {
+                    let edge_key = EdgeKey::new(block_id, edge_idx);
+                    if !has_copies(edge_key) {
+                        return BlockId(target.block.0);
+                    }
+                    let split_key = (target.block, target.args.as_slice());
+                    if let Some(&split) = split_of.get(&split_key) {
+                        return split;
+                    }
+                    let id = BlockId((n + splits.len()) as u32);
+                    splits.push(Block {
+                        stmts: BlockPayload::EdgeSplit(edge_key),
+                        term: Term::Goto(BlockId(target.block.0)),
+                    });
+                    split_of.insert(split_key, id);
+                    id
+                };
                 let is_bool = table
                     .get(*scrut_ty)
                     .is_some_and(|descriptor| matches!(descriptor.kind, TypeKind::Bool));
                 if is_bool {
-                    let target_for = |wanted: u128| {
+                    let edge_for = |wanted: u128| -> (u32, &'a BlockTarget) {
                         cases
                             .iter()
-                            .find(|case| case.value == wanted)
-                            .map_or(default.block, |case| case.target.block)
+                            .enumerate()
+                            .find(|(_, case)| case.value == wanted)
+                            .map_or((cases.len() as u32, default), |(i, case)| {
+                                (i as u32, &case.target)
+                            })
                     };
-                    let then_ = edge_block(target_for(1), &mut splits);
-                    let else_ = edge_block(target_for(0), &mut splits);
+                    let (then_edge, then_target) = edge_for(1);
+                    let (else_edge, else_target) = edge_for(0);
+                    let then_ = edge_block(then_edge, then_target, &mut splits);
+                    let else_ = edge_block(else_edge, else_target, &mut splits);
                     (
                         None,
                         Term::Cond {
@@ -156,11 +166,11 @@ fn build_cfg(
                     )
                 } else {
                     let mut encoded = Vec::with_capacity(cases.len());
-                    for case in cases {
-                        let id = edge_block(case.target.block, &mut splits);
+                    for (i, case) in cases.iter().enumerate() {
+                        let id = edge_block(i as u32, &case.target, &mut splits);
                         encoded.push((encode(table, *scrut_ty, case.value), id));
                     }
-                    let default = edge_block(default.block, &mut splits);
+                    let default = edge_block(cases.len() as u32, default, &mut splits);
                     (
                         None,
                         Term::Switch {
@@ -173,14 +183,12 @@ fn build_cfg(
             }
             RTerm::Invoke { normal, unwind, .. } => {
                 let mut targets = Vec::with_capacity(2);
-                for edge in [normal, unwind] {
-                    if has_copies(edge.block) {
+                for (edge_idx, edge) in [normal, unwind].into_iter().enumerate() {
+                    let edge_key = EdgeKey::new(block_id, edge_idx as u32);
+                    if has_copies(edge_key) {
                         let id = BlockId((n + splits.len()) as u32);
                         splits.push(Block {
-                            stmts: BlockPayload::EdgeSplit {
-                                from: block_id,
-                                to: edge.block,
-                            },
+                            stmts: BlockPayload::EdgeSplit(edge_key),
                             term: Term::Goto(BlockId(edge.block.0)),
                         });
                         targets.push(id);

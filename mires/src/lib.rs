@@ -40,6 +40,7 @@ pub struct HostHandle(u32);
 
 impl HostHandle {
     /// Erases this opaque host handle to a [`JsValue`].
+    #[inline(always)]
     #[must_use]
     pub fn as_value(self) -> JsValue {
         #[cfg(mires)]
@@ -53,12 +54,14 @@ impl HostHandle {
     }
 
     /// Consumes this opaque host handle and returns it as a [`JsValue`].
+    #[inline(always)]
     #[must_use]
     pub fn into_value(self) -> JsValue {
         self.as_value()
     }
 
     /// Wraps a [`JsValue`] as an opaque [`HostHandle`] without performing runtime type checks.
+    #[inline(always)]
     #[must_use]
     pub fn from_value(value: JsValue) -> Self {
         #[cfg(mires)]
@@ -73,12 +76,14 @@ impl HostHandle {
 }
 
 impl From<HostHandle> for JsValue {
+    #[inline(always)]
     fn from(handle: HostHandle) -> Self {
         handle.as_value()
     }
 }
 
 impl From<JsValue> for HostHandle {
+    #[inline(always)]
     fn from(value: JsValue) -> Self {
         Self::from_value(value)
     }

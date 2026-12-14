@@ -13,8 +13,8 @@ use crate::jir::types::TypeTable;
 use super::plan::AbiPlan;
 use super::shapes::{
     default_const_tree, is_flattenable_scalar, mask_bits, mut_enum_shape, store_view_ty,
-    FlatParamKind, FlatResultKind, FlatReturnModeRef, FlatSig, MutEnumShape, ParamAccess,
-    ScalarRefAccess,
+    ClosureNode, FlatParamKind, FlatResultKind, FlatReturnModeRef, FlatSig, MutEnumShape,
+    ParamAccess, ScalarRefAccess,
 };
 
 struct MutEnumEntry {
@@ -192,10 +192,114 @@ fn rewrite_callee_params(
                 }
                 state.aggregates.insert(position, aggregate);
             }
+            FlatParamKind::ClosureFlat { node, .. } => {
+                rebuild_closure_node_param(
+                    func,
+                    node,
+                    Some(*param),
+                    origin,
+                    &mut params,
+                    &mut entry_ops,
+                );
+            }
         }
     }
 
     (entry_ops, params, state)
+}
+
+fn rebuild_closure_node_param(
+    func: &mut Func,
+    node: &ClosureNode,
+    target_val: Option<ValueId>,
+    origin: OriginId,
+    params: &mut Vec<ValueId>,
+    entry_ops: &mut Vec<Op>,
+) -> ValueId {
+    match node {
+        ClosureNode::Zst { ty } => {
+            let v = target_val.unwrap_or_else(|| define(func, *ty, origin));
+            entry_ops.push(Op {
+                result: Some(v),
+                origin,
+                kind: OpKind::Const(ConstTree::Unit),
+            });
+            v
+        }
+        ClosureNode::Value { ty } => {
+            let p = target_val.unwrap_or_else(|| define(func, *ty, origin));
+            params.push(p);
+            p
+        }
+        ClosureNode::ScalarRef { ref_ty, pointee_ty } => {
+            let v_in = define(func, *pointee_ty, origin);
+            params.push(v_in);
+            let cell = func.cells.push(CellDef {
+                ty: *pointee_ty,
+                boxed: true,
+                origin,
+            });
+            entry_ops.push(Op {
+                result: None,
+                origin,
+                kind: OpKind::CellAlloc(cell),
+            });
+            entry_ops.push(Op {
+                result: None,
+                origin,
+                kind: OpKind::CellStore { cell, v: v_in },
+            });
+            let r = target_val.unwrap_or_else(|| define(func, *ref_ty, origin));
+            entry_ops.push(Op {
+                result: Some(r),
+                origin,
+                kind: OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+            });
+            r
+        }
+        ClosureNode::Closure { ty, by_ref, upvars } => {
+            let fields: Vec<ValueId> = upvars
+                .iter()
+                .map(|child| {
+                    rebuild_closure_node_param(func, child, None, origin, params, entry_ops)
+                })
+                .collect();
+            let agg = if by_ref.is_some() {
+                define(func, *ty, origin)
+            } else {
+                target_val.unwrap_or_else(|| define(func, *ty, origin))
+            };
+            entry_ops.push(Op {
+                result: Some(agg),
+                origin,
+                kind: OpKind::Aggregate {
+                    ty: *ty,
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                },
+            });
+            if let Some((ref_ty, mutable)) = *by_ref {
+                let r = target_val.unwrap_or_else(|| define(func, ref_ty, origin));
+                entry_ops.push(Op {
+                    result: Some(r),
+                    origin,
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(agg),
+                        path: Vec::new(),
+                        mutable,
+                    },
+                });
+                r
+            } else {
+                agg
+            }
+        }
+    }
 }
 
 fn emit_mut_enum_entry_rebuilds(
@@ -826,9 +930,67 @@ fn rewrite_call_args(
                 }
                 pointers.insert(position, *arg);
             }
+            FlatParamKind::ClosureFlat { node, .. } => {
+                extract_closure_node_args(func, *cur_block, node, *arg, origin, &mut flat_args);
+            }
         }
     }
     (flat_args, pointers)
+}
+
+fn extract_closure_node_args(
+    func: &mut Func,
+    cur_block: RBlockId,
+    node: &ClosureNode,
+    val: ValueId,
+    origin: OriginId,
+    flat_args: &mut Vec<ValueId>,
+) {
+    match node {
+        ClosureNode::Zst { .. } => {}
+        ClosureNode::Value { .. } => {
+            flat_args.push(val);
+        }
+        ClosureNode::ScalarRef { pointee_ty, .. } => {
+            let loaded = define(func, *pointee_ty, origin);
+            func.blocks[cur_block].plain_ops.push(Op {
+                result: Some(loaded),
+                origin,
+                kind: OpKind::Deref(val),
+            });
+            flat_args.push(loaded);
+        }
+        ClosureNode::Closure { ty, by_ref, upvars } => {
+            let base = if by_ref.is_some() {
+                let loaded = define(func, *ty, origin);
+                func.blocks[cur_block].plain_ops.push(Op {
+                    result: Some(loaded),
+                    origin,
+                    kind: OpKind::Deref(val),
+                });
+                loaded
+            } else {
+                val
+            };
+            for (i, child) in upvars.iter().enumerate() {
+                if matches!(child, ClosureNode::Zst { .. }) {
+                    continue;
+                }
+                let child_ty = child.outer_ty();
+                let field_val = define(func, child_ty, origin);
+                func.blocks[cur_block].plain_ops.push(Op {
+                    result: Some(field_val),
+                    origin,
+                    kind: OpKind::Field {
+                        base,
+                        variant: None,
+                        field: i as u32,
+                    },
+                });
+                extract_closure_node_args(func, cur_block, child, field_val, origin, flat_args);
+            }
+        }
+    }
 }
 
 fn emit_aggregate_result_rebuild(

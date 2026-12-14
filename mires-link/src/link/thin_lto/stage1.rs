@@ -51,7 +51,7 @@ use crate::plan::pod_flat::PodFlatPlan;
 use super::stage2::{ThinLtoLowerer, ThinLtoStrProvProbeInput};
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v12\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v17\0";
 
 /// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.

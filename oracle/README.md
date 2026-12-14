@@ -92,6 +92,41 @@ node oracle/run-oracle.mjs --tier full --only coretests,alloctests
 node oracle/run-oracle.mjs --tier full --only crates --profiles release-speed
 ```
 
+### React browser benchmarks
+
+The standalone [React workloads](react-workloads/) compare Mires `release-speed`,
+Mires `no_memo` (also disables flattening), ReScript React, plain React, React
+Compiler and hand-optimized React. The build strips `memo`, `useMemo` and
+`useCallback` from the hand-written TSX to produce the common input for plain
+React and React Compiler. The widget adapters are shared across all builds.
+
+From the repository root with the compiler built, run
+
+```bash
+cd oracle/react-workloads
+npm ci
+npx playwright install chromium
+npm run build
+npm run smoke
+npm run bench
+npm run diagnose
+npm run paced
+```
+
+Use `node run.mjs --only 'Sheet/edit|Canvas/drag' --rounds 2 --out build/subset.json`
+and `node report.mjs build/subset.json` for a smaller comparison. Results go to
+local `build/` JSON and CSV files. The default timing run rotates the six builds
+across six blocks. Each trace warms up for eight updates and measures twenty.
+The reports give the median of block medians and pooled p95 in milliseconds.
+`commit_ms` includes the synchronous update through React commit. Layout is
+cumulative through a forced layout read. Canvas drawing is timed separately.
+Input snapshots and correctness checks are outside the timer.
+
+The separate diagnostic build counts React function renders, host elements
+receiving fresh props, and DOM mutation records. The paced trading run schedules
+updates at 10, 30 and 60 Hz and checks completion through layout against the next
+deadline. These measurements exclude browser paint and presentation.
+
 ## Outputs
 
 Every run writes:

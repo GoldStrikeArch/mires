@@ -203,21 +203,34 @@ fn lower_box_val(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     }
 }
 
-/// Lowers `mires.host.boxnew(val)` to `__rt.box_new(val[, drop])`.
+/// Lowers `mires.host.boxnew(val)` to `__rt.box_new(val[, drop])`, or its link-time stabilized
+/// 2-arg form `mires.host.boxnew(val, prev)` to `__rt.box_replace(prev, val[, drop])`.
 fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
-    let [val] = args else {
-        return Err(decline(
+    match args {
+        [val] => {
+            let val_ty = cx.ty_of(*val)?;
+            let val_expr = cx.expr_of(*val)?;
+            let mut rt_args = vec![val_expr];
+            if let Some(drop_cb) = box_drop_callback(cx, val_ty)? {
+                rt_args.push(drop_cb);
+            }
+            Ok(jsast::rt_call(ShimHelper::BoxNew.name(), rt_args))
+        }
+        [val, prev] => {
+            let val_ty = cx.ty_of(*val)?;
+            let val_expr = cx.expr_of(*val)?;
+            let prev_expr = cx.expr_of(*prev)?;
+            let mut rt_args = vec![prev_expr, val_expr];
+            if let Some(drop_cb) = box_drop_callback(cx, val_ty)? {
+                rt_args.push(drop_cb);
+            }
+            Ok(jsast::rt_call(ShimHelper::BoxReplace.name(), rt_args))
+        }
+        _ => Err(decline(
             OpClass::Host,
             "`mires.host.boxnew` takes one value argument",
-        ));
-    };
-    let val_ty = cx.ty_of(*val)?;
-    let val_expr = cx.expr_of(*val)?;
-    let mut rt_args = vec![val_expr];
-    if let Some(drop_cb) = box_drop_callback(cx, val_ty)? {
-        rt_args.push(drop_cb);
+        )),
     }
-    Ok(jsast::rt_call(ShimHelper::BoxNew.name(), rt_args))
 }
 
 /// Whether any wrapper layer along `ty`'s transparent chain defines its own `Drop` impl.
@@ -2050,5 +2063,69 @@ console.log("RAW_TO_FROM_JS_OK");
                 Err(other) => assert_eq!(other, intrinsic),
             }
         }
+    }
+
+    #[test]
+    fn two_arg_box_new_lowers_to_box_replace_with_drop_glue_and_runs_in_node() {
+        let mut interns = build_interns();
+        let items = ItemIndex::new();
+        let mut glue = DropGlueIndex::new();
+        glue.insert(INDIRECT_DROP, "drop_cb".to_owned());
+
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxnew",
+                &[(I32, "val"), (HANDLE, "prev")],
+                HANDLE,
+                &items,
+                &glue,
+                None,
+            )
+            .unwrap(),
+            "__rt.box_replace(prev, val)"
+        );
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxnew",
+                &[(INDIRECT_DROP, "val"), (HANDLE, "prev")],
+                HANDLE,
+                &items,
+                &glue,
+                None,
+            )
+            .unwrap(),
+            "__rt.box_replace(prev, val, ($v) => drop_cb($v))"
+        );
+
+        let script = r#"
+            const sentinel = Symbol.for("react.memo_cache_sentinel");
+            const dropped = [];
+            const d1 = (v) => dropped.push("d1:" + v);
+            const d2 = (v) => dropped.push("d2:" + v);
+            // 1. Sentinel allocates a fresh HostBox.
+            const b1 = globalThis.__rt.box_replace(sentinel, "v1", d1);
+            if (!b1 || b1.$v !== "v1" || b1.$b !== 0) throw new Error("bad b1");
+            // 2. Existing unborrowed HostBox updates in place, preserves ===, drops old value.
+            const b2 = globalThis.__rt.box_replace(b1, "v2", d2);
+            if (b2 !== b1) throw new Error("expected === identity");
+            if (b2.$v !== "v2" || dropped.join(",") !== "d1:v1") throw new Error("bad replace");
+            // 3. Borrowed HostBox falls back cleanly to a fresh box without clobbering active borrow.
+            b2.$b = 1;
+            const b3 = globalThis.__rt.box_replace(b2, "v3", d1);
+            if (b3 === b2 || b3.$v !== "v3" || b2.$v !== "v2") throw new Error("bad borrowed fallback");
+        "#;
+        let combined = format!("{RUNTIME}\n{script}");
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&combined)
+            .output()
+            .expect("node executes");
+        assert!(
+            output.status.success(),
+            "box_replace Node check failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

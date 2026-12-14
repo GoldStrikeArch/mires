@@ -128,6 +128,39 @@ impl ScalarRefAccess {
     }
 }
 
+/// Recursive read-only capture tree for a JIR-flattened closure parameter (`Closure`,
+/// `&Closure`, or `&mut Closure` proven read-only), flattening nested closures and immutable
+/// `&Scalar` captures (depth `<= 3`) straight into flat JIR parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClosureNode {
+    /// Zero-sized upvar omitted from the flattened parameter list and rebuilt as `Const(Unit)`.
+    Zst { ty: TypeId },
+    /// Direct non-cloning leaf value passed as one JIR parameter of type `ty`.
+    Value { ty: TypeId },
+    /// Immutable `&Scalar` (`Freeze`, `PointerForm::Slot`) capture: caller dereferences the
+    /// reference to pass `pointee_ty` by value; callee re-wraps in a local cell borrow that
+    /// `promote_cell_borrows` + `unbox_cells` immediately eliminates.
+    ScalarRef { ref_ty: TypeId, pointee_ty: TypeId },
+    /// Closure aggregate (`TypeKind::Closure`) passed either by value (`by_ref == None`) or by
+    /// reference (`by_ref == Some((ref_ty, mutable))`).
+    Closure {
+        ty: TypeId,
+        by_ref: Option<(TypeId, bool)>,
+        upvars: Vec<ClosureNode>,
+    },
+}
+
+impl ClosureNode {
+    /// Returns the outermost Rust parameter/field type represented by this node.
+    pub fn outer_ty(&self) -> TypeId {
+        match self {
+            Self::Zst { ty } | Self::Value { ty } => *ty,
+            Self::ScalarRef { ref_ty, .. } => *ref_ty,
+            Self::Closure { ty, by_ref, .. } => by_ref.map_or(*ty, |(ref_ty, _)| ref_ty),
+        }
+    }
+}
+
 /// Exclusive physical representation of a flattened parameter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlatParamKind {
@@ -139,6 +172,12 @@ pub enum FlatParamKind {
         /// The fields that become JavaScript parameters, by index into `field_tys`.
         passed: Vec<u32>,
         access: ParamAccess,
+    },
+    /// A read-only closure parameter expanded at JIR level through nested `Closure`s and
+    /// immutable `&Scalar` captures (depth `<= 3`). Never written or copied back.
+    ClosureFlat {
+        node: ClosureNode,
+        lanes: Vec<TypeId>,
     },
     /// A 1-lane scalar reference (`&Scalar` / `&mut Scalar`) passed by value (and copied back iff
     /// [`ScalarRefAccess::MutWritten`]).
@@ -217,6 +256,13 @@ impl FlatParam {
         }
     }
 
+    pub(crate) fn closure_flat(ty: TypeId, node: ClosureNode, lanes: Vec<TypeId>) -> Self {
+        Self {
+            ty,
+            kind: FlatParamKind::ClosureFlat { node, lanes },
+        }
+    }
+
     pub(crate) fn scalar_ref(ty: TypeId, mutable: bool, written: bool) -> Self {
         Self {
             ty,
@@ -272,6 +318,12 @@ impl FlatParam {
             self.kind,
             FlatParamKind::Aggregate {
                 access: ParamAccess::SharedRef | ParamAccess::MutRef { .. },
+                ..
+            } | FlatParamKind::ClosureFlat {
+                node: ClosureNode::Closure {
+                    by_ref: Some(_),
+                    ..
+                },
                 ..
             } | FlatParamKind::ScalarRef { .. }
                 | FlatParamKind::MutEnum { .. }
@@ -348,6 +400,11 @@ impl FlatParam {
         {
             *written_mask = mask & ParamAccess::all_written_mask(passed);
         }
+    }
+
+    /// Whether this parameter is a JIR-expanded read-only closure capture tree.
+    pub fn is_closure_flat(&self) -> bool {
+        matches!(self.kind, FlatParamKind::ClosureFlat { .. })
     }
 
     /// Whether this parameter is a flattened 1-lane scalar reference (`&T` / `&mut T`).
@@ -430,6 +487,7 @@ impl FlatParam {
             FlatParamKind::Aggregate { passed, .. } | FlatParamKind::MutEnum { passed, .. } => {
                 passed.len() as u32
             }
+            FlatParamKind::ClosureFlat { lanes, .. } => lanes.len() as u32,
             FlatParamKind::ScalarRef { .. } => 1,
             FlatParamKind::Slice { zero_offset, .. } => {
                 if *zero_offset {
@@ -454,6 +512,7 @@ impl FlatParam {
             FlatParamKind::Aggregate { passed, .. } | FlatParamKind::MutEnum { passed, .. } => {
                 passed.len()
             }
+            FlatParamKind::ClosureFlat { lanes, .. } => lanes.len(),
             FlatParamKind::ScalarRef { .. }
             | FlatParamKind::Slice { .. }
             | FlatParamKind::ByteStr { .. }
@@ -1278,6 +1337,7 @@ pub(crate) fn signature_shape(sig: &FlatSig) -> String {
             FlatParamKind::Tagged(_) => "tagged",
             FlatParamKind::MutEnum { .. } => "mut-enum",
             FlatParamKind::ScalarRef { .. } => "scalar-ref",
+            FlatParamKind::ClosureFlat { .. } => "closure-flat",
             FlatParamKind::Recursive(_) => "recursive-product",
             FlatParamKind::Aggregate { .. } => "product",
         };
@@ -1377,6 +1437,11 @@ pub(super) fn flat_param_with_opaque(
         ) {
             return None;
         }
+        if matches!(agg_desc.kind, TypeKind::Closure { .. }) {
+            if let Some((node, lanes)) = closure_flat_shape_with_opaque(table, ty, opaque_types) {
+                return Some(FlatParam::closure_flat(aggregate, node, lanes));
+            }
+        }
         let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
         let access = if mutable {
             ParamAccess::MutRef {
@@ -1410,6 +1475,12 @@ pub(super) fn flat_param_with_opaque(
             kind: AdtKind::Struct { .. },
             ..
         } => {
+            if matches!(unpeeled_desc.kind, TypeKind::Closure { .. }) {
+                if let Some((node, lanes)) = closure_flat_shape_with_opaque(table, ty, opaque_types)
+                {
+                    return Some(FlatParam::closure_flat(aggregate, node, lanes));
+                }
+            }
             if let Some(recursive) = recursive_shape_with_opaque(table, aggregate, opaque_types) {
                 return Some(FlatParam::recursive_param(aggregate, recursive));
             }
@@ -2264,6 +2335,181 @@ fn product_node_with_opaque(
     (node.fields() <= MAX_RECURSIVE_LANES).then_some(node)
 }
 
+const MAX_CLOSURE_FLAT_DEPTH: usize = 3;
+const MAX_CLOSURE_FLAT_LANES: usize = 8;
+
+fn is_freeze_flattenable_scalar(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    desc.js.transparent.is_none() && is_flattenable_scalar(table, ty)
+}
+
+fn build_closure_node(
+    table: &TypeTable,
+    ty: TypeId,
+    depth: usize,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+    lanes: &mut Vec<TypeId>,
+    has_nested_or_scalar_ref: &mut bool,
+) -> Option<ClosureNode> {
+    let desc = table.get(ty)?;
+    if !desc.layout.is_sized() || desc.layout.needs_drop() {
+        return None;
+    }
+    if desc.layout.is_zst() {
+        return Some(ClosureNode::Zst { ty });
+    }
+    let (inner_ty, by_ref) = match (&desc.kind, desc.boundary(), desc.js.transparent) {
+        (TypeKind::Reference { pointee, mutable }, PinnedBoundary::None, None) => {
+            (*pointee, Some((ty, *mutable)))
+        }
+        _ => (ty, None),
+    };
+    if let Some((ref_ty, false)) = by_ref {
+        if desc.js.pointer_form == Some(PointerForm::Slot)
+            && is_freeze_flattenable_scalar(table, inner_ty)
+        {
+            if lanes.len() >= MAX_CLOSURE_FLAT_LANES {
+                return None;
+            }
+            lanes.push(inner_ty);
+            *has_nested_or_scalar_ref = true;
+            return Some(ClosureNode::ScalarRef {
+                ref_ty,
+                pointee_ty: inner_ty,
+            });
+        }
+    }
+    let inner_desc = table.get(inner_ty)?;
+    if depth < MAX_CLOSURE_FLAT_DEPTH
+        && matches!(inner_desc.kind, TypeKind::Closure { .. })
+        && inner_desc.layout.is_sized()
+        && !inner_desc.layout.is_zst()
+        && !inner_desc.layout.needs_drop()
+        && inner_desc.abi() != NominalAbi::C
+        && inner_desc.boundary() == PinnedBoundary::None
+        && !inner_desc.candidate().is_special_repr()
+        && inner_desc.boundary_kind() == BoundaryKind::None
+        && inner_desc.js.transparent.is_none()
+        && inner_desc.js.unsized_tail.is_none()
+        && !is_opaque_native_type(opaque_types, table, inner_ty)
+        && (by_ref.is_none() || inner_desc.js.is_indirect)
+    {
+        let upvar_tys = candidates::variant_shape(table, inner_ty, 0)?;
+        if upvar_tys.len() <= MAX_CLOSURE_FLAT_LANES
+            && candidates::field_reads_resolve(table, inner_ty, 0, upvar_tys.len())
+        {
+            if depth > 0 {
+                *has_nested_or_scalar_ref = true;
+            }
+            let mut upvars = Vec::with_capacity(upvar_tys.len());
+            for upvar_ty in upvar_tys {
+                let child = build_closure_node(
+                    table,
+                    upvar_ty,
+                    depth + 1,
+                    opaque_types,
+                    lanes,
+                    has_nested_or_scalar_ref,
+                )?;
+                upvars.push(child);
+            }
+            return Some(ClosureNode::Closure {
+                ty: inner_ty,
+                by_ref,
+                upvars,
+            });
+        }
+    }
+    // Depth 0 must be a Closure root.
+    if depth == 0 {
+        return None;
+    }
+    if desc.js.needs_clone || lanes.len() >= MAX_CLOSURE_FLAT_LANES {
+        return None;
+    }
+    lanes.push(ty);
+    Some(ClosureNode::Value { ty })
+}
+
+/// Builds a recursive read-only `ClosureFlat` capture tree for a `Closure`, `&Closure`, or
+/// `&mut Closure` parameter when it contains at least one nested `Closure` (depth `<= 3`) or
+/// immutable `Freeze` `&Scalar` capture.
+pub(super) fn closure_flat_shape_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<(ClosureNode, Vec<TypeId>)> {
+    let mut lanes = Vec::new();
+    let mut has_nested_or_scalar_ref = false;
+    let node = build_closure_node(
+        table,
+        ty,
+        0,
+        opaque_types,
+        &mut lanes,
+        &mut has_nested_or_scalar_ref,
+    )?;
+    if !has_nested_or_scalar_ref || lanes.is_empty() || lanes.len() > MAX_CLOSURE_FLAT_LANES {
+        return None;
+    }
+    Some((node, lanes))
+}
+
+/// Fallback flat parameter shape for a `Closure` when strict read-only `ClosureFlat` auditing
+/// rejects it (falls back to 1-level `Aggregate` or `Recursive` if valid).
+pub(super) fn flat_param_fallback_without_closure_flat(
+    table: &TypeTable,
+    ty: TypeId,
+    written: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<FlatParam> {
+    let unpeeled_desc = table.get(ty)?;
+    let (aggregate, by_ref, mutable) = match (
+        &unpeeled_desc.kind,
+        unpeeled_desc.boundary(),
+        unpeeled_desc.js.transparent,
+    ) {
+        (TypeKind::Reference { pointee, mutable }, PinnedBoundary::None, None) => {
+            (*pointee, true, *mutable)
+        }
+        _ => (ty, false, false),
+    };
+    if by_ref {
+        let agg_desc = table.get(aggregate)?;
+        if !agg_desc.js.is_indirect || !matches!(agg_desc.kind, TypeKind::Closure { .. }) {
+            return None;
+        }
+        let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
+        let access = if mutable {
+            ParamAccess::MutRef {
+                written_mask: if written {
+                    ParamAccess::all_written_mask(&passed)
+                } else {
+                    0
+                },
+            }
+        } else {
+            ParamAccess::SharedRef
+        };
+        return Some(FlatParam::aggregate(aggregate, field_tys, passed, access));
+    }
+    if !matches!(unpeeled_desc.kind, TypeKind::Closure { .. }) {
+        return None;
+    }
+    if let Some(recursive) = recursive_shape_with_opaque(table, aggregate, opaque_types) {
+        return Some(FlatParam::recursive_param(aggregate, recursive));
+    }
+    let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
+    Some(FlatParam::aggregate(
+        aggregate,
+        field_tys,
+        passed,
+        ParamAccess::ByValue,
+    ))
+}
+
 /// Declaration-order fields and the non-zero-sized lanes of a fixed aggregate shape.
 fn flat_shape_with_opaque(
     table: &TypeTable,
@@ -2439,6 +2685,11 @@ pub(super) fn shape_agrees_with_ref_check(
         }
         FlatParamKind::Recursive(recursive) => {
             recursive_shape_with_opaque(types, shape.ty, opaque_types).as_ref() == Some(recursive)
+        }
+        FlatParamKind::ClosureFlat { node, lanes } => {
+            closure_flat_shape_with_opaque(types, node.outer_ty(), opaque_types).is_some_and(
+                |(other_node, other_lanes)| other_node == *node && other_lanes == *lanes,
+            )
         }
         FlatParamKind::Aggregate {
             field_tys,
@@ -2882,5 +3133,168 @@ mod v6_2d_tests {
                 ..
             } if passed == &[0, 1]
         ));
+    }
+
+    #[test]
+    fn closure_flat_flattens_nested_closures_and_readonly_scalar_refs_with_depth_bound() {
+        use std::num::NonZeroU64;
+        let mut table = TypeTable::new();
+        let bool_ty = TypeId(10);
+        let u32_ty = TypeId(11);
+        let ref_bool_ty = TypeId(12);
+        let ref_u32_ty = TypeId(13);
+        let mut_ref_u32_ty = TypeId(14);
+        let inner_clos = TypeId(15);
+        let outer_clos = TypeId(16);
+        let mut_ref_outer = TypeId(17);
+
+        let plain_js = |id: TypeId, is_indirect: bool, ptr: Option<PointerForm>| JsFacts {
+            int: None,
+            is_indirect,
+            needs_clone: is_indirect,
+            crosses_transparent_union: false,
+            transparent: None,
+            unsized_tail: None,
+            peeled: id,
+            enum_repr: None,
+            pointer_form: ptr,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        table.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: plain_js(bool_ty, false, None),
+        });
+        table.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..plain_js(u32_ty, false, None)
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: ref_bool_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: bool_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: plain_js(ref_bool_ty, false, Some(PointerForm::Slot)),
+        });
+        table.insert(TypeDescriptor {
+            id: ref_u32_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: plain_js(ref_u32_ty, false, Some(PointerForm::Slot)),
+        });
+        table.insert(TypeDescriptor {
+            id: mut_ref_u32_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: plain_js(mut_ref_u32_ty, false, Some(PointerForm::Slot)),
+        });
+        table.insert(TypeDescriptor {
+            id: inner_clos,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 0x1111,
+                },
+                upvars: vec![ref_bool_ty, ref_u32_ty, mut_ref_u32_ty],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: ref_bool_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: ref_u32_ty,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(2),
+                        ty: mut_ref_u32_ty,
+                        offset: 8,
+                    },
+                ],
+                ..plain_js(inner_clos, true, None)
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: outer_clos,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 0x2222,
+                },
+                upvars: vec![inner_clos],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: inner_clos,
+                    offset: 0,
+                }],
+                ..plain_js(outer_clos, true, None)
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: mut_ref_outer,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: outer_clos,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: plain_js(mut_ref_outer, false, Some(PointerForm::Thin)),
+        });
+
+        let flat = flat_param(&table, mut_ref_outer, true)
+            .expect("&mut OuterClosure(InnerClosure(&bool, &u32, &mut u32)) must flatten");
+        match flat.kind {
+            FlatParamKind::ClosureFlat { node, lanes } => {
+                // `&bool` -> `bool`, `&u32` -> `u32`, `&mut u32` -> kept as `&mut u32` Value!
+                assert_eq!(lanes, vec![bool_ty, u32_ty, mut_ref_u32_ty]);
+                assert!(matches!(
+                    node,
+                    ClosureNode::Closure {
+                        ty,
+                        by_ref: Some((_, true)),
+                        ref upvars,
+                    } if ty == outer_clos && upvars.len() == 1
+                ));
+            }
+            other => panic!("expected FlatParamKind::ClosureFlat, got {other:?}"),
+        }
     }
 }

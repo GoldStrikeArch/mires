@@ -1162,6 +1162,7 @@ fn emit_clone_copy_and_host_impls(
             impl #impl_generics #rt::HostSealed for #ident #ty_generics #where_clause {}
 
             impl #impl_generics #rt::HostValue for #ident #ty_generics #where_clause {
+                #[inline(always)]
                 fn accepts(value: #rt::JsValue) -> bool {
                     value.is_object()
                 }
@@ -1225,6 +1226,7 @@ fn emit_clone_copy_and_host_impls(
             impl #impl_generics #rt::HostSealed for #ident #ty_generics #hv_where {}
 
             impl #impl_generics #rt::HostValue for #ident #ty_generics #hv_where {
+                #[inline(always)]
                 fn accepts(value: #rt::JsValue) -> bool {
                     value.is_object()
                 }
@@ -1235,6 +1237,7 @@ fn emit_clone_copy_and_host_impls(
             impl #impl_generics #rt::HostSealed for #ident #ty_generics #where_clause {}
 
             impl #impl_generics #rt::HostValue for #ident #ty_generics #where_clause {
+                #[inline(always)]
                 fn accepts(value: #rt::JsValue) -> bool {
                     value.is_object()
                 }

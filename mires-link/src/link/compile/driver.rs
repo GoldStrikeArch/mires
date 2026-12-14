@@ -4102,6 +4102,22 @@ impl<'a> PhaseABuilt<'a> {
                     self.core.opts.is_optimized().then_some(&mut table_undo),
                 )
             });
+            if self.core.opts.is_optimized() {
+                let dso_touched = crate::profile::time("lane.B1.dead_static_once", || {
+                    crate::opt::dead_static_once::run(
+                        self.core.table,
+                        &mut self.funcs,
+                        &self.core.live,
+                        self.core.opts,
+                        &self.core.indexes.items,
+                    )
+                });
+                if !dso_touched.is_empty() {
+                    if let Some(cache) = o_cache.as_mut() {
+                        cache.mark_dirty(dso_touched);
+                    }
+                }
+            }
             self.core
                 .refresh_str_prov_string_obs(&self.funcs, &empty_native_bodies);
             let passes = PassConfig::from_opts(self.core.opts);
@@ -4351,6 +4367,26 @@ impl<'a> PhaseABuilt<'a> {
                 }
             }
             self.funcs.extend(excluded);
+        }
+
+        // Whole-program React SSA memoization (custom-hook `c(N)` memoization + verified
+        // event-only `Callback` stabilization): runs after post-repr `o_group` + `prune_drops`,
+        // before `plan_abi_phase_b2`.
+        if self.core.opts.is_optimized() {
+            let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+            let memo_touched = crate::profile::time("lane.B1.react_memo", || {
+                crate::opt::react_memo::run(
+                    self.core.table,
+                    &mut self.funcs,
+                    &self.core.live,
+                    &self.core.indexes.items,
+                )
+            });
+            self.funcs.extend(excluded);
+            if !memo_touched.is_empty() {
+                effects.mark_stale();
+                repr.outcome_mut().touched.extend(memo_touched);
+            }
         }
 
         let region_plan = crate::profile::time("lane.B1.fat_region_plan", || {

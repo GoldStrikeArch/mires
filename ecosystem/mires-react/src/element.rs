@@ -13,12 +13,14 @@ pub struct Element(HostHandle);
 
 impl Element {
     /// Views this element as a [`ReactNode`].
+    #[inline(always)]
     #[must_use]
     pub fn as_node(self) -> ReactNode {
         ReactNode(self.0)
     }
 
     /// Consumes this element handle and returns it as an opaque [`JsValue`].
+    #[inline(always)]
     #[must_use]
     pub fn into_value(self) -> JsValue {
         self.as_value()
@@ -26,6 +28,7 @@ impl Element {
 }
 
 impl From<Element> for ReactNode {
+    #[inline(always)]
     fn from(element: Element) -> Self {
         element.as_node()
     }
@@ -41,12 +44,14 @@ pub struct ReactNode(HostHandle);
 
 impl ReactNode {
     /// Returns an empty React node (`null`), which renders nothing.
+    #[inline(always)]
     #[must_use]
     pub fn empty() -> Self {
         Self::from_value(JsValue::null())
     }
 
     /// Wraps a Rust string slice as a React text node.
+    #[inline(always)]
     #[must_use]
     pub fn text(text: &str) -> Self {
         if crate::ssr::is_ssr_active() {
@@ -56,6 +61,7 @@ impl ReactNode {
     }
 
     /// Wraps an arbitrary [`JsValue`] as a [`ReactNode`].
+    #[inline(always)]
     #[must_use]
     pub fn from_value(value: JsValue) -> Self {
         Self::from_value_unchecked(value)

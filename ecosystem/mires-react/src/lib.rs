@@ -489,8 +489,8 @@ mod tests {
     #[test]
     fn memo_dep_and_memo_slot_autoref_dispatch_work_for_known_and_custom_types() {
         use crate::__private::{
-            memo_eval_probe, MemoCache, MemoDep, MemoDepFallback as _, MemoDepProbe,
-            MemoEvalBoxed as _, MemoSlot, MemoSlotBoxed as _, MemoSlotProbe,
+            memo_eval_probe, MemoCache, MemoDep, MemoDepFallback as _, MemoDepProbe, MemoSlot,
+            MemoSlotBoxed as _, MemoSlotProbe,
         };
 
         #[derive(Clone)]
@@ -521,6 +521,9 @@ mod tests {
         assert_memo_dep::<JsString>();
         assert_memo_dep::<JsValue>();
         assert_memo_dep::<JsObject>();
+        assert_memo_dep::<mires::JsArray<JsValue>>();
+        assert_memo_dep::<mires::JsArray<i32>>();
+        assert_memo_dep::<()>();
         assert_memo_dep::<Element>();
         assert_memo_dep::<ReactNode>();
         assert_memo_dep::<NodeRef>();
@@ -569,6 +572,10 @@ mod tests {
         assert_memo_slot::<ReactNode>();
         assert_memo_slot::<JsValue>();
         assert_memo_slot::<JsString>();
+        assert_memo_slot::<JsObject>();
+        assert_memo_slot::<HostHandle>();
+        assert_memo_slot::<mires::JsArray<JsValue>>();
+        assert_memo_slot::<mires::JsArray<i32>>();
         assert_memo_slot::<bool>();
         assert_memo_slot::<i8>();
         assert_memo_slot::<i16>();
@@ -685,6 +692,8 @@ mod tests {
                 let active = kc.begin_list();
                 let prev = active.get_prev(key);
                 let _sub = crate::__private::KeyedCache::entry_child_cache(prev, 0);
+                let _inner = crate::__private::KeyedCache::entry_inner_cache(prev, 1, 4);
+                active.touch_hit(key);
                 active.put_next(key, crate::__private::arr1(el.as_value()));
             }
             let _ = crate::__private::set_fresh_element_key(el, key);
@@ -700,6 +709,104 @@ mod tests {
             let _ = crate::__private::ssr_html_node(frag);
         }
         let _keep: fn(Element, ReactNode, Component<i32>) = check_phase_b_helpers;
+    }
+
+    #[test]
+    fn deref_chain_memo_eq_eval_and_export_probes_dispatch_cleanly() {
+        use crate::__private::{
+            export_decode_probe, extern_prop_probe, memo_eq_probe, memo_eval_probe, DepSlot,
+            MemoCache, RawExportProps, ValueSlot,
+        };
+
+        #[derive(Clone)]
+        struct CustomStruct {
+            _id: u32,
+        }
+        #[derive(Clone, PartialEq)]
+        struct EqStruct {
+            id: u32,
+        }
+        struct NonCloneStruct {
+            _id: u32,
+        }
+
+        let owned = String::from("owned");
+        let custom = CustomStruct { _id: 99 };
+        let custom_vec = vec![1_i32, 2, 3];
+        let eq_val = EqStruct { id: 42 };
+        let non_clone = NonCloneStruct { _id: 5 };
+        let eq_ref: &EqStruct = &eq_val;
+        let eq_double_ref: &&EqStruct = &eq_ref;
+        let slice_ref: &[i32] = custom_vec.as_slice();
+        let non_eq_ref: &CustomStruct = &custom;
+        let opt_ref: Option<&EqStruct> = Some(&eq_val);
+        let vec_refs: Vec<&EqStruct> = vec![&eq_val];
+        let empty_els: Vec<Element> = Vec::new();
+        let empty_nodes: Vec<ReactNode> = Vec::new();
+
+        // Borrowck-safe bypass for non-`'static` references and `!Clone` values in `MemoEvalProbe`.
+        assert!(!memo_eval_probe(|| NonCloneStruct { _id: 3 }).is_direct_eval());
+        {
+            let local_str = String::from("local");
+            let local_item = EqStruct { id: 7 };
+            let local_ref: &str = local_str.as_str();
+            let local_opt: Option<&EqStruct> = Some(&local_item);
+            let local_vec: Vec<&EqStruct> = vec![&local_item];
+            assert!(!memo_eval_probe(|| local_ref).is_direct_eval());
+            assert!(!memo_eval_probe(|| &local_item).is_direct_eval());
+            assert!(!memo_eval_probe(|| local_opt).is_direct_eval());
+            assert!(!memo_eval_probe(|| local_vec).is_direct_eval());
+        }
+
+        // 8-tier `MemoEqProbe` dispatch verification (zero `&&`, zero borrowck failures).
+        assert_eq!(memo_eq_probe(&42_i32).eq_tier(), 1);
+        assert_eq!(memo_eq_probe(&owned).eq_tier(), 1);
+        assert_eq!(memo_eq_probe(&empty_els).eq_tier(), 2);
+        assert_eq!(memo_eq_probe(&empty_nodes).eq_tier(), 2);
+        assert_eq!(memo_eq_probe(&eq_double_ref).eq_tier(), 3);
+        assert_eq!(memo_eq_probe(&eq_ref).eq_tier(), 4);
+        assert_eq!(memo_eq_probe(&slice_ref).eq_tier(), 5);
+        assert_eq!(memo_eq_probe(&non_eq_ref).eq_tier(), 5);
+        assert_eq!(memo_eq_probe(&opt_ref).eq_tier(), 6);
+        assert_eq!(memo_eq_probe(&vec_refs).eq_tier(), 6);
+        assert_eq!(memo_eq_probe(&custom_vec).eq_tier(), 7);
+        assert_eq!(memo_eq_probe(&eq_val).eq_tier(), 7);
+        assert_eq!(memo_eq_probe(&custom).eq_tier(), 8);
+        assert_eq!(memo_eq_probe(&non_clone).eq_tier(), 8);
+
+        assert!(export_decode_probe::<Vec<i32>>().is_cached());
+        assert!(!export_decode_probe::<NonCloneStruct>().is_cached());
+        assert!(extern_prop_probe(42_i32).is_direct_prop());
+        assert!(extern_prop_probe(String::from("hi")).is_direct_prop());
+        assert!(!extern_prop_probe(CustomStruct { _id: 1 }).is_direct_prop());
+
+        fn check_new_probe_helpers(key: JsValue, dirty: bool) {
+            let cache = MemoCache::new(8);
+            let dep0 = DepSlot::new(0);
+            let _slot_raw = cache.get_slot_raw(0);
+            let _cb1 =
+                cache.eval_callback(ValueSlot::<Callback<i32>>::new(2), dirty, || |_n: i32| {});
+            let _cb2 = cache
+                .eval_event_callback(ValueSlot::<Callback<i32>>::new(2), dirty, || |_n: i32| {});
+            let _eq_chk = memo_eq_probe(&42_i32).check_dep(cache, dep0);
+            memo_eq_probe(&42_i32).store_dep(cache, dep0, _eq_chk);
+            let _raw_type_check: Option<RawExportProps<CustomStruct>> = None;
+            crate::__private::assert_props_object(key);
+            let _: CustomStruct = export_decode_probe::<CustomStruct>().decode_cached(
+                cache,
+                dep0,
+                ValueSlot::new(4),
+                key,
+            );
+            let _: NonCloneStruct = export_decode_probe::<NonCloneStruct>().decode_cached(
+                cache,
+                dep0,
+                ValueSlot::new(4),
+                key,
+            );
+            let _ = extern_prop_probe(42_i32).into_extern_prop();
+        }
+        let _keep: fn(JsValue, bool) = check_new_probe_helpers;
     }
 
     #[test]

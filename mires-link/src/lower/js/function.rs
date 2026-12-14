@@ -986,12 +986,13 @@ fn try_lower_slice_sort_verified(
     use mires_object::jir::types::TypeKind;
 
     if physical.is_some()
-        || func.params().len() != 2
+        || func.params().len() < 2
         || func.sig.abi.caller_location
         || func.sig.abi.spread.is_some()
     {
         return Ok(None);
     }
+    let capture_count = func.params().len() - 1;
     let Some(&slice_ref_ty) = func.sig.arguments.first() else {
         return Ok(None);
     };
@@ -1011,7 +1012,16 @@ fn try_lower_slice_sort_verified(
     if !elem_desc.layout.is_sized() {
         return Ok(None);
     }
-    let params = vec!["_v".to_owned(), "_is_less".to_owned()];
+    let capture_params: Vec<String> = if capture_count == 1 {
+        vec!["_is_less".to_owned()]
+    } else {
+        (0..capture_count)
+            .map(|i| format!("_is_less_{i}"))
+            .collect()
+    };
+    let params: Vec<String> = std::iter::once("_v".to_owned())
+        .chain(capture_params.iter().cloned())
+        .collect();
     if elem_desc.layout.is_zst() {
         let decl = jsast::function(input.name.as_str(), params, vec![jsast::ret_void()]);
         return finish(
@@ -1032,18 +1042,30 @@ fn try_lower_slice_sort_verified(
         for op in block.all_ops() {
             if let OpKind::Call {
                 callee: RCallee::Direct { item, link_name },
+                args,
                 semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
                 ..
             } = &op.kind
             {
-                cmp_target = Some((*item, *link_name));
+                cmp_target = Some((*item, *link_name, args.clone()));
                 break 'search;
             }
         }
     }
-    let Some((cmp_item, cmp_link_name)) = cmp_target else {
+    let Some((cmp_item, cmp_link_name, cmp_args)) = cmp_target else {
         return Ok(None);
     };
+    // Verify `SliceSortCmp` expects the exact 1:1 capture parameters from `SliceSort` followed by
+    // `(a, b)` so flattened comparator signatures never mismatch arity or argument order.
+    let cmp_args_ok = if capture_count == 1 && cmp_args.is_empty() {
+        true
+    } else {
+        cmp_args.len() == capture_count + 2
+            && slice_sort_capture_args_match_params(func, &cmp_args[..capture_count])
+    };
+    if !cmp_args_ok {
+        return Ok(None);
+    }
     let cmp_name = match input.call_retargets.get(&cmp_item) {
         Some(name) => name.as_str().to_owned(),
         None => {
@@ -1053,11 +1075,12 @@ fn try_lower_slice_sort_verified(
             name.to_owned()
         }
     };
-    let is_std_lt = func
-        .sig
-        .arguments
-        .get(1)
-        .is_some_and(|&cmp_ty| is_standard_partial_ord_lt(input, cmp_ty));
+    let is_std_lt = capture_count == 1
+        && func
+            .sig
+            .arguments
+            .get(1)
+            .is_some_and(|&cmp_ty| is_standard_partial_ord_lt(input, cmp_ty));
     let is_indirect = input.table.is_indirect(*elem_ty);
     let body = if let Some(ctor) = int_typed_array_ctor(elem_desc).filter(|_| is_std_lt) {
         // Unboxed integer TypedArray fast path: `TypedArray.prototype.sort()` uses numerical
@@ -1122,12 +1145,26 @@ fn try_lower_slice_sort_verified(
         );
         vec![jsast::expr_stmt(call)]
     } else if !is_indirect && input.opts.is_optimized() {
-        build_monomorphized_direct_slice_sort(&cmp_name)
+        build_monomorphized_direct_slice_sort(&cmp_name, &capture_params)
     } else {
         let helper = if is_indirect {
             "slice_sort_ind"
         } else {
             "slice_sort_val"
+        };
+        let (rt_env, rt_cmp) = if capture_count == 1 {
+            (jsast::id("_is_less"), jsast::id(cmp_name))
+        } else {
+            let mut call_args: Vec<jsast::Expr> = capture_params.iter().map(jsast::id).collect();
+            call_args.push(jsast::id("_a"));
+            call_args.push(jsast::id("_b"));
+            (
+                jsast::null(),
+                jsast::arrow(
+                    vec!["_".to_owned(), "_a".to_owned(), "_b".to_owned()],
+                    jsast::call(jsast::id(cmp_name), call_args),
+                ),
+            )
         };
         let call = jsast::rt_call(
             helper,
@@ -1135,8 +1172,8 @@ fn try_lower_slice_sort_verified(
                 jsast::member(jsast::id("_v"), mires_jsast::ptr::BUF),
                 jsast::member(jsast::id("_v"), mires_jsast::ptr::OFF),
                 jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN),
-                jsast::id("_is_less"),
-                jsast::id(cmp_name),
+                rt_env,
+                rt_cmp,
             ],
         );
         vec![jsast::expr_stmt(call)]
@@ -1163,11 +1200,119 @@ fn try_lower_slice_sort_verified(
 /// `__rt.slice_sort`) gives V8/JSC a monomorphic call site so TurboFan inlines `cmp_name`,
 /// escape-analyzes the reusable `{ $b, $o }` slot views into registers, and hoists closure/vtable
 /// loads out of the comparison loops.
+/// Verifies that the leading `cmp_args` passed to `SliceSortCmp` trace 1:1 in exact order to
+/// `func.params()[1..]` (supporting pass-through `Copy`/`Move`, reborrows, and un-simplified
+/// `abi_flat` `Aggregate`+`BorrowView`+`Deref`+`Field` / `CellAlloc`+`CellStore`+`Deref` chains).
+fn slice_sort_capture_args_match_params(
+    func: &Func,
+    cmp_args: &[mires_jir_ssa::repr::ValueId],
+) -> bool {
+    use mires_jir_ssa::repr::{CellId, OpKind, Proj, Root, ValueId};
+
+    let expected_params = &func.params()[1..];
+    if cmp_args.len() != expected_params.len() {
+        return false;
+    }
+    if cmp_args == expected_params {
+        return true;
+    }
+    let mut def_op: std::collections::BTreeMap<ValueId, &mires_jir_ssa::repr::Op> =
+        std::collections::BTreeMap::new();
+    let mut single_cell_store: std::collections::BTreeMap<CellId, Option<ValueId>> =
+        std::collections::BTreeMap::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                def_op.insert(res, op);
+            }
+            if let OpKind::CellStore { cell, v } = op.kind {
+                single_cell_store
+                    .entry(cell)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(v));
+            }
+        }
+    }
+    let trace_to_param = |mut v: ValueId| -> Option<ValueId> {
+        for _ in 0..16 {
+            if expected_params.contains(&v) {
+                return Some(v);
+            }
+            let op = *def_op.get(&v)?;
+            v = match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.as_slice() == [Proj::Deref] => *src,
+                OpKind::Deref(ptr) => {
+                    let ptr_op = *def_op.get(ptr)?;
+                    match &ptr_op.kind {
+                        OpKind::BorrowView {
+                            root: Root::Value(agg),
+                            path,
+                            ..
+                        } if path.is_empty() => *agg,
+                        OpKind::BorrowView {
+                            root: Root::Cell(cell),
+                            path,
+                            ..
+                        } if path.is_empty() => (*single_cell_store.get(cell)?)?,
+                        _ => return None,
+                    }
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } => {
+                    let mut cur = *base;
+                    for _ in 0..8 {
+                        let base_op = *def_op.get(&cur)?;
+                        match &base_op.kind {
+                            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+                            OpKind::Deref(ptr) => {
+                                let ptr_op = *def_op.get(ptr)?;
+                                if let OpKind::BorrowView {
+                                    root: Root::Value(agg),
+                                    path,
+                                    ..
+                                } = &ptr_op.kind
+                                {
+                                    if path.is_empty() {
+                                        cur = *agg;
+                                        continue;
+                                    }
+                                }
+                                return None;
+                            }
+                            OpKind::Aggregate { fields, .. } => {
+                                cur = *fields.get(*field as usize)?;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    cur
+                }
+                OpKind::CellLoad(cell) => (*single_cell_store.get(cell)?)?,
+                _ => return None,
+            };
+        }
+        expected_params.contains(&v).then_some(v)
+    };
+    cmp_args
+        .iter()
+        .zip(expected_params.iter())
+        .all(|(&arg, &expected)| trace_to_param(arg) == Some(expected))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "structured JS AST emission for monomorphized insertion + bottom-up merge sort"
 )]
-fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
+fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[String]) -> Vec<Stmt> {
     use jsast::{AssignTarget, BinOp, CompoundOp};
     use mires_jsast::ptr::{BUF, LEN, OFF};
 
@@ -1199,7 +1344,12 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
         |off_expr: jsast::Expr| jsast::assign_stmt(AssignTarget::member(id("_sra"), OFF), off_expr);
     let set_rb =
         |off_expr: jsast::Expr| jsast::assign_stmt(AssignTarget::member(id("_srb"), OFF), off_expr);
-    let cmp_call = |a: &str, b: &str| jsast::call(id(cmp_name), vec![id("_is_less"), id(a), id(b)]);
+    let cmp_call = |a: &str, b: &str| {
+        let mut args: Vec<jsast::Expr> = capture_params.iter().map(|p| id(p)).collect();
+        args.push(id(a));
+        args.push(id(b));
+        jsast::call(id(cmp_name), args)
+    };
 
     // len === 2 fast path
     let len2_if = jsast::if_(
@@ -3090,6 +3240,184 @@ mod tests {
         assert!(
             indirect.contains("__rt.slice_sort_ind("),
             "indirect element sort must stay on __rt.slice_sort_ind:\n{indirect}"
+        );
+    }
+
+    #[test]
+    fn flattened_slice_sort_forwards_capture_lanes_directly_and_adapts_indirect() {
+        use crate::lower::NestedClone;
+        use mires_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+        // Flattened multi-capture comparator (`capture_count == 2`): forwards both capture
+        // lanes directly into `my_flat_cmp(_is_less_0, _is_less_1, _sra, _srb)` with zero
+        // wrapper in optimized direct mode, and adapts cleanly for indirect fallback.
+        let run_flat_cmp_case = |indirect_elem: bool| -> String {
+            use mires_object::jir::types::{IntFacts, IntWidth};
+            const F_UNIT: TypeId = TypeId(1);
+            const F_ELEM: TypeId = TypeId(2);
+            const F_SLICE: TypeId = TypeId(3);
+            const F_MUT_SLICE: TypeId = TypeId(4);
+            let f_plain_js = |id: TypeId, is_indirect: bool| JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            };
+            let mut interns = Interns::new();
+            let sort_cmp_str = interns.intern_str("my_flat_cmp");
+            interns.intern_type(TypeDescriptor {
+                id: F_UNIT,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: f_plain_js(F_UNIT, false),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: F_ELEM,
+                name: None,
+                kind: if indirect_elem {
+                    TypeKind::Tuple(vec![F_UNIT])
+                } else {
+                    TypeKind::Integer {
+                        signed: true,
+                        width: IntWidth::W32,
+                    }
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    int: (!indirect_elem).then_some(IntFacts {
+                        signed: true,
+                        width: IntWidth::W32,
+                    }),
+                    ..f_plain_js(F_ELEM, indirect_elem)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: F_SLICE,
+                name: None,
+                kind: TypeKind::Slice(F_ELEM),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: f_plain_js(F_SLICE, false),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: F_MUT_SLICE,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: F_SLICE,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: f_plain_js(F_MUT_SLICE, false),
+            });
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 201,
+                },
+                instantiation: 0,
+            };
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 202,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![F_MUT_SLICE, F_ELEM, F_ELEM],
+                result: F_UNIT,
+            };
+            let mut b = FuncBuilder::new(sort_item, sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _v = b.param(F_MUT_SLICE, OriginId(0));
+            let c0 = b.param(F_ELEM, OriginId(0));
+            let c1 = b.param(F_ELEM, OriginId(0));
+            let dummy = b.op(
+                entry,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 4 }),
+                F_ELEM,
+                OriginId(0),
+            );
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: cmp_item,
+                        link_name: sort_cmp_str,
+                    },
+                    args: vec![c0, c1, dummy, dummy],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                },
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+            let name = JsName::new("test_flat_sort".to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: sort_item,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            });
+            let mut opts = Opts::default();
+            opts.optimizer = crate::opts::OptimizerConfig::on();
+            let items: ItemIndex = BTreeMap::new();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                phase: LoweringPhase::Final {
+                    abi: None,
+                    bigints: None,
+                },
+                call_retargets: &call_retargets,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+                heap: None,
+                nested_clone: NestedClone::default(),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                track_panic_unwind: false,
+            };
+            let lowered = try_lower_slice_sort(&input, &func, None)
+                .expect("lowering succeeds")
+                .expect("flattened slice_sort produces lowered item");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let flat_opt_js = run_flat_cmp_case(false);
+        assert!(
+            flat_opt_js.contains("function test_flat_sort(_v, _is_less_0, _is_less_1)")
+                && flat_opt_js.contains("my_flat_cmp(_is_less_0, _is_less_1, _sra, _srb)"),
+            "optimized flattened slice sort must pass capture lanes directly:\n{flat_opt_js}"
+        );
+        let flat_ind_js = run_flat_cmp_case(true);
+        assert!(
+            flat_ind_js.contains("__rt.slice_sort_ind(")
+                && flat_ind_js.contains("my_flat_cmp(_is_less_0, _is_less_1, _a, _b)"),
+            "indirect flattened slice sort must forward capture lanes through adapter:\n{flat_ind_js}"
         );
     }
 }
