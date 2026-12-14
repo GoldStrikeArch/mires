@@ -186,6 +186,28 @@ impl Suspense {
     pub fn __mires_ssr_render(_props: (ReactNode, ReactNode)) -> crate::__private::SsrHtml {
         crate::__private::ssr_bailout()
     }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_dom_supported() -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_dom_mount(_props: (ReactNode, ReactNode)) -> crate::__private::DomCtrl {
+        unreachable!("invariant: Suspense does not support Direct-DOM mounting")
+    }
+
+    #[doc(hidden)]
+    pub fn __mires_dom_patch(_ctrl: crate::__private::DomCtrl, _props: (ReactNode, ReactNode)) {
+        unreachable!("invariant: Suspense does not support Direct-DOM patching")
+    }
+
+    #[doc(hidden)]
+    pub fn __mires_dom_unmount(_ctrl: crate::__private::DomCtrl) {
+        unreachable!("invariant: Suspense does not support Direct-DOM unmounting")
+    }
 }
 
 /// Converts a static fallback [`Element`]/[`ReactNode`] or an error-receiving closure
@@ -420,5 +442,27 @@ impl ErrorBoundary {
     #[doc(hidden)]
     pub fn __mires_ssr_render(_props: ErrorBoundaryProps) -> crate::__private::SsrHtml {
         crate::__private::ssr_bailout()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_dom_supported() -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __mires_dom_mount(_props: ErrorBoundaryProps) -> crate::__private::DomCtrl {
+        unreachable!("invariant: ErrorBoundary does not support Direct-DOM mounting")
+    }
+
+    #[doc(hidden)]
+    pub fn __mires_dom_patch(_ctrl: crate::__private::DomCtrl, _props: ErrorBoundaryProps) {
+        unreachable!("invariant: ErrorBoundary does not support Direct-DOM patching")
+    }
+
+    #[doc(hidden)]
+    pub fn __mires_dom_unmount(_ctrl: crate::__private::DomCtrl) {
+        unreachable!("invariant: ErrorBoundary does not support Direct-DOM unmounting")
     }
 }

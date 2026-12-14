@@ -120,7 +120,12 @@ impl<T> State<T> {
 ///
 /// Implements `Copy` unconditionally regardless of `T`, so it can be captured freely by multiple
 /// event handlers without `.clone()`.
+#[cfg(mires)]
 pub struct StateSetter<T>(JsFn<(JsValue,), ()>, PhantomData<fn(T)>);
+
+/// Copyable React state setter returned by [`use_state`].
+#[cfg(not(mires))]
+pub struct StateSetter<T>(Option<JsFn<(JsValue,), ()>>, PhantomData<fn(T)>);
 
 impl<T> Clone for StateSetter<T> {
     fn clone(&self) -> Self {
@@ -134,7 +139,16 @@ impl<T: 'static> StateSetter<T> {
     /// Schedules a React state update replacing the state with `next`.
     #[inline(always)]
     pub fn set(&self, next: T) {
-        self.0.call1(HostBox::new(next).as_value());
+        #[cfg(mires)]
+        {
+            self.0.call1(HostBox::new(next).as_value());
+        }
+        #[cfg(not(mires))]
+        {
+            if let Some(f) = self.0 {
+                f.call1(HostBox::new(next).as_value());
+            }
+        }
     }
 
     /// Schedules a functional React state update computing the next state from the latest value.
@@ -143,15 +157,48 @@ impl<T: 'static> StateSetter<T> {
     /// closures and React StrictMode double-invocation.
     #[inline(always)]
     pub fn update(&self, f: impl Fn(&T) -> T + 'static) {
-        let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
-            let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
-            HostBox::new(next).as_value()
-        });
-        self.0.call1(updater.into());
+        #[cfg(mires)]
+        {
+            let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
+                let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
+                HostBox::new(next).as_value()
+            });
+            self.0.call1(updater.into());
+        }
+        #[cfg(not(mires))]
+        {
+            if let Some(setter) = self.0 {
+                let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
+                    let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
+                    HostBox::new(next).as_value()
+                });
+                setter.call1(updater.into());
+            }
+        }
     }
 }
 
 impl<T> StateSetter<T> {
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn from_raw_fn(f: JsFn<(JsValue,), ()>) -> Self {
+        #[cfg(mires)]
+        {
+            Self(f, PhantomData)
+        }
+        #[cfg(not(mires))]
+        {
+            Self(Some(f), PhantomData)
+        }
+    }
+
+    #[cfg(not(mires))]
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn noop_host() -> Self {
+        Self(None, PhantomData)
+    }
+
     #[inline(always)]
     pub(crate) fn dep_value(&self) -> JsValue {
         #[cfg(mires)]
@@ -172,7 +219,7 @@ pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, State
     if crate::ssr::is_ssr_active() {
         return (
             State::from_box_inner(HostBox::new(init())),
-            StateSetter(crate::ssr::noop_setter_fn(), PhantomData),
+            StateSetter::from_raw_fn(crate::ssr::noop_setter_fn()),
         );
     }
     let lazy_init = JsFn::new(move || HostBox::new(init()).as_value());
@@ -181,7 +228,7 @@ pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, State
     let raw_setter = mires::js_slot_get(pair, 1);
     (
         State::from_box_inner(HostBox::<T>::from_value_unchecked(raw_box)),
-        StateSetter(raw_setter.read(), PhantomData),
+        StateSetter::from_raw_fn(raw_setter.read()),
     )
 }
 
@@ -1394,13 +1441,13 @@ js_bindings! {
     fn react_use_effect(effect: JsFn<(), JsValue>, deps: JsValue);
 
     #[js(call = "useLayoutEffect")]
-    fn react_use_layout_effect(effect: JsFn<(), JsValue>, deps: JsValue);
+    pub(crate) fn react_use_layout_effect(effect: JsFn<(), JsValue>, deps: JsValue);
 
     #[js(call = "useMemo")]
     fn react_use_memo(compute: JsFn<(), JsValue>, deps: JsValue) -> JsValue;
 
     #[js(call = "useRef")]
-    fn react_use_ref(initial: JsValue) -> JsValue;
+    pub(crate) fn react_use_ref(initial: JsValue) -> JsValue;
 
     #[js(call = "useTransition")]
     fn react_use_transition() -> JsValue;

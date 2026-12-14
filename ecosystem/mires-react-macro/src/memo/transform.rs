@@ -51,13 +51,13 @@ impl KeyedMode<'_> {
     }
 }
 
-struct DepCheckBundle {
-    check_stmts: Vec<TokenStream>,
-    dirty_exprs: Vec<TokenStream>,
-    store_stmts: Vec<TokenStream>,
+pub(crate) struct DepCheckBundle {
+    pub(crate) check_stmts: Vec<TokenStream>,
+    pub(crate) dirty_exprs: Vec<TokenStream>,
+    pub(crate) store_stmts: Vec<TokenStream>,
 }
 
-fn emit_dep_checks(
+pub(crate) fn emit_dep_checks(
     dep_places: &[DepPlace],
     env: &BindingEnv,
     alloc: &mut SlotAlloc,
@@ -185,7 +185,7 @@ fn emit_dep_checks_with_offset(
     }
 }
 
-fn emit_direct_place_dep_checks(
+pub(super) fn emit_direct_place_dep_checks(
     places: &[DepPlace],
     alloc: &mut SlotAlloc,
     cache_ident: &Ident,
@@ -500,6 +500,19 @@ fn try_transform_imperative_push_pair(
         },
     );
     syn::parse2(quote! { let #outer_pat = #block_expr; }).ok()
+}
+
+/// Transforms a single non-list `let` statement for Direct-DOM patch bodies onto `cache_ident`,
+/// preserving full derived-local memoization, `Callback::new` caching, and `state.with` field deps.
+pub(crate) fn transform_dom_local_stmt(
+    local: Local,
+    rest_stmts: &[Stmt],
+    env: &mut BindingEnv,
+    alloc: &mut SlotAlloc,
+    cache_ident: &Ident,
+) -> Local {
+    let mut mode = KeyedMode::MemoSlot;
+    transform_local_stmt(local, rest_stmts, env, alloc, cache_ident, &mut mode)
 }
 
 fn transform_local_stmt(

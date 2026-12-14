@@ -161,6 +161,13 @@ impl MemoCache {
         }
     }
 
+    /// Re-wraps a raw JS slot array value as a [`MemoCache`].
+    #[inline(always)]
+    #[must_use]
+    pub fn from_raw(raw: JsValue) -> Self {
+        Self(raw)
+    }
+
     /// Reads `$[slot]`.
     #[inline(always)]
     #[must_use]

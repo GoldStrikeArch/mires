@@ -23,9 +23,19 @@ mod transform;
 
 use bindings::{extract_fn_params, is_known_memo_dep_type, prescan_hook_roots};
 use export_sink::apply_export_memo_body;
-pub(crate) use places::{block_tail_is_fresh_unkeyed_html_rsx, collect_param_leaf_deps};
-pub(crate) use purity::{block_has_hook, contains_early_return, is_diverging_tail};
-use purity::{collect_moved_idents, hooks_precede_early_returns};
+pub(crate) use export_sink::sink_export_prop_decodes;
+pub(crate) use places::{
+    block_tail_is_fresh_unkeyed_html_rsx, collect_free_places_expr, collect_free_places_rsx,
+    collect_param_leaf_deps, collect_pat_idents, is_rsx_macro, path_ends_with, unwrap_expr,
+    unwrap_type, PlaceCollector,
+};
+use purity::hooks_precede_early_returns;
+pub(crate) use purity::{
+    block_has_hook, collect_moved_idents, contains_early_return, direct_hook_callee_name,
+    expr_contains_rsx, expr_has_early_return, expr_has_hook, is_diverging_tail, stmt_contains_rsx,
+    stmt_has_cfg, stmt_has_hook, stmt_has_render_side_effect, stmts_mutate_ident,
+};
+pub(crate) use transform::{emit_dep_checks, transform_dom_local_stmt, DepCheckBundle};
 use transform::{transform_stmt_list, try_wrap_whole_component_memo, KeyedMode};
 
 pub(super) const MAX_RSX_SUBTREE_DEPS: usize = 8;
@@ -285,20 +295,20 @@ pub(crate) fn apply_auto_memo_export(
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub(super) struct DepSlotIdx(pub(super) u32);
+pub(crate) struct DepSlotIdx(pub(crate) u32);
 
 impl DepSlotIdx {
-    pub(super) fn tokens(self) -> TokenStream {
+    pub(crate) fn tokens(self) -> TokenStream {
         let idx = self.0;
         quote! { ::mires_react::__private::DepSlot::new(#idx) }
     }
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ValueSlotIdx(pub(super) u32);
+pub(crate) struct ValueSlotIdx(pub(crate) u32);
 
 impl ValueSlotIdx {
-    pub(super) fn tokens(self) -> TokenStream {
+    pub(crate) fn tokens(self) -> TokenStream {
         let idx = self.0;
         quote! { ::mires_react::__private::ValueSlot::new(#idx) }
     }
@@ -315,22 +325,22 @@ impl KeyedSlotIdx {
 }
 
 #[derive(Default)]
-pub(super) struct SlotAlloc {
+pub(crate) struct SlotAlloc {
     pub(super) next: u32,
 }
 
 impl SlotAlloc {
-    pub(super) fn alloc_raw(&mut self) -> u32 {
+    pub(crate) fn alloc_raw(&mut self) -> u32 {
         let slot = self.next;
         self.next += 1;
         slot
     }
 
-    pub(super) fn alloc_dep(&mut self) -> DepSlotIdx {
+    pub(crate) fn alloc_dep(&mut self) -> DepSlotIdx {
         DepSlotIdx(self.alloc_raw())
     }
 
-    pub(super) fn alloc_value(&mut self) -> ValueSlotIdx {
+    pub(crate) fn alloc_value(&mut self) -> ValueSlotIdx {
         ValueSlotIdx(self.alloc_raw())
     }
 
@@ -338,15 +348,15 @@ impl SlotAlloc {
         KeyedSlotIdx(self.alloc_raw())
     }
 
-    pub(super) fn count(&self) -> u32 {
+    pub(crate) fn count(&self) -> u32 {
         self.next
     }
 }
 
-pub(super) struct FnParam<'a> {
-    pub(super) ident: Ident,
-    pub(super) ty: &'a Type,
-    pub(super) is_mut: bool,
+pub(crate) struct FnParam<'a> {
+    pub(crate) ident: Ident,
+    pub(crate) ty: &'a Type,
+    pub(crate) is_mut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -357,13 +367,13 @@ pub(crate) enum DepPlace {
 }
 
 impl DepPlace {
-    pub(super) fn root_name(&self) -> String {
+    pub(crate) fn root_name(&self) -> String {
         match self {
             Self::Ident(id) | Self::Field(id, _) | Self::TupleIndex(id, _) => id.to_string(),
         }
     }
 
-    pub(super) fn to_expr_tokens(&self) -> TokenStream {
+    pub(crate) fn to_expr_tokens(&self) -> TokenStream {
         match self {
             Self::Ident(id) => quote! { #id },
             Self::Field(base, field) => quote! { #base.#field },
@@ -387,7 +397,7 @@ impl DepPlace {
 }
 
 #[derive(Clone)]
-pub(super) enum BindingState {
+pub(crate) enum BindingState {
     Reactive {
         known_non_dep: bool,
         root_sources: BTreeSet<String>,
@@ -457,19 +467,19 @@ impl BindingState {
     }
 }
 
-pub(super) struct BindingEnv {
-    pub(super) bindings: BTreeMap<String, BindingState>,
-    pub(super) all_root_sources: BTreeSet<String>,
-    pub(super) moved_idents: BTreeSet<String>,
+pub(crate) struct BindingEnv {
+    pub(crate) bindings: BTreeMap<String, BindingState>,
+    pub(crate) all_root_sources: BTreeSet<String>,
+    pub(crate) moved_idents: BTreeSet<String>,
 }
 
-pub(super) struct EffectiveDeps {
-    pub(super) places: Vec<DepPlace>,
-    pub(super) root_sources: BTreeSet<String>,
+pub(crate) struct EffectiveDeps {
+    pub(crate) places: Vec<DepPlace>,
+    pub(crate) root_sources: BTreeSet<String>,
 }
 
 impl BindingEnv {
-    pub(super) fn new(params: &[FnParam<'_>], stmts: &[Stmt]) -> Self {
+    pub(crate) fn new(params: &[FnParam<'_>], stmts: &[Stmt]) -> Self {
         let mut bindings = BTreeMap::new();
         let mut all_root_sources = BTreeSet::new();
         let moved_idents = collect_moved_idents(stmts);
@@ -510,7 +520,7 @@ impl BindingEnv {
         }
     }
 
-    pub(super) fn new_for_export(params: &[ExportMemoParam<'_>], stmts: &[Stmt]) -> Self {
+    pub(crate) fn new_for_export(params: &[ExportMemoParam<'_>], stmts: &[Stmt]) -> Self {
         let mut bindings = BTreeMap::new();
         let mut all_root_sources = BTreeSet::new();
         let moved_idents = collect_moved_idents(stmts);
@@ -551,7 +561,7 @@ impl BindingEnv {
         }
     }
 
-    pub(super) fn known_locals(&self) -> BTreeSet<String> {
+    pub(crate) fn known_locals(&self) -> BTreeSet<String> {
         self.bindings.keys().cloned().collect()
     }
 
@@ -583,7 +593,7 @@ impl BindingEnv {
         !self.moved_idents.contains(name)
     }
 
-    pub(super) fn register_reactive_root(&mut self, name: String, known_non_dep: bool) {
+    pub(crate) fn register_reactive_root(&mut self, name: String, known_non_dep: bool) {
         let mut root_sources = BTreeSet::new();
         root_sources.insert(name.clone());
         self.all_root_sources.insert(name.clone());
@@ -602,13 +612,13 @@ impl BindingEnv {
         );
     }
 
-    pub(super) fn register_state(&mut self, name: String, state: BindingState) {
+    pub(crate) fn register_state(&mut self, name: String, state: BindingState) {
         self.bindings.insert(name, state);
     }
 
     /// Resolves raw free places into probeable effective dependencies, rejecting impure bindings
     /// cleanly while preserving O(1) `raw_js_dep` and `producer_slot` handles.
-    pub(super) fn resolve_effective_deps(&self, raw: &[DepPlace]) -> Option<EffectiveDeps> {
+    pub(crate) fn resolve_effective_deps(&self, raw: &[DepPlace]) -> Option<EffectiveDeps> {
         let mut places: Vec<DepPlace> = Vec::new();
         let mut root_sources: BTreeSet<String> = BTreeSet::new();
 
@@ -694,11 +704,11 @@ impl BindingEnv {
         })
     }
 
-    pub(super) fn is_strict_subset(&self, roots: &BTreeSet<String>) -> bool {
+    pub(crate) fn is_strict_subset(&self, roots: &BTreeSet<String>) -> bool {
         roots.len() < self.all_root_sources.len()
     }
 
-    pub(super) fn has_value_derived_dep(&self, places: &[DepPlace]) -> bool {
+    pub(crate) fn has_value_derived_dep(&self, places: &[DepPlace]) -> bool {
         places.iter().any(|p| {
             self.bindings
                 .get(&p.root_name())
@@ -706,7 +716,7 @@ impl BindingEnv {
         })
     }
 
-    pub(super) fn has_expensive_export_dep(&self, raw: &[DepPlace]) -> bool {
+    pub(crate) fn has_expensive_export_dep(&self, raw: &[DepPlace]) -> bool {
         raw.iter().any(|p| {
             matches!(
                 self.bindings.get(&p.root_name()),
@@ -720,7 +730,7 @@ impl BindingEnv {
     }
 }
 
-pub(super) fn push_unique_place(places: &mut Vec<DepPlace>, candidate: DepPlace) {
+pub(crate) fn push_unique_place(places: &mut Vec<DepPlace>, candidate: DepPlace) {
     match &candidate {
         DepPlace::Field(base, _) | DepPlace::TupleIndex(base, _) => {
             let base_str = base.to_string();

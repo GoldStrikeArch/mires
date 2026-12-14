@@ -60,7 +60,7 @@ pub(super) fn stmt_has_early_return(stmt: &Stmt) -> bool {
     }
 }
 
-pub(super) fn expr_has_early_return(expr: &Expr) -> bool {
+pub(crate) fn expr_has_early_return(expr: &Expr) -> bool {
     match expr {
         Expr::Return(_) => true,
         // Closures have their own return target.
@@ -108,7 +108,7 @@ pub(crate) fn block_has_hook(block: &Block) -> bool {
     block.stmts.iter().any(stmt_has_hook)
 }
 
-pub(super) fn stmt_has_hook(stmt: &Stmt) -> bool {
+pub(crate) fn stmt_has_hook(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
             expr_has_hook(&init.expr)
@@ -119,7 +119,7 @@ pub(super) fn stmt_has_hook(stmt: &Stmt) -> bool {
     }
 }
 
-pub(super) fn direct_hook_callee_name(expr: &Expr) -> Option<String> {
+pub(crate) fn direct_hook_callee_name(expr: &Expr) -> Option<String> {
     let Expr::Call(call) = unwrap_expr(expr) else {
         return None;
     };
@@ -134,7 +134,7 @@ pub(super) fn direct_hook_callee_name(expr: &Expr) -> Option<String> {
     }
 }
 
-pub(super) fn expr_has_hook(expr: &Expr) -> bool {
+pub(crate) fn expr_has_hook(expr: &Expr) -> bool {
     if direct_hook_callee_name(expr).is_some() {
         return true;
     }
@@ -181,7 +181,7 @@ pub(super) fn expr_has_hook(expr: &Expr) -> bool {
     }
 }
 
-pub(super) fn stmt_has_cfg(stmt: &Stmt) -> bool {
+pub(crate) fn stmt_has_cfg(stmt: &Stmt) -> bool {
     let attrs = match stmt {
         Stmt::Local(l) => &l.attrs,
         Stmt::Expr(e, _) => expr_attrs(e),
@@ -205,7 +205,7 @@ pub(super) fn expr_attrs(expr: &Expr) -> &[syn::Attribute] {
     }
 }
 
-pub(super) fn stmt_has_render_side_effect(stmt: &Stmt, env: &BindingEnv) -> bool {
+pub(crate) fn stmt_has_render_side_effect(stmt: &Stmt, env: &BindingEnv) -> bool {
     match stmt {
         Stmt::Local(l) => l
             .init
@@ -544,7 +544,7 @@ pub(super) fn is_assign_binop(op: &BinOp) -> bool {
     )
 }
 
-pub(super) fn expr_contains_rsx(expr: &Expr) -> bool {
+pub(crate) fn expr_contains_rsx(expr: &Expr) -> bool {
     match expr {
         Expr::Macro(m) => is_rsx_macro(m),
         Expr::Call(c) => c.args.iter().any(expr_contains_rsx),
@@ -570,7 +570,7 @@ pub(super) fn expr_contains_rsx(expr: &Expr) -> bool {
     }
 }
 
-pub(super) fn stmt_contains_rsx(stmt: &Stmt) -> bool {
+pub(crate) fn stmt_contains_rsx(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Local(l) => l.init.as_ref().is_some_and(|i| expr_contains_rsx(&i.expr)),
         Stmt::Expr(e, _) => expr_contains_rsx(e),
@@ -581,7 +581,7 @@ pub(super) fn stmt_contains_rsx(stmt: &Stmt) -> bool {
 
 /// Conservatively collects identifiers that appear in potential move positions across `stmts`
 /// (anything other than `&ident` or the receiver of a known read-only method call).
-pub(super) fn collect_moved_idents(stmts: &[Stmt]) -> BTreeSet<String> {
+pub(crate) fn collect_moved_idents(stmts: &[Stmt]) -> BTreeSet<String> {
     let mut moved = BTreeSet::new();
     for stmt in stmts {
         scan_moved_stmt(stmt, &mut moved);
@@ -789,7 +789,7 @@ pub(super) fn expr_has_mut_ref_or_closure(expr: &Expr) -> bool {
     }
 }
 
-pub(super) fn stmts_mutate_ident(stmts: &[Stmt], target: &str) -> bool {
+pub(crate) fn stmts_mutate_ident(stmts: &[Stmt], target: &str) -> bool {
     let mut target_set = BTreeSet::new();
     target_set.insert(target.to_owned());
     stmts.iter().any(|s| stmt_mutates_any(s, &target_set))

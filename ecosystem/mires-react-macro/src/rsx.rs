@@ -188,7 +188,7 @@ impl ReactEventKind {
         }
     }
 
-    fn type_ident(self) -> Ident {
+    pub(crate) fn type_ident(self) -> Ident {
         format_ident!("{}", self.type_name())
     }
 }
@@ -1428,7 +1428,7 @@ fn expand_component<E: NodeExpander>(comp: &ComponentElement, expander: &mut E) 
     }
 }
 
-fn is_closure_expr(mut expr: &Expr) -> bool {
+pub(crate) fn is_closure_expr(mut expr: &Expr) -> bool {
     loop {
         match expr {
             Expr::Closure(_) => return true,

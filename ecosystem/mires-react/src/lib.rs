@@ -9,6 +9,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod dom;
+mod dom_island;
 pub mod element;
 pub mod events;
 pub mod hooks;

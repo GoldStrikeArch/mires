@@ -79,7 +79,7 @@ pub(crate) fn generate_ssr_companion(
     }
 }
 
-fn type_mentions_react_node_or_el(ty: &Type) -> bool {
+pub(crate) fn type_mentions_react_node_or_el(ty: &Type) -> bool {
     match ty {
         Type::Path(tp) => tp.path.segments.iter().any(|seg| {
             let name = seg.ident.to_string();
@@ -730,7 +730,7 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
     }
 }
 
-fn react_prop_to_html_attr(js_name: &str) -> &str {
+pub(crate) fn react_prop_to_html_attr(js_name: &str) -> &str {
     match js_name {
         "className" => "class",
         "htmlFor" => "for",
@@ -756,7 +756,7 @@ fn react_prop_to_html_attr(js_name: &str) -> &str {
     }
 }
 
-fn is_html_boolean_attr(html_name: &str) -> bool {
+pub(crate) fn is_html_boolean_attr(html_name: &str) -> bool {
     matches!(
         html_name,
         "disabled"
@@ -784,7 +784,7 @@ fn is_html_boolean_attr(html_name: &str) -> bool {
     )
 }
 
-fn is_void_html_tag(tag: &str) -> bool {
+pub(crate) fn is_void_html_tag(tag: &str) -> bool {
     matches!(
         tag,
         "area"
@@ -804,7 +804,7 @@ fn is_void_html_tag(tag: &str) -> bool {
     )
 }
 
-fn escape_html_static(input: &str) -> String {
+pub(crate) fn escape_html_static(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

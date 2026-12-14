@@ -22,6 +22,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
     let js_export_attr;
     let is_flattened;
     let direct_export_sig_marker: Option<String>;
+    let direct_export_dom_island: Option<(Ident, Ident, Ident)>;
     {
         let fn_ident = &item_fn.sig.ident;
         let fn_raw_name = strip_raw_ident(fn_ident);
@@ -128,15 +129,50 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             None
         };
 
+        let internal_props_ident =
+            (!params.is_empty()).then(|| format_ident!("__MiresProps_{fn_raw_name}"));
+        let dom_params: Vec<crate::dom_island::DomParam<'_>> = params
+            .iter()
+            .map(|p| crate::dom_island::DomParam {
+                ident: &p.ident,
+                ty: &p.ty,
+                is_mut: p.is_mut,
+            })
+            .collect();
+        let export_memo_params = if parsed_attr.is_exported() && !params.is_empty() {
+            build_export_memo_params(&params)
+        } else {
+            Vec::new()
+        };
+        let dom_plan =
+            crate::dom_island::plan_dom_component(&crate::dom_island::DomComponentInput {
+                orig_fn: &orig_fn,
+                fn_raw_name: &fn_raw_name,
+                no_memo: parsed_attr.no_memo,
+                is_exported: parsed_attr.is_exported(),
+                props_ident: internal_props_ident.as_ref(),
+                params: &dom_params,
+                export_params: &export_memo_params,
+                cfg_attrs: &cfg_attrs,
+            });
+
         let (direct_export_attr, export_wrapper) = if parsed_attr.is_exported() {
             if params.is_empty() {
                 direct_export_sig_marker = export_sig_marker;
+                direct_export_dom_island = dom_plan.root_island_fn.as_ref().map(|island_fn| {
+                    (
+                        fn_ident.clone(),
+                        dom_plan.root_supported_fn.clone(),
+                        island_fn.clone(),
+                    )
+                });
                 (
                     build_js_export_attr(&parsed_attr, &fn_raw_name, false),
                     quote! {},
                 )
             } else {
                 direct_export_sig_marker = None;
+                direct_export_dom_island = None;
                 let export_ctx = ExportWrapperCtx {
                     vis,
                     fn_ident,
@@ -144,18 +180,24 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                     display_name: &display_name,
                     attr: &parsed_attr,
                     params: &params,
+                    export_memo_params: &export_memo_params,
                     orig_fn: &orig_fn,
                     cfg_attrs: &cfg_attrs,
                     doc_attrs: &doc_attrs,
                     sig_marker: export_sig_marker.as_deref(),
+                    dom_root_island_fn: dom_plan.root_island_fn.as_ref(),
+                    dom_root_supported_fn: &dom_plan.root_supported_fn,
                 };
                 (quote! {}, emit_export_props_wrapper(&export_ctx))
             }
         } else {
             direct_export_sig_marker = None;
+            direct_export_dom_island = None;
             (quote! {}, quote! {})
         };
         js_export_attr = direct_export_attr;
+        let dom_companions = &dom_plan.companions;
+        let dom_impl_methods = &dom_plan.impl_methods;
         let main_support = if params.is_empty() {
             emit_zero_param_support(
                 vis,
@@ -168,6 +210,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 flatten_plan.as_ref(),
                 stateful_keyed_deps.is_some(),
                 ssr_plan.as_ref(),
+                dom_impl_methods,
             )
         } else {
             emit_props_support(
@@ -182,11 +225,13 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 flatten_plan.as_ref(),
                 stateful_keyed_deps.as_deref(),
                 ssr_plan.as_ref(),
+                dom_impl_methods,
             )
         };
         support_tokens = quote! {
             #ssr_companion
             #cached_companion
+            #dom_companions
             #main_support
             #export_wrapper
         };
@@ -194,6 +239,13 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
 
     if !parsed_attr.no_memo && !is_flattened {
         crate::memo::apply_auto_memo(&mut item_fn);
+    }
+
+    if let Some((fn_id, supported_fn, island_fn)) = direct_export_dom_island {
+        item_fn.block.stmts.insert(
+            0,
+            emit_zero_param_dom_dispatch(&fn_id, &supported_fn, &island_fn, &orig_fn.block),
+        );
     }
 
     if let Some(marker) = direct_export_sig_marker {
@@ -923,10 +975,13 @@ struct ExportWrapperCtx<'a> {
     display_name: &'a str,
     attr: &'a ComponentAttr,
     params: &'a [ComponentParam],
+    export_memo_params: &'a [crate::memo::ExportMemoParam<'a>],
     orig_fn: &'a ItemFn,
     cfg_attrs: &'a [&'a Attribute],
     doc_attrs: &'a [&'a Attribute],
     sig_marker: Option<&'a str>,
+    dom_root_island_fn: Option<&'a Ident>,
+    dom_root_supported_fn: &'a Ident,
 }
 
 struct ExportPropPlan {
@@ -935,6 +990,26 @@ struct ExportPropPlan {
     none_expr: Option<TokenStream>,
     decode_field_ty: TokenStream,
     wrap: crate::memo::ExportDecodeWrap,
+}
+
+fn build_export_memo_params(params: &[ComponentParam]) -> Vec<crate::memo::ExportMemoParam<'_>> {
+    params
+        .iter()
+        .map(|p| {
+            let raw_prop_name = strip_raw_ident(&p.ident);
+            let raw_ident = format_ident!("__mires_raw_{raw_prop_name}", span = Span::mixed_site());
+            let plan = build_export_prop_plan(p);
+            crate::memo::ExportMemoParam {
+                ident: p.ident.clone(),
+                ty: &p.ty,
+                is_mut: p.is_mut,
+                raw_ident,
+                is_cheap_o1: is_cheap_o1_export_prop(&p.ty),
+                decode_field_ty: plan.decode_field_ty,
+                wrap: plan.wrap,
+            }
+        })
+        .collect()
 }
 
 fn build_export_prop_plan(p: &ComponentParam) -> ExportPropPlan {
@@ -1166,13 +1241,10 @@ fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
     let mut forwarded_args = Vec::with_capacity(params.len());
     let mut from_fields = Vec::with_capacity(params.len());
     let mut none_args = Vec::with_capacity(params.len());
-    let mut export_memo_params = Vec::with_capacity(params.len());
     let all_optional = params.iter().all(ComponentParam::is_optional);
 
     for p in params {
         let id = &p.ident;
-        let raw_prop_name = strip_raw_ident(id);
-        let raw_ident = format_ident!("__mires_raw_{raw_prop_name}", span = Span::mixed_site());
         let plan = build_export_prop_plan(p);
 
         let fwd_expr = plan.fwd_expr;
@@ -1182,15 +1254,6 @@ fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
         if let Some(n) = plan.none_expr {
             none_args.push(n);
         }
-        export_memo_params.push(crate::memo::ExportMemoParam {
-            ident: id.clone(),
-            ty: &p.ty,
-            is_mut: p.is_mut,
-            raw_ident,
-            is_cheap_o1: is_cheap_o1_export_prop(&p.ty),
-            decode_field_ty: plan.decode_field_ty,
-            wrap: plan.wrap,
-        });
     }
 
     let sig_stmt = ctx.sig_marker.map(|marker| {
@@ -1204,14 +1267,11 @@ fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
         quote! {
             #(#cfg_attrs)*
             #[allow(
-                unexpected_cfgs,
                 non_snake_case,
                 dead_code,
-                reason = "JS-exported React component props-object wrapper"
+                reason = "host-side typed props-object wrapper for JS-exported React component"
             )]
-            #[cfg(not(mires))]
             #(#doc_attrs)*
-            #js_export_fn_attr
             #[doc(hidden)]
             #vis fn #wrapper_ident(
                 props: ::core::option::Option<#props_struct_ident>,
@@ -1227,14 +1287,11 @@ fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
         quote! {
             #(#cfg_attrs)*
             #[allow(
-                unexpected_cfgs,
                 non_snake_case,
                 dead_code,
-                reason = "JS-exported React component props-object wrapper"
+                reason = "host-side typed props-object wrapper for JS-exported React component"
             )]
-            #[cfg(not(mires))]
             #(#doc_attrs)*
-            #js_export_fn_attr
             #[doc(hidden)]
             #vis fn #wrapper_ident(
                 props: #props_struct_ident,
@@ -1253,7 +1310,7 @@ fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
         &js_export_fn_attr,
         rename_props,
         all_optional,
-        &export_memo_params,
+        ctx.export_memo_params,
         sig_stmt.as_ref(),
     );
 
@@ -1299,7 +1356,6 @@ fn emit_export_mires_wrapper(
     export_memo_params: &[crate::memo::ExportMemoParam<'_>],
     sig_stmt: Option<&TokenStream>,
 ) -> TokenStream {
-    let vis = ctx.vis;
     let fn_ident = ctx.fn_ident;
     let cfg_attrs = ctx.cfg_attrs;
     let doc_attrs = ctx.doc_attrs;
@@ -1362,13 +1418,43 @@ fn emit_export_mires_wrapper(
     };
 
     let body_tokens = if !ctx.attr.no_memo {
-        let mut inlined_block = ctx.orig_fn.block.clone();
-        if crate::memo::apply_auto_memo_export(&mut inlined_block, export_memo_params, "__mires_c")
-        {
-            let stmts = &inlined_block.stmts;
-            quote! { #(#stmts)* }
+        let milestone_b_tokens = {
+            let mut inlined_block = ctx.orig_fn.block.clone();
+            if crate::memo::apply_auto_memo_export(
+                &mut inlined_block,
+                export_memo_params,
+                "__mires_c",
+            ) {
+                let stmts = &inlined_block.stmts;
+                quote! { #(#stmts)* }
+            } else {
+                emit_uncached_export_forward(fn_ident, export_memo_params)
+            }
+        };
+        if let Some(dom_island_fn) = ctx.dom_root_island_fn {
+            let supported_fn = ctx.dom_root_supported_fn;
+            let raw_idents: Vec<&Ident> = export_memo_params.iter().map(|p| &p.raw_ident).collect();
+            let plain_fallback = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    #milestone_b_tokens
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    if #fn_ident::#supported_fn() {
+                        if ::mires_react::__private::dom_island_available() {
+                            #dom_island_fn(#(#raw_idents),*)
+                        } else {
+                            #plain_fallback
+                        }
+                    } else {
+                        #milestone_b_tokens
+                    }
+                }
+            }
         } else {
-            emit_uncached_export_forward(fn_ident, export_memo_params)
+            milestone_b_tokens
         }
     } else {
         emit_uncached_export_forward(fn_ident, export_memo_params)
@@ -1378,22 +1464,89 @@ fn emit_export_mires_wrapper(
         #(#cfg_attrs)*
         #[allow(
             unexpected_cfgs,
-            non_snake_case,
-            dead_code,
-            unused_variables,
-            reason = "JS-exported React component raw-prop wrapper with cached decoding"
+            reason = "mires target cfg"
         )]
-        #[cfg(mires)]
-        #(#doc_attrs)*
-        #js_export_fn_attr
-        #[doc(hidden)]
-        #vis fn #wrapper_ident(
-            #param_sig,
-        ) -> ::mires_react::__private::Element {
-            #sig_stmt
-            #raw_obj_init
-            #(#raw_extracts)*
-            #body_tokens
+        const _: () = {
+            #[cfg(mires)]
+            #[allow(
+                non_snake_case,
+                dead_code,
+                unused_variables,
+                unused_mut,
+                reason = "JS-exported React component raw-prop wrapper with cached decoding"
+            )]
+            #(#doc_attrs)*
+            #js_export_fn_attr
+            #[doc(hidden)]
+            fn #wrapper_ident(
+                #param_sig,
+            ) -> ::mires_react::__private::Element {
+                #sig_stmt
+                #raw_obj_init
+                #(#raw_extracts)*
+                #body_tokens
+            }
+        };
+    }
+}
+
+fn emit_zero_param_dom_dispatch(
+    fn_id: &Ident,
+    supported_fn: &Ident,
+    island_fn: &Ident,
+    orig_block: &syn::Block,
+) -> syn::Stmt {
+    let plain_stmts = &orig_block.stmts;
+    syn::parse_quote! {
+        #[allow(
+            unexpected_cfgs,
+            unused_variables,
+            unused_mut,
+            reason = "mires target release Direct-DOM island dispatch"
+        )]
+        {
+            #[cfg(all(mires, not(debug_assertions)))]
+            if #fn_id::#supported_fn() {
+                if ::mires_react::__private::dom_island_available() {
+                    return #island_fn();
+                }
+                return {
+                    #(#plain_stmts)*
+                };
+            }
+        }
+    }
+}
+
+fn emit_plain_export_fallback(
+    orig_fn: &ItemFn,
+    params: &[crate::memo::ExportMemoParam<'_>],
+) -> TokenStream {
+    let param_binds = params.iter().map(|p| {
+        let id = &p.ident;
+        let ty = p.ty;
+        let field_ty = &p.decode_field_ty;
+        let raw_ident = &p.raw_ident;
+        let mut_kw = if p.is_mut {
+            quote! { mut }
+        } else {
+            quote! {}
+        };
+        let decoded = p
+            .wrap
+            .wrap(quote! { ::mires_react::__private::export_decode_prop::<#field_ty>(#raw_ident) });
+        quote! { let #mut_kw #id: #ty = #decoded; }
+    });
+    let stmts = &orig_fn.block.stmts;
+    quote! {
+        #[allow(
+            unused_variables,
+            unused_mut,
+            reason = "plain un-memoized Direct-DOM fallback body"
+        )]
+        {
+            #(#param_binds)*
+            #(#stmts)*
         }
     }
 }
@@ -1929,6 +2082,7 @@ fn emit_zero_param_support(
     flatten: Option<&FlattenPlan>,
     enable_stateful_keyed_cache: bool,
     ssr: Option<&SsrPlan>,
+    dom_impl_methods: &TokenStream,
 ) -> TokenStream {
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
 
@@ -2109,6 +2263,8 @@ fn emit_zero_param_support(
             pub fn __mires_ssr_render(_props: ()) -> ::mires_react::__private::SsrHtml {
                 #ssr_render_body
             }
+
+            #dom_impl_methods
         }
     }
 }
@@ -2129,6 +2285,7 @@ fn emit_props_support(
     flatten: Option<&FlattenPlan>,
     stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
+    dom_impl_methods: &TokenStream,
 ) -> TokenStream {
     let props_ident = format_ident!("__MiresProps_{fn_raw_name}");
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
@@ -2311,6 +2468,7 @@ fn emit_props_support(
         flatten,
         stateful_keyed_deps,
         ssr,
+        dom_impl_methods,
     );
 
     quote! {
@@ -2426,6 +2584,7 @@ fn emit_props_marker_impl(
     flatten: Option<&FlattenPlan>,
     stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
+    dom_impl_methods: &TokenStream,
 ) -> TokenStream {
     let register_call = emit_props_register_call(
         props_ident,
@@ -2588,6 +2747,8 @@ fn emit_props_marker_impl(
             pub fn __mires_ssr_render(props: #props_ident) -> ::mires_react::__private::SsrHtml {
                 #ssr_render_body
             }
+
+            #dom_impl_methods
         }
     }
 }

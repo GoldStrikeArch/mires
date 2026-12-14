@@ -64,97 +64,12 @@ pub(super) fn apply_export_memo_body(
         true,
     );
 
-    let raw_to_param: BTreeMap<String, String> = params
-        .iter()
-        .map(|p| (p.raw_ident.to_string(), p.ident.to_string()))
-        .collect();
+    let used_indices =
+        sink_export_prop_decodes(&mut transformed_body, params, &mut alloc, &cache_ident);
+    let used_params: Vec<&ExportMemoParam<'_>> =
+        used_indices.into_iter().map(|i| &params[i]).collect();
 
-    let mut scanner = UsageScanner::new(&param_names, &raw_to_param);
-    scanner.scan_stmts(&transformed_body);
-
-    let mut top_decodes: Vec<Stmt> = Vec::new();
-    let mut site_injections: BTreeMap<usize, Vec<Stmt>> = BTreeMap::new();
-    let mut used_params: Vec<&ExportMemoParam<'_>> = Vec::new();
-
-    for param in params {
-        let name = param.ident.to_string();
-        let used_outside = scanner.used_outside.contains(&name);
-        let raw_sites = scanner
-            .used_in_sites
-            .get(&name)
-            .cloned()
-            .unwrap_or_default();
-        let pruned_sites = prune_nested_sites(&raw_sites, &scanner.site_parents);
-        let is_used = used_outside || !pruned_sites.is_empty();
-
-        if is_used {
-            used_params.push(param);
-        }
-
-        if !param.is_cheap_o1 && !param.is_mut {
-            if !is_used {
-                continue;
-            }
-            if !used_outside && pruned_sites.len() == 1 {
-                let site_id = *pruned_sites.iter().next().expect("non-empty site set");
-                let single_match = scanner
-                    .site_single_raw_dep
-                    .get(&site_id)
-                    .is_some_and(|dep| dep == &name);
-                if single_match {
-                    site_injections
-                        .entry(site_id)
-                        .or_default()
-                        .push(emit_direct_decode_stmt(param));
-                    continue;
-                }
-            }
-            if !used_outside && !pruned_sites.is_empty() {
-                let dec_dep = alloc.alloc_dep();
-                let dec_val = alloc.alloc_value();
-                let stmt = emit_cached_decode_stmt(param, &cache_ident, dec_dep.0, dec_val.0);
-                for site_id in pruned_sites {
-                    site_injections
-                        .entry(site_id)
-                        .or_default()
-                        .push(stmt.clone());
-                }
-                continue;
-            }
-            let dec_dep = alloc.alloc_dep();
-            let dec_val = alloc.alloc_value();
-            top_decodes.push(emit_cached_decode_stmt(
-                param,
-                &cache_ident,
-                dec_dep.0,
-                dec_val.0,
-            ));
-        } else if is_used || param.is_mut {
-            if param.is_cheap_o1 {
-                top_decodes.push(emit_direct_decode_stmt(param));
-            } else {
-                let dec_dep = alloc.alloc_dep();
-                let dec_val = alloc.alloc_value();
-                top_decodes.push(emit_cached_decode_stmt(
-                    param,
-                    &cache_ident,
-                    dec_dep.0,
-                    dec_val.0,
-                ));
-            }
-        }
-    }
-
-    if !site_injections.is_empty() {
-        let mut injector = SiteInjector {
-            next_site: 0,
-            injections: &site_injections,
-        };
-        injector.inject_stmts(&mut transformed_body);
-    }
-
-    let mut inner_stmts = top_decodes;
-    inner_stmts.extend(transformed_body);
+    let inner_stmts = transformed_body;
 
     let can_outer_gate = !has_hooks
         && !has_early_return
@@ -189,6 +104,113 @@ pub(super) fn apply_export_memo_body(
 
     block.stmts = final_stmts;
     true
+}
+
+/// Scans `stmts` for exported parameter references and injects/prepends optimal raw-JS-prop
+/// decodes (sinking single-dep expensive props into dirty branches and caching multi-site ones).
+/// Returns indices into `params` for parameters actually referenced in `stmts`.
+pub(crate) fn sink_export_prop_decodes(
+    stmts: &mut Vec<Stmt>,
+    params: &[ExportMemoParam<'_>],
+    alloc: &mut SlotAlloc,
+    cache_ident: &Ident,
+) -> Vec<usize> {
+    let param_names: BTreeSet<String> = params.iter().map(|p| p.ident.to_string()).collect();
+    let raw_to_param: BTreeMap<String, String> = params
+        .iter()
+        .map(|p| (p.raw_ident.to_string(), p.ident.to_string()))
+        .collect();
+
+    let mut scanner = UsageScanner::new(&param_names, &raw_to_param);
+    scanner.scan_stmts(stmts);
+
+    let mut top_decodes: Vec<Stmt> = Vec::new();
+    let mut site_injections: BTreeMap<usize, Vec<Stmt>> = BTreeMap::new();
+    let mut used_indices: Vec<usize> = Vec::new();
+
+    for (idx, param) in params.iter().enumerate() {
+        let name = param.ident.to_string();
+        let used_outside = scanner.used_outside.contains(&name);
+        let raw_sites = scanner
+            .used_in_sites
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
+        let pruned_sites = prune_nested_sites(&raw_sites, &scanner.site_parents);
+        let is_used = used_outside || !pruned_sites.is_empty();
+
+        if is_used {
+            used_indices.push(idx);
+        }
+
+        if !param.is_cheap_o1 && !param.is_mut {
+            if !is_used {
+                continue;
+            }
+            if !used_outside && pruned_sites.len() == 1 {
+                let site_id = *pruned_sites.iter().next().expect("non-empty site set");
+                let single_match = scanner
+                    .site_single_raw_dep
+                    .get(&site_id)
+                    .is_some_and(|dep| dep == &name);
+                if single_match {
+                    site_injections
+                        .entry(site_id)
+                        .or_default()
+                        .push(emit_direct_decode_stmt(param));
+                    continue;
+                }
+            }
+            if !used_outside && !pruned_sites.is_empty() {
+                let dec_dep = alloc.alloc_dep();
+                let dec_val = alloc.alloc_value();
+                let stmt = emit_cached_decode_stmt(param, cache_ident, dec_dep.0, dec_val.0);
+                for site_id in pruned_sites {
+                    site_injections
+                        .entry(site_id)
+                        .or_default()
+                        .push(stmt.clone());
+                }
+                continue;
+            }
+            let dec_dep = alloc.alloc_dep();
+            let dec_val = alloc.alloc_value();
+            top_decodes.push(emit_cached_decode_stmt(
+                param,
+                cache_ident,
+                dec_dep.0,
+                dec_val.0,
+            ));
+        } else if is_used || param.is_mut {
+            if param.is_cheap_o1 {
+                top_decodes.push(emit_direct_decode_stmt(param));
+            } else {
+                let dec_dep = alloc.alloc_dep();
+                let dec_val = alloc.alloc_value();
+                top_decodes.push(emit_cached_decode_stmt(
+                    param,
+                    cache_ident,
+                    dec_dep.0,
+                    dec_val.0,
+                ));
+            }
+        }
+    }
+
+    if !site_injections.is_empty() {
+        let mut injector = SiteInjector {
+            next_site: 0,
+            injections: &site_injections,
+        };
+        injector.inject_stmts(stmts);
+    }
+
+    if !top_decodes.is_empty() {
+        top_decodes.append(stmts);
+        *stmts = top_decodes;
+    }
+
+    used_indices
 }
 
 fn emit_direct_decode_stmt(param: &ExportMemoParam<'_>) -> Stmt {
@@ -398,6 +420,25 @@ fn is_rsx_dynamic_cache_if(ei: &syn::ExprIf) -> bool {
     mc.method == "get_element"
 }
 
+fn is_dom_dirty_gate_if(ei: &syn::ExprIf) -> bool {
+    ei.else_branch.is_none() && expr_has_force_patch_root(&ei.cond)
+}
+
+fn expr_has_force_patch_root(expr: &Expr) -> bool {
+    match unwrap_expr(expr) {
+        Expr::Path(p) => {
+            p.qself.is_none()
+                && p.path.leading_colon.is_none()
+                && p.path.segments.len() == 1
+                && p.path.segments[0].ident == "__mires_force_patch"
+        }
+        Expr::Binary(eb) if matches!(eb.op, syn::BinOp::Or(_)) => {
+            expr_has_force_patch_root(&eb.left)
+        }
+        _ => false,
+    }
+}
+
 fn detect_single_raw_dep_in_block(
     stmts: &[Stmt],
     raw_to_param: &BTreeMap<String, String>,
@@ -596,7 +637,7 @@ impl<'a> UsageScanner<'a> {
 
         if self.in_loop_depth == 0 {
             if let Expr::If(ei) = unwrap_expr(expr) {
-                if is_rsx_dynamic_cache_if(ei) {
+                if is_rsx_dynamic_cache_if(ei) || is_dom_dirty_gate_if(ei) {
                     self.scan_expr(&ei.cond, None);
                     let site_id = self.next_site;
                     self.next_site += 1;
@@ -849,8 +890,10 @@ impl SiteInjector<'_> {
         }
 
         if loop_depth == 0 {
-            let is_dyn_if =
-                matches!(unwrap_expr(expr), Expr::If(ei) if is_rsx_dynamic_cache_if(ei));
+            let is_dyn_if = matches!(
+                unwrap_expr(expr),
+                Expr::If(ei) if is_rsx_dynamic_cache_if(ei) || is_dom_dirty_gate_if(ei)
+            );
             if is_dyn_if {
                 if let Expr::If(ei) = unwrap_expr_mut(expr) {
                     self.inject_expr(&mut ei.cond, loop_depth);

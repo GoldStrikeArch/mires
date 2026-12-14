@@ -741,6 +741,7 @@ fn emit_extern_component(
         .collect();
     let render_methods = emit_extern_render_methods(&getter_ident);
     let keyed_cached_body = emit_extern_keyed_cached_body(&declared_js_keys);
+    let dom_stub_methods = crate::dom_island::emit_extern_dom_stub_methods();
 
     Ok(quote! {
         #(#cfg_attrs)*
@@ -830,6 +831,8 @@ fn emit_extern_component(
             ) -> ::mires_react::__private::SsrHtml {
                 ::mires_react::__private::ssr_bailout()
             }
+
+            #dom_stub_methods
         }
     })
 }

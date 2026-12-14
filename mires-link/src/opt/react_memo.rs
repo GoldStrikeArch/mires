@@ -418,6 +418,46 @@ fn step_field_path_proj(
     }
 }
 
+/// Exact backward dual of [`step_field_path_proj`]: walks `proj` forward over `cur_ty` to skip
+/// `single_non_zst_field` transparent wrappers and pushes the remaining field indices in reverse
+/// order onto `path`.
+fn push_proj_fields_backward(
+    types: &TypeTable,
+    mut cur_ty: TypeId,
+    proj: &[Proj],
+    mut path: SmallFieldPath,
+) -> Option<SmallFieldPath> {
+    let mut pushed = [0u32; 8];
+    let mut n_pushed = 0usize;
+    for step in proj {
+        match *step {
+            Proj::Deref => {
+                cur_ty = types.pointee(cur_ty)?;
+            }
+            Proj::Downcast { .. } => {}
+            Proj::Field { field, ty } => {
+                if let Some((sf, _)) = single_non_zst_field(types, cur_ty) {
+                    if sf != field {
+                        return None;
+                    }
+                } else {
+                    if n_pushed >= pushed.len() {
+                        return None;
+                    }
+                    pushed[n_pushed] = field;
+                    n_pushed += 1;
+                }
+                cur_ty = ty;
+            }
+            _ => return None,
+        }
+    }
+    for &field in pushed[..n_pushed].iter().rev() {
+        path = path.push(field)?;
+    }
+    Some(path)
+}
+
 fn is_single_field_proj_path(types: &TypeTable, mut cur_ty: TypeId, path: &[Proj]) -> bool {
     for step in path {
         match *step {
@@ -1235,6 +1275,115 @@ fn resolve_closure_fn_name(
         }
     }
     None
+}
+
+/// Resolves the body function name of a value-carrying `TypeKind::Closure` (taking its captured
+/// environment as parameter 0), excluding `FnDef` function items and references.
+fn resolve_env_closure_fn_name(
+    closure_ty: TypeId,
+    interns: &Interns,
+    items: &ItemIndex,
+) -> Option<JsName> {
+    let peeled = interns.types.peeled(closure_ty);
+    let TypeKind::Closure { def, .. } = &interns.types.get(peeled)?.kind else {
+        return None;
+    };
+    let item = ItemId {
+        definition: *def,
+        instantiation: peeled.0,
+    };
+    items.get(&item).map(|e| JsName::new(e.name.clone()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostClosureReturn {
+    /// Return value flows directly back to Rust as `op.result`.
+    ToCallResult,
+    /// Return value crosses the JS boundary (or is wrapped by runtime helpers) so returning a
+    /// tracked cache or read-only value from the closure must fail closed.
+    EscapesToJs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostClosureArgSpec {
+    arg_idx: usize,
+    ret_mode: HostClosureReturn,
+    /// Intrinsics lowered via `closure_thunk_and_drop` attach a drop callback whenever the closure
+    /// type has `layout.needs_drop()`; fail closed unless the closure has no raw layout drop.
+    needs_no_drop_glue: bool,
+}
+
+fn host_closure_arg_specs(
+    intrinsic: HostIntrinsic,
+    n_args: usize,
+) -> &'static [HostClosureArgSpec] {
+    const SINGLE_JS: &[HostClosureArgSpec] = &[HostClosureArgSpec {
+        arg_idx: 0,
+        ret_mode: HostClosureReturn::EscapesToJs,
+        needs_no_drop_glue: false,
+    }];
+    const SINGLE_JS_DROP: &[HostClosureArgSpec] = &[HostClosureArgSpec {
+        arg_idx: 0,
+        ret_mode: HostClosureReturn::EscapesToJs,
+        needs_no_drop_glue: true,
+    }];
+    const SECOND_JS: &[HostClosureArgSpec] = &[HostClosureArgSpec {
+        arg_idx: 1,
+        ret_mode: HostClosureReturn::EscapesToJs,
+        needs_no_drop_glue: false,
+    }];
+    const SECOND_RUST: &[HostClosureArgSpec] = &[HostClosureArgSpec {
+        arg_idx: 1,
+        ret_mode: HostClosureReturn::ToCallResult,
+        needs_no_drop_glue: false,
+    }];
+    const SCOPED_TWO: &[HostClosureArgSpec] = &[
+        HostClosureArgSpec {
+            arg_idx: 0,
+            ret_mode: HostClosureReturn::EscapesToJs,
+            needs_no_drop_glue: false,
+        },
+        HostClosureArgSpec {
+            arg_idx: 1,
+            ret_mode: HostClosureReturn::ToCallResult,
+            needs_no_drop_glue: false,
+        },
+    ];
+    match intrinsic {
+        HostIntrinsic::Callback0
+        | HostIntrinsic::Callback1
+        | HostIntrinsic::Callback2
+        | HostIntrinsic::Callback3
+        | HostIntrinsic::Callback4
+        | HostIntrinsic::CallbackMut
+        | HostIntrinsic::Task
+            if n_args == 1 =>
+        {
+            SINGLE_JS
+        }
+        HostIntrinsic::CallbackOnce | HostIntrinsic::CallbackDisposable | HostIntrinsic::Try
+            if n_args == 1 =>
+        {
+            SINGLE_JS_DROP
+        }
+        HostIntrinsic::Settled if n_args == 2 => SECOND_JS,
+        HostIntrinsic::BoxRef | HostIntrinsic::BoxMut if n_args == 2 => SECOND_RUST,
+        HostIntrinsic::CallbackScoped
+        | HostIntrinsic::CallbackScopedMut
+        | HostIntrinsic::CallbackScopedOnce
+            if n_args == 2 =>
+        {
+            SCOPED_TWO
+        }
+        _ => &[],
+    }
+}
+
+fn ty_needs_raw_layout_drop(types: &TypeTable, ty: TypeId) -> bool {
+    let peeled = types.peeled(ty);
+    types
+        .get(peeled)
+        .is_none_or(|desc| desc.layout.needs_drop())
 }
 
 struct LocalPurityInfo {
@@ -3083,26 +3232,94 @@ fn are_read_only_gc_values(
                                             return false;
                                         }
                                     }
+                                    if let OpKind::Cast {
+                                        kind: CastKind::PointerCoercion | CastKind::Transmute,
+                                        from,
+                                        ..
+                                    } = &oop.kind
+                                    {
+                                        if resolve_closure_fn_name(*from, other_interns, items)
+                                            .as_ref()
+                                            == Some(&fname)
+                                        {
+                                            return false;
+                                        }
+                                    }
                                     if let OpKind::Call {
-                                        callee: RCallee::Direct { link_name, .. },
+                                        callee,
+                                        args,
                                         semantic,
                                         ..
                                     } = &oop.kind
                                     {
-                                        if other_interns.str(*link_name) == Some(fname.as_str()) {
-                                            if !matches!(semantic, CallSemantic::Ordinary) {
-                                                return false;
+                                        if let Some(intr) = call_host_intrinsic(oop, other_interns)
+                                        {
+                                            let specs = host_closure_arg_specs(intr, args.len());
+                                            for (pos, &a) in args.iter().enumerate() {
+                                                if resolve_closure_fn_name(
+                                                    other_fn.values[a].ty,
+                                                    other_interns,
+                                                    items,
+                                                )
+                                                .as_ref()
+                                                    == Some(&fname)
+                                                {
+                                                    let Some(spec) =
+                                                        specs.iter().find(|s| s.arg_idx == pos)
+                                                    else {
+                                                        return false;
+                                                    };
+                                                    match spec.ret_mode {
+                                                        HostClosureReturn::EscapesToJs => {
+                                                            return false;
+                                                        }
+                                                        HostClosureReturn::ToCallResult => {
+                                                            if let Some(call_res) = oop.result {
+                                                                let st = (
+                                                                    other_name.clone(),
+                                                                    call_res,
+                                                                    path,
+                                                                    is_shared_ref,
+                                                                    CallStackPool::EMPTY,
+                                                                );
+                                                                if visited.insert(st.clone()) {
+                                                                    work.push(st);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            if let Some(call_res) = oop.result {
-                                                let st = (
-                                                    other_name.clone(),
-                                                    call_res,
-                                                    path,
-                                                    is_shared_ref,
-                                                    CallStackPool::EMPTY,
-                                                );
-                                                if visited.insert(st.clone()) {
-                                                    work.push(st);
+                                        } else if !matches!(semantic, CallSemantic::Ordinary)
+                                            && args.iter().any(|&a| {
+                                                resolve_closure_fn_name(
+                                                    other_fn.values[a].ty,
+                                                    other_interns,
+                                                    items,
+                                                )
+                                                .as_ref()
+                                                    == Some(&fname)
+                                            })
+                                        {
+                                            return false;
+                                        }
+                                        if let RCallee::Direct { link_name, .. } = callee {
+                                            if other_interns.str(*link_name) == Some(fname.as_str())
+                                            {
+                                                if !matches!(semantic, CallSemantic::Ordinary) {
+                                                    return false;
+                                                }
+                                                if let Some(call_res) = oop.result {
+                                                    let st = (
+                                                        other_name.clone(),
+                                                        call_res,
+                                                        path,
+                                                        is_shared_ref,
+                                                        CallStackPool::EMPTY,
+                                                    );
+                                                    if visited.insert(st.clone()) {
+                                                        work.push(st);
+                                                    }
                                                 }
                                             }
                                         }
@@ -12866,6 +13083,14 @@ enum CacheOrigin {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct HostClosureSite {
+    caller_fn: JsName,
+    bi: RBlockId,
+    oi: usize,
+    arg_idx: usize,
+}
+
 struct ElisionProgramFacts<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -12877,6 +13102,7 @@ struct ElisionProgramFacts<'a> {
     identity_clone_fns: BTreeSet<JsName>,
     address_taken: BTreeSet<JsName>,
     direct_callers: BTreeMap<JsName, Vec<(JsName, RBlockId, usize)>>,
+    host_closure_sites: BTreeMap<JsName, Vec<HostClosureSite>>,
     private_caches: Vec<(JsName, PrivateCacheIndex)>,
     du_cache: BTreeMap<JsName, DefsAndUses>,
 }
@@ -12973,6 +13199,7 @@ impl<'a> ElisionProgramFacts<'a> {
         }
         let mut address_taken: BTreeSet<JsName> = BTreeSet::new();
         let mut direct_callers: BTreeMap<JsName, Vec<(JsName, RBlockId, usize)>> = BTreeMap::new();
+        let mut host_closure_sites: BTreeMap<JsName, Vec<HostClosureSite>> = BTreeMap::new();
         while let Some(other_name) = rwork.pop() {
             let Some(other_item) = table.get(&other_name) else {
                 continue;
@@ -13079,22 +13306,99 @@ impl<'a> ElisionProgramFacts<'a> {
                             args,
                             semantic,
                             ..
-                        } => match callee {
-                            RCallee::Direct { link_name, .. } => {
-                                if let Some(s) = other_interns.str(*link_name) {
-                                    let target = JsName::new(s.to_owned());
-                                    if live.contains(&target)
-                                        && reachable_live.insert(target.clone())
-                                    {
-                                        rwork.push(target.clone());
+                        } => {
+                            let host_closure_specs = if matches!(callee, RCallee::Direct { .. }) {
+                                call_host_intrinsic(op, other_interns).map_or(&[][..], |intr| {
+                                    host_closure_arg_specs(intr, args.len())
+                                })
+                            } else {
+                                &[]
+                            };
+                            if !host_closure_specs.is_empty() {
+                                if let RCallee::Direct { link_name, .. } = callee {
+                                    if let Some(s) = other_interns.str(*link_name) {
+                                        let target = JsName::new(s.to_owned());
+                                        address_taken.insert(target.clone());
+                                        if live.contains(&target)
+                                            && reachable_live.insert(target.clone())
+                                        {
+                                            rwork.push(target);
+                                        }
                                     }
-                                    if matches!(semantic, CallSemantic::Ordinary) {
-                                        direct_callers.entry(target.clone()).or_default().push((
-                                            other_name.clone(),
-                                            bi,
-                                            oi,
-                                        ));
-                                        if !matches!(funcs.get(&target), Some(Ok(_))) {
+                                }
+                                for (arg_idx, &a) in args.iter().enumerate() {
+                                    let a_ty = other_fn.values[a].ty;
+                                    let tracked = host_closure_specs
+                                        .iter()
+                                        .find(|s| s.arg_idx == arg_idx)
+                                        .and_then(|spec| {
+                                            if spec.needs_no_drop_glue
+                                                && ty_needs_raw_layout_drop(
+                                                    &other_interns.types,
+                                                    a_ty,
+                                                )
+                                            {
+                                                return None;
+                                            }
+                                            let clos_fn = resolve_env_closure_fn_name(
+                                                a_ty,
+                                                other_interns,
+                                                items,
+                                            )?;
+                                            (live.contains(&clos_fn)
+                                                && matches!(funcs.get(&clos_fn), Some(Ok(_))))
+                                            .then_some(clos_fn)
+                                        });
+                                    if let Some(clos_fn) = tracked {
+                                        host_closure_sites
+                                            .entry(clos_fn.clone())
+                                            .or_default()
+                                            .push(HostClosureSite {
+                                                caller_fn: other_name.clone(),
+                                                bi,
+                                                oi,
+                                                arg_idx,
+                                            });
+                                        if reachable_live.insert(clos_fn.clone()) {
+                                            rwork.push(clos_fn);
+                                        }
+                                    } else {
+                                        collect_ty_closures(
+                                            a_ty,
+                                            &mut address_taken,
+                                            &mut reachable_live,
+                                            &mut rwork,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            match callee {
+                                RCallee::Direct { link_name, .. } => {
+                                    if let Some(s) = other_interns.str(*link_name) {
+                                        let target = JsName::new(s.to_owned());
+                                        if live.contains(&target)
+                                            && reachable_live.insert(target.clone())
+                                        {
+                                            rwork.push(target.clone());
+                                        }
+                                        if matches!(semantic, CallSemantic::Ordinary) {
+                                            direct_callers
+                                                .entry(target.clone())
+                                                .or_default()
+                                                .push((other_name.clone(), bi, oi));
+                                            if !matches!(funcs.get(&target), Some(Ok(_))) {
+                                                for &a in args {
+                                                    collect_ty_closures(
+                                                        other_fn.values[a].ty,
+                                                        &mut address_taken,
+                                                        &mut reachable_live,
+                                                        &mut rwork,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            address_taken.insert(target);
                                             for &a in args {
                                                 collect_ty_closures(
                                                     other_fn.values[a].ty,
@@ -13104,49 +13408,39 @@ impl<'a> ElisionProgramFacts<'a> {
                                                 );
                                             }
                                         }
-                                    } else {
-                                        address_taken.insert(target);
-                                        for &a in args {
-                                            collect_ty_closures(
-                                                other_fn.values[a].ty,
-                                                &mut address_taken,
-                                                &mut reachable_live,
-                                                &mut rwork,
-                                            );
-                                        }
                                     }
                                 }
-                            }
-                            RCallee::Indirect { function, .. } => {
-                                collect_ty_closures(
-                                    other_fn.values[*function].ty,
-                                    &mut address_taken,
-                                    &mut reachable_live,
-                                    &mut rwork,
-                                );
-                                for &a in args {
+                                RCallee::Indirect { function, .. } => {
                                     collect_ty_closures(
-                                        other_fn.values[a].ty,
+                                        other_fn.values[*function].ty,
                                         &mut address_taken,
                                         &mut reachable_live,
                                         &mut rwork,
                                     );
+                                    for &a in args {
+                                        collect_ty_closures(
+                                            other_fn.values[a].ty,
+                                            &mut address_taken,
+                                            &mut reachable_live,
+                                            &mut rwork,
+                                        );
+                                    }
                                 }
-                            }
-                            RCallee::Foreign { .. }
-                            | RCallee::Runtime { .. }
-                            | RCallee::Virtual { .. } => {
-                                for &a in args {
-                                    collect_ty_closures(
-                                        other_fn.values[a].ty,
-                                        &mut address_taken,
-                                        &mut reachable_live,
-                                        &mut rwork,
-                                    );
+                                RCallee::Foreign { .. }
+                                | RCallee::Runtime { .. }
+                                | RCallee::Virtual { .. } => {
+                                    for &a in args {
+                                        collect_ty_closures(
+                                            other_fn.values[a].ty,
+                                            &mut address_taken,
+                                            &mut reachable_live,
+                                            &mut rwork,
+                                        );
+                                    }
                                 }
+                                RCallee::Nop => {}
                             }
-                            RCallee::Nop => {}
-                        },
+                        }
                         OpKind::Host { args, .. } => {
                             for &a in args {
                                 collect_ty_closures(
@@ -13312,16 +13606,21 @@ impl<'a> ElisionProgramFacts<'a> {
             identity_clone_fns,
             address_taken,
             direct_callers,
+            host_closure_sites,
             private_caches,
             du_cache: BTreeMap::new(),
         }
     }
 
-    fn is_internal_unaddressed(&self, fname: &JsName) -> bool {
+    fn is_internal_closed_callers(&self, fname: &JsName) -> bool {
         self.table
             .get(fname)
             .is_some_and(|it| it.kind == ItemKind::Fn && matches!(it.linkage, Linkage::Internal))
             && !self.address_taken.contains(fname)
+    }
+
+    fn is_internal_unaddressed(&self, fname: &JsName) -> bool {
+        self.is_internal_closed_callers(fname) && !self.host_closure_sites.contains_key(fname)
     }
 
     /// Walks backwards from `(start_fn, start_val)` through trivial aliases, closure envs
@@ -13428,9 +13727,11 @@ impl<'a> ElisionProgramFacts<'a> {
                         root: Root::Cell(c),
                         path: proj,
                         ..
-                    } if is_single_field_proj_path(types, func.cells[*c].ty, proj) => {
+                    } => {
+                        let next_path =
+                            push_proj_fields_backward(types, func.cells[*c].ty, proj, path)?;
                         let sv = unique_cell_store_val(func, *c)?;
-                        let st = (fname.clone(), sv, path);
+                        let st = (fname.clone(), sv, next_path);
                         if visited.insert(st.clone()) {
                             work.push(st);
                         }
@@ -13445,26 +13746,11 @@ impl<'a> ElisionProgramFacts<'a> {
                         path: proj,
                         ..
                     } => {
-                        if is_single_field_proj_path(types, func.values[*s].ty, proj) {
-                            let st = (fname.clone(), *s, path);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        } else {
-                            let mut next_path = path;
-                            for p in proj.iter().rev() {
-                                match *p {
-                                    Proj::Deref | Proj::Downcast { .. } => {}
-                                    Proj::Field { field, .. } => {
-                                        next_path = next_path.push(field)?;
-                                    }
-                                    _ => return None,
-                                }
-                            }
-                            let st = (fname.clone(), *s, next_path);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
+                        let next_path =
+                            push_proj_fields_backward(types, func.values[*s].ty, proj, path)?;
+                        let st = (fname.clone(), *s, next_path);
+                        if visited.insert(st.clone()) {
+                            work.push(st);
                         }
                     }
                     OpKind::Aggregate { fields, .. } => {
@@ -13505,6 +13791,14 @@ impl<'a> ElisionProgramFacts<'a> {
                             }
                         }
                     }
+                    OpKind::Intrinsic { name, args, .. }
+                        if interns.str(*name) == Some("read_via_copy") && args.len() == 1 =>
+                    {
+                        let st = (fname.clone(), args[0], path);
+                        if visited.insert(st.clone()) {
+                            work.push(st);
+                        }
+                    }
                     OpKind::Call { args, .. }
                         if matches!(
                             call_host_intrinsic(op, interns),
@@ -13523,11 +13817,19 @@ impl<'a> ElisionProgramFacts<'a> {
 
             // `v` is a block parameter or function parameter.
             if let Some(p_idx) = func.params().iter().position(|&p| p == v) {
-                if !self.is_internal_unaddressed(&fname) {
+                if !self.is_internal_closed_callers(&fname) {
                     return None;
                 }
-                let callers = self.direct_callers.get(&fname).cloned()?;
-                if callers.is_empty() {
+                let callers = self.direct_callers.get(&fname).cloned().unwrap_or_default();
+                let closure_sites = self
+                    .host_closure_sites
+                    .get(&fname)
+                    .cloned()
+                    .unwrap_or_default();
+                if callers.is_empty() && closure_sites.is_empty() {
+                    return None;
+                }
+                if !closure_sites.is_empty() && p_idx != 0 {
                     return None;
                 }
                 for (caller_fn, cbi, coi) in callers {
@@ -13537,6 +13839,17 @@ impl<'a> ElisionProgramFacts<'a> {
                     };
                     let &arg = args.get(p_idx)?;
                     let st = (caller_fn, arg, path);
+                    if visited.insert(st.clone()) {
+                        work.push(st);
+                    }
+                }
+                for site in closure_sites {
+                    let cf = self.funcs.get(&site.caller_fn)?.as_ref().ok()?;
+                    let OpKind::Call { args, .. } = &cf.blocks[site.bi].op(site.oi)?.kind else {
+                        return None;
+                    };
+                    let &arg = args.get(site.arg_idx)?;
+                    let st = (site.caller_fn, arg, path);
                     if visited.insert(st.clone()) {
                         work.push(st);
                     }
@@ -13919,6 +14232,14 @@ impl<'a> ElisionProgramFacts<'a> {
                         }
                     }
                     OpKind::Discriminant(_) => {}
+                    OpKind::SetField {
+                        base,
+                        variant: None,
+                        field,
+                        v,
+                    } if *base == val
+                        && *v != val
+                        && path.pop().is_some_and(|(_, expected)| expected != *field) => {}
                     OpKind::StoreThrough { ptr, v }
                         if !path.is_empty()
                             && *ptr == val
@@ -14066,40 +14387,62 @@ impl<'a> ElisionProgramFacts<'a> {
                                         }
                                     }
                                 }
-                                HostIntrinsic::BoxRef
-                                    if args.len() == 2 && args[1] == val && args[0] != val =>
-                                {
-                                    let Some(clos_fn) = resolve_closure_fn_name(
-                                        func.values[val].ty,
-                                        interns,
-                                        self.items,
-                                    ) else {
+                                _ => {
+                                    let specs = host_closure_arg_specs(intr, args.len());
+                                    if specs.is_empty() {
                                         return false;
-                                    };
-                                    let Some(Ok(cf)) = self.funcs.get(&clos_fn) else {
-                                        return false;
-                                    };
-                                    let Some(&p0) = cf.params().first() else {
-                                        return false;
-                                    };
-                                    let Some(next_fid) = push_frame(
-                                        &mut frame_nodes,
-                                        &mut frame_intern,
-                                        fid,
-                                        SlotFrame {
-                                            caller_fn: fname.clone(),
-                                            call_res: op.result,
-                                            const_args: Vec::new(),
-                                        },
-                                    ) else {
-                                        return false;
-                                    };
-                                    let st = (clos_fn, p0, path, next_fid);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
+                                    }
+                                    for (pos, &a) in args.iter().enumerate() {
+                                        if a == val && !specs.iter().any(|s| s.arg_idx == pos) {
+                                            return false;
+                                        }
+                                    }
+                                    for spec in specs {
+                                        if args[spec.arg_idx] != val {
+                                            continue;
+                                        }
+                                        if spec.needs_no_drop_glue
+                                            && ty_needs_raw_layout_drop(types, func.values[val].ty)
+                                        {
+                                            return false;
+                                        }
+                                        let Some(clos_fn) = resolve_env_closure_fn_name(
+                                            func.values[val].ty,
+                                            interns,
+                                            self.items,
+                                        ) else {
+                                            return false;
+                                        };
+                                        let Some(Ok(cf)) = self.funcs.get(&clos_fn) else {
+                                            return false;
+                                        };
+                                        let Some(&p0) = cf.params().first() else {
+                                            return false;
+                                        };
+                                        let next_fid = match spec.ret_mode {
+                                            HostClosureReturn::ToCallResult => {
+                                                let Some(nfid) = push_frame(
+                                                    &mut frame_nodes,
+                                                    &mut frame_intern,
+                                                    fid,
+                                                    SlotFrame {
+                                                        caller_fn: fname.clone(),
+                                                        call_res: op.result,
+                                                        const_args: Vec::new(),
+                                                    },
+                                                ) else {
+                                                    return false;
+                                                };
+                                                nfid
+                                            }
+                                            HostClosureReturn::EscapesToJs => 0u32,
+                                        };
+                                        let st = (clos_fn, p0, path, next_fid);
+                                        if visited.insert(st.clone()) {
+                                            work.push(st);
+                                        }
                                     }
                                 }
-                                _ => return false,
                             }
                             continue;
                         }
@@ -25448,5 +25791,1458 @@ mod tests {
             run_case(true).is_empty(),
             "HostHandle memo slot with sentinel dep eq must fail closed when caller mutates host object via PropSet"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Pass 5.4 HostBox clone elision through Callback0/CallbackMut closures for both standalone and inlined patch helpers"
+    )]
+    fn elides_memo_host_box_clones_through_js_callback_captured_cache() {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            StandaloneHelperCallback0,
+            InlinedPatchCallbackMut,
+        }
+
+        let run_case = |mode: Mode| -> (BTreeSet<JsName>, Func, Interns) {
+            let mut interns = base_interns();
+            let plain_js = |id: TypeId, is_indirect: bool, needs_clone: bool| JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            };
+            let nz4 = std::num::NonZeroU64::new(4).unwrap();
+            let s_name = interns.intern_str("DecodedProps");
+            let s_val = interns.intern_str("val");
+            let payload_ty = TypeId(7301);
+            let ref_payload_ty = TypeId(7302);
+            let clone_clos_ty = TypeId(7303);
+            let patch_clos_ty = TypeId(7304);
+            let ref_patch_clos_ty = TypeId(7305);
+
+            interns.intern_type(TypeDescriptor {
+                id: payload_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 7301,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: s_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: U32,
+                            offset: 0,
+                        }],
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: plain_js(payload_ty, true, true),
+            });
+            let mut rp = TypeDescriptor {
+                id: ref_payload_ty,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: payload_ty,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: plain_js(ref_payload_ty, false, false),
+            };
+            rp.js.pointer_form = Some(PointerForm::Thin);
+            interns.intern_type(rp);
+
+            let clone_clos_def = DefinitionId {
+                crate_id: 7,
+                local_hash: 7303,
+            };
+            let clone_clos_id = ItemId {
+                definition: clone_clos_def,
+                instantiation: clone_clos_ty.0,
+            };
+            interns.intern_type(TypeDescriptor {
+                id: clone_clos_ty,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: clone_clos_def,
+                    upvars: Vec::new(),
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::zst(),
+                js: plain_js(clone_clos_ty, false, false),
+            });
+
+            let patch_clos_def = DefinitionId {
+                crate_id: 7,
+                local_hash: 7304,
+            };
+            let patch_clos_id = ItemId {
+                definition: patch_clos_def,
+                instantiation: patch_clos_ty.0,
+            };
+            interns.intern_type(TypeDescriptor {
+                id: patch_clos_ty,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: patch_clos_def,
+                    upvars: vec![U32, JS_VAL],
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js: plain_js(patch_clos_ty, true, false),
+            });
+            let mut rpc = TypeDescriptor {
+                id: ref_patch_clos_ty,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: patch_clos_ty,
+                    mutable: matches!(mode, Mode::InlinedPatchCallbackMut),
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: plain_js(ref_patch_clos_ty, false, false),
+            };
+            rpc.js.pointer_form = Some(PointerForm::Thin);
+            interns.intern_type(rpc);
+
+            let s_dummy = interns.intern_str("dummy");
+            let s_slotget = interns.intern_str("mires.host.slotget");
+            let s_slotset = interns.intern_str("mires.host.slotset");
+            let s_boxnew = interns.intern_str("mires.host.boxnew");
+            let s_boxref = interns.intern_str("mires.host.boxref");
+            let s_cb0 = interns.intern_str("mires.host.callback0");
+            let s_cbmut = interns.intern_str("mires.host.callbackmut");
+            let s_clone_fn = interns.intern_str("decoded_clone");
+            let s_eval_fn = interns.intern_str("decode_cached");
+            let s_patch_fn = interns.intern_str("patch_body");
+            let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+            let eff_bytes = interns.intern_bytes(&encode_extern("react", "useLayoutEffect"));
+            let sink_bytes = interns.intern_bytes(&encode_extern("dom", "setText"));
+
+            let clone_fn_id = mk_id(780);
+            let eval_fn_id = mk_id(781);
+            let patch_fn_id = mk_id(782);
+            let comp_fn_id = mk_id(783);
+
+            let clone_fn = {
+                let mut b = FuncBuilder::new(
+                    clone_fn_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![ref_payload_ty],
+                        result: payload_ty,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let pr = b.param(ref_payload_ty, O);
+                let d = b.op(e, OpKind::Deref(pr), payload_ty, O);
+                let fv = b.op(
+                    e,
+                    OpKind::Field {
+                        base: d,
+                        variant: None,
+                        field: 0,
+                    },
+                    U32,
+                    O,
+                );
+                let agg = b.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: payload_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![fv],
+                    },
+                    payload_ty,
+                    O,
+                );
+                b.terminate(e, RTerm::Return(Some(agg)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("clone_fn verifies")
+            };
+
+            let clone_clos_fn = {
+                let mut b = FuncBuilder::new(
+                    clone_clos_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![clone_clos_ty, ref_payload_ty],
+                        result: payload_ty,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(clone_clos_ty, O);
+                let pr = b.param(ref_payload_ty, O);
+                let out = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: clone_fn_id,
+                            link_name: s_clone_fn,
+                        },
+                        args: vec![pr],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    payload_ty,
+                    O,
+                );
+                b.terminate(e, RTerm::Return(Some(out)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("clone_clos verifies")
+            };
+
+            let eval_fn = {
+                let mut b = FuncBuilder::new(
+                    eval_fn_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 4,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, U32, BOOL, U32],
+                        result: payload_ty,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let cache = b.param(JS_VAL, O);
+                let slot = b.param(U32, O);
+                let dirty = b.param(BOOL, O);
+                let raw_x = b.param(U32, O);
+                let miss_bb = b.block();
+                let hit_bb = b.block();
+                let join_bb = b.block();
+                let j_val = b.block_param(join_bb, payload_ty, O);
+
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: dirty,
+                        scrut_ty: BOOL,
+                        cases: vec![SwitchCase {
+                            value: 1,
+                            target: BlockTarget::bare(miss_bb),
+                        }],
+                        default: BlockTarget::bare(hit_bb),
+                    },
+                );
+                let produced = b.op(
+                    miss_bb,
+                    OpKind::Aggregate {
+                        ty: payload_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![raw_x],
+                    },
+                    payload_ty,
+                    O,
+                );
+                let r_prod = b.op(
+                    miss_bb,
+                    OpKind::BorrowView {
+                        root: Root::Value(produced),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                    ref_payload_ty,
+                    O,
+                );
+                let cloned = b.op(
+                    miss_bb,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: clone_fn_id,
+                            link_name: s_clone_fn,
+                        },
+                        args: vec![r_prod],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    payload_ty,
+                    O,
+                );
+                let bx = b.op(
+                    miss_bb,
+                    zc_marker(s_boxnew, s_dummy, vec![cloned], 784),
+                    JS_VAL,
+                    O,
+                );
+                b.effect(
+                    miss_bb,
+                    zc_marker(s_slotset, s_dummy, vec![cache, slot, bx], 785),
+                    O,
+                );
+                b.terminate(
+                    miss_bb,
+                    RTerm::Goto(BlockTarget {
+                        block: join_bb,
+                        args: vec![produced],
+                    }),
+                );
+
+                let raw = b.op(
+                    hit_bb,
+                    zc_marker(s_slotget, s_dummy, vec![cache, slot], 786),
+                    JS_VAL,
+                    O,
+                );
+                let cc = b.op(
+                    hit_bb,
+                    OpKind::Aggregate {
+                        ty: clone_clos_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                    clone_clos_ty,
+                    O,
+                );
+                let loaded = b.op(
+                    hit_bb,
+                    zc_marker(s_boxref, s_dummy, vec![raw, cc], 787),
+                    payload_ty,
+                    O,
+                );
+                b.terminate(
+                    hit_bb,
+                    RTerm::Goto(BlockTarget {
+                        block: join_bb,
+                        args: vec![loaded],
+                    }),
+                );
+                b.terminate(join_bb, RTerm::Return(Some(j_val)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("eval_fn verifies")
+            };
+
+            let patch_fn = {
+                let mut b = FuncBuilder::new(
+                    patch_fn_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![U32, JS_VAL],
+                        result: UNIT,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let ctrl = b.param(U32, O);
+                let cache = b.param(JS_VAL, O);
+                let s0 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let dirty = b.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Ne,
+                        l: ctrl,
+                        r: s0,
+                        ty: U32,
+                    },
+                    BOOL,
+                    O,
+                );
+                if matches!(mode, Mode::StandaloneHelperCallback0) {
+                    let decoded = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: eval_fn_id,
+                                link_name: s_eval_fn,
+                            },
+                            args: vec![cache, s0, dirty, ctrl],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        payload_ty,
+                        O,
+                    );
+                    let val_u32 = b.op(
+                        e,
+                        OpKind::Field {
+                            base: decoded,
+                            variant: None,
+                            field: 0,
+                        },
+                        U32,
+                        O,
+                    );
+                    b.effect(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_id(792),
+                                link_name: s_dummy,
+                            },
+                            args: vec![val_u32],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(sink_bytes)),
+                        },
+                        O,
+                    );
+                    let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+                    b.terminate(e, RTerm::Return(Some(u)));
+                } else {
+                    let miss_bb = b.block();
+                    let hit_bb = b.block();
+                    let join_bb = b.block();
+                    let j_val = b.block_param(join_bb, payload_ty, O);
+                    b.terminate(
+                        e,
+                        RTerm::Switch {
+                            scrut: dirty,
+                            scrut_ty: BOOL,
+                            cases: vec![SwitchCase {
+                                value: 1,
+                                target: BlockTarget::bare(miss_bb),
+                            }],
+                            default: BlockTarget::bare(hit_bb),
+                        },
+                    );
+                    let produced = b.op(
+                        miss_bb,
+                        OpKind::Aggregate {
+                            ty: payload_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ctrl],
+                        },
+                        payload_ty,
+                        O,
+                    );
+                    let r_prod = b.op(
+                        miss_bb,
+                        OpKind::BorrowView {
+                            root: Root::Value(produced),
+                            path: Vec::new(),
+                            mutable: false,
+                        },
+                        ref_payload_ty,
+                        O,
+                    );
+                    let cloned = b.op(
+                        miss_bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: clone_fn_id,
+                                link_name: s_clone_fn,
+                            },
+                            args: vec![r_prod],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        payload_ty,
+                        O,
+                    );
+                    let bx = b.op(
+                        miss_bb,
+                        zc_marker(s_boxnew, s_dummy, vec![cloned], 788),
+                        JS_VAL,
+                        O,
+                    );
+                    b.effect(
+                        miss_bb,
+                        zc_marker(s_slotset, s_dummy, vec![cache, s0, bx], 789),
+                        O,
+                    );
+                    b.terminate(
+                        miss_bb,
+                        RTerm::Goto(BlockTarget {
+                            block: join_bb,
+                            args: vec![produced],
+                        }),
+                    );
+
+                    let raw = b.op(
+                        hit_bb,
+                        zc_marker(s_slotget, s_dummy, vec![cache, s0], 790),
+                        JS_VAL,
+                        O,
+                    );
+                    let cc = b.op(
+                        hit_bb,
+                        OpKind::Aggregate {
+                            ty: clone_clos_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: Vec::new(),
+                        },
+                        clone_clos_ty,
+                        O,
+                    );
+                    let loaded = b.op(
+                        hit_bb,
+                        zc_marker(s_boxref, s_dummy, vec![raw, cc], 791),
+                        payload_ty,
+                        O,
+                    );
+                    b.terminate(
+                        hit_bb,
+                        RTerm::Goto(BlockTarget {
+                            block: join_bb,
+                            args: vec![loaded],
+                        }),
+                    );
+                    let val_u32 = b.op(
+                        join_bb,
+                        OpKind::Field {
+                            base: j_val,
+                            variant: None,
+                            field: 0,
+                        },
+                        U32,
+                        O,
+                    );
+                    b.effect(
+                        join_bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_id(792),
+                                link_name: s_dummy,
+                            },
+                            args: vec![val_u32],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(sink_bytes)),
+                        },
+                        O,
+                    );
+                    let u = b.op(join_bb, OpKind::Const(ConstTree::Unit), UNIT, O);
+                    b.terminate(join_bb, RTerm::Return(Some(u)));
+                }
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("patch_fn verifies")
+            };
+
+            let patch_clos_fn = {
+                let mut b = FuncBuilder::new(
+                    patch_clos_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![ref_patch_clos_ty],
+                        result: UNIT,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let env_ref = b.param(ref_patch_clos_ty, O);
+                let env_val = b.op(e, OpKind::Deref(env_ref), patch_clos_ty, O);
+                let ctrl = b.op(
+                    e,
+                    OpKind::Field {
+                        base: env_val,
+                        variant: None,
+                        field: 0,
+                    },
+                    U32,
+                    O,
+                );
+                if matches!(mode, Mode::InlinedPatchCallbackMut) {
+                    let one = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        U32,
+                        O,
+                    );
+                    let next_ctrl = b.op(
+                        e,
+                        OpKind::Binary {
+                            op: BinaryOp::Add,
+                            l: ctrl,
+                            r: one,
+                            ty: U32,
+                        },
+                        U32,
+                        O,
+                    );
+                    b.effect(
+                        e,
+                        OpKind::SetField {
+                            base: env_val,
+                            variant: None,
+                            field: 0,
+                            v: next_ctrl,
+                        },
+                        O,
+                    );
+                }
+                let cache_ref = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(env_ref),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: JS_VAL,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    JS_VAL,
+                    O,
+                );
+                let cache = b.op(e, OpKind::Deref(cache_ref), JS_VAL, O);
+                b.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: patch_fn_id,
+                            link_name: s_patch_fn,
+                        },
+                        args: vec![ctrl, cache],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    O,
+                );
+                let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+                b.terminate(e, RTerm::Return(Some(u)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("patch_clos verifies")
+            };
+
+            let comp_fn = {
+                let mut b = FuncBuilder::new(
+                    comp_fn_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![U32],
+                        result: UNIT,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let ctrl = b.param(U32, O);
+                let n4 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let cache = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_id(793),
+                            link_name: s_dummy,
+                        },
+                        args: vec![n4],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+                    },
+                    JS_VAL,
+                    O,
+                );
+                let env = b.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: patch_clos_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ctrl, cache],
+                    },
+                    patch_clos_ty,
+                    O,
+                );
+                let cb_sec = match mode {
+                    Mode::StandaloneHelperCallback0 => s_cb0,
+                    Mode::InlinedPatchCallbackMut => s_cbmut,
+                };
+                let cb = b.op(e, zc_marker(cb_sec, s_dummy, vec![env], 794), JS_VAL, O);
+                // The JS function handle itself escapes to `useLayoutEffect`, while the captured
+                // `MemoCache` remains lexically private to `patch_clos`.
+                b.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_id(795),
+                            link_name: s_dummy,
+                        },
+                        args: vec![cb],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Extern(eff_bytes)),
+                    },
+                    O,
+                );
+                let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+                b.terminate(e, RTerm::Return(Some(u)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("comp_fn verifies")
+            };
+
+            let mut table = BTreeMap::new();
+            let mut comp_item = mk_item("island_comp", comp_fn_id, &interns, &["patch_clos"]);
+            comp_item.linkage = Linkage::rooted("island_comp".into());
+            table.insert(JsName::from("island_comp"), comp_item);
+            table.insert(
+                JsName::from("patch_clos"),
+                mk_item("patch_clos", patch_clos_id, &interns, &["patch_body"]),
+            );
+            table.insert(
+                JsName::from("patch_body"),
+                mk_item(
+                    "patch_body",
+                    patch_fn_id,
+                    &interns,
+                    &["decode_cached", "decoded_clone", "clone_clos"],
+                ),
+            );
+            table.insert(
+                JsName::from("decode_cached"),
+                mk_item(
+                    "decode_cached",
+                    eval_fn_id,
+                    &interns,
+                    &["decoded_clone", "clone_clos"],
+                ),
+            );
+            table.insert(
+                JsName::from("decoded_clone"),
+                mk_item("decoded_clone", clone_fn_id, &interns, &[]),
+            );
+            table.insert(
+                JsName::from("clone_clos"),
+                mk_item("clone_clos", clone_clos_id, &interns, &["decoded_clone"]),
+            );
+
+            let mut funcs = BTreeMap::new();
+            funcs.insert(JsName::from("island_comp"), Ok(comp_fn));
+            funcs.insert(JsName::from("patch_clos"), Ok(patch_clos_fn));
+            funcs.insert(JsName::from("patch_body"), Ok(patch_fn));
+            if matches!(mode, Mode::StandaloneHelperCallback0) {
+                funcs.insert(JsName::from("decode_cached"), Ok(eval_fn));
+            }
+            funcs.insert(JsName::from("decoded_clone"), Ok(clone_fn));
+            funcs.insert(JsName::from("clone_clos"), Ok(clone_clos_fn));
+
+            let live: BTreeSet<JsName> = funcs.keys().cloned().collect();
+            let mut items_idx = ItemIndex::new();
+            items_idx.insert(
+                patch_clos_id,
+                ItemEntry {
+                    name: "patch_clos".to_owned(),
+                    params: Some(1),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                    arguments: vec![ref_patch_clos_ty],
+                    result: Some(UNIT),
+                },
+            );
+            items_idx.insert(
+                clone_clos_id,
+                ItemEntry {
+                    name: "clone_clos".to_owned(),
+                    params: Some(2),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                    arguments: vec![clone_clos_ty, ref_payload_ty],
+                    result: Some(payload_ty),
+                },
+            );
+            let touched = elide_memo_host_box_clones(
+                &mut table,
+                &mut funcs,
+                &live,
+                &items_idx,
+                &native_heap_plan(),
+            );
+            let target_name = match mode {
+                Mode::StandaloneHelperCallback0 => JsName::from("decode_cached"),
+                Mode::InlinedPatchCallbackMut => JsName::from("patch_body"),
+            };
+            let out_fn = funcs[&target_name].as_ref().unwrap().as_func().clone();
+            let out_ins = table[&target_name].jir.interns().unwrap().clone();
+            (touched, out_fn, out_ins)
+        };
+
+        let assert_zero_copy = |label: &str,
+                                expected_fn: &str,
+                                touched: &BTreeSet<JsName>,
+                                f: &Func,
+                                ins: &Interns| {
+            assert!(
+                touched.contains(&JsName::from(expected_fn)),
+                "{label}: expected `{expected_fn}` to be rewritten, touched={touched:?}"
+            );
+            let mut saw_raw_to = false;
+            let mut saw_raw_from = false;
+            let mut saw_box = false;
+            for blk in &f.blocks {
+                for op in blk.all_ops() {
+                    match call_host_intrinsic(op, ins) {
+                        Some(HostIntrinsic::RawToJs) => saw_raw_to = true,
+                        Some(HostIntrinsic::RawFromJs) => saw_raw_from = true,
+                        Some(HostIntrinsic::BoxNew | HostIntrinsic::BoxRef) => saw_box = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                saw_raw_to && saw_raw_from && !saw_box,
+                "{label}: expected RawToJs+RawFromJs and zero BoxNew/BoxRef (raw_to={saw_raw_to}, raw_from={saw_raw_from}, box={saw_box})"
+            );
+        };
+
+        let (t1, f1, i1) = run_case(Mode::StandaloneHelperCallback0);
+        assert_zero_copy(
+            "Callback0 + standalone helper",
+            "decode_cached",
+            &t1,
+            &f1,
+            &i1,
+        );
+        let (t2, f2, i2) = run_case(Mode::InlinedPatchCallbackMut);
+        assert_zero_copy("CallbackMut + inlined patch", "patch_body", &t2, &f2, &i2);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed negative suite for JS callback closure capture tracking (escape, return, export, address-taken, non-private site, drop glue, returned cached value)"
+    )]
+    fn elide_memo_host_box_clones_fails_closed_on_unsafe_js_callback_capture() {
+        use mires_object::jir::types::DropKind;
+
+        let run_negative = |kind: &str| -> BTreeSet<JsName> {
+            let mut interns = base_interns();
+            let plain_js = |id: TypeId, is_indirect: bool, needs_clone: bool| JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            };
+            let nz4 = std::num::NonZeroU64::new(4).unwrap();
+            let s_name = interns.intern_str("DecodedProps");
+            let s_val = interns.intern_str("val");
+            let payload_ty = TypeId(7401);
+            let ref_payload_ty = TypeId(7402);
+            let clone_clos_ty = TypeId(7403);
+            let patch_clos_ty = TypeId(7404);
+            let ref_patch_clos_ty = TypeId(7405);
+
+            interns.intern_type(TypeDescriptor {
+                id: payload_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 7401,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: s_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: U32,
+                            offset: 0,
+                        }],
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: plain_js(payload_ty, true, true),
+            });
+            let mut rp = TypeDescriptor {
+                id: ref_payload_ty,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: payload_ty,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: plain_js(ref_payload_ty, false, false),
+            };
+            rp.js.pointer_form = Some(PointerForm::Thin);
+            interns.intern_type(rp);
+
+            let clone_clos_def = DefinitionId {
+                crate_id: 7,
+                local_hash: 7403,
+            };
+            let clone_clos_id = ItemId {
+                definition: clone_clos_def,
+                instantiation: clone_clos_ty.0,
+            };
+            interns.intern_type(TypeDescriptor {
+                id: clone_clos_ty,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: clone_clos_def,
+                    upvars: Vec::new(),
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::zst(),
+                js: plain_js(clone_clos_ty, false, false),
+            });
+
+            let patch_clos_def = DefinitionId {
+                crate_id: 7,
+                local_hash: 7404,
+            };
+            let patch_clos_id = ItemId {
+                definition: patch_clos_def,
+                instantiation: patch_clos_ty.0,
+            };
+            let mut clos_layout = LayoutFacts::sized(8, nz4);
+            if kind == "callback_once_needs_drop" {
+                clos_layout.drop = DropKind::Own;
+            }
+            interns.intern_type(TypeDescriptor {
+                id: patch_clos_ty,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: patch_clos_def,
+                    upvars: vec![U32, JS_VAL],
+                    fn_pointer_shim: None,
+                },
+                layout: clos_layout,
+                js: plain_js(patch_clos_ty, true, false),
+            });
+            let mut rpc = TypeDescriptor {
+                id: ref_patch_clos_ty,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: patch_clos_ty,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: plain_js(ref_patch_clos_ty, false, false),
+            };
+            rpc.js.pointer_form = Some(PointerForm::Thin);
+            interns.intern_type(rpc);
+
+            let s_dummy = interns.intern_str("dummy");
+            let s_slotget = interns.intern_str("mires.host.slotget");
+            let s_slotset = interns.intern_str("mires.host.slotset");
+            let s_boxnew = interns.intern_str("mires.host.boxnew");
+            let s_boxref = interns.intern_str("mires.host.boxref");
+            let s_cb0 = interns.intern_str("mires.host.callback0");
+            let s_cbonce = interns.intern_str("mires.host.callbackonce");
+            let s_clone_fn = interns.intern_str("neg_clone");
+            let s_patch_clos = interns.intern_str("neg_patch_clos");
+            let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+            let leak_bytes = interns.intern_bytes(&encode_extern("external", "leak"));
+
+            let clone_fn_id = mk_id(800);
+            let comp_fn_id = mk_id(801);
+            let bad_comp_id = mk_id(802);
+
+            let clone_fn = {
+                let mut b = FuncBuilder::new(
+                    clone_fn_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![ref_payload_ty],
+                        result: payload_ty,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let pr = b.param(ref_payload_ty, O);
+                let d = b.op(e, OpKind::Deref(pr), payload_ty, O);
+                let fv = b.op(
+                    e,
+                    OpKind::Field {
+                        base: d,
+                        variant: None,
+                        field: 0,
+                    },
+                    U32,
+                    O,
+                );
+                let agg = b.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: payload_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![fv],
+                    },
+                    payload_ty,
+                    O,
+                );
+                b.terminate(e, RTerm::Return(Some(agg)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("clone_fn verifies")
+            };
+
+            let clone_clos_fn = {
+                let mut b = FuncBuilder::new(
+                    clone_clos_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![clone_clos_ty, ref_payload_ty],
+                        result: payload_ty,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(clone_clos_ty, O);
+                let pr = b.param(ref_payload_ty, O);
+                let out = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: clone_fn_id,
+                            link_name: s_clone_fn,
+                        },
+                        args: vec![pr],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    payload_ty,
+                    O,
+                );
+                b.terminate(e, RTerm::Return(Some(out)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("clone_clos verifies")
+            };
+
+            let clos_ret_ty = match kind {
+                "closure_returns_cache" => JS_VAL,
+                "closure_returns_cached_value" => payload_ty,
+                _ => UNIT,
+            };
+            let patch_clos_fn = {
+                let mut b = FuncBuilder::new(
+                    patch_clos_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![ref_patch_clos_ty],
+                        result: clos_ret_ty,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let env_ref = b.param(ref_patch_clos_ty, O);
+                let env_val = b.op(e, OpKind::Deref(env_ref), patch_clos_ty, O);
+                let ctrl = b.op(
+                    e,
+                    OpKind::Field {
+                        base: env_val,
+                        variant: None,
+                        field: 0,
+                    },
+                    U32,
+                    O,
+                );
+                let cache = b.op(
+                    e,
+                    OpKind::Field {
+                        base: env_val,
+                        variant: None,
+                        field: 1,
+                    },
+                    JS_VAL,
+                    O,
+                );
+                if kind == "cache_escapes_in_closure" {
+                    b.effect(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_id(803),
+                                link_name: s_dummy,
+                            },
+                            args: vec![cache],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(leak_bytes)),
+                        },
+                        O,
+                    );
+                }
+                let s0 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let dirty = b.op(
+                    e,
+                    OpKind::Binary {
+                        op: BinaryOp::Ne,
+                        l: ctrl,
+                        r: s0,
+                        ty: U32,
+                    },
+                    BOOL,
+                    O,
+                );
+                let miss_bb = b.block();
+                let hit_bb = b.block();
+                let join_bb = b.block();
+                let j_val = b.block_param(join_bb, payload_ty, O);
+
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: dirty,
+                        scrut_ty: BOOL,
+                        cases: vec![SwitchCase {
+                            value: 1,
+                            target: BlockTarget::bare(miss_bb),
+                        }],
+                        default: BlockTarget::bare(hit_bb),
+                    },
+                );
+                let produced = b.op(
+                    miss_bb,
+                    OpKind::Aggregate {
+                        ty: payload_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ctrl],
+                    },
+                    payload_ty,
+                    O,
+                );
+                let r_prod = b.op(
+                    miss_bb,
+                    OpKind::BorrowView {
+                        root: Root::Value(produced),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                    ref_payload_ty,
+                    O,
+                );
+                let cloned = b.op(
+                    miss_bb,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: clone_fn_id,
+                            link_name: s_clone_fn,
+                        },
+                        args: vec![r_prod],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    payload_ty,
+                    O,
+                );
+                let bx = b.op(
+                    miss_bb,
+                    zc_marker(s_boxnew, s_dummy, vec![cloned], 804),
+                    JS_VAL,
+                    O,
+                );
+                b.effect(
+                    miss_bb,
+                    zc_marker(s_slotset, s_dummy, vec![cache, s0, bx], 805),
+                    O,
+                );
+                b.terminate(
+                    miss_bb,
+                    RTerm::Goto(BlockTarget {
+                        block: join_bb,
+                        args: vec![produced],
+                    }),
+                );
+
+                let raw = b.op(
+                    hit_bb,
+                    zc_marker(s_slotget, s_dummy, vec![cache, s0], 806),
+                    JS_VAL,
+                    O,
+                );
+                let cc = b.op(
+                    hit_bb,
+                    OpKind::Aggregate {
+                        ty: clone_clos_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                    clone_clos_ty,
+                    O,
+                );
+                let loaded = b.op(
+                    hit_bb,
+                    zc_marker(s_boxref, s_dummy, vec![raw, cc], 807),
+                    payload_ty,
+                    O,
+                );
+                b.terminate(
+                    hit_bb,
+                    RTerm::Goto(BlockTarget {
+                        block: join_bb,
+                        args: vec![loaded],
+                    }),
+                );
+
+                match kind {
+                    "closure_returns_cache" => {
+                        b.terminate(join_bb, RTerm::Return(Some(cache)));
+                    }
+                    "closure_returns_cached_value" => {
+                        b.terminate(join_bb, RTerm::Return(Some(j_val)));
+                    }
+                    _ => {
+                        let u = b.op(join_bb, OpKind::Const(ConstTree::Unit), UNIT, O);
+                        b.terminate(join_bb, RTerm::Return(Some(u)));
+                    }
+                }
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("patch_clos verifies")
+            };
+
+            let comp_fn = {
+                let mut b = FuncBuilder::new(
+                    comp_fn_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![U32],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let ctrl = b.param(U32, O);
+                let n4 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let cache = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_id(808),
+                            link_name: s_dummy,
+                        },
+                        args: vec![n4],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+                    },
+                    JS_VAL,
+                    O,
+                );
+                let env = b.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: patch_clos_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ctrl, cache],
+                    },
+                    patch_clos_ty,
+                    O,
+                );
+                if kind == "closure_address_taken" {
+                    let _fp = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Global {
+                            target: GlobalReference::Function(
+                                mires_object::jir::semantic::DirectItemRef {
+                                    item: patch_clos_id,
+                                    link_name: s_patch_clos,
+                                },
+                            ),
+                            offset: 0,
+                        }),
+                        JS_VAL,
+                        O,
+                    );
+                }
+                let cb_sec = if kind == "callback_once_needs_drop" {
+                    s_cbonce
+                } else {
+                    s_cb0
+                };
+                let cb = b.op(e, zc_marker(cb_sec, s_dummy, vec![env], 809), JS_VAL, O);
+                b.terminate(e, RTerm::Return(Some(cb)));
+                b.finish()
+                    .into_verified::<PreAbi>(&interns.types)
+                    .expect("comp_fn verifies")
+            };
+
+            let mut table = BTreeMap::new();
+            let mut comp_item = mk_item("neg_comp", comp_fn_id, &interns, &["neg_patch_clos"]);
+            comp_item.linkage = Linkage::rooted("neg_comp".into());
+            table.insert(JsName::from("neg_comp"), comp_item);
+
+            let mut patch_item = mk_item(
+                "neg_patch_clos",
+                patch_clos_id,
+                &interns,
+                &["neg_clone", "clone_clos"],
+            );
+            if kind == "closure_exported" {
+                patch_item.linkage = Linkage::rooted("neg_patch_clos".into());
+            }
+            table.insert(JsName::from("neg_patch_clos"), patch_item);
+            table.insert(
+                JsName::from("neg_clone"),
+                mk_item("neg_clone", clone_fn_id, &interns, &[]),
+            );
+            table.insert(
+                JsName::from("clone_clos"),
+                mk_item("clone_clos", clone_clos_id, &interns, &["neg_clone"]),
+            );
+
+            let mut funcs = BTreeMap::new();
+            funcs.insert(JsName::from("neg_comp"), Ok(comp_fn));
+            funcs.insert(JsName::from("neg_patch_clos"), Ok(patch_clos_fn));
+            funcs.insert(JsName::from("neg_clone"), Ok(clone_fn));
+            funcs.insert(JsName::from("clone_clos"), Ok(clone_clos_fn));
+
+            if kind == "closure_second_non_private_site" {
+                let bad_comp = {
+                    let mut b = FuncBuilder::new(
+                        bad_comp_id,
+                        Signature {
+                            abi: AbiSignature {
+                                parameters: 2,
+                                ..AbiSignature::default()
+                            },
+                            arguments: vec![U32, JS_VAL],
+                            result: JS_VAL,
+                        },
+                    );
+                    let e = FuncBuilder::ENTRY;
+                    let ctrl = b.param(U32, O);
+                    let ext_cache = b.param(JS_VAL, O);
+                    let env = b.op(
+                        e,
+                        OpKind::Aggregate {
+                            ty: patch_clos_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ctrl, ext_cache],
+                        },
+                        patch_clos_ty,
+                        O,
+                    );
+                    let cb = b.op(e, zc_marker(s_cb0, s_dummy, vec![env], 810), JS_VAL, O);
+                    b.terminate(e, RTerm::Return(Some(cb)));
+                    b.finish()
+                        .into_verified::<PreAbi>(&interns.types)
+                        .expect("bad_comp verifies")
+                };
+                let mut bad_item =
+                    mk_item("neg_bad_comp", bad_comp_id, &interns, &["neg_patch_clos"]);
+                bad_item.linkage = Linkage::rooted("neg_bad_comp".into());
+                table.insert(JsName::from("neg_bad_comp"), bad_item);
+                funcs.insert(JsName::from("neg_bad_comp"), Ok(bad_comp));
+            }
+
+            let live: BTreeSet<JsName> = funcs.keys().cloned().collect();
+            let mut items_idx = ItemIndex::new();
+            items_idx.insert(
+                patch_clos_id,
+                ItemEntry {
+                    name: "neg_patch_clos".to_owned(),
+                    params: Some(1),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                    arguments: vec![ref_patch_clos_ty],
+                    result: Some(clos_ret_ty),
+                },
+            );
+            items_idx.insert(
+                clone_clos_id,
+                ItemEntry {
+                    name: "clone_clos".to_owned(),
+                    params: Some(2),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                    arguments: vec![clone_clos_ty, ref_payload_ty],
+                    result: Some(payload_ty),
+                },
+            );
+            elide_memo_host_box_clones(
+                &mut table,
+                &mut funcs,
+                &live,
+                &items_idx,
+                &native_heap_plan(),
+            )
+        };
+
+        // Sanity check: the clean baseline MUST elide, proving each negative test fails solely
+        // because of its injected hazard.
+        assert!(
+            run_negative("clean").contains(&JsName::from("neg_patch_clos")),
+            "clean Callback0 baseline must elide"
+        );
+        for kind in [
+            "cache_escapes_in_closure",
+            "closure_returns_cache",
+            "closure_exported",
+            "closure_address_taken",
+            "closure_second_non_private_site",
+            "callback_once_needs_drop",
+            "closure_returns_cached_value",
+        ] {
+            let touched = run_negative(kind);
+            assert!(
+                touched.is_empty(),
+                "Pass 5.4 MUST fail closed on `{kind}`, got touched={touched:?}"
+            );
+        }
     }
 }

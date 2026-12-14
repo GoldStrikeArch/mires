@@ -12,6 +12,7 @@ pub use mires::{
     js_obj5 as obj5, js_obj6 as obj6, js_obj7 as obj7, js_obj8 as obj8, js_obj9 as obj9,
 };
 
+pub use crate::dom_island::*;
 pub use crate::events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoOptionalCallback, KeyboardEvent, MouseEvent,
     SyntheticEvent,

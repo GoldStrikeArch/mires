@@ -16,13 +16,13 @@ use crate::rsx::{
 use super::bindings::is_pure_constant_expr;
 use super::{push_unique_place, DepPlace};
 
-pub(super) fn collect_free_places_expr(expr: &Expr, known: &BTreeSet<String>) -> Vec<DepPlace> {
+pub(crate) fn collect_free_places_expr(expr: &Expr, known: &BTreeSet<String>) -> Vec<DepPlace> {
     let mut col = PlaceCollector::new(known);
     col.visit_expr(expr);
     col.places
 }
 
-pub(super) fn collect_free_places_rsx(node: &RsxNode, known: &BTreeSet<String>) -> Vec<DepPlace> {
+pub(crate) fn collect_free_places_rsx(node: &RsxNode, known: &BTreeSet<String>) -> Vec<DepPlace> {
     let mut col = PlaceCollector::new(known);
     col.visit_rsx_node(node);
     col.places
@@ -61,14 +61,14 @@ pub(super) fn collect_free_places_rsx_html_body(
     col.places
 }
 
-pub(super) struct PlaceCollector<'a> {
+pub(crate) struct PlaceCollector<'a> {
     pub(super) known: &'a BTreeSet<String>,
-    pub(super) shadowed: Vec<BTreeSet<String>>,
-    pub(super) places: Vec<DepPlace>,
+    pub(crate) shadowed: Vec<BTreeSet<String>>,
+    pub(crate) places: Vec<DepPlace>,
 }
 
 impl<'a> PlaceCollector<'a> {
-    pub(super) fn new(known: &'a BTreeSet<String>) -> Self {
+    pub(crate) fn new(known: &'a BTreeSet<String>) -> Self {
         Self {
             known,
             shadowed: Vec::new(),
@@ -102,7 +102,7 @@ impl<'a> PlaceCollector<'a> {
         self.shadowed.pop();
     }
 
-    pub(super) fn visit_stmt(&mut self, stmt: &Stmt) {
+    pub(crate) fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Local(l) => {
                 if let Some(init) = &l.init {
@@ -187,7 +187,7 @@ impl<'a> PlaceCollector<'a> {
         }
     }
 
-    pub(super) fn visit_expr(&mut self, expr: &Expr) {
+    pub(crate) fn visit_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Field(ef) => {
                 if let Expr::Path(p) = unwrap_expr(&ef.base) {
@@ -571,7 +571,7 @@ pub(super) fn is_valid_rust_ident(s: &str) -> bool {
 // General small AST utilities
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn collect_pat_idents(pat: &Pat, out: &mut Vec<(Ident, bool)>) {
+pub(crate) fn collect_pat_idents(pat: &Pat, out: &mut Vec<(Ident, bool)>) {
     match pat {
         Pat::Ident(pi) => {
             out.push((pi.ident.clone(), pi.mutability.is_some()));
@@ -649,7 +649,7 @@ pub(super) fn is_vec_element_type(ty: &Type) -> bool {
             .is_some_and(|s| s.ident == "Element")
 }
 
-pub(super) fn unwrap_expr(mut expr: &Expr) -> &Expr {
+pub(crate) fn unwrap_expr(mut expr: &Expr) -> &Expr {
     loop {
         match expr {
             Expr::Group(g) => expr = &g.expr,
@@ -659,7 +659,7 @@ pub(super) fn unwrap_expr(mut expr: &Expr) -> &Expr {
     }
 }
 
-pub(super) fn unwrap_type(mut ty: &Type) -> &Type {
+pub(crate) fn unwrap_type(mut ty: &Type) -> &Type {
     loop {
         match ty {
             Type::Group(g) => ty = &g.elem,
@@ -682,11 +682,11 @@ pub(super) fn single_type_arg(args: &PathArguments) -> Option<&Type> {
     }
 }
 
-pub(super) fn is_rsx_macro(mac: &ExprMacro) -> bool {
+pub(crate) fn is_rsx_macro(mac: &ExprMacro) -> bool {
     path_ends_with(&mac.mac.path, "rsx")
 }
 
-pub(super) fn path_ends_with(path: &Path, name: &str) -> bool {
+pub(crate) fn path_ends_with(path: &Path, name: &str) -> bool {
     path.segments.last().is_some_and(|seg| seg.ident == name)
 }
 

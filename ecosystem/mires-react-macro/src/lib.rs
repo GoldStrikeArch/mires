@@ -2,6 +2,7 @@
 //! with `mires-react`.
 
 mod component;
+mod dom_island;
 mod extern_components;
 mod memo;
 mod rsx;
