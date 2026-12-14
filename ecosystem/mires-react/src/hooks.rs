@@ -4,6 +4,8 @@
 //! `use_id`, and `Context` / `create_context` / `use_context`).
 
 use alloc::boxed::Box;
+#[cfg(not(mires))]
+use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
 use core::marker::PhantomData;
@@ -209,6 +211,85 @@ impl<T> StateSetter<T> {
         {
             HostHandle::__host_stub(0).as_value()
         }
+    }
+}
+
+/// Typed, `Copy` zero-cost carrier over a module-cached `React.useState` lazy initializer thunk
+/// (`JsFn<(), JsValue>`), preserving `T` through `mires::js_once` for full bidirectional Rust type
+/// inference.
+#[doc(hidden)]
+#[cfg(mires)]
+#[repr(transparent)]
+pub struct StateInitThunk<T>(JsFn<(), JsValue>, PhantomData<fn() -> T>);
+
+/// Typed, `Copy` carrier over a `React.useState` lazy initializer thunk on native host targets.
+#[doc(hidden)]
+#[cfg(not(mires))]
+pub struct StateInitThunk<T>(crate::native_arena::ArenaKey, PhantomData<fn() -> T>);
+
+impl<T> Clone for StateInitThunk<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for StateInitThunk<T> {}
+
+/// Wraps a zero-capture `use_state` initializer into a cacheable [`StateInitThunk<T>`] suitable
+/// for hoisting inside `mires::js_once`.
+#[doc(hidden)]
+#[inline(always)]
+#[must_use]
+pub fn make_state_init_thunk<T: 'static>(init: impl Fn() -> T + 'static) -> StateInitThunk<T> {
+    #[cfg(mires)]
+    {
+        StateInitThunk(
+            JsFn::new(move || HostBox::new(init()).as_value()),
+            PhantomData,
+        )
+    }
+    #[cfg(not(mires))]
+    {
+        let f: Rc<dyn Fn() -> T> = Rc::new(init);
+        StateInitThunk(crate::native_arena::insert(f), PhantomData)
+    }
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn react_use_state_or_ssr(lazy_init: JsFn<(), JsValue>) -> JsValue {
+    if crate::ssr::is_ssr_active() {
+        return mires::js_arr2(lazy_init.call0(), crate::ssr::noop_setter_fn().as_value());
+    }
+    react_use_state(lazy_init)
+}
+
+/// Declares a piece of React component state using a pre-allocated (typically `mires::js_once`-cached)
+/// [`StateInitThunk<T>`], allocating zero JS closures on re-renders.
+#[doc(hidden)]
+#[inline(always)]
+#[must_use]
+pub fn use_state_with_thunk<T: 'static>(
+    lazy_init: StateInitThunk<T>,
+) -> (State<T>, StateSetter<T>) {
+    #[cfg(mires)]
+    {
+        let pair = react_use_state_or_ssr(lazy_init.0);
+        let raw_box = mires::js_slot_get(pair, 0);
+        let raw_setter = mires::js_slot_get(pair, 1);
+        (
+            State::from_raw_value(raw_box),
+            StateSetter::from_raw_fn(raw_setter.read()),
+        )
+    }
+    #[cfg(not(mires))]
+    {
+        let f: Rc<dyn Fn() -> T> = crate::native_arena::get_cloned(lazy_init.0);
+        (
+            State::from_box_inner(HostBox::new(f())),
+            StateSetter::noop_host(),
+        )
     }
 }
 

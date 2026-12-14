@@ -1417,6 +1417,7 @@ fn emit_export_mires_wrapper(
         )
     };
 
+    let mut vdom_fallback_fn = quote! {};
     let body_tokens = if !ctx.attr.no_memo {
         let milestone_b_tokens = {
             let mut inlined_block = ctx.orig_fn.block.clone();
@@ -1433,8 +1434,33 @@ fn emit_export_mires_wrapper(
         };
         if let Some(dom_island_fn) = ctx.dom_root_island_fn {
             let supported_fn = ctx.dom_root_supported_fn;
+            let fn_raw_name = ctx.fn_raw_name;
+            let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
             let raw_idents: Vec<&Ident> = export_memo_params.iter().map(|p| &p.raw_ident).collect();
+            let raw_params = export_memo_params.iter().map(|p| {
+                let id = &p.raw_ident;
+                quote! { #id: ::mires_react::__private::mires::JsValue }
+            });
             let plain_fallback = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
+            vdom_fallback_fn = quote! {
+                #[cfg(all(mires, not(debug_assertions)))]
+                #[cold]
+                #[inline(never)]
+                #[allow(
+                    non_snake_case,
+                    dead_code,
+                    unused_variables,
+                    unused_mut,
+                    clippy::all,
+                    reason = "cold non-DOM VDOM fallback for Direct-DOM exported component"
+                )]
+                #[doc(hidden)]
+                fn #vdom_fallback_ident(
+                    #(#raw_params),*
+                ) -> ::mires_react::__private::Element {
+                    #plain_fallback
+                }
+            };
             quote! {
                 #[cfg(debug_assertions)]
                 {
@@ -1446,7 +1472,7 @@ fn emit_export_mires_wrapper(
                         if ::mires_react::__private::dom_island_available() {
                             #dom_island_fn(#(#raw_idents),*)
                         } else {
-                            #plain_fallback
+                            #vdom_fallback_ident(#(#raw_idents),*)
                         }
                     } else {
                         #milestone_b_tokens
@@ -1486,6 +1512,8 @@ fn emit_export_mires_wrapper(
                 #(#raw_extracts)*
                 #body_tokens
             }
+
+            #vdom_fallback_fn
         };
     }
 }
@@ -1496,6 +1524,8 @@ fn emit_zero_param_dom_dispatch(
     island_fn: &Ident,
     orig_block: &syn::Block,
 ) -> syn::Stmt {
+    let fn_raw_name = strip_raw_ident(fn_id);
+    let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
     let plain_stmts = &orig_block.stmts;
     syn::parse_quote! {
         #[allow(
@@ -1510,9 +1540,19 @@ fn emit_zero_param_dom_dispatch(
                 if ::mires_react::__private::dom_island_available() {
                     return #island_fn();
                 }
-                return {
+                #[cold]
+                #[inline(never)]
+                #[allow(
+                    non_snake_case,
+                    unused_variables,
+                    unused_mut,
+                    clippy::all,
+                    reason = "cold non-DOM VDOM fallback for Direct-DOM exported component"
+                )]
+                fn #vdom_fallback_ident() -> ::mires_react::__private::Element {
                     #(#plain_stmts)*
-                };
+                }
+                return #vdom_fallback_ident();
             }
         }
     }

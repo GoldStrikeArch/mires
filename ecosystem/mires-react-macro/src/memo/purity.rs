@@ -600,7 +600,14 @@ pub(super) fn scan_moved_stmt(stmt: &Stmt, moved: &mut BTreeSet<String>) {
             }
         }
         Stmt::Expr(e, _) => scan_moved_expr(e, moved),
-        Stmt::Item(_) | Stmt::Macro(_) => {}
+        Stmt::Macro(sm) => {
+            if path_ends_with(&sm.mac.path, "rsx") {
+                if let Ok(node) = rsx::parse_rsx_tokens(sm.mac.tokens.clone()) {
+                    scan_moved_rsx_node(&node, moved);
+                }
+            }
+        }
+        Stmt::Item(_) => {}
     }
 }
 
@@ -717,7 +724,101 @@ pub(super) fn scan_moved_expr(expr: &Expr, moved: &mut BTreeSet<String>) {
                 scan_moved_stmt(s, moved);
             }
         }
+        Expr::Macro(mac) if is_rsx_macro(mac) => {
+            if let Ok(node) = rsx::parse_rsx_tokens(mac.mac.tokens.clone()) {
+                scan_moved_rsx_node(&node, moved);
+            }
+        }
         _ => {}
+    }
+}
+
+fn scan_moved_rsx_node(node: &RsxNode, moved: &mut BTreeSet<String>) {
+    match node {
+        RsxNode::Html(HtmlElement {
+            attrs,
+            key,
+            children,
+            ..
+        }) => {
+            if let Some(KeyValue::Expr(e)) = key {
+                scan_moved_expr(e, moved);
+            }
+            for attr in attrs {
+                match attr {
+                    HtmlAttr::Prop {
+                        value: AttrValue::Expr(e),
+                        ..
+                    }
+                    | HtmlAttr::Event { handler: e, .. }
+                    | HtmlAttr::Spread(e) => scan_moved_expr(e, moved),
+                    HtmlAttr::Prop { .. } => {}
+                }
+            }
+            for child in children {
+                scan_moved_rsx_child(child, moved);
+            }
+        }
+        RsxNode::Component(ComponentElement {
+            attrs,
+            key,
+            children,
+            ..
+        }) => {
+            if let Some(KeyValue::Expr(e)) = key {
+                scan_moved_expr(e, moved);
+            }
+            for attr in attrs {
+                match attr {
+                    ComponentAttr::Prop(p) => {
+                        if let AttrValue::Expr(e) = &p.value {
+                            scan_moved_expr(e, moved);
+                        }
+                    }
+                    ComponentAttr::Spread(e) => scan_moved_expr(e, moved),
+                }
+            }
+            for child in children {
+                scan_moved_rsx_child(child, moved);
+            }
+        }
+        RsxNode::Fragment(Fragment { children }) => {
+            for child in children {
+                scan_moved_rsx_child(child, moved);
+            }
+        }
+    }
+}
+
+fn scan_moved_rsx_if(rsx_if: &RsxIf, moved: &mut BTreeSet<String>) {
+    scan_moved_expr(&rsx_if.cond, moved);
+    for child in &rsx_if.then_children {
+        scan_moved_rsx_child(child, moved);
+    }
+    if let Some(else_br) = &rsx_if.else_branch {
+        match else_br {
+            RsxElse::ElseIf(nested) => scan_moved_rsx_if(nested, moved),
+            RsxElse::Else(children) => {
+                for child in children {
+                    scan_moved_rsx_child(child, moved);
+                }
+            }
+        }
+    }
+}
+
+fn scan_moved_rsx_child(child: &RsxChild, moved: &mut BTreeSet<String>) {
+    match child {
+        RsxChild::Node(n) => scan_moved_rsx_node(n, moved),
+        RsxChild::Expr(e) => scan_moved_expr(e, moved),
+        RsxChild::Text(_) => {}
+        RsxChild::If(rsx_if) => scan_moved_rsx_if(rsx_if, moved),
+        RsxChild::For(rsx_for) => {
+            scan_moved_expr(&rsx_for.iter, moved);
+            for c in &rsx_for.body {
+                scan_moved_rsx_child(c, moved);
+            }
+        }
     }
 }
 

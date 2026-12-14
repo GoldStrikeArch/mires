@@ -306,10 +306,18 @@ pub const fn dom_props_probe_ty<T>() -> DomPropsProbe<T> {
 /// Returns `true` in release `mires` browser/DOM environments where Direct-DOM islands can mount
 /// using `<template>` cloning, and `false` in debug builds, SSR passes, native tests, or non-DOM
 /// runtimes.
+///
+/// Enabling the opt-in `browser-dom-only` Cargo feature asserts a browser DOM environment without
+/// SSR so release `mires` builds fold this check to `true` at compile time and dead-code-eliminate
+/// VDOM fallbacks.
 #[inline(always)]
 #[must_use]
 pub fn dom_island_available() -> bool {
-    #[cfg(all(mires, not(debug_assertions)))]
+    #[cfg(all(mires, not(debug_assertions), feature = "browser-dom-only"))]
+    {
+        true
+    }
+    #[cfg(all(mires, not(debug_assertions), not(feature = "browser-dom-only")))]
     {
         if crate::ssr::is_ssr_active() {
             return false;
@@ -343,16 +351,6 @@ js_bindings! {
         a0: JsValue,
         a1: JsValue,
         a2: JsValue,
-    ) -> JsValue;
-
-    #[js(method = "call")]
-    fn js_call4(
-        func: JsValue,
-        this_arg: JsValue,
-        a0: JsValue,
-        a1: JsValue,
-        a2: JsValue,
-        a3: JsValue,
     ) -> JsValue;
 
     #[js(method = "call")]
@@ -400,6 +398,12 @@ js_bindings! {
     #[js(method = "u")]
     fn rt_batch_unmount_finish(rt: JsValue, ctrl: JsValue);
 
+    #[js(method = "k")]
+    fn rt_ctrl_new(rt: JsValue, cache_size: u32, sentinel: JsValue) -> JsValue;
+
+    #[js(method = "w")]
+    fn rt_list_make(rt: JsValue, parent: JsValue, anchor: JsValue) -> JsValue;
+
     #[js(method = "b")]
     fn rt_list_begin(rt: JsValue, list: JsValue);
 
@@ -420,6 +424,18 @@ js_bindings! {
 
     #[js(method = "u")]
     fn rt_list_unmount(rt: JsValue, list: JsValue, unmount_fn: JsValue);
+
+    #[js(method = "n")]
+    fn rt_if_new(rt: JsValue, parent: JsValue, end_anchor: JsValue) -> JsValue;
+
+    #[js(method = "s")]
+    fn rt_if_set(rt: JsValue, slot: JsValue, branch_idx: i32, state: JsValue, nodes: JsValue);
+
+    #[js(method = "c")]
+    fn rt_if_clear(rt: JsValue, slot: JsValue, unmount_fn: JsValue);
+
+    #[js(method = "u")]
+    fn rt_if_unmount(rt: JsValue, slot: JsValue, unmount_fn: JsValue);
 
     #[js(call = "document.createElement", global)]
     fn raw_create_element(tag: &str) -> JsValue;
@@ -461,7 +477,7 @@ js_bindings! {
 /// Pure JS batching, island `use_state`, and event-binding singleton (does not touch `document`).
 ///
 /// Method table: `b` begin, `e` end, `s` makeStateEntry, `v` bindEvent, `r` bindRowEvent,
-/// `l` cleanupList, `u` unmountFinish.
+/// `l` cleanupList, `u` unmountFinish, `k` makeCtrl.
 #[cfg(mires)]
 #[inline(always)]
 fn batch_rt() -> JsValue {
@@ -479,7 +495,8 @@ function r(el,n,en,i,cl){var t=ev(el,n),fn=function(x){var h=en[i];if(typeof h==
 function v(c,el,n,i){r(el,n,c[7],i,c[8])}
 function l(cl){if(!cl)return;for(var i=0,n=cl.length;i<n;i++){var x=cl[i];x[0].removeEventListener(x[1],x[2])}cl.length=0}
 function u(c){c[1]=0;l(c[8])}
-return {b,e,s,v,r,l,u}
+function k(n,s){return [null,1,0,1,n?new Array(n).fill(s):null,[],[],[],[],void 0,null,null,null,null]}
+return {b,e,s,v,r,l,u,k}
 })()"#
         )
     })
@@ -531,7 +548,7 @@ fn patch_bool_attr_fn() -> JsValue {
 var m=Object.create(null),a="disabled checked selected readOnly required multiple hidden open autofocus muted loop controls autoplay noValidate reversed inert default defer async".split(" ");
 for(var i=0;i<a.length;i++)m[a[i]]=a[i];
 m.readonly="readOnly";m.autoFocus="autofocus";m.autoPlay="autoplay";m.novalidate="noValidate";m.ismap="isMap";m.allowfullscreen="allowFullscreen";
-return function(e,n,p,x){if(p===x)return p;var b=!!x;if(b)e.setAttribute(n,"");else e.removeAttribute(n);var k=m[n];if(k!==undefined&&typeof e[k]==="boolean"&&e[k]!==b)e[k]=b;return x}
+return function(e,n,x){var b=!!x;if(b)e.setAttribute(n,"");else e.removeAttribute(n);var k=m[n];if(k!==undefined&&typeof e[k]==="boolean"&&e[k]!==b)e[k]=b}
 })()"#
         )
     })
@@ -547,7 +564,33 @@ var u=Object.create(null),a="animationIterationCount aspectRatio borderImageOuts
 for(var i=0;i<a.length;i++)u[a[i]]=1;
 var H=Object.prototype.hasOwnProperty;
 function clr(s,k){if(k.indexOf("--")===0)s.removeProperty(k);else s[k==="float"?"cssFloat":k]=""}
-return function(e,p,n){if(p===n)return p;var s=e.style,hp=p!==null&&typeof p==="object",hn=n!==null&&typeof n==="object",i,ks,k,v,c,w;if(hp){ks=Object.keys(p);for(i=0;i<ks.length;i++){k=ks[i];if(!hn||!H.call(n,k))clr(s,k)}}if(hn){ks=Object.keys(n);for(i=0;i<ks.length;i++){k=ks[i];v=n[k];if(hp&&H.call(p,k)&&p[k]===v)continue;c=k.indexOf("--")===0;if(v===null||v===undefined||typeof v==="boolean"||v==="")clr(s,k);else{w=typeof v==="number"&&!c&&!u[k]?v+"px":""+v;if(c)s.setProperty(k,w);else s[k==="float"?"cssFloat":k]=w}}}return n}
+return function(e,p,n){var s=e.style,hp=p!==null&&typeof p==="object",hn=n!==null&&typeof n==="object",i,ks,k,v,c,w;if(hp){ks=Object.keys(p);for(i=0;i<ks.length;i++){k=ks[i];if(!hn||!H.call(n,k))clr(s,k)}}if(hn){ks=Object.keys(n);for(i=0;i<ks.length;i++){k=ks[i];v=n[k];if(hp&&H.call(p,k)&&p[k]===v)continue;c=k.indexOf("--")===0;if(v===null||v===undefined||typeof v==="boolean"||v==="")clr(s,k);else{w=typeof v==="number"&&!c&&!u[k]?v+"px":""+v;if(c)s.setProperty(k,w);else s[k==="float"?"cssFloat":k]=w}}}}
+})()"#
+        )
+    })
+}
+
+/// Pure JS conditional branch (`RsxChild::If`) runtime (does not touch `document` at init time).
+///
+/// Method table: `n` newSlot, `s` setBranch, `c` clearBranch, `u` unmountBranch.
+///
+/// Layout of `slot`:
+/// - `0`: `parent` (DOM Element)
+/// - `1`: `end_anchor` (DOM Node or `null`)
+/// - `2`: `branch_idx` (`i32`, `-1` when no branch is mounted)
+/// - `3`: `state` (`JsValue`, `null` when no branch is mounted)
+/// - `4`: `nodes` (`Array<Node> | null`, `null` when no branch is mounted)
+#[cfg(mires)]
+#[inline(always)]
+fn dom_if_rt() -> JsValue {
+    mires::js_init(|| {
+        mires::js!(
+            r#"(function(){
+function n(p,a){return [p,a,-1,null,null]}
+function s(sl,bi,st,nd){var p=sl[0],an=sl[1],len=nd?nd.length:0,i;if(len>8){var f=(p.ownerDocument||document).createDocumentFragment();for(i=0;i<len;i++){var x=nd[i];if(x)f.appendChild(x)}p.insertBefore(f,an)}else if(len>0){for(i=0;i<len;i++){var y=nd[i];if(y)p.insertBefore(y,an)}}sl[2]=bi;sl[3]=st;sl[4]=nd}
+function c(sl,uf){if(sl[2]===-1)return;var p=sl[0],st=sl[3],nd=sl[4];if(nd){for(var i=0,len=nd.length;i<len;i++){var x=nd[i];if(x&&x.parentNode===p)p.removeChild(x)}}sl[2]=-1;sl[3]=null;sl[4]=null;if(typeof uf==="function")uf(st)}
+function u(sl,uf){if(sl[2]===-1)return;var st=sl[3];sl[2]=-1;sl[3]=null;sl[4]=null;if(typeof uf==="function")uf(st)}
+return {n,s,c,u}
 })()"#
         )
     })
@@ -555,8 +598,8 @@ return function(e,p,n){if(p===n)return p;var s=e.style,hp=p!==null&&typeof p==="
 
 /// Pure JS keyed DOM list reconciler runtime (does not touch `document` at init time).
 ///
-/// Method table: `b` begin, `g` getExisting, `h` recordHit, `n` recordNew, `c` commit,
-/// `x` clearIfNonEmpty.
+/// Method table: `w` makeList, `b` begin, `g` getExisting, `h` recordHit, `n` recordNew, `c` commit,
+/// `x` clearIfNonEmpty, `u` unmountAll.
 ///
 /// Layout of `list`:
 /// - `0`: `parent` (DOM Element)
@@ -599,7 +642,8 @@ if(dd!==null){for(i=0;i<dd.length;i++)uf(dd[i])}
 }
 function x(l,uf){if(l[6].length===0)return;b(l);c(l,uf)}
 function u(l,uf){var pv=l[6],pL=pv.length,i;if(pL===0)return;l[2].length=0;l[3].length=0;if(l[4]!==null)l[4].clear();l[6]=[];l[8]=[];if(typeof uf==="function"){for(i=0;i<pL;i++)uf(pv[i])}}
-return {b,g,h:r,n:r,c,x,u}
+function w(p,a){return [p,a,[],[],null,0,[],[],[],[],0]}
+return {b,g,h:r,n:r,c,x,u,w}
 })()"#
         )
     })
@@ -686,26 +730,10 @@ impl DomCtrl {
     pub fn new(cache_size: u32) -> Self {
         #[cfg(mires)]
         {
-            let cache = if cache_size == 0 {
-                JsValue::null()
-            } else {
-                MemoCache::new_detached(cache_size).as_value()
-            };
-            Self(mires::js_arr14(
-                JsValue::null(),
-                JsValue::erase(1_u32),
-                JsValue::erase(0_u32),
-                JsValue::erase(1_u32),
-                cache,
-                mires::js_arr0(),
-                mires::js_arr0(),
-                mires::js_arr0(),
-                mires::js_arr0(),
-                JsValue::undefined(),
-                JsValue::null(),
-                JsValue::null(),
-                JsValue::null(),
-                JsValue::null(),
+            Self(rt_ctrl_new(
+                batch_rt(),
+                cache_size,
+                crate::memo_cache::memo_sentinel(),
             ))
         }
         #[cfg(not(mires))]
@@ -959,6 +987,37 @@ pub fn dom_use_state<T: 'static>(
 // 6. React 19 shell hooks (zero per-render allocations after mount)
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(mires)]
+#[inline(never)]
+fn dom_island_init_shell(
+    ctrl: DomCtrl,
+    root_tag: &str,
+    ref_obj: JsValue,
+    on_mount: JsFn<(JsValue,), ()>,
+    on_patch: JsFn<(), ()>,
+    on_unmount: JsFn<(), ()>,
+) -> DomCtrl {
+    mires::js_slot_set(ctrl.0, CTRL_MOUNTED, JsValue::erase(0_u32));
+    let host_ref = mires::js_obj1("current", JsValue::null());
+    let root_el = crate::__private::jsx_tag_with_ref_unkeyed(
+        root_tag,
+        mires::js_obj1("ref", host_ref.as_value()),
+    );
+    mires::js_slot_set(ctrl.0, CTRL_FLUSH, on_patch.as_value());
+    mires::js_slot_set(ctrl.0, CTRL_ROOT_EL, root_el.as_value());
+    let _ = js_call5(
+        shell_effects_fn(),
+        JsValue::undefined(),
+        ctrl.0,
+        host_ref.as_value(),
+        on_mount.as_value(),
+        on_patch.as_value(),
+        on_unmount.as_value(),
+    );
+    mires::js_prop_set(ref_obj, "current", ctrl.0);
+    ctrl
+}
+
 /// Initializes (once per mounted React component instance) or retrieves the [`DomCtrl`] stored in a
 /// single React `useRef`, caching the shell [`Element`] and both `useLayoutEffect` closures inside
 /// the controller so subsequent React re-renders allocate nothing.
@@ -974,26 +1033,8 @@ pub fn dom_island_ensure_ctrl(
         let cur = mires::js_prop_get(ref_obj, "current");
         if cur.is_null() || cur.is_undefined() {
             let ctrl = DomCtrl::new(cache_size);
-            mires::js_slot_set(ctrl.0, CTRL_MOUNTED, JsValue::erase(0_u32));
-            let host_ref = mires::js_obj1("current", JsValue::null());
-            let root_el = crate::__private::jsx_tag_with_ref_unkeyed(
-                root_tag,
-                mires::js_obj1("ref", host_ref.as_value()),
-            );
             let (on_mount, on_patch, on_unmount) = init_fns(ctrl);
-            mires::js_slot_set(ctrl.0, CTRL_FLUSH, on_patch.as_value());
-            mires::js_slot_set(ctrl.0, CTRL_ROOT_EL, root_el.as_value());
-            let _ = js_call5(
-                shell_effects_fn(),
-                JsValue::undefined(),
-                ctrl.0,
-                host_ref.as_value(),
-                on_mount.as_value(),
-                on_patch.as_value(),
-                on_unmount.as_value(),
-            );
-            mires::js_prop_set(ref_obj, "current", ctrl.0);
-            ctrl
+            dom_island_init_shell(ctrl, root_tag, ref_obj, on_mount, on_patch, on_unmount)
         } else {
             DomCtrl::from_raw(cur)
         }
@@ -1248,180 +1289,207 @@ pub fn dom_replace_child(parent: JsValue, new_node: JsValue, old_node: JsValue) 
 // 8. Dirty-checked DOM patchers & event binding (React 19 parity)
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(mires)]
+#[inline(never)]
+fn dom_patch_text_slow(node: JsValue, next: JsValue) {
+    let s = if next.is_null() || next.is_undefined() || next.is_boolean() {
+        JsValue::erase("")
+    } else if next.is_string() {
+        next
+    } else {
+        JsValue::erase("") + next
+    };
+    if !mires::js_prop_get(node, "data").strictly_equals(s) {
+        mires::js_prop_set(node, "data", s);
+    }
+}
+
 /// Updates a DOM `Text` node's `.data` when `prev !== next` and the stringified text changed.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn dom_patch_text(node: JsValue, prev: JsValue, next: JsValue) -> JsValue {
     #[cfg(mires)]
     {
-        if prev.strictly_equals(next) {
-            return prev;
+        if !prev.strictly_equals(next) {
+            dom_patch_text_slow(node, next);
         }
-        let s = if next.is_null() || next.is_undefined() || next.is_boolean() {
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (node, prev);
+    }
+    next
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn dom_patch_class_slow(el: JsValue, next: JsValue, is_svg: bool) {
+    if next.is_undefined() || next.is_null() || next.strictly_equals(JsValue::erase(false)) {
+        raw_remove_attribute(el, "class");
+    } else {
+        let s = if next.is_string() {
+            next
+        } else {
+            JsValue::erase("") + next
+        };
+        if is_svg {
+            raw_set_attribute(el, "class", s);
+        } else {
+            mires::js_prop_set(el, "className", s);
+        }
+    }
+}
+
+/// Updates an element's `class` attribute (`className` for HTML, `setAttribute("class", ...)` for
+/// SVG) with React 19 semantics (`""` sets `class=""`, `null`/`undefined`/`false` removes `class`).
+#[inline(always)]
+#[must_use]
+pub fn dom_patch_class(el: JsValue, prev: JsValue, next: JsValue, is_svg: bool) -> JsValue {
+    #[cfg(mires)]
+    {
+        if !prev.strictly_equals(next) {
+            dom_patch_class_slow(el, next, is_svg);
+        }
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (el, prev, is_svg);
+    }
+    next
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn dom_patch_title_slow(el: JsValue, next: JsValue) {
+    if next.is_undefined() || next.is_null() || next.strictly_equals(JsValue::erase(false)) {
+        raw_remove_attribute(el, "title");
+    } else {
+        let s = if next.is_string() {
+            next
+        } else {
+            JsValue::erase("") + next
+        };
+        mires::js_prop_set(el, "title", s);
+    }
+}
+
+/// Updates an element's `title` property/attribute with React 19 removal semantics.
+#[inline(always)]
+#[must_use]
+pub fn dom_patch_title(el: JsValue, prev: JsValue, next: JsValue) -> JsValue {
+    #[cfg(mires)]
+    {
+        if !prev.strictly_equals(next) {
+            dom_patch_title_slow(el, next);
+        }
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (el, prev);
+    }
+    next
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn dom_patch_attr_slow(el: JsValue, name: &str, next: JsValue) {
+    if next.is_undefined() || next.is_null() || next.strictly_equals(JsValue::erase(false)) {
+        raw_remove_attribute(el, name);
+    } else {
+        let s = if next.strictly_equals(JsValue::erase(true)) {
             JsValue::erase("")
         } else if next.is_string() {
             next
         } else {
             JsValue::erase("") + next
         };
-        if !mires::js_prop_get(node, "data").strictly_equals(s) {
-            mires::js_prop_set(node, "data", s);
-        }
-        next
-    }
-    #[cfg(not(mires))]
-    {
-        let _ = (node, prev);
-        next
-    }
-}
-
-/// Updates an element's `class` attribute (`className` for HTML, `setAttribute("class", ...)` for
-/// SVG) with React 19 semantics (`""` sets `class=""`, `null`/`undefined`/`false` removes `class`).
-#[inline]
-#[must_use]
-pub fn dom_patch_class(el: JsValue, prev: JsValue, next: JsValue, is_svg: bool) -> JsValue {
-    #[cfg(mires)]
-    {
-        if prev.strictly_equals(next) {
-            return prev;
-        }
-        if next.is_undefined() || next.is_null() || next.strictly_equals(JsValue::erase(false)) {
-            raw_remove_attribute(el, "class");
-        } else {
-            let s = if next.is_string() {
-                next
-            } else {
-                JsValue::erase("") + next
-            };
-            if is_svg {
-                raw_set_attribute(el, "class", s);
-            } else {
-                mires::js_prop_set(el, "className", s);
-            }
-        }
-        next
-    }
-    #[cfg(not(mires))]
-    {
-        let _ = (el, prev, is_svg);
-        next
-    }
-}
-
-/// Updates an element's `title` property/attribute with React 19 removal semantics.
-#[inline]
-#[must_use]
-pub fn dom_patch_title(el: JsValue, prev: JsValue, next: JsValue) -> JsValue {
-    #[cfg(mires)]
-    {
-        if prev.strictly_equals(next) {
-            return prev;
-        }
-        if next.is_undefined() || next.is_null() || next.strictly_equals(JsValue::erase(false)) {
-            raw_remove_attribute(el, "title");
-        } else {
-            let s = if next.is_string() {
-                next
-            } else {
-                JsValue::erase("") + next
-            };
-            mires::js_prop_set(el, "title", s);
-        }
-        next
-    }
-    #[cfg(not(mires))]
-    {
-        let _ = (el, prev);
-        next
+        raw_set_attribute(el, name, s);
     }
 }
 
 /// Updates a standard HTML/SVG attribute with React 19 semantics (`false`/`null`/`undefined`
 /// removes; `true` sets `""`).
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn dom_patch_attr(el: JsValue, name: &str, prev: JsValue, next: JsValue) -> JsValue {
     #[cfg(mires)]
     {
-        if prev.strictly_equals(next) {
-            return prev;
+        if !prev.strictly_equals(next) {
+            dom_patch_attr_slow(el, name, next);
         }
-        if next.is_undefined() || next.is_null() || next.strictly_equals(JsValue::erase(false)) {
-            raw_remove_attribute(el, name);
-        } else {
-            let s = if next.strictly_equals(JsValue::erase(true)) {
-                JsValue::erase("")
-            } else if next.is_string() {
-                next
-            } else {
-                JsValue::erase("") + next
-            };
-            raw_set_attribute(el, name, s);
-        }
-        next
     }
     #[cfg(not(mires))]
     {
         let _ = (el, name, prev);
-        next
     }
+    next
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn dom_patch_bool_attr_slow(el: JsValue, name: &str, next: JsValue) {
+    let _ = js_call3(
+        patch_bool_attr_fn(),
+        JsValue::undefined(),
+        el,
+        JsValue::erase(name),
+        next,
+    );
 }
 
 /// Updates an HTML boolean attribute (e.g. `disabled`, `readonly`, `hidden`) and keeps any
 /// reflected boolean IDL property in sync.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn dom_patch_bool_attr(el: JsValue, name: &str, prev: JsValue, next: JsValue) -> JsValue {
     #[cfg(mires)]
     {
-        js_call4(
-            patch_bool_attr_fn(),
-            JsValue::undefined(),
-            el,
-            JsValue::erase(name),
-            prev,
-            next,
-        )
+        if !prev.strictly_equals(next) {
+            dom_patch_bool_attr_slow(el, name, next);
+        }
     }
     #[cfg(not(mires))]
     {
         let _ = (el, name, prev);
-        next
+    }
+    next
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn dom_patch_data_aria_attr_slow(el: JsValue, name: &str, next: JsValue) {
+    if next.is_undefined() || next.is_null() {
+        raw_remove_attribute(el, name);
+    } else {
+        let s = if next.is_string() {
+            next
+        } else {
+            JsValue::erase("") + next
+        };
+        raw_set_attribute(el, name, s);
     }
 }
 
 /// Updates a `data-*` or `aria-*` attribute (`true` -> `"true"`, `false` -> `"false"`,
 /// `null`/`undefined` removes).
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn dom_patch_data_aria_attr(el: JsValue, name: &str, prev: JsValue, next: JsValue) -> JsValue {
     #[cfg(mires)]
     {
-        if prev.strictly_equals(next) {
-            return prev;
+        if !prev.strictly_equals(next) {
+            dom_patch_data_aria_attr_slow(el, name, next);
         }
-        if next.is_undefined() || next.is_null() {
-            raw_remove_attribute(el, name);
-        } else {
-            let s = if next.is_string() {
-                next
-            } else {
-                JsValue::erase("") + next
-            };
-            raw_set_attribute(el, name, s);
-        }
-        next
     }
     #[cfg(not(mires))]
     {
         let _ = (el, name, prev);
-        next
     }
+    next
 }
 
 /// Synchronizes a controlled form element's `value` and `defaultValue` only when changed.
-#[inline]
+#[inline(never)]
 pub fn dom_patch_input_value(el: JsValue, next: JsValue) {
     #[cfg(mires)]
     {
@@ -1446,7 +1514,7 @@ pub fn dom_patch_input_value(el: JsValue, next: JsValue) {
 }
 
 /// Synchronizes a controlled checkbox/radio's `checked` and `defaultChecked` only when changed.
-#[inline]
+#[inline(never)]
 pub fn dom_patch_input_checked(el: JsValue, next: JsValue) {
     #[cfg(mires)]
     {
@@ -1464,20 +1532,28 @@ pub fn dom_patch_input_checked(el: JsValue, next: JsValue) {
     }
 }
 
+#[cfg(mires)]
+#[inline(never)]
+fn dom_patch_style_slow(el: JsValue, prev: JsValue, next: JsValue) {
+    let _ = js_call3(patch_style_fn(), JsValue::undefined(), el, prev, next);
+}
+
 /// Diffs inline CSS style objects onto `el.style` with React 19 unitless-property rules, custom
 /// property (`--*`) support, and `Object.prototype`-pollution safety.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn dom_patch_style(el: JsValue, prev: JsValue, next: JsValue) -> JsValue {
     #[cfg(mires)]
     {
-        js_call3(patch_style_fn(), JsValue::undefined(), el, prev, next)
+        if !prev.strictly_equals(next) {
+            dom_patch_style_slow(el, prev, next);
+        }
     }
     #[cfg(not(mires))]
     {
         let _ = (el, prev);
-        next
     }
+    next
 }
 
 /// Attaches one stable batched DOM listener to `el` dispatching to `ctrl[7][slot_idx]` and records
@@ -1567,19 +1643,7 @@ impl DomKeyedList {
     pub fn new(parent: JsValue, anchor: JsValue) -> Self {
         #[cfg(mires)]
         {
-            Self(mires::js_arr11(
-                parent,
-                anchor,
-                mires::js_arr0(),
-                mires::js_arr0(),
-                JsValue::null(),
-                JsValue::erase(0_u32),
-                mires::js_arr0(),
-                mires::js_arr0(),
-                mires::js_arr0(),
-                mires::js_arr0(),
-                JsValue::erase(0_u32),
-            ))
+            Self(rt_list_make(keyed_list_rt(), parent, anchor))
         }
         #[cfg(not(mires))]
         {
@@ -1696,6 +1760,97 @@ impl DomKeyedList {
         {
             let _ = (self, unmount_fn);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 10. Conditional branch (`RsxChild::If`) runtime primitives
+// ---------------------------------------------------------------------------------------------
+
+/// Allocates a conditional branch slot `[parent, end_anchor, -1, null, null]`.
+#[inline(always)]
+#[must_use]
+pub fn dom_if_new(parent: JsValue, end_anchor: JsValue) -> JsValue {
+    #[cfg(mires)]
+    {
+        rt_if_new(dom_if_rt(), parent, end_anchor)
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (parent, end_anchor);
+        host_stub_value()
+    }
+}
+
+/// Returns the active branch index (`slot[2]`), or `-1` when no branch is mounted.
+#[inline(always)]
+#[must_use]
+pub fn dom_if_branch(slot: JsValue) -> i32 {
+    #[cfg(mires)]
+    {
+        core::mem::ManuallyDrop::into_inner(mires::raw_from_js::<i32>(mires::js_slot_get(slot, 2)))
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = slot;
+        -1
+    }
+}
+
+/// Returns the active branch state stored at `slot[3]`.
+#[inline(always)]
+#[must_use]
+pub fn dom_if_state(slot: JsValue) -> JsValue {
+    #[cfg(mires)]
+    {
+        mires::js_slot_get(slot, 3)
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = slot;
+        host_stub_value()
+    }
+}
+
+/// Mounts `nodes` into `slot`'s parent before `end_anchor` (batching via `DocumentFragment` when
+/// `nodes.length > 8`) and records `(branch_idx, state, nodes)` on `slot`.
+#[inline(always)]
+pub fn dom_if_set(slot: JsValue, branch_idx: i32, state: JsValue, nodes: JsValue) {
+    #[cfg(mires)]
+    {
+        rt_if_set(dom_if_rt(), slot, branch_idx, state, nodes);
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (slot, branch_idx, state, nodes);
+    }
+}
+
+/// Detaches all mounted nodes in `slot[4]` from `parent` before resetting `slot` and invoking
+/// `unmount_fn(state)` when `unmount_fn` is a function.
+#[inline(always)]
+pub fn dom_if_clear(slot: JsValue, unmount_fn: JsValue) {
+    #[cfg(mires)]
+    {
+        rt_if_clear(dom_if_rt(), slot, unmount_fn);
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (slot, unmount_fn);
+    }
+}
+
+/// Zero-DOM-mutation teardown used when the enclosing parent is already unmounting: resets `slot`
+/// and invokes `unmount_fn(state)` when a branch is mounted and `unmount_fn` is a function.
+#[inline(always)]
+pub fn dom_if_unmount(slot: JsValue, unmount_fn: JsValue) {
+    #[cfg(mires)]
+    {
+        rt_if_unmount(dom_if_rt(), slot, unmount_fn);
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (slot, unmount_fn);
     }
 }
 
@@ -1892,6 +2047,13 @@ mod tests {
         list2.commit(stub);
         list2.clear_if_nonempty(stub);
         list2.unmount_all(stub);
+
+        let if_slot = dom_if_new(stub, stub);
+        assert_eq!(dom_if_branch(if_slot), -1);
+        let _ = dom_if_state(if_slot);
+        dom_if_set(if_slot, 0, stub, stub);
+        dom_if_clear(if_slot, stub);
+        dom_if_unmount(if_slot, stub);
 
         // Type-check shell hooks and `set_flush` signatures without invoking host-only JsFn::new.
         struct ShellArgs {

@@ -9,6 +9,9 @@ homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["react", "jsx", "rsx", "javascript", "mires"]
 categories = ["web-programming", "gui", "no-std"]
 
+[features]
+browser-dom-only = []
+
 [dependencies]
 mires = { version = "0.1.0", path = "../../mires" }
 mires-react-macro = { version = "0.1.0", path = "../mires-react-macro" }

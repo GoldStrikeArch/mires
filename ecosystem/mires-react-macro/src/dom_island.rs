@@ -28,7 +28,7 @@ use crate::memo::{
 };
 use crate::rsx::{
     self, AttrValue, ComponentAttr, ComponentElement, HtmlAttr, HtmlElement, KeyValue,
-    ReactEventKind, RsxChild, RsxNode,
+    ReactEventKind, RsxChild, RsxElse, RsxIf, RsxNode,
 };
 use crate::ssr;
 
@@ -188,7 +188,15 @@ struct UseStateStmt {
     orig_stmt: Stmt,
 }
 
+struct WithWrapper {
+    recv: Expr,
+    borrow_pat: Pat,
+    setup_stmts: Vec<Stmt>,
+}
+
 struct KeyedListSpec {
+    sunk_stmts: Vec<Stmt>,
+    with_wrapper: Option<WithWrapper>,
     pat: Pat,
     iter_expr: Expr,
     guard_cond: Option<Expr>,
@@ -248,6 +256,15 @@ struct DomEvent {
     handler: Expr,
 }
 
+struct DomIfSpec {
+    branches: Vec<DomIfBranch>,
+}
+
+struct DomIfBranch {
+    cond: Option<Expr>,
+    children: Vec<DomChild>,
+}
+
 enum DomChild {
     Element(DomHtmlEl),
     StaticText(String),
@@ -255,6 +272,7 @@ enum DomChild {
     StaticComponent(ComponentElement),
     KeyedList(Box<KeyedListSpec>),
     TopKeyedListRef(usize),
+    If(Box<DomIfSpec>),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -308,8 +326,9 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
         }
     }
 
-    // Extract candidate Form A & Form B keyed lists from `init_stmts`.
+    // Extract candidate Form A, Form B, `.with(...)` keyed lists, and local `if ... { rsx! } else { rsx! }` bindings.
     let mut extracted_lists: BTreeMap<String, (usize, usize, KeyedListSpec)> = BTreeMap::new();
+    let mut extracted_ifs: BTreeMap<String, (usize, DomIfSpec)> = BTreeMap::new();
     let mut stmt_consumed = vec![false; init_stmts.len()];
     let mut i = 0;
     while i < init_stmts.len() {
@@ -319,7 +338,9 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
         }
         if i + 1 < init_stmts.len() && !use_state_indices.contains_key(&(i + 1)) {
             if let Some((list_name, spec)) = try_match_form_b(&init_stmts[i], &init_stmts[i + 1]) {
-                if extracted_lists.contains_key(&list_name) {
+                if extracted_lists.contains_key(&list_name)
+                    || extracted_ifs.contains_key(&list_name)
+                {
                     return None;
                 }
                 stmt_consumed[i] = true;
@@ -329,8 +350,10 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
                 continue;
             }
         }
-        if let Some((list_name, spec)) = try_match_form_a(&init_stmts[i]) {
-            if extracted_lists.contains_key(&list_name) {
+        if let Some((list_name, spec)) =
+            try_match_form_a(&init_stmts[i]).or_else(|| try_match_with_list(&init_stmts[i]))
+        {
+            if extracted_lists.contains_key(&list_name) || extracted_ifs.contains_key(&list_name) {
                 return None;
             }
             stmt_consumed[i] = true;
@@ -338,12 +361,22 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
             i += 1;
             continue;
         }
+        if let Some((if_name, spec)) = try_match_local_if_rsx(&init_stmts[i]) {
+            if extracted_lists.contains_key(&if_name) || extracted_ifs.contains_key(&if_name) {
+                return None;
+            }
+            stmt_consumed[i] = true;
+            extracted_ifs.insert(if_name, (i, spec));
+            i += 1;
+            continue;
+        }
         i += 1;
     }
 
-    // Verify no non-list statement contains stray `rsx!`, and no extracted list ident is referenced
-    // or shadowed by any non-list statement.
-    let list_names: BTreeSet<String> = extracted_lists.keys().cloned().collect();
+    // Verify no non-extracted statement contains stray `rsx!`, and no extracted ident is
+    // referenced or shadowed by any non-extracted statement.
+    let mut all_extracted_names: BTreeSet<String> = extracted_lists.keys().cloned().collect();
+    all_extracted_names.extend(extracted_ifs.keys().cloned());
     for (idx, stmt) in init_stmts.iter().enumerate() {
         if stmt_consumed[idx] {
             continue;
@@ -351,23 +384,49 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
         if memo::stmt_contains_rsx(stmt) {
             return None;
         }
-        if !list_names.is_empty() && stmt_mentions_or_binds_any(stmt, &list_names) {
+        if !all_extracted_names.is_empty() && stmt_mentions_or_binds_any(stmt, &all_extracted_names)
+        {
             return None;
         }
     }
 
-    // Verify no extracted list references another extracted list ident.
-    if !list_names.is_empty() {
+    // Verify no extracted list or local `if` references another extracted ident, and no later
+    // non-consumed statement shadows, mutates, or moves a binding used by an extracted local `if`.
+    if !all_extracted_names.is_empty() {
         for (name, (_, _, spec)) in &extracted_lists {
-            let mut others = list_names.clone();
+            let mut others = all_extracted_names.clone();
             others.remove(name);
             if !others.is_empty() && keyed_list_mentions_any(spec, &others) {
                 return None;
             }
         }
+        for (name, (if_stmt_idx, spec)) in &extracted_ifs {
+            let mut others = all_extracted_names.clone();
+            others.remove(name);
+            if !others.is_empty() && if_spec_mentions_any(spec, &others) {
+                return None;
+            }
+            let if_free = collect_if_free_roots(spec);
+            for (idx, stmt) in init_stmts.iter().enumerate() {
+                if idx <= *if_stmt_idx || stmt_consumed[idx] {
+                    continue;
+                }
+                if stmt_binds_any(stmt, &if_free)
+                    || if_free
+                        .iter()
+                        .any(|n| memo::stmts_mutate_ident(core::slice::from_ref(stmt), n))
+                {
+                    return None;
+                }
+                let moved = memo::collect_moved_idents(core::slice::from_ref(stmt));
+                if moved.iter().any(|m| if_free.contains(m)) {
+                    return None;
+                }
+            }
+        }
     }
 
-    // Convert tail RSX while matching each extracted list name to a single direct `{list_ident}` child.
+    // Convert tail RSX while matching each extracted list / local `if` name to a single direct child.
     let mut name_to_top_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut stmt_to_top_id: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut top_lists: Vec<KeyedListSpec> = Vec::with_capacity(extracted_lists.len());
@@ -384,16 +443,32 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
         top_lists.push(spec);
     }
 
+    let mut if_stmt_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut if_pool: BTreeMap<String, Option<DomIfSpec>> = BTreeMap::new();
+    let mut if_use_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, (stmt_idx, spec)) in extracted_ifs {
+        if_stmt_indices.insert(stmt_idx);
+        if_pool.insert(name.clone(), Some(spec));
+        if_use_counts.insert(name, 0);
+    }
+
     let mut list_use_counts = vec![0usize; top_lists.len()];
     let root_is_svg = is_svg_tag(&tail_rsx.tag);
-    let root = convert_html_el(&tail_rsx, root_is_svg, &list_names, &mut |name| {
-        let id = *name_to_top_id.get(name)?;
-        list_use_counts[id] += 1;
-        Some(DomChild::TopKeyedListRef(id))
+    let mut root = convert_html_el(&tail_rsx, root_is_svg, &all_extracted_names, &mut |name| {
+        if let Some(&id) = name_to_top_id.get(name) {
+            list_use_counts[id] += 1;
+            return Some(DomChild::TopKeyedListRef(id));
+        }
+        if let Some(cnt) = if_use_counts.get_mut(name) {
+            *cnt += 1;
+            let spec = if_pool.get_mut(name)?.take()?;
+            return Some(DomChild::If(Box::new(spec)));
+        }
+        None
     })?;
 
-    // Strict single-use check: every extracted list must be consumed ONCE as a direct child expr.
-    if list_use_counts.iter().any(|&c| c != 1) {
+    // Strict single-use check: every extracted list and local `if` must be consumed ONCE as a direct child expr.
+    if list_use_counts.iter().any(|&c| c != 1) || if_use_counts.values().any(|&c| c != 1) {
         return None;
     }
 
@@ -412,6 +487,8 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
         } else if let Some(&(list_id, span_len)) = stmt_to_top_id.get(&idx) {
             dom_stmts.push(DomStmt::KeyedList(list_id));
             idx += span_len;
+        } else if if_stmt_indices.contains(&idx) {
+            idx += 1;
         } else {
             dom_stmts.push(DomStmt::Plain {
                 orig_idx: idx,
@@ -420,6 +497,10 @@ fn analyze_dom_component(input: &DomComponentInput<'_>) -> Option<AnalyzedCompon
             idx += 1;
         }
     }
+
+    // Sink single-use `let x = state.get();` bindings into their sole keyed list dirty branch
+    // so unrelated state updates never clone large `State<Vec<T>>` collections unnecessarily.
+    sink_single_use_state_gets(&mut dom_stmts, &mut top_lists, &mut root);
 
     // Check render side effects on non-list statements.
     let fn_params: Vec<FnParam<'_>> = input
@@ -516,21 +597,8 @@ fn match_top_level_use_state(stmt: &Stmt) -> Option<(Pat, Expr)> {
     Some((local.pat.clone(), call.args[0].clone()))
 }
 
-fn try_match_form_a(stmt: &Stmt) -> Option<(String, KeyedListSpec)> {
-    let Stmt::Local(local) = stmt else {
-        return None;
-    };
-    let init = local.init.as_ref()?;
-    if init.diverge.is_some() {
-        return None;
-    }
-    let (list_ident, ty_opt) = extract_simple_local_ident(&local.pat, false)?;
-    if let Some(ty) = ty_opt {
-        if !is_vec_element_or_infer_type(ty) {
-            return None;
-        }
-    }
-    let Expr::MethodCall(collect_mc) = memo::unwrap_expr(&init.expr) else {
+fn try_match_form_a_expr(expr: &Expr) -> Option<(Pat, Expr, KeyedItemSpec)> {
+    let Expr::MethodCall(collect_mc) = memo::unwrap_expr(expr) else {
         return None;
     };
     if collect_mc.method != "collect" || !collect_mc.args.is_empty() {
@@ -562,15 +630,432 @@ fn try_match_form_a(stmt: &Stmt) -> Option<(String, KeyedListSpec)> {
     }
     let (setup_stmts, item_rsx) = split_item_closure_body(&cl.body)?;
     let item = build_keyed_item(setup_stmts, &item_rsx)?;
+    Some((cl.inputs[0].clone(), (*map_mc.receiver).clone(), item))
+}
+
+fn try_match_form_a(stmt: &Stmt) -> Option<(String, KeyedListSpec)> {
+    let Stmt::Local(local) = stmt else {
+        return None;
+    };
+    let init = local.init.as_ref()?;
+    if init.diverge.is_some() {
+        return None;
+    }
+    let (list_ident, ty_opt) = extract_simple_local_ident(&local.pat, false)?;
+    if let Some(ty) = ty_opt {
+        if !is_vec_element_or_infer_type(ty) {
+            return None;
+        }
+    }
+    let (pat, iter_expr, item) = try_match_form_a_expr(&init.expr)?;
     Some((
         list_ident.to_string(),
         KeyedListSpec {
-            pat: cl.inputs[0].clone(),
-            iter_expr: (*map_mc.receiver).clone(),
+            sunk_stmts: Vec::new(),
+            with_wrapper: None,
+            pat,
+            iter_expr,
             guard_cond: None,
             item,
         },
     ))
+}
+
+fn try_match_with_list(stmt: &Stmt) -> Option<(String, KeyedListSpec)> {
+    let Stmt::Local(local) = stmt else {
+        return None;
+    };
+    let init = local.init.as_ref()?;
+    if init.diverge.is_some() {
+        return None;
+    }
+    let (list_ident, ty_opt) = extract_simple_local_ident(&local.pat, false)?;
+    if let Some(ty) = ty_opt {
+        if !is_vec_element_or_infer_type(ty) {
+            return None;
+        }
+    }
+    let Expr::MethodCall(with_mc) = memo::unwrap_expr(&init.expr) else {
+        return None;
+    };
+    if with_mc.method != "with" || with_mc.args.len() != 1 || with_mc.turbofish.is_some() {
+        return None;
+    }
+    if memo::expr_has_hook(&with_mc.receiver)
+        || memo::expr_contains_rsx(&with_mc.receiver)
+        || memo::expr_has_early_return(&with_mc.receiver)
+    {
+        return None;
+    }
+    let Expr::Closure(cl) = memo::unwrap_expr(&with_mc.args[0]) else {
+        return None;
+    };
+    if cl.asyncness.is_some()
+        || cl.inputs.len() != 1
+        || !matches!(cl.output, syn::ReturnType::Default)
+        || memo::expr_has_hook(&cl.body)
+        || memo::expr_has_early_return(&cl.body)
+    {
+        return None;
+    }
+
+    let borrow_pat = cl.inputs[0].clone();
+    let recv = (*with_mc.receiver).clone();
+
+    // Shape 1: direct Form A expression inside `.with(|b| iter.map(...).collect())`.
+    if let Some((pat, iter_expr, item)) = try_match_form_a_expr(&cl.body) {
+        return Some((
+            list_ident.to_string(),
+            KeyedListSpec {
+                sunk_stmts: Vec::new(),
+                with_wrapper: Some(WithWrapper {
+                    recv,
+                    borrow_pat,
+                    setup_stmts: Vec::new(),
+                }),
+                pat,
+                iter_expr,
+                guard_cond: None,
+                item,
+            },
+        ));
+    }
+
+    // Shape 2: block `{ <setup...>; <Form A tail | let x = Form A; x | Form B; out> }`.
+    let Expr::Block(eb) = memo::unwrap_expr(&cl.body) else {
+        return None;
+    };
+    if eb.label.is_some() || eb.block.stmts.is_empty() {
+        return None;
+    }
+    let stmts = &eb.block.stmts;
+
+    // Shape 2a: leading setup stmts + direct Form A tail expression.
+    if let Some((Stmt::Expr(tail_expr, None), setup)) = stmts.split_last() {
+        if let Some((pat, iter_expr, item)) = try_match_form_a_expr(tail_expr) {
+            if setup_stmts_are_clean(setup, None) {
+                return Some((
+                    list_ident.to_string(),
+                    KeyedListSpec {
+                        sunk_stmts: Vec::new(),
+                        with_wrapper: Some(WithWrapper {
+                            recv,
+                            borrow_pat,
+                            setup_stmts: setup.to_vec(),
+                        }),
+                        pat,
+                        iter_expr,
+                        guard_cond: None,
+                        item,
+                    },
+                ));
+            }
+        }
+    }
+
+    // Shape 2b: leading setup stmts + Form B (`let mut out = ...; [if cond {] for ... [}]; out`).
+    if stmts.len() >= 3 {
+        if let Stmt::Expr(tail_expr, None) = &stmts[stmts.len() - 1] {
+            if let Some((inner_name, mut spec)) =
+                try_match_form_b(&stmts[stmts.len() - 3], &stmts[stmts.len() - 2])
+            {
+                let setup = &stmts[..stmts.len() - 3];
+                if is_ident_expr(tail_expr, &inner_name)
+                    && setup_stmts_are_clean(setup, Some(&inner_name))
+                {
+                    spec.with_wrapper = Some(WithWrapper {
+                        recv,
+                        borrow_pat,
+                        setup_stmts: setup.to_vec(),
+                    });
+                    return Some((list_ident.to_string(), spec));
+                }
+            }
+        }
+    }
+
+    // Shape 2c: leading setup stmts + `let inner = iter.map(...).collect(); inner`.
+    if stmts.len() >= 2 {
+        if let Stmt::Expr(tail_expr, None) = &stmts[stmts.len() - 1] {
+            if let Some((inner_name, mut spec)) = try_match_form_a(&stmts[stmts.len() - 2]) {
+                let setup = &stmts[..stmts.len() - 2];
+                if is_ident_expr(tail_expr, &inner_name)
+                    && setup_stmts_are_clean(setup, Some(&inner_name))
+                {
+                    spec.with_wrapper = Some(WithWrapper {
+                        recv,
+                        borrow_pat,
+                        setup_stmts: setup.to_vec(),
+                    });
+                    return Some((list_ident.to_string(), spec));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn setup_stmts_are_clean(setup: &[Stmt], forbidden_ident: Option<&str>) -> bool {
+    let forbidden_set: BTreeSet<String> = forbidden_ident.into_iter().map(str::to_owned).collect();
+    setup.iter().all(|s| {
+        !memo::stmt_has_hook(s)
+            && !memo::stmt_has_cfg(s)
+            && !memo::stmt_contains_rsx(s)
+            && !stmt_has_forbidden_call(s)
+            && (forbidden_set.is_empty() || !stmt_mentions_or_binds_any(s, &forbidden_set))
+    })
+}
+
+fn sink_single_use_state_gets(
+    dom_stmts: &mut Vec<DomStmt>,
+    top_lists: &mut [KeyedListSpec],
+    root: &mut DomHtmlEl,
+) {
+    let mut state_pos: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, ds) in dom_stmts.iter().enumerate() {
+        if let DomStmt::UseState(us) = ds {
+            let inner = match &us.pat {
+                Pat::Type(pt) => pt.pat.as_ref(),
+                other => other,
+            };
+            if let Pat::Tuple(tup) = inner {
+                if let Some(Pat::Ident(pi)) = tup.elems.first() {
+                    state_pos.insert(pi.ident.to_string(), idx);
+                }
+            }
+        }
+    }
+    if state_pos.is_empty() {
+        return;
+    }
+
+    let mut top_list_stmt_pos: BTreeMap<usize, usize> = BTreeMap::new();
+    for (idx, ds) in dom_stmts.iter().enumerate() {
+        if let DomStmt::KeyedList(tid) = ds {
+            top_list_stmt_pos.insert(*tid, idx);
+        }
+    }
+
+    enum SinkTarget {
+        Top(usize),
+        Inline(usize),
+    }
+
+    let mut sunk_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut planned: Vec<(usize, SinkTarget, Stmt)> = Vec::new();
+
+    for (idx, ds) in dom_stmts.iter().enumerate() {
+        let DomStmt::Plain { stmt, .. } = ds else {
+            continue;
+        };
+        let Stmt::Local(local) = stmt.as_ref() else {
+            continue;
+        };
+        let Some(init) = &local.init else {
+            continue;
+        };
+        if init.diverge.is_some() {
+            continue;
+        }
+        let Some((local_ident, _)) = extract_simple_local_ident(&local.pat, false) else {
+            continue;
+        };
+        let Expr::MethodCall(mc) = memo::unwrap_expr(&init.expr) else {
+            continue;
+        };
+        if mc.method != "get" || !mc.args.is_empty() || mc.turbofish.is_some() {
+            continue;
+        }
+        let Some(state_name) = single_path_ident_name(&mc.receiver) else {
+            continue;
+        };
+        let Some(&s_pos) = state_pos.get(&state_name) else {
+            continue;
+        };
+        if s_pos >= idx {
+            continue;
+        }
+        let local_name = local_ident.to_string();
+        if local_name == state_name {
+            continue;
+        }
+
+        let mut local_set = BTreeSet::new();
+        local_set.insert(local_name.clone());
+        let mut state_set = BTreeSet::new();
+        state_set.insert(state_name.clone());
+
+        // Ensure `local_name` is not mentioned or shadowed in any other non-list statement, and
+        // `state_name` is not shadowed or mutated after `idx`.
+        let mut blocked = false;
+        for (j, other) in dom_stmts.iter().enumerate() {
+            if j == idx || sunk_indices.contains(&j) {
+                continue;
+            }
+            match other {
+                DomStmt::UseState(us) => {
+                    if stmt_mentions_or_binds_any(&us.orig_stmt, &local_set)
+                        || (j > idx && stmt_binds_any(&us.orig_stmt, &state_set))
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+                DomStmt::Plain { stmt: os, .. } => {
+                    if stmt_mentions_or_binds_any(os, &local_set)
+                        || (j > idx
+                            && (stmt_binds_any(os, &state_set)
+                                || memo::stmts_mutate_ident(
+                                    core::slice::from_ref(os.as_ref()),
+                                    &state_name,
+                                )))
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+                DomStmt::KeyedList(_) => {}
+            }
+        }
+        if blocked || html_mentions_outside_direct_lists(root, &local_set) {
+            continue;
+        }
+
+        // Count direct keyed list targets mentioning `local_name` (must be exactly 1).
+        let mut target: Option<SinkTarget> = None;
+        let mut hit_count = 0usize;
+        for (tid, spec) in top_lists.iter().enumerate() {
+            if keyed_list_mentions_any(spec, &local_set) {
+                if top_list_stmt_pos.get(&tid).is_some_and(|&pos| pos < idx) {
+                    hit_count = 2;
+                    break;
+                }
+                hit_count += 1;
+                target = Some(SinkTarget::Top(tid));
+            }
+        }
+        if hit_count <= 1 {
+            let mut inline_idx = 0usize;
+            scan_direct_inline_lists(root, &mut |spec| {
+                let cur = inline_idx;
+                inline_idx += 1;
+                if keyed_list_mentions_any(spec, &local_set) {
+                    hit_count += 1;
+                    target = Some(SinkTarget::Inline(cur));
+                }
+            });
+        }
+        if hit_count == 1 {
+            if let Some(t) = target {
+                sunk_indices.insert(idx);
+                planned.push((idx, t, (**stmt).clone()));
+            }
+        }
+    }
+
+    if planned.is_empty() {
+        return;
+    }
+
+    for (_, target, stmt) in planned {
+        match target {
+            SinkTarget::Top(tid) => top_lists[tid].sunk_stmts.push(stmt),
+            SinkTarget::Inline(target_idx) => {
+                let mut cur = 0usize;
+                let mut stmt_opt = Some(stmt);
+                visit_direct_inline_lists_mut(root, &mut |spec| {
+                    if cur == target_idx {
+                        if let Some(s) = stmt_opt.take() {
+                            spec.sunk_stmts.push(s);
+                        }
+                    }
+                    cur += 1;
+                });
+            }
+        }
+    }
+
+    let mut cur_idx = 0usize;
+    dom_stmts.retain(|_| {
+        let keep = !sunk_indices.contains(&cur_idx);
+        cur_idx += 1;
+        keep
+    });
+}
+
+fn html_mentions_outside_direct_lists(el: &DomHtmlEl, targets: &BTreeSet<String>) -> bool {
+    for attr in &el.dyn_attrs {
+        let mentioned = match attr {
+            DynAttr::Class(e)
+            | DynAttr::Title(e)
+            | DynAttr::BoolAttr(_, e)
+            | DynAttr::DataAriaAttr(_, e)
+            | DynAttr::InputValue(AttrValue::Expr(e))
+            | DynAttr::InputChecked(AttrValue::Expr(e))
+            | DynAttr::DefaultValue(AttrValue::Expr(e))
+            | DynAttr::DefaultChecked(AttrValue::Expr(e))
+            | DynAttr::Style(AttrValue::Expr(e))
+            | DynAttr::Attr(_, AttrValue::Expr(e)) => expr_mentions_any(e, targets),
+            _ => false,
+        };
+        if mentioned {
+            return true;
+        }
+    }
+    if el
+        .events
+        .iter()
+        .any(|ev| expr_mentions_any(&ev.handler, targets))
+    {
+        return true;
+    }
+    for child in &el.children {
+        match child {
+            DomChild::Element(sub) => {
+                if html_mentions_outside_direct_lists(sub, targets) {
+                    return true;
+                }
+            }
+            DomChild::DynText(e) => {
+                if expr_mentions_any(e, targets) {
+                    return true;
+                }
+            }
+            DomChild::StaticComponent(comp) => {
+                if component_attrs_mention_any(comp, targets) {
+                    return true;
+                }
+            }
+            DomChild::If(spec) => {
+                if if_spec_mentions_any(spec, targets) {
+                    return true;
+                }
+            }
+            DomChild::StaticText(_) | DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) => {}
+        }
+    }
+    false
+}
+
+fn scan_direct_inline_lists<F: FnMut(&KeyedListSpec)>(el: &DomHtmlEl, f: &mut F) {
+    for child in &el.children {
+        match child {
+            DomChild::Element(sub) => scan_direct_inline_lists(sub, f),
+            DomChild::KeyedList(spec) => f(spec),
+            _ => {}
+        }
+    }
+}
+
+fn visit_direct_inline_lists_mut<F: FnMut(&mut KeyedListSpec)>(el: &mut DomHtmlEl, f: &mut F) {
+    for child in &mut el.children {
+        match child {
+            DomChild::Element(sub) => visit_direct_inline_lists_mut(sub, f),
+            DomChild::KeyedList(spec) => f(spec),
+            _ => {}
+        }
+    }
 }
 
 fn try_match_form_b(stmt0: &Stmt, stmt1: &Stmt) -> Option<(String, KeyedListSpec)> {
@@ -628,12 +1113,170 @@ fn try_match_form_b(stmt0: &Stmt, stmt1: &Stmt) -> Option<(String, KeyedListSpec
     Some((
         list_name,
         KeyedListSpec {
+            sunk_stmts: Vec::new(),
+            with_wrapper: None,
             pat: (*for_loop.pat).clone(),
             iter_expr: (*for_loop.expr).clone(),
             guard_cond,
             item,
         },
     ))
+}
+
+fn try_match_local_if_rsx(stmt: &Stmt) -> Option<(String, DomIfSpec)> {
+    let Stmt::Local(local) = stmt else {
+        return None;
+    };
+    let init = local.init.as_ref()?;
+    if init.diverge.is_some() {
+        return None;
+    }
+    let (if_ident, ty_opt) = extract_simple_local_ident(&local.pat, false)?;
+    if let Some(ty) = ty_opt {
+        if !is_element_or_react_node_type(ty) {
+            return None;
+        }
+    }
+    let Expr::If(root_if) = memo::unwrap_expr(&init.expr) else {
+        return None;
+    };
+    let spec = try_convert_expr_if_rsx(root_if, false)?;
+    Some((if_ident.to_string(), spec))
+}
+
+fn try_convert_expr_if_rsx(root_if: &syn::ExprIf, is_svg: bool) -> Option<DomIfSpec> {
+    let mut branches = Vec::new();
+    let mut cur = root_if;
+    loop {
+        if expr_has_if_let(&cur.cond)
+            || memo::expr_has_hook(&cur.cond)
+            || memo::expr_contains_rsx(&cur.cond)
+            || memo::expr_has_early_return(&cur.cond)
+        {
+            return None;
+        }
+        if cur.then_branch.stmts.len() != 1 {
+            return None;
+        }
+        let then_node = extract_direct_rsx_stmt(&cur.then_branch.stmts[0])?;
+        let then_children = convert_rsx_node_to_dom_children(&then_node, is_svg)?;
+        branches.push(DomIfBranch {
+            cond: Some((*cur.cond).clone()),
+            children: then_children,
+        });
+        let Some((_, else_expr)) = &cur.else_branch else {
+            return None;
+        };
+        match memo::unwrap_expr(else_expr) {
+            Expr::If(next_if) => cur = next_if,
+            Expr::Block(eb) if eb.label.is_none() && eb.block.stmts.len() == 1 => {
+                let else_node = extract_direct_rsx_stmt(&eb.block.stmts[0])?;
+                let else_children = convert_rsx_node_to_dom_children(&else_node, is_svg)?;
+                branches.push(DomIfBranch {
+                    cond: None,
+                    children: else_children,
+                });
+                break;
+            }
+            _ => return None,
+        }
+    }
+    Some(DomIfSpec { branches })
+}
+
+fn is_element_or_react_node_type(ty: &Type) -> bool {
+    let Type::Path(tp) = memo::unwrap_type(ty) else {
+        return false;
+    };
+    tp.qself.is_none()
+        && tp
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Element" || s.ident == "ReactNode")
+}
+
+fn convert_rsx_node_to_dom_children(node: &RsxNode, is_svg: bool) -> Option<Vec<DomChild>> {
+    let empty_names = BTreeSet::new();
+    match node {
+        RsxNode::Html(el) => {
+            if el.key.is_some() {
+                return None;
+            }
+            let sub_svg = is_svg || is_svg_tag(&el.tag);
+            let dom_el = convert_html_el(el, sub_svg, &empty_names, &mut |_| None)?;
+            Some(vec![DomChild::Element(dom_el)])
+        }
+        RsxNode::Component(comp) => {
+            if comp.key.is_some() {
+                return None;
+            }
+            validate_component_el(comp)?;
+            Some(vec![DomChild::StaticComponent(clone_component_el(comp))])
+        }
+        RsxNode::Fragment(frag) => {
+            let mut out = Vec::with_capacity(frag.children.len());
+            convert_children(
+                &frag.children,
+                is_svg,
+                &empty_names,
+                &mut |_| None,
+                &mut out,
+            )?;
+            Some(out)
+        }
+    }
+}
+
+fn convert_rsx_if(
+    rsx_if: &RsxIf,
+    is_svg: bool,
+    list_names: &BTreeSet<String>,
+) -> Option<DomIfSpec> {
+    let mut branches = Vec::new();
+    let mut cur = rsx_if;
+    loop {
+        if expr_has_if_let(&cur.cond)
+            || memo::expr_has_hook(&cur.cond)
+            || memo::expr_contains_rsx(&cur.cond)
+            || memo::expr_has_early_return(&cur.cond)
+            || (!list_names.is_empty() && expr_mentions_any(&cur.cond, list_names))
+        {
+            return None;
+        }
+        let mut then_children = Vec::with_capacity(cur.then_children.len());
+        convert_children(
+            &cur.then_children,
+            is_svg,
+            list_names,
+            &mut |_| None,
+            &mut then_children,
+        )?;
+        branches.push(DomIfBranch {
+            cond: Some(cur.cond.clone()),
+            children: then_children,
+        });
+        match &cur.else_branch {
+            None => break,
+            Some(RsxElse::ElseIf(next)) => cur = next,
+            Some(RsxElse::Else(children)) => {
+                let mut else_children = Vec::with_capacity(children.len());
+                convert_children(
+                    children,
+                    is_svg,
+                    list_names,
+                    &mut |_| None,
+                    &mut else_children,
+                )?;
+                branches.push(DomIfBranch {
+                    cond: None,
+                    children: else_children,
+                });
+                break;
+            }
+        }
+    }
+    Some(DomIfSpec { branches })
 }
 
 fn match_guarded_for_loop(ei: &ExprIf) -> Option<(Option<Expr>, &ExprForLoop)> {
@@ -748,7 +1391,9 @@ fn build_keyed_item(setup_stmts: &[Stmt], node: &RsxNode) -> Option<KeyedItemSpe
                         continue;
                     }
                 }
-                if let Some((name, spec)) = try_match_form_a(&setup_stmts[i]) {
+                if let Some((name, spec)) = try_match_form_a(&setup_stmts[i])
+                    .or_else(|| try_match_with_list(&setup_stmts[i]))
+                {
                     if nested_lists.contains_key(&name) {
                         return None;
                     }
@@ -943,7 +1588,10 @@ where
 {
     for child in raw_children {
         match child {
-            RsxChild::If(_) => return None,
+            RsxChild::If(rsx_if) => {
+                let spec = convert_rsx_if(rsx_if, is_svg, list_names)?;
+                out.push(DomChild::If(Box::new(spec)));
+            }
             RsxChild::Text(lit) => {
                 let s = lit.value();
                 if !s.is_empty() {
@@ -951,7 +1599,20 @@ where
                 }
             }
             RsxChild::Expr(expr) => {
-                if memo::expr_has_hook(expr) || memo::expr_contains_rsx(expr) {
+                if memo::expr_has_hook(expr) {
+                    return None;
+                }
+                if let Expr::If(root_if) = memo::unwrap_expr(expr) {
+                    if memo::expr_contains_rsx(expr) {
+                        if !list_names.is_empty() && expr_mentions_any(expr, list_names) {
+                            return None;
+                        }
+                        let spec = try_convert_expr_if_rsx(root_if, is_svg)?;
+                        out.push(DomChild::If(Box::new(spec)));
+                        continue;
+                    }
+                }
+                if memo::expr_contains_rsx(expr) {
                     return None;
                 }
                 if let Some(ident_name) = single_path_ident_name(expr) {
@@ -1015,6 +1676,8 @@ where
                 }
                 let item = build_keyed_item(&[], item_node)?;
                 out.push(DomChild::KeyedList(Box::new(KeyedListSpec {
+                    sunk_stmts: Vec::new(),
+                    with_wrapper: None,
                     pat: rsx_for.pat.clone(),
                     iter_expr: rsx_for.iter.clone(),
                     guard_cond: None,
@@ -1251,6 +1914,7 @@ fn emit_list_probe_stmt(
     next_marker: &mut usize,
 ) {
     let has_dyn = keyed_list_has_dyn_text(spec);
+    let sunk = &spec.sunk_stmts;
     let cond_stmt = spec.guard_cond.as_ref().map(|c| quote! { let _ = #c; });
     let (for_pat, pat_bind) = split_for_loop_pat(&spec.pat);
     let iter = unwrap_for_iter_expr(&spec.iter_expr);
@@ -1281,27 +1945,61 @@ fn emit_list_probe_stmt(
         let m_ident = format_ident!("__mires_pm{}", *next_marker, span = Span::mixed_site());
         *next_marker += 1;
         let combined = fold_dom_markers(item_markers);
+        let loop_eval = quote! {
+            #cond_stmt
+            let mut __mires_lm = ::core::option::Option::None;
+            for #for_pat in #iter {
+                #pat_bind
+                #(#body_stmts)*
+                __mires_lm = ::core::option::Option::Some(#combined);
+            }
+            ::core::option::Option::unwrap(__mires_lm)
+        };
+        let wrapped = if let Some(ww) = &spec.with_wrapper {
+            let recv = &ww.recv;
+            let borrow_pat = &ww.borrow_pat;
+            let ww_setup = &ww.setup_stmts;
+            quote! {
+                #recv.with(|#borrow_pat| {
+                    #(#ww_setup)*
+                    #loop_eval
+                })
+            }
+        } else {
+            loop_eval
+        };
         out_stmts.push(quote! {
             let #m_ident = {
-                #cond_stmt
-                let mut __mires_lm = ::core::option::Option::None;
-                for #for_pat in #iter {
-                    #pat_bind
-                    #(#body_stmts)*
-                    __mires_lm = ::core::option::Option::Some(#combined);
-                }
-                ::core::option::Option::unwrap(__mires_lm)
+                #(#sunk)*
+                #wrapped
             };
         });
         outer_markers.push(quote! { #m_ident });
     } else {
+        let loop_eval = quote! {
+            #cond_stmt
+            for #for_pat in #iter {
+                #pat_bind
+                #(#body_stmts)*
+            }
+        };
+        let wrapped = if let Some(ww) = &spec.with_wrapper {
+            let recv = &ww.recv;
+            let borrow_pat = &ww.borrow_pat;
+            let ww_setup = &ww.setup_stmts;
+            quote! {
+                #recv.with(|#borrow_pat| {
+                    #(#ww_setup)*
+                    #loop_eval
+                });
+            }
+        } else {
+            loop_eval
+        };
         out_stmts.push(quote! {
             {
-                #cond_stmt
-                for #for_pat in #iter {
-                    #pat_bind
-                    #(#body_stmts)*
-                }
+                #(#sunk)*
+                #wrapped
             }
         });
     }
@@ -1342,7 +2040,16 @@ fn emit_html_probe_stmts(
         out_stmts.push(quote! { let _ = #ev_val; });
     }
 
-    for child in &el.children {
+    emit_children_probe_stmts(&el.children, out_stmts, markers, next_marker);
+}
+
+fn emit_children_probe_stmts(
+    children: &[DomChild],
+    out_stmts: &mut Vec<TokenStream>,
+    markers: &mut Vec<TokenStream>,
+    next_marker: &mut usize,
+) {
+    for child in children {
         match child {
             DomChild::Element(sub) => {
                 emit_html_probe_stmts(sub, out_stmts, markers, next_marker);
@@ -1365,7 +2072,80 @@ fn emit_html_probe_stmts(
             DomChild::KeyedList(spec) => {
                 emit_list_probe_stmt(spec, out_stmts, markers, next_marker);
             }
+            DomChild::If(spec) => {
+                emit_if_probe_stmt(spec, out_stmts, markers, next_marker);
+            }
         }
+    }
+}
+
+fn emit_if_probe_stmt(
+    spec: &DomIfSpec,
+    out_stmts: &mut Vec<TokenStream>,
+    markers: &mut Vec<TokenStream>,
+    next_marker: &mut usize,
+) {
+    let mut br_marker_vars: Vec<Ident> = Vec::new();
+    let mut match_arms: Vec<TokenStream> = Vec::new();
+    for (bidx, branch) in spec.branches.iter().enumerate() {
+        let mut b_stmts: Vec<TokenStream> = Vec::new();
+        let mut b_markers: Vec<TokenStream> = Vec::new();
+        if let Some(cond) = &branch.cond {
+            b_stmts.push(quote! { let _: bool = #cond; });
+        }
+        emit_children_probe_stmts(&branch.children, &mut b_stmts, &mut b_markers, next_marker);
+        let b_idx_u32 = bidx as u32;
+        if !b_markers.is_empty() {
+            let mv = format_ident!("__mires_ifm{}", *next_marker, span = Span::mixed_site());
+            *next_marker += 1;
+            let combined = fold_dom_markers(b_markers);
+            br_marker_vars.push(mv.clone());
+            match_arms.push(quote! {
+                #b_idx_u32 => {
+                    #(#b_stmts)*
+                    #mv = #combined;
+                    ::core::unreachable!()
+                }
+            });
+        } else {
+            match_arms.push(quote! {
+                #b_idx_u32 => {
+                    #(#b_stmts)*
+                    ::core::unreachable!()
+                }
+            });
+        }
+    }
+
+    if !br_marker_vars.is_empty() {
+        let decls = br_marker_vars.iter().map(|mv| quote! { let #mv; });
+        let combined = fold_dom_markers(br_marker_vars.iter().map(|mv| quote! { #mv }).collect());
+        let out_m = format_ident!("__mires_pm{}", *next_marker, span = Span::mixed_site());
+        *next_marker += 1;
+        out_stmts.push(quote! {
+            let #out_m = {
+                #(#decls)*
+                if false {
+                    match 0_u32 {
+                        #(#match_arms)*
+                        _ => ::core::unreachable!(),
+                    }
+                } else {
+                    ::core::unreachable!()
+                }
+                #combined
+            };
+        });
+        markers.push(quote! { #out_m });
+    } else {
+        out_stmts.push(quote! {
+            if false {
+                match 0_u32 {
+                    #(#match_arms)*
+                    _ => ::core::unreachable!(),
+                }
+            }
+        });
     }
 }
 
@@ -1401,8 +2181,10 @@ enum MountMode {
 enum NodeHandle {
     Root,
     /// In `DomCtrl`: index for `ctrl.get_node(idx)`/`set_node(idx, node)`.
-    /// In `KeyedRow`: slot index inside the flat `entry` JS array.
+    /// In `KeyedRow` / `DomIf` branch: slot index inside the flat `entry` JS array.
     Indexed(u32),
+    /// Parent DOM node passed into a `DomIf` branch as `__mires_if_parent`.
+    IfParent,
 }
 
 struct TemplatePlan {
@@ -1414,6 +2196,8 @@ struct TemplatePlan {
     init_flag_slot: Option<u32>,
     /// Keyed list instances (`top_list_id: Some(id)` for top-level Form A/B, `None` for inline Form C / nested).
     list_plans: Vec<KeyedListMountPlan>,
+    /// Conditional `RsxChild::If` / local-if instances.
+    if_plans: Vec<DomIfMountPlan>,
     /// Map from `top_list_id` -> index in `list_plans`.
     top_list_plan_idx: BTreeMap<usize, usize>,
     /// Static child components to mount on first patch / unmount on cleanup.
@@ -1422,6 +2206,41 @@ struct TemplatePlan {
     patch_ops: Vec<DomPatchOp>,
     /// Mount code statements (populating root / walking tree / setting nodes / binding events / creating lists).
     mount_stmts: TokenStream,
+}
+
+struct DomIfMountPlan {
+    if_slot: u32,
+    branch_plans: Vec<BranchPlan>,
+}
+
+struct BranchPlan {
+    kind: BranchPlanKind,
+}
+
+enum BranchPlanKind {
+    Empty,
+    SingleStaticComponent(Box<ComponentElement>),
+    General(Box<GeneralBranchPlan>),
+}
+
+struct GeneralBranchPlan {
+    slot_count: u32,
+    cleanups_slot: Option<u32>,
+    /// Direct top-level `StaticComponent` children in this branch: `(child_slot, ch_var, el_var, comp)`.
+    top_static_children: Vec<(u32, Ident, Ident, ComponentElement)>,
+    /// Nested `StaticComponent` children inside HTML elements of this branch.
+    nested_static_children: Vec<StaticChildPlan>,
+    /// Keyed lists inside this branch: `(plan, is_direct_top_level)`.
+    list_plans: Vec<(KeyedListMountPlan, bool)>,
+    /// Nested `DomIf`s inside this branch: `(plan, is_direct_top_level)`.
+    if_plans: Vec<(DomIfMountPlan, bool)>,
+    /// Ordered top-level DOM node local idents packed into `nodes_arr` for `dom_if_set`.
+    top_node_vars: Vec<Ident>,
+    pre_entry_stmts: Vec<TokenStream>,
+    slot_inits: Vec<(u32, TokenStream)>,
+    row_inits: Vec<RowSlotInit>,
+    event_inits: Vec<(Ident, String, u32)>,
+    patch_ops: Vec<DomPatchOp>,
 }
 
 enum RowSlotInit {
@@ -1468,6 +2287,11 @@ enum DomPatchOp {
         plan_idx: usize,
         spec: Box<KeyedListSpec>,
     },
+    DomIf {
+        plan_idx: usize,
+        parent_node: Option<NodeHandle>,
+        spec: Box<DomIfSpec>,
+    },
 }
 
 struct SlotCounter {
@@ -1494,6 +2318,16 @@ impl SlotCounter {
             next_ctrl_node: 0,
             next_slot: 1,
             row_inits: vec![RowSlotInit::LocalVar(root_var)],
+            reset_ctrl_slots: Vec::new(),
+            is_row: true,
+        }
+    }
+
+    fn new_branch() -> Self {
+        Self {
+            next_ctrl_node: 0,
+            next_slot: 0,
+            row_inits: Vec::new(),
             reset_ctrl_slots: Vec::new(),
             is_row: true,
         }
@@ -1540,6 +2374,8 @@ struct NavNode {
     insert_afters: Vec<(Ident, String, Ident, Option<NodeHandle>)>,
     /// Lists created inside this element: `(list_slot, parent_var, anchor_var_opt)`.
     lists_here: Vec<(u32, Ident, Option<Ident>)>,
+    /// Conditionals created inside this element: `(if_slot, parent_var, anchor_var)`.
+    ifs_here: Vec<(u32, Ident, Ident)>,
     /// Events bound directly on this node during mount: `(node_var, react_name, handler_slot)`.
     events_here: Vec<(Ident, String, u32)>,
     /// Static attrs to apply imperatively on mount (RootIsland root or DirectCreate elements).
@@ -1571,6 +2407,7 @@ impl NavNode {
             children: Vec::new(),
             insert_afters: Vec::new(),
             lists_here: Vec::new(),
+            ifs_here: Vec::new(),
             events_here: Vec::new(),
             imperative_attrs: Vec::new(),
         }
@@ -1580,6 +2417,7 @@ impl NavNode {
         self.needs_extract
             || !self.events_here.is_empty()
             || !self.lists_here.is_empty()
+            || !self.ifs_here.is_empty()
             || !self.insert_afters.is_empty()
             || !self.imperative_attrs.is_empty()
             || matches!(self.kind, NavKind::AnchorPlaceholder)
@@ -1593,6 +2431,7 @@ struct PlanBuilder<'a> {
     slots: SlotCounter,
     next_var: usize,
     list_plans: Vec<KeyedListMountPlan>,
+    if_plans: Vec<DomIfMountPlan>,
     top_list_plan_idx: BTreeMap<usize, usize>,
     static_children: Vec<StaticChildPlan>,
     patch_ops: Vec<DomPatchOp>,
@@ -1694,7 +2533,7 @@ fn build_tree_plan(
     };
 
     let row_cleanups_slot = if mode == MountMode::KeyedRow && count_events_in_html(root) > 0 {
-        let cleanups_var = Ident::new("__mires_cleanups", Span::mixed_site());
+        let cleanups_var = Ident::new("__mires_cleanups", Span::call_site());
         Some(slots.alloc_slot(RowSlotInit::LocalVar(cleanups_var), false))
     } else {
         None
@@ -1707,6 +2546,7 @@ fn build_tree_plan(
         slots,
         next_var: 0,
         list_plans: Vec::new(),
+        if_plans: Vec::new(),
         top_list_plan_idx: BTreeMap::new(),
         static_children: Vec::new(),
         patch_ops: Vec::new(),
@@ -1748,6 +2588,7 @@ fn build_tree_plan(
         row_cleanups_slot,
         init_flag_slot,
         list_plans: builder.list_plans,
+        if_plans: builder.if_plans,
         top_list_plan_idx: builder.top_list_plan_idx,
         static_children: builder.static_children,
         patch_ops: builder.patch_ops,
@@ -1765,6 +2606,7 @@ fn plan_direct_create_root(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Id
         children: Vec::new(),
         insert_afters: Vec::new(),
         lists_here: Vec::new(),
+        ifs_here: Vec::new(),
         events_here: Vec::new(),
         imperative_attrs: el
             .static_attrs
@@ -1782,18 +2624,13 @@ fn plan_direct_create_root(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Id
             DomChild::StaticText(s) => {
                 let tv = b.fresh_var("st");
                 child_anchor_vars[idx] = Some(tv.clone());
-                node.children.push(NavNode {
-                    kind: NavKind::StaticText(s.clone()),
-                    local_var: tv,
-                    needs_extract: false,
-                    saved_handle: None,
-                    template_idx: None,
-                    children: Vec::new(),
-                    insert_afters: Vec::new(),
-                    lists_here: Vec::new(),
-                    events_here: Vec::new(),
-                    imperative_attrs: Vec::new(),
-                });
+                node.children.push(NavNode::leaf(
+                    NavKind::StaticText(s.clone()),
+                    tv,
+                    false,
+                    None,
+                    None,
+                ));
             }
             DomChild::DynText(expr) => {
                 let tv = b.fresh_var("dt");
@@ -1805,40 +2642,42 @@ fn plan_direct_create_root(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Id
                     expr: expr.clone(),
                 });
                 child_anchor_vars[idx] = Some(tv.clone());
-                node.children.push(NavNode {
-                    kind: NavKind::DynText,
-                    local_var: tv,
-                    needs_extract: true,
-                    saved_handle: Some(handle),
-                    template_idx: None,
-                    children: Vec::new(),
-                    insert_afters: Vec::new(),
-                    lists_here: Vec::new(),
-                    events_here: Vec::new(),
-                    imperative_attrs: Vec::new(),
-                });
+                node.children.push(NavNode::leaf(
+                    NavKind::DynText,
+                    tv,
+                    true,
+                    Some(handle),
+                    None,
+                ));
             }
             DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) => {
                 let next_needs_anchor = matches!(
                     el.children.get(idx + 1),
-                    Some(DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_))
+                    Some(DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) | DomChild::If(_))
                 );
                 if next_needs_anchor {
                     let anc = b.fresh_var("anc");
                     child_anchor_vars[idx] = Some(anc.clone());
-                    node.children.push(NavNode {
-                        kind: NavKind::AnchorPlaceholder,
-                        local_var: anc,
-                        needs_extract: true,
-                        saved_handle: None,
-                        template_idx: None,
-                        children: Vec::new(),
-                        insert_afters: Vec::new(),
-                        lists_here: Vec::new(),
-                        events_here: Vec::new(),
-                        imperative_attrs: Vec::new(),
-                    });
+                    node.children.push(NavNode::leaf(
+                        NavKind::AnchorPlaceholder,
+                        anc,
+                        true,
+                        None,
+                        None,
+                    ));
                 }
+            }
+            DomChild::If(spec) => {
+                let anc = b.fresh_var("anc");
+                node.children.push(NavNode::leaf(
+                    NavKind::AnchorPlaceholder,
+                    anc.clone(),
+                    true,
+                    None,
+                    None,
+                ));
+                let parent_handle = if_spec_needs_parent(spec).then_some(NodeHandle::Root);
+                register_dom_if(b, spec, &root_var, anc, parent_handle, &mut node.ifs_here);
             }
             DomChild::Element(_) | DomChild::StaticComponent(_) => {
                 unreachable!("direct_create excludes static elements and components");
@@ -1892,6 +2731,7 @@ fn plan_svg_root_island(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Ident
         children: Vec::new(),
         insert_afters: Vec::new(),
         lists_here: Vec::new(),
+        ifs_here: Vec::new(),
         events_here: Vec::new(),
         imperative_attrs: el
             .static_attrs
@@ -1911,27 +2751,19 @@ fn plan_svg_root_island(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Ident
                 child_node_vars[idx] = Some(cv.clone());
                 let mut sub_html = String::new();
                 let sub_nav = plan_template_element(b, sub, false, true, cv.clone(), &mut sub_html);
-                // Store sub_html inside `StaticText`? No — emit as `NavNode` child with template HTML!
-                // Reuse `StaticText` field? Better: keep a simple wrapper using `NavKind::Element` with
-                // `sub_html` serialized via `plan_template_element` during mount.
                 let _ = sub_html;
                 node.children.push(sub_nav);
             }
             DomChild::StaticText(s) => {
                 let tv = b.fresh_var("st");
                 child_node_vars[idx] = Some(tv.clone());
-                node.children.push(NavNode {
-                    kind: NavKind::StaticText(s.clone()),
-                    local_var: tv,
-                    needs_extract: false,
-                    saved_handle: None,
-                    template_idx: None,
-                    children: Vec::new(),
-                    insert_afters: Vec::new(),
-                    lists_here: Vec::new(),
-                    events_here: Vec::new(),
-                    imperative_attrs: Vec::new(),
-                });
+                node.children.push(NavNode::leaf(
+                    NavKind::StaticText(s.clone()),
+                    tv,
+                    false,
+                    None,
+                    None,
+                ));
             }
             DomChild::DynText(expr) => {
                 let tv = b.fresh_var("dt");
@@ -1943,18 +2775,13 @@ fn plan_svg_root_island(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Ident
                     expr: expr.clone(),
                 });
                 child_node_vars[idx] = Some(tv.clone());
-                node.children.push(NavNode {
-                    kind: NavKind::DynText,
-                    local_var: tv,
-                    needs_extract: true,
-                    saved_handle: Some(handle),
-                    template_idx: None,
-                    children: Vec::new(),
-                    insert_afters: Vec::new(),
-                    lists_here: Vec::new(),
-                    events_here: Vec::new(),
-                    imperative_attrs: Vec::new(),
-                });
+                node.children.push(NavNode::leaf(
+                    NavKind::DynText,
+                    tv,
+                    true,
+                    Some(handle),
+                    None,
+                ));
             }
             DomChild::StaticComponent(comp) => {
                 let ph = b.fresh_var("ph");
@@ -1970,18 +2797,13 @@ fn plan_svg_root_island(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Ident
                     placeholder_node: ph_handle,
                     comp: Box::new(clone_component_el(comp)),
                 });
-                node.children.push(NavNode {
-                    kind: NavKind::StaticCompPlaceholder,
-                    local_var: ph,
-                    needs_extract: true,
-                    saved_handle: Some(ph_handle),
-                    template_idx: None,
-                    children: Vec::new(),
-                    insert_afters: Vec::new(),
-                    lists_here: Vec::new(),
-                    events_here: Vec::new(),
-                    imperative_attrs: Vec::new(),
-                });
+                node.children.push(NavNode::leaf(
+                    NavKind::StaticCompPlaceholder,
+                    ph,
+                    true,
+                    Some(ph_handle),
+                    None,
+                ));
             }
             DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) => {
                 let needs_anchor = matches!(
@@ -1990,22 +2812,18 @@ fn plan_svg_root_island(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Ident
                         DomChild::KeyedList(_)
                             | DomChild::TopKeyedListRef(_)
                             | DomChild::StaticComponent(_)
+                            | DomChild::If(_)
                     )
                 );
                 let explicit_anc = if needs_anchor {
                     let anc = b.fresh_var("anc");
-                    node.children.push(NavNode {
-                        kind: NavKind::AnchorPlaceholder,
-                        local_var: anc.clone(),
-                        needs_extract: true,
-                        saved_handle: None,
-                        template_idx: None,
-                        children: Vec::new(),
-                        insert_afters: Vec::new(),
-                        lists_here: Vec::new(),
-                        events_here: Vec::new(),
-                        imperative_attrs: Vec::new(),
-                    });
+                    node.children.push(NavNode::leaf(
+                        NavKind::AnchorPlaceholder,
+                        anc.clone(),
+                        true,
+                        None,
+                        None,
+                    ));
                     Some(anc)
                 } else {
                     None
@@ -2015,6 +2833,18 @@ fn plan_svg_root_island(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Ident
                     _ => None,
                 };
                 pending_lists.push((idx, top_id, explicit_anc));
+            }
+            DomChild::If(spec) => {
+                let anc = b.fresh_var("anc");
+                node.children.push(NavNode::leaf(
+                    NavKind::AnchorPlaceholder,
+                    anc.clone(),
+                    true,
+                    None,
+                    None,
+                ));
+                let parent_handle = if_spec_needs_parent(spec).then_some(NodeHandle::Root);
+                register_dom_if(b, spec, &root_var, anc, parent_handle, &mut node.ifs_here);
             }
         }
     }
@@ -2057,17 +2887,19 @@ fn plan_template_element(
     html: &mut String,
 ) -> NavNode {
     let needs_self_handle = !el.dyn_attrs.is_empty()
-        || el
-            .children
-            .iter()
-            .any(|c| matches!(c, DomChild::StaticComponent(_)));
+        || el.children.iter().any(|c| {
+            matches!(c, DomChild::StaticComponent(_))
+                || matches!(c, DomChild::If(spec) if if_spec_needs_parent(spec))
+        });
     let needs_self_var = is_root
         || needs_self_handle
         || !el.events.is_empty()
-        || el
-            .children
-            .iter()
-            .any(|c| matches!(c, DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_)));
+        || el.children.iter().any(|c| {
+            matches!(
+                c,
+                DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) | DomChild::If(_)
+            )
+        });
 
     let self_handle = if is_root {
         Some(NodeHandle::Root)
@@ -2095,6 +2927,7 @@ fn plan_template_element(
         children: Vec::new(),
         insert_afters: Vec::new(),
         lists_here: Vec::new(),
+        ifs_here: Vec::new(),
         events_here: Vec::new(),
         imperative_attrs: if !serialize_self {
             el.static_attrs
@@ -2243,6 +3076,7 @@ fn plan_template_element(
                         DomChild::KeyedList(_)
                             | DomChild::TopKeyedListRef(_)
                             | DomChild::StaticComponent(_)
+                            | DomChild::If(_)
                     )
                 );
                 let explicit_anc = if needs_anchor {
@@ -2270,10 +3104,51 @@ fn plan_template_element(
                 };
                 pending_lists.push((idx, top_id, explicit_anc));
             }
+            DomChild::If(spec) => {
+                let anc = b.fresh_var("anc");
+                html.push_str("<!---->");
+                let tmpl_idx = next_tmpl_idx;
+                next_tmpl_idx += 1;
+                prev_tmpl_was_text = false;
+                last_text_var = None;
+                nav.needs_extract = true;
+                nav.children.push(NavNode::leaf(
+                    NavKind::AnchorPlaceholder,
+                    anc.clone(),
+                    true,
+                    None,
+                    Some(tmpl_idx),
+                ));
+                let parent_handle = if if_spec_needs_parent(spec) {
+                    Some(self_handle.expect("invariant: parent of DomIf needing parent has handle"))
+                } else {
+                    None
+                };
+                register_dom_if(b, spec, &el_var, anc, parent_handle, &mut nav.ifs_here);
+            }
         }
     }
 
     // Ensure any stable sibling used as a list's `end_anchor` is extracted during mount walk!
+    wire_pending_template_lists(b, el, &el_var, &child_stable_var, pending_lists, &mut nav);
+
+    if serialize_self {
+        html.push_str("</");
+        html.push_str(&el.tag);
+        html.push('>');
+    }
+
+    nav
+}
+
+fn wire_pending_template_lists(
+    b: &mut PlanBuilder<'_>,
+    el: &DomHtmlEl,
+    el_var: &Ident,
+    child_stable_var: &[Option<Ident>],
+    pending_lists: Vec<(usize, Option<usize>, Option<Ident>)>,
+    nav: &mut NavNode,
+) {
     for (idx, top_id, explicit_anc) in pending_lists {
         let anchor_var = if let Some(a) = explicit_anc {
             Some(a)
@@ -2290,23 +3165,15 @@ fn plan_template_element(
         match top_id {
             Some(tid) => {
                 let spec = &b.top_lists[tid];
-                register_keyed_list(b, Some(tid), spec, &el_var, anchor_var, &mut nav.lists_here);
+                register_keyed_list(b, Some(tid), spec, el_var, anchor_var, &mut nav.lists_here);
             }
             None => {
                 if let DomChild::KeyedList(spec) = &el.children[idx] {
-                    register_keyed_list(b, None, spec, &el_var, anchor_var, &mut nav.lists_here);
+                    register_keyed_list(b, None, spec, el_var, anchor_var, &mut nav.lists_here);
                 }
             }
         }
     }
-
-    if serialize_self {
-        html.push_str("</");
-        html.push_str(&el.tag);
-        html.push('>');
-    }
-
-    nav
 }
 
 fn mark_nav_var_extracted(children: &mut [NavNode], target: &Ident) {
@@ -2378,7 +3245,7 @@ fn register_keyed_list(
 ) {
     let list_var = b.fresh_var("kl");
     let list_slot = b.slots.alloc_slot(RowSlotInit::LocalVar(list_var), false);
-    let was_open_slot = if spec.guard_cond.is_some() {
+    let was_open_slot = if spec.guard_cond.is_some() && spec.with_wrapper.is_none() {
         Some(b.slots.alloc_slot(RowSlotInit::False, true))
     } else {
         None
@@ -2398,6 +3265,368 @@ fn register_keyed_list(
             plan_idx,
             spec: Box::new(clone_keyed_list_spec(spec)),
         });
+    }
+}
+
+fn if_spec_needs_parent(spec: &DomIfSpec) -> bool {
+    spec.branches.iter().any(|b| {
+        b.children
+            .iter()
+            .any(|c| matches!(c, DomChild::KeyedList(_) | DomChild::If(_)))
+    })
+}
+
+fn register_dom_if(
+    b: &mut PlanBuilder<'_>,
+    spec: &DomIfSpec,
+    parent_var: &Ident,
+    anchor_var: Ident,
+    parent_node: Option<NodeHandle>,
+    ifs_here: &mut Vec<(u32, Ident, Ident)>,
+) {
+    let if_var = b.fresh_var("if");
+    let if_slot = b.slots.alloc_slot(RowSlotInit::LocalVar(if_var), false);
+    let branch_plans: Vec<BranchPlan> = spec
+        .branches
+        .iter()
+        .map(|br| build_branch_plan(&br.children))
+        .collect();
+    let plan_idx = b.if_plans.len();
+    b.if_plans.push(DomIfMountPlan {
+        if_slot,
+        branch_plans,
+    });
+    ifs_here.push((if_slot, parent_var.clone(), anchor_var));
+    b.patch_ops.push(DomPatchOp::DomIf {
+        plan_idx,
+        parent_node,
+        spec: Box::new(clone_dom_if_spec(spec)),
+    });
+}
+
+fn count_events_in_children(children: &[DomChild]) -> u32 {
+    let mut n = 0u32;
+    for c in children {
+        if let DomChild::Element(el) = c {
+            n += count_events_in_html(el);
+        }
+    }
+    n
+}
+
+fn build_branch_plan(children: &[DomChild]) -> BranchPlan {
+    match children {
+        [] => BranchPlan {
+            kind: BranchPlanKind::Empty,
+        },
+        [DomChild::StaticComponent(comp)] => BranchPlan {
+            kind: BranchPlanKind::SingleStaticComponent(Box::new(clone_component_el(comp))),
+        },
+        _ => BranchPlan {
+            kind: BranchPlanKind::General(Box::new(build_general_branch_plan(children))),
+        },
+    }
+}
+
+fn build_general_branch_plan(children: &[DomChild]) -> GeneralBranchPlan {
+    let mut slots = SlotCounter::new_branch();
+    let cleanups_slot = if count_events_in_children(children) > 0 {
+        let cleanups_var = Ident::new("__mires_cleanups", Span::call_site());
+        Some(slots.alloc_slot(RowSlotInit::LocalVar(cleanups_var), false))
+    } else {
+        None
+    };
+
+    let mut b = PlanBuilder {
+        mode: MountMode::KeyedRow,
+        top_lists: &[],
+        slots,
+        next_var: 0,
+        list_plans: Vec::new(),
+        if_plans: Vec::new(),
+        top_list_plan_idx: BTreeMap::new(),
+        static_children: Vec::new(),
+        patch_ops: Vec::new(),
+        ctrl_event_slots: Vec::new(),
+        next_event_slot_cursor: 0,
+    };
+
+    let mut top_node_vars: Vec<Ident> = Vec::new();
+    let mut top_static_children: Vec<(u32, Ident, Ident, ComponentElement)> = Vec::new();
+    let mut pre_entry_stmts: Vec<TokenStream> = Vec::new();
+    let mut slot_inits: Vec<(u32, TokenStream)> = Vec::new();
+    let mut event_inits: Vec<(Ident, String, u32)> = Vec::new();
+    let mut list_is_direct: Vec<bool> = Vec::new();
+    let mut if_is_direct: Vec<bool> = Vec::new();
+
+    for child in children {
+        match child {
+            DomChild::Element(el) => {
+                let ev = b.fresh_var("el");
+                top_node_vars.push(ev.clone());
+                if element_can_direct_create(el) {
+                    plan_direct_create_branch_element(
+                        &mut b,
+                        el,
+                        ev,
+                        &mut pre_entry_stmts,
+                        &mut slot_inits,
+                        &mut event_inits,
+                    );
+                } else {
+                    let mut html = String::new();
+                    let nav = plan_template_element(&mut b, el, false, true, ev.clone(), &mut html);
+                    if el.is_svg && el.tag != "svg" {
+                        pre_entry_stmts.push(quote! {
+                            let #ev = ::mires_react::__private::dom_clone_svg_root(
+                                ::mires_react::__private::mires::js_once(|| {
+                                    ::mires_react::__private::dom_template_svg(#html)
+                                }),
+                            );
+                        });
+                    } else {
+                        pre_entry_stmts.push(quote! {
+                            let #ev = ::mires_react::__private::dom_clone_root(
+                                ::mires_react::__private::mires::js_once(|| {
+                                    ::mires_react::__private::dom_template_html(#html)
+                                }),
+                            );
+                        });
+                    }
+                    emit_nav_walk(&nav, true, &mut pre_entry_stmts);
+                    collect_nav_lists_and_events(&nav, &mut slot_inits, &mut event_inits);
+                }
+                list_is_direct.resize(b.list_plans.len(), false);
+                if_is_direct.resize(b.if_plans.len(), false);
+            }
+            DomChild::StaticText(s) => {
+                let tv = b.fresh_var("st");
+                top_node_vars.push(tv.clone());
+                pre_entry_stmts.push(quote! {
+                    let #tv = ::mires_react::__private::dom_create_text(#s);
+                });
+            }
+            DomChild::DynText(expr) => {
+                let tv = b.fresh_var("dt");
+                top_node_vars.push(tv.clone());
+                let handle = b.slots.alloc_node(tv.clone());
+                let prev_slot = b.slots.alloc_slot(RowSlotInit::Undefined, false);
+                pre_entry_stmts.push(quote! {
+                    let #tv = ::mires_react::__private::dom_create_text("");
+                });
+                b.patch_ops.push(DomPatchOp::Text {
+                    node: handle,
+                    prev_slot,
+                    expr: expr.clone(),
+                });
+            }
+            DomChild::StaticComponent(comp) => {
+                let ch_var = b.fresh_var("ch");
+                let el_var = b.fresh_var("chel");
+                let child_slot = b
+                    .slots
+                    .alloc_slot(RowSlotInit::LocalVar(ch_var.clone()), false);
+                top_node_vars.push(el_var.clone());
+                top_static_children.push((child_slot, ch_var, el_var, clone_component_el(comp)));
+            }
+            DomChild::KeyedList(spec) => {
+                let anc = b.fresh_var("anc");
+                top_node_vars.push(anc.clone());
+                pre_entry_stmts.push(quote! {
+                    let #anc = ::mires_react::__private::dom_create_text("");
+                });
+                let parent_var = Ident::new("__mires_if_parent", Span::mixed_site());
+                let mut tmp_lists = Vec::new();
+                register_keyed_list(&mut b, None, spec, &parent_var, Some(anc), &mut tmp_lists);
+                for (list_slot, pv, anc_opt) in tmp_lists {
+                    let anchor = match anc_opt {
+                        Some(v) => quote! { #v },
+                        None => quote! { ::mires_react::__private::mires::JsValue::null() },
+                    };
+                    slot_inits.push((
+                        list_slot,
+                        quote! { ::mires_react::__private::DomKeyedList::new(#pv, #anchor).as_value() },
+                    ));
+                }
+                list_is_direct.push(true);
+            }
+            DomChild::If(sub_spec) => {
+                let anc = b.fresh_var("anc");
+                top_node_vars.push(anc.clone());
+                pre_entry_stmts.push(quote! {
+                    let #anc = ::mires_react::__private::dom_create_text("");
+                });
+                let parent_var = Ident::new("__mires_if_parent", Span::mixed_site());
+                let mut tmp_ifs = Vec::new();
+                let parent_handle = if_spec_needs_parent(sub_spec).then_some(NodeHandle::IfParent);
+                register_dom_if(
+                    &mut b,
+                    sub_spec,
+                    &parent_var,
+                    anc,
+                    parent_handle,
+                    &mut tmp_ifs,
+                );
+                for (if_slot, pv, av) in tmp_ifs {
+                    slot_inits.push((
+                        if_slot,
+                        quote! { ::mires_react::__private::dom_if_new(#pv, #av) },
+                    ));
+                }
+                if_is_direct.push(true);
+            }
+            DomChild::TopKeyedListRef(_) => {
+                unreachable!("TopKeyedListRef is excluded from DomIf branches");
+            }
+        }
+    }
+
+    let list_plans = b.list_plans.into_iter().zip(list_is_direct).collect();
+    let if_plans = b.if_plans.into_iter().zip(if_is_direct).collect();
+
+    GeneralBranchPlan {
+        slot_count: b.slots.next_slot,
+        cleanups_slot,
+        top_static_children,
+        nested_static_children: b.static_children,
+        list_plans,
+        if_plans,
+        top_node_vars,
+        pre_entry_stmts,
+        slot_inits,
+        row_inits: b.slots.row_inits,
+        event_inits,
+        patch_ops: b.patch_ops,
+    }
+}
+
+fn plan_direct_create_branch_element(
+    b: &mut PlanBuilder<'_>,
+    el: &DomHtmlEl,
+    el_var: Ident,
+    pre_entry_stmts: &mut Vec<TokenStream>,
+    slot_inits: &mut Vec<(u32, TokenStream)>,
+    event_inits: &mut Vec<(Ident, String, u32)>,
+) {
+    let tag = &el.tag;
+    let create = if el.is_svg {
+        quote! { ::mires_react::__private::dom_create_svg_el(#tag) }
+    } else {
+        quote! { ::mires_react::__private::dom_create_el(#tag) }
+    };
+    pre_entry_stmts.push(quote! { let #el_var = #create; });
+    for sa in &el.static_attrs {
+        pre_entry_stmts.push(emit_imperative_static_attr(&el_var, el.is_svg, sa));
+    }
+
+    let needs_self_handle = !el.dyn_attrs.is_empty()
+        || el
+            .children
+            .iter()
+            .any(|c| matches!(c, DomChild::If(spec) if if_spec_needs_parent(spec)));
+    let self_handle = needs_self_handle.then(|| b.slots.alloc_node(el_var.clone()));
+
+    if let Some(h) = self_handle {
+        register_element_attrs_and_events(b, el, h, &el_var, event_inits);
+    } else if !el.events.is_empty() {
+        register_element_events_only(b, el, &el_var, event_inits);
+    }
+
+    let mut child_anchor_vars: Vec<Option<Ident>> = vec![None; el.children.len()];
+    let mut lists_here = Vec::new();
+    let mut ifs_here = Vec::new();
+    for (idx, child) in el.children.iter().enumerate() {
+        match child {
+            DomChild::StaticText(s) => {
+                let tv = b.fresh_var("st");
+                child_anchor_vars[idx] = Some(tv.clone());
+                pre_entry_stmts.push(quote! {
+                    let #tv = ::mires_react::__private::dom_append_child(
+                        #el_var,
+                        ::mires_react::__private::dom_create_text(#s),
+                    );
+                });
+            }
+            DomChild::DynText(expr) => {
+                let tv = b.fresh_var("dt");
+                let handle = b.slots.alloc_node(tv.clone());
+                let prev_slot = b.slots.alloc_slot(RowSlotInit::Undefined, false);
+                b.patch_ops.push(DomPatchOp::Text {
+                    node: handle,
+                    prev_slot,
+                    expr: expr.clone(),
+                });
+                child_anchor_vars[idx] = Some(tv.clone());
+                pre_entry_stmts.push(quote! {
+                    let #tv = ::mires_react::__private::dom_append_child(
+                        #el_var,
+                        ::mires_react::__private::dom_create_text(""),
+                    );
+                });
+            }
+            DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) => {
+                let next_needs_anchor = matches!(
+                    el.children.get(idx + 1),
+                    Some(DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) | DomChild::If(_))
+                );
+                if next_needs_anchor {
+                    let anc = b.fresh_var("anc");
+                    child_anchor_vars[idx] = Some(anc.clone());
+                    pre_entry_stmts.push(quote! {
+                        let #anc = ::mires_react::__private::dom_append_child(
+                            #el_var,
+                            ::mires_react::__private::dom_create_text(""),
+                        );
+                    });
+                }
+            }
+            DomChild::If(spec) => {
+                let anc = b.fresh_var("anc");
+                pre_entry_stmts.push(quote! {
+                    let #anc = ::mires_react::__private::dom_append_child(
+                        #el_var,
+                        ::mires_react::__private::dom_create_text(""),
+                    );
+                });
+                let parent_handle = if if_spec_needs_parent(spec) {
+                    Some(self_handle.expect("invariant: direct branch el parent has handle"))
+                } else {
+                    None
+                };
+                register_dom_if(b, spec, &el_var, anc, parent_handle, &mut ifs_here);
+            }
+            DomChild::Element(_) | DomChild::StaticComponent(_) => {
+                unreachable!("direct_create excludes static elements and components");
+            }
+        }
+    }
+
+    for (idx, child) in el.children.iter().enumerate() {
+        if let DomChild::KeyedList(spec) = child {
+            let anchor_var = child_anchor_vars[idx].clone().or_else(|| {
+                el.children
+                    .get(idx + 1)
+                    .and_then(|_| child_anchor_vars[idx + 1].clone())
+            });
+            register_keyed_list(b, None, spec, &el_var, anchor_var, &mut lists_here);
+        }
+    }
+
+    for (list_slot, pv, anc_opt) in lists_here {
+        let anchor = match anc_opt {
+            Some(v) => quote! { #v },
+            None => quote! { ::mires_react::__private::mires::JsValue::null() },
+        };
+        slot_inits.push((
+            list_slot,
+            quote! { ::mires_react::__private::DomKeyedList::new(#pv, #anchor).as_value() },
+        ));
+    }
+    for (if_slot, pv, av) in ifs_here {
+        slot_inits.push((
+            if_slot,
+            quote! { ::mires_react::__private::dom_if_new(#pv, #av) },
+        ));
     }
 }
 
@@ -2746,7 +3975,7 @@ fn emit_svg_root_island_children(
                     stmts.push(quote! { __mires_ctrl.set_node(#idx, #ph); });
                 }
             }
-            DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) => {
+            DomChild::KeyedList(_) | DomChild::TopKeyedListRef(_) | DomChild::If(_) => {
                 if nav_idx < nav_root.children.len()
                     && matches!(nav_root.children[nav_idx].kind, NavKind::AnchorPlaceholder)
                 {
@@ -2794,7 +4023,7 @@ fn serialize_html_only(el: &DomHtmlEl, html: &mut String) {
                     prev_text = true;
                 }
             }
-            DomChild::StaticComponent(_) => {
+            DomChild::StaticComponent(_) | DomChild::If(_) => {
                 html.push_str("<!---->");
                 prev_text = false;
             }
@@ -2805,6 +4034,7 @@ fn serialize_html_only(el: &DomHtmlEl, html: &mut String) {
                         DomChild::KeyedList(_)
                             | DomChild::TopKeyedListRef(_)
                             | DomChild::StaticComponent(_)
+                            | DomChild::If(_)
                     )
                 ) {
                     html.push_str("<!---->");
@@ -2893,6 +4123,12 @@ fn collect_nav_lists_and_events(
             quote! { ::mires_react::__private::DomKeyedList::new(#parent_var, #anchor).as_value() },
         ));
     }
+    for (if_slot, parent_var, anchor_var) in &node.ifs_here {
+        lists.push((
+            *if_slot,
+            quote! { ::mires_react::__private::dom_if_new(#parent_var, #anchor_var) },
+        ));
+    }
     for c in &node.children {
         collect_nav_lists_and_events(c, lists, events);
     }
@@ -2901,6 +4137,156 @@ fn collect_nav_lists_and_events(
 // ---------------------------------------------------------------------------------------------
 // Unmount Codegen
 // ---------------------------------------------------------------------------------------------
+
+fn branch_has_teardown(bp: &BranchPlan) -> bool {
+    match &bp.kind {
+        BranchPlanKind::Empty => false,
+        BranchPlanKind::SingleStaticComponent(_) => true,
+        BranchPlanKind::General(g) => {
+            !g.top_static_children.is_empty()
+                || !g.nested_static_children.is_empty()
+                || !g.list_plans.is_empty()
+                || !g.if_plans.is_empty()
+                || g.cleanups_slot.is_some()
+        }
+    }
+}
+
+fn emit_branch_teardown_body(bp: &BranchPlan, state_var: &Ident, is_clear: bool) -> TokenStream {
+    match &bp.kind {
+        BranchPlanKind::Empty => quote! {},
+        BranchPlanKind::SingleStaticComponent(comp) => {
+            let path = &comp.path;
+            quote! {
+                #path::__mires_dom_unmount(::mires_react::__private::DomCtrl::from_raw(#state_var));
+            }
+        }
+        BranchPlanKind::General(g) => {
+            let mut stmts: Vec<TokenStream> = Vec::new();
+            for (slot, _, _, comp) in &g.top_static_children {
+                let path = &comp.path;
+                stmts.push(quote! {
+                    let __mires_ch =
+                        ::mires_react::__private::mires::js_slot_get(#state_var, #slot);
+                    if !__mires_ch.is_undefined() {
+                        #path::__mires_dom_unmount(
+                            ::mires_react::__private::DomCtrl::from_raw(__mires_ch),
+                        );
+                    }
+                });
+            }
+            for sc in &g.nested_static_children {
+                let slot = sc.child_slot;
+                let path = &sc.comp_path;
+                stmts.push(quote! {
+                    let __mires_ch =
+                        ::mires_react::__private::mires::js_slot_get(#state_var, #slot);
+                    if !__mires_ch.is_undefined() {
+                        #path::__mires_dom_unmount(
+                            ::mires_react::__private::DomCtrl::from_raw(__mires_ch),
+                        );
+                    }
+                });
+            }
+            for (lp, is_direct_top) in &g.list_plans {
+                let slot = lp.list_slot;
+                let unmount_fn = &lp.unmount_fn_expr;
+                if is_clear && *is_direct_top {
+                    stmts.push(quote! {
+                        let __mires_kl =
+                            ::mires_react::__private::mires::js_slot_get(#state_var, #slot);
+                        if !__mires_kl.is_undefined() {
+                            ::mires_react::__private::DomKeyedList::from_raw(__mires_kl)
+                                .clear_if_nonempty(#unmount_fn);
+                        }
+                    });
+                } else {
+                    stmts.push(quote! {
+                        let __mires_kl =
+                            ::mires_react::__private::mires::js_slot_get(#state_var, #slot);
+                        if !__mires_kl.is_undefined() {
+                            ::mires_react::__private::DomKeyedList::from_raw(__mires_kl)
+                                .unmount_all(#unmount_fn);
+                        }
+                    });
+                }
+            }
+            for (ip, is_direct_top) in &g.if_plans {
+                let slot = ip.if_slot;
+                let sub_var = Ident::new("__mires_sub_if", Span::mixed_site());
+                let sub_cleanup = emit_if_teardown_stmts(ip, &sub_var, is_clear && *is_direct_top);
+                stmts.push(quote! {
+                    {
+                        let #sub_var =
+                            ::mires_react::__private::mires::js_slot_get(#state_var, #slot);
+                        if !#sub_var.is_undefined() {
+                            #sub_cleanup
+                        }
+                    }
+                });
+            }
+            if let Some(cs) = g.cleanups_slot {
+                stmts.push(quote! {
+                    ::mires_react::__private::dom_cleanup_list(
+                        ::mires_react::__private::mires::js_slot_get(#state_var, #cs),
+                    );
+                });
+            }
+            quote! { #(#stmts)* }
+        }
+    }
+}
+
+fn emit_if_teardown_stmts(ip: &DomIfMountPlan, if_var: &Ident, is_clear: bool) -> TokenStream {
+    let any_teardown = ip.branch_plans.iter().any(branch_has_teardown);
+    let teardown_dispatch = if any_teardown {
+        let state_var = Ident::new("__mires_prev_st", Span::mixed_site());
+        let arms: Vec<TokenStream> = ip
+            .branch_plans
+            .iter()
+            .enumerate()
+            .filter(|(_, bp)| branch_has_teardown(bp))
+            .map(|(bidx, bp)| {
+                let b_i32 = bidx as i32;
+                let body = emit_branch_teardown_body(bp, &state_var, is_clear);
+                quote! { #b_i32 => { #body } }
+            })
+            .collect();
+        quote! {
+            let __mires_tbr = ::mires_react::__private::dom_if_branch(#if_var);
+            if __mires_tbr >= 0 {
+                let #state_var = ::mires_react::__private::dom_if_state(#if_var);
+                match __mires_tbr {
+                    #(#arms)*
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let finish = if is_clear {
+        quote! {
+            ::mires_react::__private::dom_if_clear(
+                #if_var,
+                ::mires_react::__private::mires::JsValue::null(),
+            );
+        }
+    } else {
+        quote! {
+            ::mires_react::__private::dom_if_unmount(
+                #if_var,
+                ::mires_react::__private::mires::JsValue::null(),
+            );
+        }
+    };
+
+    quote! {
+        #teardown_dispatch
+        #finish
+    }
+}
 
 fn emit_ctrl_unmount_body(plan: &TemplatePlan, clear_host: bool) -> TokenStream {
     let mut stmts: Vec<TokenStream> = Vec::new();
@@ -2925,6 +4311,19 @@ fn emit_ctrl_unmount_body(plan: &TemplatePlan, clear_host: bool) -> TokenStream 
             }
         });
     }
+    for ip in &plan.if_plans {
+        let slot = ip.if_slot;
+        let if_var = Ident::new("__mires_if", Span::mixed_site());
+        let cleanup = emit_if_teardown_stmts(ip, &if_var, false);
+        stmts.push(quote! {
+            {
+                let #if_var = __mires_ctrl.get_slot(#slot);
+                if !#if_var.is_undefined() {
+                    #cleanup
+                }
+            }
+        });
+    }
     if clear_host {
         stmts.push(quote! {
             ::mires_react::__private::dom_clear_el(__mires_ctrl.el());
@@ -2937,6 +4336,7 @@ fn emit_ctrl_unmount_body(plan: &TemplatePlan, clear_host: bool) -> TokenStream 
 fn emit_row_unmount_fn_expr(plan: &TemplatePlan) -> TokenStream {
     if plan.static_children.is_empty()
         && plan.list_plans.is_empty()
+        && plan.if_plans.is_empty()
         && plan.row_cleanups_slot.is_none()
     {
         return quote! { ::mires_react::__private::mires::JsValue::null() };
@@ -2959,6 +4359,19 @@ fn emit_row_unmount_fn_expr(plan: &TemplatePlan) -> TokenStream {
             let __mires_kl = ::mires_react::__private::mires::js_slot_get(__mires_e, #slot);
             if !__mires_kl.is_undefined() {
                 ::mires_react::__private::DomKeyedList::from_raw(__mires_kl).unmount_all(#unmount_fn);
+            }
+        });
+    }
+    for ip in &plan.if_plans {
+        let slot = ip.if_slot;
+        let if_var = Ident::new("__mires_if", Span::mixed_site());
+        let cleanup = emit_if_teardown_stmts(ip, &if_var, false);
+        stmts.push(quote! {
+            {
+                let #if_var = ::mires_react::__private::mires::js_slot_get(__mires_e, #slot);
+                if !#if_var.is_undefined() {
+                    #cleanup
+                }
             }
         });
     }
@@ -3822,6 +5235,28 @@ fn emit_ctrl_patch_op(
             let list_plan = &tree_plan.list_plans[*plan_idx];
             emit_ctrl_keyed_list_patch(spec, list_plan, env, alloc, cache_ident)
         }
+        DomPatchOp::DomIf {
+            plan_idx,
+            parent_node,
+            spec,
+        } => {
+            let if_plan = &tree_plan.if_plans[*plan_idx];
+            let if_slot = if_plan.if_slot;
+            let parent_expr = parent_node.map(ctrl_node_expr);
+            let known = env.known_locals();
+            let empty_locals = BTreeSet::new();
+            let body = emit_if_patch_core(
+                spec,
+                if_plan,
+                quote! { __mires_ctrl.get_slot(#if_slot) },
+                parent_expr,
+                env,
+                &known,
+                &empty_locals,
+            );
+            let raw_places = collect_dom_if_places(spec, &known);
+            wrap_ctrl_dep_gate(&raw_places, env, alloc, cache_ident, body)
+        }
     }
 }
 
@@ -3882,6 +5317,7 @@ fn emit_keyed_list_loop(
 ) -> TokenStream {
     let (for_pat, pat_bind) = split_for_loop_pat(&spec.pat);
     let iter = unwrap_for_iter_expr(&spec.iter_expr);
+    let sunk = &spec.sunk_stmts;
 
     let item_body = match &spec.item {
         KeyedItemSpec::Component(ci) => {
@@ -3906,32 +5342,102 @@ fn emit_keyed_list_loop(
                 }
             }
         }
-        KeyedItemSpec::Html(hi) => emit_keyed_html_row_iter_body(hi, &spec.pat, outer_env),
+        KeyedItemSpec::Html(hi) => emit_keyed_html_row_iter_body(
+            hi,
+            &spec.pat,
+            &spec.sunk_stmts,
+            spec.with_wrapper.as_ref(),
+            outer_env,
+        ),
     };
 
-    quote! {
-        let __mires_kl = ::mires_react::__private::DomKeyedList::from_raw(#list_raw_expr);
-        __mires_kl.begin();
+    let for_loop = quote! {
         for #for_pat in #iter {
             #pat_bind
             #item_body
         }
-        __mires_kl.commit(#unmount_fn);
+    };
+
+    if let Some(ww) = &spec.with_wrapper {
+        let recv = &ww.recv;
+        let borrow_pat = &ww.borrow_pat;
+        let ww_setup = &ww.setup_stmts;
+        let inner = if let Some(cond) = &spec.guard_cond {
+            quote! {
+                if #cond {
+                    #for_loop
+                }
+            }
+        } else {
+            for_loop
+        };
+        quote! {
+            #(#sunk)*
+            let __mires_kl = ::mires_react::__private::DomKeyedList::from_raw(#list_raw_expr);
+            __mires_kl.begin();
+            #recv.with(|#borrow_pat| {
+                #(#ww_setup)*
+                #inner
+            });
+            __mires_kl.commit(#unmount_fn);
+        }
+    } else {
+        quote! {
+            #(#sunk)*
+            let __mires_kl = ::mires_react::__private::DomKeyedList::from_raw(#list_raw_expr);
+            __mires_kl.begin();
+            #for_loop
+            __mires_kl.commit(#unmount_fn);
+        }
     }
 }
 
 fn emit_keyed_html_row_iter_body(
     hi: &KeyedHtmlItem,
     loop_pat: &Pat,
+    sunk_stmts: &[Stmt],
+    with_wrapper: Option<&WithWrapper>,
     outer_env: &BindingEnv,
 ) -> TokenStream {
     let row_plan = build_tree_plan(&hi.root, MountMode::KeyedRow, 0, &[]);
 
-    // Collect known locals in scope inside this row (outer non-stable reactive locals + loop pat + setup stmts).
+    // Collect known locals in scope inside this row (outer non-stable reactive locals + sunk/with
+    // wrapper locals + loop pat + setup stmts).
     let mut row_known = outer_env.known_locals();
+    let mut loop_local_names = BTreeSet::new();
+    for stmt in sunk_stmts {
+        if let Stmt::Local(l) = stmt {
+            let mut ids = Vec::new();
+            memo::collect_pat_idents(&l.pat, &mut ids);
+            for (id, _) in ids {
+                let s = id.to_string();
+                loop_local_names.insert(s.clone());
+                row_known.insert(s);
+            }
+        }
+    }
+    if let Some(ww) = with_wrapper {
+        let mut w_ids = Vec::new();
+        memo::collect_pat_idents(&ww.borrow_pat, &mut w_ids);
+        for (id, _) in w_ids {
+            let s = id.to_string();
+            loop_local_names.insert(s.clone());
+            row_known.insert(s);
+        }
+        for stmt in &ww.setup_stmts {
+            if let Stmt::Local(l) = stmt {
+                let mut ids = Vec::new();
+                memo::collect_pat_idents(&l.pat, &mut ids);
+                for (id, _) in ids {
+                    let s = id.to_string();
+                    loop_local_names.insert(s.clone());
+                    row_known.insert(s);
+                }
+            }
+        }
+    }
     let mut pat_ids = Vec::new();
     memo::collect_pat_idents(loop_pat, &mut pat_ids);
-    let mut loop_local_names = BTreeSet::new();
     for (id, _) in pat_ids {
         let s = id.to_string();
         loop_local_names.insert(s.clone());
@@ -3961,130 +5467,18 @@ fn emit_keyed_html_row_iter_body(
         s
     };
 
-    for op in &row_plan.patch_ops {
-        match op {
-            DomPatchOp::Attr {
-                node,
-                is_svg,
-                prev_slot,
-                attr,
-            } => {
-                let node_expr = row_node_expr(*node);
-                if matches!(attr, DynAttr::DefaultValue(_) | DynAttr::DefaultChecked(_)) {
-                    let body = emit_attr_patch_core(&node_expr, *is_svg, None, attr, true);
-                    row_patch_stmts.push(quote! {
-                        if __mires_is_new {
-                            #body
-                        }
-                    });
-                } else {
-                    row_patch_stmts.push(emit_attr_patch_core(
-                        &node_expr, *is_svg, *prev_slot, attr, true,
-                    ));
-                }
-            }
-            DomPatchOp::Text {
-                node,
-                prev_slot,
-                expr,
-            } => {
-                let node_expr = row_node_expr(*node);
-                row_patch_stmts.push(emit_text_patch_core(&node_expr, *prev_slot, expr, true));
-            }
-            DomPatchOp::Event {
-                handler_slot,
-                event,
-            } => {
-                let handler_val = emit_event_handler_val(event);
-                let raw_places = memo::collect_free_places_expr(&event.handler, &row_known);
-                let dep_places = filter_row_dep_places(&raw_places, outer_env, &loop_local_names);
-                match dep_places {
-                    None => {
-                        row_patch_stmts.push(quote! {
-                            ::mires_react::__private::mires::js_slot_set(
-                                __mires_entry,
-                                #handler_slot,
-                                #handler_val,
-                            );
-                        });
-                    }
-                    Some(places) if places.is_empty() => {
-                        row_patch_stmts.push(quote! {
-                            if __mires_is_new {
-                                ::mires_react::__private::mires::js_slot_set(
-                                    __mires_entry,
-                                    #handler_slot,
-                                    #handler_val,
-                                );
-                            }
-                        });
-                    }
-                    Some(places) => {
-                        let dep_slots: Vec<u32> =
-                            places.iter().map(|_| alloc_row_dep_slot()).collect();
-                        let gated = emit_row_entry_dep_gate(
-                            &places,
-                            &dep_slots,
-                            quote! { __mires_is_new },
-                            quote! {
-                                ::mires_react::__private::mires::js_slot_set(
-                                    __mires_entry,
-                                    #handler_slot,
-                                    #handler_val,
-                                );
-                            },
-                        );
-                        row_patch_stmts.push(gated);
-                    }
-                }
-            }
-            DomPatchOp::StaticChild {
-                child_slot,
-                parent_node,
-                placeholder_node,
-                comp,
-            } => {
-                let path = &comp.path;
-                let parent_expr = row_node_expr(*parent_node);
-                let ph_expr = row_node_expr(*placeholder_node);
-                let props_expr = emit_comp_props_expr(comp);
-                row_patch_stmts.push(quote! {
-                    let __mires_p = #props_expr;
-                    let __mires_ch_raw =
-                        ::mires_react::__private::mires::js_slot_get(__mires_entry, #child_slot);
-                    if __mires_ch_raw.is_undefined() {
-                        let __mires_ch = #path::__mires_dom_mount(__mires_p);
-                        ::mires_react::__private::dom_replace_child(
-                            #parent_expr,
-                            __mires_ch.el(),
-                            #ph_expr,
-                        );
-                        ::mires_react::__private::mires::js_slot_set(
-                            __mires_entry,
-                            #child_slot,
-                            __mires_ch.as_value(),
-                        );
-                    } else {
-                        #path::__mires_dom_patch(
-                            ::mires_react::__private::DomCtrl::from_raw(__mires_ch_raw),
-                            __mires_p,
-                        );
-                    }
-                });
-            }
-            DomPatchOp::InlineKeyedList { plan_idx, spec } => {
-                let lp = &row_plan.list_plans[*plan_idx];
-                row_patch_stmts.push(emit_row_nested_list_patch(
-                    spec,
-                    lp,
-                    outer_env,
-                    &row_known,
-                    &loop_local_names,
-                    &mut alloc_row_dep_slot,
-                ));
-            }
-        }
-    }
+    let list_plans_refs: Vec<&KeyedListMountPlan> = row_plan.list_plans.iter().collect();
+    let if_plans_refs: Vec<&DomIfMountPlan> = row_plan.if_plans.iter().collect();
+    emit_row_patch_ops(
+        &row_plan.patch_ops,
+        &list_plans_refs,
+        &if_plans_refs,
+        outer_env,
+        &row_known,
+        &loop_local_names,
+        &mut alloc_row_dep_slot,
+        &mut row_patch_stmts,
+    );
 
     // If we allocated extra dep slots on `entry`, initialize them with `memo_sentinel()`!
     let mount_stmts = if extra_row_dep_slots > 0 {
@@ -4126,6 +5520,479 @@ fn emit_keyed_html_row_iter_body(
             __mires_kl.record_new(__mires_k, __mires_entry);
         } else {
             __mires_kl.record_hit(__mires_k, __mires_entry);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row/branch patch emission threads plans, dep scopes, and extra slot allocator"
+)]
+fn emit_row_patch_ops<F: FnMut() -> u32>(
+    patch_ops: &[DomPatchOp],
+    list_plans: &[&KeyedListMountPlan],
+    if_plans: &[&DomIfMountPlan],
+    outer_env: &BindingEnv,
+    row_known: &BTreeSet<String>,
+    loop_local_names: &BTreeSet<String>,
+    alloc_row_dep_slot: &mut F,
+    out_stmts: &mut Vec<TokenStream>,
+) {
+    for op in patch_ops {
+        match op {
+            DomPatchOp::Attr {
+                node,
+                is_svg,
+                prev_slot,
+                attr,
+            } => {
+                let node_expr = row_node_expr(*node);
+                if matches!(attr, DynAttr::DefaultValue(_) | DynAttr::DefaultChecked(_)) {
+                    let body = emit_attr_patch_core(&node_expr, *is_svg, None, attr, true);
+                    out_stmts.push(quote! {
+                        if __mires_is_new {
+                            #body
+                        }
+                    });
+                } else {
+                    out_stmts.push(emit_attr_patch_core(
+                        &node_expr, *is_svg, *prev_slot, attr, true,
+                    ));
+                }
+            }
+            DomPatchOp::Text {
+                node,
+                prev_slot,
+                expr,
+            } => {
+                let node_expr = row_node_expr(*node);
+                out_stmts.push(emit_text_patch_core(&node_expr, *prev_slot, expr, true));
+            }
+            DomPatchOp::Event {
+                handler_slot,
+                event,
+            } => {
+                let handler_val = emit_event_handler_val(event);
+                let raw_places = memo::collect_free_places_expr(&event.handler, row_known);
+                let dep_places = filter_row_dep_places(&raw_places, outer_env, loop_local_names);
+                match dep_places {
+                    None => {
+                        out_stmts.push(quote! {
+                            ::mires_react::__private::mires::js_slot_set(
+                                __mires_entry,
+                                #handler_slot,
+                                #handler_val,
+                            );
+                        });
+                    }
+                    Some(places) if places.is_empty() => {
+                        out_stmts.push(quote! {
+                            if __mires_is_new {
+                                ::mires_react::__private::mires::js_slot_set(
+                                    __mires_entry,
+                                    #handler_slot,
+                                    #handler_val,
+                                );
+                            }
+                        });
+                    }
+                    Some(places) => {
+                        let dep_slots: Vec<u32> =
+                            places.iter().map(|_| alloc_row_dep_slot()).collect();
+                        let gated = emit_row_entry_dep_gate(
+                            &places,
+                            &dep_slots,
+                            quote! { __mires_is_new },
+                            quote! {
+                                ::mires_react::__private::mires::js_slot_set(
+                                    __mires_entry,
+                                    #handler_slot,
+                                    #handler_val,
+                                );
+                            },
+                        );
+                        out_stmts.push(gated);
+                    }
+                }
+            }
+            DomPatchOp::StaticChild {
+                child_slot,
+                parent_node,
+                placeholder_node,
+                comp,
+            } => {
+                let path = &comp.path;
+                let parent_expr = row_node_expr(*parent_node);
+                let ph_expr = row_node_expr(*placeholder_node);
+                let props_expr = emit_comp_props_expr(comp);
+                out_stmts.push(quote! {
+                    let __mires_p = #props_expr;
+                    let __mires_ch_raw =
+                        ::mires_react::__private::mires::js_slot_get(__mires_entry, #child_slot);
+                    if __mires_ch_raw.is_undefined() {
+                        let __mires_ch = #path::__mires_dom_mount(__mires_p);
+                        ::mires_react::__private::dom_replace_child(
+                            #parent_expr,
+                            __mires_ch.el(),
+                            #ph_expr,
+                        );
+                        ::mires_react::__private::mires::js_slot_set(
+                            __mires_entry,
+                            #child_slot,
+                            __mires_ch.as_value(),
+                        );
+                    } else {
+                        #path::__mires_dom_patch(
+                            ::mires_react::__private::DomCtrl::from_raw(__mires_ch_raw),
+                            __mires_p,
+                        );
+                    }
+                });
+            }
+            DomPatchOp::InlineKeyedList { plan_idx, spec } => {
+                let lp = list_plans[*plan_idx];
+                out_stmts.push(emit_row_nested_list_patch(
+                    spec,
+                    lp,
+                    outer_env,
+                    row_known,
+                    loop_local_names,
+                    alloc_row_dep_slot,
+                ));
+            }
+            DomPatchOp::DomIf {
+                plan_idx,
+                parent_node,
+                spec,
+            } => {
+                let ip = if_plans[*plan_idx];
+                let if_slot = ip.if_slot;
+                let parent_expr = parent_node.map(row_node_expr);
+                let inner = emit_if_patch_core(
+                    spec,
+                    ip,
+                    quote! { ::mires_react::__private::mires::js_slot_get(__mires_entry, #if_slot) },
+                    parent_expr,
+                    outer_env,
+                    row_known,
+                    loop_local_names,
+                );
+                let raw_places = collect_dom_if_places(spec, row_known);
+                let filtered = filter_row_dep_places(&raw_places, outer_env, loop_local_names);
+                match filtered {
+                    None => out_stmts.push(quote! { { #inner } }),
+                    Some(places) if places.is_empty() => out_stmts.push(quote! {
+                        if __mires_is_new {
+                            #inner
+                        }
+                    }),
+                    Some(places) => {
+                        let dep_slots: Vec<u32> =
+                            places.iter().map(|_| alloc_row_dep_slot()).collect();
+                        out_stmts.push(emit_row_entry_dep_gate(
+                            &places,
+                            &dep_slots,
+                            quote! { __mires_is_new },
+                            inner,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_if_patch_core(
+    spec: &DomIfSpec,
+    if_plan: &DomIfMountPlan,
+    if_raw_expr: TokenStream,
+    parent_expr: Option<TokenStream>,
+    outer_env: &BindingEnv,
+    row_known: &BTreeSet<String>,
+    loop_local_names: &BTreeSet<String>,
+) -> TokenStream {
+    let mut br_expr = quote! { -1_i32 };
+    for (bidx, br) in spec.branches.iter().enumerate().rev() {
+        let val = if matches!(if_plan.branch_plans[bidx].kind, BranchPlanKind::Empty) {
+            quote! { -1_i32 }
+        } else {
+            let i = bidx as i32;
+            quote! { #i }
+        };
+        if let Some(cond) = &br.cond {
+            br_expr = quote! { if #cond { #val } else { #br_expr } };
+        } else {
+            br_expr = val;
+        }
+    }
+
+    let if_var = Ident::new("__mires_if", Span::call_site());
+    let prev_br_var = Ident::new("__mires_prev_br", Span::mixed_site());
+    let switch_clear = emit_if_switch_clear(if_plan, &if_var, &prev_br_var);
+
+    let arms: Vec<TokenStream> = if_plan
+        .branch_plans
+        .iter()
+        .enumerate()
+        .filter(|(_, bp)| !matches!(bp.kind, BranchPlanKind::Empty))
+        .map(|(bidx, bp)| {
+            let br_i32 = bidx as i32;
+            let body = emit_branch_arm(br_i32, bp, outer_env, row_known, loop_local_names);
+            quote! { #br_i32 => { #body } }
+        })
+        .collect();
+
+    let parent_bind = parent_expr
+        .map(|pe| quote! { let __mires_if_parent = #pe; })
+        .unwrap_or_default();
+
+    quote! {
+        #parent_bind
+        let #if_var = #if_raw_expr;
+        let __mires_br: i32 = #br_expr;
+        let #prev_br_var = ::mires_react::__private::dom_if_branch(#if_var);
+        let __mires_is_new = __mires_br != #prev_br_var;
+        if __mires_is_new && #prev_br_var >= 0 {
+            #switch_clear
+        }
+        match __mires_br {
+            #(#arms)*
+            _ => {}
+        }
+    }
+}
+
+fn emit_if_switch_clear(ip: &DomIfMountPlan, if_var: &Ident, prev_br_var: &Ident) -> TokenStream {
+    let any_teardown = ip.branch_plans.iter().any(branch_has_teardown);
+    let teardown_dispatch = if any_teardown {
+        let state_var = Ident::new("__mires_prev_st", Span::mixed_site());
+        let arms: Vec<TokenStream> = ip
+            .branch_plans
+            .iter()
+            .enumerate()
+            .filter(|(_, bp)| branch_has_teardown(bp))
+            .map(|(bidx, bp)| {
+                let b_i32 = bidx as i32;
+                let body = emit_branch_teardown_body(bp, &state_var, true);
+                quote! { #b_i32 => { #body } }
+            })
+            .collect();
+        quote! {
+            let #state_var = ::mires_react::__private::dom_if_state(#if_var);
+            match #prev_br_var {
+                #(#arms)*
+                _ => {}
+            }
+        }
+    } else {
+        quote! {}
+    };
+    quote! {
+        #teardown_dispatch
+        ::mires_react::__private::dom_if_clear(
+            #if_var,
+            ::mires_react::__private::mires::JsValue::null(),
+        );
+    }
+}
+
+fn emit_branch_arm(
+    br_i32: i32,
+    bp: &BranchPlan,
+    outer_env: &BindingEnv,
+    row_known: &BTreeSet<String>,
+    loop_local_names: &BTreeSet<String>,
+) -> TokenStream {
+    match &bp.kind {
+        BranchPlanKind::Empty => quote! {},
+        BranchPlanKind::SingleStaticComponent(comp) => {
+            let path = &comp.path;
+            let props_expr = emit_comp_props_expr(comp);
+            quote! {
+                let __mires_p = #props_expr;
+                if __mires_is_new {
+                    let __mires_ch = #path::__mires_dom_mount(__mires_p);
+                    ::mires_react::__private::dom_if_set(
+                        __mires_if,
+                        #br_i32,
+                        __mires_ch.as_value(),
+                        ::mires_react::__private::arr1(__mires_ch.el()),
+                    );
+                } else {
+                    #path::__mires_dom_patch(
+                        ::mires_react::__private::DomCtrl::from_raw(
+                            ::mires_react::__private::dom_if_state(__mires_if),
+                        ),
+                        __mires_p,
+                    );
+                }
+            }
+        }
+        BranchPlanKind::General(g) => {
+            let node_exprs: Vec<TokenStream> =
+                g.top_node_vars.iter().map(|v| quote! { #v }).collect();
+            let nodes_arr = memo::emit_js_array_expr(&node_exprs);
+
+            if g.slot_count == 0 && g.patch_ops.is_empty() && g.top_static_children.is_empty() {
+                let pre = &g.pre_entry_stmts;
+                return quote! {
+                    if __mires_is_new {
+                        #(#pre)*
+                        ::mires_react::__private::dom_if_set(
+                            __mires_if,
+                            #br_i32,
+                            ::mires_react::__private::mires::JsValue::undefined(),
+                            #nodes_arr,
+                        );
+                    }
+                };
+            }
+
+            let mut branch_patch_stmts: Vec<TokenStream> = Vec::new();
+            let mut extra_dep_slots = 0u32;
+            let base_slot_count = g.slot_count;
+            let mut alloc_dep_slot = || -> u32 {
+                let s = base_slot_count + extra_dep_slots;
+                extra_dep_slots += 1;
+                s
+            };
+            let list_plans_refs: Vec<&KeyedListMountPlan> =
+                g.list_plans.iter().map(|(lp, _)| lp).collect();
+            let if_plans_refs: Vec<&DomIfMountPlan> = g.if_plans.iter().map(|(ip, _)| ip).collect();
+            emit_row_patch_ops(
+                &g.patch_ops,
+                &list_plans_refs,
+                &if_plans_refs,
+                outer_env,
+                row_known,
+                loop_local_names,
+                &mut alloc_dep_slot,
+                &mut branch_patch_stmts,
+            );
+
+            let pre = &g.pre_entry_stmts;
+            let top_mounts: Vec<TokenStream> = g
+                .top_static_children
+                .iter()
+                .map(|(_, ch_var, el_var, comp)| {
+                    let path = &comp.path;
+                    let props_expr = emit_comp_props_expr(comp);
+                    quote! {
+                        let __mires_tc = #path::__mires_dom_mount(#props_expr);
+                        let #el_var = __mires_tc.el();
+                        let #ch_var = __mires_tc.as_value();
+                    }
+                })
+                .collect();
+            let cleanups_init = if g.cleanups_slot.is_some() {
+                quote! { let __mires_cleanups = ::mires_react::__private::arr0(); }
+            } else {
+                quote! {}
+            };
+            let slot_var_inits: Vec<TokenStream> = g
+                .slot_inits
+                .iter()
+                .filter_map(|(slot, init_expr)| {
+                    if let Some(RowSlotInit::LocalVar(v)) = g.row_inits.get(*slot as usize) {
+                        Some(quote! { let #v = #init_expr; })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut elems: Vec<TokenStream> = g
+                .row_inits
+                .iter()
+                .map(|init| match init {
+                    RowSlotInit::LocalVar(v) => quote! { #v },
+                    RowSlotInit::Undefined => {
+                        quote! { ::mires_react::__private::mires::JsValue::undefined() }
+                    }
+                    RowSlotInit::False => {
+                        quote! { ::mires_react::__private::mires::JsValue::erase(false) }
+                    }
+                })
+                .collect();
+            for _ in 0..extra_dep_slots {
+                elems.push(quote! { ::mires_react::__private::memo_sentinel() });
+            }
+            let entry_arr = memo::emit_js_array_expr(&elems);
+            let event_binds: Vec<TokenStream> = g
+                .event_inits
+                .iter()
+                .map(|(node_var, react_name, handler_slot)| {
+                    quote! {
+                        ::mires_react::__private::dom_bind_row_event(
+                            #node_var,
+                            #react_name,
+                            __mires_new_entry,
+                            #handler_slot,
+                            __mires_cleanups,
+                        );
+                    }
+                })
+                .collect();
+            let top_patches: Vec<TokenStream> = g
+                .top_static_children
+                .iter()
+                .map(|(child_slot, _, _, comp)| {
+                    let path = &comp.path;
+                    let props_expr = emit_comp_props_expr(comp);
+                    quote! {
+                        #path::__mires_dom_patch(
+                            ::mires_react::__private::DomCtrl::from_raw(
+                                ::mires_react::__private::mires::js_slot_get(__mires_e, #child_slot),
+                            ),
+                            #props_expr,
+                        );
+                    }
+                })
+                .collect();
+
+            if branch_patch_stmts.is_empty() {
+                quote! {
+                    if __mires_is_new {
+                        #(#pre)*
+                        #(#top_mounts)*
+                        #cleanups_init
+                        #(#slot_var_inits)*
+                        let __mires_new_entry = #entry_arr;
+                        #(#event_binds)*
+                        ::mires_react::__private::dom_if_set(
+                            __mires_if,
+                            #br_i32,
+                            __mires_new_entry,
+                            #nodes_arr,
+                        );
+                    } else {
+                        let __mires_e = ::mires_react::__private::dom_if_state(__mires_if);
+                        #(#top_patches)*
+                    }
+                }
+            } else {
+                quote! {
+                    let __mires_entry = if __mires_is_new {
+                        #(#pre)*
+                        #(#top_mounts)*
+                        #cleanups_init
+                        #(#slot_var_inits)*
+                        let __mires_new_entry = #entry_arr;
+                        #(#event_binds)*
+                        ::mires_react::__private::dom_if_set(
+                            __mires_if,
+                            #br_i32,
+                            __mires_new_entry,
+                            #nodes_arr,
+                        );
+                        __mires_new_entry
+                    } else {
+                        let __mires_e = ::mires_react::__private::dom_if_state(__mires_if);
+                        #(#top_patches)*
+                        __mires_e
+                    };
+                    #(#branch_patch_stmts)*
+                }
+            }
         }
     }
 }
@@ -4365,6 +6232,9 @@ fn ctrl_node_expr(handle: NodeHandle) -> TokenStream {
     match handle {
         NodeHandle::Root => quote! { __mires_ctrl.el() },
         NodeHandle::Indexed(idx) => quote! { __mires_ctrl.get_node(#idx) },
+        NodeHandle::IfParent => {
+            unreachable!("invariant: IfParent only appears inside DomIf branches")
+        }
     }
 }
 
@@ -4376,6 +6246,7 @@ fn row_node_expr(handle: NodeHandle) -> TokenStream {
         NodeHandle::Indexed(slot) => {
             quote! { ::mires_react::__private::mires::js_slot_get(__mires_entry, #slot) }
         }
+        NodeHandle::IfParent => quote! { __mires_if_parent },
     }
 }
 
@@ -4600,6 +6471,43 @@ fn collect_comp_props_places(comp: &ComponentElement, known: &BTreeSet<String>) 
 
 fn collect_keyed_list_body_places(spec: &KeyedListSpec, known: &BTreeSet<String>) -> Vec<DepPlace> {
     let mut col = PlaceCollector::new(known);
+    visit_keyed_list_places(spec, &mut col, spec.with_wrapper.is_some());
+    col.places
+}
+
+fn visit_keyed_list_places(
+    spec: &KeyedListSpec,
+    col: &mut PlaceCollector<'_>,
+    include_guard: bool,
+) {
+    let has_sunk = !spec.sunk_stmts.is_empty();
+    if has_sunk {
+        col.shadowed.push(BTreeSet::new());
+        for stmt in &spec.sunk_stmts {
+            col.visit_stmt(stmt);
+        }
+    }
+    let has_with = if let Some(ww) = &spec.with_wrapper {
+        col.visit_expr(&ww.recv);
+        let mut frame = BTreeSet::new();
+        let mut w_ids = Vec::new();
+        memo::collect_pat_idents(&ww.borrow_pat, &mut w_ids);
+        for (id, _) in w_ids {
+            frame.insert(id.to_string());
+        }
+        col.shadowed.push(frame);
+        for stmt in &ww.setup_stmts {
+            col.visit_stmt(stmt);
+        }
+        true
+    } else {
+        false
+    };
+    if include_guard {
+        if let Some(c) = &spec.guard_cond {
+            col.visit_expr(c);
+        }
+    }
     col.visit_expr(&spec.iter_expr);
     let mut frame = BTreeSet::new();
     let mut pat_ids = Vec::new();
@@ -4631,11 +6539,16 @@ fn collect_keyed_list_body_places(spec: &KeyedListSpec, known: &BTreeSet<String>
             if let KeyValue::Expr(e) = &hi.key {
                 col.visit_expr(e);
             }
-            visit_dom_html_places(&hi.root, &mut col);
+            visit_dom_html_places(&hi.root, col);
         }
     }
     col.shadowed.pop();
-    col.places
+    if has_with {
+        col.shadowed.pop();
+    }
+    if has_sunk {
+        col.shadowed.pop();
+    }
 }
 
 fn visit_dom_html_places(el: &DomHtmlEl, col: &mut PlaceCollector<'_>) {
@@ -4670,47 +6583,75 @@ fn visit_dom_html_places(el: &DomHtmlEl, col: &mut PlaceCollector<'_>) {
                     }
                 }
             }
-            DomChild::KeyedList(sub_spec) => {
-                if let Some(c) = &sub_spec.guard_cond {
-                    col.visit_expr(c);
-                }
-                col.visit_expr(&sub_spec.iter_expr);
-                let mut frame = BTreeSet::new();
-                let mut pat_ids = Vec::new();
-                memo::collect_pat_idents(&sub_spec.pat, &mut pat_ids);
-                for (id, _) in pat_ids {
-                    frame.insert(id.to_string());
-                }
-                col.shadowed.push(frame);
-                match &sub_spec.item {
-                    KeyedItemSpec::Component(ci) => {
-                        for stmt in &ci.setup_stmts {
-                            col.visit_stmt(stmt);
-                        }
-                        if let KeyValue::Expr(e) = &ci.key {
-                            col.visit_expr(e);
-                        }
-                        for attr in &ci.comp.attrs {
-                            if let ComponentAttr::Prop(p) = attr {
-                                if let AttrValue::Expr(e) = &p.value {
-                                    col.visit_expr(e);
-                                }
+            DomChild::KeyedList(sub_spec) => visit_keyed_list_places(sub_spec, col, true),
+            DomChild::If(sub_if) => visit_dom_if_places(sub_if, col),
+            DomChild::StaticText(_) | DomChild::TopKeyedListRef(_) => {}
+        }
+    }
+}
+
+fn collect_dom_if_places(spec: &DomIfSpec, known: &BTreeSet<String>) -> Vec<DepPlace> {
+    let mut col = PlaceCollector::new(known);
+    visit_dom_if_places(spec, &mut col);
+    col.places
+}
+
+fn visit_dom_if_places(spec: &DomIfSpec, col: &mut PlaceCollector<'_>) {
+    for br in &spec.branches {
+        if let Some(cond) = &br.cond {
+            col.visit_expr(cond);
+        }
+        for child in &br.children {
+            match child {
+                DomChild::Element(sub) => visit_dom_html_places(sub, col),
+                DomChild::DynText(e) => col.visit_expr(e),
+                DomChild::StaticComponent(comp) => {
+                    for attr in &comp.attrs {
+                        if let ComponentAttr::Prop(p) = attr {
+                            if let AttrValue::Expr(e) = &p.value {
+                                col.visit_expr(e);
                             }
                         }
                     }
-                    KeyedItemSpec::Html(hi) => {
-                        for stmt in &hi.setup_stmts {
-                            col.visit_stmt(stmt);
+                }
+                DomChild::KeyedList(sub_spec) => visit_keyed_list_places(sub_spec, col, true),
+                DomChild::If(sub_if) => visit_dom_if_places(sub_if, col),
+                DomChild::StaticText(_) | DomChild::TopKeyedListRef(_) => {}
+            }
+        }
+    }
+}
+
+fn collect_if_free_roots(spec: &DomIfSpec) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    collect_all_if_idents(spec, &mut out);
+    out
+}
+
+fn collect_all_if_idents(spec: &DomIfSpec, out: &mut BTreeSet<String>) {
+    for br in &spec.branches {
+        if let Some(cond) = &br.cond {
+            collect_all_expr_idents(cond, out);
+        }
+        for child in &br.children {
+            match child {
+                DomChild::Element(sub) => collect_all_html_idents(sub, out),
+                DomChild::DynText(e) => collect_all_expr_idents(e, out),
+                DomChild::StaticComponent(comp) => {
+                    for attr in &comp.attrs {
+                        if let ComponentAttr::Prop(p) = attr {
+                            if let AttrValue::Expr(e) = &p.value {
+                                collect_all_expr_idents(e, out);
+                            }
                         }
-                        if let KeyValue::Expr(e) = &hi.key {
-                            col.visit_expr(e);
-                        }
-                        visit_dom_html_places(&hi.root, col);
                     }
                 }
-                col.shadowed.pop();
+                DomChild::KeyedList(sub) => {
+                    out.extend(collect_keyed_list_free_roots(sub));
+                }
+                DomChild::If(sub_if) => collect_all_if_idents(sub_if, out),
+                DomChild::StaticText(_) | DomChild::TopKeyedListRef(_) => {}
             }
-            DomChild::StaticText(_) | DomChild::TopKeyedListRef(_) => {}
         }
     }
 }
@@ -4723,10 +6664,26 @@ fn collect_keyed_list_free_roots(spec: &KeyedListSpec) -> BTreeSet<String> {
     for (id, _) in pat_ids {
         all_idents.remove(&id.to_string());
     }
+    if let Some(ww) = &spec.with_wrapper {
+        let mut w_ids = Vec::new();
+        memo::collect_pat_idents(&ww.borrow_pat, &mut w_ids);
+        for (id, _) in w_ids {
+            all_idents.remove(&id.to_string());
+        }
+    }
     all_idents
 }
 
 fn collect_all_idents_list(spec: &KeyedListSpec, out: &mut BTreeSet<String>) {
+    for s in &spec.sunk_stmts {
+        collect_all_stmt_idents(s, out);
+    }
+    if let Some(ww) = &spec.with_wrapper {
+        collect_all_expr_idents(&ww.recv, out);
+        for s in &ww.setup_stmts {
+            collect_all_stmt_idents(s, out);
+        }
+    }
     if let Some(c) = &spec.guard_cond {
         collect_all_expr_idents(c, out);
     }
@@ -4792,6 +6749,7 @@ fn collect_all_html_idents(el: &DomHtmlEl, out: &mut BTreeSet<String>) {
                 }
             }
             DomChild::KeyedList(sub) => collect_all_idents_list(sub, out),
+            DomChild::If(sub_if) => collect_all_if_idents(sub_if, out),
             DomChild::StaticText(_) | DomChild::TopKeyedListRef(_) => {}
         }
     }
@@ -5013,7 +6971,24 @@ fn rsx_child_has_forbidden_call(child: &RsxChild) -> bool {
         RsxChild::For(f) => {
             expr_has_forbidden_call(&f.iter) || f.body.iter().any(rsx_child_has_forbidden_call)
         }
-        RsxChild::Text(_) | RsxChild::If(_) => false,
+        RsxChild::If(ri) => rsx_if_has_forbidden_call(ri),
+        RsxChild::Text(_) => false,
+    }
+}
+
+fn rsx_if_has_forbidden_call(rsx_if: &RsxIf) -> bool {
+    if expr_has_forbidden_call(&rsx_if.cond)
+        || rsx_if
+            .then_children
+            .iter()
+            .any(rsx_child_has_forbidden_call)
+    {
+        return true;
+    }
+    match &rsx_if.else_branch {
+        None => false,
+        Some(RsxElse::ElseIf(next)) => rsx_if_has_forbidden_call(next),
+        Some(RsxElse::Else(children)) => children.iter().any(rsx_child_has_forbidden_call),
     }
 }
 
@@ -5164,14 +7139,15 @@ fn component_attrs_mention_any(comp: &ComponentElement, targets: &BTreeSet<Strin
 }
 
 fn keyed_list_mentions_any(spec: &KeyedListSpec, targets: &BTreeSet<String>) -> bool {
-    if spec
-        .guard_cond
-        .as_ref()
-        .is_some_and(|c| expr_mentions_any(c, targets))
-    {
-        return true;
-    }
-    !collect_keyed_list_body_places(spec, targets).is_empty()
+    let mut col = PlaceCollector::new(targets);
+    visit_keyed_list_places(spec, &mut col, true);
+    !col.places.is_empty()
+}
+
+fn if_spec_mentions_any(spec: &DomIfSpec, targets: &BTreeSet<String>) -> bool {
+    let mut col = PlaceCollector::new(targets);
+    visit_dom_if_places(spec, &mut col);
+    !col.places.is_empty()
 }
 
 fn collect_meta_html(
@@ -5189,7 +7165,33 @@ fn collect_meta_html(
                 child_map.entry(key).or_insert_with(|| comp.path.clone());
             }
             DomChild::KeyedList(spec) => collect_meta_list(spec, child_map, has_dyn_text),
+            DomChild::If(spec) => collect_meta_if(spec, child_map, has_dyn_text),
             DomChild::StaticText(_) | DomChild::TopKeyedListRef(_) => {}
+        }
+    }
+}
+
+fn collect_meta_if(
+    spec: &DomIfSpec,
+    child_map: &mut BTreeMap<String, Path>,
+    has_dyn_text: &mut bool,
+) {
+    for br in &spec.branches {
+        for child in &br.children {
+            match child {
+                DomChild::Element(sub) => collect_meta_html(sub, child_map, has_dyn_text),
+                DomChild::DynText(_) => *has_dyn_text = true,
+                DomChild::StaticComponent(comp) => {
+                    let p = &comp.path;
+                    let key = quote! { #p }.to_string();
+                    child_map.entry(key).or_insert_with(|| comp.path.clone());
+                }
+                DomChild::KeyedList(sub_list) => {
+                    collect_meta_list(sub_list, child_map, has_dyn_text);
+                }
+                DomChild::If(sub_if) => collect_meta_if(sub_if, child_map, has_dyn_text),
+                DomChild::StaticText(_) | DomChild::TopKeyedListRef(_) => {}
+            }
         }
     }
 }
@@ -5494,12 +7496,32 @@ fn clone_dom_child(c: &DomChild) -> DomChild {
         DomChild::DynText(e) => DomChild::DynText(e.clone()),
         DomChild::StaticComponent(comp) => DomChild::StaticComponent(clone_component_el(comp)),
         DomChild::KeyedList(spec) => DomChild::KeyedList(Box::new(clone_keyed_list_spec(spec))),
+        DomChild::If(spec) => DomChild::If(Box::new(clone_dom_if_spec(spec))),
         DomChild::TopKeyedListRef(id) => DomChild::TopKeyedListRef(*id),
+    }
+}
+
+fn clone_dom_if_spec(spec: &DomIfSpec) -> DomIfSpec {
+    DomIfSpec {
+        branches: spec
+            .branches
+            .iter()
+            .map(|br| DomIfBranch {
+                cond: br.cond.clone(),
+                children: br.children.iter().map(clone_dom_child).collect(),
+            })
+            .collect(),
     }
 }
 
 fn clone_keyed_list_spec(s: &KeyedListSpec) -> KeyedListSpec {
     KeyedListSpec {
+        sunk_stmts: s.sunk_stmts.clone(),
+        with_wrapper: s.with_wrapper.as_ref().map(|ww| WithWrapper {
+            recv: ww.recv.clone(),
+            borrow_pat: ww.borrow_pat.clone(),
+            setup_stmts: ww.setup_stmts.clone(),
+        }),
         pat: s.pat.clone(),
         iter_expr: s.iter_expr.clone(),
         guard_cond: s.guard_cond.clone(),
@@ -5691,7 +7713,11 @@ mod tests {
             ),
             (
                 "",
-                "fn J(show: bool) -> Element { rsx! { <div>if show { <span>\"y\"</span> }</div> } }",
+                "fn J(opt: Option<i32>) -> Element { rsx! { <div>if let Some(x) = opt { <span>{x}</span> }</div> } }",
+            ),
+            (
+                "",
+                "fn K(show: bool) -> Element { rsx! { <div>if show { {CTX.provider(1, rsx! { <span /> })} }</div> } }",
             ),
         ];
 
@@ -5835,20 +7861,33 @@ mod tests {
         assert!(!out.contains("for idx in (0 .. count)"), "{out}");
         assert!(out.contains("unused_parens"), "{out}");
 
-        // Export mires wrapper is wrapped in `#[allow(unexpected_cfgs, ...)] const _: () = { #[cfg(mires)] ... };`
-        // and its release `!dom_island_available()` branch binds `let mut label : String = ...` and
-        // inlines the plain un-memoized body without calling `Grid(...)` or touching `MemoCache`/`KeyedCache`.
+        // Export mires wrapper extracts the non-DOM VDOM fallback into a `#[cold] #[inline(never)]`
+        // companion fn so the hot export wrapper stays lean and free of VDOM symbol constants.
         let mires_wrap_pos = out
             .find("const _ : () = { # [cfg (mires)]")
             .expect("const wrapper enclosing cfg(mires)");
         let mires_wrap = &out[mires_wrap_pos..];
+        let export_fn_pos = mires_wrap
+            .find("fn __mires_export_Grid")
+            .expect("export wrapper fn");
         let fallback_start = mires_wrap
-            .find("plain un-memoized Direct-DOM fallback body")
-            .expect("plain fallback branch");
-        let fallback_end = mires_wrap[fallback_start..]
-            .find("} else {")
-            .expect("end of Direct-DOM supported branch");
-        let fallback_slice = &mires_wrap[fallback_start..fallback_start + fallback_end];
+            .find("# [cold] # [inline (never)]")
+            .expect("cold inline(never) fallback fn");
+        assert!(
+            export_fn_pos < fallback_start,
+            "cold fallback helper must be emitted as sibling fn after export wrapper:\n{mires_wrap}"
+        );
+        let export_slice = &mires_wrap[export_fn_pos..fallback_start];
+        assert!(
+            export_slice
+                .contains("__mires_vdom_fallback_Grid (__mires_raw_label , __mires_raw_count)"),
+            "hot export wrapper must call cold fallback fn:\n{export_slice}"
+        );
+        let fallback_slice = &mires_wrap[fallback_start..];
+        assert!(
+            fallback_slice.contains("fn __mires_vdom_fallback_Grid"),
+            "{fallback_slice}"
+        );
         assert!(
             fallback_slice.contains("let mut label : String ="),
             "{fallback_slice}"
@@ -5861,13 +7900,18 @@ mod tests {
             !fallback_slice.contains("MemoCache") && !fallback_slice.contains("KeyedCache"),
             "plain fallback must stay un-memoized:\n{fallback_slice}"
         );
+        let fallback_body_pos = fallback_slice
+            .find("plain un-memoized Direct-DOM fallback body")
+            .expect("plain fallback body");
+        let fallback_body = &fallback_slice[fallback_body_pos..];
         assert!(
-            !fallback_slice.contains("Grid ("),
-            "release Direct-DOM fallback must not call memoized `Grid(...)`:\n{fallback_slice}"
+            !fallback_body.contains("Grid ("),
+            "release Direct-DOM fallback must not call memoized `Grid(...)`:\n{fallback_body}"
         );
 
         // 2. Exported 0-param purely static component (`cache_size == 0`) skips `MemoCache::new`
-        //    and takes only `DomCtrl` in its root patch fn; 0-param dispatch returns in both branches.
+        //    and takes only `DomCtrl` in its root patch fn; 0-param dispatch calls a cold
+        //    `#[cold] #[inline(never)]` fallback helper when `!dom_island_available()`.
         let static_zero = expand_ok(
             "export",
             r#"pub fn Banner() -> Element {
@@ -5892,9 +7936,20 @@ mod tests {
             !static_island.contains("MemoCache :: new"),
             "cache_size == 0 island must not call MemoCache::new:\n{static_island}"
         );
+        let banner_dispatch_pos = static_zero
+            .find("if Banner :: __mires_dom_supported ()")
+            .expect("zero-param dom dispatch");
+        let banner_dispatch = &static_zero[banner_dispatch_pos
+            ..banner_dispatch_pos + 700.min(static_zero.len() - banner_dispatch_pos)];
         assert!(
-            static_zero.contains("if Banner :: __mires_dom_supported () { if :: mires_react :: __private :: dom_island_available () { return __mires_dom_island_Banner () ; } return {"),
-            "{static_zero}"
+            banner_dispatch.contains("if :: mires_react :: __private :: dom_island_available () { return __mires_dom_island_Banner () ; }"),
+            "{banner_dispatch}"
+        );
+        assert!(
+            banner_dispatch.contains("# [cold] # [inline (never)]")
+                && banner_dispatch.contains("fn __mires_vdom_fallback_Banner ()")
+                && banner_dispatch.contains("return __mires_vdom_fallback_Banner () ;"),
+            "{banner_dispatch}"
         );
 
         // 3. Parenthesized struct-literal iterator retains parens so generated `for` stays valid Rust.
@@ -5910,6 +7965,242 @@ mod tests {
         assert!(
             struct_iter.contains("for i in (RangeIter { end : 4 })"),
             "{struct_iter}"
+        );
+    }
+
+    #[test]
+    fn state_with_keyed_lists_and_event_callbacks_compile_to_direct_dom() {
+        // Form A inside `state.with(|list| ...)` + `Callback::new` using `eval_event_callback`.
+        let form_a = expand_ok(
+            "export",
+            r#"pub fn FilteredWithList() -> Element {
+                let (items, _set_items) = use_state(|| Vec::<Item>::new());
+                let (selected, set_selected) = use_state(|| 0_u32);
+                let (ticks, set_ticks) = use_state(|| 0_u32);
+                let current = selected.get();
+                let on_pick = Callback::new(move |id: u32| set_selected.set(id + current));
+                let rows: Vec<Element> = items.with(|list| {
+                    list.iter()
+                        .filter(|item| item.score > 10)
+                        .map(|item| {
+                            rsx! {
+                                <ActionRow
+                                    key={item.id}
+                                    id={item.id}
+                                    selected={item.id == current}
+                                    on_pick={on_pick.clone()}
+                                />
+                            }
+                        })
+                        .collect()
+                });
+                rsx! {
+                    <section>
+                        <output>{ticks.get()}</output>
+                        <button on_click={move |_| set_ticks.update(|n| n + 1)}>"tick"</button>
+                        <table><tbody>{rows}</tbody></table>
+                    </section>
+                }
+            }"#,
+        );
+        assert!(
+            form_a.contains("ActionRow :: __mires_dom_supported ()"),
+            "{form_a}"
+        );
+        assert!(form_a.contains("items . with (| list |"), "{form_a}");
+        assert!(form_a.contains("DomKeyedList :: new"), "{form_a}");
+        assert!(form_a.contains("eval_event_callback"), "{form_a}");
+        assert!(
+            form_a.contains("__mires_dom_island_FilteredWithList"),
+            "{form_a}"
+        );
+
+        // Form B imperative push inside `state.with(|list| { ... })` + inline HTML row events.
+        let form_b = expand_ok(
+            "export",
+            r#"pub fn ImperativeWithList() -> Element {
+                let (items, _set_items) = use_state(|| Vec::<Item>::new());
+                let (show, set_show) = use_state(|| true);
+                let (selected, set_selected) = use_state(|| 0_u32);
+                let current = selected.get();
+                let visible = show.get();
+                let rows: Vec<Element> = items.with(|list| {
+                    let threshold = current + 1;
+                    let mut out: Vec<Element> = Vec::with_capacity(list.len());
+                    if visible {
+                        for item in list.iter() {
+                            let id = item.id;
+                            out.push(rsx! {
+                                <li key={id} data-hot={item.score > threshold}>
+                                    <button on_click={move |_| set_selected.set(id)}>{item.label.clone()}</button>
+                                </li>
+                            });
+                        }
+                    }
+                    out
+                });
+                rsx! {
+                    <section>
+                        <button on_click={move |_| set_show.update(|v| !*v)}>"toggle"</button>
+                        <ul>{rows}</ul>
+                    </section>
+                }
+            }"#,
+        );
+        assert!(form_b.contains("items . with (| list |"), "{form_b}");
+        assert!(form_b.contains("let threshold = current + 1 ;"), "{form_b}");
+        assert!(form_b.contains("if visible {"), "{form_b}");
+        assert!(form_b.contains("dom_bind_row_event"), "{form_b}");
+        assert!(
+            form_b.contains("__mires_dom_island_ImperativeWithList"),
+            "{form_b}"
+        );
+    }
+
+    #[test]
+    fn single_use_state_get_sinks_into_keyed_list_dirty_gate() {
+        let out = expand_ok(
+            "export",
+            r#"pub fn ListRsxFor() -> Element {
+                let (items, _set_items) = use_state(|| Vec::<Item>::new());
+                let (ticks, set_ticks) = use_state(|| 0_u32);
+                let list = items.get();
+                rsx! {
+                    <section>
+                        <output>{ticks.get()}</output>
+                        <button on_click={move |_| set_ticks.update(|n| n + 1)}>"tick"</button>
+                        <ul>
+                            for item in &list {
+                                <li key={item.id}>{item.label.clone()}</li>
+                            }
+                        </ul>
+                    </section>
+                }
+            }"#,
+        );
+        let patch_start = out
+            .find("fn __mires_dom_root_patch_ListRsxFor")
+            .expect("root patch fn");
+        let patch_end = out[patch_start..]
+            .find("fn __mires_dom_root_unmount_ListRsxFor")
+            .expect("root unmount fn");
+        let patch_slice = &out[patch_start..patch_start + patch_end];
+        let get_pos = patch_slice
+            .find("let list = items . get () ;")
+            .expect("sunk items.get() inside root patch");
+        let begin_pos = patch_slice
+            .find("__mires_kl . begin () ;")
+            .expect("keyed list begin");
+        let dep_check_pos = patch_slice
+            .find("memo_eq_probe (& items)")
+            .expect("keyed list dep check on items");
+        assert!(
+            dep_check_pos < get_pos && get_pos < begin_pos,
+            "items.get() must run AFTER the items dep gate and BEFORE __mires_kl.begin():\n{patch_slice}"
+        );
+    }
+
+    #[test]
+    fn rsx_if_and_local_if_rsx_compile_to_direct_dom_with_dom_if_runtime() {
+        // 1. Inline `RsxChild::If` with `if / else if / else`, dynamic text, event, child comp,
+        //    keyed list inside a branch, plus an `if` without `else`.
+        let inline_if = expand_ok(
+            "export",
+            r#"pub fn BranchDemo(mode: u8, items: Vec<Item>) -> Element {
+                let (count, set_count) = use_state(|| 0_i32);
+                let n = count.get();
+                rsx! {
+                    <div>
+                        if mode == 0 {
+                            <Panel name="zero" value={n} />
+                        } else if mode == 1 {
+                            <button on_click={move |_| set_count.update(|v| v + 1)}>{n}</button>
+                            for item in &items {
+                                <span key={item.id}>{item.label.clone()}</span>
+                            }
+                        } else {
+                            <p>"fallback"</p>
+                        }
+                        if n > 0 {
+                            <em>{n}</em>
+                        }
+                    </div>
+                }
+            }"#,
+        );
+        assert!(
+            inline_if.contains("Panel :: __mires_dom_supported ()"),
+            "{inline_if}"
+        );
+        assert!(inline_if.contains("dom_if_new"), "{inline_if}");
+        assert!(inline_if.contains("dom_if_branch"), "{inline_if}");
+        assert!(inline_if.contains("dom_if_state"), "{inline_if}");
+        assert!(inline_if.contains("dom_if_set"), "{inline_if}");
+        assert!(inline_if.contains("dom_if_clear"), "{inline_if}");
+        assert!(inline_if.contains("dom_if_unmount"), "{inline_if}");
+        assert!(
+            inline_if.contains("Panel :: __mires_dom_mount"),
+            "{inline_if}"
+        );
+        assert!(
+            inline_if.contains("Panel :: __mires_dom_patch"),
+            "{inline_if}"
+        );
+        assert!(
+            inline_if.contains("Panel :: __mires_dom_unmount"),
+            "{inline_if}"
+        );
+        assert!(inline_if.contains("dom_bind_row_event"), "{inline_if}");
+        assert!(inline_if.contains("dom_cleanup_list"), "{inline_if}");
+        assert!(inline_if.contains("clear_if_nonempty"), "{inline_if}");
+        assert!(inline_if.contains("- 1_i32"), "{inline_if}");
+
+        // 2. Local `let detail = if is_open { rsx! { <Panel ... /> } } else { rsx! { <p>...</p> } };`
+        //    alongside a `state.with(...)` keyed list (`ConditionalBranch` pattern).
+        let local_if = expand_ok(
+            "export",
+            r#"pub fn ConditionalBranch() -> Element {
+                let (items, _set_items) = use_state(|| Vec::<Item>::new());
+                let (selected, set_selected) = use_state(|| 0_u32);
+                let (open, set_open) = use_state(|| false);
+                let current = selected.get();
+                let is_open = open.get();
+                let rows: Vec<Element> = items.with(|list| {
+                    list.iter()
+                        .map(|item| rsx! { <Row key={item.id} id={item.id} selected={item.id == current} /> })
+                        .collect()
+                });
+                let detail = if is_open {
+                    rsx! { <Panel name="details" value={current} /> }
+                } else {
+                    rsx! { <p data-m="panel">"collapsed"</p> }
+                };
+                rsx! {
+                    <section>
+                        <button on_click={move |_| set_selected.update(|s| s + 1)}>"select"</button>
+                        <button on_click={move |_| set_open.update(|v| !*v)}>"toggle"</button>
+                        {detail}
+                        <table><tbody>{rows}</tbody></table>
+                    </section>
+                }
+            }"#,
+        );
+        assert!(
+            local_if.contains("Panel :: __mires_dom_supported ()"),
+            "{local_if}"
+        );
+        assert!(
+            local_if.contains("Row :: __mires_dom_supported ()"),
+            "{local_if}"
+        );
+        assert!(local_if.contains("dom_if_new"), "{local_if}");
+        assert!(local_if.contains("dom_if_set"), "{local_if}");
+        assert!(local_if.contains("dom_if_clear"), "{local_if}");
+        assert!(local_if.contains("dom_if_unmount"), "{local_if}");
+        assert!(local_if.contains("items . with (| list |"), "{local_if}");
+        assert!(
+            local_if.contains("__mires_dom_island_ConditionalBranch"),
+            "{local_if}"
         );
     }
 }

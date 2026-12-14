@@ -503,7 +503,8 @@ fn try_transform_imperative_push_pair(
 }
 
 /// Transforms a single non-list `let` statement for Direct-DOM patch bodies onto `cache_ident`,
-/// preserving full derived-local memoization, `Callback::new` caching, and `state.with` field deps.
+/// preserving full derived-local memoization, in-place `Callback::new` updates, and `state.with`
+/// field deps.
 pub(crate) fn transform_dom_local_stmt(
     local: Local,
     rest_stmts: &[Stmt],
@@ -512,24 +513,55 @@ pub(crate) fn transform_dom_local_stmt(
     cache_ident: &Ident,
 ) -> Local {
     let mut mode = KeyedMode::MemoSlot;
-    transform_local_stmt(local, rest_stmts, env, alloc, cache_ident, &mut mode)
+    transform_local_stmt_inner(local, rest_stmts, env, alloc, cache_ident, &mut mode, true)
 }
 
 fn transform_local_stmt(
-    mut local: Local,
+    local: Local,
     rest_stmts: &[Stmt],
     env: &mut BindingEnv,
     alloc: &mut SlotAlloc,
     cache_ident: &Ident,
     keyed_mode: &mut KeyedMode<'_>,
 ) -> Local {
+    transform_local_stmt_inner(
+        local,
+        rest_stmts,
+        env,
+        alloc,
+        cache_ident,
+        keyed_mode,
+        false,
+    )
+}
+
+fn transform_local_stmt_inner(
+    mut local: Local,
+    rest_stmts: &[Stmt],
+    env: &mut BindingEnv,
+    alloc: &mut SlotAlloc,
+    cache_ident: &Ident,
+    keyed_mode: &mut KeyedMode<'_>,
+    use_event_callback: bool,
+) -> Local {
     let Some(init) = local.init.as_ref() else {
         register_pat_as_unknown(&local.pat, env);
         return local;
     };
 
-    // 1. Hook binding: NEVER memoize.
+    // 1. Hook binding: NEVER memoize, but hoist capture-free `use_state(|| init)` initializers
+    //    into a module-cached `StateInitThunk` so VDOM re-renders allocate zero JS closures.
     if expr_has_hook(&init.expr) {
+        if !use_event_callback {
+            let known = env.known_locals();
+            if let Some(hoisted) = try_hoist_use_state_thunk(&init.expr, &known) {
+                register_hook_local(&local.pat, &init.expr, env);
+                if let Some(init_mut) = local.init.as_mut() {
+                    *init_mut.expr = hoisted;
+                }
+                return local;
+            }
+        }
         register_hook_local(&local.pat, &init.expr, env);
         return local;
     }
@@ -557,16 +589,15 @@ fn transform_local_stmt(
         return local;
     }
 
-    // 4. `Callback::new(closure)`: cache BOTH 0-dep (sentinel) and 1+-dep reactive callbacks via
-    //    `MemoCache::eval_callback`.
+    // 4. `Callback::new(closure)`: cache BOTH 0-dep (sentinel) and 1+-dep reactive callbacks.
     if let Some(wrapped_cb) = try_memoize_callback_local(
-        &local.pat,
-        &init.expr,
+        &local,
         &pat_idents,
         &raw_places,
         env,
         alloc,
         cache_ident,
+        use_event_callback,
     ) {
         if let Some(init_mut) = local.init.as_mut() {
             *init_mut.expr = wrapped_cb;
@@ -734,6 +765,58 @@ fn transform_local_stmt(
     local
 }
 
+fn is_mires_use_state_path(path: &syn::Path) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    match segs.as_slice() {
+        [a] => a == "use_state",
+        [a, b] => a == "mires_react" && b == "use_state",
+        [a, b, c] => a == "mires_react" && (b == "hooks" || b == "prelude") && c == "use_state",
+        _ => false,
+    }
+}
+
+fn try_hoist_use_state_thunk(expr: &Expr, known: &BTreeSet<String>) -> Option<Expr> {
+    let Expr::Call(ec) = unwrap_expr(expr) else {
+        return None;
+    };
+    if ec.args.len() != 1 || !ec.attrs.is_empty() {
+        return None;
+    }
+    let Expr::Path(ep) = unwrap_expr(&ec.func) else {
+        return None;
+    };
+    if ep.qself.is_some() || !is_mires_use_state_path(&ep.path) {
+        return None;
+    }
+    let turbofish = match &ep.path.segments.last()?.arguments {
+        syn::PathArguments::None => quote! {},
+        syn::PathArguments::AngleBracketed(ab) => quote! { #ab },
+        syn::PathArguments::Parenthesized(_) => return None,
+    };
+    let Expr::Closure(cl) = unwrap_expr(&ec.args[0]) else {
+        return None;
+    };
+    if !cl.inputs.is_empty()
+        || cl.asyncness.is_some()
+        || cl.constness.is_some()
+        || cl.lifetimes.is_some()
+        || !cl.attrs.is_empty()
+        || expr_has_hook(&cl.body)
+        || expr_has_early_return(&cl.body)
+        || !collect_free_places_expr(&cl.body, known).is_empty()
+    {
+        return None;
+    }
+    syn::parse2::<Expr>(quote! {
+        ::mires_react::__private::use_state_with_thunk #turbofish (
+            ::mires_react::__private::mires::js_once(|| {
+                ::mires_react::__private::make_state_init_thunk(#cl)
+            })
+        )
+    })
+    .ok()
+}
+
 /// Memoizes `state.with(|b| body)` inside the closure keyed on fine-grained field projections
 /// (`b.field1`, `b.field2`, ...) + outer deps when `b` is never used whole.
 fn try_memoize_state_with_fields(
@@ -864,15 +947,31 @@ fn try_memoize_state_with_fields(
     Some((wrapped, out_slot.0))
 }
 
-fn try_memoize_callback_local(
+fn callback_arg_has_known_param_types(
+    cb_arg: &Expr,
+    cb_type_arg: Option<&Type>,
     pat: &Pat,
-    init_expr: &Expr,
+) -> bool {
+    if cb_type_arg.is_some() || extract_pat_type(pat).is_some() {
+        return true;
+    }
+    match unwrap_expr(cb_arg) {
+        Expr::Closure(cl) => cl.inputs.iter().all(|p| matches!(p, Pat::Type(_))),
+        _ => true,
+    }
+}
+
+fn try_memoize_callback_local(
+    local: &Local,
     pat_idents: &[(Ident, bool)],
     raw_places: &[DepPlace],
     env: &mut BindingEnv,
     alloc: &mut SlotAlloc,
     cache_ident: &Ident,
+    use_event_callback: bool,
 ) -> Option<Expr> {
+    let pat = &local.pat;
+    let init_expr = local.init.as_ref()?.expr.as_ref();
     if !is_callback_new_call(init_expr)
         || pat_idents.len() != 1
         || expr_is_impure(init_expr, env, true)
@@ -942,20 +1041,33 @@ fn try_memoize_callback_local(
     let check_stmts = &bundle.check_stmts;
     let dirty_exprs = &bundle.dirty_exprs;
     let store_stmts = &bundle.store_stmts;
-    let wrapped = syn::parse2::<Expr>(quote! {{
-        #(#check_stmts)*
-        let __mires_dirty = #(#dirty_exprs)||*;
-        let __mires_slot = #slot_tok;
-        if __mires_dirty {
-            #(#store_stmts)*
-            let __mires_cb = ::mires_react::__private::Callback::new(#cb_arg);
-            #cache_ident.set_callback(__mires_slot, &__mires_cb);
-            __mires_cb
+    let wrapped =
+        if use_event_callback && callback_arg_has_known_param_types(cb_arg, cb_type_arg, pat) {
+            syn::parse2::<Expr>(quote! {{
+                #(#check_stmts)*
+                let __mires_dirty = #(#dirty_exprs)||*;
+                if __mires_dirty {
+                    #(#store_stmts)*
+                }
+                #cache_ident.eval_event_callback(#slot_tok, __mires_dirty, || #cb_arg)
+            }})
+            .ok()?
         } else {
-            #cache_ident.get_callback(__mires_slot)
-        }
-    }})
-    .ok()?;
+            syn::parse2::<Expr>(quote! {{
+                #(#check_stmts)*
+                let __mires_dirty = #(#dirty_exprs)||*;
+                let __mires_slot = #slot_tok;
+                if __mires_dirty {
+                    #(#store_stmts)*
+                    let __mires_cb = ::mires_react::__private::Callback::new(#cb_arg);
+                    #cache_ident.set_callback(__mires_slot, &__mires_cb);
+                    __mires_cb
+                } else {
+                    #cache_ident.get_callback(__mires_slot)
+                }
+            }})
+            .ok()?
+        };
     register_derived_local(
         pat,
         init_expr,

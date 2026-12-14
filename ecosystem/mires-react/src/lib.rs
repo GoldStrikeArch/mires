@@ -780,9 +780,27 @@ mod tests {
 
         assert!(export_decode_probe::<Vec<i32>>().is_cached());
         assert!(!export_decode_probe::<NonCloneStruct>().is_cached());
-        assert!(extern_prop_probe(42_i32).is_direct_prop());
-        assert!(extern_prop_probe(String::from("hi")).is_direct_prop());
-        assert!(!extern_prop_probe(CustomStruct { _id: 1 }).is_direct_prop());
+        let direct_str = String::from("hi");
+        let fallback_custom = CustomStruct { _id: 1 };
+        assert!(extern_prop_probe(&42_i32).is_direct_prop());
+        assert!(extern_prop_probe(&direct_str).is_direct_prop());
+        assert!(!extern_prop_probe(&fallback_custom).is_direct_prop());
+        assert_eq!(
+            size_of::<crate::__private::ExternPropProbe<CustomStruct>>(),
+            0
+        );
+
+        let (thunk_num, thunk_setter) =
+            crate::__private::use_state_with_thunk(mires::js_once(|| {
+                crate::__private::make_state_init_thunk(|| 0)
+            }));
+        thunk_setter.set(7_u32);
+        assert_eq!(thunk_num.get(), 0_u32);
+
+        let (thunk_non_clone, _) = crate::__private::use_state_with_thunk(mires::js_once(|| {
+            crate::__private::make_state_init_thunk(|| NonCloneStruct { _id: 11 })
+        }));
+        assert_eq!(thunk_non_clone.with(|v| v._id), 11);
 
         fn check_new_probe_helpers(key: JsValue, dirty: bool) {
             let cache = MemoCache::new(8);
@@ -808,7 +826,10 @@ mod tests {
                 ValueSlot::new(4),
                 key,
             );
-            let _ = extern_prop_probe(42_i32).into_extern_prop();
+            let v = 42_i32;
+            let _ = extern_prop_probe(&v).into_extern_prop(v);
+            let cv = CustomStruct { _id: 1 };
+            let _ = extern_prop_probe(&cv).into_extern_prop(cv);
         }
         let _keep: fn(JsValue, bool) = check_new_probe_helpers;
     }

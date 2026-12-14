@@ -17,6 +17,7 @@ pub use crate::events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoOptionalCallback, KeyboardEvent, MouseEvent,
     SyntheticEvent,
 };
+pub use crate::hooks::{make_state_init_thunk, use_state_with_thunk, StateInitThunk};
 pub use crate::memo_cache::{
     memo_eq_probe, memo_eval_probe, memo_eval_probe_for, memo_sentinel, ActiveKeyedList,
     ByValueCheck, DepSlot, DirectCheck, KeyedCache, KeyedSlot, MemoCache, MemoDep, MemoDepFallback,
@@ -369,7 +370,7 @@ impl<T> ExportDecodeFallback<T> {
 
 #[doc(hidden)]
 #[repr(transparent)]
-pub struct ExternPropFallback<T>(core::cell::Cell<Option<T>>);
+pub struct ExternPropFallback<T>(core::marker::PhantomData<fn() -> T>);
 
 /// 2-tier Deref-chain probe for `extern_components!` prop lowering: uses direct zero-copy
 /// `IntoPropValue` when available, falling back to `mires::marshal_to_js` for arbitrary Rust
@@ -388,19 +389,14 @@ impl<T> core::ops::Deref for ExternPropProbe<T> {
 
 #[inline(always)]
 #[must_use]
-pub fn extern_prop_probe<T>(val: T) -> ExternPropProbe<T> {
-    ExternPropProbe(ExternPropFallback(core::cell::Cell::new(Some(val))))
+pub fn extern_prop_probe<T>(_: &T) -> ExternPropProbe<T> {
+    ExternPropProbe(ExternPropFallback(core::marker::PhantomData))
 }
 
 impl<T: IntoPropValue> ExternPropProbe<T> {
     #[inline(always)]
     #[must_use]
-    pub fn into_extern_prop(&self) -> mires::JsValue {
-        let val = self
-            .0
-             .0
-            .take()
-            .expect("invariant: ExternPropProbe consumed more than once");
+    pub fn into_extern_prop(&self, val: T) -> mires::JsValue {
         val.into_prop_value()
     }
 
@@ -414,11 +410,7 @@ impl<T: IntoPropValue> ExternPropProbe<T> {
 impl<T> ExternPropFallback<T> {
     #[inline(always)]
     #[must_use]
-    pub fn into_extern_prop(&self) -> mires::JsValue {
-        let val = self
-            .0
-            .take()
-            .expect("invariant: ExternPropProbe consumed more than once");
+    pub fn into_extern_prop(&self, val: T) -> mires::JsValue {
         mires::marshal_to_js(&val)
     }
 
