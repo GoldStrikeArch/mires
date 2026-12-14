@@ -2923,6 +2923,462 @@ fn optimize_js_once_cells(
     touched
 }
 
+// -------------------------------------------------------------------------------------------------
+// Part 3: Pure `Symbol.for("<literal>")` `js_once -> js_init` eager hoisting promotion
+// -------------------------------------------------------------------------------------------------
+
+enum SymbolOnceSite {
+    PlainOp { block: RBlockId, op_idx: usize },
+    InvokeTerm { block: RBlockId },
+}
+
+fn is_pure_symbol_init_const(tree: &ConstTree) -> bool {
+    match tree {
+        ConstTree::Unit | ConstTree::Scalar { .. } | ConstTree::Str(_) => true,
+        ConstTree::Reference(inner) => is_pure_symbol_init_const(inner),
+        ConstTree::Aggregate(fields) | ConstTree::Variant { fields, .. } => {
+            fields.iter().all(is_pure_symbol_init_const)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_symbol_init_helper_op(op: &Op, interns: &Interns) -> bool {
+    match &op.kind {
+        OpKind::Const(tree) => is_pure_symbol_init_const(tree),
+        OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Field { .. }
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => true,
+        OpKind::Call { semantic, .. } => {
+            matches!(
+                call_host_intrinsic(op, interns),
+                Some(HostIntrinsic::Undefined | HostIntrinsic::Null | HostIntrinsic::Erase)
+            ) && !matches!(
+                semantic.host_payload(),
+                Some(HostPayload::Marker { helpers, .. }) if !helpers.is_empty()
+            )
+        }
+        _ => false,
+    }
+}
+
+fn static_str_on_path<'a>(
+    interns: &'a Interns,
+    path_ops: &[&Op],
+    path_defs: &IndexVec<ValueId, Option<usize>>,
+    param_alias: &BTreeMap<ValueId, ValueId>,
+    mut v: ValueId,
+) -> Option<&'a str> {
+    for _ in 0..12 {
+        if let Some(&arg) = param_alias.get(&v) {
+            v = arg;
+            continue;
+        }
+        let idx = path_defs[v]?;
+        match &path_ops[idx].kind {
+            OpKind::Const(ConstTree::Str(id)) => return interns.str(*id),
+            OpKind::Const(ConstTree::Reference(inner)) => {
+                if let ConstTree::Str(id) = inner.as_ref() {
+                    return interns.str(*id);
+                }
+                return None;
+            }
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_symbol_safe_return_ty(types: &TypeTable, ty: TypeId) -> bool {
+    !crate::lower::bstr::reaches_str(types, ty)
+        && !matches!(
+            types.get(types.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Float(_))
+        )
+}
+
+fn is_pure_symbol_for_call(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    path_ops: &[&Op],
+    path_defs: &IndexVec<ValueId, Option<usize>>,
+    param_alias: &BTreeMap<ValueId, ValueId>,
+) -> bool {
+    let OpKind::Call { args, semantic, .. } = &op.kind else {
+        return false;
+    };
+    let &[key_arg] = args.as_slice() else {
+        return false;
+    };
+    let Some(res) = op.result else {
+        return false;
+    };
+    let Some(HostPayload::Extern(bytes_id)) = semantic.host_payload() else {
+        return false;
+    };
+    let Some(text) = interns
+        .bytes(*bytes_id)
+        .and_then(|b| std::str::from_utf8(b).ok())
+    else {
+        return false;
+    };
+    let Ok(desc) = Descriptor::decode(text) else {
+        return false;
+    };
+    let is_global_symbol_for = desc.name == "Symbol.for"
+        && matches!(
+            desc.op,
+            JsOp::Call {
+                root: BindingRoot::Global | BindingRoot::ExplicitGlobal,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            } | JsOp::Method {
+                root: MemberRoot::Global,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            }
+        );
+    if !is_global_symbol_for {
+        return false;
+    }
+    static_str_on_path(interns, path_ops, path_defs, param_alias, key_arg).is_some()
+        && is_symbol_safe_return_ty(&interns.types, func.values[res].ty)
+        && is_symbol_safe_return_ty(&interns.types, func.sig.result)
+}
+
+fn is_pure_symbol_for_initializer(func: &Func, interns: &Interns) -> bool {
+    if !func
+        .params()
+        .iter()
+        .all(|&p| interns.types.is_zst(func.values[p].ty))
+    {
+        return false;
+    }
+
+    let mut path_ops: Vec<&Op> = Vec::new();
+    let mut param_alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut cur_bb = RBlockId(0);
+    let ret_val = loop {
+        if !visited.insert(cur_bb) || visited.len() > 8 {
+            return false;
+        }
+        let blk = &func.blocks[cur_bb];
+        for op in &blk.plain_ops {
+            path_ops.push(op);
+        }
+        match &blk.term {
+            RTerm::Return(Some(rv)) => break *rv,
+            RTerm::Goto(target) => {
+                let next_params = &func.blocks[target.block].params;
+                if target.args.len() != next_params.len() {
+                    return false;
+                }
+                for (&p, &a) in next_params.iter().zip(target.args.iter()) {
+                    param_alias.insert(p, a);
+                }
+                cur_bb = target.block;
+            }
+            RTerm::Invoke { op, normal, .. } => {
+                path_ops.push(op);
+                let next_params = &func.blocks[normal.block].params;
+                if normal.args.len() != next_params.len() {
+                    return false;
+                }
+                for (&p, &a) in next_params.iter().zip(normal.args.iter()) {
+                    param_alias.insert(p, a);
+                }
+                cur_bb = normal.block;
+            }
+            _ => return false,
+        }
+    };
+
+    let mut path_defs: IndexVec<ValueId, Option<usize>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (idx, op) in path_ops.iter().enumerate() {
+        if let Some(res) = op.result {
+            path_defs[res] = Some(idx);
+        }
+    }
+
+    let mut root = ret_val;
+    for _ in 0..12 {
+        if let Some(&arg) = param_alias.get(&root) {
+            root = arg;
+            continue;
+        }
+        let Some(idx) = path_defs[root] else { break };
+        let op = path_ops[idx];
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => root = *src,
+            OpKind::Aggregate { fields, .. } => {
+                let Some(tf) = interns.types.transparent_field(func.values[root].ty) else {
+                    break;
+                };
+                let Some(&inner) = fields.get(tf.field as usize) else {
+                    break;
+                };
+                root = inner;
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                let Some(tf) = interns.types.transparent_field(func.values[*base].ty) else {
+                    break;
+                };
+                if tf.field != *field {
+                    break;
+                }
+                root = *base;
+            }
+            OpKind::Call { args, semantic, .. }
+                if call_host_intrinsic(op, interns) == Some(HostIntrinsic::Erase)
+                    && args.len() == 1
+                    && !matches!(
+                        semantic.host_payload(),
+                        Some(HostPayload::Marker { helpers, .. }) if !helpers.is_empty()
+                    ) =>
+            {
+                root = args[0];
+            }
+            _ => break,
+        }
+    }
+
+    let Some(root_idx) = path_defs[root] else {
+        return false;
+    };
+    let root_op = path_ops[root_idx];
+    if !is_pure_symbol_for_call(root_op, func, interns, &path_ops, &path_defs, &param_alias) {
+        return false;
+    }
+
+    for (idx, op) in path_ops.iter().enumerate() {
+        if idx != root_idx && !is_pure_symbol_init_helper_op(op, interns) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_rewritable_once_call(op: &Op, interns: &Interns) -> bool {
+    if call_host_intrinsic(op, interns) != Some(HostIntrinsic::Once) {
+        return false;
+    }
+    let OpKind::Call {
+        callee, semantic, ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    match semantic.host_payload() {
+        Some(HostPayload::Marker { helpers, .. }) => helpers.is_empty(),
+        None => matches!(callee, RCallee::Direct { .. }),
+        _ => false,
+    }
+}
+
+fn rewrite_once_op_to_init(op: &mut Op, init_sec_id: mires_object::jir::StrId) -> bool {
+    let OpKind::Call {
+        callee, semantic, ..
+    } = &mut op.kind
+    else {
+        return false;
+    };
+    match semantic {
+        CallSemantic::Host(HostPayload::Marker {
+            section, helpers, ..
+        }) if helpers.is_empty() => {
+            *section = init_sec_id;
+            true
+        }
+        other if other.host_payload().is_none() => {
+            let RCallee::Direct { item, .. } = callee else {
+                return false;
+            };
+            *other = CallSemantic::Host(HostPayload::Marker {
+                section: init_sec_id,
+                def: item.definition,
+                helpers: Vec::new(),
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_symbol_once_promotion(
+    func: &mut VerifiedFunc<PreAbi>,
+    sites: &[SymbolOnceSite],
+    interns: &Interns,
+    init_sec_id: mires_object::jir::StrId,
+) -> bool {
+    let outcome = try_rewrite_func(
+        func,
+        &interns.types,
+        |candidate| {
+            let mut elided_invoke = false;
+            for site in sites {
+                match *site {
+                    SymbolOnceSite::PlainOp { block, op_idx } => {
+                        let op = candidate.blocks[block].plain_ops.get_mut(op_idx)?;
+                        if !rewrite_once_op_to_init(op, init_sec_id) {
+                            return None;
+                        }
+                    }
+                    SymbolOnceSite::InvokeTerm { block } => {
+                        let blk = &mut candidate.blocks[block];
+                        let old_term = std::mem::replace(&mut blk.term, RTerm::Unreachable);
+                        let RTerm::Invoke { op, normal, .. } = old_term else {
+                            return None;
+                        };
+                        let mut plain_op = op.into_op();
+                        if !rewrite_once_op_to_init(&mut plain_op, init_sec_id) {
+                            return None;
+                        }
+                        blk.plain_ops.push(plain_op);
+                        blk.term = RTerm::Goto(normal);
+                        elided_invoke = true;
+                    }
+                }
+            }
+            let mut witnesses = Vec::new();
+            if elided_invoke {
+                let _ = dce::run_with_interns(
+                    candidate,
+                    &interns.types,
+                    interns,
+                    &dce::Options::default(),
+                    &mut witnesses,
+                );
+            }
+            Some(witnesses)
+        },
+        |verified, witnesses| witness::check_all(witnesses, verified, &interns.types).is_ok(),
+    );
+    if let TxOutcome::Committed { func: updated, .. } = outcome {
+        *func = updated;
+        true
+    } else {
+        false
+    }
+}
+
+/// Promotes live `mires.host.once(init)` calls whose zero-capture initializer is provably a pure
+/// `Symbol.for("<static string literal>")` into eager module-level `mires.host.init(init)` cells.
+/// Returns the set of modified function names.
+pub(crate) fn promote_pure_symbol_once(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+    items: &ItemIndex,
+) -> BTreeSet<JsName> {
+    let empty_bodies = BTreeMap::new();
+    let effective_live = compute_post_o_ir_live_set(table, funcs, &empty_bodies, live, opts);
+
+    let mut pure_symbol_inits: BTreeMap<JsName, bool> = BTreeMap::new();
+    let mut planned: BTreeMap<JsName, Vec<SymbolOnceSite>> = BTreeMap::new();
+
+    for name in &effective_live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn {
+            continue;
+        }
+        let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) else {
+            continue;
+        };
+        let mut sites = Vec::new();
+        let mut check_site = |op: &Op, site: SymbolOnceSite| {
+            if !is_rewritable_once_call(op, interns) {
+                return;
+            }
+            let Some(init_name) = resolve_once_init_fn_name(op, func, interns, items) else {
+                return;
+            };
+            let is_pure = *pure_symbol_inits
+                .entry(init_name.clone())
+                .or_insert_with(|| {
+                    let (Some(Ok(init_func)), Some(init_interns)) = (
+                        funcs.get(&init_name),
+                        table.get(&init_name).and_then(|it| it.jir.interns()),
+                    ) else {
+                        return false;
+                    };
+                    is_pure_symbol_for_initializer(init_func, init_interns)
+                });
+            if is_pure {
+                sites.push(site);
+            }
+        };
+        for (bi, block) in func.blocks.iter_enumerated() {
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                check_site(
+                    op,
+                    SymbolOnceSite::PlainOp {
+                        block: bi,
+                        op_idx: oi,
+                    },
+                );
+            }
+            if let Some(inv) = block.invoke_op() {
+                check_site(inv, SymbolOnceSite::InvokeTerm { block: bi });
+            }
+        }
+        if !sites.is_empty() {
+            planned.insert(name.clone(), sites);
+        }
+    }
+
+    let mut touched = BTreeSet::new();
+    let init_section = HostIntrinsic::Init.section_name();
+    for (fname, sites) in planned {
+        let existing_sec = table
+            .get(&fname)
+            .and_then(|it| it.jir.interns())
+            .and_then(|interns| interns.str_id(init_section));
+        if let Some(init_sec_id) = existing_sec {
+            let Some(interns) = table.get(&fname).and_then(|it| it.jir.interns()) else {
+                continue;
+            };
+            let Some(Ok(func)) = funcs.get_mut(&fname) else {
+                continue;
+            };
+            if apply_symbol_once_promotion(func, &sites, interns, init_sec_id) {
+                touched.insert(fname);
+            }
+        } else {
+            let Some(mut next_interns) = table.get(&fname).and_then(|it| it.jir.interns()).cloned()
+            else {
+                continue;
+            };
+            let init_sec_id = next_interns.intern_str(init_section);
+            let Some(Ok(func)) = funcs.get_mut(&fname) else {
+                continue;
+            };
+            if apply_symbol_once_promotion(func, &sites, &next_interns, init_sec_id) {
+                if let Some(item) = table.get_mut(&fname) {
+                    item.jir.use_interns(next_interns);
+                }
+                touched.insert(fname);
+            }
+        }
+    }
+    touched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4627,5 +5083,549 @@ mod tests {
             touched_w.is_empty(),
             "reachable writer must prevent scalar-reader static folding"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end positive and negative pure Symbol.for js_once promotion fixtures"
+    )]
+    fn promotes_pure_symbol_for_js_once_to_js_init_and_fails_closed_on_impure_cases() {
+        let mut interns = base_interns();
+        let s_once = interns.intern_str("mires.host.once");
+        let s_dummy = interns.intern_str("dummy");
+        let s_sentinel = interns.intern_str("react.memo_cache_sentinel");
+        let s_other_key = interns.intern_str("custom.symbol.key");
+        let encode_extern = |desc: Descriptor| -> Vec<u8> {
+            desc.encode()
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .expect("descriptor starts with prefix")
+                .as_bytes()
+                .to_vec()
+        };
+        let sym_for_call = interns.intern_bytes(&encode_extern(Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::ExplicitGlobal,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "Symbol.for".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+        let sym_for_method = interns.intern_bytes(&encode_extern(Descriptor {
+            op: JsOp::Method {
+                root: MemberRoot::Global,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "Symbol.for".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+        let sym_for_fallible = interns.intern_bytes(&encode_extern(Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::Global,
+                return_kind: ReturnKind::Fallible,
+                variadic: false,
+            },
+            name: "Symbol.for".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+        let date_now = interns.intern_bytes(&encode_extern(Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::ExplicitGlobal,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "Date.now".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+        let dynamic_str_fn = interns.intern_bytes(&encode_extern(Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::Global,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "getDynamicKey".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+
+        let mk_closure_ty = |interns: &mut Interns, id: u128, hash: u64| {
+            let tid = TypeId(id);
+            interns.intern_type(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: hash,
+                    },
+                    upvars: Vec::new(),
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::zst(),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: tid,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            (
+                tid,
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: hash,
+                    },
+                    instantiation: id,
+                },
+            )
+        };
+
+        let (c_pure_call, id_pure_call) = mk_closure_ty(&mut interns, 301, 301);
+        let (c_pure_method, id_pure_method) = mk_closure_ty(&mut interns, 302, 302);
+        let (c_dyn_key, id_dyn_key) = mk_closure_ty(&mut interns, 303, 303);
+        let (c_side_effect, id_side_effect) = mk_closure_ty(&mut interns, 304, 304);
+        let (c_date_now, id_date_now) = mk_closure_ty(&mut interns, 305, 305);
+        let (c_fallible, id_fallible) = mk_closure_ty(&mut interns, 306, 306);
+
+        let extern_call_op = |bytes_id, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 399,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_dummy,
+            },
+            args,
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(bytes_id)),
+        };
+
+        // 1. Positive init (Invoke path): `|| Symbol.for("react.memo_cache_sentinel")`
+        let init_pure_call = {
+            let mut b = FuncBuilder::new(
+                id_pure_call,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![c_pure_call],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let normal = b.block();
+            let unwind = b.block();
+            let _env = b.param(c_pure_call, O);
+            let key = b.op(
+                e,
+                OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Str(s_sentinel)))),
+                REF_STR,
+                O,
+            );
+            let sym = b.value(JS_VAL, O);
+            let inv = crate::jir::repr::InvokeOp::try_from_op(Op {
+                result: Some(sym),
+                origin: O,
+                kind: extern_call_op(sym_for_call, vec![key]),
+            })
+            .expect("call is invokable");
+            b.terminate(
+                e,
+                RTerm::Invoke {
+                    op: Box::new(inv),
+                    normal: crate::jir::repr::BlockTarget::bare(normal),
+                    unwind: crate::jir::repr::BlockTarget::bare(unwind),
+                },
+            );
+            b.terminate(normal, RTerm::Return(Some(sym)));
+            b.terminate(unwind, RTerm::Throw(None));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("pure Symbol.for init verifies")
+        };
+
+        // 2. Positive init (MemberRoot::Global Method): `|| Symbol.for("custom.symbol.key")`
+        let init_pure_method = {
+            let mut b = FuncBuilder::new(
+                id_pure_method,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![c_pure_method],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(c_pure_method, O);
+            let key = b.op(e, OpKind::Const(ConstTree::Str(s_other_key)), REF_STR, O);
+            let sym = b.op(e, extern_call_op(sym_for_method, vec![key]), JS_VAL, O);
+            b.terminate(e, RTerm::Return(Some(sym)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("method Symbol.for init verifies")
+        };
+
+        // 3. Negative init: dynamic non-literal key to `Symbol.for(getDynamicKey())`
+        let init_dyn_key = {
+            let mut b = FuncBuilder::new(
+                id_dyn_key,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![c_dyn_key],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(c_dyn_key, O);
+            let key = b.op(e, extern_call_op(dynamic_str_fn, Vec::new()), REF_STR, O);
+            let sym = b.op(e, extern_call_op(sym_for_call, vec![key]), JS_VAL, O);
+            b.terminate(e, RTerm::Return(Some(sym)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("dyn key init verifies")
+        };
+
+        // 4. Negative init: side-effecting `Date.now()` alongside `Symbol.for("react.memo_cache_sentinel")`
+        let init_side_effect = {
+            let mut b = FuncBuilder::new(
+                id_side_effect,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![c_side_effect],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(c_side_effect, O);
+            let _ts = b.op(e, extern_call_op(date_now, Vec::new()), JS_VAL, O);
+            let key = b.op(e, OpKind::Const(ConstTree::Str(s_sentinel)), REF_STR, O);
+            let sym = b.op(e, extern_call_op(sym_for_call, vec![key]), JS_VAL, O);
+            b.terminate(e, RTerm::Return(Some(sym)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("side-effect init verifies")
+        };
+
+        // 5. Negative init: non-`Symbol.for` global call `Date.now()`
+        let init_date_now = {
+            let mut b = FuncBuilder::new(
+                id_date_now,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![c_date_now],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(c_date_now, O);
+            let ts = b.op(e, extern_call_op(date_now, Vec::new()), JS_VAL, O);
+            b.terminate(e, RTerm::Return(Some(ts)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("date_now init verifies")
+        };
+
+        // 6. Negative init: fallible `Symbol.for` descriptor
+        let init_fallible = {
+            let mut b = FuncBuilder::new(
+                id_fallible,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![c_fallible],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(c_fallible, O);
+            let key = b.op(e, OpKind::Const(ConstTree::Str(s_sentinel)), REF_STR, O);
+            let sym = b.op(e, extern_call_op(sym_for_fallible, vec![key]), JS_VAL, O);
+            b.terminate(e, RTerm::Return(Some(sym)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("fallible init verifies")
+        };
+
+        let mk_caller = |hash: u64, clos_ty: TypeId, use_invoke: bool, direct_link_marker: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let clos = b.op(e, OpKind::Const(ConstTree::Unit), clos_ty, O);
+            let call_kind = OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 390,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: if direct_link_marker { s_once } else { s_dummy },
+                },
+                args: vec![clos],
+                track_caller: CallerLocation::None,
+                semantic: if direct_link_marker {
+                    CallSemantic::Ordinary
+                } else {
+                    CallSemantic::Host(HostPayload::Marker {
+                        section: s_once,
+                        def: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 390,
+                        },
+                        helpers: Vec::new(),
+                    })
+                },
+            };
+            if use_invoke {
+                let normal = b.block();
+                let unwind = b.block();
+                let v = b.value(JS_VAL, O);
+                let inv = crate::jir::repr::InvokeOp::try_from_op(Op {
+                    result: Some(v),
+                    origin: O,
+                    kind: call_kind,
+                })
+                .expect("call is invokable");
+                b.terminate(
+                    e,
+                    RTerm::Invoke {
+                        op: Box::new(inv),
+                        normal: crate::jir::repr::BlockTarget::bare(normal),
+                        unwind: crate::jir::repr::BlockTarget::bare(unwind),
+                    },
+                );
+                b.terminate(normal, RTerm::Return(Some(v)));
+                b.terminate(unwind, RTerm::Throw(None));
+            } else {
+                let v = b.op(e, call_kind, JS_VAL, O);
+                b.terminate(e, RTerm::Return(Some(v)));
+            }
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("caller verifies")
+        };
+
+        let mut items = ItemIndex::new();
+        for (id, clos_ty, name) in [
+            (id_pure_call, c_pure_call, "init_pure_call"),
+            (id_pure_method, c_pure_method, "init_pure_method"),
+            (id_dyn_key, c_dyn_key, "init_dyn_key"),
+            (id_side_effect, c_side_effect, "init_side_effect"),
+            (id_date_now, c_date_now, "init_date_now"),
+            (id_fallible, c_fallible, "init_fallible"),
+        ] {
+            items.insert(
+                id,
+                ItemEntry {
+                    name: name.to_owned(),
+                    params: Some(1),
+                    result: Some(JS_VAL),
+                    arguments: vec![clos_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: true,
+                    standard: None,
+                },
+            );
+        }
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        for (name, func) in [
+            ("init_pure_call", init_pure_call),
+            ("init_pure_method", init_pure_method),
+            ("init_dyn_key", init_dyn_key),
+            ("init_side_effect", init_side_effect),
+            ("init_date_now", init_date_now),
+            ("init_fallible", init_fallible),
+        ] {
+            table.insert(
+                JsName::new(name.to_owned()),
+                mk_link_item(
+                    name,
+                    ItemKind::Fn,
+                    Linkage::Internal,
+                    interns.clone(),
+                    None,
+                    Vec::new(),
+                ),
+            );
+            funcs.insert(JsName::new(name.to_owned()), Ok(func));
+        }
+
+        let caller_specs = [
+            (
+                "caller_plain_pure",
+                401,
+                c_pure_call,
+                false,
+                false,
+                "init_pure_call",
+            ),
+            (
+                "caller_invoke_pure",
+                402,
+                c_pure_call,
+                true,
+                false,
+                "init_pure_call",
+            ),
+            (
+                "caller_method_direct",
+                403,
+                c_pure_method,
+                false,
+                true,
+                "init_pure_method",
+            ),
+            (
+                "caller_dyn_key",
+                404,
+                c_dyn_key,
+                false,
+                false,
+                "init_dyn_key",
+            ),
+            (
+                "caller_side_effect",
+                405,
+                c_side_effect,
+                false,
+                false,
+                "init_side_effect",
+            ),
+            (
+                "caller_date_now",
+                406,
+                c_date_now,
+                false,
+                false,
+                "init_date_now",
+            ),
+            (
+                "caller_fallible",
+                407,
+                c_fallible,
+                false,
+                false,
+                "init_fallible",
+            ),
+        ];
+        let mut opts = Opts::default();
+        for (name, hash, clos_ty, use_invoke, direct_link, init_ref) in caller_specs {
+            let f = mk_caller(hash, clos_ty, use_invoke, direct_link);
+            table.insert(
+                JsName::new(name.to_owned()),
+                mk_link_item(
+                    name,
+                    ItemKind::Fn,
+                    Linkage::exported(JsName::new(name.to_owned())),
+                    interns.clone(),
+                    None,
+                    vec![JsName::new(init_ref.to_owned())],
+                ),
+            );
+            funcs.insert(JsName::new(name.to_owned()), Ok(f));
+            opts.roots.push(name.to_owned());
+        }
+
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+        let touched = promote_pure_symbol_once(&mut table, &mut funcs, &live, &opts, &items);
+
+        let expected_promoted = [
+            "caller_plain_pure",
+            "caller_invoke_pure",
+            "caller_method_direct",
+        ];
+        let expected_kept = [
+            "caller_dyn_key",
+            "caller_side_effect",
+            "caller_date_now",
+            "caller_fallible",
+        ];
+
+        for name in expected_promoted {
+            assert!(
+                touched.contains(name),
+                "expected `{name}` to be promoted to mires.host.init"
+            );
+            let f = funcs.get(name).unwrap().as_ref().unwrap();
+            let item_interns = table.get(name).unwrap().jir.interns().unwrap();
+            assert!(
+                !f.has_invoke(),
+                "`{name}` must not retain Invoke after promotion"
+            );
+            let intrinsics: Vec<HostIntrinsic> = f
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.all_ops())
+                .filter_map(|op| call_host_intrinsic(op, item_interns))
+                .collect();
+            assert_eq!(
+                intrinsics,
+                vec![HostIntrinsic::Init],
+                "`{name}` must rewrite mires.host.once -> mires.host.init"
+            );
+        }
+
+        for name in expected_kept {
+            assert!(
+                !touched.contains(name),
+                "impure/non-literal `{name}` must NOT be promoted"
+            );
+            let f = funcs.get(name).unwrap().as_ref().unwrap();
+            let item_interns = table.get(name).unwrap().jir.interns().unwrap();
+            let intrinsics: Vec<HostIntrinsic> = f
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.all_ops())
+                .filter_map(|op| call_host_intrinsic(op, item_interns))
+                .collect();
+            assert_eq!(
+                intrinsics,
+                vec![HostIntrinsic::Once],
+                "impure/non-literal `{name}` must remain mires.host.once"
+            );
+        }
     }
 }

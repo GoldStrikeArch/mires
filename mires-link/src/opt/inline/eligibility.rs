@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
 use crate::item::JsName;
@@ -583,6 +584,53 @@ pub(super) fn callee_has_only_noop_invokes(callee: &Func) -> bool {
         })
 }
 
+/// Whether `op` is a pure, non-throwing host marker intrinsic (with empty `helpers`) that lowers
+/// inline and should not count against [`callee_invoke_safe`]'s single-call budget.
+fn is_pure_nonthrowing_host_call(op: &Op, interns: InternsView<'_>) -> bool {
+    let OpKind::Call {
+        semantic:
+            CallSemantic::Host(HostPayload::Marker {
+                section, helpers, ..
+            }),
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    if !helpers.is_empty() {
+        return false;
+    }
+    interns
+        .str(*section)
+        .and_then(HostIntrinsic::from_section)
+        .is_some_and(|intrinsic| {
+            matches!(
+                intrinsic,
+                HostIntrinsic::Undefined
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::Truthy
+                    | HostIntrinsic::StrictEq
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsBigInt
+                    | HostIntrinsic::IsString
+                    | HostIntrinsic::IsFunction
+                    | HostIntrinsic::IsObject
+                    | HostIntrinsic::IsInteger
+                    | HostIntrinsic::Erase
+                    | HostIntrinsic::ObjLit
+                    | HostIntrinsic::ArrLit
+                    | HostIntrinsic::SlotGet
+                    | HostIntrinsic::SlotSet
+                    | HostIntrinsic::RawToJs
+                    | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::Init
+            )
+        })
+}
+
 /// Whether `callee` can be safely spliced at an `RTerm::Invoke` call site: no `Assert`, `Zombie`,
 /// value-throwing `Throw(Some(_))`, or non-trivial `Drop`/`Host` outside cold diverging blocks;
 /// at most one non-cold `Call` (so splicing 1 `Invoke` yields at most 1 non-cold `Invoke`, e.g.
@@ -609,6 +657,7 @@ pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsVi
                     semantic: CallSemantic::Standard(std_op),
                     ..
                 } if is_pure_inline_lowered_std_op(*std_op) => true,
+                OpKind::Call { .. } if is_pure_nonthrowing_host_call(op, interns) => true,
                 OpKind::Call { .. } => {
                     if cold_diverging {
                         true
@@ -1849,6 +1898,7 @@ pub(super) fn independent_host<'a>(
                         | "propset"
                         | "rawtojs"
                         | "rawfromjs"
+                        | "init"
                 )
                 || (speed
                     && matches!(

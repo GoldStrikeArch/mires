@@ -580,13 +580,16 @@ mod tests {
         assert_memo_slot::<i8>();
         assert_memo_slot::<i16>();
         assert_memo_slot::<i32>();
+        assert_memo_slot::<i64>();
         assert_memo_slot::<u8>();
         assert_memo_slot::<u16>();
         assert_memo_slot::<u32>();
+        assert_memo_slot::<u64>();
         assert_memo_slot::<isize>();
         assert_memo_slot::<usize>();
         assert_memo_slot::<f32>();
         assert_memo_slot::<f64>();
+        assert_memo_slot::<char>();
         assert_memo_slot::<&'static str>();
         assert_memo_slot::<String>();
         assert_memo_slot::<Option<Element>>();

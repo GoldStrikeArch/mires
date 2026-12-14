@@ -112,7 +112,7 @@ mod jsx_impl {
 
     #[inline(always)]
     fn react_element_type() -> mires::JsValue {
-        mires::js_once(|| symbol_for("react.transitional.element"))
+        mires::js_init(|| symbol_for("react.transitional.element"))
     }
 
     #[inline(always)]

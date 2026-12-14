@@ -35,14 +35,17 @@ js_bindings! {
 
     #[js(method = "fill")]
     fn js_array_fill(arr: JsValue, val: JsValue) -> JsValue;
+
+    #[js(call = "Number.isInteger", global)]
+    fn js_is_integer(val: JsValue) -> bool;
 }
 
-/// Returns React 19's `Symbol.for("react.memo_cache_sentinel")`, cached once per module via
-/// `mires::js_once` without `Expr::Raw`.
+/// Returns React 19's `Symbol.for("react.memo_cache_sentinel")`, hoisted once at module load via
+/// `mires::js_init` without `Expr::Raw`.
 #[inline(always)]
 #[must_use]
 pub fn memo_sentinel() -> JsValue {
-    mires::js_once(|| symbol_for("react.memo_cache_sentinel"))
+    mires::js_init(|| symbol_for("react.memo_cache_sentinel"))
 }
 
 /// Zero-cost typed index identifying a dependency slot inside a [`MemoCache`].
@@ -317,17 +320,20 @@ impl MemoCache {
 const DENSE_KEY_LIMIT: u32 = 4096;
 
 #[cfg(mires)]
+const _: () = assert!(DENSE_KEY_LIMIT.is_power_of_two());
+
+#[cfg(mires)]
 #[inline(always)]
 fn dense_key_index(key: JsValue) -> Option<u32> {
     if !key.is_number() {
         return None;
     }
-    let n = key.read::<f64>();
-    if n >= 0.0 && n < (DENSE_KEY_LIMIT as f64) {
-        let idx = n as u32;
-        if (idx as f64) == n {
-            return Some(idx);
-        }
+    let n = core::mem::ManuallyDrop::into_inner(mires::raw_from_js::<f64>(key));
+    if n >= 0.0 && n < (DENSE_KEY_LIMIT as f64) && js_is_integer(key) {
+        return Some(
+            core::mem::ManuallyDrop::into_inner(mires::raw_from_js::<u32>(key))
+                & (DENSE_KEY_LIMIT - 1),
+        );
     }
     None
 }
@@ -393,9 +399,10 @@ impl KeyedCache {
     pub fn begin_list(&self) -> ActiveKeyedList<'_> {
         #[cfg(mires)]
         {
-            let mut next_g = mires::js_prop_get(self.0, "g")
-                .read::<u32>()
-                .wrapping_add(1);
+            let mut next_g = core::mem::ManuallyDrop::into_inner(mires::raw_from_js::<u32>(
+                mires::js_prop_get(self.0, "g"),
+            ))
+            .wrapping_add(1);
             if next_g == 0 {
                 next_g = 1;
                 mires::js_prop_set(self.0, "a", mires::js_arr0());
@@ -407,7 +414,9 @@ impl KeyedCache {
             let arr = mires::js_prop_get(self.0, "a");
             let ages = mires::js_prop_get(self.0, "ag");
             let map = mires::js_prop_get(self.0, "m");
-            let dc = mires::js_prop_get(self.0, "dc").read::<u32>();
+            let dc = core::mem::ManuallyDrop::into_inner(mires::raw_from_js::<u32>(
+                mires::js_prop_get(self.0, "dc"),
+            ));
             ActiveKeyedList {
                 cache: self,
                 gen: next_g,
@@ -1648,8 +1657,47 @@ impl MemoSlot for JsString {
 
     #[inline(always)]
     fn from_memo_slot(raw: JsValue) -> Self {
-        raw.read()
+        #[cfg(mires)]
+        {
+            core::mem::ManuallyDrop::into_inner(mires::raw_from_js::<Self>(raw))
+        }
+        #[cfg(not(mires))]
+        {
+            raw.read()
+        }
     }
+}
+
+macro_rules! impl_memo_slot_raw_primitive {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl MemoSlot for $ty {
+                #[inline(always)]
+                fn to_memo_slot(&self) -> JsValue {
+                    #[cfg(mires)]
+                    {
+                        mires::raw_into_js(*self)
+                    }
+                    #[cfg(not(mires))]
+                    {
+                        JsValue::erase(*self)
+                    }
+                }
+
+                #[inline(always)]
+                fn from_memo_slot(raw: JsValue) -> Self {
+                    #[cfg(mires)]
+                    {
+                        core::mem::ManuallyDrop::into_inner(mires::raw_from_js::<Self>(raw))
+                    }
+                    #[cfg(not(mires))]
+                    {
+                        raw.read()
+                    }
+                }
+            }
+        )*
+    };
 }
 
 macro_rules! impl_memo_slot_primitive {
@@ -1670,7 +1718,8 @@ macro_rules! impl_memo_slot_primitive {
     };
 }
 
-impl_memo_slot_primitive!(bool, i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, char);
+impl_memo_slot_raw_primitive!(bool, i8, i16, i32, u8, u16, u32, isize, usize, f32, f64);
+impl_memo_slot_primitive!(i64, u64, char);
 
 impl MemoSlot for &'static str {
     #[inline(always)]

@@ -4103,7 +4103,7 @@ impl<'a> PhaseABuilt<'a> {
                 )
             });
             if self.core.opts.is_optimized() {
-                let dso_touched = crate::profile::time("lane.B1.dead_static_once", || {
+                let mut dso_touched = crate::profile::time("lane.B1.dead_static_once", || {
                     crate::opt::dead_static_once::run(
                         self.core.table,
                         &mut self.funcs,
@@ -4112,6 +4112,16 @@ impl<'a> PhaseABuilt<'a> {
                         &self.core.indexes.items,
                     )
                 });
+                let sym_touched = crate::profile::time("lane.B1.promote_symbol_once", || {
+                    crate::opt::dead_static_once::promote_pure_symbol_once(
+                        self.core.table,
+                        &mut self.funcs,
+                        &self.core.live,
+                        self.core.opts,
+                        &self.core.indexes.items,
+                    )
+                });
+                dso_touched.extend(sym_touched);
                 if !dso_touched.is_empty() {
                     if let Some(cache) = o_cache.as_mut() {
                         cache.mark_dirty(dso_touched);
@@ -4191,6 +4201,26 @@ impl<'a> PhaseABuilt<'a> {
                     had_pre_o_pruned_drops = !pruned_drops.is_empty();
                     if let Some(cache) = o_cache.as_mut() {
                         cache.mark_dirty(pruned_drops);
+                    }
+                    if self.core.opts.is_optimized() {
+                        let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+                        let zc_touched =
+                            crate::profile::time("lane.B1.react_memo_zero_copy", || {
+                                crate::opt::react_memo::run_pre_post_repr_zero_copy(
+                                    self.core.table,
+                                    &mut self.funcs,
+                                    &self.core.live,
+                                    &self.core.indexes.items,
+                                    self.core.indexes.heap(),
+                                )
+                            });
+                        self.funcs.extend(excluded);
+                        if !zc_touched.is_empty() {
+                            had_pre_o_pruned_drops = true;
+                            if let Some(cache) = o_cache.as_mut() {
+                                cache.mark_dirty(zc_touched);
+                            }
+                        }
                     }
                 }
                 let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
@@ -4380,6 +4410,7 @@ impl<'a> PhaseABuilt<'a> {
                     &mut self.funcs,
                     &self.core.live,
                     &self.core.indexes.items,
+                    self.core.indexes.heap(),
                 )
             });
             self.funcs.extend(excluded);

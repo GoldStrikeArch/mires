@@ -8,13 +8,10 @@ use mires_jsast::jsast::{self, Expr};
 use mires_jsast::ptr::{self, PtrProp};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::jir::semantic::{ItemId, TypeId};
-use mires_object::jir::types::{EnumRepr, FieldKey, RepresentationCandidate, TypeKind, TypeTable};
+use mires_object::jir::types::{EnumRepr, FieldKey, RepresentationCandidate, TypeKind};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::{decline, value, JsCx, Res};
-
-/// Maximum transparent wrapper depth inspected when checking for custom `Drop` impls.
-const MAX_TRANSPARENT_DEPTH: usize = 16;
 
 /// Mutability of a `HostBox` borrow marker (`mires.host.boxref` vs `mires.host.boxmut`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,30 +230,9 @@ fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     }
 }
 
-/// Whether any wrapper layer along `ty`'s transparent chain defines its own `Drop` impl.
-fn transparent_chain_has_own_drop(table: &TypeTable, ty: TypeId) -> bool {
-    let mut cur = ty;
-    for _ in 0..MAX_TRANSPARENT_DEPTH {
-        let Some(desc) = table.get(cur) else {
-            return true;
-        };
-        if desc.layout.has_own_drop() {
-            return true;
-        }
-        let Some(next) = desc.js.transparent else {
-            return false;
-        };
-        if next.ty == cur {
-            return false;
-        }
-        cur = next.ty;
-    }
-    true
-}
-
 /// Builds the optional `($v) => drop_glue(ref_of_v)` callback for `mires.host.boxnew`, returning
-/// `Ok(None)` when `val_ty` has no observable drop effect (including native `String` / `Vec` with
-/// no-op drop under the active `HeapPlan`).
+/// `Ok(None)` when `val_ty` has no observable drop effect (including native `String` / `Vec` and
+/// plain structs/enums with no-op drop under the active `HeapPlan`).
 fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
     if !cx
         .table
@@ -265,24 +241,16 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
     {
         return Ok(None);
     }
-    let peeled = cx.table.peeled(val_ty);
-    if !transparent_chain_has_own_drop(cx.table, val_ty)
-        && cx
-            .table
-            .get(peeled)
-            .is_some_and(|desc| desc.layout.needs_drop())
-    {
-        let heap = cx.heap();
-        let effectively_needs_drop = crate::analysis::heap::ty_effectively_needs_drop(
-            cx.table,
-            val_ty,
-            heap.native_string_enabled,
-            heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
-        );
-        if !effectively_needs_drop {
-            return Ok(None);
-        }
+    let heap = cx.heap();
+    if !crate::analysis::heap::ty_effectively_needs_drop(
+        cx.table,
+        val_ty,
+        heap.native_string_enabled,
+        heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
+    ) {
+        return Ok(None);
     }
+    let peeled = cx.table.peeled(val_ty);
     let Some(glue) = cx
         .drop_glue
         .get(&val_ty)
@@ -934,6 +902,9 @@ mod tests {
                 true,
                 false,
             );
+            // Real `alloc::vec::Vec<T>` implements `Drop` (`DropKind::Own`), which
+            // `ty_effectively_needs_drop` elides under `native_vec_enabled` when `T` needs no drop.
+            nvec.layout.drop = mires_object::jir::types::DropKind::Own;
             nvec.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
             nvec.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
             interns.intern_type(nvec);
@@ -1361,6 +1332,104 @@ mod tests {
         )
         .expect_err("missing drop glue must decline");
         assert!(err.to_string().contains("no drop glue"), "{err}");
+
+        // Own-drop wrapper retains drop glue even when native String/Vec drop elision is active.
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxnew",
+                &[(GUARD_WRAP, "v")],
+                BOX_I32,
+                &items,
+                &drop_glue,
+                Some(&native_heap),
+            )
+            .unwrap(),
+            "__rt.box_new(v, ($v) => drop_guard({ $b: [$v], $o: 0 }))"
+        );
+
+        // Transparent struct over non-drop `I32` + `ZST_DROP` must retain its drop callback
+        // even though `peeled` (`I32`) does not need drop.
+        const TRANS_ZST_DROP: TypeId = TypeId(90);
+        const TUPLE_I32_NSTR: TypeId = TypeId(91);
+        let mut trans_zst = base_desc(
+            TRANS_ZST_DROP,
+            TypeKind::Adt {
+                def: def(190),
+                args: Vec::new(),
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: I32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: ZST_DROP,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            false,
+            true,
+            false,
+        );
+        trans_zst.js.transparent = Some(TransparentField { field: 0, ty: I32 });
+        trans_zst.js.peeled = I32;
+        interns.intern_type(trans_zst);
+        interns.intern_type(base_desc(
+            TUPLE_I32_NSTR,
+            TypeKind::Tuple(vec![I32, NATIVE_STRING]),
+            true,
+            true,
+            false,
+        ));
+        drop_glue.insert(TRANS_ZST_DROP, "drop_trans_zst".to_owned());
+        drop_glue.insert(TUPLE_I32_NSTR, "drop_tuple_nstr".to_owned());
+
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxnew",
+                &[(TRANS_ZST_DROP, "v")],
+                BOX_I32,
+                &items,
+                &drop_glue,
+                Some(&native_heap),
+            )
+            .unwrap(),
+            "__rt.box_new(v, ($v) => drop_trans_zst({ $b: [$v], $o: 0 }))"
+        );
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxnew",
+                &[(TUPLE_I32_NSTR, "t")],
+                BOX_INDIRECT,
+                &items,
+                &drop_glue,
+                Some(&native_heap),
+            )
+            .unwrap(),
+            "__rt.box_new(t)"
+        );
+        assert_eq!(
+            lower_single_call(
+                &mut interns,
+                "boxnew",
+                &[(TUPLE_I32_NSTR, "t")],
+                BOX_INDIRECT,
+                &items,
+                &drop_glue,
+                None,
+            )
+            .unwrap(),
+            "__rt.box_new(t, ($v) => drop_tuple_nstr($v))"
+        );
     }
 
     #[test]

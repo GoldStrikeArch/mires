@@ -677,8 +677,8 @@ pub fn native_vec_ta_kind(table: &TypeTable, interns: &Interns, elem: TypeId) ->
 
 /// Conservative check whether dropping `ty` can execute any observable drop effect when
 /// `native_string_enabled` / `native_vec_enabled` (with `!non_rc_raw_alloc_reachable`) hold.
-/// Recurses ONLY into built-in structural types (`Vec<T, Global>`, `String`, tuples, arrays,
-/// slices) known to have no user custom `Drop` implementation.
+/// Recurses into built-in structural types (`Vec<T, Global>`, `String`, tuples, arrays, slices)
+/// and non-`DropKind::Own` structs and enums (checking all fields including ZSTs).
 pub fn ty_effectively_needs_drop(
     table: &TypeTable,
     ty: TypeId,
@@ -690,7 +690,8 @@ pub fn ty_effectively_needs_drop(
         ty: TypeId,
         native_string: bool,
         native_vec_no_raw: bool,
-        seen: &mut BTreeSet<TypeId>,
+        visiting: &mut BTreeSet<TypeId>,
+        known_no_drop: &mut BTreeSet<TypeId>,
     ) -> bool {
         // Inspect the unpeeled descriptor first: single-field newtype erasure (e.g. `Box<T>`,
         // `Rc<T>`, `Arc<T>`, or user `#[repr(transparent)]` wrappers with `impl Drop` or ZST
@@ -699,50 +700,116 @@ pub fn ty_effectively_needs_drop(
         let Some(desc) = table.get(ty) else {
             return true;
         };
-        if !desc.layout.needs_drop() {
+        if !desc.layout.needs_drop() || known_no_drop.contains(&ty) {
             return false;
         }
-        if !seen.insert(ty) {
+        if !visiting.insert(ty) {
             return true;
         }
-        if native_string && desc.candidate() == RepresentationCandidate::String {
-            return false;
-        }
-        if native_vec_no_raw
-            && desc.candidate() == RepresentationCandidate::Vec
-            && desc.allocator() == AllocatorIdentity::Global
-        {
-            return match &desc.kind {
-                TypeKind::Adt { args, .. } => args
-                    .first()
-                    .is_none_or(|&elem| go(table, elem, native_string, native_vec_no_raw, seen)),
-                _ => true,
-            };
-        }
-        if desc.layout.has_own_drop() {
-            return true;
-        }
-        match &desc.kind {
-            TypeKind::Tuple(elems) => elems
-                .iter()
-                .any(|&e| go(table, e, native_string, native_vec_no_raw, seen)),
-            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-                go(table, *element, native_string, native_vec_no_raw, seen)
+        let res = if desc.candidate() == RepresentationCandidate::String {
+            !native_string
+        } else if desc.candidate() == RepresentationCandidate::Vec {
+            if native_vec_no_raw && desc.allocator() == AllocatorIdentity::Global {
+                match &desc.kind {
+                    TypeKind::Adt { args, .. } => args.first().is_none_or(|&elem| {
+                        go(
+                            table,
+                            elem,
+                            native_string,
+                            native_vec_no_raw,
+                            visiting,
+                            known_no_drop,
+                        )
+                    }),
+                    _ => true,
+                }
+            } else {
+                true
             }
-            // Transparent / newtype-erased structs without their own `Drop` impl only run
-            // structural drop on their fields (check ALL fields, including ZST fields that may
-            // implement `Drop`).
-            TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            } if desc.js.transparent.is_some() => fields
-                .iter()
-                .any(|f| go(table, f.ty, native_string, native_vec_no_raw, seen)),
-            _ => true,
+        } else if desc.layout.has_own_drop() {
+            true
+        } else {
+            match &desc.kind {
+                TypeKind::Tuple(elems) => {
+                    elems.is_empty()
+                        || elems.iter().any(|&e| {
+                            go(
+                                table,
+                                e,
+                                native_string,
+                                native_vec_no_raw,
+                                visiting,
+                                known_no_drop,
+                            )
+                        })
+                }
+                TypeKind::Array { element, .. } | TypeKind::Slice(element) => go(
+                    table,
+                    *element,
+                    native_string,
+                    native_vec_no_raw,
+                    visiting,
+                    known_no_drop,
+                ),
+                // Plain and transparent structs without their own `Drop` impl
+                // (`DropKind::Structural`) only run structural drop on their fields (check ALL
+                // fields, including ZST fields that may implement `Drop`).
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } => {
+                    fields.is_empty()
+                        || fields.iter().any(|f| {
+                            go(
+                                table,
+                                f.ty,
+                                native_string,
+                                native_vec_no_raw,
+                                visiting,
+                                known_no_drop,
+                            )
+                        })
+                }
+                // Enums without their own `Drop` impl (`DropKind::Structural`) only run
+                // structural drop on their variant fields (check ALL fields of ALL variants,
+                // including ZST fields).
+                TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } => {
+                    variants.iter().all(|v| v.fields.is_empty())
+                        || variants.iter().any(|v| {
+                            v.fields.iter().any(|f| {
+                                go(
+                                    table,
+                                    f.ty,
+                                    native_string,
+                                    native_vec_no_raw,
+                                    visiting,
+                                    known_no_drop,
+                                )
+                            })
+                        })
+                }
+                _ => true,
+            }
+        };
+        visiting.remove(&ty);
+        if !res {
+            known_no_drop.insert(ty);
         }
+        res
     }
-    let mut seen = BTreeSet::new();
-    go(table, ty, native_string, native_vec_no_raw, &mut seen)
+    let mut visiting = BTreeSet::new();
+    let mut known_no_drop = BTreeSet::new();
+    go(
+        table,
+        ty,
+        native_string,
+        native_vec_no_raw,
+        &mut visiting,
+        &mut known_no_drop,
+    )
 }
 
 pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {

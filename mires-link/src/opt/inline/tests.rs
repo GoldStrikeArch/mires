@@ -6904,3 +6904,397 @@ fn clean_candidate_preserves_splice_invalid_attribution_without_eager_verify() {
         Some(InlineDecline::TrackCallerUnavailable)
     );
 }
+
+#[test]
+fn invoke_safe_allows_pure_host_intrinsics_with_one_ordinary_call_and_rejects_two() {
+    use super::eligibility::callee_invoke_safe;
+
+    let mut interns = Interns::new();
+    let s_slotget = interns.intern_str("mires.host.slotget");
+    let s_slotset = interns.intern_str("mires.host.slotset");
+    let s_rawtojs = interns.intern_str("mires.host.rawtojs");
+    let s_rawfromjs = interns.intern_str("mires.host.rawfromjs");
+    let s_stricteq = interns.intern_str("mires.host.stricteq");
+    let s_propget = interns.intern_str("mires.host.propget");
+    let s_init = interns.intern_str("mires.host.init");
+    let s_closure = interns.intern_str("user_closure");
+    let s_other = interns.intern_str("other_fn");
+    let s_marker_link = interns.intern_str("host_marker");
+
+    let mk_host = |section: StrId, args: Vec<ValueId>| OpKind::Call {
+        callee: RCallee::Direct {
+            item: item(950),
+            link_name: s_marker_link,
+        },
+        args,
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Host(HostPayload::Marker {
+            section,
+            def: item(950).definition,
+            helpers: Vec::new(),
+        }),
+    };
+    let mk_ord = |link_name: StrId, args: Vec<ValueId>| OpKind::Call {
+        callee: RCallee::Direct {
+            item: item(951),
+            link_name,
+        },
+        args,
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+    };
+
+    // 1. `eval_slot`-shaped callee: `slotget` + `init` + `stricteq` + `rawfromjs` + 1 closure call
+    //    + `rawtojs` + `slotset` -> must pass `callee_invoke_safe`!
+    let eval_slot = {
+        let mut b = FuncBuilder::new(item(952), sig(2));
+        let e = FuncBuilder::ENTRY;
+        let cache = b.param(I32, O);
+        let idx = b.param(I32, O);
+        let prev = b.op(e, mk_host(s_slotget, vec![cache, idx]), I32, O);
+        let sentinel = b.op(e, mk_host(s_init, vec![idx]), I32, O);
+        let _eq = b.op(e, mk_host(s_stricteq, vec![prev, sentinel]), I32, O);
+        let _decoded = b.op(e, mk_host(s_rawfromjs, vec![prev]), I32, O);
+        let computed = b.op(e, mk_ord(s_closure, vec![idx]), I32, O);
+        let encoded = b.op(e, mk_host(s_rawtojs, vec![computed]), I32, O);
+        b.effect(e, mk_host(s_slotset, vec![cache, idx, encoded]), O);
+        b.terminate(e, RTerm::Return(Some(computed)));
+        b.finish()
+    };
+    assert!(
+        callee_invoke_safe(&eval_slot, &interns),
+        "eval_slot-shaped callee with pure host intrinsics and 1 ordinary call must be invoke-safe"
+    );
+
+    // 2. Callee with 2 ordinary calls must still fail `callee_invoke_safe`.
+    let two_calls = {
+        let mut b = FuncBuilder::new(item(953), sig(1));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(I32, O);
+        let a = b.op(e, mk_ord(s_closure, vec![x]), I32, O);
+        let c = b.op(e, mk_ord(s_other, vec![a]), I32, O);
+        b.terminate(e, RTerm::Return(Some(c)));
+        b.finish()
+    };
+    assert!(
+        !callee_invoke_safe(&two_calls, &interns),
+        "callee with 2 ordinary calls must fail callee_invoke_safe"
+    );
+
+    // 3. Potentially throwing host marker (`propget`) plus 1 ordinary call must fail closed.
+    let propget_and_call = {
+        let mut b = FuncBuilder::new(item(954), sig(2));
+        let e = FuncBuilder::ENTRY;
+        let obj = b.param(I32, O);
+        let key = b.param(I32, O);
+        let val = b.op(e, mk_host(s_propget, vec![obj, key]), I32, O);
+        let out = b.op(e, mk_ord(s_closure, vec![val]), I32, O);
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+    assert!(
+        !callee_invoke_safe(&propget_and_call, &interns),
+        "propget + ordinary call must count as 2 non-cold calls and fail closed"
+    );
+}
+
+#[test]
+fn cross_object_inline_of_mires_host_init_remaps_closure_type_and_lowers() {
+    use mires_object::object::Header;
+    use std::borrow::Cow;
+
+    use crate::lower::js::host::{lower_call, DropGlueIndex, ItemEntry, ItemIndex};
+    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::plan::Plan;
+    use crate::opts::Opts;
+
+    const CLOSURE_TY: TypeId = TypeId(100);
+    let clos_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 700,
+    };
+
+    // Caller universe knows only `I32` (neither `"mires.host.init"` nor `CLOSURE_TY`).
+    let mut caller_prog = Prog::new();
+    let sentinel_fn_sym = caller_prog.strid("memo_sentinel");
+    let caller_func = {
+        let mut b = FuncBuilder::new(item(960), sig(0));
+        let e = FuncBuilder::ENTRY;
+        let res = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(961),
+                    link_name: sentinel_fn_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    // Provider universe defines `CLOSURE_TY` and `memo_sentinel()` calling `mires.host.init(clos)`.
+    let mut provider = Prog::new();
+    let s_init = provider.strid("mires.host.init");
+    let s_init_link = provider.strid("host_init");
+    let init_payload = HostPayload::Marker {
+        section: s_init,
+        def: item(962).definition,
+        helpers: Vec::new(),
+    };
+    assert!(
+        independent_host(&init_payload, &provider.interns, false),
+        "mires.host.init with empty helpers must be independent_host"
+    );
+    let init_payload_with_helpers = HostPayload::Marker {
+        section: s_init,
+        def: item(962).definition,
+        helpers: vec![(
+            s_init_link,
+            crate::jir::semantic::DirectItemRef {
+                item: item(963),
+                link_name: s_init_link,
+            },
+        )],
+    };
+    assert!(
+        !independent_host(&init_payload_with_helpers, &provider.interns, true),
+        "mires.host.init with non-empty helpers must fail closed"
+    );
+
+    provider.interns.intern_type(TypeDescriptor {
+        id: CLOSURE_TY,
+        name: None,
+        kind: TypeKind::Closure {
+            def: clos_def,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: CLOSURE_TY,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let callee_func = {
+        let mut b = FuncBuilder::new(item(961), sig(0));
+        let e = FuncBuilder::ENTRY;
+        let clos = b.op(e, OpKind::Const(ConstTree::Unit), CLOSURE_TY, O);
+        let sym = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(962),
+                    link_name: s_init_link,
+                },
+                args: vec![clos],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(init_payload),
+            },
+            I32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sym)));
+        b.finish()
+    };
+
+    let caller_name = JsName::new("caller".to_owned());
+    let callee_name = JsName::new("memo_sentinel".to_owned());
+    let header = Header {
+        jir_schema: crate::jir::JIR_SCHEMA,
+        rustc_version_hash: 42,
+        data_layout: "wasm32".to_owned(),
+        crate_name: "test".to_owned(),
+        codec: crate::jir::codec::Codec::Deflate,
+        hash: crate::jir::hash::HashAlgorithm::SipHash13x128,
+    };
+    let mut funcs = BTreeMap::from([
+        (
+            caller_name.clone(),
+            Ok(caller_func
+                .into_verified::<PreAbi>(&caller_prog.interns.types)
+                .expect("caller verifies")),
+        ),
+        (
+            callee_name.clone(),
+            Ok(callee_func
+                .into_verified::<PreAbi>(&provider.interns.types)
+                .expect("callee verifies")),
+        ),
+    ]);
+    let mut metadata = BTreeMap::from([
+        (
+            caller_name.clone(),
+            Metadata {
+                universe: &caller_prog.interns,
+                interns: Cow::Borrowed(&caller_prog.interns),
+                origins: None,
+                header: Some(&header),
+                summary: None,
+            },
+        ),
+        (
+            callee_name.clone(),
+            Metadata {
+                universe: &provider.interns,
+                interns: Cow::Borrowed(&provider.interns),
+                origins: None,
+                header: Some(&header),
+                summary: None,
+            },
+        ),
+    ]);
+    let interns_map = BTreeMap::from([
+        (caller_name.clone(), &caller_prog.interns),
+        (callee_name.clone(), &provider.interns),
+    ]);
+    let graph = callgraph::build(&funcs, &interns_map);
+    let measured_init_aware = |func: &Func| -> u64 {
+        let ops: u64 = func.blocks.iter().map(|b| b.op_count() as u64).sum();
+        let non_host_calls: u64 = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    }
+                )
+            })
+            .count() as u64;
+        ops + 50 * non_host_calls + 10
+    };
+    let sizes = BTreeMap::from([
+        (
+            caller_name.clone(),
+            measured_init_aware(funcs[&caller_name].as_ref().unwrap()),
+        ),
+        (
+            callee_name.clone(),
+            measured_init_aware(funcs[&callee_name].as_ref().unwrap()),
+        ),
+    ]);
+    let measure = |_: &JsName, func: &VerifiedFunc<PreAbi>, meta: &Metadata<'_>| {
+        let mut m = measurement(func, meta);
+        m.0 = measured_init_aware(func);
+        Some(m)
+    };
+
+    // Multi-caller (`sole_referrer: false`): succeeds strictly because `"init"` is independent.
+    let stats = run_with_config(
+        &mut funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &ItemIndex::new(),
+            measure: &measure,
+            sole_referrer: &|_, _| false,
+            zombie_free: &|_| true,
+            program_bytes: 100_000,
+            sizes: &sizes,
+            allow_std_post_repr: false,
+            profile: None,
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+    assert_eq!(
+        stats.applied, 1,
+        "multi-caller cross-object mires.host.init callee must inline (declined: {:?})",
+        stats.declined
+    );
+
+    let inlined_caller = funcs[&caller_name].as_ref().unwrap();
+    let updated_interns = metadata[&caller_name].interns.as_ref();
+    let imported_desc = updated_interns
+        .types
+        .get(CLOSURE_TY)
+        .expect("CLOSURE_TY must be imported into caller Interns");
+    assert!(matches!(
+        imported_desc.kind,
+        TypeKind::Closure { def, .. } if def == clos_def
+    ));
+
+    // Verify the inlined `mires.host.init` op lowers cleanly in the caller's universe.
+    let init_op = inlined_caller
+        .blocks
+        .iter()
+        .flat_map(|b| b.all_ops())
+        .find(|op| {
+            matches!(
+                op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Host(_),
+                    ..
+                }
+            )
+        })
+        .expect("inlined mires.host.init call must exist in caller");
+    let mut items = ItemIndex::new();
+    items.insert(
+        ItemId {
+            definition: clos_def,
+            instantiation: CLOSURE_TY.0,
+        },
+        ItemEntry {
+            name: "init_sentinel".to_owned(),
+            params: Some(1),
+            result: Some(I32),
+            arguments: vec![CLOSURE_TY],
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: true,
+            standard: None,
+        },
+    );
+    let drop_glue = DropGlueIndex::new();
+    let plan = Plan::default();
+    let opts = Opts::default();
+    let summary =
+        mires_object::jir::summary::ItemSummary::synthetic_available(caller_name.clone(), None);
+    let mut cx = JsCx::with_plans(
+        inlined_caller,
+        &plan,
+        &updated_interns.types,
+        updated_interns,
+        &opts,
+        &summary,
+        ProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            ..ProgramPlans::default()
+        },
+    );
+    let expr = lower_call(&mut cx, init_op).expect("inlined mires.host.init must lower cleanly");
+    let expected_name = format!(
+        "$mires_init_{:016x}",
+        mires_jsast::host::fnv1a64("init_sentinel")
+    );
+    assert_eq!(mires_jsast::jsast::expr_to_string(&expr), expected_name);
+    let hoisted = cx.take_hoisted_consts();
+    assert_eq!(
+        hoisted
+            .get(expected_name.as_str())
+            .map(mires_jsast::jsast::expr_to_string)
+            .as_deref(),
+        Some("init_sentinel(undefined)")
+    );
+}

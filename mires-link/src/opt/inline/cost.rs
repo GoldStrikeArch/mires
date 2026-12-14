@@ -294,10 +294,16 @@ impl CostModel {
                 || input.after <= SPEED_NON_LOOP_GROWTH_CAP)
             && input.callee_bytes <= 512
             && input.bytes <= SPEED_SMALL_SOLE_CALLER_CAP;
+        let small_inline_always_sole_shrink = input.is_sole
+            && net <= 0
+            && input.callee_func.sig.abi.inline.is_always()
+            && delta <= 512
+            && input.after <= SPEED_CALLER_CAP;
         let non_loop_growth_capped = speed
             && !input.in_loop
             && !input.caller_recursive
             && !repr_sole_exempt
+            && !small_inline_always_sole_shrink
             && delta > SPEED_NON_LOOP_TINY_DELTA
             && input.after > SPEED_NON_LOOP_GROWTH_CAP;
         let shrink_cap = if speed && net <= 0 && (input.is_sole || input.after <= input.bytes) {

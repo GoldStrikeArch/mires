@@ -1540,9 +1540,19 @@ fn run_whole_program_post_o_refresh(
         for (name, res) in std::mem::take(extra_pre_abi) {
             all_funcs.insert(name, res);
         }
-        let dso_touched = crate::profile::time("thin_lto.b1_dead_static_once", || {
+        let mut dso_touched = crate::profile::time("thin_lto.b1_dead_static_once", || {
             crate::opt::dead_static_once::run(table, &mut all_funcs, live, opts, item_index)
         });
+        let sym_touched = crate::profile::time("thin_lto.b1_promote_symbol_once", || {
+            crate::opt::dead_static_once::promote_pure_symbol_once(
+                table,
+                &mut all_funcs,
+                live,
+                opts,
+                item_index,
+            )
+        });
+        dso_touched.extend(sym_touched);
         if !dso_touched.is_empty() {
             stats.dce_items.extend(dso_touched.iter().cloned());
             repr.touched.extend(dso_touched);
@@ -1666,7 +1676,7 @@ fn run_whole_program_post_o_refresh(
 
     if opts.is_optimized() {
         let memo_touched = crate::profile::time("thin_lto.b1_react_memo", || {
-            crate::opt::react_memo::run(table, &mut all_funcs, live, item_index)
+            crate::opt::react_memo::run(table, &mut all_funcs, live, item_index, &eff_heap.heap)
         });
         if !memo_touched.is_empty() {
             repr.touched.extend(memo_touched);

@@ -8571,3 +8571,444 @@ fn post_abi_windowed_chunk_slice_handles_aggregate_unpacked_and_rejects_flat_sli
         "caller of FlatParamKind::Slice callee MUST fail closed: {win:?}"
     );
 }
+
+#[test]
+fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_drop_or_union() {
+    let mut interns = Interns::default();
+    let label_name = interns.intern_str("label");
+    let count_name = interns.intern_str("count");
+    let extra_name = interns.intern_str("extra");
+    let var_a = interns.intern_str("A");
+    let var_b = interns.intern_str("B");
+    let type_name = interns.intern_str("T");
+    let table = &mut interns.types;
+
+    let i32_ty = TypeId(1);
+    let str_ty = TypeId(2);
+    let vec_i32_ty = TypeId(3);
+    let bin_ty = TypeId(4);
+    let vec_bin_ty = TypeId(5);
+    let pair_vec_bin_ty = TypeId(6);
+    let enum_clean_ty = TypeId(7);
+    let option_str_ty = TypeId(8);
+    let own_drop_struct_ty = TypeId(9);
+    let zst_own_drop_ty = TypeId(10);
+    let struct_with_zst_drop_ty = TypeId(11);
+    let enum_with_own_drop_ty = TypeId(12);
+    let union_ty = TypeId(13);
+    let opaque_adt_ty = TypeId(14);
+    let cyclic_struct_ty = TypeId(15);
+
+    table.insert(make_desc(
+        1,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+
+    let mut str_desc = make_desc(
+        2,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 100,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: type_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    );
+    str_desc.layout.drop = DropKind::Structural;
+    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    table.insert(str_desc);
+
+    let mk_vec = |id: u128, elem: TypeId| {
+        let mut v = make_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: vec![elem],
+                kind: AdtKind::Struct {
+                    name: type_name,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        v.layout.drop = DropKind::Own;
+        v.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        v.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        v
+    };
+    table.insert(mk_vec(3, i32_ty));
+
+    // Non-transparent plain struct `{ label: String, count: i32 }` with `DropKind::Structural`.
+    let mut bin_desc = make_desc(
+        4,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 102,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: type_name,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(label_name),
+                        ty: str_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(count_name),
+                        ty: i32_ty,
+                        offset: 12,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    );
+    bin_desc.layout.drop = DropKind::Structural;
+    table.insert(bin_desc);
+
+    table.insert(mk_vec(5, bin_ty));
+
+    // Tuple `(Vec<Bin>, Vec<Bin>)` exercises shared-DAG reuse without false cycle detection.
+    let mut pair_desc = make_desc(6, TypeKind::Tuple(vec![vec_bin_ty, vec_bin_ty]), 24, true);
+    pair_desc.layout.drop = DropKind::Structural;
+    table.insert(pair_desc);
+
+    // Non-transparent enum `E { A(String), B(Vec<i32>) }` with `DropKind::Structural`.
+    let mut enum_clean = make_desc(
+        7,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 103,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: var_a,
+                        logical_discr: 0,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: str_ty,
+                            offset: 0,
+                        }],
+                    },
+                    VariantDescriptor {
+                        name: var_b,
+                        logical_discr: 1,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: vec_i32_ty,
+                            offset: 0,
+                        }],
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    );
+    enum_clean.layout.drop = DropKind::Structural;
+    table.insert(enum_clean);
+
+    // `Option<String>` (one fieldless variant + one payload variant).
+    let mut opt_str = make_desc(
+        8,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 104,
+            },
+            args: vec![str_ty],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: var_a,
+                        logical_discr: 0,
+                        fields: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: var_b,
+                        logical_discr: 1,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: str_ty,
+                            offset: 0,
+                        }],
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    );
+    opt_str.layout.drop = DropKind::Structural;
+    table.insert(opt_str);
+
+    // Plain struct with `DropKind::Own`.
+    let mut own_drop = make_desc(
+        9,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 105,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: type_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(label_name),
+                    ty: str_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    );
+    own_drop.layout.drop = DropKind::Own;
+    table.insert(own_drop);
+
+    // ZST with `DropKind::Own`.
+    let mut zst_own = make_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 106,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: type_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        0,
+        false,
+    );
+    zst_own.layout.drop = DropKind::Own;
+    table.insert(zst_own);
+
+    // Non-transparent struct with a ZST `DropKind::Own` field alongside plain fields.
+    let mut struct_zst = make_desc(
+        11,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 107,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: type_name,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(label_name),
+                        ty: str_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(count_name),
+                        ty: i32_ty,
+                        offset: 12,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(extra_name),
+                        ty: zst_own_drop_ty,
+                        offset: 16,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    );
+    struct_zst.layout.drop = DropKind::Structural;
+    table.insert(struct_zst);
+
+    // Enum with one clean variant and one `DropKind::Own` variant.
+    let mut enum_own = make_desc(
+        12,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 108,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: var_a,
+                        logical_discr: 0,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: str_ty,
+                            offset: 0,
+                        }],
+                    },
+                    VariantDescriptor {
+                        name: var_b,
+                        logical_discr: 1,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: own_drop_struct_ty,
+                            offset: 0,
+                        }],
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    );
+    enum_own.layout.drop = DropKind::Structural;
+    table.insert(enum_own);
+
+    // Union with `DropKind::Structural` -> must remain conservative (`true`).
+    let mut union_desc = make_desc(
+        13,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 109,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Union {
+                name: type_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(count_name),
+                    ty: i32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        true,
+    );
+    union_desc.layout.drop = DropKind::Structural;
+    table.insert(union_desc);
+
+    // Opaque ADT -> must remain conservative (`true`).
+    let mut opaque_desc = make_desc(
+        14,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 110,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Opaque,
+            meta: AdtMeta::default(),
+        },
+        8,
+        true,
+    );
+    opaque_desc.layout.drop = DropKind::Structural;
+    table.insert(opaque_desc);
+
+    // Cyclic struct descriptor -> cycle guard must return `true`.
+    let mut cyclic_desc = make_desc(
+        15,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 111,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: type_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(extra_name),
+                    ty: cyclic_struct_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        8,
+        true,
+    );
+    cyclic_desc.layout.drop = DropKind::Structural;
+    table.insert(cyclic_desc);
+
+    // Positive no-drop cases under native String + native Vec.
+    assert!(!ty_effectively_needs_drop(table, bin_ty, true, true));
+    assert!(ty_effectively_needs_drop(table, bin_ty, false, true));
+    assert!(!ty_effectively_needs_drop(table, vec_bin_ty, true, true));
+    assert!(ty_effectively_needs_drop(table, vec_bin_ty, true, false));
+    assert!(!ty_effectively_needs_drop(
+        table,
+        pair_vec_bin_ty,
+        true,
+        true
+    ));
+    assert!(!ty_effectively_needs_drop(table, enum_clean_ty, true, true));
+    assert!(ty_effectively_needs_drop(table, enum_clean_ty, true, false));
+    assert!(ty_effectively_needs_drop(table, enum_clean_ty, false, true));
+    assert!(!ty_effectively_needs_drop(table, option_str_ty, true, true));
+    assert!(ty_effectively_needs_drop(table, option_str_ty, false, true));
+
+    // Negative / fail-closed cases.
+    assert!(ty_effectively_needs_drop(
+        table,
+        own_drop_struct_ty,
+        true,
+        true
+    ));
+    assert!(ty_effectively_needs_drop(
+        table,
+        struct_with_zst_drop_ty,
+        true,
+        true
+    ));
+    assert!(ty_effectively_needs_drop(
+        table,
+        enum_with_own_drop_ty,
+        true,
+        true
+    ));
+    assert!(ty_effectively_needs_drop(table, union_ty, true, true));
+    assert!(ty_effectively_needs_drop(table, opaque_adt_ty, true, true));
+    assert!(ty_effectively_needs_drop(
+        table,
+        cyclic_struct_ty,
+        true,
+        true
+    ));
+}
