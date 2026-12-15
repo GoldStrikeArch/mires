@@ -2336,15 +2336,15 @@ globalThis.__rt.ptr_eq = (a, b) => {
     const lStep = lEs !== undefined && lEs > 0 ? lEs : outerEs / lFlat;
     return ((lo * lStep) >>> 0) === (ro >>> 0);
   }
-  if (l.$f !== undefined && !lInB && l.$w === undefined && l.$b !== null && typeof l.$b === "object" &&
-      rKey === undefined && !rInB && ro === 0 && globalThis.__rt._boxed.has(rb) &&
-      Object.prototype.hasOwnProperty.call(l.$b, l.$o) && l.$b[l.$o] === rb[0]) {
-    return true;
+  const lFieldDirect = l.$f !== undefined && l.$s === undefined && l.$w === undefined && l.$b !== null && typeof l.$b === "object" && (!lInB || (lHasBo && lo === l.$bo));
+  const rFieldDirect = r.$f !== undefined && r.$s === undefined && r.$w === undefined && r.$b !== null && typeof r.$b === "object" && (!rInB || (rHasBo && ro === r.$bo));
+  if (lFieldDirect && rKey === undefined && !rInB && ro === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(l.$b, l.$o)) {
+    const rBoxed = globalThis.__rt._boxed.has(rb) ? rb[0] : (globalThis.__rt._boxed.has(r.$b) && rb === r.$b[0] ? rb : undefined);
+    if (rBoxed !== undefined && l.$b[l.$o] === rBoxed) return true;
   }
-  if (r.$f !== undefined && !rInB && r.$w === undefined && r.$b !== null && typeof r.$b === "object" &&
-      lKey === undefined && !lInB && lo === 0 && globalThis.__rt._boxed.has(lb) &&
-      Object.prototype.hasOwnProperty.call(r.$b, r.$o) && r.$b[r.$o] === lb[0]) {
-    return true;
+  if (rFieldDirect && lKey === undefined && !lInB && lo === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(r.$b, r.$o)) {
+    const lBoxed = globalThis.__rt._boxed.has(lb) ? lb[0] : (globalThis.__rt._boxed.has(l.$b) && lb === l.$b[0] ? lb : undefined);
+    if (lBoxed !== undefined && r.$b[r.$o] === lBoxed) return true;
   }
   if (globalThis.__rt._pod_elem_view_of !== null && (lPev !== undefined || rPev !== undefined)) {
     if (lPev !== undefined && !rInB && globalThis.__rt._pev_matches_slot(lPev, lPevOff, rb, rKey, ro)) return true;
@@ -5364,15 +5364,19 @@ globalThis.__rt._bv_enable = (() => {
         }
       }
       if (lu.buf !== ru.buf || (lu.key !== ru.key && !(lu.hasBo && ru.hasBo) && !(lu.hasBo && ru.key === undefined) && !(ru.hasBo && lu.key === undefined))) {
-        if (a.$f !== undefined && !lu.inBytes && a.$w === undefined && a.$b !== null && typeof a.$b === "object" &&
-            ru.key === undefined && !ru.inBytes && ru.off === 0 && _has_boxed && globalThis.__rt._boxed.has(ru.buf) &&
-            Object.prototype.hasOwnProperty.call(a.$b, a.$o) && a.$b[a.$o] === ru.buf[0]) {
-          return true;
+        let apField = a;
+        while (apField.$pr !== undefined) apField = apField.$pr;
+        let bpField = b;
+        while (bpField.$pr !== undefined) bpField = bpField.$pr;
+        const aFieldDirect = apField.$f !== undefined && apField.$s === undefined && apField.$w === undefined && apField.$b !== null && typeof apField.$b === "object" && (!lu.inBytes || (lu.hasBo && lu.off === apField.$bo));
+        const bFieldDirect = bpField.$f !== undefined && bpField.$s === undefined && bpField.$w === undefined && bpField.$b !== null && typeof bpField.$b === "object" && (!ru.inBytes || (ru.hasBo && ru.off === bpField.$bo));
+        if (aFieldDirect && ru.key === undefined && !ru.inBytes && ru.off === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(apField.$b, apField.$o)) {
+          const rBoxed = globalThis.__rt._boxed.has(ru.buf) ? ru.buf[0] : (globalThis.__rt._boxed.has(bpField.$b) && ru.buf === bpField.$b[0] ? ru.buf : undefined);
+          if (rBoxed !== undefined && apField.$b[apField.$o] === rBoxed) return true;
         }
-        if (b.$f !== undefined && !ru.inBytes && b.$w === undefined && b.$b !== null && typeof b.$b === "object" &&
-            lu.key === undefined && !lu.inBytes && lu.off === 0 && _has_boxed && globalThis.__rt._boxed.has(lu.buf) &&
-            Object.prototype.hasOwnProperty.call(b.$b, b.$o) && b.$b[b.$o] === lu.buf[0]) {
-          return true;
+        if (bFieldDirect && lu.key === undefined && !lu.inBytes && lu.off === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(bpField.$b, bpField.$o)) {
+          const lBoxed = globalThis.__rt._boxed.has(lu.buf) ? lu.buf[0] : (globalThis.__rt._boxed.has(apField.$b) && lu.buf === apField.$b[0] ? lu.buf : undefined);
+          if (lBoxed !== undefined && bpField.$b[bpField.$o] === lBoxed) return true;
         }
         if (globalThis.__rt._pod_elem_view_of !== null) {
           let ap = a;

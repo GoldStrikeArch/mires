@@ -1056,3 +1056,28 @@ test("copy and copy_nonoverlapping stay sound after freeing Uint8Arrays and crea
   );
   rt.dealloc(dstReg, 64, 1);
 });
+
+test("ptr_eq matches boxed aggregate pointer against field-slot pointer carrying $bo (plain and _bv)", () => {
+  for (const withBv of [false, true]) {
+    for (const withBoxes of [false, true]) {
+      const rt = makeRuntime();
+      if (!withBv) rt._bv = null;
+      const inner = { x: 11, y: 12 };
+      const other = { x: 11, y: 12 };
+      const holder = { inner, id: 6, second: other };
+      const boxedInner = rt.box(inner);
+      const boxedOther = rt.box(other);
+      if (!withBoxes) rt._boxes = null;
+      const fieldZero = { $b: holder, $o: "inner", $f: 1, $bo: 0 };
+      const fieldNonZero = { $b: holder, $o: "second", $f: 1, $bo: 12 };
+      const fieldByteShifted = { $b: holder, $o: "inner", $f: 1, $bo: 0, $s: 1 };
+
+      assert.equal(rt.ptr_eq(boxedInner, fieldZero), true);
+      assert.equal(rt.ptr_eq(fieldZero, boxedInner), true);
+      assert.equal(rt.ptr_eq(boxedOther, fieldNonZero), true);
+      assert.equal(rt.ptr_eq(fieldNonZero, boxedOther), true);
+      assert.equal(rt.ptr_eq(boxedOther, fieldZero), false);
+      assert.equal(rt.ptr_eq(boxedInner, fieldByteShifted), false);
+    }
+  }
+});

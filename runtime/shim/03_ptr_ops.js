@@ -680,15 +680,15 @@ globalThis.__rt.ptr_eq = (a, b) => {
     const lStep = lEs !== undefined && lEs > 0 ? lEs : outerEs / lFlat;
     return ((lo * lStep) >>> 0) === (ro >>> 0);
   }
-  if (l.$f !== undefined && !lInB && l.$w === undefined && l.$b !== null && typeof l.$b === "object" &&
-      rKey === undefined && !rInB && ro === 0 && globalThis.__rt._boxed.has(rb) &&
-      Object.prototype.hasOwnProperty.call(l.$b, l.$o) && l.$b[l.$o] === rb[0]) {
-    return true;
+  const lFieldDirect = l.$f !== undefined && l.$s === undefined && l.$w === undefined && l.$b !== null && typeof l.$b === "object" && (!lInB || (lHasBo && lo === l.$bo));
+  const rFieldDirect = r.$f !== undefined && r.$s === undefined && r.$w === undefined && r.$b !== null && typeof r.$b === "object" && (!rInB || (rHasBo && ro === r.$bo));
+  if (lFieldDirect && rKey === undefined && !rInB && ro === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(l.$b, l.$o)) {
+    const rBoxed = globalThis.__rt._boxed.has(rb) ? rb[0] : (globalThis.__rt._boxed.has(r.$b) && rb === r.$b[0] ? rb : undefined);
+    if (rBoxed !== undefined && l.$b[l.$o] === rBoxed) return true;
   }
-  if (r.$f !== undefined && !rInB && r.$w === undefined && r.$b !== null && typeof r.$b === "object" &&
-      lKey === undefined && !lInB && lo === 0 && globalThis.__rt._boxed.has(lb) &&
-      Object.prototype.hasOwnProperty.call(r.$b, r.$o) && r.$b[r.$o] === lb[0]) {
-    return true;
+  if (rFieldDirect && lKey === undefined && !lInB && lo === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(r.$b, r.$o)) {
+    const lBoxed = globalThis.__rt._boxed.has(lb) ? lb[0] : (globalThis.__rt._boxed.has(l.$b) && lb === l.$b[0] ? lb : undefined);
+    if (lBoxed !== undefined && r.$b[r.$o] === lBoxed) return true;
   }
   if (globalThis.__rt._pod_elem_view_of !== null && (lPev !== undefined || rPev !== undefined)) {
     if (lPev !== undefined && !rInB && globalThis.__rt._pev_matches_slot(lPev, lPevOff, rb, rKey, ro)) return true;
