@@ -7,12 +7,14 @@
 
 use std::collections::BTreeMap;
 
+use crate::jir::interns::Interns;
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, Root, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, TypeId};
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::TypeTable;
 
 use super::cfg::{Cfg, DefUse};
+use super::dynamic_witness::{self, SliceForwardShadowSite};
 
 /// Extracts the slice element type `T` when `ty` is a reference or raw pointer to `[T]`.
 pub(crate) fn slice_pointee_elem(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
@@ -155,7 +157,25 @@ struct View {
 }
 
 /// Rewrites indexed borrows and returns their count.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "default-shadow slice_forward wrapper used by unit tests and direct callers"
+    )
+)]
 pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
+    run_with_dynamic_witness(func, table, None, dynamic_witness::enabled())
+}
+
+/// Rewrites indexed borrows with explicit control over dynamic shadow witness emission
+/// (`MIRES_DYNAMIC_WITNESS=1`).
+pub(crate) fn run_with_dynamic_witness(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    emit_dynamic_witness: bool,
+) -> u32 {
     if !func.blocks.iter().any(|b| {
         b.all_ops()
             .any(|op| matches!(op.kind, OpKind::SliceView { .. }))
@@ -189,6 +209,8 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
         return 0;
     }
 
+    let emit_shadows = emit_dynamic_witness && dynamic_witness::find_bool_ty(table).is_some();
+    let mut shadow_sites: Vec<SliceForwardShadowSite> = Vec::new();
     let mut changed = 0u32;
     for block_id in func.blocks.indices() {
         let ops = std::mem::take(&mut func.blocks[block_id].plain_ops);
@@ -201,13 +223,13 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
                     mutable: false,
                 } => match path.as_slice() {
                     [Proj::Deref, Proj::Index(index)] => {
-                        views.get(value).copied().map(|view| (view, *index))
+                        views.get(value).copied().map(|view| (*value, view, *index))
                     }
                     _ => None,
                 },
                 _ => None,
             };
-            let Some((view, index)) = view_and_index else {
+            let Some((orig_view, view, index)) = view_and_index else {
                 rewritten.push(op);
                 continue;
             };
@@ -228,10 +250,27 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
                 path: vec![Proj::Deref],
                 mutable: false,
             };
+            let forwarded_ref = op.result;
+            let origin = op.origin;
             rewritten.push(op);
+            if emit_shadows {
+                shadow_sites.push(SliceForwardShadowSite {
+                    block: block_id,
+                    split_idx: rewritten.len(),
+                    orig_view,
+                    expected_len: view.len,
+                    index,
+                    forwarded_ref,
+                    origin,
+                });
+            }
             changed += 1;
         }
         func.blocks[block_id].plain_ops = rewritten;
+    }
+    if !shadow_sites.is_empty() {
+        let _ =
+            dynamic_witness::materialize_slice_forward_checks(func, table, interns, &shadow_sites);
     }
     changed
 }

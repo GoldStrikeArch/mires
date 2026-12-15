@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::jir::interns::Interns;
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
     BlockTarget, Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee,
@@ -9,6 +10,9 @@ use crate::jir::repr::{
 };
 use crate::jir::semantic::{ConstTree, TypeId};
 use crate::jir::types::TypeTable;
+use crate::opt::dynamic_witness::{
+    self, ActualSource, ClonedHelper, EmitReadSpec, ShadowCheckSite, WitnessPass,
+};
 
 use super::plan::AbiPlan;
 use super::shapes::{
@@ -29,27 +33,68 @@ struct CalleeParamState {
     scalar_cells: BTreeMap<usize, CellId>,
     mut_enum_entries: Vec<MutEnumEntry>,
     orig_params_by_pos: BTreeMap<usize, ValueId>,
+    scalar_read_only: Vec<(ValueId, CellId, TypeId, OriginId)>,
+    unwritten_agg_fields: Vec<(ValueId, u32, ValueId, TypeId, OriginId)>,
+    readonly_mut_enums: Vec<(ValueId, ValueId, TypeId, TypeId, OriginId)>,
+}
+
+impl CalleeParamState {
+    fn has_return_shadow_checks(&self) -> bool {
+        !self.scalar_read_only.is_empty()
+            || !self.unwritten_agg_fields.is_empty()
+            || !self.readonly_mut_enums.is_empty()
+    }
 }
 
 /// Rewrites one callee to take its flat parameters' fields, in place.
 #[cfg(test)]
 pub fn rewrite_callee(func: &mut Func, sig: &FlatSig) {
-    rewrite_callee_with(func, sig, None);
+    rewrite_callee_with_dynamic_witness(func, sig, None, None, false);
 }
 
+#[cfg(test)]
 pub(super) fn rewrite_callee_with(func: &mut Func, sig: &FlatSig, types: Option<&TypeTable>) {
+    rewrite_callee_with_dynamic_witness(func, sig, types, None, false);
+}
+
+pub(crate) fn rewrite_callee_with_dynamic_witness(
+    func: &mut Func,
+    sig: &FlatSig,
+    types: Option<&TypeTable>,
+    interns: Option<&Interns>,
+    emit_dynamic_witness: bool,
+) {
     let (entry_ops, params, state) = rewrite_callee_params(func, sig, types);
     *func.params_mut() = params;
     let orig_ops = std::mem::take(&mut func.blocks[RBlockId(0)].plain_ops);
     if state.mut_enum_entries.is_empty() {
         func.blocks[RBlockId(0)].plain_ops = entry_ops.into_iter().chain(orig_ops).collect();
     } else {
-        emit_mut_enum_entry_rebuilds(func, types, entry_ops, orig_ops, &state.mut_enum_entries);
+        emit_mut_enum_entry_rebuilds(
+            func,
+            types,
+            interns,
+            emit_dynamic_witness,
+            entry_ops,
+            orig_ops,
+            &state.mut_enum_entries,
+        );
     }
 
     let outs = sig.out_fields();
-    if sig.result.is_some() || !outs.is_empty() {
-        rewrite_callee_returns(func, sig, types, &outs, &state);
+    if sig.result.is_some()
+        || !outs.is_empty()
+        || (emit_dynamic_witness && types.is_some() && state.has_return_shadow_checks())
+    {
+        rewrite_callee_returns(
+            func,
+            sig,
+            types,
+            interns,
+            emit_dynamic_witness,
+            &outs,
+            &state,
+        );
     }
 
     func.sig.abi.parameters = func.params().len() as u16;
@@ -72,6 +117,9 @@ fn rewrite_callee_params(
         scalar_cells: BTreeMap::new(),
         mut_enum_entries: Vec::new(),
         orig_params_by_pos: BTreeMap::new(),
+        scalar_read_only: Vec::new(),
+        unwritten_agg_fields: Vec::new(),
+        readonly_mut_enums: Vec::new(),
     };
 
     for (position, param) in func.params().to_vec().iter().enumerate() {
@@ -118,8 +166,16 @@ fn rewrite_callee_params(
                     },
                 });
                 state.scalar_cells.insert(position, cell);
+                if matches!(
+                    access,
+                    ScalarRefAccess::Shared | ScalarRefAccess::MutReadOnly
+                ) {
+                    state.scalar_read_only.push((v_in, cell, flat.ty, origin));
+                }
             }
-            FlatParamKind::MutEnum { field_tys, .. } => {
+            FlatParamKind::MutEnum {
+                field_tys, written, ..
+            } => {
                 let shape = types
                     .and_then(|types| mut_enum_shape(None, types, flat.ty, Some(field_tys)))
                     .expect("mut_enum parameter shape validated before rewrite");
@@ -134,6 +190,15 @@ fn rewrite_callee_params(
                         value
                     })
                     .collect();
+                if !written {
+                    state.readonly_mut_enums.push((
+                        *param,
+                        tag_param,
+                        shape.ty,
+                        shape.discr_ty,
+                        origin,
+                    ));
+                }
                 state.mut_enum_entries.push(MutEnumEntry {
                     orig_param: *param,
                     shape,
@@ -146,6 +211,7 @@ fn rewrite_callee_params(
                 passed,
                 access,
             } => {
+                let mut passed_vals: Vec<(u32, ValueId, TypeId)> = Vec::new();
                 let fields: Vec<ValueId> = field_tys
                     .iter()
                     .enumerate()
@@ -153,6 +219,7 @@ fn rewrite_callee_params(
                         let value = define(func, *ty, origin);
                         if passed.contains(&(field as u32)) {
                             params.push(value);
+                            passed_vals.push((field as u32, value, *ty));
                         } else {
                             entry_ops.push(Op {
                                 result: Some(value),
@@ -189,6 +256,20 @@ fn rewrite_callee_params(
                             mutable: matches!(access, ParamAccess::MutRef { .. }),
                         },
                     });
+                    for (field, init_val, field_ty) in passed_vals {
+                        let is_unwritten = match access {
+                            ParamAccess::SharedRef => true,
+                            ParamAccess::MutRef { written_mask } => {
+                                field >= 16 || (*written_mask & (1u16 << field)) == 0
+                            }
+                            ParamAccess::ByValue => false,
+                        };
+                        if is_unwritten {
+                            state
+                                .unwritten_agg_fields
+                                .push((aggregate, field, init_val, field_ty, origin));
+                        }
+                    }
                 }
                 state.aggregates.insert(position, aggregate);
             }
@@ -305,6 +386,8 @@ fn rebuild_closure_node_param(
 fn emit_mut_enum_entry_rebuilds(
     func: &mut Func,
     types: Option<&TypeTable>,
+    interns: Option<&Interns>,
+    emit_dynamic_witness: bool,
     entry_ops: Vec<Op>,
     orig_ops: Vec<Op>,
     entries: &[MutEnumEntry],
@@ -312,11 +395,14 @@ fn emit_mut_enum_entry_rebuilds(
     let orig_term = std::mem::replace(&mut func.blocks[RBlockId(0)].term, RTerm::Unreachable);
     func.blocks[RBlockId(0)].plain_ops = entry_ops;
     let mut cur_block = RBlockId(0);
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let origin = func.values[entry.orig_param].origin;
         let (join, agg_init) = emit_mut_enum_rebuild_switch(
             func,
             types,
+            interns,
+            emit_dynamic_witness,
+            idx as u32,
             &entry.shape,
             cur_block,
             entry.tag_param,
@@ -342,10 +428,13 @@ fn rewrite_callee_returns(
     func: &mut Func,
     sig: &FlatSig,
     types: Option<&TypeTable>,
+    interns: Option<&Interns>,
+    emit_dynamic_witness: bool,
     outs: &[(usize, u32)],
     state: &CalleeParamState,
 ) {
     let orig_blocks: Vec<RBlockId> = func.blocks.indices().collect();
+    let mut shadow_site_id = 0u32;
     for block in orig_blocks {
         let returned = match &func.blocks[block].term {
             RTerm::Return(value) => *value,
@@ -427,10 +516,14 @@ fn rewrite_callee_returns(
                     let extracted = MutEnumEmit {
                         func,
                         types,
+                        interns,
+                        emit_dynamic_witness,
+                        site_id: shadow_site_id,
                         shape: &shape,
                         origin,
                     }
                     .emit_extract(cur_block, cur, discr, join);
+                    shadow_site_id = shadow_site_id.wrapping_add(1);
                     cur_block = join;
                     out_reads.extend(extracted);
                 }
@@ -458,6 +551,98 @@ fn rewrite_callee_returns(
                     }
                 }
                 _ => {}
+            }
+        }
+
+        if emit_dynamic_witness {
+            if let Some(table) = types {
+                for &(v_in, cell, ty, p_origin) in &state.scalar_read_only {
+                    let split_idx = func.blocks[cur_block].plain_ops.len();
+                    if let Some((cont_bb, _)) = dynamic_witness::emit_scalar_eq_shadow_check(
+                        func,
+                        table,
+                        interns,
+                        ShadowCheckSite {
+                            block: cur_block,
+                            split_idx,
+                            pass: WitnessPass::AbiFlat,
+                            detail: None,
+                            site_id: shadow_site_id,
+                            origin: p_origin,
+                        },
+                        ActualSource::EmitRead(Box::new(EmitReadSpec {
+                            helper: None,
+                            read_kind: OpKind::CellLoad(cell),
+                        })),
+                        v_in,
+                        ty,
+                    ) {
+                        cur_block = cont_bb;
+                        shadow_site_id = shadow_site_id.wrapping_add(1);
+                    }
+                }
+                for &(aggregate, field, init_val, field_ty, p_origin) in &state.unwritten_agg_fields
+                {
+                    let split_idx = func.blocks[cur_block].plain_ops.len();
+                    if let Some((cont_bb, _)) = dynamic_witness::emit_scalar_eq_shadow_check(
+                        func,
+                        table,
+                        interns,
+                        ShadowCheckSite {
+                            block: cur_block,
+                            split_idx,
+                            pass: WitnessPass::AbiFlat,
+                            detail: None,
+                            site_id: shadow_site_id,
+                            origin: p_origin,
+                        },
+                        ActualSource::EmitRead(Box::new(EmitReadSpec {
+                            helper: None,
+                            read_kind: OpKind::Field {
+                                base: aggregate,
+                                variant: None,
+                                field,
+                            },
+                        })),
+                        init_val,
+                        field_ty,
+                    ) {
+                        cur_block = cont_bb;
+                        shadow_site_id = shadow_site_id.wrapping_add(1);
+                    }
+                }
+                for &(orig_param, tag_param, enum_ty, discr_ty, p_origin) in
+                    &state.readonly_mut_enums
+                {
+                    let split_idx = func.blocks[cur_block].plain_ops.len();
+                    if let Some((cont_bb, _)) = dynamic_witness::emit_scalar_eq_shadow_check(
+                        func,
+                        table,
+                        interns,
+                        ShadowCheckSite {
+                            block: cur_block,
+                            split_idx,
+                            pass: WitnessPass::AbiFlat,
+                            detail: None,
+                            site_id: shadow_site_id,
+                            origin: p_origin,
+                        },
+                        ActualSource::EmitRead(Box::new(EmitReadSpec {
+                            helper: Some(ClonedHelper {
+                                orig_val: orig_param,
+                                kind: OpKind::Deref(orig_param),
+                                ty: enum_ty,
+                                origin: p_origin,
+                            }),
+                            read_kind: OpKind::Discriminant(orig_param),
+                        })),
+                        tag_param,
+                        discr_ty,
+                    ) {
+                        cur_block = cont_bb;
+                        shadow_site_id = shadow_site_id.wrapping_add(1);
+                    }
+                }
             }
         }
 
@@ -504,6 +689,9 @@ fn rewrite_callee_returns(
 struct MutEnumEmit<'a> {
     func: &'a mut Func,
     types: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    emit_dynamic_witness: bool,
+    site_id: u32,
     shape: &'a MutEnumShape,
     origin: OriginId,
 }
@@ -564,21 +752,48 @@ impl MutEnumEmit<'_> {
             self.func.blocks[arm].term = RTerm::Goto(BlockTarget::new(join, edge_args));
             arms.push(arm);
         }
-        let cases: Vec<SwitchCase> = self.shape.variants[..k - 1]
-            .iter()
-            .enumerate()
-            .map(|(variant_index, variant)| {
-                SwitchCase::bare(
-                    mask_bits(variant.logical_discr as u128, self.shape.discr_bytes),
-                    arms[variant_index],
-                )
-            })
-            .collect();
+        let (cases, default_block) = if self.emit_dynamic_witness {
+            let cases = self
+                .shape
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(variant_index, variant)| {
+                    SwitchCase::bare(
+                        mask_bits(variant.logical_discr as u128, self.shape.discr_bytes),
+                        arms[variant_index],
+                    )
+                })
+                .collect();
+            let trap = dynamic_witness::build_trap_block(
+                self.func,
+                self.types,
+                self.interns,
+                WitnessPass::AbiFlat,
+                None,
+                self.site_id,
+                self.origin,
+            );
+            let trap_bb = self.func.blocks.push(trap);
+            (cases, trap_bb)
+        } else {
+            let cases = self.shape.variants[..k - 1]
+                .iter()
+                .enumerate()
+                .map(|(variant_index, variant)| {
+                    SwitchCase::bare(
+                        mask_bits(variant.logical_discr as u128, self.shape.discr_bytes),
+                        arms[variant_index],
+                    )
+                })
+                .collect();
+            (cases, arms[k - 1])
+        };
         self.func.blocks[switch_block].term = RTerm::Switch {
             scrut: discr,
             scrut_ty: self.shape.discr_ty,
             cases,
-            default: BlockTarget::bare(arms[k - 1]),
+            default: BlockTarget::bare(default_block),
         };
         let mut join_params = Vec::with_capacity(1 + self.shape.payload_tys.len());
         join_params.push(define(self.func, self.shape.discr_ty, self.origin));
@@ -592,9 +807,16 @@ impl MutEnumEmit<'_> {
 
 /// Emits a switch rebuilding an enum aggregate from `(tag_val, payload_vals)` into a fresh `join`
 /// block, returning `(join_block, rebuilt_enum_value)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads optional type/interns tables and dynamic witness metadata for MutEnum rebuild switches"
+)]
 fn emit_mut_enum_rebuild_switch(
     func: &mut Func,
     types: Option<&TypeTable>,
+    interns: Option<&Interns>,
+    emit_dynamic_witness: bool,
+    site_id: u32,
     shape: &MutEnumShape,
     switch_block: RBlockId,
     tag_val: ValueId,
@@ -636,21 +858,61 @@ fn emit_mut_enum_rebuild_switch(
         func.blocks[arm].term = RTerm::Goto(BlockTarget::new(join, vec![agg_v]));
         arms.push(arm);
     }
-    let cases: Vec<SwitchCase> = shape.variants[..k - 1]
-        .iter()
-        .enumerate()
-        .map(|(variant_index, variant)| {
-            SwitchCase::bare(
-                mask_bits(variant.logical_discr as u128, shape.discr_bytes),
-                arms[variant_index],
-            )
-        })
-        .collect();
+    let (cases, default_block) = if emit_dynamic_witness {
+        if let Some(table) = types {
+            let cases = shape
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(variant_index, variant)| {
+                    SwitchCase::bare(
+                        mask_bits(variant.logical_discr as u128, shape.discr_bytes),
+                        arms[variant_index],
+                    )
+                })
+                .collect();
+            let trap = dynamic_witness::build_trap_block(
+                func,
+                table,
+                interns,
+                WitnessPass::AbiFlat,
+                None,
+                site_id,
+                origin,
+            );
+            let trap_bb = func.blocks.push(trap);
+            (cases, trap_bb)
+        } else {
+            let cases = shape.variants[..k - 1]
+                .iter()
+                .enumerate()
+                .map(|(variant_index, variant)| {
+                    SwitchCase::bare(
+                        mask_bits(variant.logical_discr as u128, shape.discr_bytes),
+                        arms[variant_index],
+                    )
+                })
+                .collect();
+            (cases, arms[k - 1])
+        }
+    } else {
+        let cases = shape.variants[..k - 1]
+            .iter()
+            .enumerate()
+            .map(|(variant_index, variant)| {
+                SwitchCase::bare(
+                    mask_bits(variant.logical_discr as u128, shape.discr_bytes),
+                    arms[variant_index],
+                )
+            })
+            .collect();
+        (cases, arms[k - 1])
+    };
     func.blocks[switch_block].term = RTerm::Switch {
         scrut: tag_val,
         scrut_ty: shape.discr_ty,
         cases,
-        default: BlockTarget::bare(arms[k - 1]),
+        default: BlockTarget::bare(default_block),
     };
     let rebuilt = define(func, shape.ty, origin);
     func.blocks[join].params.push(rebuilt);
@@ -708,9 +970,27 @@ fn rewrite_call_result(
 /// Rewrites every call `func` makes to a flat callee, in place.
 ///
 /// `table` is the *caller's* type table, which is what the copy-back's views are typed out of.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "default-shadow call rewriter retained for flat-ABI tests"
+    )
+)]
 pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>) {
+    rewrite_calls_with_dynamic_witness(func, plan, table, None, false);
+}
+
+pub(crate) fn rewrite_calls_with_dynamic_witness(
+    func: &mut Func,
+    plan: &AbiPlan,
+    table: Option<&TypeTable>,
+    interns: Option<&Interns>,
+    emit_dynamic_witness: bool,
+) {
     let orig_blocks: Vec<RBlockId> = func.blocks.indices().collect();
     let mut invoke_posts: Vec<InvokePost> = Vec::new();
+    let mut shadow_site_id = 0u32;
     for block in orig_blocks {
         let ops = std::mem::take(&mut func.blocks[block].plain_ops);
         let orig_term = std::mem::replace(&mut func.blocks[block].term, RTerm::Unreachable);
@@ -730,8 +1010,17 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
             };
             let origin = op.origin;
             let orig_args = args.clone();
-            let (flat_args, pointers) =
-                rewrite_call_args(func, &mut cur_block, &sig, &orig_args, table, origin);
+            let (flat_args, pointers) = rewrite_call_args(
+                func,
+                &mut cur_block,
+                &sig,
+                &orig_args,
+                table,
+                interns,
+                emit_dynamic_witness,
+                &mut shadow_site_id,
+                origin,
+            );
 
             let outs = sig.out_fields();
             let aggregate_result = op.result;
@@ -753,6 +1042,9 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
                     func,
                     cur_block: &mut cur_block,
                     table,
+                    interns,
+                    emit_dynamic_witness,
+                    shadow_site_id: &mut shadow_site_id,
                     origin,
                 };
                 copy_back.emit(&sig, &outs, primary, &pointers);
@@ -775,8 +1067,17 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
                 if let (Some(sig), OpKind::Call { args, .. }) = (sig, &op.kind) {
                     let origin = op.origin;
                     let orig_args = args.clone();
-                    let (flat_args, pointers) =
-                        rewrite_call_args(func, &mut cur_block, &sig, &orig_args, table, origin);
+                    let (flat_args, pointers) = rewrite_call_args(
+                        func,
+                        &mut cur_block,
+                        &sig,
+                        &orig_args,
+                        table,
+                        interns,
+                        emit_dynamic_witness,
+                        &mut shadow_site_id,
+                        origin,
+                    );
 
                     let outs = sig.out_fields();
                     let aggregate_result = op.result;
@@ -828,6 +1129,9 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
                 func,
                 cur_block: &mut cur_block,
                 table,
+                interns,
+                emit_dynamic_witness,
+                shadow_site_id: &mut shadow_site_id,
                 origin: post.origin,
             };
             copy_back.emit(&post.sig, &post.outs, post.primary, &post.pointers);
@@ -837,12 +1141,19 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rewrites flat call arguments and threads optional dynamic witness metadata for MutEnum extracts"
+)]
 fn rewrite_call_args(
     func: &mut Func,
     cur_block: &mut RBlockId,
     sig: &FlatSig,
     args: &[ValueId],
     table: Option<&TypeTable>,
+    interns: Option<&Interns>,
+    emit_dynamic_witness: bool,
+    shadow_site_id: &mut u32,
     origin: OriginId,
 ) -> (Vec<ValueId>, BTreeMap<usize, ValueId>) {
     let mut flat_args: Vec<ValueId> = Vec::new();
@@ -890,10 +1201,14 @@ fn rewrite_call_args(
                 let extracted = MutEnumEmit {
                     func,
                     types,
+                    interns,
+                    emit_dynamic_witness,
+                    site_id: *shadow_site_id,
                     shape: &shape,
                     origin,
                 }
                 .emit_extract(*cur_block, cur, discr, join);
+                *shadow_site_id = shadow_site_id.wrapping_add(1);
                 *cur_block = join;
                 flat_args.extend(extracted);
                 pointers.insert(position, *arg);
@@ -1051,6 +1366,9 @@ struct CopyBackCx<'a> {
     func: &'a mut Func,
     cur_block: &'a mut RBlockId,
     table: Option<&'a TypeTable>,
+    interns: Option<&'a Interns>,
+    emit_dynamic_witness: bool,
+    shadow_site_id: &'a mut u32,
     origin: OriginId,
 }
 
@@ -1120,12 +1438,16 @@ impl CopyBackCx<'_> {
                     let (join, rebuilt) = emit_mut_enum_rebuild_switch(
                         self.func,
                         Some(types),
+                        self.interns,
+                        self.emit_dynamic_witness,
+                        *self.shadow_site_id,
                         &shape,
                         *self.cur_block,
                         out_tag,
                         out_payloads,
                         origin,
                     );
+                    *self.shadow_site_id = self.shadow_site_id.wrapping_add(1);
                     self.func.blocks[join].plain_ops.push(Op {
                         result: None,
                         origin,

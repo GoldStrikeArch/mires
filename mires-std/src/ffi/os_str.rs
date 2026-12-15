@@ -390,6 +390,14 @@ impl fmt::Debug for OsString {
     }
 }
 
+impl fmt::Write for OsString {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push(s);
+        Ok(())
+    }
+}
+
 impl PartialEq for OsStr {
     #[inline]
     fn eq(&self, other: &OsStr) -> bool {

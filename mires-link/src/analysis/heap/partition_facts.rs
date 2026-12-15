@@ -53,7 +53,7 @@ use super::containers::{
     is_string_drop_glue, scan_func_for_packed_arr_vecs_cached, vec_resize_is_ta,
     EmbeddedArrVecCache,
 };
-use super::isolation::func_has_byte_retype_candidate;
+use super::isolation::{func_has_byte_retype_candidate, func_has_rc_retype};
 use super::{
     dead_inline_intrinsic_fallbacks, debug_enabled, is_global_alloc_impl_item,
     is_raw_alloc_shim_name, is_rc_or_sync_item, item_std_op, non_adt_box_key,
@@ -206,7 +206,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 2;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 3;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -233,7 +233,9 @@ const FLAG_FB_BYTE_RETYPE: u32 = 1 << 20;
 const FLAG_FB_RAW_ALLOC: u32 = 1 << 21;
 const FLAG_FB_BOXES: u32 = 1 << 22;
 const FLAG_FB_SATURATE_PACKED_ARR: u32 = 1 << 23;
-const ALL_VALID_FLAGS: u32 = (1 << 24) - 1;
+const FLAG_NATIVE_STR_CAPACITY: u32 = 1 << 24;
+const FLAG_HAS_RC_RETYPE: u32 = 1 << 25;
+const ALL_VALID_FLAGS: u32 = (1 << 26) - 1;
 
 const DROP_SKIP_NSTR: u8 = 1 << 0;
 const DROP_SKIP_NVEC: u8 = 1 << 1;
@@ -1501,6 +1503,9 @@ fn extract_jir_edges_and_refs(
                             StandardOperation::NativeStrFromVec => {
                                 conv_flags |= FLAG_NATIVE_STR_FROM_VEC;
                             }
+                            StandardOperation::NativeStrCapacity => {
+                                conv_flags |= FLAG_NATIVE_STR_CAPACITY;
+                            }
                             _ => {}
                         }
                     }
@@ -1659,6 +1664,7 @@ fn extract_jir_edges_and_refs(
 const fn std_op_ever_skipped_in_reachability(op: StandardOperation) -> bool {
     const ALL_ON: InterceptedOpPolicy = InterceptedOpPolicy {
         typed_heap: true,
+        rc_alloc_slice: true,
         native_string: true,
         native_vec: true,
         fat_str: false,
@@ -1694,6 +1700,14 @@ fn fallback_item_flags(item: &LinkItem) -> u32 {
         {
             flags |= FLAG_NATIVE_STR_FROM_VEC;
         }
+        if item.js.contains("mires_str_capacity")
+            || item
+                .refs
+                .iter()
+                .any(|r| r.as_str().contains("mires_str_capacity"))
+        {
+            flags |= FLAG_NATIVE_STR_CAPACITY;
+        }
         if item.js.contains("__rt.nv_from_raw_parts(")
             || item.js.contains("mires_vec_from_raw_parts")
             || item
@@ -1715,11 +1729,17 @@ fn fallback_item_flags(item: &LinkItem) -> u32 {
         {
             flags |= FLAG_USES_VEC_INTERNALS;
         }
+        if item.js.contains("__rt.retype_rc(") {
+            flags |= FLAG_HAS_RC_RETYPE;
+        }
         flags |= FLAG_FB_SATURATE_PACKED_ARR;
     } else if item.kind == ItemKind::Static
         && (item.jir.body().and_then(Body::as_static).is_none() || item.jir.interns().is_none())
         && (item.js.contains("_nv_ea") || item.js.contains(".buf"))
     {
+        if item.js.contains("__rt.retype_rc(") {
+            flags |= FLAG_HAS_RC_RETYPE;
+        }
         flags |= FLAG_FB_SATURATE_PACKED_ARR;
     }
     if item.js.contains("__rt.resolve_addr(") {
@@ -1991,6 +2011,9 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
             }
             if func_has_byte_retype_candidate(func, ty_table, pod_flat) {
                 flags |= FLAG_HAS_BYTE_RETYPE_CANDIDATE;
+            }
+            if func_has_rc_retype(func, ty_table, interns) {
+                flags |= FLAG_HAS_RC_RETYPE;
             }
 
             let mut packed_cands = BTreeSet::new();
@@ -2376,6 +2399,8 @@ struct DenseReachFlags {
     native_vec_from_raw_parts_reachable: bool,
     native_str_into_bytes_reachable: bool,
     native_str_from_vec_reachable: bool,
+    native_str_capacity_reachable: bool,
+    rc_retype_reachable: bool,
     has_fallback_fn: bool,
     has_fallback_byte_retype: bool,
     has_fallback_boxes: bool,
@@ -2411,8 +2436,14 @@ fn visit_fallback_item_dense(
             if fact.has_flag(FLAG_NATIVE_STR_FROM_VEC) {
                 flags.native_str_from_vec_reachable = true;
             }
+            if fact.has_flag(FLAG_NATIVE_STR_CAPACITY) {
+                flags.native_str_capacity_reachable = true;
+            }
             if fact.has_flag(FLAG_NATIVE_VEC_FROM_RAW_PARTS) {
                 flags.native_vec_from_raw_parts_reachable = true;
+            }
+            if fact.has_flag(FLAG_HAS_RC_RETYPE) {
+                flags.rc_retype_reachable = true;
             }
         }
         if fact.has_flag(FLAG_HAS_INT_TO_PTR) {
@@ -2474,6 +2505,8 @@ fn run_partition_heap_reachability_dense(
         native_vec_from_raw_parts_reachable: false,
         native_str_into_bytes_reachable: false,
         native_str_from_vec_reachable: false,
+        native_str_capacity_reachable: false,
+        rc_retype_reachable: false,
         has_fallback_fn: false,
         has_fallback_byte_retype: false,
         has_fallback_boxes: false,
@@ -2536,6 +2569,12 @@ fn run_partition_heap_reachability_dense(
                 if fact.has_flag(FLAG_NATIVE_STR_FROM_VEC) {
                     flags.native_str_from_vec_reachable = true;
                 }
+                if fact.has_flag(FLAG_NATIVE_STR_CAPACITY) {
+                    flags.native_str_capacity_reachable = true;
+                }
+                if fact.has_flag(FLAG_HAS_RC_RETYPE) {
+                    flags.rc_retype_reachable = true;
+                }
                 if fact.has_flag(FLAG_HAS_INT_TO_PTR) {
                     flags.has_int_to_ptr = true;
                 }
@@ -2572,6 +2611,9 @@ fn run_partition_heap_reachability_dense(
                             }
                             StandardOperation::NativeStrFromVec => {
                                 flags.native_str_from_vec_reachable = true;
+                            }
+                            StandardOperation::NativeStrCapacity => {
+                                flags.native_str_capacity_reachable = true;
                             }
                             _ => {}
                         }
@@ -3136,6 +3178,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
 
     let default_opt = opts.is_optimized() && allocator_provider == AllocatorProvider::Default;
     let mut typed_heap_enabled = default_opt;
+    let mut skip_rc_alloc_slice = typed_heap_enabled;
     let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
     let mut skip_native_vec = typed_heap_enabled;
     let mut observed_tier_a_byte_retype = false;
@@ -3154,6 +3197,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
 
         let policy = InterceptedOpPolicy {
             typed_heap: typed_heap_enabled,
+            rc_alloc_slice: skip_rc_alloc_slice,
             native_string: skip_native_string,
             native_vec: skip_native_vec,
             fat_str,
@@ -3199,6 +3243,10 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
         };
 
         let next_typed = typed_heap_enabled && !eff_non_rc_raw_alloc && !byte_buf_retyped_on_tier_a;
+        let next_rc_alloc_slice = next_typed
+            && skip_rc_alloc_slice
+            && !reach.rc_retype_reachable
+            && !reach.has_fallback_fn;
         let next_vec = next_typed
             && skip_native_vec
             && !reach.vec_internally_accessed
@@ -3206,6 +3254,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
         let next_string = skip_native_string && !reach.string_internally_accessed;
 
         if next_typed == typed_heap_enabled
+            && next_rc_alloc_slice == skip_rc_alloc_slice
             && next_string == skip_native_string
             && next_vec == skip_native_vec
         {
@@ -3291,7 +3340,11 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                         typed_heap_enabled: typed_heap_mode.is_unregistered(),
                         typed_heap_mode,
                         native_string_enabled: next_string,
+                        string_capacity_observed: reach.native_str_capacity_reachable
+                            || reach.native_str_into_bytes_reachable
+                            || reach.has_fallback_fn,
                         native_vec_enabled: next_vec,
+                        rc_retype_reachable: reach.rc_retype_reachable || reach.has_fallback_fn,
                         raw_alloc_reachable: effective_raw_alloc.any(),
                         non_rc_raw_alloc_reachable: effective_raw_alloc.non_rc(),
                         any_boxed: boxes.any_boxed,
@@ -3325,6 +3378,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
         }
 
         typed_heap_enabled = next_typed;
+        skip_rc_alloc_slice = next_rc_alloc_slice;
         skip_native_string = next_string;
         skip_native_vec = next_vec;
     }
@@ -3436,7 +3490,9 @@ pub(crate) fn hash_partition_heap_slice(
         typed_heap_enabled,
         typed_heap_mode: _,
         native_string_enabled,
+        string_capacity_observed,
         native_vec_enabled,
+        rc_retype_reachable,
         raw_alloc_reachable,
         non_rc_raw_alloc_reachable,
         any_boxed,
@@ -3471,7 +3527,9 @@ pub(crate) fn hash_partition_heap_slice(
         u8::from(*typed_heap_enabled),
         mode_tag,
         u8::from(*native_string_enabled),
+        u8::from(*string_capacity_observed),
         u8::from(*native_vec_enabled),
+        u8::from(*rc_retype_reachable),
         u8::from(*raw_alloc_reachable),
         u8::from(*non_rc_raw_alloc_reachable),
         u8::from(*any_boxed),

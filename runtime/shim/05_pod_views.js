@@ -256,8 +256,10 @@ globalThis.__rt._pod_view_of = null;
 globalThis.__rt.pod_view = (p, readFn, writeFn) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) return p;
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
-  const isFieldKey = typeof p.$o === "string";
-  const srcBuf = isFieldKey ? globalThis.__rt._field_view(p.$b, p.$o) : p.$b;
+  const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  const srcBuf = isFieldKey
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
   const off = isFieldKey ? 0 : p.$o;
   const parseIdx = globalThis.__rt._parse_idx;
   const vs = globalThis.__rt._view_sym;
@@ -448,8 +450,10 @@ globalThis.__rt.pod_stride_view = (p, fromSize, toSize, packFrom, unpackTo, pack
   if (p === null || typeof p !== "object" || p.$b === undefined) return p;
   if (typeof p.$b === "number") return (p.$b + (typeof p.$o === "number" ? p.$o * fromSize : 0)) >>> 0;
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
-  const isFieldKey = typeof p.$o === "string";
-  const srcBuf = isFieldKey ? globalThis.__rt._field_view(p.$b, p.$o) : p.$b;
+  const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  const srcBuf = isFieldKey
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
   const baseByte = (isFieldKey ? 0 : p.$o) * fromSize;
   const writeBack = (idx, val) => {
     const inBytes = packTo(val);
@@ -571,8 +575,8 @@ globalThis.__rt.pod_window_slot = (p, w) => {
   if (p === null || typeof p !== "object") return p;
   const width = w === undefined ? 1 : w;
   if (p.$fp !== undefined) return p;
-  if (typeof p.$o === "string") {
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $w: width };
+  if (typeof p.$o === "string" || p.$f === 1) {
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $w: width };
   }
   if (
     w === undefined &&
@@ -1225,7 +1229,7 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
           }
           let elemVal, off;
           if (single) {
-            elemVal = buf[key];
+            elemVal = singleIsStr && !Object.prototype.hasOwnProperty.call(buf, key) ? undefined : buf[key];
             off = idx;
           } else {
             const elem = Math.floor(idx / size);
@@ -1363,8 +1367,15 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
   }
   const dagSig = globalThis.__rt._dag_sig(dag);
   const bv = _has_byte_views ? globalThis.__rt._byte_view_of.get(p.$b) : undefined;
-  if (bv !== undefined && bv.dag !== undefined && bv.dagSig === dagSig && bv.size === size && bv.key === undefined && p.$o % size === 0) {
-    return { $b: bv.buf, $o: p.$o / size };
+  if (bv !== undefined && bv.dag !== undefined && bv.dagSig === dagSig && bv.size === size) {
+    if (bv.key !== undefined && p.$o === 0) {
+      return p.$pr !== undefined
+        ? { $b: bv.buf, $o: bv.key, $pr: p.$pr, $ps: p.$ps }
+        : { $b: bv.buf, $o: bv.key };
+    }
+    if (bv.key === undefined && p.$o % size === 0) {
+      return { $b: bv.buf, $o: p.$o / size };
+    }
   }
   const block = globalThis.__rt._heap_block(p.$b);
   if (block !== undefined && (block.fresh || block.es !== 1)) {
@@ -1377,8 +1388,18 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
       (v) => globalThis.__rt._dag_clone(dag, root, v),
     );
   }
-  const buf = p.$b;
-  const baseOff = typeof p.$o === "number" ? p.$o : 0;
+  const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  let buf = isFieldKey
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
+  let baseOff = isFieldKey ? 0 : (typeof p.$o === "number" ? p.$o : 0);
+  if (globalThis.__rt._element_view_of !== null && buf !== null && typeof buf === "object") {
+    const ev = globalThis.__rt._element_view_of.get(buf);
+    if (ev !== undefined) {
+      buf = ev.buf;
+      baseOff += ev.off;
+    }
+  }
   if (globalThis.__rt._pod_unbytes === null) globalThis.__rt._pod_unbytes = new WeakMap();
   if (globalThis.__rt._pod_unbyte_of === null) globalThis.__rt._pod_unbyte_of = new WeakMap();
   if (globalThis.__rt._unbyte_elem_of === null) {
@@ -1462,19 +1483,23 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
 
 globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
   globalThis.__rt._bv_enable;
-  if (p === null || typeof p !== "object" || p.$b === undefined) return p;
+  if (p === null || typeof p !== "object" || p.$b === null || typeof p.$b !== "object") return p;
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
   if (globalThis.__rt._pod_arr_views === null) globalThis.__rt._pod_arr_views = new WeakMap();
-  const srcBuf = p.$b;
+  const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  const srcBuf = isFieldKey
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
+  const off = isFieldKey ? 0 : p.$o;
   const wantSigned = !!signed;
   let views = globalThis.__rt._pod_arr_views.get(srcBuf);
   if (views === undefined) {
     views = new Map();
     globalThis.__rt._pod_arr_views.set(srcBuf, views);
   }
-  const cacheKey = (wantSigned ? "i:" : "u:") + size;
+  const cacheKey = (wantSigned ? "i:" : "u:") + size + ":" + globalThis.__rt._dag_sig(dag);
   let view = views.get(cacheKey);
-  if (view !== undefined) return { $b: view, $o: p.$o };
+  if (view !== undefined) return { $b: view, $o: off };
   const ub = globalThis.__rt._pod_unbyte_of !== null ? globalThis.__rt._pod_unbyte_of.get(srcBuf) : undefined;
   const root = dag.length - 1;
   const paths = ub === undefined ? _dag_byte_paths(dag, size) : null;
@@ -1596,7 +1621,7 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
   });
   views.set(cacheKey, view);
   globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
-  return { $b: view, $o: p.$o };
+  return { $b: view, $o: off };
 };
 
 globalThis.__rt.pod_byte_array_slice = (p, size, dag, signed) => {
@@ -2060,7 +2085,7 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
           if (idx >= cap) return undefined;
           let elemVal, off;
           if (single) {
-            elemVal = buf[key];
+            elemVal = singleIsStr && !Object.prototype.hasOwnProperty.call(buf, key) ? undefined : buf[key];
             off = idx;
           } else {
             const elem = Math.floor(idx / count);
@@ -2265,8 +2290,11 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
       if (ev.key === undefined && p.$o % count === 0) return { $b: ev.buf, $o: p.$o / count };
     }
   }
-  let buf = typeof p.$o === "string" ? globalThis.__rt._field_view(p.$b, p.$o) : p.$b;
-  let baseOff = typeof p.$o === "number" ? p.$o : 0;
+  const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  let buf = isFieldKey
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
+  let baseOff = isFieldKey ? 0 : (typeof p.$o === "number" ? p.$o : 0);
   if (globalThis.__rt._element_view_of !== null && buf !== null && typeof buf === "object") {
     const ev = globalThis.__rt._element_view_of.get(buf);
     if (ev !== undefined) {
@@ -2357,18 +2385,22 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
 };
 
 globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
-  if (p === null || typeof p !== "object" || p.$b === undefined) return p;
+  if (p === null || typeof p !== "object" || p.$b === null || typeof p.$b !== "object") return p;
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
   if (globalThis.__rt._pod_elem_arr_views === null) globalThis.__rt._pod_elem_arr_views = new WeakMap();
-  const srcBuf = p.$b;
+  const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  const srcBuf = isFieldKey
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
+  const off = isFieldKey ? 0 : p.$o;
   let views = globalThis.__rt._pod_elem_arr_views.get(srcBuf);
   if (views === undefined) {
     views = new Map();
     globalThis.__rt._pod_elem_arr_views.set(srcBuf, views);
   }
-  const cacheKey = String(count);
+  const cacheKey = count + ":" + globalThis.__rt._dag_sig(dag);
   let view = views.get(cacheKey);
-  if (view !== undefined) return { $b: view, $o: p.$o };
+  if (view !== undefined) return { $b: view, $o: off };
   const ub = globalThis.__rt._pod_unelem_of !== null ? globalThis.__rt._pod_unelem_of.get(srcBuf) : undefined;
   const root = dag.length - 1;
   const paths = ub === undefined ? _dag_elem_paths(dag, count) : null;
@@ -2486,7 +2518,7 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
   });
   views.set(cacheKey, view);
   globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
-  return { $b: view, $o: p.$o };
+  return { $b: view, $o: off };
 };
 
 globalThis.__rt.pod_elem_array_slice = (p, count, dag) => {
@@ -2862,7 +2894,7 @@ globalThis.__rt.thin = (p, size, signed) => {
       }
     }
     if (size === 1 && p.$b !== null && typeof p.$b === "object" && (typeof p.$o === "string" || p.$f === 1)) {
-      return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0 };
+      return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
     }
     return p;
   }
@@ -2884,7 +2916,7 @@ globalThis.__rt.thin = (p, size, signed) => {
   }
   const boxed = globalThis.__rt.box(p);
   if (size === 1 && (typeof boxed.$o === "string" || boxed.$f === 1)) {
-    return { $b: globalThis.__rt._field_view(boxed.$b, boxed.$o), $o: 0 };
+    return { $b: globalThis.__rt._field_view(boxed.$b, boxed.$o, boxed.$bo, boxed.$f === 1, boxed.$ps), $o: 0 };
   }
   return boxed;
 };
@@ -3058,6 +3090,17 @@ globalThis.__rt.unwindow = (p, width) => {
   }
   const buf = p.$b;
   const off = p.$o;
+  if (p.$s !== undefined) {
+    if (
+      width === 0 ||
+      width === undefined ||
+      off !== 0 ||
+      (!Array.isArray(buf) && !ArrayBuffer.isView(buf)) ||
+      (!Array.isArray(buf[0]) && !ArrayBuffer.isView(buf[0]))
+    ) {
+      return p;
+    }
+  }
   if (globalThis.__rt._chunk_view_of !== null && typeof off === "number" && buf !== null && typeof buf === "object") {
     const cv = globalThis.__rt._chunk_view_of.get(buf);
     if (cv !== undefined) {
@@ -3072,7 +3115,11 @@ globalThis.__rt.unwindow = (p, width) => {
         if (ev !== undefined) return { $b: ev.buf, $o: ev.off + off * ev.n };
       }
       if (off === 0) return { $b: held, $o: 0 };
-      const n = width !== undefined ? width : (held != null && typeof held === "object" ? held.length : 0);
+      const n = width !== undefined
+        ? width
+        : (held !== null && held !== undefined && typeof held === "object" && typeof held.length === "number"
+            ? held.length
+            : 0);
       return { $b: held, $o: off * n };
     }
     const held = buf[off];
@@ -3092,14 +3139,19 @@ globalThis.__rt.unwindow = (p, width) => {
     const sample = held !== undefined ? held : buf[0];
     const n = width !== undefined
       ? width
-      : (sample !== null && sample !== undefined && typeof sample === "object" ? sample.length : 0);
+      : (sample !== null && sample !== undefined && typeof sample === "object" && typeof sample.length === "number"
+          ? sample.length
+          : 0);
     if (n > 0) {
       return { $b: globalThis.__rt._flatten_view(buf, n), $o: off * n };
     }
     if (buf.length === 0) return { $b: buf, $o: 0 };
     return { $b: held, $o: 0 };
   }
-  const held = buf[off];
+  const held = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
+  if (held === undefined && (width === 0 || p.$bo !== undefined)) {
+    return p;
+  }
   if (globalThis.__rt._element_view_of !== null && held !== null && typeof held === "object") {
     const ev = globalThis.__rt._element_view_of.get(held);
     if (ev !== undefined) return { $b: ev.buf, $o: ev.off };

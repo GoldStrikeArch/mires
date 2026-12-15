@@ -2860,10 +2860,34 @@ fn lower_partition_miss_batch(
     };
 
     let fallback_set: BTreeSet<JsName> = fallback_offered.iter().cloned().collect();
+    let has_custom_allocator = crate::opt::tail_call::table_has_custom_allocator(table);
 
     let mut funcs = if fallback_offered.is_empty() {
         BTreeMap::new()
     } else if let Some(mut all_funcs) = pre_built_funcs {
+        all_funcs.retain(|name, _| miss_set.contains(name));
+        let mut empty_repr = BTreeMap::new();
+        let drop_stats = crate::opt::tail_call::eliminate_recursive_drop_glue(
+            table,
+            &mut all_funcs,
+            &mut empty_repr,
+            Some(&fallback_set),
+            crate::opt::tail_call::DropGlueTcoOptions {
+                has_custom_allocator,
+                allow_cross_universe: false,
+            },
+        );
+        if !drop_stats.new_callees.is_empty() {
+            let extra: Vec<JsName> = drop_stats.new_callees.into_iter().collect();
+            refresh_index_entries_for_names(
+                table,
+                &extra,
+                &core_crate_ids,
+                &mut items_idx,
+                &mut drop_glue_idx,
+                &mut vtables_idx,
+            );
+        }
         all_funcs.retain(|name, _| fallback_set.contains(name));
         all_funcs
     } else {
@@ -2935,8 +2959,62 @@ fn lower_partition_miss_batch(
             crate::opt::type_id_fold::fold_const_type_id_branches(table, live, &mut built);
             built.retain(|name, _| fallback_set.contains(name));
         }
+        let drop_helpers = crate::opt::tail_call::collect_box_drop_wrapper_callees(
+            table,
+            &fallback_offered,
+            Some(&miss_set),
+        );
+        if !drop_helpers.is_empty() {
+            let to_build: Vec<JsName> = drop_helpers
+                .into_iter()
+                .filter(|h| !built.contains_key(h))
+                .collect();
+            if !to_build.is_empty() {
+                let extra_ctx = Ctx {
+                    opts,
+                    items: &items_idx,
+                    drop_glue: &drop_glue_idx,
+                    vtables: &vtables_idx,
+                    byte_views: heap_state.byte_views,
+                    heap: &heap_state.heap,
+                    fat_str: plan.fat_str,
+                    track_panic_unwind: plan.track_panic_unwind,
+                };
+                let extra_funcs = build_funcs(table, &to_build, &extra_ctx);
+                for (k, v) in extra_funcs {
+                    built.entry(k).or_insert(v);
+                }
+            }
+        }
+        let mut empty_repr = BTreeMap::new();
+        let drop_stats = crate::opt::tail_call::eliminate_recursive_drop_glue(
+            table,
+            &mut built,
+            &mut empty_repr,
+            Some(&fallback_set),
+            crate::opt::tail_call::DropGlueTcoOptions {
+                has_custom_allocator,
+                allow_cross_universe: false,
+            },
+        );
+        if !drop_stats.new_callees.is_empty() {
+            let extra: Vec<JsName> = drop_stats.new_callees.into_iter().collect();
+            refresh_index_entries_for_names(
+                table,
+                &extra,
+                &core_crate_ids,
+                &mut items_idx,
+                &mut drop_glue_idx,
+                &mut vtables_idx,
+            );
+        }
+        built.retain(|name, _| fallback_set.contains(name));
         built
     };
+
+    if !funcs.is_empty() {
+        let _ = crate::opt::tail_call::run_self_tail_calls(table, &mut funcs, None, None);
+    }
 
     let mut meta_by_item: BTreeMap<JsName, ItemMetaFacts> = BTreeMap::new();
     for (name, res) in &funcs {
@@ -4075,6 +4153,27 @@ impl<'a> PhaseABuilt<'a> {
     )]
     fn run_phase_o_and_b1(mut self) -> PhaseB1Planned<'a> {
         if !self.core.opts.is_optimized() {
+            crate::profile::time("lane.O.tail_call", || {
+                let has_custom_allocator =
+                    crate::opt::tail_call::table_has_custom_allocator(self.core.table);
+                let mut empty_repr = BTreeMap::new();
+                let _ = crate::opt::tail_call::eliminate_recursive_drop_glue(
+                    self.core.table,
+                    &mut self.funcs,
+                    &mut empty_repr,
+                    None,
+                    crate::opt::tail_call::DropGlueTcoOptions {
+                        has_custom_allocator,
+                        allow_cross_universe: true,
+                    },
+                );
+                let _ = crate::opt::tail_call::run_self_tail_calls(
+                    self.core.table,
+                    &mut self.funcs,
+                    None,
+                    None,
+                );
+            });
             return PhaseB1Planned {
                 core: self.core,
                 stage_a: self.stage_a,
@@ -4495,6 +4594,37 @@ impl<'a> PhaseABuilt<'a> {
             )
         });
         if fat_region.has_added_items() {
+            effects.mark_stale();
+        }
+        let tco_changed = crate::profile::time("lane.B1.tail_call", || {
+            let has_custom_allocator =
+                crate::opt::tail_call::table_has_custom_allocator(self.core.table);
+            let drop_stats = crate::opt::tail_call::eliminate_recursive_drop_glue(
+                self.core.table,
+                &mut self.funcs,
+                &mut repr.outcome_mut().bodies,
+                None,
+                crate::opt::tail_call::DropGlueTcoOptions {
+                    has_custom_allocator,
+                    allow_cross_universe: true,
+                },
+            );
+            let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+            let self_tco = crate::opt::tail_call::run_self_tail_calls(
+                self.core.table,
+                &mut self.funcs,
+                None,
+                None,
+            );
+            self.funcs.extend(excluded);
+            if !drop_stats.repr_bodies_replaced.is_empty() {
+                repr.outcome_mut()
+                    .touched
+                    .extend(drop_stats.repr_bodies_replaced.iter().cloned());
+            }
+            !drop_stats.funcs_transformed.is_empty() || !self_tco.is_empty()
+        });
+        if tco_changed {
             effects.mark_stale();
         }
         self.core.indexes.flat_i64_array = if FLAT_I64_ARRAY_LOWERING_READY
@@ -5167,6 +5297,35 @@ impl LaneCore<'_> {
             self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
         );
         if fat_region.has_added_items() {
+            effects.mark_stale();
+        }
+        let tco_changed = {
+            let has_custom_allocator =
+                crate::opt::tail_call::table_has_custom_allocator(self.table);
+            let drop_stats = crate::opt::tail_call::eliminate_recursive_drop_glue(
+                self.table,
+                &mut funcs,
+                &mut stage_b1.repr.outcome_mut().bodies,
+                None,
+                crate::opt::tail_call::DropGlueTcoOptions {
+                    has_custom_allocator,
+                    allow_cross_universe: true,
+                },
+            );
+            let excluded = remove_repr_bodies(&mut funcs, &stage_b1.repr.outcome().bodies);
+            let self_tco =
+                crate::opt::tail_call::run_self_tail_calls(self.table, &mut funcs, None, None);
+            funcs.extend(excluded);
+            if !drop_stats.repr_bodies_replaced.is_empty() {
+                stage_b1
+                    .repr
+                    .outcome_mut()
+                    .touched
+                    .extend(drop_stats.repr_bodies_replaced.iter().cloned());
+            }
+            !drop_stats.funcs_transformed.is_empty() || !self_tco.is_empty()
+        };
+        if tco_changed {
             effects.mark_stale();
         }
         stage_b1.effects = effects;

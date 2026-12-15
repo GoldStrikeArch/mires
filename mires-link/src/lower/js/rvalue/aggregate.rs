@@ -1,9 +1,10 @@
 //! Aggregate, fixed-array repeat, TypedArray construction, and byte-splat transmute folding.
 
 use crate::jir::decline::OpClass;
+use crate::opt::dynamic_witness::{self, WitnessPass};
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::evaluation::OperandEvaluation;
-use mires_jsast::jsast::{self, Expr, Stmt};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_object::jir::semantic::CastKind;
 use mires_object::jir::types::{
     AdtKind, FieldKey, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable,
@@ -293,6 +294,32 @@ impl<'a> JsCx<'a> {
                     if is_fresh_zero_byte_ta(&val, *len) {
                         continue;
                     }
+                    let val = if dynamic_witness::enabled() {
+                        let v_id = if matches!(&val, Expr::Ident(_)) {
+                            val
+                        } else {
+                            let tmp = self.alloc_temp();
+                            seq.push(jsast::assign(jsast::AssignTarget::ident(tmp.clone()), val));
+                            jsast::id(tmp)
+                        };
+                        let cond = jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::Ne, v_id.clone(), Expr::Null),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(v_id.clone(), "length"),
+                                jsast::num(*len as f64),
+                            ),
+                        );
+                        seq.push(dynamic_witness::js_shadow_abort_expr(
+                            WitnessPass::PodFlat,
+                            "PodFlat Aggregate SubBytes length violated",
+                            cond,
+                        ));
+                        v_id
+                    } else {
+                        val
+                    };
                     let mut args = vec![val];
                     if *offset > 0 {
                         args.push(jsast::num(*offset as f64));

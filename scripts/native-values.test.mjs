@@ -3177,3 +3177,264 @@ test("compare_bytes same-buffer Int8Array unsigned order, slice_sort_str _boxes 
     else globalThis[ukey] = prevUst;
   }
 });
+
+test("NativeString amortized capacity growth (BUG-UPSTREAM-008)", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+  vm.runInContext(shimSource, ctx);
+  const localRt = ctx.__rt;
+
+  // Matches upstream src/tools/miri/tests/pass/heap.rs + clear() preservation.
+  const s = { s: "", cap: 0 };
+  localRt.nstr_push(s, "");
+  assert.equal(s.s, "");
+  assert.equal(s.cap, 0, "empty push into empty String must stay cap 0");
+
+  localRt.nstr_push(s, "foobar");
+  assert.equal(s.s.length, 6);
+  assert.equal(s.cap, 8);
+
+  s.s = "";
+  assert.equal(s.cap, 8, "clear() must retain amortized capacity 8");
+
+  localRt.nstr_push(s, "foobar");
+  assert.equal(s.cap, 8);
+  localRt.nstr_push(s, "baz");
+  assert.equal(s.s.length, 9);
+  assert.equal(s.cap, 16);
+
+  // Pre-sized with_capacity(4) stays 4 while len <= 4, then doubles to 8.
+  const s2 = localRt.nstr_with_cap(4);
+  localRt.nstr_push(s2, "ok");
+  assert.equal(s2.cap, 4);
+  localRt.nstr_push(s2, "!!!");
+  assert.equal(s2.s.length, 5);
+  assert.equal(s2.cap, 8);
+
+  // nstr_grow updates cap after direct .s assignment (replace_range / clone_from).
+  const s3 = { s: "hello!", cap: 0 };
+  localRt.nstr_grow(s3);
+  assert.equal(s3.cap, 8);
+
+  // nstr_reserve uses amortized RawVec growth and rejects > isize::MAX.
+  const s4 = { s: "", cap: 0 };
+  localRt.nstr_reserve(s4, 3);
+  assert.equal(s4.cap, 8);
+  localRt.nstr_reserve(s4, 9);
+  assert.equal(s4.cap, 16);
+  assert.throws(() => localRt.nstr_reserve(s4, 2147483648));
+});
+
+test("nv_from_raw_ta and nv_from_raw_arr preserve buffer pointer identity across conversions", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  for (const enableBv of [false, true]) {
+    const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+    vm.runInContext(shimSource, ctx);
+    const localRt = ctx.__rt;
+    if (!enableBv) localRt._bv = null;
+    assert.equal(localRt._bv !== null, enableBv);
+
+    // 1. Box<[usize]> (JS Array) -> nv_from_raw_ta (Uint32Array): ptr_eq, addr (post-mint),
+    //    offset_from, ptr_cmp, and $pr cast wrappers all agree.
+    const arr = [1, 2, 3];
+    const srcPtr = { $b: arr, $o: 0 };
+    const boxedSrcPtr = localRt.box(arr);
+    const vec = localRt.nv_from_raw_ta(srcPtr, 3, 3, 4);
+    assert.equal(vec.buf.constructor.name, "Uint32Array");
+    assert.deepEqual(Array.from(vec.buf), [1, 2, 3]);
+    const sinkPtr = { $b: vec.buf, $o: 0 };
+
+    assert.equal(localRt.ptr_eq(srcPtr, sinkPtr), true, `enableBv=${enableBv}: ptr_eq(src, sink)`);
+    assert.equal(localRt.ptr_eq(sinkPtr, srcPtr), true, `enableBv=${enableBv}: ptr_eq(sink, src)`);
+    assert.equal(localRt.ptr_eq(boxedSrcPtr, sinkPtr), true, `enableBv=${enableBv}: ptr_eq(boxedSrc, sink)`);
+    assert.equal(
+      localRt.ptr_eq({ $b: arr, $o: 2 }, { $b: vec.buf, $o: 2 }),
+      true,
+      `enableBv=${enableBv}: non-zero element offset ptr_eq`,
+    );
+    assert.equal(
+      localRt.ptr_eq({ $b: arr, $o: 0 }, { $b: vec.buf, $o: 1 }),
+      false,
+      `enableBv=${enableBv}: differing offsets must not match`,
+    );
+    assert.equal(
+      localRt.ptr_eq(localRt.erase(srcPtr, 4), localRt.erase(sinkPtr, 4)),
+      true,
+      `enableBv=${enableBv}: cast::<()> ($pr) ptr_eq`,
+    );
+    assert.equal(localRt.addr(srcPtr, 4), localRt.addr(sinkPtr, 4), `enableBv=${enableBv}: post-mint addr`);
+    assert.equal(localRt.addr(boxedSrcPtr, 4), localRt.addr(sinkPtr, 4), `enableBv=${enableBv}: boxed addr`);
+    assert.equal(
+      localRt.addr({ $b: vec.buf, $o: 2 }, 4) - localRt.addr(srcPtr, 4),
+      8,
+      `enableBv=${enableBv}: element stride after conversion`,
+    );
+    assert.equal(localRt.offset_from({ $b: vec.buf, $o: 2 }, srcPtr), 2);
+    assert.equal(localRt.ptr_cmp(srcPtr, sinkPtr, 4), 0);
+    assert.equal(localRt.ptr_cmp(srcPtr, { $b: vec.buf, $o: 1 }, 4), -1);
+
+    // 2. Reallocation creates a distinct backing buffer whose pointer no longer equals srcPtr.
+    assert.equal(localRt.nv_try_reserve_ta(vec, 3, 1, 4, false, 4, 536870911), true);
+    assert.equal(
+      localRt.ptr_eq(srcPtr, { $b: vec.buf, $o: 0 }),
+      false,
+      `enableBv=${enableBv}: reallocation must break pointer identity`,
+    );
+
+    // 3. Pre-minted address (before nv_from_raw_ta) + resolve_addr transfer to the live TypedArray.
+    const arr2 = [10, 20, 30];
+    const src2 = { $b: arr2, $o: 0 };
+    localRt.resolve_addr(0, 4); // activate _need_live_addrs
+    const preAddr = localRt.addr(src2, 4);
+    const vec2 = localRt.nv_from_raw_ta(src2, 3, 3, 4);
+    const sink2 = { $b: vec2.buf, $o: 0 };
+    assert.equal(localRt.addr(sink2, 4), preAddr, `enableBv=${enableBv}: pre-minted addr transferred`);
+    assert.equal(localRt.addr(src2, 4), preAddr, `enableBv=${enableBv}: pre-minted src addr stable`);
+    assert.equal(localRt.ptr_eq(preAddr, sink2), true, `enableBv=${enableBv}: ptr_eq(num, sink)`);
+    assert.equal(localRt.ptr_eq(preAddr, src2), true, `enableBv=${enableBv}: ptr_eq(num, src)`);
+    const resolved = localRt.resolve_addr(preAddr + 8, 4);
+    assert.equal(resolved.$b, vec2.buf, `enableBv=${enableBv}: resolve_addr points to live TypedArray`);
+    assert.equal(resolved.$o, 2);
+
+    // 4. Chained conversion (Array -> Uint32Array -> Array via nv_from_raw_arr) stays transitive.
+    const vec3 = localRt.nv_from_raw_arr(sink2, 3, 3, 4);
+    assert.ok(Array.isArray(vec3.buf));
+    const sink3 = { $b: vec3.buf, $o: 0 };
+    assert.equal(localRt.ptr_eq(src2, sink3), true, `enableBv=${enableBv}: transitive ptr_eq`);
+    assert.equal(localRt.addr(sink3, 4), preAddr, `enableBv=${enableBv}: transitive addr`);
+  }
+});
+
+test("unwindow and unwindow_slice preserve scaled ZST-array field offsets without NaN", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  for (const enableBv of [false, true]) {
+    const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+    vm.runInContext(shimSource, ctx);
+    const localRt = ctx.__rt;
+    if (!enableBv) localRt._bv = null;
+
+    // 1. Exact arrayvec<i32, 0> pattern: scaled ZST array field at byte offset 4 of boxed struct.
+    const self = { len: 0, xs: undefined };
+    const boxedSelf = localRt.box(self);
+    const base = localRt.addr(boxedSelf, 4);
+    const scaled = { $b: boxedSelf.$b, $o: 4, $s: 4 };
+
+    const sl = localRt.unwindow_slice(scaled, 0);
+    assert.equal(sl.$l, 0);
+    assert.equal(sl.$o, 4);
+    assert.equal(sl.$s, 4);
+    const erased = localRt.erase(sl, 4, "i32");
+    assert.equal(localRt.addr(erased, 1), base + 4, `enableBv=${enableBv}: erased addr must be base+4`);
+    assert.equal(localRt.addr(erased, 1) & 3, 0, `enableBv=${enableBv}: erased addr must stay 4-aligned`);
+    assert.equal(localRt.ptr_is_null(erased, 1), false, `enableBv=${enableBv}: erased ptr must be non-null`);
+    assert.equal(localRt.ptr_align_mask(erased, 1, 3), 0);
+
+    // 2. Direct unwindow(p, 0) and unwindow(p) on scaled non-array pointer keep byte offset intact.
+    const uw0 = localRt.unwindow(scaled, 0);
+    const uwUndef = localRt.unwindow(scaled);
+    assert.equal(localRt.addr(uw0, 4), base + 4);
+    assert.equal(localRt.addr(uwUndef, 4), base + 4);
+    assert.equal(localRt.ptr_is_null(uw0, 4), false);
+
+    // 3. Unscaled boxed non-array with non-zero offset never produces NaN offset.
+    const unscaledBoxed = { $b: boxedSelf.$b, $o: 2 };
+    const uwUnscaled = localRt.unwindow(unscaledBoxed);
+    assert.equal(Number.isNaN(uwUnscaled.$o), false);
+    assert.equal(uwUnscaled.$o, 0);
+
+    // 4. Non-boxed non-array buffer with non-zero offset never produces NaN offset.
+    const uwPlain = localRt.unwindow({ $b: [self, { len: 1, xs: undefined }], $o: 1 });
+    assert.equal(Number.isNaN(uwPlain.$o), false);
+    assert.equal(uwPlain.$o, 0);
+
+    // 5. Numeric-buffer slot through unwindow_slice stays valid.
+    const numSl = localRt.unwindow_slice({ $b: 4096, $o: 0 }, 0);
+    assert.equal(numSl.$b, 4096);
+    assert.equal(numSl.$o, 0);
+    assert.equal(numSl.$l, 0);
+    assert.equal(localRt.addr(numSl, 4), 4096);
+  }
+});
+
+test("pod_byte_array_ref/view, pod_elem_array_ref/view, and pod_unbyte_view work on string-keyed field slots", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  for (const enableBv of [false, true]) {
+    const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+    vm.runInContext(shimSource, ctx);
+    const localRt = ctx.__rt;
+    if (!enableBv) localRt._bv = null;
+
+    // 1. Exact hmac/streebog pattern: GenericArray<u8, U64> tracked as a parent struct field.
+    const block = { arr: Array.from({ length: 64 }, (_, i) => (i * 5) & 255) };
+    const parent = { pos: 0, block };
+    localRt._track_field(parent, "block", 8, 72);
+    const byteDag = [0, ["a", 0, 1, 64], ["s", [], [0, "arr", 1, 64]]];
+
+    const byteRef = localRt.pod_byte_array_ref(block, 64, byteDag, false);
+    assert.notEqual(byteRef, undefined);
+    assert.equal(byteRef.length, 64);
+    assert.equal(byteRef[0], 0);
+    assert.equal(byteRef[7], 35);
+    byteRef[7] = 0xcd;
+    assert.equal(block.arr[7], 0xcd);
+
+    // Signed byte view on the same field slot does not collide with unsigned cache entry.
+    const signedRef = localRt.pod_byte_array_ref(block, 64, byteDag, true);
+    assert.equal(signedRef[7], -51);
+
+    // Whole-field replacement on parent stays live-aliased through byteRef.
+    const replacement = { arr: Array.from({ length: 64 }, (_, i) => (200 - i) & 255) };
+    parent.block = replacement;
+    assert.equal(byteRef[0], 200);
+    assert.equal(byteRef[7], 193);
+
+    // Direct pod_byte_array_view on string-keyed field slot supports reads, writes, whole-slot
+    // overwrite, and exact field address preservation.
+    const fieldSlot = { $b: parent, $o: "block", $f: 1, $bo: 8, $ps: 72 };
+    const viewSlot = localRt.pod_byte_array_view(fieldSlot, 64, byteDag, false);
+    assert.equal(viewSlot.$b[viewSlot.$o][3], 197);
+    assert.equal(localRt.addr(viewSlot, 64), localRt.addr(fieldSlot, 64));
+    const overwritten = Array.from({ length: 64 }, (_, i) => i & 255);
+    viewSlot.$b[viewSlot.$o] = overwritten;
+    assert.equal(parent.block.arr[12], 12);
+    assert.equal(parent.block.arr[63], 63);
+
+    // Sibling field with a different layout on the same parent never collides in cache.
+    const sibling = { a: 0x11, b: 0x22, c: 0x33, d: 0x44 };
+    parent.other = sibling;
+    localRt._track_field(parent, "other", 72, 76);
+    const otherDag = [0, ["s", [], [0, "a", 0, 1], [1, "b", 0, 1], [2, "c", 0, 1], [3, "d", 0, 1]]];
+    const otherRef = localRt.pod_byte_array_ref(sibling, 4, otherDag, false);
+    assert.deepEqual([otherRef[0], otherRef[1], otherRef[2], otherRef[3]], [0x11, 0x22, 0x33, 0x44]);
+
+    // 2. pod_elem_array_ref / pod_elem_array_view on string-keyed field slot.
+    const eBlock = { arr: [10, 20, 30, 40] };
+    const eParent = { head: 1, block: eBlock };
+    localRt._track_field(eParent, "block", 4, 20);
+    const elemDag = [0, ["a", 0, 1, 4], ["s", [], [0, "arr", 1, 4]]];
+    const elemRef = localRt.pod_elem_array_ref(eBlock, 4, elemDag);
+    assert.notEqual(elemRef, undefined);
+    assert.equal(elemRef.length, 4);
+    assert.equal(elemRef[1], 20);
+    elemRef[1] = 222;
+    assert.equal(eBlock.arr[1], 222);
+
+    const eFieldSlot = { $b: eParent, $o: "block", $f: 1, $bo: 4, $ps: 20 };
+    const eViewSlot = localRt.pod_elem_array_view(eFieldSlot, 4, elemDag);
+    assert.equal(eViewSlot.$b[eViewSlot.$o][1], 222);
+    assert.equal(localRt.addr(eViewSlot, 16), localRt.addr(eFieldSlot, 16));
+
+    // 3. pod_unbyte_view on string-keyed 1-byte field slot and round-trip from keyed pod_byte_view.
+    const byteHolder = { pad: 0, raw: 0x5a };
+    const wrapDag = [0, ["s", [], [0, "_0", 0, 1]]];
+    const unbyteSlot = localRt.pod_unbyte_view({ $b: byteHolder, $o: "raw", $bo: 1 }, 1, wrapDag);
+    assert.equal(unbyteSlot.$b[unbyteSlot.$o]._0, 0x5a);
+    unbyteSlot.$b[unbyteSlot.$o]._0 = 0x7e;
+    assert.equal(byteHolder.raw, 0x7e);
+
+    const pbv = localRt.pod_byte_view({ $b: parent, $o: "other", $f: 1 }, 4, otherDag, false);
+    const roundTrip = localRt.pod_unbyte_view(pbv, 4, otherDag);
+    assert.equal(roundTrip.$b, parent);
+    assert.equal(roundTrip.$o, "other");
+  }
+});

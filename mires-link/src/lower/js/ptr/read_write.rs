@@ -1,6 +1,7 @@
 //! Pointer dereference read/write, slot-struct/array inline overwrite fast paths, and
 //! little-endian bitwise byte load/store lowering.
 
+use crate::opt::dynamic_witness::{self, WitnessPass};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, PtrProp};
 use mires_object::jir::types::{
@@ -1016,6 +1017,26 @@ impl<'a> JsCx<'a> {
             jsast::id(name)
         };
         let end = add_const_offset(&off_expr, length);
+        if dynamic_witness::enabled() {
+            let cond = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ne, buf_expr.clone(), Expr::Null),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::Ge, off_expr.clone(), jsast::num(0.0)),
+                    jsast::binary(
+                        BinOp::Le,
+                        end.clone(),
+                        jsast::member(buf_expr.clone(), "length"),
+                    ),
+                ),
+            );
+            seq.push(dynamic_witness::js_shadow_abort_expr(
+                WitnessPass::PodFlat,
+                "PodFlat window slice bounds violated",
+                cond,
+            ));
+        }
         let sliced = jsast::method_call(buf_expr.clone(), "slice", vec![off_expr, end]);
         let is_ta = is_typed_array_of(&buf_expr, pf_elem.ta_ctor());
         let wrapped = jsast::new(jsast::id(pf_elem.ta_ctor()), vec![sliced.clone()]);

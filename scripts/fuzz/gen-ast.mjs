@@ -11,6 +11,15 @@
 //   * Random Type Graph: structs (1-6 fields, nested, Copy and non-Copy with DropGuard), enums
 //     (2-12 variants with unit/tuple/struct payloads, negative #[repr(i32)] discriminants, nested
 //     Option/Result/NonZero), tuples, fixed arrays, and a non-escaping flat SoaNode for Vec<SoaNode>.
+//   * Traits, Generics & Trait Objects: traits with associated types & default methods, generic
+//     wrappers & functions with trait bounds + turbofish calls, `&dyn Trait` slices/nested calls,
+//     `&mut dyn Trait` stateful loops, and `Box<dyn Trait>` with vtable Drop glue.
+//   * Closures & Higher-Order Functions: `Fn`, `FnMut`, `FnOnce` capturing by `&`, `&mut`, and
+//     `move`, stored/invoked in loops, generic HOFs, `&mut dyn FnMut`, and closure factories.
+//   * Iterator Chains: `.iter()`, `.enumerate()`, `.filter()`, `.map()`, `.zip()`, `.flat_map()`,
+//     `.take()`, `.skip()`, `.fold()`, `.rev()`, `.chunks()`, `.windows()`, and `.collect::<Vec<_>>()`.
+//   * Formatting (`core::fmt`): custom `Display` + `Debug`, width/fill/align/precision/hex/sign,
+//     `write!` into fixed stack `fmt::Write` buffer (`no_std`) and `format!`/`String` (`std`).
 //   * Random Call Graph: 3-8 helper functions with value, &T, &mut T, slice, and closure
 //     (impl Fn/FnMut/FnOnce) parameters, bounded direct & mutual recursion (fuel counters).
 //   * Random Nested Expressions: depth-bounded expression trees across all integer widths
@@ -19,14 +28,16 @@
 //   * Random Structured + Irreducible-Friendly CFGs: fuel-bounded for/while/loop, labeled
 //     `'l: loop` with `break 'l val` / `continue 'l`, nested match with guards, early return,
 //     and DropGuard drop-order logging across every exit path.
+//   * Richer 64-bit Digest Observation: mixes `i64`/`u64`, canonical `f64::to_bits()`, formatted
+//     byte hashes, iterator outputs, and drop-order hashes without hashing raw `usize`/pointers.
 //   * Two modes:
 //       --mode no_std (default): `#![no_std]` `#![no_main]` + `extern crate alloc` + wasm32 bump
 //         allocator, compatible with LLVM wasm32 vs `scripts/compile_core.sh`.
 //       --mode std: full `std` crate compatible with native `rustc` vs `compile_core.sh` /
-//         `cargo mires`, adding `catch_unwind` panics + Drop counts, constant-hash collision
-//         `HashMap`/`HashSet`, 200+-key `BTreeMap` splits/merges, `PathBuf` + `Cursor`/`BufWriter`,
-//         `f32`/`f64` transcendental math, and multi-yield `async` futures with cancellation drops
-//         and references across `.await`.
+//         `cargo mires`, adding `Rc<RefCell<...>>` + `Weak` graphs, `catch_unwind` panics +
+//         deterministic `Rc<RefCell<Vec<u32>>>` drop-during-unwind sentinels, constant-hash
+//         collision `HashMap`/`HashSet`, 200+-key `BTreeMap` splits/merges, `PathBuf` +
+//         `Cursor`/`BufWriter`, `f32`/`f64` transcendental math, and multi-yield `async` futures.
 
 const argv = process.argv.slice(2)
 const seed = Number(argv[0])
@@ -246,6 +257,52 @@ function digestExpr(ty, valExpr, isRef = false) {
   }
 }
 
+// Helper to digest any expression into a full 64-bit u64 (preserving i64/u64/i128/u128/f64 bits).
+function digest64Expr(ty, valExpr, isRef = false) {
+  const v = isRef ? `(*${valExpr})` : `(${valExpr})`
+  const refV = isRef ? `(${valExpr})` : `(&(${valExpr}))`
+  switch (ty.kind) {
+    case 'int': {
+      const w = ty.name
+      if (w === 'u64') return v
+      if (w === 'i64') return `(${v} as u64)`
+      if (w === 'i8' || w === 'i16' || w === 'i32' || w === 'isize') return `((${v} as i64) as u64)`
+      if (w === 'u8' || w === 'u16' || w === 'u32' || w === 'usize') return `(${v} as u64)`
+      if (w === 'i128' || w === 'u128') {
+        return `mix_u64(((${v} as u128) as u64), (((${v} as u128) >> 64) as u64))`
+      }
+      return `(${v} as u64)`
+    }
+    case 'bool':
+      return `(if ${v} { 0x9e37_79b9_7f4a_7c15u64 } else { 0x517c_c1b7_2722_0a95u64 })`
+    case 'char':
+      return `((${v} as u32) as u64)`
+    case 'float':
+      if (ty.name === 'f32') return `(canon_f32_bits(${v}) as u64)`
+      return `canon_f64_bits(${v})`
+    case 'nonzero':
+      return digest64Expr(ty.inner, `${v}.get()`, false)
+    case 'drop_guard':
+      return `((${refV}.tag as i64) as u64)`
+    case 'struct':
+      return `${ty.digest64Fn}(${refV})`
+    case 'enum':
+      return `${ty.digest64Fn}(${refV})`
+    case 'option':
+      return `(match ${refV} { Some(_x) => mix_u64(0x1111_2222_3333_4444u64, ${digest64Expr(ty.inner, '_x', true)}), None => 0x5555_6666_7777_8888u64 })`
+    case 'result':
+      return `(match ${refV} { Ok(_x) => mix_u64(0x1357_9bdf_2468_ace0u64, ${digest64Expr(ty.ok, '_x', true)}), Err(_e) => mix_u64(0xfedc_ba98_7654_3210u64, ${digest64Expr(ty.err, '_e', true)}) })`
+    case 'tuple': {
+      const parts = ty.elems.map((el, idx) => digest64Expr(el, `(&${refV}.${idx})`, true))
+      return parts.reduce((acc, p) => `mix_u64(${acc}, ${p})`)
+    }
+    case 'array':
+      return `{ let mut _ah = 0xcbf2_9ce4_8422_2325u64; let _ar = ${refV}; for _ae in _ar.iter() { _ah = mix_u64(_ah, ${digest64Expr(ty.elem, '_ae', true)}); } _ah }`
+    default:
+      return '0u64'
+  }
+}
+
 // --- Generate dedicated non-escaping SoaNode for Vec<SoaNode> ---
 const soaScalarChoices = [
   { name: 'f0', ty: T_INTS.i32 },
@@ -301,7 +358,8 @@ for (let si = 0; si < numStructs; si += 1) {
   const customDrop = !isCopy && chance(0.5)
   const hasDrop = customDrop || fields.some((f) => f.ty.hasDrop)
   const digestFn = `digest_struct_${si}`
-  const st = { kind: 'struct', name, fields, isCopy, hasDrop, customDrop, digestFn }
+  const digest64Fn = `digest64_struct_${si}`
+  const st = { kind: 'struct', name, fields, isCopy, hasDrop, customDrop, digestFn, digest64Fn }
 
   const deriveAttr = isCopy ? '#[derive(Clone, Copy)]\n' : ''
   typeDefLines.push(`${deriveAttr}struct ${name} {\n${fields.map((f) => `    ${f.name}: ${f.ty.name},`).join('\n')}\n}`)
@@ -313,7 +371,11 @@ for (let si = 0; si < numStructs; si += 1) {
   const bodyAcc = fields
     .map((f) => `    _acc = _acc.wrapping_mul(37).wrapping_add(${digestExpr(f.ty, `(&v.${f.name})`, true)});`)
     .join('\n')
-  typeDefLines.push(`#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    let mut _acc = ${(si + 1) * 17}i32;\n${bodyAcc}\n    _acc\n}`)
+  typeDefLines.push(`#[forbid(unsafe_code)]\n#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    let mut _acc = ${(si + 1) * 17}i32;\n${bodyAcc}\n    _acc\n}`)
+  const bodyAcc64 = fields
+    .map((f) => `    _acc = mix_u64(_acc, ${digest64Expr(f.ty, `(&v.${f.name})`, true)});`)
+    .join('\n')
+  typeDefLines.push(`#[forbid(unsafe_code)]\n#[inline(never)]\nfn ${digest64Fn}(v: &${name}) -> u64 {\n    let mut _acc = ${((si + 1) * 0x10101) >>> 0}u64 ^ 0xcbf2_9ce4_8422_2325u64;\n${bodyAcc64}\n    _acc\n}`)
 
   generatedStructs.push(st)
   allTypePool.push(st)
@@ -328,11 +390,13 @@ for (let si = 0; si < numStructs; si += 1) {
   const chosen = discrs.slice(0, count)
   const variants = chosen.map((d, idx) => ({ name: `T${idx}`, kind: 'unit', discr: d, fields: [] }))
   const digestFn = 'digest_signed_tag'
-  const en = { kind: 'enum', name, variants, isCopy: true, hasDrop: false, isReprI32: true, digestFn }
+  const digest64Fn = 'digest64_signed_tag'
+  const en = { kind: 'enum', name, variants, isCopy: true, hasDrop: false, isReprI32: true, digestFn, digest64Fn }
   typeDefLines.push(
     `#[repr(i32)]\n#[derive(Clone, Copy, PartialEq)]\nenum ${name} {\n${variants.map((v) => `    ${v.name} = ${v.discr},`).join('\n')}\n}`
   )
-  typeDefLines.push(`#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    (*v as i32).wrapping_mul(3).wrapping_add(1)\n}`)
+  typeDefLines.push(`#[forbid(unsafe_code)]\n#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    (*v as i32).wrapping_mul(3).wrapping_add(1)\n}`)
+  typeDefLines.push(`#[forbid(unsafe_code)]\n#[inline(never)]\nfn ${digest64Fn}(v: &${name}) -> u64 {\n    mix_u64(0x243f_6a88_85a3_08d3u64, ((*v as i32) as i64) as u64)\n}`)
   generatedEnums.push(en)
   copyTypePool.push(en)
   allTypePool.push(en)
@@ -388,7 +452,8 @@ for (let ei = 0; ei < numEnums; ei += 1) {
   const isCopy = wantCopy && variants.every((v) => v.fields.every((f) => f.ty.isCopy))
   const hasDrop = variants.some((v) => v.fields.some((f) => f.ty.hasDrop))
   const digestFn = `digest_enum_${ei}`
-  const en = { kind: 'enum', name, variants, isCopy, hasDrop, isReprI32: false, digestFn }
+  const digest64Fn = `digest64_enum_${ei}`
+  const en = { kind: 'enum', name, variants, isCopy, hasDrop, isReprI32: false, digestFn, digest64Fn }
 
   const deriveAttr = isCopy ? '#[derive(Clone, Copy)]\n' : ''
   const vLines = variants.map((v) => {
@@ -416,7 +481,27 @@ for (let ei = 0; ei < numEnums; ei += 1) {
     )
     return `        ${name}::${v.name} { ${binds.join(', ')} } => ${expr},`
   })
-  typeDefLines.push(`#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    match v {\n${arms.join('\n')}\n    }\n}`)
+  typeDefLines.push(`#[forbid(unsafe_code)]\n#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    match v {\n${arms.join('\n')}\n    }\n}`)
+
+  const arms64 = variants.map((v, idx) => {
+    const base = `0x${(((ei + 1) * 1009 + (idx + 1) * 17) >>> 0).toString(16)}u64`
+    if (v.kind === 'unit') return `        ${name}::${v.name} => ${base},`
+    if (v.kind === 'tuple') {
+      const binds = v.fields.map((_, k) => `t${k}`)
+      const expr = v.fields.reduce(
+        (acc, f, k) => `mix_u64(${acc}, ${digest64Expr(f.ty, binds[k], true)})`,
+        base
+      )
+      return `        ${name}::${v.name}(${binds.join(', ')}) => ${expr},`
+    }
+    const binds = v.fields.map((f) => f.name)
+    const expr = v.fields.reduce(
+      (acc, f) => `mix_u64(${acc}, ${digest64Expr(f.ty, f.name, true)})`,
+      base
+    )
+    return `        ${name}::${v.name} { ${binds.join(', ')} } => ${expr},`
+  })
+  typeDefLines.push(`#[forbid(unsafe_code)]\n#[inline(never)]\nfn ${digest64Fn}(v: &${name}) -> u64 {\n    match v {\n${arms64.join('\n')}\n    }\n}`)
 
   generatedEnums.push(en)
   allTypePool.push(en)
@@ -1331,7 +1416,7 @@ for (let fi = 0; fi < numFuncs; fi += 1) {
   bodyLines.push(`    ${retExpr}`)
 
   const inlineAttr = chance(0.65) ? '#[inline(never)]\n' : ''
-  funcDefLines.push(`${inlineAttr}fn ${fname}(${sigParams.join(', ')}) -> ${retTy.name} {\n${bodyLines.join('\n')}\n}`)
+  funcDefLines.push(`#[forbid(unsafe_code)]\n${inlineAttr}fn ${fname}(${sigParams.join(', ')}) -> ${retTy.name} {\n${bodyLines.join('\n')}\n}`)
 
   // Only expose functions whose fuel param (if recursive) gets capped to small values on call.
   if (!isRecursive) {
@@ -1352,7 +1437,8 @@ function buildCallWithFuel(hf, scope, depth, ctx) {
 
 // Add a mutually recursive pair (`ast_mrec_a` <-> `ast_mrec_b`) stressing spill registers & CFG!
 const mrecStruct = generatedStructs[0]
-funcDefLines.push(`#[inline(never)]
+funcDefLines.push(`#[forbid(unsafe_code)]
+#[inline(never)]
 fn ast_mrec_a(a: &mut ${mrecStruct.name}, b: &mut ${mrecStruct.name}, fuel: u32) -> i32 {
     let _dg = DropGuard { tag: ${allocDropTag()}i32 };
     let h = ${mrecStruct.digestFn}(a).wrapping_add(${mrecStruct.digestFn}(b));
@@ -1363,6 +1449,7 @@ fn ast_mrec_a(a: &mut ${mrecStruct.name}, b: &mut ${mrecStruct.name}, fuel: u32)
     h.wrapping_mul(3).wrapping_add(sub)
 }
 
+#[forbid(unsafe_code)]
 #[inline(never)]
 fn ast_mrec_b(x: &mut ${mrecStruct.name}, y: &mut ${mrecStruct.name}, fuel: u32) -> i32 {
     let _dg = DropGuard { tag: ${allocDropTag()}i32 };
@@ -1373,6 +1460,657 @@ fn ast_mrec_b(x: &mut ${mrecStruct.name}, y: &mut ${mrecStruct.name}, fuel: u32)
     let sub = ast_mrec_a(y, x, fuel - 1);
     h.wrapping_add(sub.wrapping_mul(5))
 }`)
+
+// ============================================================================
+// 5b. Traits & Generics, Trait Objects (dyn), Closures/HOFs, Iterators, Formatting
+// ============================================================================
+
+const traitS0 = generatedStructs[0]
+const traitS1 = generatedStructs[1]
+const traitESigned = generatedEnums[0]
+const traitE0 = generatedEnums[1]
+const traitE1 = generatedEnums[2]
+
+const computeMul = int(3, 19)
+const computeXor = int(100, 9999)
+const overrideS1Default = chance(0.5)
+const overrideE1Default = chance(0.5)
+const dynSalt = int(5, 97)
+const dynRounds = int(2, 4)
+const dynMutSteps = int(3, 6)
+const iterLenA = int(8, 13)
+const iterLenB = int(7, 12)
+const iterArrA = Array.from({ length: iterLenA }, () => int(-60, 60))
+const iterArrB = Array.from({ length: iterLenB }, () => int(-50, 50))
+const iterFilterMod = pick([2, 3, 4])
+const iterSkip = int(1, 2)
+const iterTake = int(3, 6)
+const iterChunk = int(2, 4)
+const iterWin = int(2, 3)
+const iterFlatMul = int(2, 7)
+const iterFlatXor = int(1, 31)
+const fmtWidth = int(7, 12)
+const fmtId = int(-999, 999)
+const fmtMask = int(16, 65535)
+const fmtWide = int(-50000, 50000)
+const fmtFrac = pick(['0.25', '-1.50', '3.75', '-12.125', '7.5', '0.0'])
+const fmtLabel = pick(['alpha', 'mires', 'fuzz-v2', 'rust_js', 'omega'])
+const closureMul = int(3, 13)
+const closureAdd = int(-40, 40)
+const closureLoops = int(3, 6)
+
+const advancedConstructItems = `
+// --- Traits & Generics (associated types, default methods, generic wrappers, turbofish) ---
+#[forbid(unsafe_code)]
+trait AstCompute {
+    type Acc: Copy;
+    fn seed_acc(&self) -> Self::Acc;
+    fn step_acc(&self, acc: Self::Acc, k: i32) -> Self::Acc;
+    fn finish_acc(&self, acc: Self::Acc) -> i64;
+
+    fn compute_chain(&self, k: i32, steps: u32) -> i64 {
+        let mut acc = self.seed_acc();
+        let mut i = 0u32;
+        while i < steps {
+            let delta = k.wrapping_add((i as i32).wrapping_mul(${computeMul}i32));
+            acc = self.step_acc(acc, delta);
+            i += 1;
+        }
+        self.finish_acc(acc) ^ ${computeXor}i64
+    }
+}
+
+struct AstPair<A, B> {
+    left: A,
+    right: B,
+}
+
+#[forbid(unsafe_code)]
+impl AstCompute for ${traitS0.name} {
+    type Acc = i64;
+    fn seed_acc(&self) -> i64 {
+        ${traitS0.digest64Fn}(self) as i64
+    }
+    fn step_acc(&self, acc: i64, k: i32) -> i64 {
+        acc.wrapping_mul(31).wrapping_add(k as i64).wrapping_add(${traitS0.digestFn}(self) as i64)
+    }
+    fn finish_acc(&self, acc: i64) -> i64 {
+        acc.rotate_left(7)
+    }
+}
+
+#[forbid(unsafe_code)]
+impl AstCompute for ${traitS1.name} {
+    type Acc = (i32, u32);
+    fn seed_acc(&self) -> (i32, u32) {
+        (${traitS1.digestFn}(self), (${traitS1.digest64Fn}(self) & 0xffff_ffff) as u32)
+    }
+    fn step_acc(&self, acc: (i32, u32), k: i32) -> (i32, u32) {
+        (acc.0.wrapping_add(k), acc.1.wrapping_mul(17).wrapping_add(k as u32))
+    }
+    fn finish_acc(&self, acc: (i32, u32)) -> i64 {
+        ((acc.0 as i64) << 16) ^ (acc.1 as i64)
+    }${
+  overrideS1Default
+    ? `
+    fn compute_chain(&self, k: i32, steps: u32) -> i64 {
+        let base = self.seed_acc();
+        let mut cur = base;
+        for s in 0..steps {
+            cur = self.step_acc(cur, k.wrapping_sub(s as i32));
+        }
+        self.finish_acc(cur).wrapping_add(1337i64)
+    }`
+    : ''
+}
+}
+
+#[forbid(unsafe_code)]
+impl AstCompute for ${traitESigned.name} {
+    type Acc = i32;
+    fn seed_acc(&self) -> i32 {
+        (*self as i32).wrapping_mul(5)
+    }
+    fn step_acc(&self, acc: i32, k: i32) -> i32 {
+        acc.wrapping_mul(7).wrapping_add(k)
+    }
+    fn finish_acc(&self, acc: i32) -> i64 {
+        acc as i64
+    }
+}
+
+#[forbid(unsafe_code)]
+impl AstCompute for ${traitE0.name} {
+    type Acc = u64;
+    fn seed_acc(&self) -> u64 {
+        ${traitE0.digest64Fn}(self)
+    }
+    fn step_acc(&self, acc: u64, k: i32) -> u64 {
+        mix_u64(acc, (k as i64) as u64)
+    }
+    fn finish_acc(&self, acc: u64) -> i64 {
+        acc as i64
+    }
+}
+
+#[forbid(unsafe_code)]
+impl AstCompute for ${traitE1.name} {
+    type Acc = i64;
+    fn seed_acc(&self) -> i64 {
+        ${traitE1.digest64Fn}(self) as i64
+    }
+    fn step_acc(&self, acc: i64, k: i32) -> i64 {
+        acc.wrapping_add((k as i64).wrapping_mul(13))
+    }
+    fn finish_acc(&self, acc: i64) -> i64 {
+        acc ^ 0x5a5a_1234i64
+    }${
+  overrideE1Default
+    ? `
+    fn compute_chain(&self, k: i32, steps: u32) -> i64 {
+        let mut a = self.seed_acc();
+        for i in 0..steps {
+            a = self.step_acc(a, k ^ (i as i32));
+        }
+        self.finish_acc(a).wrapping_mul(3)
+    }`
+    : ''
+}
+}
+
+#[forbid(unsafe_code)]
+impl<A: AstCompute, B: AstCompute> AstCompute for AstPair<A, B> {
+    type Acc = (i64, i64);
+    fn seed_acc(&self) -> (i64, i64) {
+        (self.left.compute_chain(3, 2), self.right.compute_chain(-5, 2))
+    }
+    fn step_acc(&self, acc: (i64, i64), k: i32) -> (i64, i64) {
+        (
+            acc.0.wrapping_add(self.left.compute_chain(k, 1)),
+            acc.1.wrapping_sub(self.right.compute_chain(k.wrapping_neg(), 1)),
+        )
+    }
+    fn finish_acc(&self, acc: (i64, i64)) -> i64 {
+        acc.0.wrapping_mul(19) ^ acc.1.rotate_right(5)
+    }
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn apply_compute<T: AstCompute>(x: &T, k: i32) -> i64 {
+    let a = x.compute_chain(k, 3);
+    let b = x.finish_acc(x.step_acc(x.seed_acc(), k.wrapping_add(7)));
+    a.wrapping_add(b)
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn combine_compute<A: AstCompute, B: AstCompute>(a: &A, b: &B, k: i32) -> i64 {
+    let va = apply_compute::<A>(a, k);
+    let vb = apply_compute::<B>(b, k.wrapping_mul(3).wrapping_add(1));
+    va.wrapping_mul(31).wrapping_add(vb)
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn fold_compute_slice<T: AstCompute>(xs: &[T], init: i32) -> i64 {
+    let mut acc = init as i64;
+    for (idx, item) in xs.iter().enumerate() {
+        let step = item.compute_chain(init.wrapping_add(idx as i32), 2);
+        acc = acc.wrapping_mul(17).wrapping_add(step);
+    }
+    acc
+}
+
+// --- Trait objects (&dyn Trait, &mut dyn Trait, Box<dyn Trait>) ---
+#[forbid(unsafe_code)]
+trait AstDynOp {
+    fn eval_dyn(&self, x: i32) -> i32;
+    fn mix_dyn_u64(&self, h: u64) -> u64 {
+        let v = self.eval_dyn((h as i32) ^ ${dynSalt}i32);
+        mix_u64(h, ((v as i64) as u64) ^ (self.dyn_tag() as u64))
+    }
+    fn dyn_tag(&self) -> u8;
+}
+
+struct DynScale {
+    factor: i32,
+    bias: i32,
+    guard: DropGuard,
+}
+
+#[forbid(unsafe_code)]
+impl AstDynOp for ${traitS0.name} {
+    fn eval_dyn(&self, x: i32) -> i32 {
+        ${traitS0.digestFn}(self).wrapping_add(x.wrapping_mul(3))
+    }
+    fn dyn_tag(&self) -> u8 { 11 }
+}
+
+#[forbid(unsafe_code)]
+impl AstDynOp for ${traitS1.name} {
+    fn eval_dyn(&self, x: i32) -> i32 {
+        ${traitS1.digestFn}(self).wrapping_sub(x)
+    }
+    fn dyn_tag(&self) -> u8 { 23 }
+}
+
+#[forbid(unsafe_code)]
+impl AstDynOp for ${traitESigned.name} {
+    fn eval_dyn(&self, x: i32) -> i32 {
+        (*self as i32).wrapping_mul(5).wrapping_add(x)
+    }
+    fn dyn_tag(&self) -> u8 { 37 }
+}
+
+#[forbid(unsafe_code)]
+impl AstDynOp for ${traitE0.name} {
+    fn eval_dyn(&self, x: i32) -> i32 {
+        ${traitE0.digestFn}(self) ^ x.rotate_left(3)
+    }
+    fn dyn_tag(&self) -> u8 { 41 }
+}
+
+#[forbid(unsafe_code)]
+impl AstDynOp for DynScale {
+    fn eval_dyn(&self, x: i32) -> i32 {
+        x.wrapping_mul(self.factor).wrapping_add(self.bias).wrapping_add(self.guard.tag)
+    }
+    fn dyn_tag(&self) -> u8 { 59 }
+}
+
+#[forbid(unsafe_code)]
+trait AstDynState {
+    fn step_mut(&mut self, delta: i32) -> i64;
+    fn read_state(&self) -> i64;
+}
+
+struct DynCounter {
+    val: i64,
+    step: i32,
+}
+
+struct DynToggle {
+    acc: i64,
+    flag: bool,
+    guard: DropGuard,
+}
+
+#[forbid(unsafe_code)]
+impl AstDynState for DynCounter {
+    fn step_mut(&mut self, delta: i32) -> i64 {
+        self.val = self.val.wrapping_add((delta.wrapping_mul(self.step)) as i64);
+        self.step = self.step.wrapping_add(1);
+        self.val
+    }
+    fn read_state(&self) -> i64 {
+        self.val ^ (self.step as i64)
+    }
+}
+
+#[forbid(unsafe_code)]
+impl AstDynState for DynToggle {
+    fn step_mut(&mut self, delta: i32) -> i64 {
+        self.flag = !self.flag;
+        if self.flag {
+            self.acc = self.acc.wrapping_mul(7).wrapping_add(delta as i64);
+        } else {
+            self.acc = self.acc.wrapping_sub((delta ^ self.guard.tag) as i64);
+        }
+        self.acc
+    }
+    fn read_state(&self) -> i64 {
+        self.acc.wrapping_add(if self.flag { 1 } else { -1 })
+    }
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn dispatch_dyn_one(obj: &dyn AstDynOp, k: i32, h: u64) -> u64 {
+    let e = obj.eval_dyn(k);
+    let m = obj.mix_dyn_u64(h ^ ((e as i64) as u64));
+    mix_u64(m, obj.dyn_tag() as u64)
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn dispatch_dyn_slice(objs: &[&dyn AstDynOp], rounds: u32, mut h: u64) -> u64 {
+    for r in 0..rounds {
+        for (idx, &obj) in objs.iter().enumerate() {
+            let k = (r as i32).wrapping_mul(11).wrapping_add(idx as i32);
+            h = dispatch_dyn_one(obj, k, h);
+        }
+    }
+    h
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn dispatch_dyn_mut_loop(obj: &mut dyn AstDynState, n: u32, seed_k: i32) -> i64 {
+    let mut acc = obj.read_state();
+    for i in 0..n {
+        let v = obj.step_mut(seed_k.wrapping_add((i as i32).wrapping_mul(5)));
+        acc = acc.wrapping_mul(13).wrapping_add(v);
+    }
+    acc ^ obj.read_state()
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn dispatch_boxed_dyn(items: Vec<Box<dyn AstDynOp>>, rounds: u32) -> u64 {
+    let mut h = 0x1234_5678_9abc_def0u64;
+    for r in 0..rounds {
+        for (i, item) in items.iter().enumerate() {
+            h = dispatch_dyn_one(item.as_ref(), (r as i32).wrapping_add(i as i32), h);
+        }
+    }
+    drop(items);
+    h
+}
+
+// --- Closures & Higher-Order Functions (Fn, FnMut, FnOnce, ref/mut/move, dyn FnMut) ---
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn hof_apply_fn<F: Fn(i32) -> i32>(f: &F, xs: &[i32]) -> i64 {
+    let mut acc = 0i64;
+    for &x in xs {
+        acc = acc.wrapping_mul(17).wrapping_add(f(x) as i64);
+    }
+    acc
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn hof_loop_fn_mut<F: FnMut(i32) -> i64>(mut f: F, n: u32, start: i32) -> i64 {
+    let mut out = 0i64;
+    for i in 0..n {
+        out = out.wrapping_add(f(start.wrapping_add(i as i32)));
+    }
+    out
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn hof_consume_once<F: FnOnce(i64) -> i64>(f: F, init: i64) -> i64 {
+    f(init.wrapping_mul(3).wrapping_add(7))
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn hof_dyn_fn_mut(f: &mut dyn FnMut(i32) -> i32, n: u32) -> i64 {
+    let mut acc = 1i64;
+    for i in 0..n {
+        acc = acc.wrapping_mul(29).wrapping_add(f((i as i32).wrapping_mul(3) - 4) as i64);
+    }
+    acc
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn make_affine_closure(mul: i32, add: i32) -> impl Fn(i32) -> i32 {
+    move |x: i32| x.wrapping_mul(mul).wrapping_add(add)
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn ast_section_closures(s0: &${traitS0.name}, d: &mut Digest64) {
+    let base_arr = [${int(-20, 20)}i32, ${int(-20, 20)}i32, ${int(-20, 20)}i32, ${int(-20, 20)}i32, ${int(-20, 20)}i32];
+    let s0_ref = s0;
+    // 1. Fn capturing by shared reference
+    let fn_by_ref = |x: i32| -> i32 {
+        let base = ${traitS0.digestFn}(s0_ref);
+        base.wrapping_add(x.wrapping_mul(${closureMul}i32)).wrapping_add(base_arr[(x.unsigned_abs() as usize) % base_arr.len()])
+    };
+    let r_fn = hof_apply_fn(&fn_by_ref, &base_arr);
+    d.mix_i64(r_fn);
+
+    // 2. FnMut capturing local state by &mut and passed both statically and as &mut dyn FnMut
+    let mut running = ${int(-30, 30)}i32;
+    let mut hits = 0i32;
+    {
+        let mut fn_mut_ref = |x: i32| -> i32 {
+            hits = hits.wrapping_add(1);
+            running = running.wrapping_mul(5).wrapping_add(x).wrapping_add(hits);
+            running
+        };
+        for step in 0..${closureLoops}i32 {
+            d.mix_i32(fn_mut_ref(step));
+        }
+        let r_dyn = hof_dyn_fn_mut(&mut fn_mut_ref, ${closureLoops}u32);
+        d.mix_i64(r_dyn);
+    }
+    d.mix_i32(running);
+    d.mix_i32(hits);
+
+    // 3. move FnMut owning state across loop invocations
+    let mut moved_acc = ${int(1, 100)}i64;
+    let r_move_mut = hof_loop_fn_mut(
+        move |x: i32| -> i64 {
+            moved_acc = moved_acc.wrapping_mul(11).wrapping_add(x as i64);
+            moved_acc
+        },
+        ${closureLoops}u32,
+        ${closureAdd}i32,
+    );
+    d.mix_i64(r_move_mut);
+
+    // 4. move FnOnce owning non-Copy DropGuard + Vec
+    let guard = DropGuard { tag: ${allocDropTag()}i32 };
+    let mut owned_v = Vec::new();
+    owned_v.push(${int(-15, 15)}i32);
+    owned_v.push(${int(-15, 15)}i32);
+    owned_v.push(${int(-15, 15)}i32);
+    let r_once = hof_consume_once(
+        move |seed_v: i64| -> i64 {
+            let mut sum = seed_v.wrapping_add(guard.tag as i64);
+            for x in owned_v {
+                sum = sum.wrapping_mul(7).wrapping_add(x as i64);
+            }
+            sum
+        },
+        r_fn,
+    );
+    d.mix_i64(r_once);
+
+    // 5. Closure factory + nested composition
+    let affine = make_affine_closure(${closureMul}i32, ${closureAdd}i32);
+    let composed = |x: i32| affine(x.wrapping_add(2)) ^ affine(x.wrapping_sub(3));
+    d.mix_i64(hof_apply_fn(&composed, &base_arr));
+    emit_u64(d.finish());
+}
+
+// --- Iterator Chains (.iter, .enumerate, .filter, .map, .zip, .flat_map, .take, .skip, .fold, .rev, .chunks, .windows, .collect) ---
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn ast_section_iterators(d: &mut Digest64) {
+    let arr_a: [i32; ${iterLenA}] = [${iterArrA.map((n) => `${n}i32`).join(', ')}];
+    let arr_b: [i32; ${iterLenB}] = [${iterArrB.map((n) => `${n}i32`).join(', ')}];
+
+    // 1. Pure fixed-array iterator chain: enumerate -> filter -> map -> skip -> take -> fold
+    let fold_a: i64 = arr_a
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(idx, v)| ((*idx as i32) + *v) % ${iterFilterMod}i32 != 0)
+        .map(|(idx, v)| (v as i64).wrapping_mul(13).wrapping_add(idx as i64))
+        .skip(${iterSkip})
+        .take(${iterTake})
+        .fold(17i64, |acc, x| acc.wrapping_mul(31).wrapping_add(x));
+    d.mix_i64(fold_a);
+
+    // 2. rev + zip over fixed arrays
+    let fold_rev_zip: i64 = arr_a
+        .iter()
+        .copied()
+        .rev()
+        .zip(arr_b.iter().copied())
+        .enumerate()
+        .map(|(i, (a, b))| ((a.wrapping_mul(b)) as i64).wrapping_add(i as i64))
+        .fold(0i64, |acc, x| acc.wrapping_mul(19) ^ x);
+    d.mix_i64(fold_rev_zip);
+
+    // 3. flat_map + filter + take + fold
+    let fold_flat: i64 = arr_b
+        .iter()
+        .copied()
+        .flat_map(|x| [x, x.wrapping_mul(${iterFlatMul}i32), x ^ ${iterFlatXor}i32])
+        .filter(|&x| x != 0)
+        .skip(1)
+        .take(${iterTake + 4})
+        .fold(99i64, |acc, x| acc.wrapping_mul(23).wrapping_add(x as i64));
+    d.mix_i64(fold_flat);
+
+    // 4. chunks + windows
+    let fold_chunks: i64 = arr_a
+        .chunks(${iterChunk})
+        .enumerate()
+        .map(|(ci, ch)| {
+            let s: i64 = ch.iter().copied().fold(ci as i64, |a, x| a.wrapping_mul(7).wrapping_add(x as i64));
+            s.wrapping_add(ch.len() as i64)
+        })
+        .fold(0i64, |acc, x| acc.wrapping_mul(37).wrapping_add(x));
+    d.mix_i64(fold_chunks);
+
+    let fold_windows: i64 = arr_b
+        .windows(${iterWin})
+        .filter(|w| w[0] <= w[w.len() - 1] || (w[0] ^ w[w.len() - 1]) & 1 == 0)
+        .map(|w| w.iter().copied().fold(1i64, |a, x| a.wrapping_mul(11).wrapping_add(x as i64)))
+        .fold(0i64, |acc, x| acc ^ x.rotate_left(3));
+    d.mix_i64(fold_windows);
+
+    // 5. collect::<Vec<_>>() + rev/zip/into_iter
+    let collected: Vec<i64> = arr_a
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, v)| *v % 2 == 0 || *v > 0)
+        .map(|(i, v)| (v as i64).wrapping_mul(5).wrapping_sub(i as i64))
+        .flat_map(|v| [v, v.wrapping_add(11)])
+        .skip(1)
+        .take(${iterTake + 3})
+        .collect::<Vec<i64>>();
+    d.mix_u64(collected.len() as u64);
+    let zipped_vec: Vec<(i64, i32)> = collected
+        .iter()
+        .copied()
+        .rev()
+        .zip(arr_b.iter().copied())
+        .collect::<Vec<(i64, i32)>>();
+    d.mix_u64(zipped_vec.len() as u64);
+    for (a, b) in zipped_vec {
+        d.mix_i64(a.wrapping_add(b as i64));
+    }
+
+    // 6. Float iterator with canonical f64::to_bits() digesting
+    let floats: [f64; 6] = [1.25f64, -2.5f64, 0.5f64, 3.75f64, -0.0f64, 4.0f64];
+    let f_acc = floats
+        .iter()
+        .copied()
+        .map(|x| x * 1.5f64 - 0.25f64)
+        .fold(0x9e37_79b9_7f4a_7c15u64, |h, v| mix_u64(h, canon_f64_bits(v)));
+    d.mix_u64(f_acc);
+    emit_u64(fold_a as u64);
+    emit_u64(fold_rev_zip as u64);
+    emit_u64(f_acc);
+}
+
+// --- Formatting (core::fmt::Display, Debug, width/fill/align/precision/hex/sign, write! & format!) ---
+#[derive(Debug, Clone)]
+struct FmtSample {
+    id: i32,
+    mask: u32,
+    wide: i64,
+    frac: f64,
+    label: &'static str,
+}
+
+#[forbid(unsafe_code)]
+impl ${CORE_MOD}::fmt::Display for FmtSample {
+    fn fmt(&self, f: &mut ${CORE_MOD}::fmt::Formatter<'_>) -> ${CORE_MOD}::fmt::Result {
+        ${CORE_MOD}::write!(
+            f,
+            "[{:+06}|{:04x}|{:X}|{}|{:.2}|{:*<${fmtWidth}}]",
+            self.id, self.mask, self.mask, self.wide, self.frac, self.label
+        )
+    }
+}
+
+struct StackFmtBuf {
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl StackFmtBuf {
+    #[forbid(unsafe_code)]
+    fn new() -> Self {
+        Self { buf: [0u8; 512], len: 0 }
+    }
+    #[forbid(unsafe_code)]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+#[forbid(unsafe_code)]
+impl ${CORE_MOD}::fmt::Write for StackFmtBuf {
+    fn write_str(&mut self, s: &str) -> ${CORE_MOD}::fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn ast_section_formatting(d: &mut Digest64) {
+    use ${CORE_MOD}::fmt::Write as _;
+    let sample = FmtSample {
+        id: ${fmtId}i32,
+        mask: ${fmtMask}u32,
+        wide: ${fmtWide}i64,
+        frac: ${fmtFrac}f64,
+        label: "${fmtLabel}",
+    };
+    let mut sbuf = StackFmtBuf::new();
+    let _ = ${CORE_MOD}::write!(
+        &mut sbuf,
+        "disp={} dbg={:?} hex={:#x} oct={:o} bin={:b} pad={:_>${fmtWidth}} center={:^${fmtWidth}} sign={:+}",
+        sample,
+        sample,
+        sample.mask,
+        sample.mask,
+        sample.mask & 255,
+        sample.label,
+        sample.id,
+        sample.id
+    );
+    d.mix_bytes(sbuf.as_bytes());
+    let mut sbuf_hash = Digest64::new(0xfeed_face_cafe_beefu64);
+    sbuf_hash.mix_bytes(sbuf.as_bytes());
+    emit_u64(sbuf_hash.finish());${
+  mode === 'std'
+    ? `
+    let formatted = format!(
+        "std-fmt:{sample}|{:08X}|{:+07}|{:.3}|{:?}",
+        sample.mask, sample.id, sample.frac, sample
+    );
+    let mut dyn_str = String::new();
+    let _ = std::fmt::write(&mut dyn_str, format_args!("{}#{}", formatted.len(), sample));
+    d.mix_str(&formatted);
+    d.mix_str(&dyn_str);
+    let mut str_hash = Digest64::new(0xabcd_ef01_2345_6789u64);
+    str_hash.mix_str(&formatted);
+    str_hash.mix_str(&dyn_str);
+    emit_u64(str_hash.finish());`
+    : ''
+}
+}
+`
+funcDefLines.push(advancedConstructItems)
 
 // ============================================================================
 // 6. Entry Body: Random AST Driver + Non-Escaping SoA + Mode-Specific Stress
@@ -1386,6 +2124,8 @@ const entryCtx = {
   returnTy: null,
   inShortCircuit: false,
 }
+
+entryLines.push(`    let mut digest = Digest64::new(0x${(((seed + 1) * 0x9e3779b1) >>> 0).toString(16)}u64);`)
 
 // Seed root variables of every generated struct/enum + arrays so helper calls have rich &mut targets.
 for (let si = 0; si < generatedStructs.length; si += 1) {
@@ -1405,10 +2145,10 @@ entryScope.add('root_arr', makeArrayType(T_I32, 4), { isMut: true })
 entryLines.push(`    let mut root_s0_b: ${mrecStruct.name} = ${genExpr(mrecStruct, entryScope, 1, entryCtx)};`)
 entryScope.add('root_s0_b', mrecStruct, { isMut: true })
 
-// Run random CFG blocks inside `rust_entry`.
+// Run random CFG blocks inside `safe_rust_entry`.
 genStatements(entryLines, entryScope, 4, 2, entryCtx)
 
-// Explicitly invoke EVERY generated helper function at least once and print its digest!
+// Explicitly invoke EVERY generated helper function at least once and mix/print 32-bit & 64-bit digests!
 for (let hi = 0; hi < helperFuncs.length; hi += 1) {
   const hf = helperFuncs[hi]
   const call = buildCallWithFuel(hf, entryScope, 1, entryCtx)
@@ -1416,16 +2156,93 @@ for (let hi = 0; hi < helperFuncs.length; hi += 1) {
     const outN = freshVar('hout')
     entryLines.push(`    let ${outN}: ${hf.retTy.name} = ${call};`)
     entryLines.push(`    emit_i32(${digestExpr(hf.retTy, outN, false)});`)
+    entryLines.push(`    digest.mix_u64(${digest64Expr(hf.retTy, outN, false)});`)
   }
 }
-entryLines.push(`    emit_i32(ast_mrec_a(&mut root_s0, &mut root_s0_b, ${int(2, 4)}u32));`)
+entryLines.push(`    let mrec_out = ast_mrec_a(&mut root_s0, &mut root_s0_b, ${int(2, 4)}u32);`)
+entryLines.push(`    emit_i32(mrec_out);`)
+entryLines.push(`    digest.mix_i32(mrec_out);`)
 
-// Print final digests of all surviving root bindings so nothing is dead!
+// Print final 32-bit + 64-bit digests of all surviving root bindings so nothing is dead!
 for (const v of entryScope.allEntries()) {
   if (!v.moved && !v.isRef) {
     entryLines.push(`    emit_i32(${digestExpr(v.ty, v.name, false)});`)
+    entryLines.push(`    digest.mix_u64(${digest64Expr(v.ty, v.name, false)});`)
   }
 }
+
+// Mix explicit 64-bit integer and f64::to_bits() probe expressions into the digest.
+{
+  const fProbe = genExpr(T_F64, entryScope, 2, entryCtx)
+  const i64Probe = genExpr(T_INTS.i64, entryScope, 2, entryCtx)
+  const u64Probe = genExpr(T_INTS.u64, entryScope, 2, entryCtx)
+  entryLines.push(`    let probe_f64: f64 = ${fProbe};`)
+  entryLines.push(`    let probe_i64: i64 = ${i64Probe};`)
+  entryLines.push(`    let probe_u64: u64 = ${u64Probe};`)
+  entryLines.push(`    emit_f64_bits(probe_f64);`)
+  entryLines.push(`    emit_i64(probe_i64);`)
+  entryLines.push(`    emit_u64(probe_u64);`)
+  entryLines.push(`    digest.mix_f64(probe_f64);`)
+  entryLines.push(`    digest.mix_i64(probe_i64);`)
+  entryLines.push(`    digest.mix_u64(probe_u64);`)
+}
+
+// Exercise Traits & Generics (associated types, default methods, turbofish) and Trait Objects (&dyn, &mut dyn, Box<dyn>).
+{
+  const freshScope = new Scope(null, 0)
+  const freshCtx = { allowedHelpers: [], loops: [], returnTy: null, inShortCircuit: false }
+  const freshS1A = genExpr(traitS1, freshScope, 1, freshCtx)
+  const freshE1 = genExpr(traitE1, freshScope, 1, freshCtx)
+  const freshS1B = genExpr(traitS1, freshScope, 1, freshCtx)
+  const tagSliceInit = Array.from(
+    { length: 4 },
+    () => `${traitESigned.name}::${pick(traitESigned.variants).name}`
+  ).join(', ')
+  entryLines.push(`    // Traits & Generics`)
+  entryLines.push(`    {`)
+  entryLines.push(`        let t_s1: ${traitS1.name} = ${freshS1A};`)
+  entryLines.push(`        let t_e1: ${traitE1.name} = ${freshE1};`)
+  entryLines.push(`        let c1 = apply_compute::<${traitS0.name}>(&root_s0, ${int(-20, 20)}i32);`)
+  entryLines.push(`        let c2 = combine_compute::<${traitS1.name}, ${traitE1.name}>(&t_s1, &t_e1, ${int(-20, 20)}i32);`)
+  entryLines.push(`        let pair = AstPair { left: root_s0, right: root_e0 };`)
+  entryLines.push(`        let c3 = apply_compute::<AstPair<${traitS0.name}, ${traitESigned.name}>>(&pair, ${int(-15, 15)}i32);`)
+  entryLines.push(`        let tag_slice: [${traitESigned.name}; 4] = [${tagSliceInit}];`)
+  entryLines.push(`        let c4 = fold_compute_slice::<${traitESigned.name}>(&tag_slice, ${int(-10, 10)}i32);`)
+  entryLines.push(`        let c5 = combine_compute::<${traitE0.name}, ${traitS0.name}>(&root_e1, &root_s0, ${int(-15, 15)}i32);`)
+  entryLines.push(`        digest.mix_i64(c1);`)
+  entryLines.push(`        digest.mix_i64(c2);`)
+  entryLines.push(`        digest.mix_i64(c3);`)
+  entryLines.push(`        digest.mix_i64(c4);`)
+  entryLines.push(`        digest.mix_i64(c5);`)
+  entryLines.push(`        emit_i64(c1.wrapping_add(c2) ^ c3.wrapping_add(c4).wrapping_add(c5));`)
+  entryLines.push(`        // &dyn AstDynOp slice + nested dispatch + &mut dyn AstDynState + Box<dyn AstDynOp>`)
+  entryLines.push(`        let scale_local = DynScale { factor: ${int(2, 9)}i32, bias: ${int(-25, 25)}i32, guard: DropGuard { tag: ${allocDropTag()}i32 } };`)
+  entryLines.push(`        let dyn_objs: [&dyn AstDynOp; 5] = [&root_s0, &t_s1, &root_e0, &root_e1, &scale_local];`)
+  entryLines.push(`        let dyn_slice_h = dispatch_dyn_slice(&dyn_objs, ${dynRounds}u32, digest.finish());`)
+  entryLines.push(`        digest.mix_u64(dyn_slice_h);`)
+  entryLines.push(`        emit_u64(dyn_slice_h);`)
+  entryLines.push(`        let mut dc = DynCounter { val: ${int(-40, 40)}i64, step: ${int(1, 7)}i32 };`)
+  entryLines.push(`        let mut dt = DynToggle { acc: ${int(-40, 40)}i64, flag: ${chance(0.5) ? 'true' : 'false'}, guard: DropGuard { tag: ${allocDropTag()}i32 } };`)
+  entryLines.push(`        let m1 = dispatch_dyn_mut_loop(&mut dc, ${dynMutSteps}u32, ${int(-15, 15)}i32);`)
+  entryLines.push(`        let m2 = dispatch_dyn_mut_loop(&mut dt, ${dynMutSteps}u32, ${int(-15, 15)}i32);`)
+  entryLines.push(`        digest.mix_i64(m1);`)
+  entryLines.push(`        digest.mix_i64(m2);`)
+  entryLines.push(`        emit_i64(m1 ^ m2);`)
+  entryLines.push(`        let mut boxed_dyn: Vec<Box<dyn AstDynOp>> = Vec::new();`)
+  entryLines.push(`        boxed_dyn.push(Box::new(root_s0));`)
+  entryLines.push(`        boxed_dyn.push(Box::new(${freshS1B}));`)
+  entryLines.push(`        boxed_dyn.push(Box::new(root_e0));`)
+  entryLines.push(`        boxed_dyn.push(Box::new(root_e1));`)
+  entryLines.push(`        boxed_dyn.push(Box::new(DynScale { factor: ${int(2, 7)}i32, bias: ${int(-20, 20)}i32, guard: DropGuard { tag: ${allocDropTag()}i32 } }));`)
+  entryLines.push(`        let box_h = dispatch_boxed_dyn(boxed_dyn, ${dynRounds}u32);`)
+  entryLines.push(`        digest.mix_u64(box_h);`)
+  entryLines.push(`        emit_u64(box_h);`)
+  entryLines.push(`    }`)
+}
+
+entryLines.push(`    ast_section_closures(&root_s0, &mut digest);`)
+entryLines.push(`    ast_section_iterators(&mut digest);`)
+entryLines.push(`    ast_section_formatting(&mut digest);`)
 
 // Exercise non-escaping Vec<SoaNode> in both modes.
 const soaInitVal = (f) => {
@@ -1829,9 +2646,278 @@ fn std_section_async_cancel() {
     let d_after = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     println!("async_cancel obs={} drops={}", cancel_obs, d_after - d_before);
 }
+
+struct RcNode {
+    id: u32,
+    weight: i64,
+    children: Vec<std::rc::Rc<std::cell::RefCell<RcNode>>>,
+    parent: Option<std::rc::Weak<std::cell::RefCell<RcNode>>>,
+    guard: DropGuard,
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn std_section_rc_refcell(d: &mut Digest64) {
+    use std::cell::RefCell;
+    use std::rc::{Rc, Weak};
+
+    let make_node = |id: u32, weight: i64, tag: i32| -> Rc<RefCell<RcNode>> {
+        Rc::new(RefCell::new(RcNode {
+            id,
+            weight,
+            children: Vec::new(),
+            parent: None,
+            guard: DropGuard { tag },
+        }))
+    };
+
+    let n0 = make_node(1, ${int(10, 90)}i64, ${allocDropTag()}i32);
+    let n1 = make_node(2, ${int(-80, 80)}i64, ${allocDropTag()}i32);
+    let n2 = make_node(3, ${int(5, 120)}i64, ${allocDropTag()}i32);
+    let n3 = make_node(4, ${int(-50, 50)}i64, ${allocDropTag()}i32);
+
+    let n1_alias = Rc::clone(&n1);
+    let n3_alias = Rc::clone(&n3);
+    let w_n0: Weak<RefCell<RcNode>> = Rc::downgrade(&n0);
+    let w_n2: Weak<RefCell<RcNode>> = Rc::downgrade(&n2);
+
+    n1.borrow_mut().parent = Some(Rc::downgrade(&n0));
+    n2.borrow_mut().parent = Some(Rc::downgrade(&n0));
+    n3.borrow_mut().parent = Some(Rc::downgrade(&n1));
+
+    n0.borrow_mut().children.push(Rc::clone(&n1));
+    n0.borrow_mut().children.push(Rc::clone(&n2));
+    n1.borrow_mut().children.push(Rc::clone(&n3));
+    n2.borrow_mut().children.push(Rc::clone(&n3));
+
+    // Check Rc::ptr_eq, strong_count, weak_count, and RefCell borrow conflict behavior
+    let eq_same = Rc::ptr_eq(&n1, &n1_alias);
+    let eq_diff = Rc::ptr_eq(&n1, &n2);
+    let sc_n3 = Rc::strong_count(&n3) as u32;
+    let wc_n0 = Rc::weak_count(&n0) as u32;
+    let (try_imm_ok, try_mut_err) = {
+        let _b = n1.borrow();
+        (n1_alias.try_borrow().is_ok(), n1_alias.try_borrow_mut().is_err())
+    };
+    let try_mut_after_ok = n1_alias.try_borrow_mut().is_ok();
+
+    // Mutate shared nodes through aliases & Weak::upgrade
+    {
+        let mut b = n3_alias.borrow_mut();
+        b.weight = b.weight.wrapping_mul(3).wrapping_add(${int(1, 29)}i64);
+    }
+    if let Some(up0) = w_n0.upgrade() {
+        let mut b = up0.borrow_mut();
+        b.weight = b.weight.wrapping_add(17);
+    }
+    if let Some(up2) = w_n2.upgrade() {
+        let p_w = up2
+            .borrow()
+            .parent
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0i64, |p| p.borrow().weight);
+        let mut b = up2.borrow_mut();
+        b.weight = b.weight.wrapping_add(p_w);
+    }
+
+    // Iterative DAG traversal hashing all reachable weights & ids
+    let mut stack: Vec<Rc<RefCell<RcNode>>> = vec![Rc::clone(&n0)];
+    let mut graph_h = Digest64::new(0x3141_5926_5358_9793u64);
+    while let Some(cur) = stack.pop() {
+        let borrowed = cur.borrow();
+        graph_h.mix_u64(borrowed.id as u64);
+        graph_h.mix_i64(borrowed.weight);
+        graph_h.mix_u64(Rc::strong_count(&cur) as u64);
+        for ch in &borrowed.children {
+            stack.push(Rc::clone(ch));
+        }
+    }
+
+    // Drop ephemeral Rc and verify Weak::upgrade fails after strong count hits 0
+    let w_ephemeral = {
+        let eph = make_node(99, ${int(100, 300)}i64, ${allocDropTag()}i32);
+        let w = Rc::downgrade(&eph);
+        let live_ok = w.upgrade().is_some();
+        d.mix_u64(if live_ok { 1 } else { 0 });
+        w
+    };
+    let dead_none = w_ephemeral.upgrade().is_none();
+    let dead_sc = w_ephemeral.strong_count() as u32;
+
+    d.mix_u64(graph_h.finish());
+    d.mix_u64(
+        ((eq_same as u64) << 0)
+            | ((eq_diff as u64) << 1)
+            | ((try_imm_ok as u64) << 2)
+            | ((try_mut_err as u64) << 3)
+            | ((try_mut_after_ok as u64) << 4)
+            | ((dead_none as u64) << 5),
+    );
+    d.mix_u64(((sc_n3 as u64) << 16) ^ ((wc_n0 as u64) << 8) ^ (dead_sc as u64));
+    println!(
+        "rc_refcell h={} eq=({},{}) try=({},{},{}) sc={} wc={} dead=({},{})",
+        graph_h.finish(),
+        eq_same,
+        eq_diff,
+        try_imm_ok,
+        try_mut_err,
+        try_mut_after_ok,
+        sc_n3,
+        wc_n0,
+        dead_none,
+        dead_sc
+    );
+}
+
+struct UnwindSentinel {
+    id: u32,
+    log: std::rc::Rc<std::cell::RefCell<Vec<u32>>>,
+}
+
+impl Drop for UnwindSentinel {
+    #[forbid(unsafe_code)]
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(self.id);
+    }
+}
+
+struct BoxedSentinel {
+    id: u32,
+    inner: UnwindSentinel,
+}
+
+#[forbid(unsafe_code)]
+impl AstDynOp for BoxedSentinel {
+    fn eval_dyn(&self, x: i32) -> i32 {
+        x.wrapping_add(self.id as i32)
+    }
+    fn dyn_tag(&self) -> u8 {
+        (self.id & 0xff) as u8
+    }
+}
+
+#[forbid(unsafe_code)]
+fn hash_drop_log(log: &[u32]) -> u64 {
+    let mut h = Digest64::new(0x0123_4567_89ab_cdefu64);
+    h.mix_u64(log.len() as u64);
+    for &id in log {
+        h.mix_u64(id as u64);
+    }
+    h.finish()
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn unwind_inner_frame(
+    log: &std::rc::Rc<std::cell::RefCell<Vec<u32>>>,
+    trigger: u32,
+    do_panic: bool,
+) -> i32 {
+    use std::hint::black_box;
+    use std::rc::Rc;
+
+    let _s1 = UnwindSentinel { id: 101, log: Rc::clone(log) };
+    let _pair = (
+        UnwindSentinel { id: 102, log: Rc::clone(log) },
+        UnwindSentinel { id: 103, log: Rc::clone(log) },
+    );
+    let _vec = vec![
+        UnwindSentinel { id: 104, log: Rc::clone(log) },
+        UnwindSentinel { id: 105, log: Rc::clone(log) },
+    ];
+    let _boxed: Box<dyn AstDynOp> = Box::new(BoxedSentinel {
+        id: 106,
+        inner: UnwindSentinel { id: 107, log: Rc::clone(log) },
+    });
+    let dyn_val = _boxed.eval_dyn(7);
+    if do_panic {
+        match trigger % 4 {
+            0 => panic!("sentinel-unwind-0"),
+            1 => {
+                let none_v: Option<i32> = black_box(None);
+                return none_v.unwrap();
+            }
+            2 => {
+                assert_eq!(black_box(11i32), black_box(22i32));
+            }
+            _ => {
+                let sl: &[i32] = black_box(&[10i32, 20]);
+                return sl[black_box(5usize)];
+            }
+        }
+    }
+    let _s_tail = UnwindSentinel { id: 108, log: Rc::clone(log) };
+    dyn_val.wrapping_add(_vec.len() as i32)
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn std_section_drop_during_unwind(d: &mut Digest64) {
+    use std::cell::RefCell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::rc::Rc;
+
+    // 1. Normal return drop order
+    let log_norm = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let r_norm = catch_unwind(AssertUnwindSafe(|| {
+        let _outer1 = UnwindSentinel { id: 1, log: Rc::clone(&log_norm) };
+        let res = unwind_inner_frame(&log_norm, ${int(0, 3)}u32, false);
+        let _outer2 = UnwindSentinel { id: 2, log: Rc::clone(&log_norm) };
+        res
+    }));
+    let h_norm = hash_drop_log(&log_norm.borrow());
+    d.mix_u64(h_norm);
+    println!("unwind_drop_norm ok={} len={} h={}", r_norm.is_ok(), log_norm.borrow().len(), h_norm);
+
+    // 2. Multi-frame unwind drop order across tuple, Vec, Box<dyn AstDynOp>, and outer frame
+    let log_panic = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let r_panic = catch_unwind(AssertUnwindSafe(|| {
+        let _outer1 = UnwindSentinel { id: 11, log: Rc::clone(&log_panic) };
+        let _outer2 = UnwindSentinel { id: 12, log: Rc::clone(&log_panic) };
+        unwind_inner_frame(&log_panic, ${int(0, 3)}u32, true)
+    }));
+    let h_panic = hash_drop_log(&log_panic.borrow());
+    d.mix_u64(h_panic);
+    println!("unwind_drop_panic err={} len={} h={}", r_panic.is_err(), log_panic.borrow().len(), h_panic);
+
+    // 3. Loop unwind after partial iterations
+    let log_loop = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let r_loop = catch_unwind(AssertUnwindSafe(|| {
+        let _before = UnwindSentinel { id: 200, log: Rc::clone(&log_loop) };
+        for i in 0..4u32 {
+            let _iter_g = UnwindSentinel { id: 210 + i, log: Rc::clone(&log_loop) };
+            if i == ${int(1, 3)}u32 {
+                let _inner_g = UnwindSentinel { id: 250 + i, log: Rc::clone(&log_loop) };
+                panic!("loop-unwind");
+            }
+        }
+    }));
+    let h_loop = hash_drop_log(&log_loop.borrow());
+    d.mix_u64(h_loop);
+    println!("unwind_drop_loop err={} len={} h={}", r_loop.is_err(), log_loop.borrow().len(), h_loop);
+
+    // 4. Nested catch_unwind preserving outer frame sentinels
+    let log_nested = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let r_nested = catch_unwind(AssertUnwindSafe(|| {
+        let _top = UnwindSentinel { id: 300, log: Rc::clone(&log_nested) };
+        let inner = catch_unwind(AssertUnwindSafe(|| {
+            let _in_a = UnwindSentinel { id: 301, log: Rc::clone(&log_nested) };
+            let _in_b = UnwindSentinel { id: 302, log: Rc::clone(&log_nested) };
+            panic!("nested-inner");
+        }));
+        let _after = UnwindSentinel { id: 303, log: Rc::clone(&log_nested) };
+        inner.is_err()
+    }));
+    let h_nested = hash_drop_log(&log_nested.borrow());
+    d.mix_u64(h_nested);
+    println!("unwind_drop_nested ok={} len={} h={}", r_nested.is_ok(), log_nested.borrow().len(), h_nested);
+}
 `
 
   modeSpecificEntry = `    std_section_catch_unwind();
+    std_section_rc_refcell(&mut digest);
+    std_section_drop_during_unwind(&mut digest);
     std_section_hash_collisions();
     std_section_large_btreemap();
     std_section_path_and_io();
@@ -1849,42 +2935,116 @@ const noStdPreamble = `//! Generated by scripts/fuzz/gen-ast.mjs — seed ${seed
 
 #![no_std]
 #![no_main]
+#![deny(unsafe_code)]
 #![allow(dead_code, unused_variables, unused_mut, unused_assignments, unused_labels, unreachable_code, unreachable_patterns, unused_parens, clippy::all)]
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
+#[allow(unsafe_code)]
 unsafe extern "C" {
     fn js_log_i32(x: i32);
+    fn js_log_i64(x: i64);
     fn js_log_str(s: &str);
     fn js_abort(msg: &str) -> !;
 }
 
 static DROP_COUNT: AtomicI32 = AtomicI32::new(0);
+static DROP_ORDER_HASH: AtomicU32 = AtomicU32::new(0x811c_9dc5);
 
+#[allow(unsafe_code)]
 fn emit_i32(x: i32) {
     unsafe { js_log_i32(x) }
 }
 
+#[allow(unsafe_code)]
+fn emit_i64(x: i64) {
+    unsafe { js_log_i64(x) }
+}
+
+#[forbid(unsafe_code)]
+fn emit_u64(x: u64) {
+    emit_i64(x as i64);
+}
+
+#[forbid(unsafe_code)]
+fn emit_f64_bits(x: f64) {
+    emit_u64(canon_f64_bits(x));
+}
+
+#[allow(unsafe_code)]
 fn emit_str(s: &str) {
     unsafe { js_log_str(s) }
 }
 
+#[forbid(unsafe_code)]
+fn mix_u64(acc: u64, val: u64) -> u64 {
+    let mut z = acc.wrapping_mul(0x100_0000_01b3u64) ^ val.wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+    z ^ (z >> 27)
+}
+
+struct Digest64 {
+    state: u64,
+}
+
+#[forbid(unsafe_code)]
+impl Digest64 {
+    fn new(seed: u64) -> Self {
+        Self { state: mix_u64(0xcbf2_9ce4_8422_2325u64, seed) }
+    }
+    fn mix_u64(&mut self, v: u64) {
+        self.state = mix_u64(self.state, v);
+    }
+    fn mix_i64(&mut self, v: i64) {
+        self.mix_u64(v as u64);
+    }
+    fn mix_i32(&mut self, v: i32) {
+        self.mix_u64((v as i64) as u64);
+    }
+    fn mix_f64(&mut self, v: f64) {
+        self.mix_u64(canon_f64_bits(v));
+    }
+    fn mix_bytes(&mut self, bytes: &[u8]) {
+        self.mix_u64(bytes.len() as u64);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3u64);
+        }
+        self.mix_u64(h);
+    }
+    fn mix_str(&mut self, s: &str) {
+        self.mix_bytes(s.as_bytes());
+    }
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+#[forbid(unsafe_code)]
 fn log_drop(tag: i32) {
     DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+    let prev = DROP_ORDER_HASH.load(Ordering::Relaxed);
+    let next = prev.wrapping_mul(16777619).wrapping_add((tag as u32) ^ 0x9e37_79b9);
+    DROP_ORDER_HASH.store(next, Ordering::Relaxed);
     emit_i32(tag);
 }
 
+#[forbid(unsafe_code)]
 fn canon_f32_bits(x: f32) -> u32 {
     if x.is_nan() { 0x7fc0_0000u32 } else { x.to_bits() }
 }
 
+#[forbid(unsafe_code)]
 fn canon_f64_bits(x: f64) -> u64 {
     if x.is_nan() { 0x7ff8_0000_0000_0000u64 } else { x.to_bits() }
 }
 
+#[allow(unsafe_code)]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { js_abort("panic") }
@@ -1894,6 +3054,7 @@ struct DropGuard {
     tag: i32,
 }
 
+#[forbid(unsafe_code)]
 impl Drop for DropGuard {
     fn drop(&mut self) {
         log_drop(self.tag);
@@ -1902,6 +3063,7 @@ impl Drop for DropGuard {
 `
 
 const noStdAllocTrailer = `
+#[allow(unsafe_code)]
 #[cfg(fuzz_wasm_alloc)]
 mod __fuzz_wasm_alloc {
     use core::alloc::{GlobalAlloc, Layout};
@@ -1950,29 +3112,99 @@ const stdPreamble = `//! Generated by scripts/fuzz/gen-ast.mjs — seed ${seed},
 //!
 //! Regenerate with: node scripts/fuzz/gen-ast.mjs ${seed} --mode std
 
+#![deny(unsafe_code)]
 #![allow(dead_code, unused_variables, unused_mut, unused_assignments, unused_labels, unreachable_code, unreachable_patterns, unused_parens, clippy::all)]
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 static DROP_COUNT: AtomicI32 = AtomicI32::new(0);
+static DROP_ORDER_HASH: AtomicU32 = AtomicU32::new(0x811c_9dc5);
 
+#[forbid(unsafe_code)]
 fn emit_i32(x: i32) {
     println!("v:{}", x);
 }
 
+#[forbid(unsafe_code)]
+fn emit_i64(x: i64) {
+    println!("i64:{}", x);
+}
+
+#[forbid(unsafe_code)]
+fn emit_u64(x: u64) {
+    println!("u64:{}", x);
+}
+
+#[forbid(unsafe_code)]
+fn emit_f64_bits(x: f64) {
+    println!("f64b:{}", canon_f64_bits(x));
+}
+
+#[forbid(unsafe_code)]
 fn emit_str(s: &str) {
     println!("s:{}", s);
 }
 
+#[forbid(unsafe_code)]
+fn mix_u64(acc: u64, val: u64) -> u64 {
+    let mut z = acc.wrapping_mul(0x100_0000_01b3u64) ^ val.wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+    z ^ (z >> 27)
+}
+
+struct Digest64 {
+    state: u64,
+}
+
+#[forbid(unsafe_code)]
+impl Digest64 {
+    fn new(seed: u64) -> Self {
+        Self { state: mix_u64(0xcbf2_9ce4_8422_2325u64, seed) }
+    }
+    fn mix_u64(&mut self, v: u64) {
+        self.state = mix_u64(self.state, v);
+    }
+    fn mix_i64(&mut self, v: i64) {
+        self.mix_u64(v as u64);
+    }
+    fn mix_i32(&mut self, v: i32) {
+        self.mix_u64((v as i64) as u64);
+    }
+    fn mix_f64(&mut self, v: f64) {
+        self.mix_u64(canon_f64_bits(v));
+    }
+    fn mix_bytes(&mut self, bytes: &[u8]) {
+        self.mix_u64(bytes.len() as u64);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3u64);
+        }
+        self.mix_u64(h);
+    }
+    fn mix_str(&mut self, s: &str) {
+        self.mix_bytes(s.as_bytes());
+    }
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+#[forbid(unsafe_code)]
 fn log_drop(tag: i32) {
     DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+    let prev = DROP_ORDER_HASH.load(Ordering::Relaxed);
+    let next = prev.wrapping_mul(16777619).wrapping_add((tag as u32) ^ 0x9e37_79b9);
+    DROP_ORDER_HASH.store(next, Ordering::Relaxed);
     println!("d:{}", tag);
 }
 
+#[forbid(unsafe_code)]
 fn canon_f32_bits(x: f32) -> u32 {
     if x.is_nan() { 0x7fc0_0000u32 } else { x.to_bits() }
 }
 
+#[forbid(unsafe_code)]
 fn canon_f64_bits(x: f64) -> u64 {
     if x.is_nan() { 0x7ff8_0000_0000_0000u64 } else { x.to_bits() }
 }
@@ -1981,6 +3213,7 @@ struct DropGuard {
     tag: i32,
 }
 
+#[forbid(unsafe_code)]
 impl Drop for DropGuard {
     fn drop(&mut self) {
         log_drop(self.tag);
@@ -2001,11 +3234,23 @@ ${typeDefLines.join('\n\n')}
 ${funcDefLines.join('\n\n')}
 ${modeSpecificItems}
 
-#[unsafe(no_mangle)]
-pub fn rust_entry() {
+#[forbid(unsafe_code)]
+fn safe_rust_entry() {
 ${entryLines.join('\n')}
 ${modeSpecificEntry}
-    emit_i32(DROP_COUNT.load(Ordering::Relaxed));
+    let final_drops = DROP_COUNT.load(Ordering::Relaxed);
+    let final_drop_hash = DROP_ORDER_HASH.load(Ordering::Relaxed);
+    digest.mix_i32(final_drops);
+    digest.mix_u64(final_drop_hash as u64);
+    emit_i32(final_drops);
+    emit_i32(final_drop_hash as i32);
+    emit_u64(digest.finish());
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub fn rust_entry() {
+    safe_rust_entry();
 }
 ${mode === 'std' ? stdTrailer : noStdAllocTrailer}`
 

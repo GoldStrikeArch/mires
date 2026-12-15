@@ -396,6 +396,7 @@ pub struct TestCliOptions {
     pub targets: TestTargetFilter,
     pub no_run: bool,
     pub diff_mode: DiffMode,
+    pub fixture_fs: Vec<PathBuf>,
     pub verbose: bool,
     pub filters: Vec<String>,
     pub harness_args: Vec<String>,
@@ -1409,6 +1410,9 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
                 reject_value(flag, inline_value)?;
                 opts.diff_mode = DiffMode::OutcomesAndStdout;
             }
+            "--fixture-fs" => {
+                opts.fixture_fs.push(parser.take_path(flag, inline_value)?);
+            }
             other if other.starts_with('-') => {
                 return Err(MiresError::Cli(format!(
                     "unknown option `{other}` for `test`"
@@ -2273,6 +2277,7 @@ Options:
       --no-run                Compile test binaries to JS without executing them
       --diff                  Also run native `cargo test` and verify identical outcomes
       --compare-stdout        Capture and diff per-test stdout against native `cargo test` (implies `--diff`)
+      --fixture-fs <DIR>      Mount read-only fixture directory for `std::fs` reads (repeatable; or set `MIRES_FIXTURE_FS`)
   -v, --verbose               Print verbose compiler/wrapper logs
   -h, --help                  Print help
 "
@@ -2753,6 +2758,22 @@ mod tests {
             Command::Help(Some("test".to_owned()))
         );
         assert!(parse_args(["cargo-mires", "test", "--workspace", "-p", "foo"]).is_err());
+
+        let fixtures_a = PathBuf::from("tests").join("fixtures");
+        let fixtures_b = PathBuf::from("data").join("extra");
+        let fixtures_b_flag = format!("--fixture-fs={}", fixtures_b.display());
+        let Command::Test(fs_opts) = parse_args([
+            "cargo-mires",
+            "test",
+            "--fixture-fs",
+            fixtures_a.to_str().unwrap(),
+            &fixtures_b_flag,
+        ])
+        .unwrap() else {
+            panic!("expected Test command");
+        };
+        assert_eq!(fs_opts.fixture_fs, vec![fixtures_a, fixtures_b]);
+        assert!(parse_args(["cargo-mires", "test", "--fixture-fs"]).is_err());
     }
 
     #[test]

@@ -14,6 +14,15 @@ on:
         options:
           - full
           - fast
+      crater_tier:
+        description: "Crater compatibility corpus tier"
+        required: false
+        default: "fast"
+        type: choice
+        options:
+          - smoke
+          - fast
+          - full
 
 concurrency:
   group: mires-oracle-${{ github.ref }}-${{ inputs.tier || 'full' }}
@@ -230,5 +239,160 @@ jobs:
             build/oracle/rustc-ui-upstream-receipt.json
             build/oracle/perf-size-gate.md
             build/oracle/perf-size-gate.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  wasi32-and-conformance-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mires-oracle
+
+      - name: Print toolchain and JS engine versions
+        run: |
+          rustc --version --verbose
+          node --version
+          bun --version
+
+      - name: Install wasm32-wasip1 32-bit reference target
+        run: rustup target add wasm32-wasip1
+
+      - name: Build Mires compiler backend and cargo-mires
+        run: |
+          unset CARGO_INCREMENTAL
+          bash scripts/build.sh --locked
+
+      - name: Run 32-bit wasm32-wasip1 coretests stdout-differential oracle (fast, dev + release-speed)
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-oracle.mjs \
+            --tier fast \
+            --only coretests \
+            --profiles dev,release-speed \
+            --ref-target wasm32-wasip1 \
+            --compare-stdout \
+            --out-dir build/oracle/wasi32
+
+      - name: Run 32-bit wasm32-wasip1 adversarial-safe stdout-differential oracle (dev + release-speed, Node)
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-adversarial-safe.mjs \
+            --profiles dev,release-speed \
+            --engines node \
+            --ref-target wasm32-wasip1 \
+            --compare-stdout \
+            --out-dir build/oracle/wasi32
+
+      - name: Run wasmi WebAssembly Core Spec conformance oracle (all profiles, Node + Bun)
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-wasmi-spec.mjs \
+            --profiles dev,release-size,release-speed \
+            --engines node,bun \
+            --require-engines node,bun
+
+      - name: Run syn + prettyplease self-hosting oracle (all profiles, Node + Bun)
+        run: |
+          unset CARGO_INCREMENTAL
+          cargo fetch --locked --manifest-path oracle/syn-selfhost/Cargo.toml
+          node oracle/run-syn-selfhost.mjs \
+            --profiles dev,release-size,release-speed \
+            --engines node,bun \
+            --require-engines node,bun
+
+      - name: Publish WASI-32 and conformance scorecards to job summary
+        if: always()
+        run: |
+          for card in \
+            build/oracle/wasi32/scorecard.md \
+            build/oracle/wasi32/adversarial-safe-scorecard.md \
+            build/oracle/wasmi-spec-scorecard.md \
+            build/oracle/syn-selfhost-scorecard.md; do
+            if [ -f "$card" ]; then
+              cat "$card" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload WASI-32 and conformance scorecards and JSON receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mires-wasi32-and-conformance-oracle-${{ inputs.tier || 'full' }}
+          path: |
+            build/oracle/wasi32/scorecard.md
+            build/oracle/wasi32/receipt.json
+            build/oracle/wasi32/adversarial-safe-scorecard.md
+            build/oracle/wasi32/adversarial-safe-receipt.json
+            build/oracle/wasmi-spec-scorecard.md
+            build/oracle/wasmi-spec-receipt.json
+            build/oracle/syn-selfhost-scorecard.md
+            build/oracle/syn-selfhost-receipt.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  crater-sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      MIRES_WITNESS_CHECK: "1"
+      MIRES_WITNESS_STRICT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mires-oracle
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version --verbose
+          node --version
+
+      - name: Build Mires compiler backend and cargo-mires
+        run: |
+          unset CARGO_INCREMENTAL
+          bash scripts/build.sh --locked
+
+      - name: Run Crater crates.io compatibility sweep & refusal histogram
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-crater.mjs \
+            --tier "${{ inputs.crater_tier || 'fast' }}" \
+            --profiles dev,release-speed \
+            --jobs 4 \
+            --witness 1
+
+      - name: Publish Crater refusal histogram to job summary
+        if: always()
+        run: |
+          if [ -f build/oracle/crater/histogram.md ]; then
+            cat build/oracle/crater/histogram.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Crater report, refusal histogram, and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mires-crater-sweep-${{ inputs.crater_tier || 'fast' }}
+          path: build/oracle/crater/
           if-no-files-found: warn
           retention-days: 30

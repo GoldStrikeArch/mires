@@ -137,6 +137,10 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           else buf = held;
         }
       }
+      if (ok && globalThis.__rt._nv_alias_of !== null) {
+        let next;
+        while ((next = globalThis.__rt._nv_alias_of.get(buf)) !== undefined) buf = next;
+      }
       if (ok && (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined)) {
         const align = _has_dangling && Array.isArray(buf) && buf.length === 0 ? globalThis.__rt._dangling_of.get(buf) : undefined;
         if (align !== undefined) {
@@ -395,6 +399,10 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
     const held = key[0];
     if (held !== null && typeof held === "object") key = held;
   }
+  if (typeof key === "object" && key !== null && globalThis.__rt._nv_alias_of !== null) {
+    let next;
+    while ((next = globalThis.__rt._nv_alias_of.get(key)) !== undefined) key = next;
+  }
   const byteOff = inBytes ? off : off * step;
   if (typeof key === "object" && key !== null && globalThis.__rt._boxes !== null) {
     const slot = globalThis.__rt._boxes.get(key);
@@ -493,6 +501,10 @@ globalThis.__rt.addr = (p, size) => {
           } else if (_has_dangling && buf.length === 0) {
             k = undefined;
           }
+        }
+        if (k !== undefined && globalThis.__rt._nv_alias_of !== null) {
+          let next;
+          while ((next = globalThis.__rt._nv_alias_of.get(k)) !== undefined) k = next;
         }
         if (k !== undefined && (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(k) === undefined)) {
           key = k;
@@ -888,6 +900,7 @@ globalThis.__rt._addr_mint = (key, es) => {
   globalThis.__rt._addrs.set(key, base);
   _has_minted_addrs = true;
   globalThis.__rt._addr_on_grow = globalThis.__rt._addr_release;
+  globalThis.__rt._addr_on_transfer = globalThis.__rt._addr_transfer;
   let registered = false;
   if (block !== undefined) {
     globalThis.__rt._addrHeap.set(key, span > 4096 ? -span : k);
@@ -961,6 +974,26 @@ globalThis.__rt._addr_mint = (key, es) => {
 };
 
 globalThis.__rt._addr_on_grow = null;
+const _nv_keep_sym = Symbol("mires.nv_keep");
+globalThis.__rt._addr_on_transfer = null;
+globalThis.__rt._addr_transfer = (src, dst) => {
+  if (!_has_minted_addrs) return;
+  const base = globalThis.__rt._addrs.get(src);
+  if (base === undefined) return;
+  globalThis.__rt._addrs.set(dst, base);
+  try {
+    Object.defineProperty(dst, _nv_keep_sym, { value: src });
+  } catch (_) {}
+  if (globalThis.__rt._live_addrs !== null) {
+    const entry = globalThis.__rt._live_addrs.byBase.get(base);
+    if (entry !== undefined && entry.block === undefined) {
+      if (entry.ref !== undefined && typeof WeakRef === "function") entry.ref = new WeakRef(dst);
+      else entry.buf = dst;
+      entry.isObj = !Array.isArray(dst) && !ArrayBuffer.isView(dst);
+      if (ArrayBuffer.isView(dst) && dst.BYTES_PER_ELEMENT) entry.es = dst.BYTES_PER_ELEMENT;
+    }
+  }
+};
 
 // _addr_release(buf, bytes): gives a heap block's granule back. `dealloc` calls
 // it without `bytes`; `realloc` calls it with the new size, and it acts only if

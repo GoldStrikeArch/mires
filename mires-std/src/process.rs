@@ -173,9 +173,134 @@ impl Stdio {
     }
 }
 
+/// A handle to a child process's standard input (stdin).
+pub struct ChildStdin {
+    _private: (),
+}
+
+impl fmt::Debug for ChildStdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildStdin").finish_non_exhaustive()
+    }
+}
+
+impl io::Write for ChildStdin {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::unsupported(
+            "process spawning is not supported on JavaScript targets",
+        ))
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl io::Write for &ChildStdin {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::unsupported(
+            "process spawning is not supported on JavaScript targets",
+        ))
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl io::IsTerminal for ChildStdin {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl From<ChildStdin> for Stdio {
+    #[inline]
+    fn from(_child: ChildStdin) -> Stdio {
+        Stdio(())
+    }
+}
+
+/// A handle to a child process's standard output (stdout).
+pub struct ChildStdout {
+    _private: (),
+}
+
+impl fmt::Debug for ChildStdout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildStdout").finish_non_exhaustive()
+    }
+}
+
+impl io::Read for ChildStdout {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::unsupported(
+            "process spawning is not supported on JavaScript targets",
+        ))
+    }
+}
+
+impl io::IsTerminal for ChildStdout {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl From<ChildStdout> for Stdio {
+    #[inline]
+    fn from(_child: ChildStdout) -> Stdio {
+        Stdio(())
+    }
+}
+
+/// A handle to a child process's standard error (stderr).
+pub struct ChildStderr {
+    _private: (),
+}
+
+impl fmt::Debug for ChildStderr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildStderr").finish_non_exhaustive()
+    }
+}
+
+impl io::Read for ChildStderr {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::unsupported(
+            "process spawning is not supported on JavaScript targets",
+        ))
+    }
+}
+
+impl io::IsTerminal for ChildStderr {
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl From<ChildStderr> for Stdio {
+    #[inline]
+    fn from(_child: ChildStderr) -> Stdio {
+        Stdio(())
+    }
+}
+
 /// Representation of a running or exited child process (unsupported on JS targets).
 #[derive(Debug)]
-pub struct Child(());
+pub struct Child {
+    /// The handle for writing to the child's standard input (stdin), if captured.
+    pub stdin: Option<ChildStdin>,
+    /// The handle for reading from the child's standard output (stdout), if captured.
+    pub stdout: Option<ChildStdout>,
+    /// The handle for reading from the child's standard error (stderr), if captured.
+    pub stderr: Option<ChildStderr>,
+    _private: (),
+}
 
 impl Child {
     pub fn kill(&mut self) -> io::Result<()> {

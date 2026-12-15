@@ -64,6 +64,9 @@ pub struct FatStrOptCtx {
     /// True when `!byte_views.raw_byte_derefs && !heap.non_rc_raw_alloc_reachable`, so plain
     /// fat-slice `Uint8Array` buffers are never byte-retyped views.
     pub fast_direct_bytes: bool,
+    /// True when `heap.string_capacity_observed`, so folded `NativeStrPushStr` sites maintain
+    /// `RawVec` amortized capacity growth via `__rt.nstr_push`.
+    pub track_string_capacity: bool,
     /// Single-source map from resolved JS function symbol to its mutually exclusive
     /// [`FatStrFnRole`].
     pub fn_roles: BTreeMap<String, FatStrFnRole>,
@@ -951,18 +954,36 @@ fn try_fold_push_str_call(
         if lit.is_empty() {
             return Some(expr_has_side_effect(dst).then(|| jsast::expr_stmt(dst.clone())));
         }
-        return Some(Some(jsast::expr_stmt(jsast::compound_assign(
-            CompoundOp::Add,
-            AssignTarget::member(dst.clone(), "s"),
-            ByteStrExpr::from_encoded_literal(lit).into_expr(),
-        ))));
+        let lit_expr = ByteStrExpr::from_encoded_literal(lit).into_expr();
+        let stmt = if ctx.track_string_capacity {
+            jsast::expr_stmt(shim_rt_call(
+                ShimHelper::NstrPush,
+                vec![dst.clone(), lit_expr],
+            ))
+        } else {
+            jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::member(dst.clone(), "s"),
+                lit_expr,
+            ))
+        };
+        return Some(Some(stmt));
     }
     let src = match_nstr_as_str_call(rhs, ctx, shadowed)?;
-    Some(Some(jsast::expr_stmt(jsast::compound_assign(
-        CompoundOp::Add,
-        AssignTarget::member(dst.clone(), "s"),
-        ByteStrExpr::from_nstr_field(src.clone()).into_expr(),
-    ))))
+    let src_expr = ByteStrExpr::from_nstr_field(src.clone()).into_expr();
+    let stmt = if ctx.track_string_capacity {
+        jsast::expr_stmt(shim_rt_call(
+            ShimHelper::NstrPush,
+            vec![dst.clone(), src_expr],
+        ))
+    } else {
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            AssignTarget::member(dst.clone(), "s"),
+            src_expr,
+        ))
+    };
+    Some(Some(stmt))
 }
 
 fn try_fold_consumer_stmt(
@@ -1423,5 +1444,49 @@ mod tests {
         ));
         let printed = jsast::stmt_to_string(&Stmt::Block(allowed));
         assert!(printed.contains("dst.s += src.s;"), "{printed}");
+
+        // When `track_string_capacity` is enabled, folded pushes must route through `__rt.nstr_push`.
+        let mut tracked_ctx = mk_ctx();
+        tracked_ctx.track_string_capacity = true;
+        tracked_ctx
+            .const_bytes
+            .insert("$fs_hi".to_owned(), "foobar".to_owned());
+        let mut tracked_from_str = vec![
+            jsast::let_(
+                "t",
+                jsast::call(jsast::id("as_str"), vec![jsast::id("src")]),
+            ),
+            Stmt::ExprStmt(jsast::call(
+                jsast::id("push_str"),
+                vec![jsast::id("dst"), jsast::id("t")],
+            )),
+        ];
+        let tracked_uses = tally_ident_mentions(&tracked_from_str);
+        assert!(fold_nstr_as_str_temps(
+            &mut tracked_from_str,
+            &tracked_ctx,
+            &shadowed,
+            &params,
+            &tracked_uses,
+        ));
+        let tracked_printed = jsast::stmt_to_string(&Stmt::Block(tracked_from_str));
+        assert!(
+            tracked_printed.contains("__rt.nstr_push(dst, src.s);"),
+            "{tracked_printed}"
+        );
+        let mut tracked_lit = vec![Stmt::ExprStmt(jsast::call(
+            jsast::id("push_str"),
+            vec![jsast::id("dst"), jsast::id("$fs_hi")],
+        ))];
+        assert!(rewrite_push_str_stmts(
+            &mut tracked_lit,
+            &tracked_ctx,
+            &shadowed
+        ));
+        let tracked_lit_printed = jsast::stmt_to_string(&Stmt::Block(tracked_lit));
+        assert!(
+            tracked_lit_printed.contains("__rt.nstr_push(dst, \"foobar\");"),
+            "{tracked_lit_printed}"
+        );
     }
 }

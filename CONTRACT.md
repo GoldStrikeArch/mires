@@ -35,7 +35,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 - **Unwind mode (`-Cpanic=unwind` on `targets/mires32-unwind.json`):** Rustc's optimized MIR preserves unwind cleanup edges directly so Rust panics and host exceptions run live Rust destructors (`Drop`) and rethrow across Rust frames.
   - **Sysroot unwind patches:** `patches/unwind/0001-core-eh-personality.patch` provides `eh_personality`; `patches/unwind/0002-stdlib-cold-nounwind.patch` marks diverging pure-Rust panic/OOM helpers `#[rustc_nounwind]` to avoid dead cleanup edges. `MIRES_RUST_MIR_INLINE=off` is the default for client crates while `cargo-mires sysroot` builds stdlib with `-Zinline-mir`.
-  - **Panics vs. aborts:** Under `mires-std`, Rust/`core` panics throw a cross-realm catchable panic error (`__rt.js_panic_error`), unwind through live `Drop` handlers, and are caught by `std::panic::catch_unwind` (`__rt.js_catch_unwind`). Fail-closed compiler runtime safety aborts (`__rt.js_abort` / `__rt.is_abort`) and custom `#![no_std]` `#[panic_handler]` aborts bypass cleanup handlers and rethrow uncaught through `js_catch_unwind`.
+  - **Panics vs. aborts:** Under `mires-std`, Rust/`core` panics throw a cross-realm catchable panic error (`__rt.js_panic_error`), unwind through live `Drop` handlers, and are caught by `std::panic::catch_unwind` (`__rt.js_catch_unwind`). Fail-closed compiler runtime safety aborts (`__rt.js_abort` / `__rt.is_abort`), JS stack-overflow `RangeError`s (classified as fatal aborts by `__rt.is_abort`), and custom `#![no_std]` `#[panic_handler]` aborts bypass unwind landing pads and `Drop` cleanup and are never caught by `std::panic::catch_unwind`.
   - **Non-unwinding foreign ABIs (`backend/src/unwind_check.rs`):** Rustc strips unwind edges from calls whose ABI cannot unwind (`"C"`, `"system"`, `"cdecl"`, etc.). Whenever a function holds a live value with drop glue across such a call, the backend rejects it at compile time and points to `extern "C-unwind"`—covering foreign imports, non-unwinding fn pointers/`dyn` methods, inlined `UnwindTerminate(Abi)` edges, and Rust `extern "C"` callees unless their transitive call/drop graph is proven hazard-free. Exported `extern "C" fn`s run destructors and rethrow to JS. (`scripts/unwind-mode-test.sh` pins this suite.)
 - **Abort mode (`-Cpanic=abort` on `wasm32-unknown-unknown`):** Panics abort directly via `__rt.js_abort`, no unwind landing pads are emitted, and `unwind_check` is inactive.
 - **Foreign item lowering:** `extern "C"` / `extern "C-unwind"` declarations lower to `__rt.<symbol>(args...)`; `extern "Rust"` declarations lower to ordinary direct calls (`panic_impl`, allocator shims).
@@ -81,7 +81,7 @@ js-profile=NAME              dev, release, release-fast, release-speed, or relea
 | --- | --- | --- |
 | `i8`..`i32`, `u8`..`u32`, `isize`, `usize` | JS `Number` | 32-bit masked (`\| 0` signed, `>>> 0` unsigned, `Math.imul` for 32-bit mul, shift sign-ext for 8/16-bit) |
 | `i64`, `u64`, `i128`, `u128` | JS `BigInt` (`BigInt.asIntN`/`asUintN`) | Optimized JIR lane scalarizes non-escaping 64-bit values & fixed arrays into 32-bit `(lo, hi)` Smi pairs (`mires-link/src/lower/js/i64_pair/`) |
-| `f32`, `f64` | JS `Number` | `f32` ops apply `Math.fround` where required |
+| `f32`, `f64` | JS `Number` | `f32` ops apply `Math.fround` where required; `copysign` copies NaN sign bits via `DataView` |
 | `bool`, `char` | JS `boolean`, JS `Number` (Unicode scalar) | |
 | Unit / ZST (`()`, `[T; 0]`, ZST structs) | `undefined` | Non-exported internal structs omit ZST fields where safe (`mires-link/src/lower/js/value.rs`) |
 | Structs | `{ field_name: v, ... }` | Real field names; `__proto__` is written via `__rt._set_prop` |
@@ -90,6 +90,8 @@ js-profile=NAME              dev, release, release-fast, release-speed, or relea
 | `&str` / `&mut str` | JS byte string (shared) / `{ $b, $o, $l }` (mut/raw/fat) | See [`str` & Byte Strings](#str--byte-strings) |
 | `&[T]` / `&mut [T]` | `{ $b, $o, $l }` fat slice | Subslices share `$b` and advance `$o`/`$l` |
 | `&dyn Trait` / `&mut dyn Trait` | `{ $p, $m }` fat dyn | `$m` is a module-level vtable array `[drop_glue_or_null, size, align, method0, ...]` in `tcx.vtable_entries` order |
+
+- **Cross-engine IEEE-754 NaN semantics:** `f32`/`f64` values live in JS `Number`s, so NaN bit patterns follow the host JS engine's ECMAScript §6.1.6.1 `Number` representation: V8 (Node/Chrome) preserves `f64`/`f32` qNaN sign and payload bits (including `copysign`), whereas NaN-boxing engines such as JavaScriptCore (Bun/Safari) canonicalize all NaN `Number`s to positive canonical qNaN (`0x7ff8_0000_0000_0000` for `f64`, `0x7fc0_0000` for `f32`).
 
 ### Enums
 
@@ -175,12 +177,13 @@ Heap-allocated unsized `Rc`/`Arc` blocks (`__rt.retype_rc`) store `[header, t0, 
 
 ### Addresses
 
-`p as usize` lowers to `__rt.addr(p, size_of::<T>())`. Each buffer receives a stable 32-bit synthetic base from a buddy granule allocator (granules `16..=4096` bytes, bump starting at `4096`, per-size free lists reclaimed by `dealloc`, `realloc` growth, and `FinalizationRegistry` above a 1 GiB high-water threshold):
+`p as usize` lowers to `__rt.addr(p, size_of::<T>())`. Each buffer receives a stable 32-bit synthetic base from a buddy granule allocator (granules `16..=4096` bytes plus a coalesced free list for `> 4096`-byte spans, bump starting at `4096`, reclaimed by `dealloc`, `realloc` growth, and `FinalizationRegistry` above a 1 GiB high-water threshold):
 
 1. No live base is zero (`is_null()` is true iff `0`).
 2. Dangling alignments `< 4096` never collide with live bases.
 3. Bases are granule-aligned (guaranteed `>= 16B`, matching alignments up to 16B).
 4. Low-bit alignment tests (e.g., `fmt::Arguments::as_str`) are deterministic.
+5. **Linear sub-object & element addresses:** Struct/tuple fields carry rustc layout byte offsets (`$bo` via `__rt._track_field` / `__rt.field_ptr`), so `&s.field as *const _ as usize == (&s as *const _ as usize) + offset_of!(S, field)` (including `#[repr(C)]` and nested aggregates); fixed-size arrays, slices, and `Vec`s assign linear element addresses `base + index * size_of::<T>()` (preserving identity across `Box<[T]>::into_vec` buffer-representation conversions); and `Rc<T>` / `Arc<T>` preserve route-invariant identity across `&*rc`, `Rc::as_ptr`, `.cast::<u8>()`, and `.cast::<()>()`.
 
 Addresses are not ordered across distinct buffers and cannot be dereferenced unless recovered through `_live_addrs`.
 
@@ -328,6 +331,6 @@ Shared by `mires-marker-abi/src/descriptor.rs`, `mires-macro`, and the compiler.
 
 ### Fail-Closed Runtime Refusals
 
-Retyping a non-fresh heap or stack scratch block to a different element size · reshaping an already-written block or reshaping twice · zeroed block whose capacity is not a whole element count or whose zero element cannot be spelled · casts/dealloc/realloc on freed or non-live blocks · dereferencing a scaled slot or raw address · `copy` / `compare_bytes` across disagreeing scales, partial elements, or past buffer bounds · non-zero `write_bytes` over wider non-byte pointees · misaligned `__rt.thin` / `align_to` / `as_chunks` on non-POD buffers · mixed-width single-block packing (`ThinBox`) · alignments `> 16B` beyond the synthetic granule guarantee · linear struct-field address-offset assumptions · `addr`/`ptr_eq`/`ptr_cmp` on a strict offset applied to a numeric address.
+Retyping a non-fresh heap or stack scratch block to a different element size · reshaping an already-written block or reshaping twice · zeroed block whose capacity is not a whole element count or whose zero element cannot be spelled · casts/dealloc/realloc on freed or non-live blocks · dereferencing a scaled slot or raw address · `copy` / `compare_bytes` across disagreeing scales, partial elements, or past buffer bounds · non-zero `write_bytes` over wider non-byte pointees · misaligned `__rt.thin` / `align_to` / `as_chunks` on non-POD buffers · mixed-width single-block packing (`ThinBox`) · alignments `> 16B` beyond the synthetic granule guarantee · `addr`/`ptr_eq`/`ptr_cmp` on a strict offset applied to a numeric address.
 
 See [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) for the live compatibility ledger across `coretests`, `alloctests`, and upstream `crates.io` crates.

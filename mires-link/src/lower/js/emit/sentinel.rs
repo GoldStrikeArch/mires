@@ -2,6 +2,7 @@
 //! assignment, and return lowering.
 
 use crate::jir::decline::OpClass;
+use crate::opt::dynamic_witness::{self, WitnessPass};
 use mires_jir_ssa::repr::{Op, OpKind, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 
@@ -579,12 +580,41 @@ impl<'a> JsCx<'a> {
                 "sentinel result return missing sentinel error binding",
             ));
         };
+        let guard_not_sentinel = |cx: &mut Self, expr: Expr, detail: &str| -> Expr {
+            if !dynamic_witness::enabled() || matches!(expr, Expr::Undefined) {
+                return expr;
+            }
+            let (val_expr, bind_opt) = if matches!(expr, Expr::Ident(_)) {
+                (expr, None)
+            } else {
+                let tmp = cx.alloc_temp();
+                let assign = jsast::assign(jsast::AssignTarget::ident(tmp.clone()), expr);
+                (jsast::id(tmp), Some(assign))
+            };
+            let check = dynamic_witness::js_shadow_abort_expr(
+                WitnessPass::AbiFlat,
+                detail,
+                jsast::binary(BinOp::StrictNe, val_expr.clone(), se.clone()),
+            );
+            let mut seq = Vec::with_capacity(3);
+            if let Some(bind) = bind_opt {
+                seq.push(bind);
+            }
+            seq.push(check);
+            seq.push(val_expr);
+            jsast::seq(seq)
+        };
         match pending {
             super::super::PendingSentinelReturn::Ok(expr) => {
                 if matches!(expr, Expr::Undefined) {
                     Ok(jsast::ret_void())
                 } else {
-                    Ok(jsast::ret(expr))
+                    let checked = guard_not_sentinel(
+                        self,
+                        expr,
+                        "sentinel Ok payload collided with error sentinel",
+                    );
+                    Ok(jsast::ret(checked))
                 }
             }
             super::super::PendingSentinelReturn::Err(Some(err_expr)) => {
@@ -648,13 +678,20 @@ impl<'a> JsCx<'a> {
                         let spill = jsast::AssignTarget::ident(spill_name_of(self.spills(), 1));
                         jsast::seq(vec![
                             jsast::assign(spill, value::field_expr(self.interns, v.clone(), key)),
-                            se,
+                            se.clone(),
                         ])
                     }
-                    None => se,
+                    None => se.clone(),
                 };
                 let ok_branch = match ok_key {
-                    Some(key) => value::field_expr(self.interns, v, key),
+                    Some(key) => {
+                        let raw_ok = value::field_expr(self.interns, v, key);
+                        guard_not_sentinel(
+                            self,
+                            raw_ok,
+                            "canonical sentinel Ok payload collided with error sentinel",
+                        )
+                    }
                     None => jsast::undefined(),
                 };
                 let body = jsast::cond(is_err, err_branch, ok_branch);
@@ -1046,6 +1083,32 @@ impl<'a> JsCx<'a> {
                 "niche product return missing sentinel error binding",
             ));
         };
+        let guard_niche_lane0 = |cx: &mut Self, mut lanes: Vec<Expr>, detail: &str| -> Vec<Expr> {
+            if !dynamic_witness::enabled() || lanes.is_empty() {
+                return lanes;
+            }
+            let lane0 = std::mem::replace(&mut lanes[0], Expr::Undefined);
+            let (val_expr, bind_opt) = if matches!(lane0, Expr::Ident(_)) {
+                (lane0, None)
+            } else {
+                let tmp = cx.alloc_temp();
+                let assign = jsast::assign(jsast::AssignTarget::ident(tmp.clone()), lane0);
+                (jsast::id(tmp), Some(assign))
+            };
+            let check = dynamic_witness::js_shadow_abort_expr(
+                WitnessPass::AbiFlat,
+                detail,
+                jsast::binary(BinOp::StrictNe, val_expr.clone(), se.clone()),
+            );
+            let mut seq = Vec::with_capacity(3);
+            if let Some(bind) = bind_opt {
+                seq.push(bind);
+            }
+            seq.push(check);
+            seq.push(val_expr);
+            lanes[0] = jsast::seq(seq);
+            lanes
+        };
         match pending {
             super::super::PendingNicheProductReturn::None => Ok(jsast::ret(se)),
             super::super::PendingNicheProductReturn::Some { expr, shape } => {
@@ -1067,10 +1130,20 @@ impl<'a> JsCx<'a> {
                         "niche product return lanes do not agree with its type",
                     ));
                 };
+                let lanes = guard_niche_lane0(
+                    self,
+                    lanes,
+                    "niche product Some lane0 collided with sentinel",
+                );
                 Ok(jsast::ret(self.emit_flat_lane_return_seq(setup, lanes)))
             }
             super::super::PendingNicheProductReturn::Virtual { lanes } => {
                 let l0 = lanes[0].clone();
+                let lanes = guard_niche_lane0(
+                    self,
+                    lanes,
+                    "canonical niche product Some lane0 collided with sentinel",
+                );
                 let some_seq = self.emit_flat_lane_return_seq(None, lanes);
                 Ok(jsast::ret(jsast::cond(
                     jsast::binary(BinOp::StrictEq, l0, se.clone()),
@@ -1101,6 +1174,11 @@ impl<'a> JsCx<'a> {
                         "canonical niche product return lanes do not agree with its type",
                     ));
                 };
+                let lanes = guard_niche_lane0(
+                    self,
+                    lanes,
+                    "canonical niche product Some lane0 collided with sentinel",
+                );
                 let some_seq = self.emit_flat_lane_return_seq(None, lanes);
                 let body = jsast::cond(jsast::binary(BinOp::StrictEq, v, none_expr), se, some_seq);
                 Ok(jsast::ret(match setup {

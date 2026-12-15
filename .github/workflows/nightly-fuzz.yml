@@ -50,6 +50,12 @@ jobs:
       - name: Run full cross-profile metamorphic suite
         run: bash scripts/metamorphic-test.sh --full --skip-build -j 4
 
+      - name: Run dynamic shadow witness verification (MIRES_DYNAMIC_WITNESS=1)
+        run: bash scripts/dynamic-witness-test.sh --skip-build
+
+      - name: Run pass-ablation and source-level EMI metamorphic oracle (fast)
+        run: bash scripts/metamorphic-test.sh --ablate --emi --fast --skip-build -j 4
+
       - name: Run fixed regression anchor (27 seeds from seed 0)
         run: bash scripts/fuzz/run.sh 27 --seed 0 --all-profiles --mir-inline --include-large-enums --max-shrinks-per-family 1 -j 4
 
@@ -99,6 +105,7 @@ jobs:
           name: nightly-fuzz-failures-${{ github.run_id }}
           path: |
             build/metamorphic/
+            build/metamorphic-emi/
             build/fuzz/
           if-no-files-found: ignore
           retention-days: 14

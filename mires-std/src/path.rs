@@ -774,32 +774,38 @@ impl Path {
         Display { path: self }
     }
 
-    /// Returns `true` if the path points at an existing entity (always `false` on JS).
+    /// Returns `true` if the path points at an existing entity.
     #[must_use]
     #[inline]
     pub fn exists(&self) -> bool {
-        false
+        crate::fs::metadata(self).is_ok()
     }
 
-    /// Returns `true` if the path points at an existing file (always `false` on JS).
+    /// Returns `true` if the path points at an existing file.
     #[must_use]
     #[inline]
     pub fn is_file(&self) -> bool {
-        false
+        crate::fs::metadata(self)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
     }
 
-    /// Returns `true` if the path points at an existing directory (always `false` on JS).
+    /// Returns `true` if the path points at an existing directory.
     #[must_use]
     #[inline]
     pub fn is_dir(&self) -> bool {
-        false
+        crate::fs::metadata(self)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
     }
 
-    /// Returns `true` if the path points at a symbolic link (always `false` on JS).
+    /// Returns `true` if the path points at a symbolic link.
     #[must_use]
     #[inline]
     pub fn is_symlink(&self) -> bool {
-        false
+        crate::fs::symlink_metadata(self)
+            .map(|m| m.is_symlink())
+            .unwrap_or(false)
     }
 
     /// Queries the filesystem to get information about a file (`Unsupported` on JS).

@@ -880,6 +880,9 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
   const upstreamLib = fs.readFileSync(path.join(upstreamTestsDir, "lib.rs"), "utf8");
   const stripped = new Set(skiplist.stripped_features.map((f) => f.feature));
   const headerLines = ["#![allow(warnings)]"];
+  for (const extra of skiplist.extra_features ?? []) {
+    headerLines.push(`#![feature(${extra.feature})]`);
+  }
   for (const line of upstreamLib.split("\n")) {
     if (line.startsWith("mod ")) break;
     let skipLine = false;
@@ -902,10 +905,26 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
   };
   const compileSkippedHelpers = skiplist.compile_skipped_helpers ?? {};
   const compileSkippedByMod = new Map();
+  const compileSkippedNumFloats = [];
+  const compileSkippedNumFloatsConst = [];
+  const compileSkippedNumFlt2dec = [];
   for (const entryKey of [
     ...Object.keys(compileSkippedTests),
     ...Object.keys(compileSkippedHelpers),
   ]) {
+    if (entryKey.startsWith("num::floats::")) {
+      const rest = entryKey.slice("num::floats::".length);
+      if (rest.endsWith("::const_")) {
+        compileSkippedNumFloatsConst.push(rest.slice(0, -"::const_".length));
+      } else if (rest !== "test_f16" && rest !== "test_f128") {
+        compileSkippedNumFloats.push(rest);
+      }
+      continue;
+    }
+    if (entryKey.startsWith("num::flt2dec::")) {
+      compileSkippedNumFlt2dec.push(entryKey.slice("num::flt2dec::".length));
+      continue;
+    }
     const idx = entryKey.indexOf("::");
     if (idx === -1) continue;
     const modName = entryKey.slice(0, idx);
@@ -914,7 +933,30 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
     compileSkippedByMod.get(modName).push(itemName);
   }
 
-  function writeShard(shardName, body, modsInShard = []) {
+  function patchNumFloatsSource(raw) {
+    let out = raw;
+    if (compileSkippedHelpers["num::floats::test_f16"]) {
+      out = out.replace(/fn test_f16\(\)/g, "#[cfg(any())]\n            fn test_f16()");
+    }
+    if (compileSkippedHelpers["num::floats::test_f128"]) {
+      out = out.replace(/fn test_f128\(\)/g, "#[cfg(any())]\n            fn test_f128()");
+    }
+    for (const skipName of compileSkippedNumFloats) {
+      out = out.replace(
+        new RegExp(`float_test!\\s*\\{\\s*name:\\s*${skipName},[\\s\\S]*?\\n\\}`),
+        `// compile-skipped: num::floats::${skipName}`,
+      );
+    }
+    for (const constSkipName of compileSkippedNumFloatsConst) {
+      out = out.replace(
+        new RegExp(`(name:\\s*${constSkipName},\\s*attrs:\\s*\\{)`),
+        "$1\n        const: #[cfg(false)],",
+      );
+    }
+    return out;
+  }
+
+  function writeShard(shardName, body, modsInShard = [], options = {}) {
     const shardDir = path.join(pkgDir, "tests", shardName);
     const patchedFiles = [];
     for (const m of modsInShard) {
@@ -922,12 +964,36 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
         patchedFiles.push(`${m}.rs`);
       }
     }
+    const needPatchNumDir = Boolean(options.patchNumFloats || options.patchNumFlt2dec);
+    if (needPatchNumDir) {
+      patchedFiles.push("num");
+    }
     symlinkUpstreamEntries(upstreamTestsDir, shardDir, ["lib.rs", ...patchedFiles]);
     for (const m of modsInShard) {
       if (compileSkippedByMod.has(m)) {
         const raw = fs.readFileSync(path.join(upstreamTestsDir, `${m}.rs`), "utf8");
         const gated = gateCompileSkippedItems(raw, compileSkippedByMod.get(m));
         fs.writeFileSync(path.join(shardDir, `${m}.rs`), gated);
+      }
+    }
+    if (needPatchNumDir) {
+      const upstreamNumDir = path.join(upstreamTestsDir, "num");
+      const shardNumDir = path.join(shardDir, "num");
+      const numSkip = [];
+      if (options.patchNumFloats) numSkip.push("floats.rs");
+      if (options.patchNumFlt2dec) numSkip.push("flt2dec");
+      symlinkUpstreamEntries(upstreamNumDir, shardNumDir, numSkip);
+      if (options.patchNumFloats) {
+        const raw = fs.readFileSync(path.join(upstreamNumDir, "floats.rs"), "utf8");
+        fs.writeFileSync(path.join(shardNumDir, "floats.rs"), patchNumFloatsSource(raw));
+      }
+      if (options.patchNumFlt2dec) {
+        const upstreamFlt2dec = path.join(upstreamNumDir, "flt2dec");
+        const shardFlt2dec = path.join(shardNumDir, "flt2dec");
+        symlinkUpstreamEntries(upstreamFlt2dec, shardFlt2dec, ["mod.rs"]);
+        const raw = fs.readFileSync(path.join(upstreamFlt2dec, "mod.rs"), "utf8");
+        const gated = gateCompileSkippedItems(raw, compileSkippedNumFlt2dec);
+        fs.writeFileSync(path.join(shardFlt2dec, "mod.rs"), gated);
       }
     }
     fs.writeFileSync(path.join(shardDir, "main.rs"), headerText + body + "\n");
@@ -998,7 +1064,119 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
     {
         assert_eq!(num_str.parse::<T>().map_err(|e| e.kind().clone()), expected)
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn ldexp_f64(mut a: f64, mut b: i32) -> f64 {
+        if a == 0.0 || !a.is_finite() || b == 0 {
+            return a;
+        }
+        while b > 1023 {
+            a *= f64::from_bits(0x7fe0_0000_0000_0000);
+            b -= 1023;
+            if !a.is_finite() {
+                return a;
+            }
+        }
+        while b < -1022 {
+            a *= f64::from_bits(0x0010_0000_0000_0000);
+            b += 1022;
+            if a == 0.0 {
+                return a;
+            }
+        }
+        let scale = f64::from_bits(((b + 1023) as u64) << 52);
+        a * scale
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn ldexp_f32(a: f32, b: i32) -> f32 {
+        ldexp_f64(a as f64, b) as f32
+    }
+
+    #[cfg(target_has_reliable_f16)]
+    #[allow(dead_code)]
+    pub(crate) fn ldexp_f16(a: f16, b: i32) -> f16 {
+        ldexp_f64(a as f64, b) as f16
+    }
 `;
+
+  function writeNumSubmoduleShards(skipNumBulk) {
+    const numAll = (skiplist.enabled_submodules.num ?? []).filter(
+      (s) => !(isRelease && releaseSkipped.has(`num::${s}`)),
+    );
+    const floatSpecial = new Set([
+      "floats",
+      "float_ieee754_flt2dec_dec2flt",
+      "dec2flt",
+      "flt2dec",
+    ]);
+    const uintSubs = numAll.filter((s) => /^u\d+$/.test(s));
+    const intSubs = numAll.filter((s) => /^i\d+$/.test(s));
+    const castSubs = numAll.filter((s) => s === "cast");
+    const hasFloats = numAll.includes("floats");
+    const hasIeee754 = numAll.includes("float_ieee754_flt2dec_dec2flt");
+    const hasDec2flt = numAll.includes("dec2flt");
+    const hasFlt2dec = numAll.includes("flt2dec");
+    const miscSubs = numAll.filter(
+      (s) =>
+        !/^u\d+$/.test(s) &&
+        !/^i\d+$/.test(s) &&
+        s !== "cast" &&
+        !floatSpecial.has(s),
+    );
+
+    if (!skipNumBulk && uintSubs.length) {
+      writeShard(
+        "core_num_uint",
+        `mod num {\n${numHelpers}\n${uintSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+    if (!skipNumBulk && intSubs.length) {
+      writeShard(
+        "core_num_int",
+        `mod num {\n${numHelpers}\n${intSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+    if (castSubs.length) {
+      writeShard(
+        "core_num_cast",
+        `mod num {\n${numHelpers}\n${castSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+    if (hasFloats || hasIeee754) {
+      const lines = ["    mod floats;"];
+      if (hasIeee754) {
+        lines.push("    use floats::{assert_biteq, float_test};");
+        lines.push("    mod float_ieee754_flt2dec_dec2flt;");
+      }
+      writeShard(
+        "core_num_floats",
+        `mod num {\n${numHelpers}\n${lines.join("\n")}\n}`,
+        [],
+        { patchNumFloats: true },
+      );
+    }
+    if (hasDec2flt) {
+      writeShard(
+        "core_num_dec2flt",
+        `mod num {\n${numHelpers}\n    mod dec2flt;\n}`,
+      );
+    }
+    if (hasFlt2dec) {
+      writeShard(
+        "core_num_flt2dec",
+        `mod num {\n${numHelpers}\n    mod flt2dec;\n}`,
+        [],
+        { patchNumFlt2dec: true },
+      );
+    }
+    if (!skipNumBulk && miscSubs.length) {
+      writeShard(
+        "core_num_misc",
+        `mod num {\n${numHelpers}\n${miscSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+  }
 
   const includeFmtRootInFast = Boolean(skiplist.fast_tier_include_fmt_root);
   const includeNumRootInFast = Boolean(skiplist.fast_tier_include_num_root);
@@ -1035,42 +1213,10 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
       writeShard("core_fmt_root", `mod fmt {\n${fmtInlineBody}\n}`);
     }
 
-    const numAll = skiplist.enabled_submodules.num ?? [];
-    const uintSubs = numAll.filter((s) => /^u\d+$/.test(s));
-    const intSubs = numAll.filter((s) => /^i\d+$/.test(s));
-    const castSubs = numAll.filter((s) => s === "cast");
-    const miscSubs = numAll.filter(
-      (s) => !/^u\d+$/.test(s) && !/^i\d+$/.test(s) && s !== "cast",
-    );
-    const skipNumBulk = releaseSkipped.has("num::int_and_uint_suites");
-
     if (!releaseSkipped.has("num::root")) {
       writeShard("core_num_root", `mod num {\n${numInlineBody}\n}`);
     }
-    if (!skipNumBulk && uintSubs.length) {
-      writeShard(
-        "core_num_uint",
-        `mod num {\n${numHelpers}\n${uintSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
-    if (!skipNumBulk && intSubs.length) {
-      writeShard(
-        "core_num_int",
-        `mod num {\n${numHelpers}\n${intSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
-    if (castSubs.length) {
-      writeShard(
-        "core_num_cast",
-        `mod num {\n${numHelpers}\n${castSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
-    if (!skipNumBulk && miscSubs.length) {
-      writeShard(
-        "core_num_misc",
-        `mod num {\n${numHelpers}\n${miscSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
+    writeNumSubmoduleShards(releaseSkipped.has("num::int_and_uint_suites"));
 
     const iterCfg = skiplist.enabled_submodules.iter;
     if (iterCfg) {
@@ -1121,39 +1267,7 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
     writeShard("coretests", generalLines.join("\n"), topMods);
 
     writeShard("core_num_root", `mod num {\n${numInlineBody}\n}`);
-
-    const numAll = skiplist.enabled_submodules.num ?? [];
-    const uintSubs = numAll.filter((s) => /^u\d+$/.test(s));
-    const intSubs = numAll.filter((s) => /^i\d+$/.test(s));
-    const castSubs = numAll.filter((s) => s === "cast");
-    const miscSubs = numAll.filter(
-      (s) => !/^u\d+$/.test(s) && !/^i\d+$/.test(s) && s !== "cast",
-    );
-
-    if (uintSubs.length) {
-      writeShard(
-        "core_num_uint",
-        `mod num {\n${numHelpers}\n${uintSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
-    if (intSubs.length) {
-      writeShard(
-        "core_num_int",
-        `mod num {\n${numHelpers}\n${intSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
-    if (castSubs.length) {
-      writeShard(
-        "core_num_cast",
-        `mod num {\n${numHelpers}\n${castSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
-    if (miscSubs.length) {
-      writeShard(
-        "core_num_misc",
-        `mod num {\n${numHelpers}\n${miscSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
-      );
-    }
+    writeNumSubmoduleShards(false);
 
     const iterCfg = skiplist.enabled_submodules.iter;
     if (iterCfg) {
@@ -1189,16 +1303,17 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
     ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
     ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
   ];
+  const matchesFastTier = (t) =>
+    [...activeModPrefixes].some((m) => {
+      if (!t.startsWith(`${m}::`)) return false;
+      // Fast tier only compiles root inline tests of `fmt` and `num`, not submodules.
+      if ((m === "fmt" || m === "num") && t.split("::").length > 2) return false;
+      return true;
+    });
   const skipTests =
-    tier === "fast"
-      ? allSkippedTests.filter((t) =>
-          [...activeModPrefixes].some((m) => t.startsWith(`${m}::`)),
-        )
-      : allSkippedTests;
+    tier === "fast" ? allSkippedTests.filter(matchesFastTier) : allSkippedTests;
   const activeCompileSkippedCount = Object.keys(compileSkippedTests).filter((t) =>
-    tier === "full"
-      ? true
-      : [...activeModPrefixes].some((m) => t.startsWith(`${m}::`)),
+    tier === "full" ? true : matchesFastTier(t),
   ).length;
 
   return {
@@ -1289,7 +1404,7 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile, refTarget = 
     const shardDir = path.join(pkgDir, "tests", shardName);
     const patchedEntries = [];
     for (const m of modsInShard) {
-      if (compileSkippedByMod.has(m)) {
+      if (compileSkippedByMod.has(m) || m === "arc") {
         patchedEntries.push(`${m}.rs`);
       }
       if (m === "sort") {
@@ -1298,10 +1413,20 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile, refTarget = 
     }
     symlinkUpstreamEntries(upstreamTestsDir, shardDir, ["lib.rs", ...patchedEntries]);
     for (const m of modsInShard) {
-      if (compileSkippedByMod.has(m)) {
-        const raw = fs.readFileSync(path.join(upstreamTestsDir, `${m}.rs`), "utf8");
-        const gated = gateCompileSkippedItems(raw, compileSkippedByMod.get(m));
-        fs.writeFileSync(path.join(shardDir, `${m}.rs`), gated);
+      if (compileSkippedByMod.has(m) || m === "arc") {
+        let raw = fs.readFileSync(path.join(upstreamTestsDir, `${m}.rs`), "utf8");
+        if (m === "arc") {
+          // `mires-std::sync` does not re-export `alloc::sync::UniqueArc`; import
+          // the identical type from `alloc::sync` on both native and Mires.
+          raw = raw.replace(
+            "use std::sync::{Arc, UniqueArc, Weak};",
+            "use alloc::sync::UniqueArc;\nuse std::sync::{Arc, Weak};",
+          );
+        }
+        if (compileSkippedByMod.has(m)) {
+          raw = gateCompileSkippedItems(raw, compileSkippedByMod.get(m));
+        }
+        fs.writeFileSync(path.join(shardDir, `${m}.rs`), raw);
       }
       if (m === "sort") {
         // Mirror upstream `sort/` directory via symlinks except `tests.rs`, where

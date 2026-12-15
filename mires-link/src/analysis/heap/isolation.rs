@@ -206,13 +206,104 @@ pub(super) struct TierAIsolation {
     pub(super) debug_reason: Option<String>,
 }
 
+#[derive(Default)]
+pub(super) struct ConversionHookFlags {
+    pub(super) native_vec_from_raw_parts: bool,
+    pub(super) native_str_into_bytes: bool,
+    pub(super) native_str_from_vec: bool,
+    pub(super) native_str_capacity: bool,
+    pub(super) rc_retype: bool,
+}
+
+fn leaf_unsized_tail_ty(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+    let mut last = None;
+    for _ in 0..8 {
+        let Some(tail) = table.unsized_tail(ty) else {
+            break;
+        };
+        last = Some(tail.ty);
+        ty = tail.ty;
+    }
+    last
+}
+
+/// True when `func` contains a pointer cast or fat-pointer construction that lowers to
+/// `__rt.retype_rc` (such as `Rc::from_raw` / `Arc::from_raw` / `Rc::<CStr>::from` /
+/// `Rc::allocate_for_ptr_in`). When any such op is reachable outside `RcAllocSlice`/`ArcAllocSlice`,
+/// `Rc`/`Arc` slice allocations must use contiguous `[hdr, ...]` `retype_rc` blocks rather than
+/// unregistered `{ strong, weak, value: TypedArray }` records.
+pub(super) fn func_has_rc_retype(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Transmute,
+                    from,
+                    to,
+                    ..
+                } => {
+                    let Some(to_pt) = value::pointee_of(table, *to) else {
+                        continue;
+                    };
+                    let Some(to_leaf) = leaf_unsized_tail_ty(table, to_pt) else {
+                        continue;
+                    };
+                    if !matches!(
+                        value::kind(table, to_leaf),
+                        Some(TypeKind::Slice(_) | TypeKind::Str)
+                    ) {
+                        continue;
+                    }
+                    let from_has_tail = value::pointee_of(table, *from)
+                        .and_then(|fp| leaf_unsized_tail_ty(table, fp))
+                        .is_some();
+                    if !from_has_tail {
+                        return true;
+                    }
+                }
+                OpKind::Aggregate { ty, .. } => {
+                    if let Some(pt) = value::pointee_of(table, *ty) {
+                        if let Some(tail) = table.unsized_tail(pt) {
+                            if matches!(
+                                value::kind(table, tail.ty),
+                                Some(TypeKind::Slice(_) | TypeKind::Str)
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                OpKind::Intrinsic { name, .. }
+                    if interns.str(*name) == Some("aggregate_raw_ptr") =>
+                {
+                    if let Some(res_ty) = op.result.and_then(|r| func.values.get(r)).map(|d| d.ty) {
+                        if let Some(pt) = value::pointee_of(table, res_ty) {
+                            if let Some(tail) = table.unsized_tail(pt) {
+                                if matches!(
+                                    value::kind(table, tail.ty),
+                                    Some(TypeKind::Slice(_) | TypeKind::Str)
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn scan_func_for_conversion_hooks_and_addr_taken(
     func: &Func,
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
-    native_vec_from_raw_parts: &mut bool,
-    native_str_into_bytes: &mut bool,
-    native_str_from_vec: &mut bool,
+    hooks: &mut ConversionHookFlags,
     addr_taken: &mut BTreeSet<JsName>,
 ) {
     for b_id in reachable_blocks(func, &interns.types) {
@@ -235,13 +326,16 @@ pub(super) fn scan_func_for_conversion_hooks_and_addr_taken(
                     };
                     match std_op {
                         Some(StandardOperation::NativeVecFromRawParts) => {
-                            *native_vec_from_raw_parts = true;
+                            hooks.native_vec_from_raw_parts = true;
                         }
                         Some(StandardOperation::NativeStrIntoBytes) => {
-                            *native_str_into_bytes = true;
+                            hooks.native_str_into_bytes = true;
                         }
                         Some(StandardOperation::NativeStrFromVec) => {
-                            *native_str_from_vec = true;
+                            hooks.native_str_from_vec = true;
+                        }
+                        Some(StandardOperation::NativeStrCapacity) => {
+                            hooks.native_str_capacity = true;
                         }
                         _ => {}
                     }
@@ -256,6 +350,9 @@ pub(super) fn scan_func_for_conversion_hooks_and_addr_taken(
                 _ => {}
             }
         }
+    }
+    if !hooks.rc_retype && func_has_rc_retype(func, &interns.types, interns) {
+        hooks.rc_retype = true;
     }
 }
 

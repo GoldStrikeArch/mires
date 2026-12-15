@@ -45,7 +45,7 @@ use crate::lower::semantic_ops;
 use mires_object::index_vec::IndexVec;
 
 use super::cfg::{mask, mask_bits, Cfg};
-use super::dynamic_witness::{self, ActualSource, EmitReadSpec, GvnShadowSite};
+use super::dynamic_witness::{self, ActualSource, EmitReadSpec, GvnShadowSite, WitnessPass};
 use super::witness::{IntBytes, Witness};
 
 const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -1249,6 +1249,7 @@ impl GvnState<'_> {
             if self.can_emit_gvn_shadow(func, res, target) {
                 self.changed = true;
                 self.shadow_checks.push(GvnShadowSite {
+                    pass: WitnessPass::Gvn,
                     block: bb,
                     anchor_val: res,
                     actual: ActualSource::Existing(res),
@@ -1445,6 +1446,7 @@ impl GvnState<'_> {
                             self.subst.insert(res, target);
                             self.changed = true;
                             self.shadow_checks.push(GvnShadowSite {
+                                pass: WitnessPass::Gvn,
                                 block: bb,
                                 anchor_val: res,
                                 actual: ActualSource::Existing(res),
@@ -1459,6 +1461,7 @@ impl GvnState<'_> {
                             );
                             self.changed = true;
                             self.shadow_checks.push(GvnShadowSite {
+                                pass: WitnessPass::Gvn,
                                 block: bb,
                                 anchor_val: res,
                                 actual: ActualSource::EmitRead(Box::new(EmitReadSpec {
@@ -1529,6 +1532,7 @@ impl GvnState<'_> {
                             self.subst.insert(res, target);
                             self.changed = true;
                             self.shadow_checks.push(GvnShadowSite {
+                                pass: WitnessPass::Gvn,
                                 block: bb,
                                 anchor_val: res,
                                 actual: ActualSource::Existing(res),
@@ -1543,6 +1547,7 @@ impl GvnState<'_> {
                             );
                             self.changed = true;
                             self.shadow_checks.push(GvnShadowSite {
+                                pass: WitnessPass::Gvn,
                                 block: bb,
                                 anchor_val: res,
                                 actual: ActualSource::EmitRead(Box::new(EmitReadSpec {
@@ -1747,6 +1752,7 @@ impl GvnState<'_> {
             if self.can_emit_gvn_shadow(func, res, target) {
                 self.changed = true;
                 self.shadow_checks.push(GvnShadowSite {
+                    pass: WitnessPass::Gvn,
                     block: bb,
                     anchor_val: res,
                     actual: ActualSource::Existing(res),
@@ -2038,7 +2044,23 @@ impl GvnState<'_> {
                             res_ty: res_def.ty,
                         },
                     };
-                    self.record_or_subst_expr(key, res);
+                    if self.record_or_subst_expr(key, res) {
+                        if let Some(existing) = self.subst.get(res) {
+                            let target = self.resolve_subst(existing);
+                            if self.can_emit_gvn_shadow(func, res, target) {
+                                self.changed = true;
+                                self.shadow_checks.push(GvnShadowSite {
+                                    pass: WitnessPass::JsString,
+                                    block: bb,
+                                    anchor_val: res,
+                                    actual: ActualSource::Existing(res),
+                                    expected: target,
+                                    ty: func.values[res].ty,
+                                    origin: func.blocks[bb].plain_ops[idx].origin,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             _ => {}

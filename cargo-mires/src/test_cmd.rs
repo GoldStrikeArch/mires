@@ -2,7 +2,7 @@
 //! them in Node.js, and optionally diff every test outcome against native `cargo test`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
@@ -23,23 +23,41 @@ use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
 use crate::util::{append_ext, fingerprint, target_rustflags_env_name};
 use crate::wrapper::{self, CodegenConfig, WrapperConfig, WrapperMode};
 
+/// Environment variable enabling/configuring the read-only fixture filesystem in `cargo mires test`.
+pub const ENV_FIXTURE_FS: &str = "MIRES_FIXTURE_FS";
+
 /// Node.js module runner invoked for each compiled test binary.
-const NODE_TEST_RUNNER_JS: &str = "\
-import { pathToFileURL } from 'node:url';
-globalThis.__mires_test_args = process.env.MIRES_TEST_ARGS ?? '';
-const mod = await import(pathToFileURL(process.argv[1]).href);
-if (typeof mod.main !== 'function') {
-  console.error('cargo-mires test: compiled test module does not export `main()`');
-  process.exit(2);
-}
-mod.main();
-";
+const NODE_TEST_RUNNER_JS: &str = concat!(
+    "import fs from 'node:fs';\n",
+    "import path from 'node:path';\n",
+    "import { pathToFileURL } from 'node:url';\n",
+    include_str!("rofs_provider.js"),
+    "\nglobalThis.__mires_test_args = process.env.MIRES_TEST_ARGS ?? '';\n",
+    "if (process.env.MIRES_TEST_ENV) {\n",
+    "  const parsed = JSON.parse(process.env.MIRES_TEST_ENV);\n",
+    "  globalThis.__mires_test_env = Object.freeze(Object.assign(Object.create(null), parsed));\n",
+    "}\n",
+    "if (process.env.MIRES_ROFS_ROOTS) {\n",
+    "  const roots = JSON.parse(process.env.MIRES_ROFS_ROOTS);\n",
+    "  if (Array.isArray(roots) && roots.length > 0) {\n",
+    "    globalThis.__mires_rofs = createRoFs(fs, path, roots, globalThis.__mires_test_env || null);\n",
+    "  }\n",
+    "}\n",
+    "const mod = await import(pathToFileURL(process.argv[1]).href);\n",
+    "if (typeof mod.main !== 'function') {\n",
+    "  console.error('cargo-mires test: compiled test module does not export `main()`');\n",
+    "  process.exit(2);\n",
+    "}\n",
+    "mod.main();\n",
+);
 
 #[derive(Debug, Deserialize)]
 struct CargoTestMessage {
     reason: String,
     #[serde(default)]
     package_id: String,
+    #[serde(default)]
+    manifest_path: Option<PathBuf>,
     #[serde(default)]
     target: Option<CargoTestTarget>,
     #[serde(default)]
@@ -66,6 +84,7 @@ struct CargoTestProfile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CompiledTestBinary {
     package_id: String,
+    manifest_path: Option<PathBuf>,
     target_name: String,
     target_kind: String,
     src_path: Option<PathBuf>,
@@ -120,6 +139,9 @@ pub struct ParsedTestRun {
     pub outcomes: BTreeMap<TestKey, TestOutcome>,
     /// Per-test captured stdout keyed by [`TestKey`].
     pub test_stdout: BTreeMap<TestKey, String>,
+    /// Tests marked `#[should_panic]` (whose native `--show-output` block includes
+    /// platform-specific panic-hook stderr with OS thread IDs).
+    pub should_panic: BTreeSet<TestKey>,
     pub passed: usize,
     pub failed: usize,
     pub ignored: usize,
@@ -143,6 +165,11 @@ pub enum StdoutComparison {
 /// Execute `cargo mires test`.
 pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     let started = Instant::now();
+    if !opts.fixture_fs.is_empty() {
+        let cwd = env::current_dir()
+            .map_err(|err| io_err("failed to determine current working directory", err))?;
+        let _ = resolve_fixture_roots(&opts.fixture_fs, None, None, &cwd)?;
+    }
     let settings = resolve_test_settings(opts)?;
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
@@ -494,6 +521,7 @@ fn extract_test_binaries(stdout: &str) -> Vec<CompiledTestBinary> {
         };
         binaries.push(CompiledTestBinary {
             package_id: msg.package_id,
+            manifest_path: msg.manifest_path,
             target_name,
             target_kind,
             src_path,
@@ -503,10 +531,126 @@ fn extract_test_binaries(stdout: &str) -> Vec<CompiledTestBinary> {
     binaries
 }
 
+fn resolve_fixture_roots(
+    cli_dirs: &[PathBuf],
+    env_val: Option<&OsStr>,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+) -> Result<Vec<PathBuf>> {
+    let raw_candidates: Vec<PathBuf> = if !cli_dirs.is_empty() {
+        cli_dirs.to_vec()
+    } else if let Some(val) = env_val {
+        let as_str = val.to_string_lossy();
+        let trimmed = as_str.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            Vec::new()
+        } else if trimmed.eq_ignore_ascii_case("1")
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            vec![manifest_dir.unwrap_or(cwd).to_path_buf()]
+        } else {
+            env::split_paths(val)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut roots = Vec::with_capacity(raw_candidates.len());
+    for dir in raw_candidates {
+        let resolved = if dir.is_absolute() {
+            dir
+        } else {
+            cwd.join(dir)
+        };
+        let meta = fs::metadata(&resolved).map_err(|err| {
+            MiresError::Cli(format!(
+                "invalid `--fixture-fs` directory `{}`: {err}",
+                resolved.display()
+            ))
+        })?;
+        if !meta.is_dir() {
+            return Err(MiresError::Cli(format!(
+                "invalid `--fixture-fs` path `{}`: expected a directory",
+                resolved.display()
+            )));
+        }
+        if !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    }
+    Ok(roots)
+}
+
+fn virtual_path_string(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    }
+}
+
+fn is_forwarded_test_env_key(key: &str) -> bool {
+    key.starts_with("PROPTEST_")
+        || key.starts_with("QUICKCHECK_")
+        || matches!(
+            key,
+            "MIRES_PROPTEST_SEED" | "CARGO_PKG_NAME" | "CARGO_PKG_VERSION"
+        )
+}
+
+fn collect_forwarded_test_env<I>(
+    manifest_dir: Option<&Path>,
+    host_vars: I,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut out = BTreeMap::new();
+    for (k, v) in host_vars {
+        if is_forwarded_test_env_key(&k) {
+            out.insert(k, v);
+        }
+    }
+    if let Some(dir) = manifest_dir {
+        out.insert("CARGO_MANIFEST_DIR".to_owned(), virtual_path_string(dir));
+    }
+    out
+}
+
+fn resolve_binary_manifest_dir(
+    opts: &TestCliOptions,
+    bin: &CompiledTestBinary,
+    cwd: &Path,
+) -> PathBuf {
+    let raw = bin
+        .manifest_path
+        .as_deref()
+        .and_then(Path::parent)
+        .or_else(|| opts.manifest_path.as_deref().and_then(Path::parent));
+    match raw {
+        Some(dir) if dir.as_os_str().is_empty() => cwd.to_path_buf(),
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => cwd.join(dir),
+        None => cwd.to_path_buf(),
+    }
+}
+
 fn execute_mires_binaries(
     opts: &TestCliOptions,
     binaries: &[CompiledTestBinary],
 ) -> Result<TestRunResult> {
+    let cwd = env::current_dir()
+        .map_err(|err| io_err("failed to determine current working directory", err))?;
+    let fixture_env = env::var_os(ENV_FIXTURE_FS);
+
     let mut combined_args: Vec<String> = Vec::new();
     combined_args.extend(opts.filters.iter().cloned());
     combined_args.extend(opts.harness_args.iter().cloned());
@@ -520,12 +664,39 @@ fn execute_mires_binaries(
         let label = format_binary_banner(bin);
         println!("     Running {label} ({})", mjs_path.display());
 
-        let output = Command::new("node")
-            .arg("--input-type=module")
+        let manifest_dir = resolve_binary_manifest_dir(opts, bin, &cwd);
+        let fixture_roots = resolve_fixture_roots(
+            &opts.fixture_fs,
+            fixture_env.as_deref(),
+            Some(&manifest_dir),
+            &cwd,
+        )?;
+        let forwarded_env = collect_forwarded_test_env(Some(&manifest_dir), env::vars());
+        let env_json = serde_json::to_string(&forwarded_env)
+            .map_err(|err| MiresError::Build(format!("failed to encode MIRES_TEST_ENV: {err}")))?;
+
+        let mut cmd = Command::new("node");
+        cmd.arg("--input-type=module")
             .arg("-e")
             .arg(NODE_TEST_RUNNER_JS)
             .arg(&mjs_path)
             .env("MIRES_TEST_ARGS", &encoded_args)
+            .env("MIRES_TEST_ENV", &env_json);
+
+        if fixture_roots.is_empty() {
+            cmd.env_remove("MIRES_ROFS_ROOTS");
+        } else {
+            let root_strings: Vec<String> = fixture_roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let roots_json = serde_json::to_string(&root_strings).map_err(|err| {
+                MiresError::Build(format!("failed to encode MIRES_ROFS_ROOTS: {err}"))
+            })?;
+            cmd.env("MIRES_ROFS_ROOTS", &roots_json);
+        }
+
+        let output = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -684,8 +855,14 @@ fn verify_differential_parity(
     for (key, native_outcome) in &native.run.outcomes {
         match mires.run.outcomes.get(key) {
             Some(mires_outcome) if mires_outcome == native_outcome => {
+                // Native `libtest --show-output` captures panic-hook stderr (OS thread IDs
+                // and `RUST_BACKTRACE` notes) into `---- <test> stdout ----` for passing
+                // `#[should_panic]` tests; skip stdout comparison on those while keeping
+                // strict outcome parity.
                 if stdout_comparison == StdoutComparison::Exact
                     && *native_outcome == TestOutcome::Ok
+                    && !native.run.should_panic.contains(key)
+                    && !mires.run.should_panic.contains(key)
                 {
                     let native_out = native.run.test_stdout.get(key).map_or("", String::as_str);
                     let mires_out = mires.run.test_stdout.get(key).map_or("", String::as_str);
@@ -1031,7 +1208,10 @@ fn parse_single_libtest_line(
 ) -> Option<(String, TestOutcome)> {
     if let Some(rest) = trimmed.strip_prefix("test ") {
         if let Some((lhs, rhs)) = rest.rsplit_once(" ... ") {
-            let name = lhs.strip_suffix(" - should panic").unwrap_or(lhs).trim();
+            let (name, is_should_panic) = match lhs.strip_suffix(" - should panic") {
+                Some(stripped) => (stripped.trim(), true),
+                None => (lhs.trim(), false),
+            };
             // Tests writing directly to `std::io::stdout()` without a trailing newline (bypassing
             // libtest's print-macro capture) appear inline between `... ` and `ok`/`FAILED` on
             // native `cargo test` (e.g., `test foo::run ... hellook`). Match exact outcomes first,
@@ -1050,7 +1230,11 @@ fn parse_single_libtest_line(
                 None
             };
             if let Some(outcome) = outcome {
-                run.outcomes.insert(TestKey::new(bin_key, name), outcome);
+                let key = TestKey::new(bin_key, name);
+                if is_should_panic {
+                    run.should_panic.insert(key.clone());
+                }
+                run.outcomes.insert(key, outcome);
                 return Some((name.to_owned(), outcome));
             }
             return None;
@@ -1273,6 +1457,67 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(
             err.contains("+mires [1]: hello DIFFERENT"),
             "missing diff: {err}"
+        );
+    }
+
+    #[test]
+    fn stdout_comparison_ignores_native_panic_hook_noise_on_should_panic_tests() {
+        let native_stderr =
+            "     Running tests/doctests.rs (target/debug/deps/doctests-0123456789abcdef)\n";
+        let native_stdout = concat!(
+            "\n",
+            "running 2 tests\n",
+            "test a::prints ... ok\n",
+            "test a::panics - should panic ... ok\n",
+            "\n",
+            "successes:\n",
+            "\n",
+            "---- a::prints stdout ----\n",
+            "ok-line\n",
+            "\n",
+            "---- a::panics stdout ----\n",
+            "\n",
+            "thread 'a::panics' (12345) panicked at tests/doctests.rs:10:5:\n",
+            "boom\n",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            "\n",
+            "\n",
+            "successes:\n",
+            "    a::panics\n",
+            "    a::prints\n",
+            "\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+        );
+        let mires_stdout = concat!(
+            "\n",
+            "running 2 tests\n",
+            "ok-line\n",
+            "test a::prints ... ok\n",
+            "test a::panics - should panic ... ok\n",
+            "\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+        );
+
+        let native = parse_native_cargo_test_output(native_stdout, native_stderr);
+        let mut mires = ParsedTestRun::default();
+        parse_libtest_output_into(mires_stdout, "doctests", &mut mires);
+        assert!(native
+            .should_panic
+            .contains(&TestKey::new("doctests", "a::panics")));
+        assert!(mires
+            .should_panic
+            .contains(&TestKey::new("doctests", "a::panics")));
+
+        let native_res = TestRunResult {
+            run: native,
+            succeeded: true,
+        };
+        let mires_res = TestRunResult {
+            run: mires,
+            succeeded: true,
+        };
+        assert!(
+            verify_differential_parity(&native_res, &mires_res, StdoutComparison::Exact).is_ok()
         );
     }
 
@@ -1507,6 +1752,144 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
                 PanicMode::Unwind,
                 PanicFmt::Minimal
             )
+        );
+    }
+
+    #[test]
+    fn resolve_fixture_roots_handles_cli_env_dedup_and_errors() {
+        let base = env::temp_dir().join(format!("mires-cargo-test-rofs-{}", std::process::id()));
+        let dir_a = base.join("crate_a");
+        let dir_b = base.join("crate_b");
+        let file_c = dir_a.join("file.txt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(&file_c, b"hello").unwrap();
+
+        // Disabled by default and when MIRES_FIXTURE_FS is falsy.
+        assert!(resolve_fixture_roots(&[], None, Some(&dir_a), &base)
+            .unwrap()
+            .is_empty());
+        for off in ["", "0", "false", "OFF"] {
+            assert!(
+                resolve_fixture_roots(&[], Some(OsStr::new(off)), Some(&dir_a), &base)
+                    .unwrap()
+                    .is_empty(),
+                "expected `{off}` to disable fixture-fs"
+            );
+        }
+
+        // MIRES_FIXTURE_FS=1 mounts manifest_dir (or cwd if none).
+        for on in ["1", "true", "ON"] {
+            assert_eq!(
+                resolve_fixture_roots(&[], Some(OsStr::new(on)), Some(&dir_a), &base).unwrap(),
+                vec![dir_a.clone()],
+                "expected `{on}` to mount manifest_dir"
+            );
+        }
+        assert_eq!(
+            resolve_fixture_roots(&[], Some(OsStr::new("1")), None, &base).unwrap(),
+            vec![base.clone()]
+        );
+
+        // MIRES_FIXTURE_FS with platform path-list separator mounts multiple roots and deduplicates.
+        let joined = env::join_paths([&dir_a, &dir_b, &dir_a]).unwrap();
+        assert_eq!(
+            resolve_fixture_roots(&[], Some(joined.as_os_str()), None, &base).unwrap(),
+            vec![dir_a.clone(), dir_b.clone()]
+        );
+
+        // Explicit --fixture-fs overrides env and resolves relative paths against cwd.
+        let rel_b = PathBuf::from("crate_b");
+        assert_eq!(
+            resolve_fixture_roots(
+                &[rel_b, dir_a.clone()],
+                Some(OsStr::new("0")),
+                Some(&dir_a),
+                &base,
+            )
+            .unwrap(),
+            vec![dir_b, dir_a]
+        );
+
+        // Rejects missing directories and regular files.
+        assert!(resolve_fixture_roots(&[base.join("does_not_exist")], None, None, &base).is_err());
+        assert!(resolve_fixture_roots(&[file_c], None, None, &base).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_forwarded_test_env_filters_secrets_and_sets_manifest_dir() {
+        let manifest_dir = PathBuf::from("workspace").join("crates").join("demo");
+        let host = vec![
+            ("PROPTEST_CASES".to_owned(), "32".to_owned()),
+            ("PROPTEST_RNG_ALGORITHM".to_owned(), "cc".to_owned()),
+            ("QUICKCHECK_TESTS".to_owned(), "64".to_owned()),
+            ("MIRES_PROPTEST_SEED".to_owned(), "deadbeef".to_owned()),
+            ("CARGO_PKG_NAME".to_owned(), "demo".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "do-not-leak".to_owned()),
+            ("HOME".to_owned(), "/home/user".to_owned()),
+        ];
+
+        let env_map = collect_forwarded_test_env(Some(&manifest_dir), host);
+        assert_eq!(
+            env_map.get("PROPTEST_CASES").map(String::as_str),
+            Some("32")
+        );
+        assert_eq!(
+            env_map.get("PROPTEST_RNG_ALGORITHM").map(String::as_str),
+            Some("cc")
+        );
+        assert_eq!(
+            env_map.get("QUICKCHECK_TESTS").map(String::as_str),
+            Some("64")
+        );
+        assert_eq!(
+            env_map.get("MIRES_PROPTEST_SEED").map(String::as_str),
+            Some("deadbeef")
+        );
+        assert_eq!(
+            env_map.get("CARGO_PKG_NAME").map(String::as_str),
+            Some("demo")
+        );
+        assert_eq!(
+            env_map.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            Some("workspace/crates/demo")
+        );
+        assert!(!env_map.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!env_map.contains_key("HOME"));
+    }
+
+    #[test]
+    fn resolve_binary_manifest_dir_prefers_artifact_manifest_over_cli_and_cwd() {
+        let cwd = env::temp_dir().join("mires-cwd-example");
+        let pkg_manifest = cwd.join("crates").join("alpha").join("Cargo.toml");
+        let cli_manifest = PathBuf::from("other").join("Cargo.toml");
+        let opts = TestCliOptions {
+            manifest_path: Some(cli_manifest),
+            ..Default::default()
+        };
+        let bin_with_manifest = CompiledTestBinary {
+            package_id: "alpha".to_owned(),
+            manifest_path: Some(pkg_manifest),
+            target_name: "alpha".to_owned(),
+            target_kind: "lib".to_owned(),
+            src_path: None,
+            executable: cwd.join("alpha.js"),
+        };
+        assert_eq!(
+            resolve_binary_manifest_dir(&opts, &bin_with_manifest, &cwd),
+            cwd.join("crates").join("alpha")
+        );
+
+        let bin_without_manifest = CompiledTestBinary {
+            manifest_path: None,
+            ..bin_with_manifest
+        };
+        assert_eq!(
+            resolve_binary_manifest_dir(&opts, &bin_without_manifest, &cwd),
+            cwd.join("other")
         );
     }
 }

@@ -3,43 +3,49 @@
   "rustcCommit": "dc3f85158a955a87a6e4363af1fbe9cf2d063cce",
   "rustcToolchain": "nightly-2026-07-27",
   "upstreamRepo": "https://github.com/rust-lang/rust.git",
-  "fastTierCount": 114,
-  "fullTierCount": 1072,
+  "fastTierCount": 123,
+  "fullTierCount": 1135,
+  "auxBuildCount": 30,
+  "runFailCount": 30,
   "categoryCounts": {
-    "array-slice-vec": 46,
-    "associated-consts": 20,
-    "associated-types": 64,
+    "array-slice-vec": 50,
+    "associated-consts": 21,
+    "associated-types": 65,
     "async-await": 12,
-    "closures": 62,
+    "closures": 64,
     "coercion": 22,
-    "const-generics": 38,
-    "consts": 135,
+    "coherence": 4,
+    "const-generics": 41,
+    "consts": 138,
+    "cross-crate": 7,
     "destructuring-assignment": 7,
-    "drop": 37,
+    "drop": 40,
     "dropck": 10,
-    "enum": 17,
+    "enum": 19,
     "enum-discriminant": 11,
     "for-loop-while": 46,
     "functions-closures": 28,
     "generic-associated-types": 7,
-    "generics": 33,
+    "generics": 34,
     "impl-trait": 18,
     "iterators": 7,
     "let-else": 7,
     "lifetimes": 9,
     "loops": 3,
-    "match": 29,
-    "mir": 32,
-    "miri-pass": 82,
+    "macros": 6,
+    "match": 32,
+    "mir": 38,
+    "miri-pass": 83,
     "nll": 17,
     "or-patterns": 16,
-    "panics": 2,
+    "panic-runtime": 4,
+    "panics": 8,
     "pattern": 34,
     "recursion": 6,
     "repr": 2,
     "structs": 24,
     "structs-enums": 42,
-    "traits": 140,
+    "traits": 146,
     "try-trait": 1,
     "tuple": 6
   },
@@ -258,6 +264,15 @@
       "source": "miri-pass",
       "edition": "2021",
       "sha256": "5512f8e6c94af0f6cc65111365a9e64f058d2c5b322e91d878cd6a52dca83254",
+      "tier": "full"
+    },
+    {
+      "id": "miri_pass_heap",
+      "path": "src/tools/miri/tests/pass/heap.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "e58b14f9220565a4f25c43768b4778dcfcb6b79f00b731e81d2bd2d3309609d3",
       "tier": "full"
     },
     {
@@ -794,6 +809,20 @@
       "tier": "fast"
     },
     {
+      "id": "array_slice_vec_bounds_check_no_overflow",
+      "path": "tests/ui/array-slice-vec/bounds-check-no-overflow.rs",
+      "category": "array-slice-vec",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "6ea6a9c698aff70ecbb4fc6c467b3c62ac6745e4cfb440f08cb192336edeb061",
+      "solo": true,
+      "errorPatterns": [
+        "index out of bounds"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "array_slice_vec_byte_literals",
       "path": "tests/ui/array-slice-vec/byte-literals.rs",
       "category": "array-slice-vec",
@@ -863,6 +892,20 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "c33f57cc8badc0315c072be7050862007ffb7fa4a4e9a974c110387f0c289453",
+      "tier": "full"
+    },
+    {
+      "id": "array_slice_vec_eval_array_expr",
+      "path": "tests/ui/array-slice-vec/eval-array-expr.rs",
+      "category": "array-slice-vec",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "f05696cefd64185a98f236d939d66fcdb08dcc01e0529ea9953610cb12c53dad",
+      "solo": true,
+      "errorPatterns": [
+        "panic evaluated"
+      ],
       "tier": "full"
     },
     {
@@ -1082,6 +1125,20 @@
       "tier": "full"
     },
     {
+      "id": "array_slice_vec_vec_index_bounds_check_overflow",
+      "path": "tests/ui/array-slice-vec/vec-index-bounds-check-overflow.rs",
+      "category": "array-slice-vec",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "075404ce1991bf6cac7d3f8998eb963c484be4658fdebb92096a330f9c3b5084",
+      "solo": true,
+      "errorPatterns": [
+        "index out of bounds"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "array_slice_vec_vec_late_init",
       "path": "tests/ui/array-slice-vec/vec-late-init.rs",
       "category": "array-slice-vec",
@@ -1161,6 +1218,20 @@
       "edition": "2015",
       "sha256": "aee319886440aebe8d64094a6fc04690cad5e3511ee8658da511ac5e1530315e",
       "tier": "full"
+    },
+    {
+      "id": "array_slice_vec_vec_overrun",
+      "path": "tests/ui/array-slice-vec/vec-overrun.rs",
+      "category": "array-slice-vec",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "8c7564b66fdbe70f2ccbc79fb4a581659a49adb67dffe42acde6a26fdc22b056",
+      "solo": true,
+      "errorPatterns": [
+        "index out of bounds: the len is 1 but the index is 2"
+      ],
+      "tier": "fast"
     },
     {
       "id": "array_slice_vec_vec_repeat_with_cast",
@@ -1268,6 +1339,24 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "a37aa64491f167cbbea273b999dbb632df7ef6d6356e4fd6c07e365c4b4032d3",
+      "tier": "full"
+    },
+    {
+      "id": "associated_consts_associated_const_match_patterns",
+      "path": "tests/ui/associated-consts/associated-const-match-patterns.rs",
+      "category": "associated-consts",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "a88603b0578d0961a7045ff4561e71931e9ac06dbab9dcd3f54b95792654fdb4",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/associated-consts/auxiliary/empty-struct.rs",
+          "crateName": "empty_struct",
+          "edition": "2015",
+          "sha256": "a542514d1195777e02ba2a48469c9a2c2270609eeea8e3c7723997cf7a8cfaad"
+        }
+      ],
       "tier": "full"
     },
     {
@@ -1412,6 +1501,20 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "12dedecc429696b353bb0a0c0dcb23a28d5d7736e74cecb88f6b6ebfe57be1b5",
+      "tier": "full"
+    },
+    {
+      "id": "associated_types_assoc_type_projection_in_box_return",
+      "path": "tests/ui/associated-types/assoc-type-projection-in-box-return.rs",
+      "category": "associated-types",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "43070f5438b34d5a09396561f969cdc04fb4d8ed37f3b0e64b2341b680918a8a",
+      "solo": true,
+      "errorPatterns": [
+        "Hello, world!"
+      ],
       "tier": "full"
     },
     {
@@ -2099,6 +2202,24 @@
       "tier": "full"
     },
     {
+      "id": "closures_2229_closure_analysis_match_partial_move_drop_order",
+      "path": "tests/ui/closures/2229_closure_analysis/match/partial-move-drop-order.rs",
+      "category": "closures",
+      "source": "rustc-ui",
+      "edition": "2021",
+      "sha256": "bf04fcbaf0ecc74fb21f0d7e1904420ce20958882d636e23ab25c50608b5d348",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/closures/2229_closure_analysis/match/auxiliary/partial_move_drop_order_lib.rs",
+          "crateName": "partial_move_drop_order_lib",
+          "edition": "2015",
+          "sha256": "8ff885beb20dbdbfeb9dc1edde87513eab0087a3ce0eaea86114c31d61c606a4"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "closures_2229_closure_analysis_migrations_no_migrations",
       "path": "tests/ui/closures/2229_closure_analysis/migrations/no_migrations.rs",
       "category": "closures",
@@ -2402,6 +2523,20 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "f1829bd6d1bfbaa5cf9634039fdb5006a726abb58dd140f98eb5f6d541cfcb93",
+      "tier": "full"
+    },
+    {
+      "id": "closures_diverging_closure",
+      "path": "tests/ui/closures/diverging-closure.rs",
+      "category": "closures",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "c0b1fd201e8075fafeea124ae27ad64b9dc24d6a5d9c1e2266ca3fd86b7ed9da",
+      "solo": true,
+      "errorPatterns": [
+        "oops"
+      ],
       "tier": "full"
     },
     {
@@ -2819,6 +2954,78 @@
       "tier": "full"
     },
     {
+      "id": "coherence_pr_review_132289_2",
+      "path": "tests/ui/coherence/pr-review-132289-2.rs",
+      "category": "coherence",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "b1bdce9fdb57700b53d85aaa1fe39945f9aaa7683a45a34aeb81c777c5689fb0",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/coherence/auxiliary/pr_review_132289_2_lib.rs",
+          "crateName": "pr_review_132289_2_lib",
+          "edition": "2015",
+          "sha256": "21443f496c9987865daf2340115df6b3c0f0291827ee4071c539e43d8203c0d1"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "coherence_pr_review_132289_3",
+      "path": "tests/ui/coherence/pr-review-132289-3.rs",
+      "category": "coherence",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "352185431c8dacbcea8b0b075450d4bff2da6d346a70b61143d61de08ea74516",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/coherence/auxiliary/pr_review_132289_3_lib.rs",
+          "crateName": "pr_review_132289_3_lib",
+          "edition": "2015",
+          "sha256": "2a026fdf5f8c5488efd89a0d1e1783dd1786d3bee4562a175b6076e8201962f0"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "coherence_re_rebalance_coherence_default_generic_associated_type",
+      "path": "tests/ui/coherence/re-rebalance-coherence-default-generic-associated-type.rs",
+      "category": "coherence",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "407f2149dbfa44db6cf1234a04b0f918fefca6c7f30b85668a6ad6a0418a3fa1",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/coherence/auxiliary/re_rebalance_coherence_lib-rpass.rs",
+          "crateName": "re_rebalance_coherence_lib_rpass",
+          "edition": "2015",
+          "sha256": "bb30421226400efddd0f46e44aae5f264bd77b3e6fcde500c2cd154972c92d55"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "coherence_re_rebalance_coherence",
+      "path": "tests/ui/coherence/re-rebalance-coherence.rs",
+      "category": "coherence",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "5341b595627ed62f08b27b759516353a460ac13ee93a15a68be08a8bed334af8",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/coherence/auxiliary/re_rebalance_coherence_lib.rs",
+          "crateName": "re_rebalance_coherence_lib",
+          "edition": "2015",
+          "sha256": "f627b2eded3dfabcdbfc2c36a3c915302cf653df97a9151fafc1bc5fca3c51a5"
+        }
+      ],
+      "tier": "fast"
+    },
+    {
       "id": "const_generics_array_wrapper_struct_ctor",
       "path": "tests/ui/const-generics/array-wrapper-struct-ctor.rs",
       "category": "const-generics",
@@ -2891,6 +3098,24 @@
       "tier": "full"
     },
     {
+      "id": "const_generics_cross_crate_complex",
+      "path": "tests/ui/const-generics/cross_crate_complex.rs",
+      "category": "const-generics",
+      "source": "rustc-ui",
+      "edition": "2018",
+      "sha256": "3db15dda8a9795362e106fe0420c3cc77dc9c5ab5b754b08ed65f74f1654b4f8",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/const-generics/auxiliary/crayte.rs",
+          "crateName": "crayte",
+          "edition": "2018",
+          "sha256": "28fdf58cecd5c4b5e7a689a5f61a177d1cb3457ae2fddac9cc57595a300e1bdf"
+        }
+      ],
+      "tier": "fast"
+    },
+    {
       "id": "const_generics_defaults_complex_unord_param",
       "path": "tests/ui/const-generics/defaults/complex-unord-param.rs",
       "category": "const-generics",
@@ -2951,6 +3176,24 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "9e0d93137dc8c146c13d6ec765f0678f4b8dccf29ab2aa43b41834574d020bc7",
+      "tier": "full"
+    },
+    {
+      "id": "const_generics_defaults_trait_object_lt_defaults",
+      "path": "tests/ui/const-generics/defaults/trait_object_lt_defaults.rs",
+      "category": "const-generics",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "a2ce8ff373e291c9e08d8bfe8ca9ad89652bbd890f9fb245c39ff0004087b7ec",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/const-generics/defaults/auxiliary/trait_object_lt_defaults_lib.rs",
+          "crateName": "trait_object_lt_defaults_lib",
+          "edition": "2015",
+          "sha256": "70954aa710246df24eba8f1bd913ec7838666ae2d7ba3fe2cb928dc17c5d7f0b"
+        }
+      ],
       "tier": "full"
     },
     {
@@ -3126,6 +3369,24 @@
       "tier": "full"
     },
     {
+      "id": "const_generics_type_dependent_non_local",
+      "path": "tests/ui/const-generics/type-dependent/non-local.rs",
+      "category": "const-generics",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "1e3e3655b795a3e8e9eebbdf9a290b4e216351b86d73d7c0d138befb49f630c8",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/const-generics/type-dependent/auxiliary/type_dependent_lib.rs",
+          "crateName": "type_dependent_lib",
+          "edition": "2015",
+          "sha256": "fac93ee581ad0f4f0a3bd631589e613aeea322fb7f88032885fe4b04e0fdd6d7"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "const_generics_type_dependent_qpath",
       "path": "tests/ui/const-generics/type-dependent/qpath.rs",
       "category": "const-generics",
@@ -3252,6 +3513,24 @@
       "tier": "full"
     },
     {
+      "id": "consts_const_in_pattern_cross_crate_pass",
+      "path": "tests/ui/consts/const_in_pattern/cross-crate-pass.rs",
+      "category": "consts",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "bb52d230f028798b060e659042146f1ea820999c39fedf78fc66e0ddd4fa9dd9",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/consts/const_in_pattern/auxiliary/consts.rs",
+          "crateName": "consts",
+          "edition": "2015",
+          "sha256": "e202d89e31afcc5a0a39efa7aa4183c3f1347011b3eb012cacfecbee803bf220"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "consts_const_in_pattern_custom_eq_branch_pass",
       "path": "tests/ui/consts/const_in_pattern/custom-eq-branch-pass.rs",
       "category": "consts",
@@ -3366,6 +3645,24 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "23e1602416a330c046d147faf928bb4752338f4d29f25b768ab8c59b7ca5bd39",
+      "tier": "full"
+    },
+    {
+      "id": "consts_const_block_cross_crate_fn",
+      "path": "tests/ui/consts/const-block-cross-crate-fn.rs",
+      "category": "consts",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "8d08c601fb5dcdf6ce72e7cd084946dc5079129a11efc09b31703f2bd770c521",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/consts/auxiliary/cci_const_block.rs",
+          "crateName": "cci_const_block",
+          "edition": "2015",
+          "sha256": "30ac50304d263adda474eb08b41eba9c654d1ba90bdd399bb2a6d37644468aa8"
+        }
+      ],
       "tier": "full"
     },
     {
@@ -4063,6 +4360,20 @@
       "tier": "full"
     },
     {
+      "id": "consts_issue_29798",
+      "path": "tests/ui/consts/issue-29798.rs",
+      "category": "consts",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "1350784fe55076b6ba05c97ef5982624f42f2dea1ec0e8e715da965f3259f8cb",
+      "solo": true,
+      "errorPatterns": [
+        "index out of bounds: the len is 5 but the index is 5"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "consts_issue_29914_2",
       "path": "tests/ui/consts/issue-29914-2.rs",
       "category": "consts",
@@ -4378,6 +4689,132 @@
       "tier": "fast"
     },
     {
+      "id": "cross_crate_cci_borrow",
+      "path": "tests/ui/cross-crate/cci_borrow.rs",
+      "category": "cross-crate",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "4fa966e8b19c58a0314cfa722b7bfd0f97bd9209209c916d3a5cfb3973b51a8b",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/cross-crate/auxiliary/cci_borrow_lib.rs",
+          "crateName": "cci_borrow_lib",
+          "edition": "2015",
+          "sha256": "e10e7c186072ff5f30d5da0d331d1a6038703c0a63905690dad84e38fd291e81"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "cross_crate_cci_impl_exe",
+      "path": "tests/ui/cross-crate/cci_impl_exe.rs",
+      "category": "cross-crate",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "bb168e13d97fdb9d0991f1e3ddeb91053dbdf9ff981fe018e0ccd492fc7b8a67",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/cross-crate/auxiliary/cci_impl_lib.rs",
+          "crateName": "cci_impl_lib",
+          "edition": "2015",
+          "sha256": "7d0743a28bb906b8aeac250fea63a8e530c8297c7f0a9f1b8638fefc9f20997d"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "cross_crate_cci_iter_exe",
+      "path": "tests/ui/cross-crate/cci_iter_exe.rs",
+      "category": "cross-crate",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "a4b3b8ecb190714831c1f50f0930336edf5e48de955e935f63fc90f6d1d78960",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/cross-crate/auxiliary/cci_iter_lib.rs",
+          "crateName": "cci_iter_lib",
+          "edition": "2015",
+          "sha256": "c9b5392d209240c65a26da5237b6700ddd714d59abc316ffa3b9eeda60366912"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "cross_crate_cci_nested_exe",
+      "path": "tests/ui/cross-crate/cci_nested_exe.rs",
+      "category": "cross-crate",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "8e422921145283db20d868462a30a93ecc3d6575aa9132c05da778822497071a",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/cross-crate/auxiliary/cci_nested_lib.rs",
+          "crateName": "cci_nested_lib",
+          "edition": "2015",
+          "sha256": "4ac6da5dfdd5b604b0d0b59e4d5b8a38788aa4ee51a78654fe3f6f13e1389597"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "cross_crate_cross_crate_map_usage_5521",
+      "path": "tests/ui/cross-crate/cross-crate-map-usage-5521.rs",
+      "category": "cross-crate",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "31a61c2b4c2c3e0bdf4ab4eb4ed6e41294e228e2027aea601fe8392705cd7e09",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/cross-crate/auxiliary/aux-5521.rs",
+          "crateName": "aux_5521",
+          "edition": "2015",
+          "sha256": "2b4d7896e51d83fc4d613df59bf65e714b88fe60143674040b33494134276c16"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "cross_crate_extern_repr_enum_with_discriminant_cast",
+      "path": "tests/ui/cross-crate/extern-repr-enum-with-discriminant-cast.rs",
+      "category": "cross-crate",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "29c8825a06e6315613070a18ae24f718e6e9a3e8d23787cd24f07de9ffab4f36",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/cross-crate/auxiliary/extern-repr-enum-with-discriminant-cast.rs",
+          "crateName": "extern_repr_enum_with_discriminant_cast",
+          "edition": "2015",
+          "sha256": "c8925e1e3f9442e02bea79cb9ef35fb27c66ff99c86931ec3872a3f86ca80039"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "cross_crate_impl_extern_trait_with_associated_type",
+      "path": "tests/ui/cross-crate/impl-extern-trait-with-associated-type.rs",
+      "category": "cross-crate",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "9f08719b8d1e3723282a1bb3b601aa67a1432b7111a12f66a08a341dd434871f",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/cross-crate/auxiliary/impl-extern-trait-with-associated-type.rs",
+          "crateName": "impl_extern_trait_with_associated_type",
+          "edition": "2015",
+          "sha256": "3ba397e8ed5c5c60b9585ec63f07be440915874a606bf6aebec26b9509d2e7a9"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "destructuring_assignment_drop_order",
       "path": "tests/ui/destructuring-assignment/drop-order.rs",
       "category": "destructuring-assignment",
@@ -4630,6 +5067,24 @@
       "tier": "full"
     },
     {
+      "id": "drop_issue_10028",
+      "path": "tests/ui/drop/issue-10028.rs",
+      "category": "drop",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "12054b96209fa51f02d075a495d8181c42389eeef594a0d46a61dcaec74b0e33",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/drop/auxiliary/issue-10028.rs",
+          "crateName": "issue_10028",
+          "edition": "2015",
+          "sha256": "ca15fa926eacfa90899ff279434fd73a6236b1e8b44e47da57ba0e669e1030e7"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "drop_issue_21486",
       "path": "tests/ui/drop/issue-21486.rs",
       "category": "drop",
@@ -4756,6 +5211,20 @@
       "tier": "full"
     },
     {
+      "id": "drop_panic_in_drop_during_assignment",
+      "path": "tests/ui/drop/panic-in-drop-during-assignment.rs",
+      "category": "drop",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "a71ad5a1d3efaaa76921f42a825b4c53ddf4b08f280a47653ffe21bce6ea6ab8",
+      "solo": true,
+      "errorPatterns": [
+        "panicking destructors ftw!"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "drop_rc_trait_object_double_drop",
       "path": "tests/ui/drop/rc-trait-object-double-drop.rs",
       "category": "drop",
@@ -4772,6 +5241,24 @@
       "edition": "2015",
       "sha256": "780bcf4cb558e244db2d6ba1b1ec2f53af3c869ba6e2676dc103c5159e3c0b27",
       "tier": "full"
+    },
+    {
+      "id": "drop_use_inline_dtor",
+      "path": "tests/ui/drop/use_inline_dtor.rs",
+      "category": "drop",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "b10b527fd838fd5b5d52433ad3e2f8cabcba64f69dd0717fe899e263fdb4f0b0",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/drop/auxiliary/inline_dtor.rs",
+          "crateName": "inline_dtor",
+          "edition": "2015",
+          "sha256": "648c733e6d4f18ef38c33027702988450bb1a2ed3ab97f7224730b0d9915902f"
+        }
+      ],
+      "tier": "fast"
     },
     {
       "id": "dropck_compound_type_of_raw_pointers",
@@ -5036,6 +5523,24 @@
       "tier": "full"
     },
     {
+      "id": "enum_issue_19340_1",
+      "path": "tests/ui/enum/issue-19340-1.rs",
+      "category": "enum",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "139df7803f95cce6a96b31cc3f8448b6e81f7bc398d935d07a1be30794b64c22",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/enum/auxiliary/issue-19340-1.rs",
+          "crateName": "issue_19340_1",
+          "edition": "2015",
+          "sha256": "7e2a889b3d8602d5e2ebd088ac1f4fccd71015518308cc7b7312e00fe1b1f7c1"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "enum_issue_19340_2",
       "path": "tests/ui/enum/issue-19340-2.rs",
       "category": "enum",
@@ -5078,6 +5583,24 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "c324bc08b2b04839aae55cf2af706139b159448af9952d613a69a85af92053fa",
+      "tier": "full"
+    },
+    {
+      "id": "enum_namespaced_enums_xcrate",
+      "path": "tests/ui/enum/namespaced-enums-xcrate.rs",
+      "category": "enum",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "d3026194a5ae2458c84d0c2315cd916e9501d01c9118778e74967c119a096252",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/enum/auxiliary/namespaced_enums.rs",
+          "crateName": "namespaced_enums",
+          "edition": "2015",
+          "sha256": "1cf7cadfb008d750bea693c3fc6f4102edce6f0c5fae922ade19e36332ac1f40"
+        }
+      ],
       "tier": "full"
     },
     {
@@ -5567,21 +6090,21 @@
       "tier": "full"
     },
     {
-      "id": "functions_closures_closure_bounds_can_capture_chan",
-      "path": "tests/ui/functions-closures/closure-bounds-can-capture-chan.rs",
-      "category": "functions-closures",
-      "source": "rustc-ui",
-      "edition": "2015",
-      "sha256": "bcbb9f8d2f5902f805c2b9aea0543914dea2047c1b260d3abd90f19c55c30d2e",
-      "tier": "full"
-    },
-    {
       "id": "functions_closures_closure_to_fn_coercion_expected_types",
       "path": "tests/ui/functions-closures/closure_to_fn_coercion-expected-types.rs",
       "category": "functions-closures",
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "a5f967aa5a4ba49e92c8a4f81a927ef50c52ef9d6b9aabeb937b9df9bb2a47c3",
+      "tier": "full"
+    },
+    {
+      "id": "functions_closures_closure_bounds_can_capture_chan",
+      "path": "tests/ui/functions-closures/closure-bounds-can-capture-chan.rs",
+      "category": "functions-closures",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "bcbb9f8d2f5902f805c2b9aea0543914dea2047c1b260d3abd90f19c55c30d2e",
       "tier": "full"
     },
     {
@@ -5879,6 +6402,24 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "1305a902b5c2c6674ce48b1c86bb74e18ebd8099b6c3e6a22c1d37840ba90f1e",
+      "tier": "full"
+    },
+    {
+      "id": "generics_generic_default_type_params_cross_crate",
+      "path": "tests/ui/generics/generic-default-type-params-cross-crate.rs",
+      "category": "generics",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "ec3336b8cb75a2827ea8bc737a2237e0fdae25e8b2ff578805c05e8e9845e5ac",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/generics/auxiliary/default_type_params_xc.rs",
+          "crateName": "default_type_params_xc",
+          "edition": "2015",
+          "sha256": "ab121b4ba7d14eada85b6f6aa1092d10ca25f1e04c4f5064bbdc3584746ddc27"
+        }
+      ],
       "tier": "full"
     },
     {
@@ -6541,6 +7082,97 @@
       "tier": "full"
     },
     {
+      "id": "macros_assert_eq_macro_msg",
+      "path": "tests/ui/macros/assert-eq-macro-msg.rs",
+      "category": "macros",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "671e42a1904c6b9ecdf2067263bf5ee4f25837db951fe77d0c0353ca7367b8f9",
+      "solo": true,
+      "errorPatterns": [
+        "assertion `left == right` failed: 1 + 1 definitely should be 3",
+        "left: 2",
+        "right: 3"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "macros_assert_eq_macro_panic",
+      "path": "tests/ui/macros/assert-eq-macro-panic.rs",
+      "category": "macros",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "0eb2859e0933e051b0d19344a800a53389b13a8d742e658ed939f8c76bc94ffb",
+      "solo": true,
+      "errorPatterns": [
+        "assertion `left == right` failed",
+        "left: 14",
+        "right: 15"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "macros_assert_macro_fmt",
+      "path": "tests/ui/macros/assert-macro-fmt.rs",
+      "category": "macros",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "14640dee8b709f7f722bdbeae7156be7e7bb410bff567e779e6120d2fa469283",
+      "solo": true,
+      "errorPatterns": [
+        "panicked",
+        "test-assert-fmt 42 rust"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "macros_assert_ne_macro_msg",
+      "path": "tests/ui/macros/assert-ne-macro-msg.rs",
+      "category": "macros",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "4e757aa559ee7ae37e21c33f5505c43ff5fc6f6252dd57837e6436d3430c1089",
+      "solo": true,
+      "errorPatterns": [
+        "assertion `left != right` failed: 1 + 1 definitely should not be 2",
+        "left: 2",
+        "right: 2"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "macros_unimplemented_macro_panic",
+      "path": "tests/ui/macros/unimplemented-macro-panic.rs",
+      "category": "macros",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "feaf1e556f3c7a8ae533ef5b42b3a4f0a4a5aaa04c0f93958a06c0224a061ca7",
+      "solo": true,
+      "errorPatterns": [
+        "not implemented"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "macros_unreachable_fmt_msg",
+      "path": "tests/ui/macros/unreachable-fmt-msg.rs",
+      "category": "macros",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "dfab31bb8e7ea731694d0fa5311497d8521fda1502f91f6fbcbab300fe4b3199",
+      "solo": true,
+      "errorPatterns": [
+        "internal error: entered unreachable code: 6 is not prime"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "match_guard_arm_and_or_arm",
       "path": "tests/ui/match/guard-arm-and-or-arm.rs",
       "category": "match",
@@ -6583,6 +7215,20 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "52432bf2d15abeb592658409f1de2e1875e806b78cb88aff9d272f0b746a5a81",
+      "tier": "full"
+    },
+    {
+      "id": "match_issue_115681",
+      "path": "tests/ui/match/issue-115681.rs",
+      "category": "match",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "58c491fbcecece3cd73bc3da36a590cf768fe61937683b141bc8537702be2fd8",
+      "solo": true,
+      "compileFlags": [
+        "-C",
+        "opt-level=1"
+      ],
       "tier": "full"
     },
     {
@@ -6667,6 +7313,20 @@
       "tier": "full"
     },
     {
+      "id": "match_match_disc_bot",
+      "path": "tests/ui/match/match-disc-bot.rs",
+      "category": "match",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "c522e949d9e5e26f2d3f003108b5aa773c4c83f8cdc4bd238e51d971f00c8ab0",
+      "solo": true,
+      "errorPatterns": [
+        "quux"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "match_match_field_reassign",
       "path": "tests/ui/match/match-field-reassign.rs",
       "category": "match",
@@ -6728,6 +7388,20 @@
       "edition": "2015",
       "sha256": "405b67dedc3c06690a83fc27f0f1afdc9debefc017952b2a7d8cb697886fee86",
       "tier": "full"
+    },
+    {
+      "id": "match_match_str_proper_optimization",
+      "path": "tests/ui/match/match-str-proper-optimization.rs",
+      "category": "match",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "c714da2ebb68f437f449540f0d742d2938e33ceb4534abcb9e2acdb441d93e91",
+      "solo": true,
+      "compileFlags": [
+        "-C",
+        "opt-level=2"
+      ],
+      "tier": "fast"
     },
     {
       "id": "match_match_tuple_slice",
@@ -6910,6 +7584,51 @@
       "tier": "full"
     },
     {
+      "id": "mir_mir_codegen_calls_converging_drops",
+      "path": "tests/ui/mir/mir_codegen_calls_converging_drops.rs",
+      "category": "mir",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "f875542df535c487a7ad3852a6c2b6e6eead995450af20da44bae0eef652aa87",
+      "solo": true,
+      "errorPatterns": [
+        "converging_fn called",
+        "0 dropped",
+        "exit"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "mir_mir_codegen_calls_diverging_drops",
+      "path": "tests/ui/mir/mir_codegen_calls_diverging_drops.rs",
+      "category": "mir",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "af9f5ba30267e4114ad676cce61d5e6323dd6cbd4157f7dc213abeaafac25a46",
+      "solo": true,
+      "errorPatterns": [
+        "diverging_fn called",
+        "0 dropped"
+      ],
+      "tier": "fast"
+    },
+    {
+      "id": "mir_mir_codegen_calls_diverging",
+      "path": "tests/ui/mir/mir_codegen_calls_diverging.rs",
+      "category": "mir",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "1a58f724f3492209b907232328489326482d6577f1174ba76bc7cf834274c3e3",
+      "solo": true,
+      "errorPatterns": [
+        "diverging_fn called"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "mir_mir_codegen_spike1",
       "path": "tests/ui/mir/mir_codegen_spike1.rs",
       "category": "mir",
@@ -6964,12 +7683,41 @@
       "tier": "full"
     },
     {
+      "id": "mir_mir_drop_panics",
+      "path": "tests/ui/mir/mir_drop_panics.rs",
+      "category": "mir",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "470336cfe1b7b48186bd43b0159619303517a9208989e6c96eb395afcb172a0e",
+      "solo": true,
+      "errorPatterns": [
+        "panic 1",
+        "drop 2"
+      ],
+      "tier": "fast"
+    },
+    {
       "id": "mir_mir_fat_ptr",
       "path": "tests/ui/mir/mir_fat_ptr.rs",
       "category": "mir",
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "69620fb4c99bb66ddf0a3bf065112c929e05579985185a56ef437ec82e183c99",
+      "tier": "full"
+    },
+    {
+      "id": "mir_mir_indexing_oob_1",
+      "path": "tests/ui/mir/mir_indexing_oob_1.rs",
+      "category": "mir",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "9e8c04f4274567757c710a768b11dcb37e1b9716db32a7b957ada602e312d901",
+      "solo": true,
+      "errorPatterns": [
+        "index out of bounds: the len is 5 but the index is 10"
+      ],
       "tier": "full"
     },
     {
@@ -7007,6 +7755,24 @@
       "edition": "2015",
       "sha256": "6bfa713529baa1b5eb9de6e6821357de05bd2c9fcd11e8bad62da33860a9d3e2",
       "tier": "fast"
+    },
+    {
+      "id": "mir_mir_refs_correct",
+      "path": "tests/ui/mir/mir_refs_correct.rs",
+      "category": "mir",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "0331d60259833c95817e78b8080cc4f475c7bc5b3b3cb9ffe0e0e041ed4bc21e",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/mir/auxiliary/mir_external_refs.rs",
+          "crateName": "mir_external_refs",
+          "edition": "2015",
+          "sha256": "dc3d2396236e654630d9de2f3a039df5c6c9fc122d659dad22707dfe0ce44021"
+        }
+      ],
+      "tier": "full"
     },
     {
       "id": "mir_mir_small_agg_arg",
@@ -7387,6 +8153,76 @@
       "tier": "full"
     },
     {
+      "id": "panic_runtime_unwind_interleaved",
+      "path": "tests/ui/panic-runtime/unwind-interleaved.rs",
+      "category": "panic-runtime",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "d44c03787d780620404c719b5b799cf364c6f3e3347eba4fc8dcc03248240759",
+      "solo": true,
+      "errorPatterns": [
+        "explicit panic"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "panic_runtime_unwind_rec",
+      "path": "tests/ui/panic-runtime/unwind-rec.rs",
+      "category": "panic-runtime",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "e1b10f3c99e46b9f471e18894431148fabf287fb7760b903493f4adb88569767",
+      "solo": true,
+      "errorPatterns": [
+        "explicit panic"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "panic_runtime_unwind_rec2",
+      "path": "tests/ui/panic-runtime/unwind-rec2.rs",
+      "category": "panic-runtime",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "4ac4667f471beef9f0f771050fe1e113fd806f8f950ac4a649e0e4aa373fbd9a",
+      "solo": true,
+      "errorPatterns": [
+        "explicit panic"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "panic_runtime_unwind_unique",
+      "path": "tests/ui/panic-runtime/unwind-unique.rs",
+      "category": "panic-runtime",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "552f385a6a5a32da84cdc0e9ebeda903a02b549b6a363510f1dd603addd78c1d",
+      "solo": true,
+      "errorPatterns": [
+        "explicit panic"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "panics_args_panic",
+      "path": "tests/ui/panics/args-panic.rs",
+      "category": "panics",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "12d116bb5cd4ce6b065ff10d8c2c553536879a755dacfd63791d5de9aaaeaded",
+      "solo": true,
+      "errorPatterns": [
+        "meep"
+      ],
+      "tier": "full"
+    },
+    {
       "id": "panics_catch_unwind_bang",
       "path": "tests/ui/panics/catch-unwind-bang.rs",
       "category": "panics",
@@ -7403,6 +8239,77 @@
       "edition": "2015",
       "sha256": "9f9d028ff87a59b23609acb294e22e9908fbde28d75d583caf414af554e5fa10",
       "tier": "fast"
+    },
+    {
+      "id": "panics_panic_macro_fmt",
+      "path": "tests/ui/panics/panic-macro-fmt.rs",
+      "category": "panics",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "967b1d799b23a4f4654348c0cb5a9df6e70306173e4f19b364a6a79393252f33",
+      "solo": true,
+      "errorPatterns": [
+        "panicked",
+        "test-fail-fmt 42 rust"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "panics_panic_set_handler",
+      "path": "tests/ui/panics/panic-set-handler.rs",
+      "category": "panics",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "6a8d84cc773e9694a1c348ef8e66ac7da8b91845fa6a8f3c09415da44e82ce37",
+      "solo": true,
+      "errorPatterns": [
+        "greetings from the panic handler"
+      ],
+      "tier": "fast"
+    },
+    {
+      "id": "panics_panic_set_unset_handler",
+      "path": "tests/ui/panics/panic-set-unset-handler.rs",
+      "category": "panics",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "3734b902ddbf92ebe41e519bd27e9f4791ade831f389369159eb3c91d2b81a19",
+      "solo": true,
+      "errorPatterns": [
+        "foobar"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "panics_result_get_panic",
+      "path": "tests/ui/panics/result-get-panic.rs",
+      "category": "panics",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "f0708d4031062afecca8ca126bc74a6bacd874cfa59d50e4535481273372a41e",
+      "solo": true,
+      "errorPatterns": [
+        "called `Result::unwrap()` on an `Err` value"
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "panics_while_body_panics",
+      "path": "tests/ui/panics/while-body-panics.rs",
+      "category": "panics",
+      "source": "rustc-ui",
+      "mode": "run-fail",
+      "edition": "2015",
+      "sha256": "f663089777d7e2446f002f1e88c25a00b647d473ea926a079a7eef9930ceb4f2",
+      "solo": true,
+      "errorPatterns": [
+        "quux"
+      ],
+      "tier": "full"
     },
     {
       "id": "pattern_bindings_after_at_bind_by_copy_or_pat",
@@ -8391,6 +9298,24 @@
       "tier": "fast"
     },
     {
+      "id": "traits_anon_trait_static_method_exe",
+      "path": "tests/ui/traits/anon_trait_static_method_exe.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "0b277e5c48a23c940b7437bda69b8b8d30d71b8643eae226cf39454a33779415",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/traits/auxiliary/anon_trait_static_method_lib.rs",
+          "crateName": "anon_trait_static_method_lib",
+          "edition": "2015",
+          "sha256": "a083c244a5610b56bb808b7a9c81a89e2d31d07e3f527ab2ced8e11eb4c6c2c2"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "traits_anon_static_method",
       "path": "tests/ui/traits/anon-static-method.rs",
       "category": "traits",
@@ -8679,6 +9604,24 @@
       "tier": "full"
     },
     {
+      "id": "traits_default_method_xc",
+      "path": "tests/ui/traits/default-method/xc.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "d2e01131a177c934092aea11f0b9975156fcbb7b970e8a49489cecf9fa33de2f",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/traits/default-method/auxiliary/xc.rs",
+          "crateName": "xc",
+          "edition": "2015",
+          "sha256": "951903a73289dcd76269dab4745c082a312d7e83d4b6e92645897f0ad82d344d"
+        }
+      ],
+      "tier": "fast"
+    },
+    {
       "id": "traits_dyn_trait",
       "path": "tests/ui/traits/dyn-trait.rs",
       "category": "traits",
@@ -8815,6 +9758,42 @@
       "tier": "full"
     },
     {
+      "id": "traits_inheritance_auto_xc_2",
+      "path": "tests/ui/traits/inheritance/auto-xc-2.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "5859b8ddfa277341f75185a241223c47d04547589f95a026cd09fce9b08b61b1",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/traits/inheritance/auxiliary/auto_xc_2.rs",
+          "crateName": "auto_xc_2",
+          "edition": "2015",
+          "sha256": "1acfc5306e8d863102b480df35cd91ddc4248a7f1c1ad9ebe7903eb2368b99c3"
+        }
+      ],
+      "tier": "full"
+    },
+    {
+      "id": "traits_inheritance_auto_xc",
+      "path": "tests/ui/traits/inheritance/auto-xc.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "ff484d9c7fc0074f1bf46385632a1c4e6d85e5e5677308972d4fa49faa938215",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/traits/inheritance/auxiliary/auto_xc.rs",
+          "crateName": "auto_xc",
+          "edition": "2015",
+          "sha256": "15747bca22c5720adb1bd2822a5e52bbce987c08b31c293e4e317ea7e8dc58bd"
+        }
+      ],
+      "tier": "full"
+    },
+    {
       "id": "traits_inheritance_auto",
       "path": "tests/ui/traits/inheritance/auto.rs",
       "category": "traits",
@@ -8866,6 +9845,24 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "2740b942187853e16648b11a6f0bd2e0905adaedaeb916a8509930762ffa30f7",
+      "tier": "full"
+    },
+    {
+      "id": "traits_inheritance_cross_trait_call_xc",
+      "path": "tests/ui/traits/inheritance/cross-trait-call-xc.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "55130181eae57538c387cb802472e5114e337d0ce9bf21ee980b53afad50cbde",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/traits/inheritance/auxiliary/xc_call.rs",
+          "crateName": "xc_call",
+          "edition": "2015",
+          "sha256": "09123d65b08bdcf088d2343626b43b739ec0bfa67790181f0b431ae55e8e173d"
+        }
+      ],
       "tier": "full"
     },
     {
@@ -8965,6 +9962,24 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "e4911b113296cb32328c0fdffb9ea35647b4f03fe02a7d682c15b52b6ed40bd6",
+      "tier": "full"
+    },
+    {
+      "id": "traits_inheritance_overloading_xc_exe",
+      "path": "tests/ui/traits/inheritance/overloading-xc-exe.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "7f3d0a42fad276c6152e73d2c11fc813481f018d68f4126d6678abf8accc9dde",
+      "solo": true,
+      "auxBuilds": [
+        {
+          "path": "tests/ui/traits/inheritance/auxiliary/overloading_xc.rs",
+          "crateName": "overloading_xc",
+          "edition": "2015",
+          "sha256": "d1e991cc9580036dca1b440297a52f9b66eeaeb5cac5260e7864297e81bce941"
+        }
+      ],
       "tier": "full"
     },
     {
@@ -9715,16 +10730,6 @@
       "kind": "harness-or-allocator",
       "reason": "Asserts native OS malloc address reuse (`addrs.len() > 1 && addrs.len() < 100`); Mires JS heap assigns monotonic synthetic addresses."
     },
-    "src/tools/miri/tests/pass/heap.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-008",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-008: Release NativeString optimization reports String::capacity() == len() instead of RawVec growth capacity"
-    },
     "src/tools/miri/tests/pass/reentrant-println.rs": {
       "kind": "harness-or-allocator",
       "reason": "Reentrant println! inside Display::fmt bypasses native libtest stdout capture and interleaves with parallel native test output lines."
@@ -9738,21 +10743,5 @@
       "reason": "Native multi-threaded libtest runs thread_local! Drop on worker thread exit outside stdout capture, corrupting native test-line parsing."
     }
   },
-  "discoveredBugs": [
-    {
-      "id": "BUG-UPSTREAM-008",
-      "title": "Release NativeString optimization reports String::capacity() == len() instead of RawVec growth capacity",
-      "severity": "low",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "src/tools/miri/tests/pass/heap.rs"
-      ],
-      "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(s.capacity(), 8))",
-      "rootCause": "In `release-speed` and `release-size`, Mires lowers local `String` to a JS string `a = \"\"` plus scalar capacity `b = 0`. `s.push_str(\"foobar\")` appends via `a += \"foobar\"` without updating `b` to RawVec's power-of-two capacity (8), so `s.capacity()` evaluates `(b > a.length ? b : a.length) === 6` instead of `8` (and `9` instead of `16`). Passes in `dev` and native `--release`."
-    }
-  ]
+  "discoveredBugs": []
 }

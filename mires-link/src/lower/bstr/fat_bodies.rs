@@ -38,7 +38,10 @@ pub fn fat_slice_to_bstr(s: Expr) -> Expr {
 }
 
 /// Synthesizes the fat-slice bridge `NativeBody` for one `&str`-crossing `NativeString` operation.
-pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
+pub fn build_fat_str_nstr_bridge_body(
+    op: StandardOperation,
+    track_string_capacity: bool,
+) -> NativeBody {
     match op {
         StandardOperation::NativeStrFromStr => {
             let s = FatStrSliceExpr::from_slice(jsast::id("$p0"));
@@ -66,15 +69,23 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
             let dst = jsast::id("$p0");
             let rhs = FatStrSliceExpr::from_slice(jsast::id("$p1"));
             let rhs_bstr = ByteStrExpr::from_slice_parts(rhs.buf(), rhs.off(), rhs.len());
+            let push_stmt = if track_string_capacity {
+                jsast::expr_stmt(rt_call(
+                    ShimHelper::NstrPush,
+                    vec![dst, rhs_bstr.into_expr()],
+                ))
+            } else {
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::member(dst, "s"),
+                    rhs_bstr.into_expr(),
+                ))
+            };
             NativeBody {
                 parameters: vec!["$p0".to_owned(), "$p1".to_owned()],
                 statements: vec![jsast::if_(
                     jsast::binary(BinOp::StrictNe, rhs.len(), jsast::num(0)),
-                    vec![jsast::expr_stmt(jsast::compound_assign(
-                        CompoundOp::Add,
-                        jsast::AssignTarget::member(dst, "s"),
-                        rhs_bstr.into_expr(),
-                    ))],
+                    vec![push_stmt],
                 )],
             }
         }
@@ -87,6 +98,16 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
             let t = jsast::id("$t");
             let head = jsast::method_call(field.clone(), "slice", vec![jsast::num(0), start]);
             let tail = jsast::method_call(field, "slice", vec![end]);
+            let mut stmts = vec![
+                jsast::const_("$t", rep.into_byte_str().into_expr()),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(s.clone(), "s"),
+                    jsast::binary(BinOp::Add, jsast::binary(BinOp::Add, head, t), tail),
+                ),
+            ];
+            if track_string_capacity {
+                stmts.push(jsast::expr_stmt(rt_call(ShimHelper::NstrGrow, vec![s])));
+            }
             NativeBody {
                 parameters: vec![
                     "$p0".to_owned(),
@@ -94,13 +115,7 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
                     "$p2".to_owned(),
                     "$p3".to_owned(),
                 ],
-                statements: vec![
-                    jsast::const_("$t", rep.into_byte_str().into_expr()),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::member(s, "s"),
-                        jsast::binary(BinOp::Add, jsast::binary(BinOp::Add, head, t), tail),
-                    ),
-                ],
+                statements: stmts,
             }
         }
         StandardOperation::NativeStrToAsciiLowercase => {

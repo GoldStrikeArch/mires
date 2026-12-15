@@ -3431,11 +3431,18 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
                 ));
             }
             let text = cx.expr_of(*arguments)?;
-            let stmts = vec![jsast::expr_stmt(jsast::compound_assign(
-                jsast::CompoundOp::Add,
-                jsast::AssignTarget::member(recv, "s"),
-                text,
-            ))];
+            let stmts = vec![if cx.heap().string_capacity_observed {
+                jsast::expr_stmt(jsast::rt_call(
+                    ShimHelper::NstrPush.name(),
+                    vec![recv, text],
+                ))
+            } else {
+                jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::member(recv, "s"),
+                    text,
+                ))
+            }];
             match op.result {
                 None => Ok(Some(Lowered::Done(stmts))),
                 Some(result) => {

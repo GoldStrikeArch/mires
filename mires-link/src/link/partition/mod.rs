@@ -873,6 +873,8 @@ pub(crate) fn compute_full_key(
                 u8::from(tp.heap.typed_heap_enabled),
                 u8::from(tp.heap.native_vec_enabled),
                 u8::from(tp.heap.native_string_enabled),
+                u8::from(tp.heap.string_capacity_observed),
+                u8::from(tp.heap.rc_retype_reachable),
                 u8::from(tp.heap.any_boxed),
             ]);
             hash_opt_hash(&mut hasher, type_id_epoch);

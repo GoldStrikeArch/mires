@@ -415,6 +415,12 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
         replace_with_null: true,
     },
     ElidableTable {
+        table_member: "_addr_on_transfer",
+        kept_by: &["_addr_mint"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: false,
+    },
+    ElidableTable {
         table_member: "_unwind_panic",
         kept_by: &[
             "is_panic",
@@ -588,5 +594,11 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
         kept_by: &["detach_str_memo"],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_nv_alias_of",
+        kept_by: &["nv_from_raw_ta", "nv_from_raw_arr"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: false,
     },
 ];

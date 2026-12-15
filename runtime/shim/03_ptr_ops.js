@@ -55,10 +55,30 @@ globalThis.__rt.offset_from = (a, b) => {
   };
   let ua = unwrap(a);
   let ub = unwrap(b);
+  if (globalThis.__rt._nv_alias_of !== null) {
+    let next;
+    if (typeof ua.buf === "object" && ua.buf !== null) {
+      while ((next = globalThis.__rt._nv_alias_of.get(ua.buf)) !== undefined) ua.buf = next;
+    }
+    if (typeof ub.buf === "object" && ub.buf !== null) {
+      while ((next = globalThis.__rt._nv_alias_of.get(ub.buf)) !== undefined) ub.buf = next;
+    }
+  }
   if (ua.buf !== ub.buf) {
-    if (a.$w === undefined && globalThis.__rt._boxed.has(a.$b) && a.$b[0] === ub.buf && (Array.isArray(ub.buf) || ArrayBuffer.isView(ub.buf))) {
+    let aHeld = a.$w === undefined && globalThis.__rt._boxed.has(a.$b) ? a.$b[0] : undefined;
+    let bHeld = b.$w === undefined && globalThis.__rt._boxed.has(b.$b) ? b.$b[0] : undefined;
+    if (globalThis.__rt._nv_alias_of !== null) {
+      let next;
+      if (typeof aHeld === "object" && aHeld !== null) {
+        while ((next = globalThis.__rt._nv_alias_of.get(aHeld)) !== undefined) aHeld = next;
+      }
+      if (typeof bHeld === "object" && bHeld !== null) {
+        while ((next = globalThis.__rt._nv_alias_of.get(bHeld)) !== undefined) bHeld = next;
+      }
+    }
+    if (aHeld === ub.buf && (Array.isArray(ub.buf) || ArrayBuffer.isView(ub.buf))) {
       ua = { buf: ub.buf, off: a.$o * ub.buf.length, w: ub.w };
-    } else if (b.$w === undefined && globalThis.__rt._boxed.has(b.$b) && b.$b[0] === ua.buf && (Array.isArray(ua.buf) || ArrayBuffer.isView(ua.buf))) {
+    } else if (bHeld === ua.buf && (Array.isArray(ua.buf) || ArrayBuffer.isView(ua.buf))) {
       ub = { buf: ua.buf, off: b.$o * ua.buf.length, w: ua.w };
     }
   }
@@ -142,6 +162,37 @@ globalThis.__rt.ptr_eq = (a, b) => {
   if ((aNum && bNum) || (!aNum && typeof a !== "object") || (!bNum && typeof b !== "object")) return false;
   if (!aNum) globalThis.__rt._named(a, "ptr_eq");
   if (!bNum) globalThis.__rt._named(b, "ptr_eq");
+  if (globalThis.__rt._nv_alias_of !== null) {
+    const unwrapAlias = (p) => {
+      if (p === null || typeof p !== "object" || !("$b" in p)) return p;
+      if (p.$pr !== undefined) {
+        const np = unwrapAlias(p.$pr);
+        let pb = p.$b, next;
+        if (typeof pb === "object" && pb !== null) {
+          while ((next = globalThis.__rt._nv_alias_of.get(pb)) !== undefined) pb = next;
+        }
+        return np === p.$pr && pb === p.$b ? p : Object.assign({}, p, { $b: pb, $pr: np });
+      }
+      let pb = p.$b, next;
+      if (typeof pb !== "object" || pb === null) return p;
+      if (
+        p.$o === 0 &&
+        _has_boxed &&
+        Array.isArray(pb) &&
+        pb.length === 1 &&
+        globalThis.__rt._boxed.has(pb) &&
+        pb[0] !== null &&
+        typeof pb[0] === "object"
+      ) {
+        next = globalThis.__rt._nv_alias_of.get(pb[0]);
+        if (next !== undefined) pb = next;
+      }
+      while ((next = globalThis.__rt._nv_alias_of.get(pb)) !== undefined) pb = next;
+      return pb === p.$b ? p : Object.assign({}, p, { $b: pb });
+    };
+    if (!aNum) a = unwrapAlias(a);
+    if (!bNum) b = unwrapAlias(b);
+  }
   if (globalThis.__rt._bv !== null) return globalThis.__rt._bv.ptr_eq(a, b);
   if (aNum || bNum) {
     let p = aNum ? b : a;
@@ -206,6 +257,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
       if (base !== undefined) {
         const blk = globalThis.__rt._blk_get(pb);
         if (blk !== undefined && !inBytes && p.$es === undefined) ps = blk.es;
+        else if (!inBytes && p.$es === undefined && ArrayBuffer.isView(pb) && pb.BYTES_PER_ELEMENT) ps = pb.BYTES_PER_ELEMENT;
       }
     }
     if (base === undefined) return false;

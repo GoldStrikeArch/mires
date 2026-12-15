@@ -85,7 +85,8 @@ use containers::{
     EmbeddedArrVecCache,
 };
 use isolation::{
-    scan_func_for_conversion_hooks_and_addr_taken, verify_tier_a_isolation, TierAIsolation,
+    scan_func_for_conversion_hooks_and_addr_taken, verify_tier_a_isolation, ConversionHookFlags,
+    TierAIsolation,
 };
 
 pub(super) fn debug_enabled() -> bool {
@@ -244,10 +245,18 @@ pub struct HeapPlan {
     /// Whether universal native `{ s, cap }` `String` is active (`opts.is_optimized()` + `js-str=bytes`,
     /// proven zero direct `.vec` / `Aggregate` / `Transmute` access to `String` internals).
     pub native_string_enabled: bool,
+    /// Whether any reachable code can observe `String::capacity()` (directly or via `into_bytes` /
+    /// fallback functions), requiring `NativeString` mutating ops to maintain `RawVec` amortized
+    /// growth capacity on `s.cap`.
+    pub string_capacity_observed: bool,
     /// Whether universal flat `Vec<T, Global>` (`{ buf, len }` / `{ buf, len, cap }`)
     /// is active (proven zero direct `.buf` / `Aggregate` / `Transmute` access to `Vec<T, Global>`
     /// internals and `!non_rc_raw_alloc_reachable`).
     pub native_vec_enabled: bool,
+    /// Whether any reachable non-hook code emits `__rt.retype_rc` (`Rc::from_raw`, `Arc::from_raw`,
+    /// `Rc::<CStr>::from`, etc.), requiring `Rc`/`Arc` slice allocations to use contiguous
+    /// `[hdr, ...]` `retype_rc` blocks rather than unregistered `{ strong, weak, value }` records.
+    pub rc_retype_reachable: bool,
     /// Whether any reachable non-hook item reaches raw `__rust_alloc` / `__rust_alloc_zeroed` /
     /// `__rust_realloc` / `__rust_dealloc` (including `alloc::rc` / `alloc::sync` unsized allocs).
     pub raw_alloc_reachable: bool,
@@ -303,7 +312,9 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     typed_heap_enabled: false,
     typed_heap_mode: TypedHeapMode::Off,
     native_string_enabled: false,
+    string_capacity_observed: true,
     native_vec_enabled: false,
+    rc_retype_reachable: false,
     raw_alloc_reachable: true,
     non_rc_raw_alloc_reachable: true,
     any_boxed: true,
@@ -399,6 +410,14 @@ impl HeapPlan {
         self.typed_heap_mode().is_blk_registered()
     }
 
+    /// Whether `StandardOperation::RcAllocSlice` / `ArcAllocSlice` may lower to unregistered
+    /// `{ strong, weak, value: TypedArray }` records (`Unregistered` typed heap with zero
+    /// reachable `retype_rc` / `Rc::from_raw` recovery casts).
+    #[inline]
+    pub const fn rc_alloc_slice_enabled(&self) -> bool {
+        self.typed_heap_enabled && !self.rc_retype_reachable
+    }
+
     /// Whether any reachable non-hook item outside `alloc::rc`/`alloc::sync` reaches raw allocators.
     #[inline]
     pub const fn non_rc_raw_alloc_reachable(&self) -> bool {
@@ -408,6 +427,12 @@ impl HeapPlan {
     /// Whether taking `&` or `&raw` of a zero-sized field of type `ty` inside a bare indirect
     /// aggregate must box its enclosing container (`__rt.box`) and preserve its byte offset.
     pub fn zst_field_needs_addr(&self, table: &TypeTable, ty: TypeId) -> bool {
+        if matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Array { element, length: 0 }) if !table.is_zst(*element)
+        ) {
+            return true;
+        }
         self.all_zst_fields_observed || self.observed_zst_fields.contains(&zst_key_of(table, ty))
     }
 
@@ -735,6 +760,7 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
         });
     let default_opt = opts.is_optimized() && allocator_provider == AllocatorProvider::Default;
     let mut typed_heap_enabled = default_opt;
+    let mut skip_rc_alloc_slice = typed_heap_enabled;
     let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
     let mut skip_native_vec = typed_heap_enabled;
     // Remembers whether `verify_tier_a_isolation` observed a non-isolated Tier-A byte retype
@@ -746,6 +772,7 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
         let skip_fast_str_hooks = typed_heap_enabled;
         let policy = InterceptedOpPolicy {
             typed_heap: typed_heap_enabled,
+            rc_alloc_slice: skip_rc_alloc_slice,
             native_string: skip_native_string,
             native_vec: skip_native_vec,
             fat_str,
@@ -780,6 +807,10 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
         // `Box` and `RawVec` allocations on the unified `_blocks`-registered heap.
         let next_typed =
             typed_heap_enabled && !eff_non_rc_raw_alloc && !isolation.byte_buf_retyped_on_tier_a;
+        let next_rc_alloc_slice = next_typed
+            && skip_rc_alloc_slice
+            && !reach.rc_retype_reachable
+            && !reach.has_fallback_fn;
         let next_vec = next_typed
             && skip_native_vec
             && !reach.vec_internally_accessed
@@ -789,6 +820,7 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
         // `NativeStrFromVec` resolves numeric raw-alloc pointers via `__rt.resolve_addr(ptr, 1)`.
         let next_string = skip_native_string && !reach.string_internally_accessed;
         if next_typed == typed_heap_enabled
+            && next_rc_alloc_slice == skip_rc_alloc_slice
             && next_string == skip_native_string
             && next_vec == skip_native_vec
         {
@@ -873,6 +905,7 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
             );
         }
         typed_heap_enabled = next_typed;
+        skip_rc_alloc_slice = next_rc_alloc_slice;
         skip_native_string = next_string;
         skip_native_vec = next_vec;
     }
@@ -896,11 +929,13 @@ pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
     string_provenance_observed: bool,
     pod_flat: Option<&PodFlatPlan>,
 ) -> (bool, bool) {
+    let mut skip_rc_alloc_slice = true;
     let mut skip_native_string = !fat_str || !string_provenance_observed;
     let mut skip_native_vec = true;
     loop {
         let policy = InterceptedOpPolicy {
             typed_heap: true,
+            rc_alloc_slice: skip_rc_alloc_slice,
             native_string: skip_native_string,
             native_vec: skip_native_vec,
             fat_str,
@@ -917,17 +952,26 @@ pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
         );
         let iso = verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach, pod_flat);
         let next_typed = !iso.non_rc_raw_alloc_reachable && !iso.byte_buf_retyped_on_tier_a;
+        let next_rc_alloc_slice = next_typed
+            && skip_rc_alloc_slice
+            && !reach.rc_retype_reachable
+            && !reach.has_fallback_fn;
         let next_vec = next_typed
             && skip_native_vec
             && !reach.vec_internally_accessed
             && !iso.non_rc_raw_alloc_reachable;
         let next_string = skip_native_string && !reach.string_internally_accessed;
-        if !next_typed || (next_vec == skip_native_vec && next_string == skip_native_string) {
+        if !next_typed
+            || (next_rc_alloc_slice == skip_rc_alloc_slice
+                && next_vec == skip_native_vec
+                && next_string == skip_native_string)
+        {
             return (
                 iso.non_rc_raw_alloc_reachable,
                 iso.byte_buf_retyped_on_tier_a,
             );
         }
+        skip_rc_alloc_slice = next_rc_alloc_slice;
         skip_native_vec = next_vec;
         skip_native_string = next_string;
     }
@@ -985,6 +1029,8 @@ struct HeapReachState<'a, F> {
     native_vec_from_raw_parts_reachable: bool,
     native_str_into_bytes_reachable: bool,
     native_str_from_vec_reachable: bool,
+    native_str_capacity_reachable: bool,
+    rc_retype_reachable: bool,
     has_fallback_fn: bool,
     has_fallback_byte_retype: bool,
     has_non_rc_fallback_raw_alloc: bool,
@@ -1008,6 +1054,8 @@ pub(super) struct ReachOutcome {
     pub(super) native_vec_from_raw_parts_reachable: bool,
     native_str_into_bytes_reachable: bool,
     native_str_from_vec_reachable: bool,
+    native_str_capacity_reachable: bool,
+    rc_retype_reachable: bool,
     pub(super) has_fallback_fn: bool,
     pub(super) has_fallback_byte_retype: bool,
     pub(super) has_non_rc_fallback_raw_alloc: bool,
@@ -1052,7 +1100,11 @@ impl ReachOutcome {
                 typed_heap_enabled: typed_heap_mode.is_unregistered(),
                 typed_heap_mode,
                 native_string_enabled,
+                string_capacity_observed: self.native_str_capacity_reachable
+                    || self.native_str_into_bytes_reachable
+                    || self.has_fallback_fn,
                 native_vec_enabled,
+                rc_retype_reachable: self.rc_retype_reachable || self.has_fallback_fn,
                 raw_alloc_reachable: effective_raw_alloc.any(),
                 non_rc_raw_alloc_reachable: effective_raw_alloc.non_rc(),
                 any_boxed: boxes.any_boxed,
@@ -1245,6 +1297,14 @@ impl<'a, F> HeapReachState<'a, F> {
                 {
                     self.native_str_from_vec_reachable = true;
                 }
+                if item.js.contains("mires_str_capacity")
+                    || item
+                        .refs
+                        .iter()
+                        .any(|r| r.as_str().contains("mires_str_capacity"))
+                {
+                    self.native_str_capacity_reachable = true;
+                }
                 if item.js.contains("__rt.nv_from_raw_parts(")
                     || item.js.contains("mires_vec_from_raw_parts")
                     || item
@@ -1253,6 +1313,9 @@ impl<'a, F> HeapReachState<'a, F> {
                         .any(|r| r.as_str().contains("mires_vec_from_raw_parts"))
                 {
                     self.native_vec_from_raw_parts_reachable = true;
+                }
+                if item.js.contains("__rt.retype_rc(") {
+                    self.rc_retype_reachable = true;
                 }
             }
             if item.js.contains("__rt.resolve_addr(") {
@@ -1343,6 +1406,8 @@ impl<'a, F> HeapReachState<'a, F> {
             native_vec_from_raw_parts_reachable: self.native_vec_from_raw_parts_reachable,
             native_str_into_bytes_reachable: self.native_str_into_bytes_reachable,
             native_str_from_vec_reachable: self.native_str_from_vec_reachable,
+            native_str_capacity_reachable: self.native_str_capacity_reachable,
+            rc_retype_reachable: self.rc_retype_reachable,
             has_fallback_fn: self.has_fallback_fn,
             has_fallback_byte_retype: self.has_fallback_byte_retype,
             has_non_rc_fallback_raw_alloc: self.has_non_rc_fallback_raw_alloc,
@@ -1380,6 +1445,8 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
         native_vec_from_raw_parts_reachable: false,
         native_str_into_bytes_reachable: false,
         native_str_from_vec_reachable: false,
+        native_str_capacity_reachable: false,
+        rc_retype_reachable: false,
         has_fallback_fn: false,
         has_fallback_byte_retype: false,
         has_non_rc_fallback_raw_alloc: false,
@@ -1487,9 +1554,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             box_acc: BoxScanAcc,
             string_internally_accessed: bool,
             vec_internally_accessed: bool,
-            native_vec_from_raw_parts_reachable: bool,
-            native_str_into_bytes_reachable: bool,
-            native_str_from_vec_reachable: bool,
+            hooks: ConversionHookFlags,
             has_int_to_ptr: bool,
             addr_taken_items: BTreeSet<JsName>,
             packed_arr_candidates: BTreeSet<TypeId>,
@@ -1529,9 +1594,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                     func,
                     interns,
                     table,
-                    &mut local.native_vec_from_raw_parts_reachable,
-                    &mut local.native_str_into_bytes_reachable,
-                    &mut local.native_str_from_vec_reachable,
+                    &mut local.hooks,
                     &mut local.addr_taken_items,
                 );
                 if !local.has_int_to_ptr && scan_func_for_int_to_ptr(func, &interns.types, interns)
@@ -1563,10 +1626,11 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             state.box_acc.merge(partial.box_acc);
             state.string_internally_accessed |= partial.string_internally_accessed;
             state.vec_internally_accessed |= partial.vec_internally_accessed;
-            state.native_vec_from_raw_parts_reachable |=
-                partial.native_vec_from_raw_parts_reachable;
-            state.native_str_into_bytes_reachable |= partial.native_str_into_bytes_reachable;
-            state.native_str_from_vec_reachable |= partial.native_str_from_vec_reachable;
+            state.native_vec_from_raw_parts_reachable |= partial.hooks.native_vec_from_raw_parts;
+            state.native_str_into_bytes_reachable |= partial.hooks.native_str_into_bytes;
+            state.native_str_from_vec_reachable |= partial.hooks.native_str_from_vec;
+            state.native_str_capacity_reachable |= partial.hooks.native_str_capacity;
+            state.rc_retype_reachable |= partial.hooks.rc_retype;
             state.has_int_to_ptr |= partial.has_int_to_ptr;
             state.addr_taken_items.extend(partial.addr_taken_items);
             state

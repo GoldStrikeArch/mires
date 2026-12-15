@@ -1,12 +1,29 @@
-//! Filesystem stubs returning [`io::ErrorKind::Unsupported`], matching
-//! upstream `wasm32-unknown-unknown`.
+//! Filesystem operations backed by the optional virtual read-only fixture
+//! filesystem (`globalThis.__mires_rofs`) when mounted, or returning
+//! [`io::ErrorKind::Unsupported`] when unmounted (matching upstream
+//! `wasm32-unknown-unknown`).
 
 use crate::ffi::OsString;
 use crate::io::{self, Read, Seek, SeekFrom, Write};
 use crate::path::{Path, PathBuf};
 use crate::string::String;
+use crate::sync::{Arc, Mutex};
 use crate::time::SystemTime;
-use crate::vec::Vec;
+use crate::vec::{IntoIter, Vec};
+
+const OP_READ_FILE: u32 = 0;
+const OP_STAT: u32 = 1;
+const OP_LSTAT: u32 = 2;
+const OP_READ_DIR: u32 = 3;
+const OP_CANONICALIZE: u32 = 4;
+const OP_CWD: u32 = 5;
+const OP_ENV_VAR: u32 = 6;
+
+#[allow(improper_ctypes)]
+unsafe extern "C-unwind" {
+    fn js_rofs_op(op: u32, path: &str) -> i32;
+    fn js_rofs_take(ptr: *mut u8, len: usize) -> i32;
+}
 
 fn unsupported<T>() -> io::Result<T> {
     Err(io::Error::unsupported(
@@ -14,24 +31,148 @@ fn unsupported<T>() -> io::Result<T> {
     ))
 }
 
-/// An object providing access to an open file (unsupported on JS targets).
+fn error_from_code(code: i32) -> io::Error {
+    match code {
+        -1 => {
+            io::Error::unsupported("filesystem operations are not supported on JavaScript targets")
+        }
+        -2 => io::Error::from_static_message(io::ErrorKind::NotFound, "entity not found"),
+        -3 => io::Error::from_static_message(io::ErrorKind::PermissionDenied, "permission denied"),
+        -4 => io::Error::from_static_message(io::ErrorKind::NotADirectory, "not a directory"),
+        -5 => io::Error::from_static_message(io::ErrorKind::IsADirectory, "is a directory"),
+        -6 => {
+            io::Error::from_static_message(io::ErrorKind::InvalidInput, "invalid input parameter")
+        }
+        -7 => io::Error::from_static_message(io::ErrorKind::AlreadyExists, "entity already exists"),
+        -8 => io::Error::from_static_message(
+            io::ErrorKind::ReadOnlyFilesystem,
+            "read-only filesystem or storage medium",
+        ),
+        _ => io::Error::from_static_message(io::ErrorKind::Other, "filesystem error"),
+    }
+}
+
+fn path_as_str(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::from_static_message(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
+    })
+}
+
+fn rofs_call_bytes(op: u32, arg: &str) -> io::Result<Vec<u8>> {
+    // SAFETY: `__rt.js_rofs_op` is a non-throwing runtime shim that stages
+    // response bytes and returns either a non-negative byte length or a
+    // negative error code.
+    let len = unsafe { js_rofs_op(op, arg) };
+    if len < 0 {
+        return Err(error_from_code(len));
+    }
+    let n = len as usize;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = crate::vec![0u8; n];
+    // SAFETY: `buf` is an initialized, uniquely owned byte buffer of length `n`.
+    let rc = unsafe { js_rofs_take(buf.as_mut_ptr(), n) };
+    if rc < 0 {
+        return Err(error_from_code(rc));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn rofs_cwd() -> io::Result<PathBuf> {
+    let bytes = rofs_call_bytes(OP_CWD, "").map_err(|err| {
+        if err.kind() == io::ErrorKind::Unsupported {
+            io::Error::unsupported("current_dir is not supported on JavaScript targets")
+        } else {
+            err
+        }
+    })?;
+    let s = String::from_utf8(bytes).map_err(|_| {
+        io::Error::from_static_message(
+            io::ErrorKind::InvalidData,
+            "current directory is not valid UTF-8",
+        )
+    })?;
+    Ok(PathBuf::from(s))
+}
+
+pub(crate) fn rofs_env_var(key: &str) -> Option<String> {
+    let bytes = rofs_call_bytes(OP_ENV_VAR, key).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+#[derive(Debug)]
+struct FileInner {
+    data: Vec<u8>,
+    pos: Mutex<u64>,
+}
+
+fn read_from_inner(inner: &FileInner, buf: &mut [u8]) -> io::Result<usize> {
+    let mut pos_guard = inner.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = *pos_guard;
+    let len = inner.data.len() as u64;
+    if pos >= len {
+        return Ok(0);
+    }
+    let start = pos as usize;
+    let avail = inner.data.len() - start;
+    let n = avail.min(buf.len());
+    buf[..n].copy_from_slice(&inner.data[start..start + n]);
+    *pos_guard = pos + n as u64;
+    Ok(n)
+}
+
+fn seek_inner(inner: &FileInner, pos: SeekFrom) -> io::Result<u64> {
+    let mut cur_guard = inner.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, delta): (u64, i64) = match pos {
+        SeekFrom::Start(n) => {
+            *cur_guard = n;
+            return Ok(n);
+        }
+        SeekFrom::End(d) => (inner.data.len() as u64, d),
+        SeekFrom::Current(d) => (*cur_guard, d),
+    };
+    let next = if delta >= 0 {
+        base.checked_add(delta as u64)
+    } else {
+        base.checked_sub(delta.unsigned_abs())
+    };
+    match next {
+        Some(n) => {
+            *cur_guard = n;
+            Ok(n)
+        }
+        None => Err(io::Error::from_static_message(
+            io::ErrorKind::InvalidInput,
+            "invalid seek to a negative or overflowing position",
+        )),
+    }
+}
+
+/// An object providing read-only access to an open fixture file when mounted.
 #[derive(Debug)]
 pub struct File {
-    _private: (),
+    inner: Arc<FileInner>,
 }
 
 impl File {
     /// Attempts to open a file in read-only mode.
-    pub fn open<P: AsRef<Path>>(_path: P) -> io::Result<File> {
-        unsupported()
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> {
+        let data = read(path)?;
+        Ok(File {
+            inner: Arc::new(FileInner {
+                data,
+                pos: Mutex::new(0),
+            }),
+        })
     }
 
-    /// Opens a file in write-only mode.
+    /// Opens a file in write-only mode (`Unsupported`).
     pub fn create<P: AsRef<Path>>(_path: P) -> io::Result<File> {
         unsupported()
     }
 
-    /// Creates a new file in read-write mode; error if the file exists.
+    /// Creates a new file in read-write mode; error if the file exists (`Unsupported`).
     pub fn create_new<P: AsRef<Path>>(_path: P) -> io::Result<File> {
         unsupported()
     }
@@ -44,42 +185,50 @@ impl File {
 
     /// Queries metadata about the underlying file.
     pub fn metadata(&self) -> io::Result<Metadata> {
-        unsupported()
+        Ok(Metadata {
+            file_type: FileType {
+                kind: FileTypeKind::File,
+            },
+            len: self.inner.data.len() as u64,
+        })
     }
 
-    /// Attempts to sync all OS-internal metadata to disk.
+    /// Attempts to sync all OS-internal metadata to disk (`Unsupported`).
     pub fn sync_all(&self) -> io::Result<()> {
         unsupported()
     }
 
-    /// Attempts to sync file data to disk.
+    /// Attempts to sync file data to disk (`Unsupported`).
     pub fn sync_data(&self) -> io::Result<()> {
         unsupported()
     }
 
-    /// Truncates or extends the underlying file.
+    /// Truncates or extends the underlying file (`Unsupported`).
     pub fn set_len(&self, _size: u64) -> io::Result<()> {
         unsupported()
     }
 
-    /// Changes the permissions on the underlying file.
+    /// Changes the permissions on the underlying file (`Unsupported`).
     pub fn set_permissions(&self, _perm: Permissions) -> io::Result<()> {
         unsupported()
     }
 
-    /// Changes the timestamps of the underlying file.
+    /// Changes the timestamps of the underlying file (`Unsupported`).
     pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
         unsupported()
     }
 
-    /// Changes the modification time of the underlying file.
+    /// Changes the modification time of the underlying file (`Unsupported`).
     pub fn set_modified(&self, _time: SystemTime) -> io::Result<()> {
         unsupported()
     }
 
-    /// Creates a new independently owned handle to the underlying file.
+    /// Creates a new independently owned handle to the underlying file sharing
+    /// the current read cursor.
     pub fn try_clone(&self) -> io::Result<File> {
-        unsupported()
+        Ok(File {
+            inner: Arc::clone(&self.inner),
+        })
     }
 }
 
@@ -116,14 +265,14 @@ impl FileTimes {
 }
 
 impl Read for File {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        unsupported()
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        read_from_inner(&self.inner, buf)
     }
 }
 
 impl Read for &File {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        unsupported()
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        read_from_inner(&self.inner, buf)
     }
 }
 
@@ -148,14 +297,14 @@ impl Write for &File {
 }
 
 impl Seek for File {
-    fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-        unsupported()
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        seek_inner(&self.inner, pos)
     }
 }
 
 impl Seek for &File {
-    fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-        unsupported()
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        seek_inner(&self.inner, pos)
     }
 }
 
@@ -214,8 +363,18 @@ impl OpenOptions {
     }
 
     /// Opens a file at `path` with the options specified by `self`.
-    pub fn open<P: AsRef<Path>>(&self, _path: P) -> io::Result<File> {
-        unsupported()
+    pub fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
+        if self.read
+            && !self.write
+            && !self.append
+            && !self.truncate
+            && !self.create
+            && !self.create_new
+        {
+            File::open(path)
+        } else {
+            unsupported()
+        }
     }
 }
 
@@ -238,73 +397,109 @@ impl Permissions {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+enum FileTypeKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
 /// A structure representing a type of file with accessors for each file type.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FileType {
-    _private: (),
+    kind: FileTypeKind,
 }
 
 impl FileType {
+    fn from_flags(flags: u8) -> FileType {
+        let kind = if (flags & 4) != 0 {
+            FileTypeKind::Symlink
+        } else if (flags & 2) != 0 {
+            FileTypeKind::Dir
+        } else if (flags & 1) != 0 {
+            FileTypeKind::File
+        } else {
+            FileTypeKind::Other
+        };
+        FileType { kind }
+    }
+
     /// Tests whether this file type represents a directory.
     #[must_use]
     pub fn is_dir(&self) -> bool {
-        false
+        self.kind == FileTypeKind::Dir
     }
 
     /// Tests whether this file type represents a regular file.
     #[must_use]
     pub fn is_file(&self) -> bool {
-        false
+        self.kind == FileTypeKind::File
     }
 
     /// Tests whether this file type represents a symbolic link.
     #[must_use]
     pub fn is_symlink(&self) -> bool {
-        false
+        self.kind == FileTypeKind::Symlink
     }
 }
 
 /// Metadata information about a file.
 #[derive(Clone, Debug)]
 pub struct Metadata {
-    _private: (),
+    file_type: FileType,
+    len: u64,
 }
 
 impl Metadata {
+    fn decode(bytes: &[u8]) -> io::Result<Metadata> {
+        if bytes.len() != 12 {
+            return Err(io::Error::from_static_message(
+                io::ErrorKind::InvalidData,
+                "invalid metadata payload from host filesystem",
+            ));
+        }
+        let file_type = FileType::from_flags(bytes[0]);
+        let lo = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let hi = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let len = (u64::from(hi) << 32) | u64::from(lo);
+        Ok(Metadata { file_type, len })
+    }
+
     /// Returns the file type for this metadata.
     #[must_use]
     pub fn file_type(&self) -> FileType {
-        FileType { _private: () }
+        self.file_type
     }
 
     /// Returns `true` if this metadata is for a directory.
     #[must_use]
     pub fn is_dir(&self) -> bool {
-        false
+        self.file_type.is_dir()
     }
 
     /// Returns `true` if this metadata is for a regular file.
     #[must_use]
     pub fn is_file(&self) -> bool {
-        false
+        self.file_type.is_file()
     }
 
     /// Returns `true` if this metadata is for a symbolic link.
     #[must_use]
     pub fn is_symlink(&self) -> bool {
-        false
+        self.file_type.is_symlink()
     }
 
     /// Returns the size of the file in bytes.
     #[must_use]
     pub fn len(&self) -> u64 {
-        0
+        self.len
     }
 
     /// Returns `true` if the file has length zero.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        true
+        self.len == 0
     }
 
     /// Returns the permissions of the file.
@@ -313,17 +508,17 @@ impl Metadata {
         Permissions { readonly: true }
     }
 
-    /// Returns the last modification time.
+    /// Returns the last modification time (`Unsupported`).
     pub fn modified(&self) -> io::Result<SystemTime> {
         unsupported()
     }
 
-    /// Returns the last access time.
+    /// Returns the last access time (`Unsupported`).
     pub fn accessed(&self) -> io::Result<SystemTime> {
         unsupported()
     }
 
-    /// Returns the creation time.
+    /// Returns the creation time (`Unsupported`).
     pub fn created(&self) -> io::Result<SystemTime> {
         unsupported()
     }
@@ -332,44 +527,46 @@ impl Metadata {
 /// Entries returned by the [`ReadDir`] iterator.
 #[derive(Debug)]
 pub struct DirEntry {
-    _private: (),
+    path: PathBuf,
+    file_name: OsString,
+    file_type: FileType,
 }
 
 impl DirEntry {
     /// Returns the full path to the file that this entry represents.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        PathBuf::new()
+        self.path.clone()
     }
 
     /// Returns the metadata for the file that this entry points at.
     pub fn metadata(&self) -> io::Result<Metadata> {
-        unsupported()
+        metadata(&self.path)
     }
 
     /// Returns the file type for the file that this entry points at.
     pub fn file_type(&self) -> io::Result<FileType> {
-        unsupported()
+        Ok(self.file_type)
     }
 
     /// Returns the file name of this directory entry without any leading path component(s).
     #[must_use]
     pub fn file_name(&self) -> OsString {
-        OsString::new()
+        self.file_name.clone()
     }
 }
 
 /// Iterator over the entries in a directory.
 #[derive(Debug)]
 pub struct ReadDir {
-    _private: (),
+    entries: IntoIter<DirEntry>,
 }
 
 impl Iterator for ReadDir {
     type Item = io::Result<DirEntry>;
 
     fn next(&mut self) -> Option<io::Result<DirEntry>> {
-        None
+        self.entries.next().map(Ok)
     }
 }
 
@@ -392,20 +589,27 @@ impl DirBuilder {
         self
     }
 
-    /// Creates the specified directory with the options configured in this builder.
+    /// Creates the specified directory with the options configured in this builder (`Unsupported`).
     pub fn create<P: AsRef<Path>>(&self, _path: P) -> io::Result<()> {
         unsupported()
     }
 }
 
-/// Reads the entire contents of a file into a bytes vector (`Unsupported`).
-pub fn read<P: AsRef<Path>>(_path: P) -> io::Result<Vec<u8>> {
-    unsupported()
+/// Reads the entire contents of a file into a bytes vector.
+pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    let s = path_as_str(path.as_ref())?;
+    rofs_call_bytes(OP_READ_FILE, s)
 }
 
-/// Reads the entire contents of a file into a string (`Unsupported`).
-pub fn read_to_string<P: AsRef<Path>>(_path: P) -> io::Result<String> {
-    unsupported()
+/// Reads the entire contents of a file into a string.
+pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
+    let bytes = read(path)?;
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::from_static_message(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// Writes a slice as the entire contents of a file (`Unsupported`).
@@ -448,24 +652,78 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(_from: P, _to: Q) -> io::Result<u64>
     unsupported()
 }
 
-/// Queries metadata about a path (`Unsupported`).
-pub fn metadata<P: AsRef<Path>>(_path: P) -> io::Result<Metadata> {
-    unsupported()
+/// Queries metadata about a path.
+pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    let s = path_as_str(path.as_ref())?;
+    let bytes = rofs_call_bytes(OP_STAT, s)?;
+    Metadata::decode(&bytes)
 }
 
-/// Queries metadata about a path without following symlinks (`Unsupported`).
-pub fn symlink_metadata<P: AsRef<Path>>(_path: P) -> io::Result<Metadata> {
-    unsupported()
+/// Queries metadata about a path without following symlinks.
+pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    let s = path_as_str(path.as_ref())?;
+    let bytes = rofs_call_bytes(OP_LSTAT, s)?;
+    Metadata::decode(&bytes)
 }
 
-/// Returns an iterator over the entries within a directory (`Unsupported`).
-pub fn read_dir<P: AsRef<Path>>(_path: P) -> io::Result<ReadDir> {
-    unsupported()
+/// Returns an iterator over the entries within a directory.
+pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
+    let dir = path.as_ref();
+    let s = path_as_str(dir)?;
+    let bytes = rofs_call_bytes(OP_READ_DIR, s)?;
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if pos + 5 > bytes.len() {
+            return Err(io::Error::from_static_message(
+                io::ErrorKind::InvalidData,
+                "truncated directory entry from host filesystem",
+            ));
+        }
+        let file_type = FileType::from_flags(bytes[pos]);
+        let name_len = u32::from_le_bytes([
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+        ]) as usize;
+        pos += 5;
+        if pos + name_len > bytes.len() {
+            return Err(io::Error::from_static_message(
+                io::ErrorKind::InvalidData,
+                "truncated directory entry name from host filesystem",
+            ));
+        }
+        let name = core_crate::str::from_utf8(&bytes[pos..pos + name_len]).map_err(|_| {
+            io::Error::from_static_message(
+                io::ErrorKind::InvalidData,
+                "directory entry name is not valid UTF-8",
+            )
+        })?;
+        pos += name_len;
+        let entry_path = dir.join(name);
+        entries.push(DirEntry {
+            path: entry_path,
+            file_name: OsString::from(name),
+            file_type,
+        });
+    }
+    Ok(ReadDir {
+        entries: entries.into_iter(),
+    })
 }
 
-/// Returns the canonical, absolute form of a path (`Unsupported`).
-pub fn canonicalize<P: AsRef<Path>>(_path: P) -> io::Result<PathBuf> {
-    unsupported()
+/// Returns the canonical, absolute form of a path.
+pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    let s = path_as_str(path.as_ref())?;
+    let bytes = rofs_call_bytes(OP_CANONICALIZE, s)?;
+    let canon = String::from_utf8(bytes).map_err(|_| {
+        io::Error::from_static_message(
+            io::ErrorKind::InvalidData,
+            "canonical path is not valid UTF-8",
+        )
+    })?;
+    Ok(PathBuf::from(canon))
 }
 
 /// Creates a new hard link on the filesystem (`Unsupported`).
@@ -483,7 +741,12 @@ pub fn set_permissions<P: AsRef<Path>>(_path: P, _perm: Permissions) -> io::Resu
     unsupported()
 }
 
-/// Returns `Ok(true)` if the path exists (`Unsupported`).
-pub fn exists<P: AsRef<Path>>(_path: P) -> io::Result<bool> {
-    unsupported()
+/// Returns `Ok(true)` if the path exists, `Ok(false)` if not found, or an error
+/// (including `Unsupported` when no virtual fixture filesystem is mounted).
+pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
+    match metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
 }

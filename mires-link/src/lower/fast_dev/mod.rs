@@ -28,10 +28,11 @@ use mires_object::jir::semantic::{
     AggregateKind, AssertMessage, BinaryOp, BodySemantic, Call, Callee, CastKind, ConstTree,
     Constant, DropGlue, FnBody, GlobalReference, LocalId, LocalRole, Operand, OperandKind, Place,
     Projection, Rvalue, StandardOperation, StatementKind, TerminateReason, Terminator, UnaryOp,
+    Unwind,
 };
 use mires_object::jir::types::{
-    AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind,
-    TypeTable,
+    AdtKind, AllocatorIdentity, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth,
+    NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use mires_object::opts::Opts;
 
@@ -475,15 +476,115 @@ struct LocalUsage {
     has_storage_live: bool,
 }
 
+fn is_global_box_type(table: &TypeTable, ty: TypeId) -> bool {
+    table.get(ty).is_some_and(|desc| {
+        desc.candidate() == RepresentationCandidate::Box
+            && desc.abi() == NominalAbi::Rust
+            && desc.allocator() == AllocatorIdentity::Global
+            && desc.boundary() == PinnedBoundary::None
+            && desc.layout.is_sized()
+            && !desc.layout.is_zst()
+    })
+}
+
+fn is_potential_self_tail_call(body: &FnBody, table: &TypeTable, call: &Call) -> bool {
+    if call.arguments.len() != body.signature.arguments.len()
+        || !call.destination.projection.is_empty()
+    {
+        return false;
+    }
+    if let Unwind::Cleanup(mut unw_bb) = call.unwind {
+        let mut unw_hops = 0usize;
+        loop {
+            if unw_hops >= 8 {
+                return false;
+            }
+            unw_hops += 1;
+            let Some(block) = body.blocks.get(unw_bb) else {
+                return false;
+            };
+            if !block.statements.iter().all(|stmt| {
+                matches!(
+                    stmt.kind,
+                    StatementKind::Nop
+                        | StatementKind::StorageLive(_)
+                        | StatementKind::StorageDead(_)
+                )
+            }) {
+                return false;
+            }
+            match &block.terminator {
+                Terminator::UnwindResume | Terminator::Unreachable => break,
+                Terminator::Goto(target)
+                | Terminator::Drop {
+                    glue: DropGlue::None,
+                    target,
+                    ..
+                } => unw_bb = *target,
+                _ => return false,
+            }
+        }
+    }
+    let Some(mut cur) = call.target else {
+        return false;
+    };
+    let mut carried = call.destination.local;
+    let unit_ret = table.is_zst(body.signature.result);
+    let mut visited = BTreeSet::new();
+    for _ in 0..16 {
+        if !visited.insert(cur) {
+            return false;
+        }
+        let Some(block) = body.blocks.get(cur) else {
+            return false;
+        };
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::Nop
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_) => {}
+                StatementKind::Assign { destination, value }
+                    if destination.projection.is_empty() =>
+                {
+                    match value {
+                        Rvalue::Use(Operand {
+                            kind: OperandKind::Copy(src) | OperandKind::Move(src),
+                            ..
+                        }) if src.projection.is_empty() && src.local == carried => {
+                            carried = destination.local;
+                        }
+                        Rvalue::Use(Operand {
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                            ..
+                        }) if unit_ret => {}
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        match &block.terminator {
+            Terminator::Return => return unit_ret || carried == LocalId(0),
+            Terminator::Goto(target)
+            | Terminator::Drop {
+                glue: DropGlue::None,
+                target,
+                ..
+            } => cur = *target,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
     let body = input.body;
     let table = input.table;
     let _opts = input.opts;
 
     let semantic_ok = match body.semantic {
-        BodySemantic::Ordinary | BodySemantic::DropGlue { .. } | BodySemantic::StdContainerDrop => {
-            true
-        }
+        BodySemantic::Ordinary | BodySemantic::StdContainerDrop => true,
+        BodySemantic::DropGlue { ty, .. } => !is_global_box_type(table, ty),
         BodySemantic::Standard(op) => !matches!(
             op,
             StandardOperation::F64FromStr
@@ -2692,6 +2793,13 @@ fn screen_call(
         Callee::Direct(direct) => {
             let link_name = input.interns.str(direct.link_name)?;
             if link_name.is_empty() || host::is_marker_name(link_name) {
+                return None;
+            }
+            // Fall back to SSA for tail-position direct self-recursive calls so self-TCO
+            // eliminates stack frames in `dev` builds while keeping non-tail recursion fast.
+            if link_name == input.name.as_str()
+                && is_potential_self_tail_call(input.body, input.table, call)
+            {
                 return None;
             }
             referenced_globals.insert(link_name.to_owned());

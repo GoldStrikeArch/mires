@@ -213,7 +213,7 @@ jobs:
   compiler-metamorphic-fuzz:
     needs: compiler-build
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     env:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
@@ -237,6 +237,10 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Cross-profile metamorphic oracle (fast)
         run: bash scripts/metamorphic-test.sh --fast --skip-build -j 4
+      - name: Dynamic shadow witness verification (MIRES_DYNAMIC_WITNESS=1)
+        run: bash scripts/dynamic-witness-test.sh --skip-build
+      - name: Pass-ablation & mode-equivalence oracle (fast)
+        run: bash scripts/metamorphic-test.sh --ablate --fast --skip-build -j 4
       - name: Differential fuzz smoke check (Node)
         run: bash scripts/fuzz/run.sh --ci-smoke --verify-passes --no-shrink -j 4
       - name: Grammar-directed no_std AST differential fuzz smoke (Node)
@@ -252,6 +256,7 @@ jobs:
           name: ci-fuzz-failures-${{ github.run_id }}
           path: |
             build/metamorphic/
+            build/metamorphic-emi/
             build/fuzz/
           if-no-files-found: ignore
           retention-days: 7
@@ -259,7 +264,7 @@ jobs:
   compiler-oracles:
     needs: compiler-build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
@@ -290,6 +295,12 @@ jobs:
         run: node oracle/run-adversarial-safe.mjs --profiles dev,release-speed --engines node
       - name: Run upstream rustc/tests/ui & miri/tests/pass differential oracle (fast tier, dev + release-speed)
         run: node oracle/run-rustc-ui-upstream.mjs --tier fast --profiles dev,release-speed
+      - name: Run wasmi WebAssembly Core Spec conformance oracle (dev + release-speed, Node)
+        run: node oracle/run-wasmi-spec.mjs --profiles dev,release-speed --engines node
+      - name: Run syn + prettyplease self-hosting oracle (dev + release-speed, Node)
+        run: |
+          cargo fetch --locked --manifest-path oracle/syn-selfhost/Cargo.toml
+          node oracle/run-syn-selfhost.mjs --profiles dev,release-speed --engines node
 
   shipped-config-smoke:
     needs: compiler-build

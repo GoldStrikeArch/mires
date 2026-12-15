@@ -2413,3 +2413,99 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         sync_with_writer.source
     );
 }
+
+#[test]
+fn nv_alias_of_and_addr_on_transfer_elide_and_preserve_identity_in_node() {
+    // 1. Without nv_from_raw_ta / nv_from_raw_arr, `_nv_alias_of` is elided and pruned from ptr_eq/addr.
+    let no_nv_from_raw = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["ptr_eq", "addr", "offset_from"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit ptr_eq + addr without nv_from_raw");
+    assert!(
+        !no_nv_from_raw.names.iter().any(|n| n == "_nv_alias_of"),
+        "ptr_eq/addr without nv_from_raw_* must prune _nv_alias_of: {:?}",
+        no_nv_from_raw.names
+    );
+
+    // 2. `nv_from_raw_ta` without `addr` prunes `_addr_on_transfer`, `_addr_transfer`, `_addrs`, `_addr_mint`.
+    let nv_no_addr = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["nv_from_raw_ta"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit nv_from_raw_ta without addr");
+    for dead in [
+        "_addr_on_transfer",
+        "_addr_transfer",
+        "_addrs",
+        "_addr_mint",
+        "_live_addrs",
+    ] {
+        assert!(
+            !nv_no_addr.names.iter().any(|n| n == dead),
+            "nv_from_raw_ta without addr must prune {dead}: {:?}",
+            nv_no_addr.names
+        );
+    }
+
+    // 3. Minified ESM with nv_from_raw_ta + ptr_eq + addr + offset_from preserves pointer identity in Node.
+    let dir = temp_dir("nv_alias");
+    let emitted = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["nv_from_raw_ta", "ptr_eq", "addr", "offset_from"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit nv_from_raw_ta + ptr_eq + addr + offset_from");
+    let shim_path = dir.join("nv_alias.mjs");
+    fs::write(&shim_path, &emitted.source).expect("write nv_alias.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "import * as __rt from {url:?};\n\
+             const a1 = [1, 2, 3];\n\
+             const p1 = {{ $b: a1, $o: 0 }};\n\
+             const v1 = __rt.nv_from_raw_ta(p1, 3, 3, 4);\n\
+             const q1 = {{ $b: v1.buf, $o: 0 }};\n\
+             if (!__rt.ptr_eq(p1, q1)) throw new Error('ptr_eq failed after nv_from_raw_ta');\n\
+             if (__rt.addr(p1, 4) !== __rt.addr(q1, 4)) throw new Error('post-mint addr mismatch');\n\
+             if (__rt.offset_from({{ $b: v1.buf, $o: 2 }}, p1) !== 2) throw new Error('offset_from mismatch');\n\
+             const a2 = [10, 20, 30];\n\
+             const p2 = {{ $b: a2, $o: 0 }};\n\
+             const pre = __rt.addr(p2, 4);\n\
+             const v2 = __rt.nv_from_raw_ta(p2, 3, 3, 4);\n\
+             const q2 = {{ $b: v2.buf, $o: 0 }};\n\
+             if (__rt.addr(q2, 4) !== pre) throw new Error('pre-mint addr mismatch');\n\
+             if (__rt.addr(p2, 4) !== pre) throw new Error('pre-mint src addr changed');\n\
+             if (!__rt.ptr_eq(pre, q2)) throw new Error('ptr_eq(pre, q2) failed');\n\
+             if (__rt.ptr_eq(p1, q2)) throw new Error('distinct allocs matched');\n",
+            url = format!("file://{}", shim_path.display()),
+        ),
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

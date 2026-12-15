@@ -29,6 +29,7 @@ use crate::jir::repr::{
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::dce;
+use crate::opt::dynamic_witness::{self, StaticFoldShadowSite};
 use crate::opt::tx::{try_rewrite_func, TxOutcome};
 use crate::opt::witness;
 use crate::opts::Opts;
@@ -1700,27 +1701,55 @@ fn fold_never_written_scalar_statics(
         let Some(Ok(func)) = funcs.get_mut(&fname) else {
             continue;
         };
+        let emit_dw = dynamic_witness::enabled();
         let outcome = try_rewrite_func(
             func,
             &interns.types,
             |candidate| {
+                let mut shadow_sites: Vec<StaticFoldShadowSite> = Vec::new();
                 for read in &live_reads {
                     match read.site {
                         StaticReadSite::PlainOp { block, op_idx } => {
-                            candidate.blocks[block].plain_ops[op_idx].kind =
+                            let op = &mut candidate.blocks[block].plain_ops[op_idx];
+                            let orig_kind = std::mem::replace(
+                                &mut op.kind,
                                 OpKind::Const(ConstTree::Scalar {
                                     bits: read.bits,
                                     bytes: read.bytes,
-                                });
+                                }),
+                            );
+                            if emit_dw {
+                                if let Some(res) = op.result {
+                                    let res_def = candidate.values[res];
+                                    if res_def.carrier == Carrier::Baseline
+                                        && dynamic_witness::is_checkable_scalar_ty(
+                                            &interns.types,
+                                            res_def.ty,
+                                        )
+                                    {
+                                        shadow_sites.push(StaticFoldShadowSite {
+                                            block,
+                                            anchor_val: res,
+                                            live_read_kind: orig_kind,
+                                            expected: res,
+                                            ty: res_def.ty,
+                                            origin: op.origin,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         StaticReadSite::InvokeTerm { block } => {
                             let blk = &mut candidate.blocks[block];
                             if let RTerm::Invoke { op, normal, .. } = &blk.term {
                                 let target = normal.clone();
-                                if let Some(res) = op.result {
+                                let orig_kind = emit_dw.then(|| op.kind.clone());
+                                let origin = op.origin;
+                                let res_opt = op.result;
+                                if let Some(res) = res_opt {
                                     blk.plain_ops.push(Op {
                                         result: Some(res),
-                                        origin: op.origin,
+                                        origin,
                                         kind: OpKind::Const(ConstTree::Scalar {
                                             bits: read.bits,
                                             bytes: read.bytes,
@@ -1728,9 +1757,35 @@ fn fold_never_written_scalar_statics(
                                     });
                                 }
                                 blk.term = RTerm::Goto(target);
+                                if let (Some(live_read_kind), Some(res)) = (orig_kind, res_opt) {
+                                    let res_def = candidate.values[res];
+                                    if res_def.carrier == Carrier::Baseline
+                                        && dynamic_witness::is_checkable_scalar_ty(
+                                            &interns.types,
+                                            res_def.ty,
+                                        )
+                                    {
+                                        shadow_sites.push(StaticFoldShadowSite {
+                                            block,
+                                            anchor_val: res,
+                                            live_read_kind,
+                                            expected: res,
+                                            ty: res_def.ty,
+                                            origin,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
+                }
+                if !shadow_sites.is_empty() {
+                    let _ = dynamic_witness::materialize_static_fold_checks(
+                        candidate,
+                        &interns.types,
+                        Some(interns),
+                        shadow_sites,
+                    );
                 }
                 let is_pure_proj = |callee: &RCallee| -> bool {
                     let RCallee::Direct { link_name, .. } = callee else {
@@ -2768,14 +2823,24 @@ fn optimize_js_once_cells(
 
     // 4. Commit transactional rewrites for every surviving cell.
     let mut touched = BTreeSet::new();
+    let emit_dw = dynamic_witness::enabled();
     for (fname, actions) in planned {
-        let live_actions: Vec<OnceRewriteAction> = actions
+        let live_actions: Vec<(JsName, OnceRewriteAction)> = actions
             .into_iter()
-            .filter_map(|(cell, act)| (!disqualified.contains(&cell)).then_some(act))
+            .filter(|(cell, _)| !disqualified.contains(cell))
             .collect();
         if live_actions.is_empty() {
             continue;
         }
+        let checked_cells: BTreeSet<JsName> = if emit_dw {
+            live_actions
+                .iter()
+                .filter(|(_, act)| matches!(act, OnceRewriteAction::ReplaceConstScalar { .. }))
+                .map(|(cell, _)| cell.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let Some(interns) = table.get(&fname).and_then(|it| it.jir.interns()) else {
             continue;
         };
@@ -2788,9 +2853,13 @@ fn optimize_js_once_cells(
             |candidate| {
                 // Collect plain op deletions by block so indices don't shift mid-loop.
                 let mut delete_plain: BTreeMap<RBlockId, BTreeSet<usize>> = BTreeMap::new();
-                for act in &live_actions {
+                let mut shadow_sites: Vec<StaticFoldShadowSite> = Vec::new();
+                for (cell, act) in &live_actions {
                     match act {
                         OnceRewriteAction::DeletePlainOp(bi, oi) => {
+                            if emit_dw && checked_cells.contains(cell) {
+                                continue;
+                            }
                             let op = &mut candidate.blocks[*bi].plain_ops[*oi];
                             if let Some(res) = op.result {
                                 if interns.types.is_zst(candidate.values[res].ty) {
@@ -2807,6 +2876,9 @@ fn optimize_js_once_cells(
                             }
                         }
                         OnceRewriteAction::ElideInvokeToGoto(bi) => {
+                            if emit_dw && checked_cells.contains(cell) {
+                                continue;
+                            }
                             let block = &mut candidate.blocks[*bi];
                             if let RTerm::Invoke { op, normal, .. } = &block.term {
                                 let target = normal.clone();
@@ -2847,11 +2919,34 @@ fn optimize_js_once_cells(
                             bits,
                             bytes,
                         } => {
-                            candidate.blocks[*block].plain_ops[*op_idx].kind =
+                            let op = &mut candidate.blocks[*block].plain_ops[*op_idx];
+                            let orig_kind = std::mem::replace(
+                                &mut op.kind,
                                 OpKind::Const(ConstTree::Scalar {
                                     bits: *bits,
                                     bytes: *bytes,
-                                });
+                                }),
+                            );
+                            if emit_dw {
+                                if let Some(res) = op.result {
+                                    let res_def = candidate.values[res];
+                                    if res_def.carrier == Carrier::Baseline
+                                        && dynamic_witness::is_checkable_scalar_ty(
+                                            &interns.types,
+                                            res_def.ty,
+                                        )
+                                    {
+                                        shadow_sites.push(StaticFoldShadowSite {
+                                            block: *block,
+                                            anchor_val: res,
+                                            live_read_kind: orig_kind,
+                                            expected: res,
+                                            ty: res_def.ty,
+                                            origin: op.origin,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         OnceRewriteAction::ReplaceHostMarker {
                             block,
@@ -2902,6 +2997,14 @@ fn optimize_js_once_cells(
                             block.plain_ops.remove(oi);
                         }
                     }
+                }
+                if !shadow_sites.is_empty() {
+                    let _ = dynamic_witness::materialize_static_fold_checks(
+                        candidate,
+                        &interns.types,
+                        Some(interns),
+                        shadow_sites,
+                    );
                 }
                 let mut witnesses = Vec::new();
                 let _ = dce::run_with_interns(

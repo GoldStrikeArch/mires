@@ -277,7 +277,7 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "notes": "tests/integration_test.rs loads JSON fixtures via std::fs (unsupported on JS targets); lib contains 27 unit tests.",
+      "notes": "tests/integration_test.rs writes output files to viz/testoutput/*.js via OpenOptions::write/create (read-only fixture-fs refuses writes); lib contains 27 unit tests.",
       "skippedTests": {}
     },
     {
@@ -330,10 +330,9 @@
       "features": [
         "rust_backend"
       ],
-      "notes": "Lib tests require quickcheck; partial-write uses rand::rng() (blocked by MIRES-ECO-004: rand_chacha/ppv-lite86).",
-      "skippedTests": {
-        "test_extract_success": "Reads .gz fixture files via std::fs (filesystem operations are unsupported on JS targets)."
-      }
+      "fixtureFs": true,
+      "notes": "tests/gunzip.rs fixture tests (good-file.gz, multi.gz) unlocked via read-only --fixture-fs; lib tests require quickcheck (not yet pinned in oracle/crates/Cargo.lock); partial-write uses rand::rng() (blocked by MIRES-ECO-004: rand_chacha/ppv-lite86).",
+      "skippedTests": {}
     },
     {
       "name": "futures-channel",
@@ -591,9 +590,11 @@
       "tests": [
         "adapted_from_js_reference",
         "de",
+        "json5_dot_org_example",
         "ser"
       ],
-      "notes": "tests/json5_dot_org_example.rs reads JSON5 fixture via std::fs::File::open.",
+      "fixtureFs": true,
+      "notes": "tests/json5_dot_org_example.rs unlocked via read-only --fixture-fs (reads tests/assets/json5_dot_org_example.json5).",
       "skippedTests": {}
     },
     {
@@ -1136,9 +1137,11 @@
       "lib": true,
       "tests": [
         "api",
+        "ast",
         "dom-api"
       ],
-      "notes": "tests/ast.rs reads XML files from disk via std::fs (unsupported on JS targets).",
+      "fixtureFs": true,
+      "notes": "tests/ast.rs (88 XML/YAML fixture tests) unlocked via read-only --fixture-fs.",
       "skippedTests": {}
     },
     {

@@ -12,6 +12,16 @@
       "reason": "mires-std does not implement unstable float gamma intrinsics"
     }
   ],
+  "extra_features": [
+    {
+      "feature": "error_generic_member_access",
+      "reason": "Required by upstream coretests/tests/error.rs (standalone file not declared in coretests/tests/lib.rs)"
+    },
+    {
+      "feature": "clamp_magnitude",
+      "reason": "Required by upstream coretests/tests/num/clamp_magnitude.rs (standalone file not declared in coretests/tests/num/mod.rs)"
+    }
+  ],
   "fast_tier_include_fmt_root": true,
   "fast_tier_include_num_root": true,
   "fast_tier_modules": [
@@ -48,7 +58,9 @@
     "char",
     "clone",
     "cmp",
+    "const_ptr",
     "convert",
+    "error",
     "ffi",
     "future",
     "hash",
@@ -104,7 +116,13 @@
       "cast",
       "const_from",
       "bignum",
-      "carryless_mul"
+      "carryless_mul",
+      "clamp_magnitude",
+      "dec2flt",
+      "float_ieee754_flt2dec_dec2flt",
+      "float_iter_sum_identity",
+      "floats",
+      "flt2dec"
     ],
     "iter": {
       "include_mod_root": true,
@@ -120,18 +138,10 @@
     }
   },
   "skipped_modules": {
-    "const_ptr": "Raw pointer provenance / const pointer casts beyond JS memory model",
-    "error": "Depends on unstable error_generic_member_access / Provider API not enabled in mires-std",
-    "intrinsics": "Tests target-specific LLVM/hardware intrinsics (SIMD, exact_div, etc.)",
-    "num::clamp_magnitude": "Uses unstable feature `clamp_magnitude` not listed in coretests/tests/lib.rs",
-    "num::dec2flt": "Uses extern C / float internals and f16/f128",
-    "num::float_ieee754_flt2dec_dec2flt": "Uses extern C ldexp and f16/f128",
-    "num::float_iter_sum_identity": "Uses float internals / f16/f128",
-    "num::floats": "Calls f32::asinh and extern \"C\" ldexp",
-    "num::flt2dec": "Uses float formatting / extern C helpers",
+    "intrinsics": "Imports std::intrinsics::type_id_vtable (mires-std does not re-export core::intrinsics at std::intrinsics)",
     "simd": "Portable SIMD vectors are out of scope for JS backend",
     "str": "Empty module in coretests (actual str tests live in alloctests)",
-    "wtf8": "Internal-only module with 0 compiled tests on JS target"
+    "wtf8": "Empty module in coretests (actual wtf8 tests live in alloctests)"
   },
   "release_skipped_modules": {},
   "compile_skipped_tests": {
@@ -139,10 +149,23 @@
     "atomic::ptr_add_data": "Compile-time refusal: AtomicPtr::fetch_ptr_add/sub and fetch_byte_add/sub (atomic xadd/xsub on *mut T) not supported by JS backend",
     "atomic::ptr_add_null": "Compile-time refusal: AtomicPtr::fetch_byte_add/fetch_ptr_add (atomic xadd/xsub on *mut T) not supported by JS backend",
     "atomic::ptr_bitops": "Compile-time refusal: AtomicPtr::fetch_and/or/xor (atomic bitwise ops on *mut T) not supported by JS backend",
-    "atomic::ptr_bitops_tagging": "Compile-time refusal: AtomicPtr::fetch_and/or/xor pointer tagging not supported by JS backend"
+    "atomic::ptr_bitops_tagging": "Compile-time refusal: AtomicPtr::fetch_and/or/xor pointer tagging not supported by JS backend",
+    "num::floats::ceil::const_": "mires-std f32/f64::ceil is not yet const fn (runtime test_f32/test_f64 enabled)",
+    "num::floats::floor::const_": "mires-std f32/f64::floor is not yet const fn (runtime test_f32/test_f64 enabled)",
+    "num::floats::fract::const_": "mires-std f32/f64::fract is not yet const fn (runtime test_f32/test_f64 enabled)",
+    "num::floats::gamma": "Uses unstable feature(float_gamma) not implemented in mires-std",
+    "num::floats::ln_gamma": "Uses unstable feature(float_gamma) not implemented in mires-std",
+    "num::floats::mul_add::const_": "mires-std f32/f64::mul_add is not yet const fn (runtime test_f32/test_f64 enabled)",
+    "num::floats::round::const_": "mires-std f32/f64::round is not yet const fn (runtime test_f32/test_f64 enabled)",
+    "num::floats::round_ties_even::const_": "mires-std f32/f64::round_ties_even is not yet const fn (runtime test_f32/test_f64 enabled)",
+    "num::floats::trunc::const_": "mires-std f32/f64::trunc is not yet const fn (runtime test_f32/test_f64 enabled)",
+    "num::flt2dec::random": "Gated by #![cfg(not(target_arch = \"wasm32\"))] (0 tests on mires32-unwind; native requires rand::distr::Uniform::new)"
   },
   "release_compile_skipped_tests": {},
-  "compile_skipped_helpers": {},
+  "compile_skipped_helpers": {
+    "num::floats::test_f16": "f16 float type is not supported by JS IEEE-754 backend",
+    "num::floats::test_f128": "f128 float type is not supported by JS IEEE-754 backend"
+  },
   "skipped_tests": {
     "macros::cfg_select_no_duplication_on_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
     "mem::align_of_32": "32-bit-only test (#[cfg(target_pointer_width = \"32\")]); omitted on 64-bit native host",
@@ -151,6 +174,18 @@
     "mem::offset_of_addr": "Asserts linear raw byte address delta between struct fields (JS objects do not have linear field addresses)",
     "mem::size_of_32": "32-bit-only test (#[cfg(target_pointer_width = \"32\")]); omitted on 64-bit native host",
     "mem::size_of_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
+    "num::dec2flt::decimal::check_fast_path_f16": "f16-only test (#[cfg(target_has_reliable_f16)]); omitted on mires32-unwind",
+    "num::dec2flt::float::test_f16_consts": "f16-only test (#[cfg(target_has_reliable_f16)]); omitted on mires32-unwind",
+    "num::dec2flt::float::test_f16_integer_decode": "f16-only test (#[cfg(target_has_reliable_f16)]); omitted on mires32-unwind",
+    "num::dec2flt::lemire::compute_float_f16_rounding": "f16-only test (#[cfg(target_has_reliable_f16)]); omitted on mires32-unwind",
+    "num::floats::next_down::test_f32": "Asserts signaling-NaN payload bit-exact roundtrip (0x7f955555); ECMAScript Number / IEEE-754 f32->f64 conversion quiets sNaN",
+    "num::floats::next_down::test_f64": "Asserts signaling-NaN payload bit-exact roundtrip (0x7ff2aaaaaaaaaaaa); V8/ECMAScript Number canonicalizes and quiets sNaN",
+    "num::floats::next_up::test_f32": "Asserts signaling-NaN payload bit-exact roundtrip (0x7f955555); ECMAScript Number / IEEE-754 f32->f64 conversion quiets sNaN",
+    "num::floats::next_up::test_f64": "Asserts signaling-NaN payload bit-exact roundtrip (0x7ff2aaaaaaaaaaaa); V8/ECMAScript Number canonicalizes and quiets sNaN",
+    "num::floats::total_cmp::test_f32": "Asserts negative quiet-NaN sign-bit preservation across runtime float ops (ECMAScript Number canonicalizes NaN sign)",
+    "num::floats::total_cmp::test_f64": "Asserts negative quiet-NaN sign-bit preservation across runtime float ops (ECMAScript Number canonicalizes NaN sign)",
+    "num::floats::total_cmp_s_nan::test_f32": "Asserts signaling-NaN payload ordering distinct from quiet NaN (ECMAScript Number quiets sNaN)",
+    "num::floats::total_cmp_s_nan::test_f64": "Asserts signaling-NaN payload ordering distinct from quiet NaN (ECMAScript Number quiets sNaN)",
     "ptr::align_offset_various_strides": "Synthetic JS heap addresses use 16B granules rather than arbitrary linear memory alignments",
     "ptr::from_raw_parts": "Asserts round-trip raw address equality across reconstructed fat pointer metadata",
     "ptr::nonnull_tagged_pointer_with_provenance": "Tags low address bits on a 4-byte aligned pointer (byte offset 1 is not a multiple of 4)",

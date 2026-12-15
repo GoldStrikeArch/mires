@@ -33,6 +33,9 @@ pub mod range;
 pub(crate) mod react_memo;
 pub mod slice_forward;
 pub mod slice_iter;
+#[cfg(test)]
+mod ssa_fuzz;
+pub mod tail_call;
 pub(crate) mod tx;
 pub(crate) mod type_id_fold;
 pub mod witness;

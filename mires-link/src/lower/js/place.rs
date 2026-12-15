@@ -7,6 +7,7 @@
 //! (`borrow_view`/`raw_view`), and applies the write-through rules.
 
 use crate::jir::decline::OpClass;
+use crate::opt::dynamic_witness::{self, WitnessPass};
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
@@ -1097,8 +1098,8 @@ impl<'a> JsCx<'a> {
         };
         let parent_len = layout.len;
         let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
-        let (buf, base_off) = match current {
-            JsPlace::FlatSub { buf, off, .. } => (buf, off),
+        let (buf, base_off, exact_len) = match current {
+            JsPlace::FlatSub { buf, off, .. } => (buf, off, None),
             JsPlace::Array {
                 pointer, length, ..
             } => {
@@ -1109,6 +1110,7 @@ impl<'a> JsCx<'a> {
                 (
                     super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
                     ptr::slot_off(slot),
+                    None,
                 )
             }
             JsPlace::Slot { pointer, .. } => {
@@ -1119,10 +1121,11 @@ impl<'a> JsCx<'a> {
                 (
                     super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
                     ptr::slot_off(slot),
+                    None,
                 )
             }
-            JsPlace::Deref(expr) | JsPlace::Var(expr) => (expr, jsast::num(0)),
-            other => (self.read_place(&other), jsast::num(0)),
+            JsPlace::Deref(expr) | JsPlace::Var(expr) => (expr, jsast::num(0), Some(parent_len)),
+            other => (self.read_place(&other), jsast::num(0), None),
         };
         match field_kind {
             crate::plan::pod_flat::PodFlatFieldKind::Zst => {
@@ -1130,7 +1133,18 @@ impl<'a> JsCx<'a> {
             }
             crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset: byte_off } => {
                 let total_off = flat_offset_const(base_off, byte_off);
-                state.current = JsPlace::Var(jsast::index(buf, total_off));
+                if dynamic_witness::enabled() {
+                    let (checked_buf, checked_off) = self.pod_flat_guard_buf_expr(
+                        buf,
+                        exact_len,
+                        total_off,
+                        1,
+                        "PodFlat place ByteLeaf length/bounds violated",
+                    );
+                    state.current = JsPlace::Var(jsast::index(checked_buf, checked_off));
+                } else {
+                    state.current = JsPlace::Var(jsast::index(buf, total_off));
+                }
             }
             crate::plan::pod_flat::PodFlatFieldKind::SubBytes {
                 offset: byte_off,
@@ -1138,6 +1152,17 @@ impl<'a> JsCx<'a> {
                 ty: sub_ty,
             } => {
                 let total_off = flat_offset_const(base_off, byte_off);
+                let (buf, total_off) = if dynamic_witness::enabled() {
+                    self.pod_flat_guard_buf_expr(
+                        buf,
+                        exact_len,
+                        total_off,
+                        len,
+                        "PodFlat place SubBytes length/bounds violated",
+                    )
+                } else {
+                    (buf, total_off)
+                };
                 state.current = JsPlace::FlatSub {
                     buf,
                     off: total_off,
@@ -1220,8 +1245,21 @@ impl<'a> JsCx<'a> {
                 JsPlace::Array {
                     pointer, length, ..
                 } => JsPlace::Var(self.unwindow_element(pointer, length, index)),
-                JsPlace::FlatSub { buf, off, .. } => {
-                    JsPlace::Var(jsast::index(buf, flat_offset_expr(off, index)))
+                JsPlace::FlatSub {
+                    buf, off, width, ..
+                } => {
+                    if dynamic_witness::enabled() {
+                        let (checked_buf, checked_off) = self.pod_flat_guard_index_expr(
+                            buf,
+                            off,
+                            index,
+                            width,
+                            "PodFlat FlatSub dynamic index out of bounds",
+                        );
+                        JsPlace::Var(jsast::index(checked_buf, checked_off))
+                    } else {
+                        JsPlace::Var(jsast::index(buf, flat_offset_expr(off, index)))
+                    }
                 }
                 other => {
                     let base = self.read_place(&other);
@@ -3088,6 +3126,133 @@ impl<'a> JsCx<'a> {
                 "PtrMetadata of a pointee whose metadata has no JavaScript form",
             )),
         }
+    }
+
+    /// Wraps `buf` with an expression-level `PodFlat` dynamic shadow witness verifying non-null,
+    /// optional exact length `buf.length === expected_len`, and slice/element bounds
+    /// `0 <= off` and `off + width <= buf.length`.
+    pub(super) fn pod_flat_guard_buf_expr(
+        &mut self,
+        buf: Expr,
+        expected_len: Option<u64>,
+        off: Expr,
+        width: u64,
+        detail: &str,
+    ) -> (Expr, Expr) {
+        let (mut seq, b_id) =
+            if matches!(&buf, Expr::Ident(_)) && !super::ast_util::expr_has_side_effect(&off) {
+                (Vec::new(), buf)
+            } else {
+                let tmp = self.alloc_temp();
+                (
+                    vec![jsast::assign(jsast::AssignTarget::ident(tmp.clone()), buf)],
+                    jsast::id(tmp),
+                )
+            };
+        let o_id = if matches!(&off, Expr::Ident(_) | Expr::Num(_)) {
+            off
+        } else {
+            let tmp = self.alloc_temp();
+            seq.push(jsast::assign(jsast::AssignTarget::ident(tmp.clone()), off));
+            jsast::id(tmp)
+        };
+        let mut cond = jsast::binary(BinOp::Ne, b_id.clone(), Expr::Null);
+        let b_len = jsast::member(b_id.clone(), "length");
+        if let Some(len) = expected_len {
+            cond = jsast::binary(
+                BinOp::And,
+                cond,
+                jsast::binary(BinOp::StrictEq, b_len.clone(), jsast::num(len as f64)),
+            );
+        }
+        cond = jsast::binary(
+            BinOp::And,
+            cond,
+            jsast::binary(BinOp::Ge, o_id.clone(), jsast::num(0.0)),
+        );
+        let upper_ok = if width <= 1 {
+            jsast::binary(BinOp::Lt, o_id.clone(), b_len)
+        } else {
+            let end = flat_offset_const(o_id.clone(), width);
+            jsast::binary(BinOp::Le, end, b_len)
+        };
+        cond = jsast::binary(BinOp::And, cond, upper_ok);
+        seq.push(dynamic_witness::js_shadow_abort_expr(
+            WitnessPass::PodFlat,
+            detail,
+            cond,
+        ));
+        seq.push(b_id);
+        (jsast::seq(seq), o_id)
+    }
+
+    /// Wraps a dynamic index projection into a `FlatSub` with a `PodFlat` dynamic shadow witness
+    /// verifying `0 <= idx < width` and `0 <= off + idx < buf.length`.
+    fn pod_flat_guard_index_expr(
+        &mut self,
+        buf: Expr,
+        off: Expr,
+        index: Expr,
+        width: u64,
+        detail: &str,
+    ) -> (Expr, Expr) {
+        let mut seq = Vec::with_capacity(5);
+        let b_id = if matches!(&buf, Expr::Ident(_))
+            && !super::ast_util::expr_has_side_effect(&off)
+            && !super::ast_util::expr_has_side_effect(&index)
+        {
+            buf
+        } else {
+            let tmp = self.alloc_temp();
+            seq.push(jsast::assign(jsast::AssignTarget::ident(tmp.clone()), buf));
+            jsast::id(tmp)
+        };
+        let i_id = if matches!(&index, Expr::Ident(_) | Expr::Num(_)) {
+            index
+        } else {
+            let tmp = self.alloc_temp();
+            seq.push(jsast::assign(
+                jsast::AssignTarget::ident(tmp.clone()),
+                index,
+            ));
+            jsast::id(tmp)
+        };
+        let total_off = flat_offset_expr(off, i_id.clone());
+        let o_id = if matches!(&total_off, Expr::Ident(_) | Expr::Num(_)) {
+            total_off
+        } else {
+            let tmp = self.alloc_temp();
+            seq.push(jsast::assign(
+                jsast::AssignTarget::ident(tmp.clone()),
+                total_off,
+            ));
+            jsast::id(tmp)
+        };
+        let b_len = jsast::member(b_id.clone(), "length");
+        let cond = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ne, b_id.clone(), Expr::Null),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::Ge, i_id.clone(), jsast::num(0.0)),
+                    jsast::binary(BinOp::Lt, i_id, jsast::num(width as f64)),
+                ),
+            ),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ge, o_id.clone(), jsast::num(0.0)),
+                jsast::binary(BinOp::Lt, o_id.clone(), b_len),
+            ),
+        );
+        seq.push(dynamic_witness::js_shadow_abort_expr(
+            WitnessPass::PodFlat,
+            detail,
+            cond,
+        ));
+        seq.push(b_id);
+        (jsast::seq(seq), o_id)
     }
 
     pub(super) fn read_flat_sub(&mut self, buf: Expr, off: Expr, width: u64, ty: TypeId) -> Expr {

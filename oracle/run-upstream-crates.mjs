@@ -40,6 +40,12 @@ const PROFILE_ALIASES = {
   release: "release-speed",
 };
 
+const DEFAULT_PROPTEST_CASES = "32";
+const DEFAULT_PROPTEST_RNG_ALGORITHM = "cc";
+const DEFAULT_QUICKCHECK_TESTS = "32";
+const DEFAULT_PROPTEST_SEED =
+  "73656564323032366d6972657370726f70746573743030303030303030303031";
+
 function normalizeProfile(raw) {
   return PROFILE_ALIASES[raw] ?? raw;
 }
@@ -63,6 +69,10 @@ function parseArgs(argv) {
   let profiles = null;
   let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
   let compareStdout = false;
+  let fixtureFs = false;
+  let proptestCases = process.env.PROPTEST_CASES ?? DEFAULT_PROPTEST_CASES;
+  let quickcheckTests = process.env.QUICKCHECK_TESTS ?? DEFAULT_QUICKCHECK_TESTS;
+  let proptestSeed = process.env.MIRES_PROPTEST_SEED ?? DEFAULT_PROPTEST_SEED;
   let jobs = Math.max(1, Math.min(4, os.cpus().length));
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = path.join(
@@ -95,6 +105,20 @@ function parseArgs(argv) {
       compareStdout = true;
     } else if (a === "--no-compare-stdout") {
       compareStdout = false;
+    } else if (a === "--fixture-fs") {
+      fixtureFs = true;
+    } else if (a === "--proptest-cases" && i + 1 < argv.length) {
+      proptestCases = argv[++i];
+    } else if (a.startsWith("--proptest-cases=")) {
+      proptestCases = a.slice("--proptest-cases=".length);
+    } else if (a === "--quickcheck-tests" && i + 1 < argv.length) {
+      quickcheckTests = argv[++i];
+    } else if (a.startsWith("--quickcheck-tests=")) {
+      quickcheckTests = a.slice("--quickcheck-tests=".length);
+    } else if (a === "--proptest-seed" && i + 1 < argv.length) {
+      proptestSeed = argv[++i];
+    } else if (a.startsWith("--proptest-seed=")) {
+      proptestSeed = a.slice("--proptest-seed=".length);
     } else if (a === "--jobs" && i + 1 < argv.length) {
       jobs = Number(argv[++i]);
     } else if (a.startsWith("--jobs=")) {
@@ -120,6 +144,10 @@ Options:
   --witness <0|1>            Set MIRES_WITNESS_CHECK (default: 1)
   --compare-stdout           Capture and diff per-test stdout against native cargo test
   --no-compare-stdout        Disable per-test stdout comparison (default)
+  --fixture-fs               Mount read-only fixture FS for every crate (otherwise per-crate manifest.json)
+  --proptest-cases <N>       Pinned PROPTEST_CASES count (default: ${DEFAULT_PROPTEST_CASES})
+  --quickcheck-tests <N>     Pinned QUICKCHECK_TESTS count (default: ${DEFAULT_QUICKCHECK_TESTS})
+  --proptest-seed <hex>      Deterministic MIRES_PROPTEST_SEED value
   --jobs <N>                 Max concurrent crate workers per profile (default: ${jobs})
   --out-dir <path>           Output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
@@ -156,12 +184,26 @@ Options:
     }
   }
 
+  if (!/^\d+$/.test(proptestCases) || Number(proptestCases) < 1) {
+    throw new Error(`Invalid --proptest-cases '${proptestCases}'; expected a positive integer`);
+  }
+  if (!/^\d+$/.test(quickcheckTests) || Number(quickcheckTests) < 1) {
+    throw new Error(`Invalid --quickcheck-tests '${quickcheckTests}'; expected a positive integer`);
+  }
+  if (!proptestSeed || !/^[0-9a-fA-F]+$/.test(proptestSeed)) {
+    throw new Error(`Invalid --proptest-seed '${proptestSeed}'; expected a hex string`);
+  }
+
   return {
     tier,
     only,
     profiles: selectedProfiles,
     witness,
     compareStdout,
+    fixtureFs,
+    proptestCases,
+    quickcheckTests,
+    proptestSeed,
     jobs,
     outDir,
     cargoMires,
@@ -290,8 +332,9 @@ function escapeRegExp(s) {
 // workspace manifest without touching any upstream `.rs` files.
 function rewriteCargoToml(rawToml, lockPkgs, crateCfg) {
   const keepTests = crateCfg.tests ?? [];
+  const keepDevSet = new Set(crateCfg.keepDevDeps ?? []);
   const dropDevSet = new Set([
-    ...DEFAULT_DROPPED_DEV_DEPS,
+    ...DEFAULT_DROPPED_DEV_DEPS.filter((d) => !keepDevSet.has(d)),
     ...(crateCfg.dropDevDeps ?? []),
   ]);
   const dropOptSet = new Set(crateCfg.dropOptDeps ?? []);
@@ -460,7 +503,7 @@ function materializeCrateHarness(workRoot, srcDir, lockPkgs, crateCfg) {
   const manifestPath = path.join(pkgDir, "Cargo.toml");
   fs.writeFileSync(manifestPath, rewritten);
   fs.copyFileSync(LOCK_PATH, path.join(pkgDir, "Cargo.lock"));
-  return manifestPath;
+  return { manifestPath, pkgDir, srcDir };
 }
 
 function parseCargoMiresOutput(output) {
@@ -522,19 +565,27 @@ function parseCargoMiresOutput(output) {
 function runCrateProfile({
   cargoMires,
   manifestPath,
+  pkgDir,
+  srcDir,
   targetDir,
   profile,
   witness,
   compareStdout,
+  globalFixtureFs,
+  proptestCases,
+  quickcheckTests,
+  proptestSeed,
   crateCfg,
   verbose,
 }) {
   return new Promise((resolve) => {
+    const useFixtureFs = Boolean(crateCfg.fixtureFs || globalFixtureFs);
     const args = [
       "mires",
       "test",
       "--diff",
       ...(compareStdout ? ["--compare-stdout"] : []),
+      ...(useFixtureFs ? ["--fixture-fs", pkgDir, "--fixture-fs", srcDir] : []),
       "--manifest-path",
       manifestPath,
       "--target-dir",
@@ -574,6 +625,15 @@ function runCrateProfile({
     delete env.CARGO_INCREMENTAL;
     env.MIRES_WITNESS_CHECK = witness;
     env.CARGO_NET_OFFLINE = "true";
+    // Pinned-seed deterministic property-test controls (honored by proptest,
+    // quickcheck, and forwarded to Node by `cargo-mires test`).
+    env.PROPTEST_CASES = proptestCases;
+    env.PROPTEST_RNG_ALGORITHM =
+      process.env.PROPTEST_RNG_ALGORITHM || DEFAULT_PROPTEST_RNG_ALGORITHM;
+    env.PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1";
+    env.PROPTEST_FORK = "0";
+    env.QUICKCHECK_TESTS = quickcheckTests;
+    env.MIRES_PROPTEST_SEED = proptestSeed;
 
     const started = Date.now();
     const child = spawn(cargoMires, args, { cwd: REPO_ROOT, env });
@@ -618,6 +678,7 @@ function runCrateProfile({
         ok,
         exitCode: code ?? 1,
         durationMs,
+        fixtureFs: useFixtureFs,
         skippedTestsCount: skipKeys.length,
         targets: {
           lib: Boolean(crateCfg.lib),
@@ -638,7 +699,7 @@ function renderScorecard(receipt) {
   lines.push("# Mires Upstream `crates.io` Differential Test Scorecard");
   lines.push("");
   lines.push(
-    `- **Tier**: \`${receipt.tier}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Stdout Parity**: \`${receipt.compareStdout ? "on" : "off"}\` | **Witness**: \`${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
+    `- **Tier**: \`${receipt.tier}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Stdout Parity**: \`${receipt.compareStdout ? "on" : "off"}\` | **Witness**: \`${receipt.witnessCheck}\` | **Proptest Cases**: \`${receipt.proptestCases}\` | **Quickcheck Tests**: \`${receipt.quickcheckTests}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
   );
   lines.push(
     `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity)**" : "**FAIL**"} — **${receipt.totals.passed} passed**, ${receipt.totals.failed} failed, ${receipt.totals.ignored} ignored across **${receipt.totals.crates} unmodified upstream crates** (${receipt.runs.length} crate×profile runs, ${receipt.totals.skippedTests} explicit skips, wall time ${formatDuration(receipt.totals.durationMs)})`,
@@ -761,12 +822,12 @@ async function main() {
     if (!srcDir) {
       throw new Error(`Could not locate unpacked source for ${c.name}@${c.version}`);
     }
-    const manifestPath = materializeCrateHarness(workRoot, srcDir, lockPkgs, c);
-    return { cfg: c, manifestPath };
+    const { manifestPath, pkgDir } = materializeCrateHarness(workRoot, srcDir, lockPkgs, c);
+    return { cfg: c, manifestPath, pkgDir, srcDir };
   });
 
   console.log(
-    `==> Mires Upstream Crates Differential Oracle (tier=${opts.tier}, crates=${prepared.length}, profiles=${opts.profiles.join(",")}, compare-stdout=${opts.compareStdout ? "on" : "off"}, witness=${opts.witness}, jobs=${opts.jobs})`,
+    `==> Mires Upstream Crates Differential Oracle (tier=${opts.tier}, crates=${prepared.length}, profiles=${opts.profiles.join(",")}, compare-stdout=${opts.compareStdout ? "on" : "off"}, witness=${opts.witness}, proptest-cases=${opts.proptestCases}, quickcheck-tests=${opts.quickcheckTests}, jobs=${opts.jobs})`,
   );
 
   const overallStart = Date.now();
@@ -816,10 +877,16 @@ async function main() {
     const firstRes = await runCrateProfile({
       cargoMires: opts.cargoMires,
       manifestPath: warmupItem.manifestPath,
+      pkgDir: warmupItem.pkgDir,
+      srcDir: warmupItem.srcDir,
       targetDir: path.join(workRoot, `target-${profile}-w0`),
       profile,
       witness: opts.witness,
       compareStdout: opts.compareStdout,
+      globalFixtureFs: opts.fixtureFs,
+      proptestCases: opts.proptestCases,
+      quickcheckTests: opts.quickcheckTests,
+      proptestSeed: opts.proptestSeed,
       crateCfg: warmupItem.cfg,
       verbose: opts.verbose,
     });
@@ -836,10 +903,16 @@ async function main() {
         const r = await runCrateProfile({
           cargoMires: opts.cargoMires,
           manifestPath: item.manifestPath,
+          pkgDir: item.pkgDir,
+          srcDir: item.srcDir,
           targetDir,
           profile,
           witness: opts.witness,
           compareStdout: opts.compareStdout,
+          globalFixtureFs: opts.fixtureFs,
+          proptestCases: opts.proptestCases,
+          quickcheckTests: opts.quickcheckTests,
+          proptestSeed: opts.proptestSeed,
           crateCfg: item.cfg,
           verbose: opts.verbose,
         });
@@ -869,6 +942,9 @@ async function main() {
     profiles: opts.profiles,
     compareStdout: opts.compareStdout,
     witnessCheck: opts.witness,
+    proptestCases: Number(opts.proptestCases),
+    quickcheckTests: Number(opts.quickcheckTests),
+    proptestSeed: opts.proptestSeed,
     gitSha: getGitSha(),
     rustcVersion: getRustcVersion(),
     nodeVersion: process.version,

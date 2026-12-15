@@ -3190,6 +3190,8 @@ fn hash_global_flags(hasher: &mut Hasher128, globals: &GlobalDecisions) {
         u8::from(heap.typed_heap_enabled),
         u8::from(heap.native_vec_enabled),
         u8::from(heap.native_string_enabled),
+        u8::from(heap.string_capacity_observed),
+        u8::from(heap.rc_retype_reachable),
         u8::from(heap.raw_alloc_reachable),
         u8::from(heap.non_rc_raw_alloc_reachable),
         u8::from(heap.any_boxed),

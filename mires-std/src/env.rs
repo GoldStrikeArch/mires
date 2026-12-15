@@ -188,24 +188,30 @@ pub fn vars_os() -> VarsOs {
     VarsOs { _private: () }
 }
 
-/// Fetches the environment variable `key` from the current process (always `NotPresent`).
+/// Fetches the environment variable `key` from the current process.
 #[inline]
-pub fn var<K: AsRef<OsStr>>(_key: K) -> Result<String, VarError> {
-    Err(VarError::NotPresent)
+pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, VarError> {
+    match var_os(key) {
+        Some(val) => match val.into_string() {
+            Ok(s) => Ok(s),
+            Err(orig) => Err(VarError::NotUnicode(orig)),
+        },
+        None => Err(VarError::NotPresent),
+    }
 }
 
-/// Fetches the environment variable `key` as an `OsString` (always `None`).
+/// Fetches the environment variable `key` as an `OsString`.
 #[must_use]
 #[inline]
-pub fn var_os<K: AsRef<OsStr>>(_key: K) -> Option<OsString> {
-    None
+pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
+    let key_str = key.as_ref().to_str()?;
+    crate::fs::rofs_env_var(key_str).map(OsString::from)
 }
 
-/// Returns the current working directory (`Unsupported` on JS targets).
+/// Returns the current working directory when a virtual fixture filesystem is
+/// mounted, or [`io::ErrorKind::Unsupported`] otherwise.
 pub fn current_dir() -> io::Result<PathBuf> {
-    Err(io::Error::unsupported(
-        "current_dir is not supported on JavaScript targets",
-    ))
+    crate::fs::rofs_cwd()
 }
 
 /// Changes the current working directory (`Unsupported` on JS targets).

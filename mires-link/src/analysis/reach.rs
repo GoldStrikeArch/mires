@@ -14,8 +14,13 @@ use crate::plan::native_types::NativeBody;
 enum OpInterception {
     /// Unconditional host-delegated float parser body replacement (`<f64/f32 as FromStr>::from_str`).
     HostDelegatedFloatParse,
-    /// Tier-A typed-heap `Global` / `Rc` / `Arc` allocator hooks.
+    /// Tier-A typed-heap `Global` allocator hooks (`TypedAlloc`, `TypedRealloc`, `TypedDealloc`,
+    /// `BoxNew`, `TypedDeallocRaw`).
     TypedHeapHook,
+    /// Tier-A unregistered `Rc<[T]>` / `Arc<[T]>` slice-allocation hooks (`RcAllocSlice`,
+    /// `ArcAllocSlice`), disabled whenever `retype_rc` (`Rc::from_raw` / `Arc::from_raw`) is
+    /// reachable so contiguous `[hdr, ...]` heap blocks preserve header recovery.
+    RcAllocSliceHook,
     /// Universal native `{ s, cap }` `String` hooks (`mires_str_*`).
     NativeStringHook,
     /// High-level `String` / `str` operations lowered at call sites only when `native_string` is
@@ -46,6 +51,7 @@ enum OpInterception {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InterceptedOpPolicy {
     pub(crate) typed_heap: bool,
+    pub(crate) rc_alloc_slice: bool,
     pub(crate) native_string: bool,
     pub(crate) native_vec: bool,
     pub(crate) fat_str: bool,
@@ -57,6 +63,7 @@ impl InterceptedOpPolicy {
     pub(crate) const fn baseline() -> Self {
         Self {
             typed_heap: false,
+            rc_alloc_slice: false,
             native_string: false,
             native_vec: false,
             fat_str: false,
@@ -68,6 +75,7 @@ impl InterceptedOpPolicy {
     pub(crate) const fn from_heap(heap: &HeapPlan, fat_str: bool) -> Self {
         Self {
             typed_heap: heap.typed_heap_enabled,
+            rc_alloc_slice: heap.rc_alloc_slice_enabled(),
             native_string: heap.native_string_enabled,
             native_vec: heap.native_vec_enabled,
             fat_str,
@@ -75,9 +83,11 @@ impl InterceptedOpPolicy {
         }
     }
 
-    /// Returns a copy with `typed_heap` set to `enabled` (leaving `skip_fast_str_hooks` untouched).
+    /// Returns a copy with `typed_heap` (and `rc_alloc_slice`) set to `enabled` (leaving
+    /// `skip_fast_str_hooks` untouched).
     pub(crate) const fn with_typed_heap(mut self, enabled: bool) -> Self {
         self.typed_heap = enabled;
+        self.rc_alloc_slice = enabled;
         self
     }
 
@@ -93,13 +103,11 @@ impl InterceptedOpPolicy {
         match op {
             S::F64FromStr | S::F32FromStr => OpInterception::HostDelegatedFloatParse,
 
-            S::TypedAlloc
-            | S::TypedRealloc
-            | S::TypedDealloc
-            | S::BoxNew
-            | S::TypedDeallocRaw
-            | S::RcAllocSlice
-            | S::ArcAllocSlice => OpInterception::TypedHeapHook,
+            S::TypedAlloc | S::TypedRealloc | S::TypedDealloc | S::BoxNew | S::TypedDeallocRaw => {
+                OpInterception::TypedHeapHook
+            }
+
+            S::RcAllocSlice | S::ArcAllocSlice => OpInterception::RcAllocSliceHook,
 
             S::NativeStrNew
             | S::NativeStrWithCapacity
@@ -301,6 +309,7 @@ impl InterceptedOpPolicy {
             | OpInterception::SliceSort
             | OpInterception::BoxDrop => true,
             OpInterception::TypedHeapHook => self.typed_heap,
+            OpInterception::RcAllocSliceHook => self.rc_alloc_slice,
             OpInterception::NativeStringHook | OpInterception::NativeStringCallSite => {
                 self.native_string
             }
@@ -316,6 +325,7 @@ impl InterceptedOpPolicy {
         match Self::classify(op) {
             OpInterception::HostDelegatedFloatParse => true,
             OpInterception::TypedHeapHook => self.typed_heap,
+            OpInterception::RcAllocSliceHook => self.rc_alloc_slice,
             OpInterception::NativeStringHook => self.native_string,
             OpInterception::NativeVecHook => self.native_vec,
             OpInterception::FastStrHook => self.skip_fast_str_hooks,
@@ -335,6 +345,7 @@ impl InterceptedOpPolicy {
     pub(crate) const fn is_dead_hook_item(&self, op: StandardOperation) -> bool {
         match Self::classify(op) {
             OpInterception::TypedHeapHook => self.typed_heap,
+            OpInterception::RcAllocSliceHook => self.rc_alloc_slice,
             OpInterception::NativeStringHook => self.native_string,
             OpInterception::NativeVecHook => self.native_vec,
             OpInterception::HostDelegatedFloatParse
@@ -367,6 +378,7 @@ impl InterceptedOpPolicy {
             OpInterception::HostDelegatedFloatParse
                 | OpInterception::FormatMachinery
                 | OpInterception::TypedHeapHook
+                | OpInterception::RcAllocSliceHook
         )
     }
 }
@@ -650,6 +662,24 @@ mod tests {
         assert!(!blk_policy.is_dead_hook_item(StandardOperation::TypedDealloc));
         assert!(!blk_policy.is_dead_hook_item(StandardOperation::RcAllocSlice));
         assert!(!blk_policy.skips_hook_in_reachability(StandardOperation::TypedAlloc));
+
+        // When `rc_retype_reachable` is true under `Unregistered`, `RcAllocSlice`/`ArcAllocSlice`
+        // must decline back to the Rust `retype_rc` fallback while other typed-heap hooks remain active.
+        let rc_retype_heap = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
+            rc_retype_reachable: true,
+            ..HeapPlan::default()
+        };
+        assert!(!rc_retype_heap.rc_alloc_slice_enabled());
+        let rc_retype_policy = InterceptedOpPolicy::from_heap(&rc_retype_heap, false);
+        assert!(rc_retype_policy.typed_heap);
+        assert!(!rc_retype_policy.rc_alloc_slice);
+        assert!(rc_retype_policy.is_dead_hook_item(StandardOperation::TypedAlloc));
+        assert!(!rc_retype_policy.is_dead_hook_item(StandardOperation::RcAllocSlice));
+        assert!(!rc_retype_policy.is_dead_hook_item(StandardOperation::ArcAllocSlice));
+        assert!(!rc_retype_policy.skips_hook_in_reachability(StandardOperation::RcAllocSlice));
+        assert!(!rc_retype_policy.is_intercepted_call_site(StandardOperation::ArcAllocSlice));
     }
 
     #[test]
@@ -662,7 +692,10 @@ mod tests {
                 "float mismatch for {op:?}"
             );
             assert_eq!(
-                matches!(class, OpInterception::TypedHeapHook),
+                matches!(
+                    class,
+                    OpInterception::TypedHeapHook | OpInterception::RcAllocSliceHook
+                ),
                 op.is_typed_heap(),
                 "typed_heap mismatch for {op:?}"
             );

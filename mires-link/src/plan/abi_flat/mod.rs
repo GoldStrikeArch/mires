@@ -141,6 +141,8 @@ pub use rewrite::rewrite_callee;
 )]
 pub use rewrite::rewrite_calls;
 #[cfg(test)]
+pub(crate) use rewrite::{rewrite_callee_with_dynamic_witness, rewrite_calls_with_dynamic_witness};
+#[cfg(test)]
 pub(crate) use shapes::niche_product_result_shape;
 #[cfg_attr(
     not(test),

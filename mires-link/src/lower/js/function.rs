@@ -11,6 +11,7 @@ use mires_object::item::JsName;
 use mires_object::jir::semantic::{BodySemantic, VtableMethod};
 use structurizer::Region;
 
+use crate::opt::dynamic_witness::{self, WitnessPass};
 use crate::opt::pass_config::PassConfig;
 
 use super::super::plan::{BlockPayload, Plan, RScrut};
@@ -1317,7 +1318,10 @@ fn slice_sort_capture_args_match_params(
     clippy::too_many_lines,
     reason = "structured JS AST emission for monomorphized insertion + bottom-up merge sort"
 )]
-fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[String]) -> Vec<Stmt> {
+pub(crate) fn build_monomorphized_direct_slice_sort(
+    cmp_name: &str,
+    capture_params: &[String],
+) -> Vec<Stmt> {
     use jsast::{AssignTarget, BinOp, CompoundOp};
     use mires_jsast::ptr::{BUF, LEN, OFF};
 
@@ -1356,74 +1360,118 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[Strin
         jsast::call(id(cmp_name), args)
     };
 
-    // len === 2 fast path
-    let len2_if = jsast::if_(
-        bin(BinOp::StrictEq, id("_sl"), num(2.0)),
-        vec![
-            jsast::if_(
-                cmp_call("_srb", "_sra"),
-                vec![
-                    jsast::let_("_st", idx(id("_sb"), id("_so"))),
-                    set_idx(
-                        "_sb",
-                        id("_so"),
-                        idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0))),
+    let emit_dw = dynamic_witness::enabled();
+    let entry_bounds_check = || {
+        dynamic_witness::js_shadow_abort_stmt(
+            WitnessPass::SliceSort,
+            "monomorphized direct slice_sort bounds violated",
+            bin(
+                BinOp::And,
+                bin(BinOp::Ne, id("_sb"), Expr::Null),
+                bin(
+                    BinOp::And,
+                    bin(BinOp::Ge, id("_so"), num(0.0)),
+                    bin(
+                        BinOp::Le,
+                        bin(BinOp::Add, id("_so"), id("_sl")),
+                        jsast::member(id("_sb"), "length"),
                     ),
-                    set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_st")),
-                ],
+                ),
             ),
-            jsast::ret_void(),
+        )
+    };
+    let post_invariant_check = || {
+        dynamic_witness::js_shadow_abort_stmt(
+            WitnessPass::SliceSort,
+            "monomorphized direct slice_sort length/buffer invariant violated",
+            bin(
+                BinOp::And,
+                bin(
+                    BinOp::And,
+                    bin(BinOp::StrictEq, jsast::member(id("_v"), BUF), id("_sb")),
+                    bin(BinOp::StrictEq, jsast::member(id("_v"), OFF), id("_so")),
+                ),
+                bin(
+                    BinOp::And,
+                    bin(BinOp::StrictEq, jsast::member(id("_v"), LEN), id("_sl")),
+                    bin(
+                        BinOp::Le,
+                        bin(BinOp::Add, id("_so"), id("_sl")),
+                        jsast::member(id("_sb"), "length"),
+                    ),
+                ),
+            ),
+        )
+    };
+
+    // len === 2 fast path
+    let mut len2_body = vec![jsast::if_(
+        cmp_call("_srb", "_sra"),
+        vec![
+            jsast::let_("_st", idx(id("_sb"), id("_so"))),
+            set_idx(
+                "_sb",
+                id("_so"),
+                idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0))),
+            ),
+            set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_st")),
         ],
-    );
+    )];
+    if emit_dw {
+        len2_body.push(post_invariant_check());
+    }
+    len2_body.push(jsast::ret_void());
+    let len2_if = jsast::if_(bin(BinOp::StrictEq, id("_sl"), num(2.0)), len2_body);
 
     // len <= 16 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on throw)
-    let small_if = jsast::if_(
-        bin(BinOp::Le, id("_sl"), num(16.0)),
-        vec![
-            jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
-            jsast::let_("_si", bin(BinOp::Add, id("_so"), num(1.0))),
-            jsast::while_(
-                bin(BinOp::Lt, id("_si"), id("_se")),
-                vec![
-                    set_ra(id("_si")),
-                    set_rb(bin(BinOp::Sub, id("_si"), num(1.0))),
-                    jsast::if_(
-                        cmp_call("_sra", "_srb"),
-                        vec![
-                            jsast::let_("_sj", bin(BinOp::Sub, id("_si"), num(2.0))),
-                            jsast::while_(
-                                bin(BinOp::Ge, id("_sj"), id("_so")),
-                                vec![
-                                    set_rb(id("_sj")),
-                                    jsast::if_(
-                                        jsast::not(cmp_call("_sra", "_srb")),
-                                        vec![Stmt::Break(None)],
-                                    ),
-                                    sub_assign("_sj", num(1.0)),
-                                ],
-                            ),
-                            jsast::let_("_st", idx(id("_sb"), id("_si"))),
-                            jsast::let_("_sk", id("_si")),
-                            jsast::while_(
-                                bin(BinOp::Gt, id("_sk"), bin(BinOp::Add, id("_sj"), num(1.0))),
-                                vec![
-                                    set_idx(
-                                        "_sb",
-                                        id("_sk"),
-                                        idx(id("_sb"), bin(BinOp::Sub, id("_sk"), num(1.0))),
-                                    ),
-                                    sub_assign("_sk", num(1.0)),
-                                ],
-                            ),
-                            set_idx("_sb", bin(BinOp::Add, id("_sj"), num(1.0)), id("_st")),
-                        ],
-                    ),
-                    add_assign("_si", num(1.0)),
-                ],
-            ),
-            jsast::ret_void(),
-        ],
-    );
+    let mut small_body = vec![
+        jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
+        jsast::let_("_si", bin(BinOp::Add, id("_so"), num(1.0))),
+        jsast::while_(
+            bin(BinOp::Lt, id("_si"), id("_se")),
+            vec![
+                set_ra(id("_si")),
+                set_rb(bin(BinOp::Sub, id("_si"), num(1.0))),
+                jsast::if_(
+                    cmp_call("_sra", "_srb"),
+                    vec![
+                        jsast::let_("_sj", bin(BinOp::Sub, id("_si"), num(2.0))),
+                        jsast::while_(
+                            bin(BinOp::Ge, id("_sj"), id("_so")),
+                            vec![
+                                set_rb(id("_sj")),
+                                jsast::if_(
+                                    jsast::not(cmp_call("_sra", "_srb")),
+                                    vec![Stmt::Break(None)],
+                                ),
+                                sub_assign("_sj", num(1.0)),
+                            ],
+                        ),
+                        jsast::let_("_st", idx(id("_sb"), id("_si"))),
+                        jsast::let_("_sk", id("_si")),
+                        jsast::while_(
+                            bin(BinOp::Gt, id("_sk"), bin(BinOp::Add, id("_sj"), num(1.0))),
+                            vec![
+                                set_idx(
+                                    "_sb",
+                                    id("_sk"),
+                                    idx(id("_sb"), bin(BinOp::Sub, id("_sk"), num(1.0))),
+                                ),
+                                sub_assign("_sk", num(1.0)),
+                            ],
+                        ),
+                        set_idx("_sb", bin(BinOp::Add, id("_sj"), num(1.0)), id("_st")),
+                    ],
+                ),
+                add_assign("_si", num(1.0)),
+            ],
+        ),
+    ];
+    if emit_dw {
+        small_body.push(post_invariant_check());
+    }
+    small_body.push(jsast::ret_void());
+    let small_if = jsast::if_(bin(BinOp::Le, id("_sl"), num(16.0)), small_body);
 
     // len > 16: O(N) zero-alloc already-sorted pre-check before allocating Int32Array buffers
     let sorted_precheck = vec![
@@ -1442,7 +1490,14 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[Strin
                 add_assign("_si", num(1.0)),
             ],
         ),
-        jsast::if_(id("_sord"), vec![jsast::ret_void()]),
+        jsast::if_(
+            id("_sord"),
+            if emit_dw {
+                vec![post_invariant_check(), jsast::ret_void()]
+            } else {
+                vec![jsast::ret_void()]
+            },
+        ),
     ];
 
     // len > 16: index-based 16-element insertion runs + iterative bottom-up merge sort
@@ -1681,6 +1736,11 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[Strin
         jsast::if_(bin(BinOp::Lt, id("_sl"), num(2.0)), vec![jsast::ret_void()]),
         jsast::let_("_sb", jsast::member(id("_v"), BUF)),
         jsast::let_("_so", jsast::member(id("_v"), OFF)),
+    ];
+    if emit_dw {
+        stmts.push(entry_bounds_check());
+    }
+    stmts.extend([
         jsast::let_(
             "_sra",
             jsast::object_of(vec![(BUF, id("_sb")), (OFF, id("_so"))]),
@@ -1694,12 +1754,15 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[Strin
         ),
         len2_if,
         small_if,
-    ];
+    ]);
     stmts.extend(sorted_precheck);
     stmts.extend(init_indices);
     stmts.extend(run_sort);
     stmts.extend(merge_sort);
     stmts.extend(writeback);
+    if emit_dw {
+        stmts.push(post_invariant_check());
+    }
     stmts
 }
 
@@ -1711,7 +1774,10 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str, capture_params: &[Strin
     clippy::too_many_lines,
     reason = "structured JS AST emission for monomorphized indirect insertion + bottom-up merge sort"
 )]
-fn build_monomorphized_indirect_slice_sort(cmp_name: &str, capture_params: &[String]) -> Vec<Stmt> {
+pub(crate) fn build_monomorphized_indirect_slice_sort(
+    cmp_name: &str,
+    capture_params: &[String],
+) -> Vec<Stmt> {
     use jsast::{AssignTarget, BinOp, CompoundOp};
     use mires_jsast::ptr::{BUF, LEN, OFF};
 
@@ -1752,23 +1818,68 @@ fn build_monomorphized_indirect_slice_sort(cmp_name: &str, capture_params: &[Str
         ))
     };
 
-    // len === 2 fast path
-    let len2_if = jsast::if_(
-        bin(BinOp::StrictEq, id("_sl"), num(2.0)),
-        vec![
-            jsast::let_("_s0", idx(id("_sb"), id("_so"))),
-            jsast::let_("_s1", idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0)))),
-            jsast::if_(
-                cmp_call(id("_s1"), id("_s0")),
-                vec![
-                    set_idx("_sb", id("_so"), id("_s1")),
-                    set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_s0")),
-                    sync_boxes(num(2.0)),
-                ],
+    let emit_dw = dynamic_witness::enabled();
+    let entry_bounds_check = || {
+        dynamic_witness::js_shadow_abort_stmt(
+            WitnessPass::SliceSort,
+            "monomorphized indirect slice_sort bounds violated",
+            bin(
+                BinOp::And,
+                bin(BinOp::Ne, id("_sb"), Expr::Null),
+                bin(
+                    BinOp::And,
+                    bin(BinOp::Ge, id("_so"), num(0.0)),
+                    bin(
+                        BinOp::Le,
+                        bin(BinOp::Add, id("_so"), id("_sl")),
+                        jsast::member(id("_sb"), "length"),
+                    ),
+                ),
             ),
-            jsast::ret_void(),
-        ],
-    );
+        )
+    };
+    let post_invariant_check = || {
+        dynamic_witness::js_shadow_abort_stmt(
+            WitnessPass::SliceSort,
+            "monomorphized indirect slice_sort length/buffer invariant violated",
+            bin(
+                BinOp::And,
+                bin(
+                    BinOp::And,
+                    bin(BinOp::StrictEq, jsast::member(id("_v"), BUF), id("_sb")),
+                    bin(BinOp::StrictEq, jsast::member(id("_v"), OFF), id("_so")),
+                ),
+                bin(
+                    BinOp::And,
+                    bin(BinOp::StrictEq, jsast::member(id("_v"), LEN), id("_sl")),
+                    bin(
+                        BinOp::Le,
+                        bin(BinOp::Add, id("_so"), id("_sl")),
+                        jsast::member(id("_sb"), "length"),
+                    ),
+                ),
+            ),
+        )
+    };
+
+    // len === 2 fast path
+    let mut len2_body = vec![
+        jsast::let_("_s0", idx(id("_sb"), id("_so"))),
+        jsast::let_("_s1", idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0)))),
+        jsast::if_(
+            cmp_call(id("_s1"), id("_s0")),
+            vec![
+                set_idx("_sb", id("_so"), id("_s1")),
+                set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_s0")),
+                sync_boxes(num(2.0)),
+            ],
+        ),
+    ];
+    if emit_dw {
+        len2_body.push(post_invariant_check());
+    }
+    len2_body.push(jsast::ret_void());
+    let len2_if = jsast::if_(bin(BinOp::StrictEq, id("_sl"), num(2.0)), len2_body);
 
     // len <= 16 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on throw;
     // syncs `_boxes` only when mutated, including on unwind before rethrowing).
@@ -1815,23 +1926,24 @@ fn build_monomorphized_indirect_slice_sort(cmp_name: &str, capture_params: &[Str
             ],
         ),
     ];
-    let small_if = jsast::if_(
-        bin(BinOp::Le, id("_sl"), num(16.0)),
-        vec![
-            jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
-            jsast::let_("_sch", jsast::boolean(false)),
-            Stmt::TryCatch {
-                body: small_loop,
-                binding: "_sex".to_owned(),
-                handler: vec![
-                    jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
-                    jsast::throw(id("_sex")),
-                ],
-            },
-            jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
-            jsast::ret_void(),
-        ],
-    );
+    let mut small_body = vec![
+        jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
+        jsast::let_("_sch", jsast::boolean(false)),
+        Stmt::TryCatch {
+            body: small_loop,
+            binding: "_sex".to_owned(),
+            handler: vec![
+                jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
+                jsast::throw(id("_sex")),
+            ],
+        },
+        jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
+    ];
+    if emit_dw {
+        small_body.push(post_invariant_check());
+    }
+    small_body.push(jsast::ret_void());
+    let small_if = jsast::if_(bin(BinOp::Le, id("_sl"), num(16.0)), small_body);
 
     // len > 16: O(N) zero-alloc already-sorted pre-check before allocating element arrays
     let sorted_precheck = vec![
@@ -1851,7 +1963,14 @@ fn build_monomorphized_indirect_slice_sort(cmp_name: &str, capture_params: &[Str
                 add_assign("_si", num(1.0)),
             ],
         ),
-        jsast::if_(id("_sord"), vec![jsast::ret_void()]),
+        jsast::if_(
+            id("_sord"),
+            if emit_dw {
+                vec![post_invariant_check(), jsast::ret_void()]
+            } else {
+                vec![jsast::ret_void()]
+            },
+        ),
     ];
 
     let init_elems = vec![
@@ -2047,14 +2166,19 @@ fn build_monomorphized_indirect_slice_sort(cmp_name: &str, capture_params: &[Str
         jsast::if_(bin(BinOp::Lt, id("_sl"), num(2.0)), vec![jsast::ret_void()]),
         jsast::let_("_sb", jsast::member(id("_v"), BUF)),
         jsast::let_("_so", jsast::member(id("_v"), OFF)),
-        len2_if,
-        small_if,
     ];
+    if emit_dw {
+        stmts.push(entry_bounds_check());
+    }
+    stmts.extend([len2_if, small_if]);
     stmts.extend(sorted_precheck);
     stmts.extend(init_elems);
     stmts.extend(run_sort);
     stmts.extend(merge_sort);
     stmts.extend(writeback);
+    if emit_dw {
+        stmts.push(post_invariant_check());
+    }
     stmts
 }
 

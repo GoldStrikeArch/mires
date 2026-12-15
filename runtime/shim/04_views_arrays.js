@@ -389,7 +389,19 @@ globalThis.__rt.unref = (p) => {
 globalThis.__rt.unwindow_slice = (p, len) => {
   if (len === 0 && (p === undefined || p === null)) return { $b: [], $o: 0, $l: 0 };
   if (typeof p === "number") return globalThis.__rt.slice_from_parts(p, len);
-  const q = globalThis.__rt.unwindow(p);
+  if (len === 0 && p !== null && typeof p === "object" && p.$s !== undefined) {
+    return globalThis.__rt.slice_from_parts(p, 0);
+  }
+  const q = globalThis.__rt.unwindow(p, len);
+  if (typeof q === "number" || (q !== null && typeof q === "object" && q.$s !== undefined)) {
+    return globalThis.__rt.slice_from_parts(q, len);
+  }
+  if (q !== null && typeof q === "object" && q.$bo !== undefined) {
+    const out = { $b: q.$b, $o: q.$o, $l: len, $bo: q.$bo };
+    if (q.$ps !== undefined) out.$ps = q.$ps;
+    if (q.$f !== undefined) out.$f = q.$f;
+    return out;
+  }
   return { $b: q.$b, $o: q.$o, $l: len };
 };
 

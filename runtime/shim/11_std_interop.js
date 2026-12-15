@@ -452,3 +452,211 @@ globalThis.__rt.fmaf64 = (a, b, c) => {
   return (rto(hi, lo) * pow2(eab + 1022)) * 2.2250738585072014e-308;
 };
 
+// Virtual read-only fixture filesystem and test-env bridge (`globalThis.__mires_rofs`,
+// `globalThis.__mires_test_env`). Append below, do not reorder.
+//
+// `js_rofs_op(op, path)` stages UTF-8/binary response bytes in a global symbol slot and
+// returns the byte count (`>= 0`) or a negative error code (`-1` Unsupported, `-2` NotFound,
+// `-3` PermissionDenied, `-4` NotADirectory, `-5` IsADirectory, `-6` InvalidInput,
+// `-7` AlreadyExists, `-8` ReadOnlyFilesystem). Always returns `-1` when unmounted.
+globalThis.__rt.js_rofs_op = (op, path) => {
+  const key = Symbol.for("mires.rofs-pending.v1");
+  globalThis[key] = null;
+  if (typeof path !== "string") return -6;
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const rofs = globalThis.__mires_rofs;
+  const hasRofs = typeof rofs === "object" && rofs !== null;
+  try {
+    if (op === 6) {
+      let env = globalThis.__mires_test_env;
+      if ((typeof env !== "object" || env === null) && hasRofs && typeof rofs.env === "object" && rofs.env !== null) {
+        env = rofs.env;
+      }
+      if (typeof env !== "object" || env === null || !hasOwn.call(env, path)) return -2;
+      const val = env[path];
+      if (typeof val !== "string") return -2;
+      const bytes = globalThis.__rt._encoder.encode(val);
+      if (bytes.length > 0x7fffffff) return -6;
+      if (bytes.length > 0) globalThis[key] = bytes;
+      return bytes.length;
+    }
+    if (!hasRofs) return -1;
+    if (op === 5) {
+      if (typeof rofs.root !== "string" || rofs.root.length === 0) return -1;
+      const bytes = globalThis.__rt._encoder.encode(rofs.root);
+      if (bytes.length > 0x7fffffff) return -6;
+      if (bytes.length > 0) globalThis[key] = bytes;
+      return bytes.length;
+    }
+    if (op === 0) {
+      if (typeof rofs.readFile !== "function") return -1;
+      const res = rofs.readFile(path);
+      if (typeof res === "number") return res < 0 ? (res | 0) : -1;
+      if (res === null || typeof res !== "object" || !ArrayBuffer.isView(res) || res.BYTES_PER_ELEMENT !== 1) {
+        return -1;
+      }
+      const len = res.byteLength;
+      if (len > 0x7fffffff) return -6;
+      if (len > 0) globalThis[key] = res;
+      return len;
+    }
+    if (op === 1 || op === 2) {
+      const fn = op === 2 && typeof rofs.lstat === "function" ? rofs.lstat : rofs.stat;
+      if (typeof fn !== "function") return -1;
+      const st = fn.call(rofs, path);
+      if (typeof st === "number") return st < 0 ? (st | 0) : -1;
+      if (st === null || typeof st !== "object") return -1;
+      const flags =
+        (hasOwn.call(st, "isFile") && st.isFile === true ? 1 : 0) |
+        (hasOwn.call(st, "isDir") && st.isDir === true ? 2 : 0) |
+        (hasOwn.call(st, "isSymlink") && st.isSymlink === true ? 4 : 0);
+      const rawLen = hasOwn.call(st, "len") && typeof st.len === "number" && st.len > 0 && Number.isFinite(st.len)
+        ? Math.floor(st.len)
+        : 0;
+      const lo = rawLen >>> 0;
+      const hi = Math.floor(rawLen / 4294967296) >>> 0;
+      const out = new Uint8Array(12);
+      out[0] = flags;
+      out[4] = lo & 0xff;
+      out[5] = (lo >>> 8) & 0xff;
+      out[6] = (lo >>> 16) & 0xff;
+      out[7] = (lo >>> 24) & 0xff;
+      out[8] = hi & 0xff;
+      out[9] = (hi >>> 8) & 0xff;
+      out[10] = (hi >>> 16) & 0xff;
+      out[11] = (hi >>> 24) & 0xff;
+      globalThis[key] = out;
+      return 12;
+    }
+    if (op === 3) {
+      if (typeof rofs.readDir !== "function") return -1;
+      const entries = rofs.readDir(path);
+      if (typeof entries === "number") return entries < 0 ? (entries | 0) : -1;
+      if (!Array.isArray(entries)) return -1;
+      const encoded = [];
+      let total = 0;
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (e === null || typeof e !== "object" || !hasOwn.call(e, "name") || typeof e.name !== "string") {
+          return -1;
+        }
+        const nameBytes = globalThis.__rt._encoder.encode(e.name);
+        const flags =
+          (hasOwn.call(e, "isFile") && e.isFile === true ? 1 : 0) |
+          (hasOwn.call(e, "isDir") && e.isDir === true ? 2 : 0) |
+          (hasOwn.call(e, "isSymlink") && e.isSymlink === true ? 4 : 0);
+        total += 5 + nameBytes.length;
+        if (total > 0x7fffffff) return -6;
+        encoded.push([flags, nameBytes]);
+      }
+      if (total === 0) return 0;
+      const out = new Uint8Array(total);
+      let pos = 0;
+      for (let i = 0; i < encoded.length; i++) {
+        const item = encoded[i];
+        const nb = item[1];
+        const nl = nb.length >>> 0;
+        out[pos++] = item[0];
+        out[pos++] = nl & 0xff;
+        out[pos++] = (nl >>> 8) & 0xff;
+        out[pos++] = (nl >>> 16) & 0xff;
+        out[pos++] = (nl >>> 24) & 0xff;
+        out.set(nb, pos);
+        pos += nl;
+      }
+      globalThis[key] = out;
+      return total;
+    }
+    if (op === 4) {
+      if (typeof rofs.canonicalize !== "function") return -1;
+      const canon = rofs.canonicalize(path);
+      if (typeof canon === "number") return canon < 0 ? (canon | 0) : -1;
+      if (typeof canon !== "string") return -1;
+      const bytes = globalThis.__rt._encoder.encode(canon);
+      if (bytes.length > 0x7fffffff) return -6;
+      if (bytes.length > 0) globalThis[key] = bytes;
+      return bytes.length;
+    }
+    return -6;
+  } catch (_) {
+    globalThis[key] = null;
+    return -1;
+  }
+};
+globalThis.__rt.js_rofs_take = (ptr, len) => {
+  const key = Symbol.for("mires.rofs-pending.v1");
+  const src = globalThis[key];
+  globalThis[key] = null;
+  if (len === 0) return 0;
+  if (
+    typeof len !== "number" ||
+    len < 0 ||
+    src === null ||
+    typeof src !== "object" ||
+    !ArrayBuffer.isView(src) ||
+    src.BYTES_PER_ELEMENT !== 1 ||
+    src.byteLength < len
+  ) {
+    return -6;
+  }
+  if (typeof ptr === "number" && globalThis.__rt._live_addrs !== null && ptr >= 4096) {
+    ptr = globalThis.__rt.resolve_addr(ptr, 1);
+  }
+  let buf;
+  let off = 0;
+  if (ptr !== null && typeof ptr === "object" && ptr.$b !== undefined) {
+    if (globalThis.__rt._bv !== null) {
+      if (
+        ptr.$s !== undefined ||
+        ptr.$es !== undefined ||
+        (typeof ptr.$b === "object" && ptr.$b !== null && ptr.$b[globalThis.__rt._view_sym] !== undefined)
+      ) {
+        ptr = globalThis.__rt._bv.slice(ptr, len, 1);
+      }
+    }
+    if (ptr.$s !== undefined) return -6;
+    buf = ptr.$b;
+    off = ptr.$o;
+    if (globalThis.__rt._element_view_of !== null && typeof buf === "object" && buf !== null) {
+      const ev = globalThis.__rt._element_view_of.get(buf);
+      if (ev !== undefined) {
+        buf = ev.buf;
+        off += ev.off;
+      }
+    }
+  } else if (Array.isArray(ptr) || ArrayBuffer.isView(ptr)) {
+    buf = ptr;
+  } else {
+    return -6;
+  }
+  if (buf === null || typeof buf !== "object") return -6;
+  if (typeof off === "string") {
+    if (len !== 1) return -6;
+  } else if (typeof off !== "number" || off < 0) {
+    return -6;
+  }
+  const blk = globalThis.__rt._blk_get(buf);
+  if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
+  try {
+    const view =
+      len === src.byteLength
+        ? src
+        : typeof src.subarray === "function"
+          ? src.subarray(0, len)
+          : new Uint8Array(src.buffer, src.byteOffset, len);
+    if (ArrayBuffer.isView(buf) && buf.BYTES_PER_ELEMENT === 1) {
+      buf.set(view, off);
+    } else if (ArrayBuffer.isView(buf) && typeof buf.setUint8 === "function") {
+      for (let i = 0; i < len; i++) buf.setUint8(off + i, view[i]);
+    } else if (typeof off === "string") {
+      globalThis.__rt._set_prop(buf, off, view[0]);
+    } else {
+      for (let i = 0; i < len; i++) buf[off + i] = view[i];
+    }
+  } catch (_) {
+    return -6;
+  }
+  return 0;
+};
+
+

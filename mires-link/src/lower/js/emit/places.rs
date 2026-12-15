@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::decline::OpClass;
+use crate::opt::dynamic_witness;
 use mires_jir_ssa::repr::{Carrier, CellId, Func, Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
@@ -565,11 +566,34 @@ impl<'a> JsCx<'a> {
                     crate::plan::pod_flat::PodFlatFieldKind::Zst => jsast::undefined(),
                     crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset } => {
                         let base_expr = self.expr_of(root_base)?;
-                        jsast::index(base_expr, jsast::num((base_offset + offset) as f64))
+                        let idx = jsast::num((base_offset + offset) as f64);
+                        if dynamic_witness::enabled() {
+                            let (checked_base, checked_idx) = self.pod_flat_guard_buf_expr(
+                                base_expr,
+                                Some(root_len),
+                                idx,
+                                1,
+                                "PodFlat Field ByteLeaf length/bounds violated",
+                            );
+                            jsast::index(checked_base, checked_idx)
+                        } else {
+                            jsast::index(base_expr, idx)
+                        }
                     }
                     crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, len, ty } => {
                         let total_off = base_offset + offset;
                         let base_expr = self.expr_of(root_base)?;
+                        let (base_expr, off_expr) = if dynamic_witness::enabled() {
+                            self.pod_flat_guard_buf_expr(
+                                base_expr,
+                                Some(root_len),
+                                jsast::num(total_off as f64),
+                                len,
+                                "PodFlat Field SubBytes length/bounds violated",
+                            )
+                        } else {
+                            (base_expr, jsast::num(total_off as f64))
+                        };
                         if self.is_pod_flat_alias_field(result) {
                             if total_off == 0 && len == root_len {
                                 base_expr
@@ -577,14 +601,11 @@ impl<'a> JsCx<'a> {
                                 jsast::method_call(
                                     base_expr,
                                     "subarray",
-                                    vec![
-                                        jsast::num(total_off as f64),
-                                        jsast::num((total_off + len) as f64),
-                                    ],
+                                    vec![off_expr, jsast::num((total_off + len) as f64)],
                                 )
                             }
                         } else {
-                            self.read_flat_sub(base_expr, jsast::num(total_off as f64), len, ty)
+                            self.read_flat_sub(base_expr, off_expr, len, ty)
                         }
                     }
                 });
@@ -1064,21 +1085,59 @@ impl<'a> JsCx<'a> {
                     crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset } => {
                         let val = self.expr_of(v)?;
                         let base_expr = self.expr_of(base)?;
-                        self.write_place(
-                            JsPlace::Var(jsast::index(base_expr, jsast::num(offset as f64))),
-                            descriptor.ty,
-                            val,
-                        )
+                        if dynamic_witness::enabled() {
+                            let (checked_base, checked_off) = self.pod_flat_guard_buf_expr(
+                                base_expr,
+                                Some(layout.len),
+                                jsast::num(offset as f64),
+                                1,
+                                "PodFlat SetField ByteLeaf length/bounds violated",
+                            );
+                            self.write_place(
+                                JsPlace::Var(jsast::index(checked_base, checked_off)),
+                                descriptor.ty,
+                                val,
+                            )
+                        } else {
+                            self.write_place(
+                                JsPlace::Var(jsast::index(base_expr, jsast::num(offset as f64))),
+                                descriptor.ty,
+                                val,
+                            )
+                        }
                     }
                     crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, len, .. } => {
                         let val = self.expr_of(v)?;
                         let base_expr = self.expr_of(base)?;
-                        Ok(self.write_flat_sub_stmts(
-                            base_expr,
-                            jsast::num(offset as f64),
-                            len,
-                            val,
-                        ))
+                        if dynamic_witness::enabled() {
+                            let (checked_base, checked_off) = self.pod_flat_guard_buf_expr(
+                                base_expr,
+                                Some(layout.len),
+                                jsast::num(offset as f64),
+                                len,
+                                "PodFlat SetField SubBytes target length/bounds violated",
+                            );
+                            let (checked_val, _) = self.pod_flat_guard_buf_expr(
+                                val,
+                                Some(len),
+                                jsast::num(0.0),
+                                len,
+                                "PodFlat SetField SubBytes value length violated",
+                            );
+                            Ok(self.write_flat_sub_stmts(
+                                checked_base,
+                                checked_off,
+                                len,
+                                checked_val,
+                            ))
+                        } else {
+                            Ok(self.write_flat_sub_stmts(
+                                base_expr,
+                                jsast::num(offset as f64),
+                                len,
+                                val,
+                            ))
+                        }
                     }
                 };
             }

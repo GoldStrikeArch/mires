@@ -798,3 +798,33 @@ test('Bug 1a/1b/1c/1d: struct field offsets, Rc identity-by-route, array strides
   rt.dealloc(coalesced, ONE_MIB, 1)
   rt.dealloc(pin, 64, 1)
 })
+
+test('scaled ZST-array field pointers keep exact aligned non-null addresses through unwindow_slice and erase', () => {
+  for (const enableBv of [false, true]) {
+    const rt = runtime()
+    if (!enableBv) rt._bv = null
+
+    const self = { len: 0, xs: undefined }
+    const boxed = rt.box(self)
+    const base = rt.addr(boxed, 4)
+    const p = { $b: boxed.$b, $o: 4, $s: 4 }
+    const sl = rt.unwindow_slice(p, 0)
+    const erased = rt.erase(sl, 4, 'i32')
+
+    assert.equal(rt.addr(erased, 1), base + 4, `enableBv=${enableBv}: address must equal base + 4`)
+    assert.equal(rt.ptr_align_mask(erased, 1, 3), 0, `enableBv=${enableBv}: must remain 4-byte aligned`)
+    assert.equal(rt.ptr_is_null(erased, 1), false, `enableBv=${enableBv}: must never appear null`)
+
+    // Nested inside a parent struct tracked via _track_field preserves parent + inner + 4 offset.
+    const inner = { len: 0, xs: undefined }
+    const outer = { pad: 0, inner }
+    rt._track_field(outer, 'inner', 8, 12)
+    const outerBase = rt.addr(rt.box(outer), 12)
+    const boxedForNested = [inner]
+    rt._boxed.add(boxedForNested)
+    const nestedSl = rt.unwindow_slice({ $b: boxedForNested, $o: 4, $s: 4 }, 0)
+    const nestedErased = rt.erase(nestedSl, 4, 'i32')
+    assert.equal(rt.addr(nestedErased, 1), outerBase + 12, `enableBv=${enableBv}: nested ZST field offset`)
+    assert.equal(rt.ptr_is_null(nestedErased, 1), false)
+  }
+})

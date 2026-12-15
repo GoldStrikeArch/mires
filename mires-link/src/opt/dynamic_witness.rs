@@ -1,26 +1,32 @@
 //! Opt-in dynamic shadow witness verification (`MIRES_DYNAMIC_WITNESS=1`).
 //!
-//! When enabled, optimizer passes (`opt::range` BCE, `opt::gvn` load forwarding, and `opt::licm`
-//! hoisted reads) materialize their proof claims as cold runtime checks branching on a boolean
-//! `RTerm::Switch` into an uncatchable trap block (`__rt.js_abort(...)` + `RTerm::Unreachable`,
-//! or direct `RTerm::Unreachable` when `"js_abort"` is absent from the CGU's immutable `Interns`).
-//! Both forms throw an `__rt.abort_error` that `js_catch_unwind` cannot swallow.
+//! When enabled, optimizer, planning, and lowering passes (`opt::range` BCE, `opt::gvn`,
+//! `opt::licm`, `opt::slice_forward`, `plan::abi_flat`, `plan::enum_repr`, `plan::pod_flat`,
+//! `opt::dead_static_once`, pure `JsString` opts, monomorphized `slice_sort`, and scalar
+//! `compare_bytes`) materialize their proof claims as cold runtime checks into an uncatchable
+//! trap (`__rt.js_abort(...)` + `RTerm::Unreachable`, or direct `RTerm::Unreachable` when
+//! `"js_abort"` is absent from the CGU's immutable `Interns`). Both forms throw an
+//! `__rt.abort_error` that `js_catch_unwind` cannot swallow.
 //!
 //! Strictly inert when `MIRES_DYNAMIC_WITNESS` is unset or falsy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use mires_jsast::jsast;
 use mires_object::index_vec::IndexVec;
+use mires_runtime::rt_helper::ShimHelper;
 
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RCallee, RTerm, SwitchCase, ValueDef,
-    ValueId,
+    BlockTarget, Carrier, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root,
+    SwitchCase, ValueDef, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CallSemantic, ConstTree, TypeId};
-use crate::jir::types::{IntWidth, TypeKind, TypeTable};
+use crate::jir::semantic::{BinaryOp, CallSemantic, ConstTree, TypeId, UnaryOp};
+use crate::jir::types::{
+    AdtKind, EnumTagLayout, IntWidth, SpecializedEnumRepr, TypeKind, TypeTable, VariantDescriptor,
+};
 use crate::jir::OriginId;
 
 fn parse_env_flag(value: &std::ffi::OsStr) -> bool {
@@ -83,12 +89,20 @@ pub fn enabled() -> bool {
     })
 }
 
-/// Which optimizer pass emitted a dynamic shadow witness check.
+/// Which optimizer/planner/lowering pass emitted a dynamic shadow witness check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WitnessPass {
     Bce,
     Gvn,
     Licm,
+    SliceForward,
+    AbiFlat,
+    EnumRepr,
+    PodFlat,
+    StaticFold,
+    JsString,
+    SliceSort,
+    ScalarCmp,
 }
 
 impl WitnessPass {
@@ -97,6 +111,14 @@ impl WitnessPass {
             Self::Bce => "dynamic witness [bce]",
             Self::Gvn => "dynamic witness [gvn]",
             Self::Licm => "dynamic witness [licm]",
+            Self::SliceForward => "dynamic witness [slice_forward]",
+            Self::AbiFlat => "dynamic witness [abi_flat]",
+            Self::EnumRepr => "dynamic witness [enum_repr]",
+            Self::PodFlat => "dynamic witness [pod_flat]",
+            Self::StaticFold => "dynamic witness [static_fold]",
+            Self::JsString => "dynamic witness [js_string]",
+            Self::SliceSort => "dynamic witness [slice_sort]",
+            Self::ScalarCmp => "dynamic witness [scalar_cmp]",
         }
     }
 
@@ -105,17 +127,47 @@ impl WitnessPass {
             Self::Bce => "dynamic witness [bce]: bounds-check elision violated",
             Self::Gvn => "dynamic witness [gvn]: forwarded load mismatch",
             Self::Licm => "dynamic witness [licm]: hoisted read mutated",
+            Self::SliceForward => {
+                "mires dynamic witness [slice_forward]: forwarded slice view violated"
+            }
+            Self::AbiFlat => "mires dynamic witness [abi_flat]: flat ABI invariant violated",
+            Self::EnumRepr => {
+                "mires dynamic witness [enum_repr]: specialized enum repr invariant violated"
+            }
+            Self::PodFlat => {
+                "mires dynamic witness [pod_flat]: flattened POD array invariant violated"
+            }
+            Self::StaticFold => "mires dynamic witness [static_fold]: folded static value mutated",
+            Self::JsString => {
+                "mires dynamic witness [js_string]: pure JsString assumption violated"
+            }
+            Self::SliceSort => {
+                "mires dynamic witness [slice_sort]: monomorphized slice_sort invariant violated"
+            }
+            Self::ScalarCmp => {
+                "mires dynamic witness [scalar_cmp]: scalar compare_bytes invariant violated"
+            }
         }
     }
 
     /// Deterministic diagnostic tag passed to `__rt.js_abort` when no string message is interned:
-    /// `1_000_000+` for BCE, `2_000_000+` for GVN, `3_000_000+` for LICM (or scaled for narrower
-    /// integer types).
+    /// `1_000_000+` for BCE, `2_000_000+` for GVN, `3_000_000+` for LICM, `4_000_000+` for
+    /// SliceForward, `5_000_000+` for AbiFlat, `6_000_000+` for EnumRepr, `7_000_000+` for
+    /// PodFlat, `8_000_000+` for StaticFold, `9_000_000+` for JsString, `10_000_000+` for
+    /// SliceSort, `11_000_000+` for ScalarCmp (scaled for narrower integer types).
     pub const fn numeric_code(self, site_id: u32, bytes: u8) -> u128 {
         let prefix: u128 = match self {
             Self::Bce => 1,
             Self::Gvn => 2,
             Self::Licm => 3,
+            Self::SliceForward => 4,
+            Self::AbiFlat => 5,
+            Self::EnumRepr => 6,
+            Self::PodFlat => 7,
+            Self::StaticFold => 8,
+            Self::JsString => 9,
+            Self::SliceSort => 10,
+            Self::ScalarCmp => 11,
         };
         match bytes {
             4.. => prefix * 1_000_000 + (site_id as u128 % 1_000_000),
@@ -123,6 +175,30 @@ impl WitnessPass {
             _ => prefix,
         }
     }
+}
+
+/// Builds `if (!(cond)) { __rt.js_abort("mires dynamic witness [<pass>]: <detail>"); }` for
+/// JS-lowering-level dynamic shadow checks.
+pub fn js_shadow_abort_stmt(pass: WitnessPass, detail: &str, cond: jsast::Expr) -> jsast::Stmt {
+    let msg = format!("mires {}: {detail}", pass.short_message());
+    jsast::if_(
+        jsast::not(cond),
+        vec![jsast::expr_stmt(jsast::rt_call(
+            ShimHelper::JsAbort.js_name(),
+            vec![jsast::string(msg)],
+        ))],
+    )
+}
+
+/// Builds `(cond ? 0 : __rt.js_abort("mires dynamic witness [<pass>]: <detail>"))` for
+/// expression-position JS-lowering dynamic shadow checks.
+pub fn js_shadow_abort_expr(pass: WitnessPass, detail: &str, cond: jsast::Expr) -> jsast::Expr {
+    let msg = format!("mires {}: {detail}", pass.short_message());
+    jsast::cond(
+        cond,
+        jsast::num(0.0),
+        jsast::rt_call(ShimHelper::JsAbort.js_name(), vec![jsast::string(msg)]),
+    )
 }
 
 /// A bounds-check `Assert` eliminated by `opt::range` scheduled for post-witness materialization.
@@ -175,6 +251,7 @@ pub struct ShadowCheckSite<'a> {
 /// A GVN load-forwarding site scheduled for post-walk shadow check materialization.
 #[derive(Clone, Debug)]
 pub struct GvnShadowSite {
+    pub pass: WitnessPass,
     pub block: RBlockId,
     /// Anchor value identifying the exact op in `block.plain_ops` even after dead-store sweeping.
     pub anchor_val: ValueId,
@@ -187,12 +264,36 @@ pub struct GvnShadowSite {
 /// A LICM hoisted-read site scheduled for post-loop shadow check materialization.
 #[derive(Clone, Debug)]
 pub struct LicmShadowSite {
+    pub pass: WitnessPass,
     pub block: RBlockId,
     pub insert_at: usize,
     pub seq: usize,
     pub hoisted_val: ValueId,
     pub helper: Option<ClonedHelper>,
     pub read_kind: OpKind,
+    pub ty: TypeId,
+    pub origin: OriginId,
+}
+
+/// A `slice_forward` indexed-borrow forwarding site scheduled for shadow check materialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SliceForwardShadowSite {
+    pub block: RBlockId,
+    pub split_idx: usize,
+    pub orig_view: ValueId,
+    pub expected_len: ValueId,
+    pub index: ValueId,
+    pub forwarded_ref: Option<ValueId>,
+    pub origin: OriginId,
+}
+
+/// A `dead_static_once` folded scalar read site scheduled for shadow check materialization.
+#[derive(Clone, Debug)]
+pub struct StaticFoldShadowSite {
+    pub block: RBlockId,
+    pub anchor_val: ValueId,
+    pub live_read_kind: OpKind,
+    pub expected: ValueId,
     pub ty: TypeId,
     pub origin: OriginId,
 }
@@ -320,7 +421,7 @@ fn alloc_value(func: &mut Func, ty: TypeId, origin: OriginId) -> ValueId {
     })
 }
 
-fn build_trap_block(
+pub fn build_trap_block(
     func: &mut Func,
     table: &TypeTable,
     interns: Option<&Interns>,
@@ -416,65 +517,28 @@ pub fn emit_shadow_abort_check(
     Some((cont_bb, trap_bb))
 }
 
-/// Emits a scalar equality check (`actual == expected`, or NaN-safe float equivalence) at `site`
-/// trapping via [`emit_shadow_abort_check`] on mismatch.
-pub fn emit_scalar_eq_shadow_check(
-    func: &mut Func,
-    table: &TypeTable,
-    interns: Option<&Interns>,
-    site: ShadowCheckSite<'_>,
-    actual_source: ActualSource,
+struct ScalarEqCmp {
+    actual: ValueId,
     expected: ValueId,
     ty: TypeId,
-) -> Option<(RBlockId, RBlockId)> {
-    let bool_ty = find_bool_ty(table)?;
-    if !is_checkable_scalar_ty(table, ty) {
-        return None;
-    }
-    let exp_def = func.values.get(expected).copied()?;
-    if exp_def.ty != ty || exp_def.carrier != Carrier::Baseline {
-        return None;
-    }
+    bool_ty: TypeId,
+    origin: OriginId,
+}
 
-    let origin = site.origin;
-    let mut setup_ops = Vec::with_capacity(6);
-    let actual = match actual_source {
-        ActualSource::Existing(val) => {
-            let val_def = func.values.get(val).copied()?;
-            if val_def.ty != ty || val_def.carrier != Carrier::Baseline {
-                return None;
-            }
-            val
-        }
-        ActualSource::EmitRead(spec) => {
-            let EmitReadSpec {
-                helper,
-                mut read_kind,
-            } = *spec;
-            if let Some(h) = helper {
-                let helper_val = alloc_value(func, h.ty, h.origin);
-                setup_ops.push(Op {
-                    result: Some(helper_val),
-                    kind: h.kind,
-                    origin: h.origin,
-                });
-                read_kind.visit_values_mut(|v| {
-                    if *v == h.orig_val {
-                        *v = helper_val;
-                    }
-                });
-            }
-            let live_val = alloc_value(func, ty, origin);
-            setup_ops.push(Op {
-                result: Some(live_val),
-                kind: read_kind,
-                origin,
-            });
-            live_val
-        }
-    };
-
-    let cond = if !is_float_ty(table, ty) {
+fn push_scalar_eq_ops(
+    func: &mut Func,
+    table: &TypeTable,
+    setup_ops: &mut Vec<Op>,
+    cmp: ScalarEqCmp,
+) -> ValueId {
+    let ScalarEqCmp {
+        actual,
+        expected,
+        ty,
+        bool_ty,
+        origin,
+    } = cmp;
+    if !is_float_ty(table, ty) {
         let eq = alloc_value(func, bool_ty, origin);
         setup_ops.push(Op {
             result: Some(eq),
@@ -545,8 +609,79 @@ pub fn emit_scalar_eq_shadow_check(
             origin,
         });
         ok
+    }
+}
+
+/// Emits a scalar equality check (`actual == expected`, or NaN-safe float equivalence) at `site`
+/// trapping via [`emit_shadow_abort_check`] on mismatch.
+pub fn emit_scalar_eq_shadow_check(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    site: ShadowCheckSite<'_>,
+    actual_source: ActualSource,
+    expected: ValueId,
+    ty: TypeId,
+) -> Option<(RBlockId, RBlockId)> {
+    let bool_ty = find_bool_ty(table)?;
+    if !is_checkable_scalar_ty(table, ty) {
+        return None;
+    }
+    let exp_def = func.values.get(expected).copied()?;
+    if exp_def.ty != ty || exp_def.carrier != Carrier::Baseline {
+        return None;
+    }
+
+    let origin = site.origin;
+    let mut setup_ops = Vec::with_capacity(6);
+    let actual = match actual_source {
+        ActualSource::Existing(val) => {
+            let val_def = func.values.get(val).copied()?;
+            if val_def.ty != ty || val_def.carrier != Carrier::Baseline {
+                return None;
+            }
+            val
+        }
+        ActualSource::EmitRead(spec) => {
+            let EmitReadSpec {
+                helper,
+                mut read_kind,
+            } = *spec;
+            if let Some(h) = helper {
+                let helper_val = alloc_value(func, h.ty, h.origin);
+                setup_ops.push(Op {
+                    result: Some(helper_val),
+                    kind: h.kind,
+                    origin: h.origin,
+                });
+                read_kind.visit_values_mut(|v| {
+                    if *v == h.orig_val {
+                        *v = helper_val;
+                    }
+                });
+            }
+            let live_val = alloc_value(func, ty, origin);
+            setup_ops.push(Op {
+                result: Some(live_val),
+                kind: read_kind,
+                origin,
+            });
+            live_val
+        }
     };
 
+    let cond = push_scalar_eq_ops(
+        func,
+        table,
+        &mut setup_ops,
+        ScalarEqCmp {
+            actual,
+            expected,
+            ty,
+            bool_ty,
+            origin,
+        },
+    );
     emit_shadow_abort_check(func, table, interns, site, setup_ops, cond)
 }
 
@@ -673,7 +808,7 @@ pub fn materialize_gvn_checks(
             ShadowCheckSite {
                 block,
                 split_idx,
-                pass: WitnessPass::Gvn,
+                pass: site.pass,
                 detail: None,
                 site_id: seq as u32,
                 origin: site.origin,
@@ -719,7 +854,7 @@ pub fn materialize_licm_checks(
             ShadowCheckSite {
                 block: site.block,
                 split_idx: site.insert_at,
-                pass: WitnessPass::Licm,
+                pass: site.pass,
                 detail: None,
                 site_id: site.seq as u32,
                 origin: site.origin,
@@ -730,6 +865,751 @@ pub fn materialize_licm_checks(
             })),
             site.hoisted_val,
             site.ty,
+        )
+        .is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Materializes `slice_forward` shadow witnesses checking live slice metadata equality, index
+/// bounds (`index < PtrMetadata(orig_view)`), and (for checkable scalar elements) forwarded vs.
+/// original fat-slice element read equivalence.
+pub fn materialize_slice_forward_checks(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    sites: &[SliceForwardShadowSite],
+) -> bool {
+    if sites.is_empty() {
+        return false;
+    }
+    let Some(bool_ty) = find_bool_ty(table) else {
+        return false;
+    };
+    let mut ordered: Vec<(usize, SliceForwardShadowSite)> =
+        sites.iter().copied().enumerate().collect();
+    ordered.sort_by(|(sa, a), (sb, b)| {
+        b.block
+            .0
+            .cmp(&a.block.0)
+            .then_with(|| b.split_idx.cmp(&a.split_idx))
+            .then_with(|| sb.cmp(sa))
+    });
+
+    let mut changed = false;
+    for (seq, site) in ordered {
+        let Some(view_def) = func.values.get(site.orig_view).copied() else {
+            continue;
+        };
+        let Some(len_def) = func.values.get(site.expected_len).copied() else {
+            continue;
+        };
+        if view_def.carrier != Carrier::Baseline
+            || len_def.carrier != Carrier::Baseline
+            || table.int_info(len_def.ty).is_none()
+        {
+            continue;
+        }
+        let origin = site.origin;
+        let mut setup_ops = Vec::with_capacity(8);
+
+        let live_len = alloc_value(func, len_def.ty, origin);
+        setup_ops.push(Op {
+            result: Some(live_len),
+            kind: OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: site.orig_view,
+                ty: view_def.ty,
+            },
+            origin,
+        });
+        let mut cond = alloc_value(func, bool_ty, origin);
+        setup_ops.push(Op {
+            result: Some(cond),
+            kind: OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: live_len,
+                r: site.expected_len,
+                ty: len_def.ty,
+            },
+            origin,
+        });
+
+        if let Some(idx_def) = func.values.get(site.index).copied() {
+            if idx_def.ty == len_def.ty && idx_def.carrier == Carrier::Baseline {
+                let in_bounds = alloc_value(func, bool_ty, origin);
+                setup_ops.push(Op {
+                    result: Some(in_bounds),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Lt,
+                        l: site.index,
+                        r: live_len,
+                        ty: len_def.ty,
+                    },
+                    origin,
+                });
+                let next = alloc_value(func, bool_ty, origin);
+                setup_ops.push(Op {
+                    result: Some(next),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::BitAnd,
+                        l: cond,
+                        r: in_bounds,
+                        ty: bool_ty,
+                    },
+                    origin,
+                });
+                cond = next;
+            }
+        }
+
+        if let Some(fwd_ref) = site.forwarded_ref {
+            if let Some(fwd_def) = func.values.get(fwd_ref).copied() {
+                if fwd_def.carrier == Carrier::Baseline {
+                    if let Some(elem_ty) = table.pointee(fwd_def.ty) {
+                        if is_checkable_scalar_ty(table, elem_ty) {
+                            let fwd_val = alloc_value(func, elem_ty, origin);
+                            setup_ops.push(Op {
+                                result: Some(fwd_val),
+                                kind: OpKind::Deref(fwd_ref),
+                                origin,
+                            });
+                            let orig_ref = alloc_value(func, fwd_def.ty, origin);
+                            setup_ops.push(Op {
+                                result: Some(orig_ref),
+                                kind: OpKind::BorrowView {
+                                    root: Root::Value(site.orig_view),
+                                    path: vec![Proj::Deref, Proj::Index(site.index)],
+                                    mutable: false,
+                                },
+                                origin,
+                            });
+                            let orig_val = alloc_value(func, elem_ty, origin);
+                            setup_ops.push(Op {
+                                result: Some(orig_val),
+                                kind: OpKind::Deref(orig_ref),
+                                origin,
+                            });
+                            let val_eq = push_scalar_eq_ops(
+                                func,
+                                table,
+                                &mut setup_ops,
+                                ScalarEqCmp {
+                                    actual: orig_val,
+                                    expected: fwd_val,
+                                    ty: elem_ty,
+                                    bool_ty,
+                                    origin,
+                                },
+                            );
+                            let next = alloc_value(func, bool_ty, origin);
+                            setup_ops.push(Op {
+                                result: Some(next),
+                                kind: OpKind::Binary {
+                                    op: BinaryOp::BitAnd,
+                                    l: cond,
+                                    r: val_eq,
+                                    ty: bool_ty,
+                                },
+                                origin,
+                            });
+                            cond = next;
+                        }
+                    }
+                }
+            }
+        }
+
+        if emit_shadow_abort_check(
+            func,
+            table,
+            interns,
+            ShadowCheckSite {
+                block: site.block,
+                split_idx: site.split_idx,
+                pass: WitnessPass::SliceForward,
+                detail: None,
+                site_id: seq as u32,
+                origin,
+            },
+            setup_ops,
+            cond,
+        )
+        .is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Materializes `dead_static_once` folded scalar read shadow checks verifying live static/cell reads
+/// still agree with their folded constants.
+pub fn materialize_static_fold_checks(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    sites: Vec<StaticFoldShadowSite>,
+) -> bool {
+    if sites.is_empty() {
+        return false;
+    }
+    let mut resolved: Vec<(RBlockId, usize, usize, StaticFoldShadowSite)> =
+        Vec::with_capacity(sites.len());
+    for (seq, site) in sites.into_iter().enumerate() {
+        let Some(pos) = func.blocks[site.block]
+            .plain_ops
+            .iter()
+            .position(|op| op.result == Some(site.anchor_val))
+        else {
+            continue;
+        };
+        resolved.push((site.block, pos + 1, seq, site));
+    }
+    resolved.sort_by(|a, b| {
+        b.0 .0
+            .cmp(&a.0 .0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    let mut changed = false;
+    for (block, split_idx, seq, site) in resolved {
+        if emit_scalar_eq_shadow_check(
+            func,
+            table,
+            interns,
+            ShadowCheckSite {
+                block,
+                split_idx,
+                pass: WitnessPass::StaticFold,
+                detail: None,
+                site_id: seq as u32,
+                origin: site.origin,
+            },
+            ActualSource::EmitRead(Box::new(EmitReadSpec {
+                helper: None,
+                read_kind: site.live_read_kind,
+            })),
+            site.expected,
+            site.ty,
+        )
+        .is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn int_range_fits(signed: bool, bytes: u8, min_val: i128, max_val: i128) -> bool {
+    let bits = u32::from(bytes) * 8;
+    if signed {
+        let lo = -(1i128 << (bits - 1));
+        let hi = (1i128 << (bits - 1)) - 1;
+        min_val >= lo && max_val <= hi
+    } else {
+        let hi = (1i128 << bits) - 1;
+        min_val >= 0 && max_val <= hi
+    }
+}
+
+fn mask_discr_bits(discr: i128, bytes: u8) -> u128 {
+    let shift = u32::from(bytes) * 8;
+    if shift >= 128 {
+        discr as u128
+    } else {
+        (discr as u128) & ((1u128 << shift) - 1)
+    }
+}
+
+fn find_discr_int_ty(table: &TypeTable, variants: &[VariantDescriptor]) -> Option<(TypeId, u8)> {
+    let mut min_d = i128::MAX;
+    let mut max_d = i128::MIN;
+    for v in variants {
+        min_d = min_d.min(v.logical_discr);
+        max_d = max_d.max(v.logical_discr);
+    }
+    if min_d > max_d {
+        return None;
+    }
+    let mut best: Option<(u8, bool, TypeId)> = None;
+    for d in table.iter() {
+        if d.js.transparent.is_some()
+            || d.js.peeled != d.id
+            || table.crosses_transparent_union(d.id)
+        {
+            continue;
+        }
+        let TypeKind::Integer { signed, width } = d.kind else {
+            continue;
+        };
+        let bytes = match width {
+            IntWidth::W32 => 4,
+            IntWidth::W16 => 2,
+            IntWidth::W8 => 1,
+            IntWidth::W64 | IntWidth::W128 => continue,
+        };
+        if !int_range_fits(signed, bytes, min_d, max_d) {
+            continue;
+        }
+        if best.is_none_or(|(b, _, _)| bytes > b) {
+            best = Some((bytes, signed, d.id));
+            if bytes == 4 {
+                break;
+            }
+        }
+    }
+    best.map(|(bytes, _, id)| (id, bytes))
+}
+
+fn specialized_enum_info(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<(SpecializedEnumRepr, &[VariantDescriptor])> {
+    if table.transparent_field(ty).is_some()
+        || table.peeled(ty) != ty
+        || table.crosses_transparent_union(ty)
+    {
+        return None;
+    }
+    let spec = table.specialized_enum_repr(ty)?;
+    if matches!(spec, SpecializedEnumRepr::SentinelNiche { .. }) && table.sentinel_none().is_none()
+    {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum {
+            variants,
+            tag_layout,
+            ..
+        },
+        ..
+    } = &table.get(ty)?.kind
+    else {
+        return None;
+    };
+    if matches!(tag_layout, EnumTagLayout::None) {
+        return None;
+    }
+    let inhabited_count = variants
+        .iter()
+        .filter(|v| {
+            !v.fields
+                .iter()
+                .any(|f| crate::lower::js::value::is_uninhabited(table, f.ty))
+        })
+        .count();
+    (inhabited_count >= 2).then_some((spec, variants.as_slice()))
+}
+
+enum EnumReprShadowSite {
+    MatchVariant {
+        block: RBlockId,
+        split_idx: usize,
+        enum_val: ValueId,
+        expected_discr: u128,
+        discr_ty: TypeId,
+        bytes: u8,
+        origin: OriginId,
+    },
+    ValidDiscrSet {
+        block: RBlockId,
+        split_idx: usize,
+        discr_val: ValueId,
+        discr_ty: TypeId,
+        bytes: u8,
+        valid_discrs: Vec<u128>,
+        origin: OriginId,
+    },
+    ValidDiscrRange {
+        block: RBlockId,
+        split_idx: usize,
+        discr_val: ValueId,
+        discr_ty: TypeId,
+        bytes: u8,
+        signed: bool,
+        count: u128,
+        origin: OriginId,
+    },
+}
+
+impl EnumReprShadowSite {
+    fn key(&self) -> (u32, usize) {
+        match *self {
+            Self::MatchVariant {
+                block, split_idx, ..
+            }
+            | Self::ValidDiscrSet {
+                block, split_idx, ..
+            }
+            | Self::ValidDiscrRange {
+                block, split_idx, ..
+            } => (block.0, split_idx),
+        }
+    }
+}
+
+/// Materializes `plan::enum_repr` runtime shadow witnesses for specialized `NullNiche`,
+/// `SentinelNiche`, and `IntTag` enums:
+/// - `NullNiche` / `SentinelNiche` payload construction: checks payload did not collide with the
+///   niche sentinel (`Discriminant(agg) == some_discr`).
+/// - Specialized enum downcast payload extraction (`Field { base, variant: Some(v) }`): checks
+///   `Discriminant(base) == v_discr` before extracting the payload.
+/// - `IntTag` discriminant reads (`Discriminant(base)`): checks the decoded integer tag belongs to
+///   the enum's valid variant discriminant set (catching mismatched string tags across boundaries).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass scan and reverse-order materialization for niche construction, downcast extraction, and IntTag membership checks"
+)]
+pub fn materialize_enum_repr_checks(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> bool {
+    let Some(bool_ty) = find_bool_ty(table) else {
+        return false;
+    };
+    let protected = collect_shadow_protected(func, interns);
+    let mut sites: Vec<EnumReprShadowSite> = Vec::new();
+
+    for (bb, block) in func.blocks.iter_enumerated() {
+        if protected.blocks.contains(&bb) || is_shadow_trap_block(func, bb, interns) {
+            continue;
+        }
+        let mut checked_downcasts: BTreeSet<(ValueId, u32)> = BTreeSet::new();
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if op.result.is_some_and(|r| protected.values.contains(&r)) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Aggregate { ty, variant, .. } => {
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    let res_def = func.values[res];
+                    if res_def.carrier != Carrier::Baseline || res_def.ty != *ty {
+                        continue;
+                    }
+                    let Some((spec, variants)) = specialized_enum_info(table, *ty) else {
+                        continue;
+                    };
+                    let is_niche_some = matches!(
+                        spec,
+                        SpecializedEnumRepr::NullNiche { some_variant, .. }
+                        | SpecializedEnumRepr::SentinelNiche { some_variant, .. }
+                            if *variant == some_variant
+                    );
+                    if !is_niche_some {
+                        continue;
+                    }
+                    let Some(vdesc) = variants.get(*variant as usize) else {
+                        continue;
+                    };
+                    let Some((discr_ty, bytes)) = find_discr_int_ty(table, variants) else {
+                        continue;
+                    };
+                    sites.push(EnumReprShadowSite::MatchVariant {
+                        block: bb,
+                        split_idx: oi + 1,
+                        enum_val: res,
+                        expected_discr: mask_discr_bits(vdesc.logical_discr, bytes),
+                        discr_ty,
+                        bytes,
+                        origin: op.origin,
+                    });
+                }
+                OpKind::Field {
+                    base,
+                    variant: Some(v),
+                    ..
+                } => {
+                    let base_def = func.values[*base];
+                    if base_def.carrier != Carrier::Baseline {
+                        continue;
+                    }
+                    let Some((_, variants)) = specialized_enum_info(table, base_def.ty) else {
+                        continue;
+                    };
+                    let Some(vdesc) = variants.get(*v as usize) else {
+                        continue;
+                    };
+                    if !checked_downcasts.insert((*base, *v)) {
+                        continue;
+                    }
+                    let Some((discr_ty, bytes)) = find_discr_int_ty(table, variants) else {
+                        continue;
+                    };
+                    sites.push(EnumReprShadowSite::MatchVariant {
+                        block: bb,
+                        split_idx: oi,
+                        enum_val: *base,
+                        expected_discr: mask_discr_bits(vdesc.logical_discr, bytes),
+                        discr_ty,
+                        bytes,
+                        origin: op.origin,
+                    });
+                }
+                OpKind::Discriminant(base) => {
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    let base_def = func.values[*base];
+                    let res_def = func.values[res];
+                    if base_def.carrier != Carrier::Baseline || res_def.carrier != Carrier::Baseline
+                    {
+                        continue;
+                    }
+                    let Some((SpecializedEnumRepr::IntTag { .. }, variants)) =
+                        specialized_enum_info(table, base_def.ty)
+                    else {
+                        continue;
+                    };
+                    let Some((signed, bits)) = table.int_info(res_def.ty) else {
+                        continue;
+                    };
+                    let bytes = match bits {
+                        32 => 4,
+                        16 => 2,
+                        8 => 1,
+                        _ => continue,
+                    };
+                    let mut min_d = i128::MAX;
+                    let mut max_d = i128::MIN;
+                    for v in variants {
+                        min_d = min_d.min(v.logical_discr);
+                        max_d = max_d.max(v.logical_discr);
+                    }
+                    if !int_range_fits(signed, bytes, min_d, max_d) {
+                        continue;
+                    }
+                    if variants.len() <= 8 {
+                        let valid_discrs = variants
+                            .iter()
+                            .map(|v| mask_discr_bits(v.logical_discr, bytes))
+                            .collect();
+                        sites.push(EnumReprShadowSite::ValidDiscrSet {
+                            block: bb,
+                            split_idx: oi + 1,
+                            discr_val: res,
+                            discr_ty: res_def.ty,
+                            bytes,
+                            valid_discrs,
+                            origin: op.origin,
+                        });
+                    } else if variants
+                        .iter()
+                        .enumerate()
+                        .all(|(i, v)| v.logical_discr == i as i128)
+                    {
+                        sites.push(EnumReprShadowSite::ValidDiscrRange {
+                            block: bb,
+                            split_idx: oi + 1,
+                            discr_val: res,
+                            discr_ty: res_def.ty,
+                            bytes,
+                            signed,
+                            count: variants.len() as u128,
+                            origin: op.origin,
+                        });
+                    }
+                }
+                OpKind::SetField { .. }
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::StoreThrough { .. }
+                | OpKind::CellStore { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. } => {
+                    checked_downcasts.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if sites.is_empty() {
+        return false;
+    }
+
+    let mut ordered: Vec<(usize, EnumReprShadowSite)> = sites.into_iter().enumerate().collect();
+    ordered.sort_by(|(sa, a), (sb, b)| b.key().cmp(&a.key()).then_with(|| sb.cmp(sa)));
+
+    let mut changed = false;
+    for (seq, site) in ordered {
+        let (block, split_idx, origin, setup_ops, cond) = match site {
+            EnumReprShadowSite::MatchVariant {
+                block,
+                split_idx,
+                enum_val,
+                expected_discr,
+                discr_ty,
+                bytes,
+                origin,
+            } => {
+                let mut setup_ops = Vec::with_capacity(3);
+                let live_discr = alloc_value(func, discr_ty, origin);
+                setup_ops.push(Op {
+                    result: Some(live_discr),
+                    kind: OpKind::Discriminant(enum_val),
+                    origin,
+                });
+                let expected = alloc_value(func, discr_ty, origin);
+                setup_ops.push(Op {
+                    result: Some(expected),
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: expected_discr,
+                        bytes,
+                    }),
+                    origin,
+                });
+                let ok = alloc_value(func, bool_ty, origin);
+                setup_ops.push(Op {
+                    result: Some(ok),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: live_discr,
+                        r: expected,
+                        ty: discr_ty,
+                    },
+                    origin,
+                });
+                (block, split_idx, origin, setup_ops, ok)
+            }
+            EnumReprShadowSite::ValidDiscrSet {
+                block,
+                split_idx,
+                discr_val,
+                discr_ty,
+                bytes,
+                valid_discrs,
+                origin,
+            } => {
+                let mut setup_ops = Vec::with_capacity(valid_discrs.len() * 3);
+                let mut acc: Option<ValueId> = None;
+                for bits in valid_discrs {
+                    let c = alloc_value(func, discr_ty, origin);
+                    setup_ops.push(Op {
+                        result: Some(c),
+                        kind: OpKind::Const(ConstTree::Scalar { bits, bytes }),
+                        origin,
+                    });
+                    let eq = alloc_value(func, bool_ty, origin);
+                    setup_ops.push(Op {
+                        result: Some(eq),
+                        kind: OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: discr_val,
+                            r: c,
+                            ty: discr_ty,
+                        },
+                        origin,
+                    });
+                    acc = Some(match acc {
+                        None => eq,
+                        Some(prev) => {
+                            let or_v = alloc_value(func, bool_ty, origin);
+                            setup_ops.push(Op {
+                                result: Some(or_v),
+                                kind: OpKind::Binary {
+                                    op: BinaryOp::BitOr,
+                                    l: prev,
+                                    r: eq,
+                                    ty: bool_ty,
+                                },
+                                origin,
+                            });
+                            or_v
+                        }
+                    });
+                }
+                let Some(ok) = acc else {
+                    continue;
+                };
+                (block, split_idx, origin, setup_ops, ok)
+            }
+            EnumReprShadowSite::ValidDiscrRange {
+                block,
+                split_idx,
+                discr_val,
+                discr_ty,
+                bytes,
+                signed,
+                count,
+                origin,
+            } => {
+                let mut setup_ops = Vec::with_capacity(5);
+                let lim = alloc_value(func, discr_ty, origin);
+                setup_ops.push(Op {
+                    result: Some(lim),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: count, bytes }),
+                    origin,
+                });
+                let lt = alloc_value(func, bool_ty, origin);
+                setup_ops.push(Op {
+                    result: Some(lt),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Lt,
+                        l: discr_val,
+                        r: lim,
+                        ty: discr_ty,
+                    },
+                    origin,
+                });
+                let ok = if signed {
+                    let zero = alloc_value(func, discr_ty, origin);
+                    setup_ops.push(Op {
+                        result: Some(zero),
+                        kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes }),
+                        origin,
+                    });
+                    let ge = alloc_value(func, bool_ty, origin);
+                    setup_ops.push(Op {
+                        result: Some(ge),
+                        kind: OpKind::Binary {
+                            op: BinaryOp::Ge,
+                            l: discr_val,
+                            r: zero,
+                            ty: discr_ty,
+                        },
+                        origin,
+                    });
+                    let both = alloc_value(func, bool_ty, origin);
+                    setup_ops.push(Op {
+                        result: Some(both),
+                        kind: OpKind::Binary {
+                            op: BinaryOp::BitAnd,
+                            l: ge,
+                            r: lt,
+                            ty: bool_ty,
+                        },
+                        origin,
+                    });
+                    both
+                } else {
+                    lt
+                };
+                (block, split_idx, origin, setup_ops, ok)
+            }
+        };
+
+        if emit_shadow_abort_check(
+            func,
+            table,
+            interns,
+            ShadowCheckSite {
+                block,
+                split_idx,
+                pass: WitnessPass::EnumRepr,
+                detail: None,
+                site_id: seq as u32,
+                origin,
+            },
+            setup_ops,
+            cond,
         )
         .is_some()
         {
@@ -780,7 +1660,8 @@ pub fn is_shadow_trap_block(func: &Func, block: RBlockId, interns: Option<&Inter
 }
 
 /// Collects all shadow-check `Switch` blocks and their private comparison/re-read SSA values so
-/// subsequent `opt::gvn` and `opt::range` passes never deduplicate or fold away shadow checks.
+/// subsequent `opt::gvn`, `opt::licm`, and `opt::range` passes never deduplicate, hoist, or fold
+/// away shadow checks.
 pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> ShadowProtected {
     let mut protected = ShadowProtected::default();
     let mut candidate_blocks: Vec<(RBlockId, ValueId)> = Vec::new();
@@ -794,15 +1675,13 @@ pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> Shado
         else {
             continue;
         };
-        if cases.len() == 1
-            && cases[0].value == 1
-            && cases[0].target.args.is_empty()
-            && default.args.is_empty()
-            && is_shadow_trap_block(func, default.block, interns)
-        {
+        if default.args.is_empty() && is_shadow_trap_block(func, default.block, interns) {
             protected.blocks.insert(bb);
-            protected.values.insert(*scrut);
-            candidate_blocks.push((bb, *scrut));
+            protected.blocks.insert(default.block);
+            if cases.len() == 1 && cases[0].value == 1 && cases[0].target.args.is_empty() {
+                protected.values.insert(*scrut);
+                candidate_blocks.push((bb, *scrut));
+            }
         }
     }
     if candidate_blocks.is_empty() {
@@ -823,7 +1702,7 @@ pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> Shado
         let mut shadow_use_counts: BTreeMap<ValueId, u32> = BTreeMap::new();
         *shadow_use_counts.entry(scrut).or_insert(0) += 1;
 
-        let mut leaf_lhs_candidates: Vec<ValueId> = Vec::new();
+        let mut leaf_candidates: Vec<ValueId> = Vec::new();
         for op in ops.iter().rev() {
             let Some(res) = op.result else {
                 continue;
@@ -847,23 +1726,30 @@ pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> Shado
                     }
                 }
                 OpKind::Binary {
-                    op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt,
+                    op:
+                        BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge,
                     l,
                     r,
                     ..
                 } => {
                     *shadow_use_counts.entry(*l).or_insert(0) += 1;
                     *shadow_use_counts.entry(*r).or_insert(0) += 1;
-                    leaf_lhs_candidates.push(*l);
+                    leaf_candidates.push(*l);
+                    leaf_candidates.push(*r);
                 }
                 _ => {}
             }
         }
 
-        // Protect the shadow re-read `actual` (and any single-use helper feeding it) when ALL uses
-        // in the entire function live inside this block's shadow check tree.
+        // Protect shadow re-reads and private helper ops feeding comparisons when ALL uses in the
+        // entire function live inside this block's shadow check tree.
         let mut private_reads: BTreeSet<ValueId> = BTreeSet::new();
-        for cand in leaf_lhs_candidates {
+        for cand in leaf_candidates {
             if let Some(&sc) = shadow_use_counts.get(&cand) {
                 if sc > 0 && sc == total_uses[cand] {
                     private_reads.insert(cand);
@@ -878,10 +1764,16 @@ pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> Shado
                 continue;
             }
             protected.values.insert(res);
-            if let OpKind::Deref(ptr) = op.kind {
-                if total_uses[ptr] == 1 {
-                    private_reads.insert(ptr);
+            match &op.kind {
+                OpKind::Deref(v)
+                | OpKind::Discriminant(v)
+                | OpKind::Field { base: v, .. }
+                | OpKind::Unary { v, .. }
+                    if total_uses[*v] == 1 =>
+                {
+                    private_reads.insert(*v);
                 }
+                _ => {}
             }
         }
     }
@@ -894,19 +1786,29 @@ mod tests {
     use crate::item::JsName;
     use crate::jir::repr::{FuncBuilder, PreAbi, Proj, RAssertMessage, Root, VerifiedFunc};
     use crate::jir::semantic::{
-        AbiSignature, Body, BodySemantic, DefinitionId, FnBody, InlineHint, ItemId, Signature,
-        UnaryOp,
+        AbiSignature, Body, BodySemantic, DefinitionId, FnBody, HostPayload, InlineHint, ItemId,
+        Signature, UnaryOp,
     };
     use crate::jir::summary::ItemSummary;
     use crate::jir::types::{
-        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth, IntFacts, JsFacts,
-        LayoutFacts, PointerForm, TypeDescriptor, VariantDescriptor, WireEnumRepr,
+        AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth,
+        IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, VariantDescriptor,
+        WireEnumRepr,
     };
     use crate::jsast;
     use crate::lower::js::verify_ast::{verify_decl, VerifyConfig};
-    use crate::lower::{lower_func, LowerInput, LoweringPhase, NestedClone, StrWireRepr};
+    use crate::lower::{
+        lower_func_with_pass_plans, ActiveAbi, LowerInput, LowerPassPlans, LoweringPhase,
+        NestedClone, StrWireRepr,
+    };
     use crate::opt::pipeline::{optimize_verified_with_facts_and_effects, OptStats};
     use crate::opts::{OptimizerConfig, Opts, Profile};
+    use crate::plan::abi_flat::{
+        rewrite_callee_with_dynamic_witness, rewrite_calls_with_dynamic_witness, AbiPlan,
+        FlatParam, FlatParamKind, FlatResult, FlatResultKind, FlatSig, ParamAccess,
+        ScalarRefAccess, SentinelResultShape,
+    };
+    use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
 
     const UNIT: TypeId = TypeId(1);
     const BOOL: TypeId = TypeId(2);
@@ -924,6 +1826,18 @@ mod tests {
     const SLICE_U32: TypeId = TypeId(13);
     const REF_SLICE_U32: TypeId = TypeId(14);
     const SIGN: TypeId = TypeId(15);
+    const U8: TypeId = TypeId(17);
+    const RAW_U32: TypeId = TypeId(18);
+    const RAW_I32: TypeId = TypeId(19);
+    const ARR_U8_4: TypeId = TypeId(20);
+    const POD_PAIR: TypeId = TypeId(21);
+    const OPT_U32: TypeId = TypeId(22);
+    const OPT_OPT_U32: TypeId = TypeId(23);
+    const TAG_ENUM: TypeId = TypeId(24);
+    const MUT_REF_TAG_ENUM: TypeId = TypeId(25);
+    const INT_SIGN: TypeId = TypeId(26);
+    const RES_U32_U32: TypeId = TypeId(27);
+    const JS_STRING: TypeId = TypeId(28);
     const O: OriginId = OriginId(0);
 
     fn def(n: u64) -> DefinitionId {
@@ -985,6 +1899,14 @@ mod tests {
             interns.intern_str(WitnessPass::Bce.default_message());
             interns.intern_str(WitnessPass::Gvn.default_message());
             interns.intern_str(WitnessPass::Licm.default_message());
+            interns.intern_str(WitnessPass::SliceForward.default_message());
+            interns.intern_str(WitnessPass::AbiFlat.default_message());
+            interns.intern_str(WitnessPass::EnumRepr.default_message());
+            interns.intern_str(WitnessPass::PodFlat.default_message());
+            interns.intern_str(WitnessPass::StaticFold.default_message());
+            interns.intern_str(WitnessPass::JsString.default_message());
+            interns.intern_str(WitnessPass::SliceSort.default_message());
+            interns.intern_str(WitnessPass::ScalarCmp.default_message());
         }
         let point_name = interns.intern_str("Point");
         let fx = interns.intern_str("x");
@@ -1088,7 +2010,313 @@ mod tests {
         );
         sign.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
         interns.intern_type(sign);
+
+        let mut u8_d = int_desc(U8, false, IntWidth::W8);
+        u8_d.js.byte_element = true;
+        interns.intern_type(u8_d);
+
+        let mut raw_u32 = desc(
+            RAW_U32,
+            TypeKind::RawPointer {
+                pointee: U32,
+                mutable: false,
+            },
+            4,
+        );
+        raw_u32.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(raw_u32);
+
+        let mut raw_i32 = desc(
+            RAW_I32,
+            TypeKind::RawPointer {
+                pointee: I32,
+                mutable: false,
+            },
+            4,
+        );
+        raw_i32.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(raw_i32);
+
+        let mut arr_u8_4 = desc(
+            ARR_U8_4,
+            TypeKind::Array {
+                element: U8,
+                length: 4,
+            },
+            4,
+        );
+        arr_u8_4.js.is_indirect = true;
+        arr_u8_4.js.needs_clone = true;
+        interns.intern_type(arr_u8_4);
+
+        let pod_name = interns.intern_str("PodPair");
+        let fa = interns.intern_str("a");
+        let fb = interns.intern_str("b");
+        let mut pod_pair = desc(
+            POD_PAIR,
+            TypeKind::Adt {
+                def: def(102),
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: pod_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            ty: U8,
+                            offset: 0,
+                            key: FieldKey::Name(fa),
+                        },
+                        FieldDescriptor {
+                            ty: ARR_U8_4,
+                            offset: 1,
+                            key: FieldKey::Name(fb),
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            5,
+        );
+        pod_pair.js.is_indirect = true;
+        pod_pair.js.needs_clone = true;
+        pod_pair.js.fields = vec![
+            FieldDescriptor {
+                ty: U8,
+                offset: 0,
+                key: FieldKey::Name(fa),
+            },
+            FieldDescriptor {
+                ty: ARR_U8_4,
+                offset: 1,
+                key: FieldKey::Name(fb),
+            },
+        ];
+        interns.intern_type(pod_pair);
+
+        register_test_enum_and_js_string_types(&mut interns, v_neg, v_pos);
         interns
+    }
+
+    fn register_test_enum_and_js_string_types(interns: &mut Interns, v_neg: StrId, v_pos: StrId) {
+        let v_none = interns.intern_str("None");
+        let v_some = interns.intern_str("Some");
+        let v_ok = interns.intern_str("Ok");
+        let v_err = interns.intern_str("Err");
+
+        let mut opt_u32 = desc(
+            OPT_U32,
+            TypeKind::Adt {
+                def: def(103),
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_some,
+                            fields: vec![FieldDescriptor {
+                                ty: U32,
+                                offset: 0,
+                                key: FieldKey::Index(0),
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        );
+        opt_u32.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(opt_u32);
+        interns.types.set_specialized_enum_repr(
+            OPT_U32,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+        );
+
+        let mut opt_opt_u32 = desc(
+            OPT_OPT_U32,
+            TypeKind::Adt {
+                def: def(104),
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_some,
+                            fields: vec![FieldDescriptor {
+                                ty: OPT_U32,
+                                offset: 0,
+                                key: FieldKey::Index(0),
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        );
+        opt_opt_u32.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(opt_opt_u32);
+        interns.types.set_specialized_enum_repr(
+            OPT_OPT_U32,
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant: 0,
+                some_variant: 1,
+                some_field: 0,
+            },
+        );
+        interns.types.set_sentinel_none(Some("$sn".to_owned()));
+
+        let mut tag_enum = desc(
+            TAG_ENUM,
+            TypeKind::Adt {
+                def: def(105),
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_some,
+                            fields: vec![FieldDescriptor {
+                                ty: U32,
+                                offset: 0,
+                                key: FieldKey::Index(0),
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        );
+        tag_enum.js.is_indirect = true;
+        tag_enum.js.needs_clone = true;
+        tag_enum.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(tag_enum);
+        interns
+            .types
+            .set_specialized_enum_repr(TAG_ENUM, SpecializedEnumRepr::IntTag { fieldless: false });
+        interns.intern_type(ref_desc(
+            MUT_REF_TAG_ENUM,
+            TAG_ENUM,
+            true,
+            PointerForm::Thin,
+        ));
+
+        let mut int_sign = desc(
+            INT_SIGN,
+            TypeKind::Adt {
+                def: def(106),
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_neg,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_pos,
+                            fields: Vec::new(),
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+        );
+        int_sign.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
+        interns.intern_type(int_sign);
+        interns
+            .types
+            .set_specialized_enum_repr(INT_SIGN, SpecializedEnumRepr::IntTag { fieldless: true });
+
+        let mut res_u32 = desc(
+            RES_U32_U32,
+            TypeKind::Adt {
+                def: def(107),
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_ok,
+                            fields: vec![FieldDescriptor {
+                                ty: U32,
+                                offset: 0,
+                                key: FieldKey::Index(0),
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_err,
+                            fields: vec![FieldDescriptor {
+                                ty: U32,
+                                offset: 0,
+                                key: FieldKey::Index(0),
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        );
+        res_u32.js.is_indirect = true;
+        res_u32.js.needs_clone = true;
+        res_u32.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(res_u32);
+
+        let js_str_name = interns.intern_str("JsString");
+        let js_str_meta = AdtMeta {
+            boundary_kind: BoundaryKind::JsString,
+            ..AdtMeta::default()
+        };
+        interns.intern_type(desc(
+            JS_STRING,
+            TypeKind::Adt {
+                def: def(108),
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: js_str_name,
+                    fields: Vec::new(),
+                },
+                meta: js_str_meta,
+            },
+            4,
+        ));
     }
 
     fn sig(arguments: Vec<TypeId>, result: TypeId) -> Signature {
@@ -1104,11 +2332,55 @@ mod tests {
         }
     }
 
-    fn lower_and_verify_js(
+    fn lower_and_verify_js<S>(
         name: &str,
-        func: &VerifiedFunc<PreAbi>,
+        func: &VerifiedFunc<S>,
         interns: &Interns,
         profile: Profile,
+    ) -> String {
+        lower_and_verify_js_with_plans(
+            name,
+            func,
+            interns,
+            profile,
+            LoweringPhase::BuildOnly,
+            LowerPassPlans::default(),
+        )
+    }
+
+    #[derive(Default)]
+    struct ExtraLowerPlans<'a> {
+        byte_views: crate::analysis::byte_views::ByteViewPlan,
+        heap: Option<&'a crate::analysis::heap::HeapPlan>,
+    }
+
+    fn lower_and_verify_js_with_plans<S>(
+        name: &str,
+        func: &VerifiedFunc<S>,
+        interns: &Interns,
+        profile: Profile,
+        phase: LoweringPhase<'_>,
+        pass_plans: LowerPassPlans<'_>,
+    ) -> String {
+        lower_and_verify_js_full(
+            name,
+            func,
+            interns,
+            profile,
+            phase,
+            pass_plans,
+            ExtraLowerPlans::default(),
+        )
+    }
+
+    fn lower_and_verify_js_full<S>(
+        name: &str,
+        func: &VerifiedFunc<S>,
+        interns: &Interns,
+        profile: Profile,
+        phase: LoweringPhase<'_>,
+        pass_plans: LowerPassPlans<'_>,
+        extra: ExtraLowerPlans<'_>,
     ) -> String {
         let js_name = JsName::new(name.to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), None);
@@ -1137,15 +2409,16 @@ mod tests {
             items: &items,
             drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: LoweringPhase::BuildOnly,
+            phase,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
+            byte_views: extra.byte_views,
+            heap: extra.heap,
             nested_clone: NestedClone::default(),
             str_repr: StrWireRepr::default(),
             track_panic_unwind: false,
         };
-        let lowered = lower_func(&input, func).expect("lower_func must succeed");
+        let lowered =
+            lower_func_with_pass_plans(&input, func, pass_plans).expect("lower_func must succeed");
         let cfg = VerifyConfig::default();
         if let Err(errs) = verify_decl(&lowered.decl, &cfg) {
             panic!(
@@ -1861,6 +3134,7 @@ mod tests {
             &interns.types,
             Some(&interns),
             vec![GvnShadowSite {
+                pass: WitnessPass::Gvn,
                 block: e,
                 anchor_val: actual,
                 actual: ActualSource::Existing(actual),
@@ -1994,6 +3268,7 @@ mod tests {
             &interns.types,
             Some(&interns),
             vec![LicmShadowSite {
+                pass: WitnessPass::Licm,
                 block: body,
                 insert_at: 1,
                 seq: 0,
@@ -2082,5 +3357,1527 @@ mod tests {
             if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
             "#,
         );
+    }
+
+    #[test]
+    fn slice_forward_shadow_witness_survives_full_pipeline_and_verifies_in_node() {
+        let interns = test_interns(true);
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let build_fn = || {
+            let mut b = FuncBuilder::new(item(20), sig(vec![RAW_U32, U32, U32], U32));
+            let e = FuncBuilder::ENTRY;
+            let ptr = b.param(RAW_U32, O);
+            let len = b.param(U32, O);
+            let idx = b.param(U32, O);
+            let view = b.op(e, OpKind::SliceView { ptr, len }, REF_SLICE_U32, O);
+            let elem_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(view),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let val = b.op(e, OpKind::Deref(elem_ref), U32, O);
+            b.terminate(e, RTerm::Return(Some(val)));
+            b.finish()
+        };
+
+        // Disabled mode must emit zero shadow trap blocks.
+        {
+            let _off = ScopedDynamicWitness::disable();
+            let verified = build_fn()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            assert_eq!(count_shadow_trap_blocks(&out, Some(&interns)), 0);
+        }
+
+        // Enabled mode emits a live `[slice_forward]` shadow check surviving full Phase C.
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let verified = build_fn()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            assert_eq!(stats.witnesses_failed, 0);
+            assert!(
+                count_shadow_trap_blocks(&out, Some(&interns)) >= 1,
+                "slice_forward shadow trap must survive DCE, LICM, GVN, Range, and sink_pure"
+            );
+            let js = lower_and_verify_js("sf_ok", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [slice_forward]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                __rt.slice_from_parts = (p, l) => ({ $b: p.$b, $o: p.$o, $l: l });
+                const buf = [10, 20, 30, 40];
+                if (sf_ok({ $b: buf, $o: 0 }, 4, 2) !== 30) throw new Error("expected 30");
+                if (sf_ok({ $b: buf, $o: 1 }, 3, 2) !== 40) throw new Error("expected 40");
+                "#,
+            );
+        }
+    }
+
+    #[test]
+    fn negative_forged_slice_forward_violation_aborts_uncatchably_in_node() {
+        let interns = test_interns(true);
+        // Simulate a forged slice_forward pass that forwarded `BorrowView(view, [Deref, Index(idx)])`
+        // to `Offset(wrong_ptr, idx)` instead of `view`'s own pointer, OR allowed OOB/len mismatch!
+        let mut b = FuncBuilder::new(item(21), sig(vec![REF_SLICE_U32, RAW_U32, U32, U32], U32));
+        let e = FuncBuilder::ENTRY;
+        let view = b.param(REF_SLICE_U32, O);
+        let wrong_ptr = b.param(RAW_U32, O);
+        let claimed_len = b.param(U32, O);
+        let idx = b.param(U32, O);
+        let off = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: wrong_ptr,
+                r: idx,
+                ty: RAW_U32,
+            },
+            RAW_U32,
+            O,
+        );
+        let fwd_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(off),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_U32,
+            O,
+        );
+        let read = b.op(e, OpKind::Deref(fwd_ref), U32, O);
+        b.terminate(e, RTerm::Return(Some(read)));
+        let mut func = b.finish();
+        assert!(materialize_slice_forward_checks(
+            &mut func,
+            &interns.types,
+            Some(&interns),
+            &[SliceForwardShadowSite {
+                block: e,
+                split_idx: 2,
+                orig_view: view,
+                expected_len: claimed_len,
+                index: idx,
+                forwarded_ref: Some(fwd_ref),
+                origin: O,
+            }],
+        ));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("verifies");
+        let js = lower_and_verify_js("forged_sf", &verified, &interns, Profile::ReleaseSpeed);
+        run_in_node(
+            &js,
+            r#"
+            const a = [10, 20, 30];
+            const b = [10, 99, 30];
+            // Matching slice, ptr, len, in-bounds index -> passes.
+            if (forged_sf({ $b: a, $o: 0, $l: 3 }, { $b: a, $o: 0 }, 3, 1) !== 20) {
+                throw new Error("valid case must pass");
+            }
+            const badCases = [
+                // 1. Forwarded pointer points to different value (99 vs 20)
+                [{ $b: a, $o: 0, $l: 3 }, { $b: b, $o: 0 }, 3, 1],
+                // 2. Claimed length mismatch (3 vs 2)
+                [{ $b: a, $o: 0, $l: 3 }, { $b: a, $o: 0 }, 2, 1],
+                // 3. Out-of-bounds index (3 >= 3)
+                [{ $b: a, $o: 0, $l: 3 }, { $b: a, $o: 0 }, 3, 3],
+            ];
+            for (const args of badCases) {
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind((x) => forged_sf(x[0], x[1], x[2], x[3]), args);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("forged slice_forward violation did not throw!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [slice_forward]")) {
+                    throw new Error("missing [slice_forward] diagnostic: " + caught.message);
+                }
+            }
+            "#,
+        );
+    }
+
+    #[test]
+    fn abi_flat_shadow_witness_positive_and_negative_in_node() {
+        let interns = test_interns(true);
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        // 1. `&mut Point` with `written_mask = 0b01` (only `x` written, `y` claimed unwritten)
+        //    + `&mut u32` (`ScalarRefAccess::MutReadOnly`).
+        let flat_sig = FlatSig {
+            params: vec![
+                Some(FlatParam {
+                    ty: POINT,
+                    kind: FlatParamKind::Aggregate {
+                        field_tys: vec![U32, U32],
+                        passed: vec![0, 1],
+                        access: ParamAccess::MutRef { written_mask: 0b01 },
+                    },
+                }),
+                Some(FlatParam {
+                    ty: U32,
+                    kind: FlatParamKind::ScalarRef {
+                        access: ScalarRefAccess::MutReadOnly,
+                    },
+                }),
+            ],
+            result: None,
+            spill: 0,
+            returns_out_field: true,
+        };
+
+        // 1a. Positive callee: writes ONLY `pt.x = *r`, leaves `pt.y` and `*r` unmodified.
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(22), sig(vec![MUT_REF_POINT, MUT_REF_U32], UNIT));
+            let e = FuncBuilder::ENTRY;
+            let pt_mut = b.param(MUT_REF_POINT, O);
+            let r_mut = b.param(MUT_REF_U32, O);
+            let r_val = b.op(e, OpKind::Deref(r_mut), U32, O);
+            let pt_x = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(pt_mut),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: pt_x,
+                    v: r_val,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            let mut func = b.finish();
+            rewrite_callee_with_dynamic_witness(
+                &mut func,
+                &flat_sig,
+                Some(&interns.types),
+                Some(&interns),
+                true,
+            );
+            let verified = func
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("abi_flat rewritten callee verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            assert_eq!(stats.witnesses_failed, 0);
+            assert!(
+                count_shadow_trap_blocks(&out, Some(&interns)) >= 2,
+                "both unwritten Point.y and MutReadOnly ScalarRef shadow checks must survive"
+            );
+            let js = lower_and_verify_js("abi_flat_ok", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [abi_flat]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (abi_flat_ok(1, 2, 77) !== 77) throw new Error("expected out x=77");
+                "#,
+            );
+        }
+
+        // 1b. Negative fault injection: buggy callee mutates `pt.y` even though `written_mask = 0b01`!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(23), sig(vec![MUT_REF_POINT, MUT_REF_U32], UNIT));
+            let e = FuncBuilder::ENTRY;
+            let pt_mut = b.param(MUT_REF_POINT, O);
+            let _r_mut = b.param(MUT_REF_U32, O);
+            let c999 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 999,
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+            let pt_y = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(pt_mut),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: pt_y, v: c999 }, O);
+            b.terminate(e, RTerm::Return(None));
+            let mut func = b.finish();
+            rewrite_callee_with_dynamic_witness(
+                &mut func,
+                &flat_sig,
+                Some(&interns.types),
+                Some(&interns),
+                true,
+            );
+            let verified = func
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let js = lower_and_verify_js(
+                "abi_flat_bad_mask",
+                &verified,
+                &interns,
+                Profile::ReleaseSpeed,
+            );
+            run_in_node(
+                &js,
+                r#"
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => abi_flat_bad_mask(1, 2, 7), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("unwritten-field mutation was not caught!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [abi_flat]")) {
+                    throw new Error("missing [abi_flat] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+
+        // 1c. Negative fault injection: buggy callee mutates `ScalarRefAccess::MutReadOnly`!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(24), sig(vec![MUT_REF_POINT, MUT_REF_U32], UNIT));
+            let e = FuncBuilder::ENTRY;
+            let _pt_mut = b.param(MUT_REF_POINT, O);
+            let r_mut = b.param(MUT_REF_U32, O);
+            let c888 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 888,
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: r_mut,
+                    v: c888,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            let mut func = b.finish();
+            rewrite_callee_with_dynamic_witness(
+                &mut func,
+                &flat_sig,
+                Some(&interns.types),
+                Some(&interns),
+                true,
+            );
+            let verified = func
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let js = lower_and_verify_js(
+                "abi_flat_bad_scalar",
+                &verified,
+                &interns,
+                Profile::ReleaseSpeed,
+            );
+            run_in_node(
+                &js,
+                r#"
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => abi_flat_bad_scalar(1, 2, 7), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("MutReadOnly scalar mutation was not caught!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [abi_flat]")) {
+                    throw new Error("missing [abi_flat] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+    }
+
+    #[test]
+    fn abi_flat_mut_enum_and_sentinel_shadow_witness_in_node() {
+        let interns = test_interns(true);
+        // 2. MutEnum flat-ABI switch default trap (corrupted tag 99 aborts uncatchably!).
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut_enum_sig = FlatSig {
+                params: vec![Some(FlatParam {
+                    ty: TAG_ENUM,
+                    kind: FlatParamKind::MutEnum {
+                        field_tys: vec![U32, U32],
+                        passed: vec![0, 1],
+                        written: false,
+                    },
+                })],
+                result: None,
+                spill: 0,
+                returns_out_field: false,
+            };
+            let mut b = FuncBuilder::new(item(25), sig(vec![MUT_REF_TAG_ENUM], U32));
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(MUT_REF_TAG_ENUM, O);
+            let cur = b.op(e, OpKind::Deref(p), TAG_ENUM, O);
+            let d = b.op(e, OpKind::Discriminant(cur), U32, O);
+            b.terminate(e, RTerm::Return(Some(d)));
+            let mut func = b.finish();
+            rewrite_callee_with_dynamic_witness(
+                &mut func,
+                &mut_enum_sig,
+                Some(&interns.types),
+                Some(&interns),
+                true,
+            );
+            let verified = func
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let js =
+                lower_and_verify_js("abi_mut_enum", &verified, &interns, Profile::ReleaseSpeed);
+            run_in_node(
+                &js,
+                r#"
+                if (abi_mut_enum(0, 0) !== 0) throw new Error("variant 0 must pass");
+                if (abi_mut_enum(1, 42) !== 1) throw new Error("variant 1 must pass");
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => abi_mut_enum(99, 0), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("corrupted MutEnum tag 99 did not trap!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [abi_flat]")) {
+                    throw new Error("missing [abi_flat] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+
+        // 3. SentinelResult Ok-payload collision check in lower/js/emit/sentinel.rs!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let sentinel_shape = SentinelResultShape {
+                ty: RES_U32_U32,
+                ok_variant: 0,
+                err_variant: 1,
+                ok_field: Some((0, U32)),
+                err_field: Some((0, U32)),
+            };
+            let target_sig = FlatSig {
+                params: vec![None],
+                result: Some(FlatResult {
+                    ty: RES_U32_U32,
+                    kind: FlatResultKind::Sentinel(sentinel_shape),
+                }),
+                spill: 1,
+                returns_out_field: false,
+            };
+            let abi_plan = AbiPlan::for_target_test(
+                item(26),
+                JsName::new("abi_sentinel_ok".to_owned()),
+                target_sig.clone(),
+            )
+            .with_sentinel_err_test(JsName::new("$se".to_owned()));
+            let mut b = FuncBuilder::new(item(26), sig(vec![U32], RES_U32_U32));
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(U32, O);
+            let ok_agg = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: RES_U32_U32,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                RES_U32_U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(ok_agg)));
+            let mut func = b.finish();
+            rewrite_calls_with_dynamic_witness(
+                &mut func,
+                &abi_plan,
+                Some(&interns.types),
+                Some(&interns),
+                true,
+            );
+            let verified = func
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let js = lower_and_verify_js_with_plans(
+                "abi_sentinel_ok",
+                &verified,
+                &interns,
+                Profile::ReleaseSpeed,
+                LoweringPhase::Final {
+                    abi: Some(ActiveAbi::new(&abi_plan).with_target(Some(&target_sig))),
+                    bigints: None,
+                },
+                LowerPassPlans::default(),
+            );
+            assert!(js.contains("dynamic witness [abi_flat]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                const $se = {};
+                if (abi_sentinel_ok(42) !== 42) throw new Error("normal Ok(42) must pass");
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => abi_sentinel_ok($se), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("Sentinel Ok === $se collision did not trap!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [abi_flat]")) {
+                    throw new Error("missing [abi_flat] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+    }
+
+    #[test]
+    fn enum_repr_shadow_witness_covers_null_niche_sentinel_niche_and_int_tag_in_node() {
+        let interns = test_interns(true);
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        // 1. NullNiche Option<u32>: construction Some(x) + downcast extraction.
+        let build_null_niche = || {
+            let mut b = FuncBuilder::new(item(30), sig(vec![U32, OPT_U32], U32));
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(U32, O);
+            let opt_in = b.param(OPT_U32, O);
+            let made = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: OPT_U32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                OPT_U32,
+                O,
+            );
+            let a = b.op(
+                e,
+                OpKind::Field {
+                    base: made,
+                    variant: Some(1),
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let b_val = b.op(
+                e,
+                OpKind::Field {
+                    base: opt_in,
+                    variant: Some(1),
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: b_val,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let verified = build_null_niche()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            assert_eq!(stats.witnesses_failed, 0);
+            assert!(count_shadow_trap_blocks(&out, Some(&interns)) >= 1);
+            let js = lower_and_verify_js("enum_null_niche", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [enum_repr]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (enum_null_niche(3, 4) !== 7) throw new Error("expected 7");
+                // Fault injection: passing null for NullNiche Option::Some downcast MUST abort!
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => enum_null_niche(3, null), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("NullNiche downcast on null did not abort!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [enum_repr]")) {
+                    throw new Error("missing [enum_repr] diagnostic: " + caught.message);
+                }
+                // Also test NullNiche construction directly when `made` is not scalarized by PEA:
+                "#,
+            );
+        }
+
+        // 1b. Direct NullNiche Some(x) construction returning OPT_U32: payload === null MUST abort!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(31), sig(vec![U32], OPT_U32));
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(U32, O);
+            let made = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: OPT_U32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                OPT_U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(made)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            let js = lower_and_verify_js("make_null_niche", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [enum_repr]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (make_null_niche(0) !== 0) throw new Error("Some(0) must pass");
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => make_null_niche(null), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("NullNiche Some(null) collision did not abort!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [enum_repr]")) {
+                    throw new Error("missing [enum_repr] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+
+        // 2. SentinelNiche Option<Option<u32>>: Some(None) (null) & Some(Some(7)) pass, Some($sn) aborts!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(32), sig(vec![OPT_U32], OPT_OPT_U32));
+            let e = FuncBuilder::ENTRY;
+            let inner = b.param(OPT_U32, O);
+            let outer = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: OPT_OPT_U32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![inner],
+                },
+                OPT_OPT_U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(outer)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            let js =
+                lower_and_verify_js("make_sentinel_niche", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [enum_repr]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                const $sn = {};
+                if (make_sentinel_niche(null) !== null) throw new Error("Some(None) must pass");
+                if (make_sentinel_niche(7) !== 7) throw new Error("Some(Some(7)) must pass");
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => make_sentinel_niche($sn), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("SentinelNiche Some($sn) collision did not abort!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [enum_repr]")) {
+                    throw new Error("missing [enum_repr] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+    }
+
+    #[test]
+    fn enum_repr_int_tag_shadow_witness_in_node() {
+        let interns = test_interns(true);
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        // 3. IntTag (fieldless + payload): valid 0/1 tags pass, baseline string tag "Pos" / out-of-range 99 abort!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(33), sig(vec![INT_SIGN, TAG_ENUM], U32));
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(INT_SIGN, O);
+            let te = b.param(TAG_ENUM, O);
+            let d = b.op(e, OpKind::Discriminant(s), U32, O);
+            let f = b.op(
+                e,
+                OpKind::Field {
+                    base: te,
+                    variant: Some(1),
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: d,
+                    r: f,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            let js = lower_and_verify_js("enum_int_tag", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [enum_repr]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (enum_int_tag(1, { TAG: 1, 0: 10 }) !== 11) throw new Error("expected 11");
+                if (enum_int_tag(0, { TAG: 1, 0: 10 }) !== 10) throw new Error("expected 10");
+                const badCases = [
+                    ["Pos", { TAG: 1, 0: 10 }],
+                    [99, { TAG: 1, 0: 10 }],
+                    [0, { TAG: 0 }],
+                    [0, { TAG: "Some", 0: 10 }],
+                ];
+                for (const args of badCases) {
+                    let caught = null;
+                    try {
+                        __rt.js_catch_unwind((x) => enum_int_tag(x[0], x[1]), args);
+                    } catch (e) {
+                        caught = e;
+                    }
+                    if (!caught) throw new Error("IntTag violation did not abort for " + JSON.stringify(args));
+                    if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                    if (!String(caught.message).includes("dynamic witness [enum_repr]")) {
+                        throw new Error("missing [enum_repr] diagnostic: " + caught.message);
+                    }
+                }
+                "#,
+            );
+        }
+    }
+
+    #[test]
+    fn pod_flat_shadow_witness_positive_and_negative_in_node() {
+        let interns = test_interns(true);
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            POD_PAIR,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 5,
+                depth: 2,
+                fields: vec![
+                    PodFlatFieldKind::ByteLeaf { offset: 0 },
+                    PodFlatFieldKind::SubBytes {
+                        offset: 1,
+                        len: 4,
+                        ty: ARR_U8_4,
+                    },
+                ],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        let pod_plan = PodFlatPlan::from_layouts(layouts);
+
+        // Function 1: reads `p.a` (ByteLeaf) and `p.b[idx]` (FlatSub dynamic index) from `PodPair`.
+        let mut b = FuncBuilder::new(item(40), sig(vec![POD_PAIR, U32], U8));
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(POD_PAIR, O);
+        let idx = b.param(U32, O);
+        let a = b.op(
+            e,
+            OpKind::Field {
+                base: p,
+                variant: None,
+                field: 0,
+            },
+            U8,
+            O,
+        );
+        let elem_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p),
+                path: vec![
+                    Proj::Field {
+                        field: 1,
+                        ty: ARR_U8_4,
+                    },
+                    Proj::Index(idx),
+                ],
+                mutable: false,
+            },
+            REF_U32,
+            O,
+        );
+        let b_elem = b.op(e, OpKind::Deref(elem_ref), U8, O);
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: a,
+                r: b_elem,
+                ty: U8,
+            },
+            U8,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        // Fix `elem_ref` type to a reference to U8 for strict SSA verification.
+        let mut func = b.finish();
+        let mut interns_u8 = interns;
+        const REF_U8: TypeId = TypeId(40);
+        interns_u8.intern_type(ref_desc(REF_U8, U8, false, PointerForm::Slot));
+        func.values[elem_ref].ty = REF_U8;
+        let verified = func
+            .into_verified::<PreAbi>(&interns_u8.types)
+            .expect("verifies");
+
+        // Function 2: constructs `PodPair { a, b }` via Aggregate SubBytes.
+        let mut b2 = FuncBuilder::new(item(41), sig(vec![U8, ARR_U8_4], POD_PAIR));
+        let e2 = FuncBuilder::ENTRY;
+        let a2 = b2.param(U8, O);
+        let arr2 = b2.param(ARR_U8_4, O);
+        let built = b2.op(
+            e2,
+            OpKind::Aggregate {
+                ty: POD_PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![a2, arr2],
+            },
+            POD_PAIR,
+            O,
+        );
+        b2.terminate(e2, RTerm::Return(Some(built)));
+        let verified2 = b2
+            .finish()
+            .into_verified::<PreAbi>(&interns_u8.types)
+            .expect("verifies");
+
+        // Disabled mode emits zero pod_flat witness checks.
+        {
+            let _off = ScopedDynamicWitness::disable();
+            let js_off = lower_and_verify_js_with_plans(
+                "pod_read_off",
+                &verified,
+                &interns_u8,
+                Profile::ReleaseSpeed,
+                LoweringPhase::BuildOnly,
+                LowerPassPlans {
+                    pod_flat: Some(&pod_plan),
+                    ..LowerPassPlans::default()
+                },
+            );
+            assert!(
+                !js_off.contains("dynamic witness [pod_flat]"),
+                "JS:\n{js_off}"
+            );
+        }
+
+        // Enabled mode passes on valid Uint8Array(5) + valid index, and traps on bad length/object/index!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let js1 = lower_and_verify_js_with_plans(
+                "pod_read",
+                &verified,
+                &interns_u8,
+                Profile::ReleaseSpeed,
+                LoweringPhase::BuildOnly,
+                LowerPassPlans {
+                    pod_flat: Some(&pod_plan),
+                    ..LowerPassPlans::default()
+                },
+            );
+            let js2 = lower_and_verify_js_with_plans(
+                "pod_make",
+                &verified2,
+                &interns_u8,
+                Profile::ReleaseSpeed,
+                LoweringPhase::BuildOnly,
+                LowerPassPlans {
+                    pod_flat: Some(&pod_plan),
+                    ..LowerPassPlans::default()
+                },
+            );
+            assert!(js1.contains("dynamic witness [pod_flat]"), "JS1:\n{js1}");
+            assert!(js2.contains("dynamic witness [pod_flat]"), "JS2:\n{js2}");
+            run_in_node(
+                &format!("{js1}\n{js2}"),
+                r#"
+                const ok = pod_make(5, new Uint8Array([10, 20, 30, 40]));
+                if (!(ok instanceof Uint8Array) || ok.length !== 5) throw new Error("expected Uint8Array(5)");
+                if (pod_read(ok, 2) !== 35) throw new Error("expected 5 + 30 = 35");
+                const badReads = [
+                    // 1. Unflattened plain object (missing .length === 5)
+                    [{ a: 5, b: [10, 20, 30, 40] }, 0],
+                    // 2. Truncated TypedArray (length 3 !== 5)
+                    [new Uint8Array([5, 10, 20]), 0],
+                    // 3. Out-of-bounds dynamic index into SubBytes (4 >= 4)
+                    [ok, 4],
+                    // 4. Negative index (-1 < 0)
+                    [ok, -1],
+                ];
+                for (const args of badReads) {
+                    let caught = null;
+                    try {
+                        __rt.js_catch_unwind((x) => pod_read(x[0], x[1]), args);
+                    } catch (e) {
+                        caught = e;
+                    }
+                    if (!caught) throw new Error("PodFlat read violation did not abort!");
+                    if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                    if (!String(caught.message).includes("dynamic witness [pod_flat]")) {
+                        throw new Error("missing [pod_flat] diagnostic: " + caught.message);
+                    }
+                }
+                // Bad SubBytes length passed to pod_make
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => pod_make(1, new Uint8Array([1, 2])), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught || !__rt.is_abort(caught) || !String(caught.message).includes("dynamic witness [pod_flat]")) {
+                    throw new Error("PodFlat aggregate bad SubBytes length did not abort: " + caught);
+                }
+                "#,
+            );
+        }
+    }
+
+    #[test]
+    fn static_fold_shadow_witness_positive_and_negative_in_node() {
+        let interns = test_interns(true);
+        // Simulate Milestone B `dead_static_once` folding `*static_ptr` to `Const(42)`!
+        let mut b = FuncBuilder::new(item(50), sig(vec![MUT_REF_U32], U32));
+        let e = FuncBuilder::ENTRY;
+        let static_ptr = b.param(MUT_REF_U32, O);
+        let folded = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(folded)));
+        let mut func = b.finish();
+        assert!(materialize_static_fold_checks(
+            &mut func,
+            &interns.types,
+            Some(&interns),
+            vec![StaticFoldShadowSite {
+                block: e,
+                anchor_val: folded,
+                live_read_kind: OpKind::Deref(static_ptr),
+                expected: folded,
+                ty: U32,
+                origin: O,
+            }],
+        ));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("verifies");
+        let js = lower_and_verify_js(
+            "static_fold_check",
+            &verified,
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(js.contains("dynamic witness [static_fold]"), "JS:\n{js}");
+        run_in_node(
+            &js,
+            r#"
+            if (static_fold_check({ $b: [42], $o: 0 }) !== 42) throw new Error("unchanged static must pass");
+            let caught = null;
+            try {
+                __rt.js_catch_unwind((s) => static_fold_check(s), { $b: [99], $o: 0 });
+            } catch (e) {
+                caught = e;
+            }
+            if (!caught) throw new Error("mutated static violation did not abort!");
+            if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+            if (!String(caught.message).includes("dynamic witness [static_fold]")) {
+                throw new Error("missing [static_fold] diagnostic: " + caught.message);
+            }
+            "#,
+        );
+    }
+
+    #[test]
+    fn js_string_gvn_and_licm_shadow_witness_positive_and_negative_in_node() {
+        let mut interns = test_interns(true);
+        let len_desc = mires_marker_abi::descriptor::Descriptor {
+            op: mires_marker_abi::descriptor::JsOp::Get {
+                root: mires_marker_abi::descriptor::MemberRoot::Argument,
+                return_kind: mires_marker_abi::descriptor::ReturnKind::Plain,
+            },
+            name: "length".to_owned(),
+            slots: BTreeMap::new(),
+        }
+        .encode();
+        let len_body = len_desc
+            .strip_prefix(crate::descriptor::PREFIX)
+            .expect("descriptor prefix");
+        let len_bytes = interns.intern_bytes(len_body.as_bytes());
+        let len_link = interns.intern_str("__js_str_len");
+        let extern_len = |s: ValueId| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(900),
+                link_name: len_link,
+            },
+            args: vec![s],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(len_bytes)),
+        };
+
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        // 1. GVN deduplication of two `JsString::len` calls emits `[js_string]` shadow check!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(60), sig(vec![JS_STRING], U32));
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(JS_STRING, O);
+            let l1 = b.op(e, extern_len(s), U32, O);
+            let l2 = b.op(e, extern_len(s), U32, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: l1,
+                    r: l2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(sum)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            assert_eq!(stats.witnesses_failed, 0);
+            assert_eq!(count_shadow_trap_blocks(&out, Some(&interns)), 1);
+            let js = lower_and_verify_js("js_str_gvn", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [js_string]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (js_str_gvn("hello") !== 10) throw new Error("expected 10");
+                // Fault injection: non-JsString mutable getter object whose `.length` changes!
+                let n = 3;
+                const evil = { get length() { return ++n; } };
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind((x) => js_str_gvn(x), evil);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("mutable JsString GVN violation did not abort!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [js_string]")) {
+                    throw new Error("missing [js_string] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+
+        // 2. LICM hoisting of `JsString::len` out of a loop emits `[js_string]` shadow check!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(61), sig(vec![JS_STRING, U32], U32));
+            let entry = FuncBuilder::ENTRY;
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let s = b.param(JS_STRING, O);
+            let n = b.param(U32, O);
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let one = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+            );
+            let i = b.block_param(header, U32, O);
+            let acc = b.block_param(header, U32, O);
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(body),
+                    }],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let slen = b.op(body, extern_len(s), U32, O);
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: slen,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            assert_eq!(stats.witnesses_failed, 0);
+            assert_eq!(count_shadow_trap_blocks(&out, Some(&interns)), 1);
+            let js = lower_and_verify_js("js_str_licm", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [js_string]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (js_str_licm("abc", 4) !== 12) throw new Error("expected 12");
+                let k = 1;
+                const evil = { get length() { return ++k; } };
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind((x) => js_str_licm(x, 2), evil);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("mutable JsString LICM violation did not abort!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [js_string]")) {
+                    throw new Error("missing [js_string] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+    }
+
+    #[test]
+    fn slice_sort_and_scalar_cmp_shadow_witness_positive_and_negative_in_node() {
+        // 1. Milestone A monomorphized direct & indirect `slice_sort` shadow checks!
+        {
+            let _off = ScopedDynamicWitness::disable();
+            let off_stmts =
+                crate::lower::js::function::build_monomorphized_direct_slice_sort("cmp_dir", &[]);
+            let off_decl = jsast::function("sort_off", vec!["_v".to_owned()], off_stmts);
+            let off_js = jsast::stmt_to_string(&off_decl);
+            assert!(
+                !off_js.contains("dynamic witness [slice_sort]"),
+                "disabled mode must emit zero slice_sort shadow checks"
+            );
+        }
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let dir_stmts =
+                crate::lower::js::function::build_monomorphized_direct_slice_sort("cmp_dir", &[]);
+            let dir_decl = jsast::function("sort_dir", vec!["_v".to_owned()], dir_stmts);
+            verify_decl(&dir_decl, &VerifyConfig::default()).expect("direct sort AST verifies");
+            let ind_stmts =
+                crate::lower::js::function::build_monomorphized_indirect_slice_sort("cmp_ind", &[]);
+            let ind_decl = jsast::function("sort_ind", vec!["_v".to_owned()], ind_stmts);
+            verify_decl(&ind_decl, &VerifyConfig::default()).expect("indirect sort AST verifies");
+            let js = format!(
+                "{}\n{}",
+                jsast::stmt_to_string(&dir_decl),
+                jsast::stmt_to_string(&ind_decl),
+            );
+            assert!(js.contains("dynamic witness [slice_sort]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                __rt.sync_boxes = () => {};
+                const cmp_dir = (a, b) => a.$b[a.$o] < b.$b[b.$o];
+                const cmp_ind = (a, b) => a.k < b.k;
+                const d = { $b: [4, 1, 3, 2], $o: 0, $l: 4 };
+                sort_dir(d);
+                if (d.$b.join(",") !== "1,2,3,4") throw new Error("direct sort wrong: " + d.$b);
+                const ind = { $b: [{ k: 3 }, { k: 1 }, { k: 2 }], $o: 0, $l: 3 };
+                sort_ind(ind);
+                if (ind.$b.map((x) => x.k).join(",") !== "1,2,3") throw new Error("indirect sort wrong");
+                // Fault injection: OOB slice length ($o + $l > $b.length) MUST abort!
+                for (const fn of [sort_dir, sort_ind]) {
+                    let caught = null;
+                    try {
+                        __rt.js_catch_unwind(() => fn({ $b: [{ k: 2 }, { k: 1 }], $o: 0, $l: 5 }), null);
+                    } catch (e) {
+                        caught = e;
+                    }
+                    if (!caught) throw new Error("OOB slice_sort did not abort!");
+                    if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                    if (!String(caught.message).includes("dynamic witness [slice_sort]")) {
+                        throw new Error("missing [slice_sort] diagnostic: " + caught.message);
+                    }
+                }
+                "#,
+            );
+        }
+
+        // 2. Milestone A scalar `compare_bytes == 0 / != 0` alignment & buffer bounds shadow checks!
+        {
+            let mut interns = test_interns(true);
+            const RAW_U8: TypeId = TypeId(41);
+            let mut raw_u8 = desc(
+                RAW_U8,
+                TypeKind::RawPointer {
+                    pointee: U8,
+                    mutable: false,
+                },
+                4,
+            );
+            raw_u8.js.pointer_form = Some(PointerForm::Slot);
+            interns.intern_type(raw_u8);
+            let cmp_name = interns.intern_str("compare_bytes");
+            let mut b = FuncBuilder::new(item(70), sig(vec![RAW_I32, RAW_I32, U32], BOOL));
+            let e = FuncBuilder::ENTRY;
+            let pa = b.param(RAW_I32, O);
+            let pb = b.param(RAW_I32, O);
+            let elem_count = b.param(U32, O);
+            let pa_u8 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: crate::jir::semantic::CastKind::PtrToPtr,
+                    v: pa,
+                    from: RAW_I32,
+                    to: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            let pb_u8 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: crate::jir::semantic::CastKind::PtrToPtr,
+                    v: pb,
+                    from: RAW_I32,
+                    to: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            let four = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                U32,
+                O,
+            );
+            let byte_len = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Mul,
+                    l: elem_count,
+                    r: four,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let cmp = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: cmp_name,
+                    args: vec![pa_u8, pb_u8, byte_len],
+                    types: Vec::new(),
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                I32,
+                O,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                I32,
+                O,
+            );
+            let eq = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: cmp,
+                    r: zero,
+                    ty: I32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(eq)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+
+            let heap_unreg = crate::analysis::heap::HeapPlan {
+                typed_heap_enabled: true,
+                typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
+                non_rc_raw_alloc_reachable: false,
+                ..crate::analysis::heap::HeapPlan::default()
+            };
+            let extra = || ExtraLowerPlans {
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: Some(&heap_unreg),
+            };
+            {
+                let _off = ScopedDynamicWitness::disable();
+                let js_off = lower_and_verify_js_full(
+                    "cmp_eq_off",
+                    &verified,
+                    &interns,
+                    Profile::ReleaseSpeed,
+                    LoweringPhase::BuildOnly,
+                    LowerPassPlans::default(),
+                    extra(),
+                );
+                assert!(!js_off.contains("__rt.compare_bytes"), "JS:\n{js_off}");
+                assert!(
+                    !js_off.contains("dynamic witness [scalar_cmp]"),
+                    "disabled mode must emit zero scalar_cmp checks:\n{js_off}"
+                );
+            }
+            {
+                let _on = ScopedDynamicWitness::enable();
+                let js = lower_and_verify_js_full(
+                    "cmp_eq_on",
+                    &verified,
+                    &interns,
+                    Profile::ReleaseSpeed,
+                    LoweringPhase::BuildOnly,
+                    LowerPassPlans::default(),
+                    extra(),
+                );
+                assert!(!js.contains("__rt.compare_bytes"), "JS:\n{js}");
+                assert!(
+                    js.contains("scalar compare_bytes byte count not aligned to element size"),
+                    "alignment guard must be emitted for ShiftedValue:\n{js}"
+                );
+                assert!(
+                    js.contains("scalar compare_bytes buffer bounds violated"),
+                    "buffer bounds guard must be emitted:\n{js}"
+                );
+                run_in_node(
+                    &js,
+                    r#"
+                    const a = { $b: [10, 20], $o: 0 };
+                    const b = { $b: [10, 20], $o: 0 };
+                    const c = { $b: [10, 99], $o: 0 };
+                    if (cmp_eq_on(a, b, 2) !== true) throw new Error("expected true");
+                    if (cmp_eq_on(a, c, 2) !== false) throw new Error("expected false");
+                    if (cmp_eq_on(a, c, 0) !== true) throw new Error("0 elems must be equal");
+                    // Fault injection: buffer overrun (3 elems > length 2) MUST abort uncatchably!
+                    let caught = null;
+                    try {
+                        __rt.js_catch_unwind(() => cmp_eq_on(a, c, 3), null);
+                    } catch (e) {
+                        caught = e;
+                    }
+                    if (!caught) throw new Error("scalar_cmp overrun did not abort!");
+                    if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                    if (!String(caught.message).includes("dynamic witness [scalar_cmp]")) {
+                        throw new Error("missing [scalar_cmp] diagnostic: " + caught.message);
+                    }
+                    "#,
+                );
+            }
+        }
     }
 }

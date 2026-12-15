@@ -492,6 +492,7 @@ pub(super) fn install_fat_region_and_bodies<S>(
             && !env.heap.non_rc_raw_alloc_reachable()
             && env.byte_views.mode() != ByteViewMode::RawByteDerefs;
         opt_ctx.fast_direct_bytes = fast_direct_bytes;
+        opt_ctx.track_string_capacity = env.heap.string_capacity_observed;
         if fast_direct_bytes {
             install_fast_str_op_bodies(
                 &mut installer,
@@ -907,7 +908,10 @@ fn install_nstr_bridges<S>(
                 &target_name,
                 orig_id,
                 "fstr",
-                ClonePayload::Native(build_fat_str_nstr_bridge_body(op)),
+                ClonePayload::Native(build_fat_str_nstr_bridge_body(
+                    op,
+                    heap.string_capacity_observed,
+                )),
                 funcs,
                 repr_bodies,
             ) else {
@@ -920,7 +924,10 @@ fn install_nstr_bridges<S>(
             clone_name
         } else {
             if !repr_bodies.contains_key(&target_name) {
-                repr_bodies.insert(target_name.clone(), build_fat_str_nstr_bridge_body(op));
+                repr_bodies.insert(
+                    target_name.clone(),
+                    build_fat_str_nstr_bridge_body(op, heap.string_capacity_observed),
+                );
             }
             target_name
         };

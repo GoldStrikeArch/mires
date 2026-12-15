@@ -1300,10 +1300,16 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
 
     let heap = HeapPlan {
         native_string_enabled: true,
+        string_capacity_observed: false,
+        ..HeapPlan::default()
+    };
+    let heap_tracked = HeapPlan {
+        native_string_enabled: true,
+        string_capacity_observed: true,
         ..HeapPlan::default()
     };
     let opts = Opts::default();
-    let lower_one = |name: &JsName| {
+    let lower_one = |name: &JsName, heap: &HeapPlan| {
         let li = &link_table[name];
         let func = funcs[name].as_ref().unwrap();
         let li_interns = li.jir.interns().unwrap();
@@ -1321,7 +1327,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
             phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: Some(&heap),
+            heap: Some(heap),
             nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
@@ -1331,8 +1337,13 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
         jsast::stmt_to_string(&lowered.decl)
     };
 
-    let js_fmt = lower_one(&n_fmt);
-    let js_wr = lower_one(&n_wr);
+    let js_fmt = lower_one(&n_fmt, &heap);
+    let js_wr = lower_one(&n_wr, &heap);
+    let js_wr_tracked = lower_one(&n_wr, &heap_tracked);
+    assert!(
+        js_wr_tracked.contains("arg_debug") && js_wr_tracked.contains("__rt.nstr_push("),
+        "`write_int_tag` with string_capacity_observed=true should call __rt.nstr_push:\n{js_wr_tracked}"
+    );
     for forbidden in [
         "arg_display",
         "arg_lhex",

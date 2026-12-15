@@ -549,3 +549,224 @@ fn native_vec_and_string_capacity_overflow_unwinds_and_reserved_locals_work() {
     }
     assert_eq!(acc, 109);
 }
+
+#[test]
+fn native_string_capacity_amortized_growth_and_clear() {
+    use std::fmt::Write as _;
+
+    // Matches upstream src/tools/miri/tests/pass/heap.rs across dev/release-size/release-speed.
+    let mut s = black_box(String::new());
+    assert_eq!(s.len(), 0);
+    assert_eq!(s.capacity(), 0);
+    s.push_str(black_box(""));
+    assert_eq!(s.capacity(), 0);
+
+    s.push_str(black_box("foobar"));
+    assert_eq!(s.len(), 6);
+    assert_eq!(s.capacity(), 8);
+
+    s.clear();
+    assert_eq!(s.len(), 0);
+    assert_eq!(s.capacity(), 8);
+
+    s.push_str(black_box("foobar"));
+    assert_eq!(s.capacity(), 8);
+    s.push_str(black_box("baz"));
+    assert_eq!(s.len(), 9);
+    assert_eq!(s.capacity(), 16);
+
+    s.shrink_to_fit();
+    assert_eq!(s.len(), 9);
+    assert_eq!(s.capacity(), 9);
+
+    // push(char), extend_from_within, replace_range, clone_from, reserve, reserve_exact, write!
+    let mut c = black_box(String::new());
+    c.push(black_box('x'));
+    assert_eq!(c.capacity(), 8);
+    c.clear();
+    assert_eq!(c.capacity(), 8);
+
+    let mut r = black_box(String::with_capacity(4));
+    r.push_str("ok");
+    assert_eq!(r.capacity(), 4);
+    r.reserve_exact(10);
+    assert!(r.capacity() >= 12);
+    r.reserve(20);
+    assert!(r.capacity() >= 22);
+
+    let mut cloned = black_box(String::new());
+    cloned.clone_from(&s);
+    assert_eq!(cloned, "foobarbaz");
+    assert!(cloned.capacity() >= 9);
+    cloned.clear();
+    assert!(cloned.capacity() >= 9);
+
+    let mut rep = black_box(String::from("ab"));
+    rep.replace_range(1..1, "123456");
+    assert_eq!(rep, "a123456b");
+    assert!(rep.capacity() >= 8);
+    rep.extend_from_within(0..2);
+    assert_eq!(rep, "a123456ba1");
+    assert!(rep.capacity() >= 10);
+
+    let mut w = black_box(String::new());
+    write!(&mut w, "hello {}", black_box(42)).unwrap();
+    assert_eq!(w, "hello 42");
+    let w_cap = w.capacity();
+    assert!(w_cap >= 8);
+    w.clear();
+    assert_eq!(w.capacity(), w_cap);
+}
+
+#[test]
+fn boxed_slice_into_vec_in_place_iterator_preserves_pointer_identity() {
+    // Matches upstream alloctests slice::test_in_place_iterator_specialization across scalar types.
+    let src: Box<[usize]> = black_box(Box::new([1, 2, 3]));
+    let src_ptr = src.as_ptr();
+    let sink: Box<[usize]> = src
+        .into_vec()
+        .into_iter()
+        .map(std::convert::identity)
+        .collect();
+    let sink_ptr = sink.as_ptr();
+    assert_eq!(src_ptr, sink_ptr);
+    assert_eq!(src_ptr as usize, sink_ptr as usize);
+    assert_eq!(&*sink, &[1, 2, 3]);
+
+    // Pre-minted address (before into_vec) must also match after in-place specialization.
+    let src_i32: Box<[i32]> = black_box(Box::new([10, -20, 30, -40]));
+    let src_i32_ptr = src_i32.as_ptr();
+    let src_i32_addr = src_i32_ptr as usize;
+    let sink_i32: Box<[i32]> = src_i32
+        .into_vec()
+        .into_iter()
+        .map(|x| x.wrapping_mul(2))
+        .collect();
+    assert_eq!(src_i32_ptr, sink_i32.as_ptr());
+    assert_eq!(src_i32_addr, sink_i32.as_ptr() as usize);
+    assert_eq!(&*sink_i32, &[20, -40, 60, -80]);
+
+    let src_u8: Box<[u8]> = black_box(Box::new([7, 8, 9, 10]));
+    let src_u8_ptr = src_u8.as_ptr();
+    let sink_u8: Box<[u8]> = src_u8
+        .into_vec()
+        .into_iter()
+        .map(std::convert::identity)
+        .collect();
+    assert_eq!(src_u8_ptr, sink_u8.as_ptr());
+    assert_eq!(&*sink_u8, &[7, 8, 9, 10]);
+
+    // Separate live allocations must keep distinct identities, and growing `sink.into_vec()` past
+    // original capacity must remain valid (note `GlobalAlloc::realloc` may legally grow in place).
+    let other: Box<[usize]> = black_box(Box::new([1, 2, 3]));
+    assert_ne!(src_ptr, other.as_ptr());
+    assert_ne!(src_ptr as usize, other.as_ptr() as usize);
+    let mut grown = sink.into_vec();
+    for i in 0..64usize {
+        grown.push(i);
+    }
+    assert_eq!(grown.len(), 67);
+    assert_eq!(&grown[..3], &[1, 2, 3]);
+    assert_eq!(grown[66], 63);
+    assert_ne!(grown.as_ptr(), other.as_ptr());
+}
+
+#[test]
+fn zst_array_field_at_nonzero_offset_preserves_aligned_non_null_pointer() {
+    #[repr(C)]
+    struct ArrayVecZero {
+        len: u32,
+        xs: [std::mem::MaybeUninit<i32>; 0],
+    }
+
+    #[repr(C)]
+    struct OuterZero {
+        pad: u64,
+        inner: ArrayVecZero,
+    }
+
+    let v = black_box(ArrayVecZero { len: 0, xs: [] });
+    let base = (&v as *const ArrayVecZero) as usize;
+    let xs_slice: &[std::mem::MaybeUninit<i32>] = &v.xs;
+    let xs_ptr = black_box(v.xs.as_ptr());
+    let slice_ptr = black_box(xs_slice.as_ptr());
+    assert_eq!(xs_slice.len(), 0);
+    assert!(!xs_ptr.is_null());
+    assert!(!slice_ptr.is_null());
+    assert_eq!(
+        (xs_ptr as usize).wrapping_sub(base),
+        std::mem::offset_of!(ArrayVecZero, xs)
+    );
+    assert_eq!(xs_ptr as usize, slice_ptr as usize);
+    assert_eq!((xs_ptr as usize) % std::mem::align_of::<i32>(), 0);
+    assert!(std::ptr::NonNull::new(xs_ptr.cast_mut()).is_some());
+
+    let outer = black_box(OuterZero {
+        pad: 7,
+        inner: ArrayVecZero { len: 0, xs: [] },
+    });
+    let obase = (&outer as *const OuterZero) as usize;
+    let oxs_ptr = black_box(outer.inner.xs.as_ptr());
+    assert!(!oxs_ptr.is_null());
+    assert_eq!(
+        (oxs_ptr as usize).wrapping_sub(obase),
+        std::mem::offset_of!(OuterZero, inner) + std::mem::offset_of!(ArrayVecZero, xs)
+    );
+    assert_eq!((oxs_ptr as usize) % std::mem::align_of::<i32>(), 0);
+}
+
+#[test]
+fn stdlib_os_string_fmt_write_ascii_ext_and_process_child_handles() {
+    use std::ffi::OsString;
+    use std::fmt::Write as _;
+    use std::io::{Read, Write};
+    use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
+
+    let mut os = black_box(OsString::new());
+    write!(&mut os, "count={}!", black_box(42)).unwrap();
+    os.write_char('?').unwrap();
+    assert_eq!(os.to_str(), Some("count=42!?"));
+
+    #[allow(deprecated)]
+    {
+        use std::ascii::AsciiExt;
+        assert!(AsciiExt::is_ascii(&black_box(b'a')));
+        assert_eq!(AsciiExt::to_ascii_uppercase(black_box("rust")), "RUST");
+        assert_eq!(
+            AsciiExt::to_ascii_lowercase(black_box(b"MIRES".as_slice())),
+            b"mires"
+        );
+        let mut ch = black_box('z');
+        AsciiExt::make_ascii_uppercase(&mut ch);
+        assert_eq!(ch, 'Z');
+        assert!(AsciiExt::eq_ignore_ascii_case(black_box("AbC"), "aBc"));
+    }
+
+    fn exercise_child_types(mut child: Option<Child>) {
+        if let Some(ref mut c) = child {
+            let stdin: Option<ChildStdin> = c.stdin.take();
+            let stdout: Option<ChildStdout> = c.stdout.take();
+            let stderr: Option<ChildStderr> = c.stderr.take();
+            if let Some(mut s) = stdin {
+                let _ = s.write(b"x");
+                let _ = (&s).write(b"x");
+                let _ = format!("{s:?}");
+                let _: Stdio = Stdio::from(s);
+            }
+            if let Some(mut s) = stdout {
+                let mut buf = [0u8; 4];
+                let _ = s.read(&mut buf);
+                let _ = format!("{s:?}");
+                let _: Stdio = Stdio::from(s);
+            }
+            if let Some(mut s) = stderr {
+                let mut buf = [0u8; 4];
+                let _ = s.read(&mut buf);
+                let _ = format!("{s:?}");
+                let _: Stdio = Stdio::from(s);
+            }
+        }
+    }
+
+    exercise_child_types(black_box(None));
+}

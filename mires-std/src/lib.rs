@@ -37,6 +37,7 @@ mod num_float;
 mod panicking;
 mod sys;
 
+pub mod ascii;
 pub mod backtrace;
 pub mod collections;
 pub mod env;
@@ -57,7 +58,6 @@ pub mod time;
 // Re-export `core` modules.
 pub use core_crate::any;
 pub use core_crate::array;
-pub use core_crate::ascii;
 pub use core_crate::cell;
 pub use core_crate::char;
 pub use core_crate::clone;

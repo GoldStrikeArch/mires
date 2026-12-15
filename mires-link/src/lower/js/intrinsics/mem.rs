@@ -1,6 +1,7 @@
 //! Type layout, memory read/write, swap, transmute, fill, compare, and `raw_eq` intrinsics.
 
 use crate::jir::decline::OpClass;
+use crate::opt::dynamic_witness::{self, WitnessPass};
 use mires_jir_ssa::repr::{Carrier, CellId, OpKind, Proj, RBlockId, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
@@ -878,11 +879,29 @@ pub(super) fn lower_scalar_compare_eq(
                 _ => ptr::slot_len(s),
             }
         }
-        ScalarCompareLen::ShiftedValue { bytes_v, shift } => jsast::binary(
-            BinOp::UShr,
-            cx.expr_of(bytes_v)?,
-            jsast::num(f64::from(shift)),
-        ),
+        ScalarCompareLen::ShiftedValue { bytes_v, shift } => {
+            let raw_bytes = cx.expr_of(bytes_v)?;
+            if dynamic_witness::enabled() && shift > 0 {
+                let b_expr = cx.bind_temp_if_needed(raw_bytes, &mut prelude);
+                let align_mask = (1u32 << shift) - 1;
+                prelude.push(dynamic_witness::js_shadow_abort_stmt(
+                    WitnessPass::ScalarCmp,
+                    "scalar compare_bytes byte count not aligned to element size",
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::binary(
+                            BinOp::BitAnd,
+                            b_expr.clone(),
+                            jsast::num(f64::from(align_mask)),
+                        ),
+                        jsast::num(0.0),
+                    ),
+                ));
+                jsast::binary(BinOp::UShr, b_expr, jsast::num(f64::from(shift)))
+            } else {
+                jsast::binary(BinOp::UShr, raw_bytes, jsast::num(f64::from(shift)))
+            }
+        }
     };
     let len = if matches!(len_expr, Expr::Ident(_) | Expr::Num(_)) {
         len_expr
@@ -940,6 +959,39 @@ pub(super) fn lower_scalar_compare_eq(
 
     let (ab, ao) = extract_buf_off(src_a_expr, &mut prelude, &mut inner_stmts);
     let (bb, bo) = extract_buf_off(src_b_expr, &mut prelude, &mut inner_stmts);
+    if dynamic_witness::enabled() {
+        let a_ok = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::Ne, ab.clone(), Expr::Null),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ge, ao.clone(), jsast::num(0.0)),
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::binary(BinOp::Add, ao.clone(), len.clone()),
+                    jsast::member(ab.clone(), "length"),
+                ),
+            ),
+        );
+        let b_ok = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::Ne, bb.clone(), Expr::Null),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ge, bo.clone(), jsast::num(0.0)),
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::binary(BinOp::Add, bo.clone(), len.clone()),
+                    jsast::member(bb.clone(), "length"),
+                ),
+            ),
+        );
+        inner_stmts.push(dynamic_witness::js_shadow_abort_stmt(
+            WitnessPass::ScalarCmp,
+            "scalar compare_bytes buffer bounds violated",
+            jsast::binary(BinOp::And, a_ok, b_ok),
+        ));
+    }
 
     let elem1_check = jsast::if_(
         jsast::binary(

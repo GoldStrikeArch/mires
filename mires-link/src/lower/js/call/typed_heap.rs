@@ -202,9 +202,10 @@ impl JsCx<'_> {
                 ))])))
             }
             StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice => {
-                // `lower_rc_alloc_slice` emits an unregistered record/tail buffer; under
-                // `BlkRegistered`, decline to the standard `retype_rc` path so `_blk` stays sound.
-                if blk_registered {
+                // `lower_rc_alloc_slice` emits an unregistered `{ strong, weak, value }` record;
+                // decline to the standard `retype_rc` path under `BlkRegistered` or whenever any
+                // `retype_rc` (`Rc::from_raw` / `Arc::from_raw`) recovery cast is reachable.
+                if !heap.rc_alloc_slice_enabled() {
                     return Ok(None);
                 }
                 let Some(rc_inner_ty) = result_pointee() else {
@@ -963,7 +964,9 @@ mod tests {
             typed_heap_enabled: false,
             typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
             native_string_enabled: false,
+            string_capacity_observed: false,
             native_vec_enabled: false,
+            rc_retype_reachable: false,
             raw_alloc_reachable: true,
             non_rc_raw_alloc_reachable: true,
             any_boxed: true,

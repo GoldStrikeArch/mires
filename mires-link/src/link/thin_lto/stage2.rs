@@ -1110,6 +1110,22 @@ fn run_thin_lto_misses(
         (InstalledFatRegion::default(), FatStrOptCtx::default())
     };
 
+    // Whole-program recursive `Box<T>` drop-glue loopification (covering cross-partition cycles
+    // and `NativeBox` `repr.bodies` replacements) and self-tail-call elimination.
+    if run_whole_program_b1 {
+        crate::profile::time("thin_lto.b1_tail_call", || {
+            run_whole_program_tail_call_opt(
+                table,
+                &mut part_pre_abi,
+                &mut extra_pre_abi,
+                &mut repr,
+                has_custom_allocator,
+            );
+        });
+    } else if !extra_pre_abi.is_empty() {
+        let _ = crate::opt::tail_call::run_self_tail_calls(table, &mut extra_pre_abi, None, None);
+    }
+
     // Step 3b-1b: Identity-free array parameters, windowed chunk-slice parameters, and post-SSA
     // SMI `u32` field filtering.
     let mut global_windowed: BTreeMap<JsName, u64> = BTreeMap::new();
@@ -1330,6 +1346,8 @@ fn run_thin_lto_misses(
         || eff_heap.heap.typed_heap_mode != plan.heap.typed_heap_mode
         || eff_heap.heap.native_vec_enabled != plan.heap.native_vec_enabled
         || eff_heap.heap.native_string_enabled != plan.heap.native_string_enabled
+        || eff_heap.heap.string_capacity_observed != plan.heap.string_capacity_observed
+        || eff_heap.heap.rc_retype_reachable != plan.heap.rc_retype_reachable
         || eff_heap.heap.fat_str != plan.heap.fat_str
         || eff_heap.heap.any_boxed != plan.heap.any_boxed
         || eff_heap.heap.all_adts_boxed != plan.heap.all_adts_boxed
@@ -1815,6 +1833,57 @@ fn run_whole_program_fat_region(
     }
 
     (fat_region, fat_str_opt)
+}
+
+fn run_whole_program_tail_call_opt(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    part_pre_abi: &mut [PartitionPreAbi],
+    extra_pre_abi: &mut PreAbiFuncMap,
+    repr: &mut ReprOutcome,
+    has_custom_allocator: bool,
+) {
+    let mut owner_part_pos: BTreeMap<JsName, usize> = BTreeMap::new();
+    let mut all_funcs: PreAbiFuncMap = BTreeMap::new();
+    for (pos, entry) in part_pre_abi.iter_mut().enumerate() {
+        for (name, res) in std::mem::take(&mut entry.funcs) {
+            owner_part_pos.insert(name.clone(), pos);
+            all_funcs.insert(name, res);
+        }
+    }
+    for (name, res) in std::mem::take(extra_pre_abi) {
+        all_funcs.insert(name, res);
+    }
+
+    let drop_stats = crate::opt::tail_call::eliminate_recursive_drop_glue(
+        table,
+        &mut all_funcs,
+        &mut repr.bodies,
+        None,
+        crate::opt::tail_call::DropGlueTcoOptions {
+            has_custom_allocator,
+            allow_cross_universe: true,
+        },
+    );
+    if !drop_stats.repr_bodies_replaced.is_empty() {
+        repr.touched.extend(drop_stats.repr_bodies_replaced);
+    }
+
+    let mut excluded_repr: PreAbiFuncMap = BTreeMap::new();
+    for name in repr.bodies.keys() {
+        if let Some(entry) = all_funcs.remove(name) {
+            excluded_repr.insert(name.clone(), entry);
+        }
+    }
+    let _ = crate::opt::tail_call::run_self_tail_calls(table, &mut all_funcs, None, None);
+    all_funcs.extend(excluded_repr);
+
+    for (name, res) in all_funcs {
+        if let Some(&pos) = owner_part_pos.get(&name) {
+            part_pre_abi[pos].funcs.insert(name, res);
+        } else {
+            extra_pre_abi.insert(name, res);
+        }
+    }
 }
 
 #[expect(
@@ -2840,6 +2909,28 @@ fn run_one_partition_phase_o(
             witnesses_recorded += pruned.witnesses_recorded;
             witnesses_failed += pruned.witnesses_failed;
         }
+    }
+
+    // 9. Partition-local recursive `Box<T>` drop-glue loopification and self-tail-call elimination.
+    {
+        let mut empty_repr = BTreeMap::new();
+        let _ = crate::opt::tail_call::eliminate_recursive_drop_glue_with_overrides(
+            table,
+            &mut part_funcs,
+            &mut empty_repr,
+            &mut part_interns,
+            Some(&own_fn_set),
+            crate::opt::tail_call::DropGlueTcoOptions {
+                has_custom_allocator,
+                allow_cross_universe: true,
+            },
+        );
+        let _ = crate::opt::tail_call::run_self_tail_calls(
+            table,
+            &mut part_funcs,
+            Some(&part_interns),
+            Some(&own_fn_set),
+        );
     }
 
     // Discard read-only `inline_imports` clones: retain ONLY this partition's own offered items,

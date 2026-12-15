@@ -288,27 +288,42 @@ async function ensureCachedSources(manifest, selectedTests, cacheDir) {
   const filesRoot = path.join(cacheDir, "files", commit);
   const sources = new Map(); // relPath -> Buffer
   const toFetch = [];
+  const seenPaths = new Set();
 
+  const fileEntries = [];
   for (const t of selectedTests) {
+    if (!seenPaths.has(t.path)) {
+      seenPaths.add(t.path);
+      fileEntries.push({ path: t.path, sha256: t.sha256 });
+    }
+    for (const aux of t.auxBuilds ?? []) {
+      if (!seenPaths.has(aux.path)) {
+        seenPaths.add(aux.path);
+        fileEntries.push({ path: aux.path, sha256: aux.sha256 });
+      }
+    }
+  }
+
+  for (const entry of fileEntries) {
     // 1. Check flat file cache (populated by raw HTTPS downloads).
-    const flatPath = path.join(filesRoot, t.path);
+    const flatPath = path.join(filesRoot, entry.path);
     if (fs.existsSync(flatPath)) {
       const buf = fs.readFileSync(flatPath);
-      if (!t.sha256 || sha256Hex(buf) === t.sha256) {
-        sources.set(t.path, buf);
+      if (!entry.sha256 || sha256Hex(buf) === entry.sha256) {
+        sources.set(entry.path, buf);
         continue;
       }
     }
     // 2. Check sparse git checkout directly in cacheDir.
-    const repoPath = path.join(cacheDir, t.path);
+    const repoPath = path.join(cacheDir, entry.path);
     if (fs.existsSync(repoPath)) {
       const buf = fs.readFileSync(repoPath);
-      if (!t.sha256 || sha256Hex(buf) === t.sha256) {
-        sources.set(t.path, buf);
+      if (!entry.sha256 || sha256Hex(buf) === entry.sha256) {
+        sources.set(entry.path, buf);
         continue;
       }
     }
-    toFetch.push(t);
+    toFetch.push(entry);
   }
 
   if (toFetch.length > 0) {
@@ -336,10 +351,81 @@ async function ensureCachedSources(manifest, selectedTests, cacheDir) {
   return sources;
 }
 
+/**
+ * Parse and strictly allowlist upstream `//@ compile-flags:` entries into Cargo
+ * edition / profile settings so both native `cargo test` and `cargo-mires test`
+ * compile with identical safe flags.
+ */
+function parseSafeCompileFlags(flags = []) {
+  const result = {
+    edition: null,
+    optLevel: null,
+    overflowChecks: null,
+    debugAssertions: null,
+    cfgs: [],
+  };
+  for (let i = 0; i < flags.length; i++) {
+    const tok = flags[i];
+    if (tok === "--edition" && i + 1 < flags.length) {
+      const ed = flags[++i];
+      if (!/^(?:2015|2018|2021|2024)$/.test(ed)) {
+        throw new Error(`Unsupported edition in compileFlags: ${ed}`);
+      }
+      result.edition = ed;
+    } else if (/^--edition=(2015|2018|2021|2024)$/.test(tok)) {
+      result.edition = tok.slice("--edition=".length);
+    } else if (tok === "-C" && i + 1 < flags.length) {
+      applySafeCodegenFlag(flags[++i], result);
+    } else if (tok.startsWith("-C") && tok.length > 2) {
+      applySafeCodegenFlag(tok.slice(2), result);
+    } else if (tok === "--cfg" && i + 1 < flags.length) {
+      const cfgSpec = flags[++i];
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cfgSpec)) {
+        throw new Error(`Unsupported --cfg in compileFlags: ${cfgSpec}`);
+      }
+      result.cfgs.push(cfgSpec);
+    } else {
+      throw new Error(`Unsupported or unsafe compile-flag '${tok}'`);
+    }
+  }
+  return result;
+}
+
+function applySafeCodegenFlag(spec, result) {
+  const optMatch = spec.match(/^opt-level=(0|1|2|3|s|z)$/);
+  if (optMatch) {
+    result.optLevel = optMatch[1];
+    return;
+  }
+  const ovfMatch = spec.match(/^overflow-checks=(yes|no|on|off|true|false)$/);
+  if (ovfMatch) {
+    result.overflowChecks = ["yes", "on", "true"].includes(ovfMatch[1]);
+    return;
+  }
+  const dbgMatch = spec.match(/^debug-assertions=(yes|no|on|off|true|false)$/);
+  if (dbgMatch) {
+    result.debugAssertions = ["yes", "on", "true"].includes(dbgMatch[1]);
+    return;
+  }
+  throw new Error(`Unsupported or unsafe -C compile-flag '${spec}'`);
+}
+
+function needsDedicatedPackage(t) {
+  return (t.auxBuilds && t.auxBuilds.length > 0) || (t.compileFlags && t.compileFlags.length > 0);
+}
+
 function buildShards(selectedTests, shardSize) {
   const shards = [];
-  const soloTests = selectedTests.filter((t) => t.solo);
-  const bundleTests = selectedTests.filter((t) => !t.solo);
+  const dedicatedTests = selectedTests.filter((t) => needsDedicatedPackage(t));
+  const runFailSimple = selectedTests.filter(
+    (t) => !needsDedicatedPackage(t) && t.mode === "run-fail",
+  );
+  const soloPassTests = selectedTests.filter(
+    (t) => !needsDedicatedPackage(t) && t.mode !== "run-fail" && t.solo,
+  );
+  const bundleTests = selectedTests.filter(
+    (t) => !needsDedicatedPackage(t) && t.mode !== "run-fail" && !t.solo,
+  );
 
   // Group bundled tests by edition so every Cargo [[test]] target uses the exact upstream edition.
   const byEdition = new Map();
@@ -361,14 +447,16 @@ function buildShards(selectedTests, shardSize) {
         name,
         edition: ed,
         solo: false,
+        mode: "run-pass",
+        dedicatedPkg: false,
         tests: chunk,
       });
     }
   }
 
-  // Solo tests (crate:: paths, crate-only attributes, set_hook, line!/file! assertions).
-  for (let i = 0; i < soloTests.length; i++) {
-    const t = soloTests[i];
+  // Solo run-pass tests (crate:: paths, crate-only attributes, set_hook, line!/file! assertions).
+  for (let i = 0; i < soloPassTests.length; i++) {
+    const t = soloPassTests[i];
     const ed = t.edition ?? "2015";
     const safeShort = t.id.slice(0, 48).replace(/_+$/, "");
     const name = `solo_ed${ed}_${String(i + 1).padStart(3, "0")}_${safeShort}`;
@@ -376,6 +464,44 @@ function buildShards(selectedTests, shardSize) {
       name,
       edition: ed,
       solo: true,
+      mode: "run-pass",
+      dedicatedPkg: false,
+      tests: [t],
+    });
+  }
+
+  // Simple run-fail tests (no aux-build / compile-flags): solo [[test]] targets in edition pkg.
+  for (let i = 0; i < runFailSimple.length; i++) {
+    const t = runFailSimple[i];
+    const ed = t.edition ?? "2015";
+    const safeShort = t.id.slice(0, 44).replace(/_+$/, "");
+    const name = `fail_ed${ed}_${String(i + 1).padStart(3, "0")}_${safeShort}`;
+    shards.push({
+      name,
+      edition: ed,
+      solo: true,
+      mode: "run-fail",
+      dedicatedPkg: false,
+      tests: [t],
+    });
+  }
+
+  // Dedicated-package tests (aux-build cross-crate dependencies and/or safe compile-flags).
+  for (let i = 0; i < dedicatedTests.length; i++) {
+    const t = dedicatedTests[i];
+    const parsedFlags = parseSafeCompileFlags(t.compileFlags ?? []);
+    const ed = parsedFlags.edition ?? t.edition ?? "2015";
+    const mode = t.mode === "run-fail" ? "run-fail" : "run-pass";
+    const prefix = mode === "run-fail" ? "auxfail" : "aux";
+    const safeShort = t.id.slice(0, 42).replace(/_+$/, "");
+    const name = `${prefix}_ed${ed}_${String(i + 1).padStart(3, "0")}_${safeShort}`;
+    shards.push({
+      name,
+      edition: ed,
+      solo: true,
+      mode,
+      dedicatedPkg: true,
+      parsedFlags,
       tests: [t],
     });
   }
@@ -383,20 +509,34 @@ function buildShards(selectedTests, shardSize) {
   return shards;
 }
 
+function renderSoloTestSource(t, rawSrc) {
+  const hasDenyOrLoc =
+    /#!\[(?:deny|forbid)\b/.test(rawSrc) || /\b(?:line!|file!)\b/.test(rawSrc);
+  const prefix = hasDenyOrLoc ? "" : "#![allow(warnings)]\n";
+  const invoke = t.mainReturnsResult
+    ? `self::main().expect("upstream main returned Err");`
+    : `self::main();`;
+  return `${prefix}${rawSrc}\n\n#[test]\nfn ${t.id}() {\n    ${invoke}\n}\n`;
+}
+
 function materializeHarness(workRoot, shards, sources) {
   const harnessRoot = path.join(workRoot, "harness");
   fs.rmSync(harnessRoot, { recursive: true, force: true });
   fs.mkdirSync(harnessRoot, { recursive: true });
 
-  // Group shards by edition into separate standalone Cargo packages so every
-  // test runs with its exact upstream edition and zero Cargo deprecation warnings.
-  const shardsByEdition = new Map();
-  for (const shard of shards) {
-    if (!shardsByEdition.has(shard.edition)) shardsByEdition.set(shard.edition, []);
-    shardsByEdition.get(shard.edition).push(shard);
-  }
+  const manifestByShard = new Map();
 
-  const manifestByEdition = new Map();
+  // 1. Standard edition-grouped packages (shared across bundle, solo, and simple run-fail shards).
+  const shardsByEdition = new Map();
+  const dedicatedShards = [];
+  for (const shard of shards) {
+    if (shard.dedicatedPkg) {
+      dedicatedShards.push(shard);
+    } else {
+      if (!shardsByEdition.has(shard.edition)) shardsByEdition.set(shard.edition, []);
+      shardsByEdition.get(shard.edition).push(shard);
+    }
+  }
 
   for (const [ed, edShards] of shardsByEdition) {
     const pkgDir = path.join(harnessRoot, `ed${ed}`);
@@ -424,14 +564,7 @@ function materializeHarness(workRoot, shards, sources) {
       if (shard.solo) {
         const t = shard.tests[0];
         const rawSrc = sources.get(t.path).toString("utf8");
-        const hasDenyOrLoc =
-          /#!\[(?:deny|forbid)\b/.test(rawSrc) || /\b(?:line!|file!)\b/.test(rawSrc);
-        const prefix = hasDenyOrLoc ? "" : "#![allow(warnings)]\n";
-        const invoke = t.mainReturnsResult
-          ? `self::main().expect("upstream main returned Err");`
-          : `self::main();`;
-        const content = `${prefix}${rawSrc}\n\n#[test]\nfn ${t.id}() {\n    ${invoke}\n}\n`;
-        fs.writeFileSync(relFile, content);
+        fs.writeFileSync(relFile, renderSoloTestSource(t, rawSrc));
       } else {
         const parts = ["#![allow(warnings)]", ""];
         for (const t of shard.tests) {
@@ -457,10 +590,112 @@ function materializeHarness(workRoot, shards, sources) {
     const manifestPath = path.join(pkgDir, "Cargo.toml");
     fs.writeFileSync(manifestPath, cargoLines.join("\n"));
     fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
-    manifestByEdition.set(ed, manifestPath);
+    for (const shard of edShards) {
+      manifestByShard.set(shard.name, manifestPath);
+    }
   }
 
-  return manifestByEdition;
+  // 2. Dedicated standalone packages for `aux-build` cross-crate tests and `compile-flags` tests.
+  for (let idx = 0; idx < dedicatedShards.length; idx++) {
+    const shard = dedicatedShards[idx];
+    const t = shard.tests[0];
+    const pkgDir = path.join(harnessRoot, `pkg_${shard.name}`);
+    fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(pkgDir, "tests"), { recursive: true });
+
+    const auxList = t.auxBuilds ?? [];
+    const depLines = [];
+    const builtAuxDeps = [];
+
+    for (let k = 0; k < auxList.length; k++) {
+      const aux = auxList[k];
+      const auxDirName = `aux_${k}`;
+      const auxDir = path.join(pkgDir, auxDirName);
+      fs.mkdirSync(path.join(auxDir, "src"), { recursive: true });
+
+      const auxPkgName = `mires_aux_${idx}_${k}_${aux.crateName}`;
+      const auxEd = aux.edition ?? "2015";
+      const auxCargo = [
+        "[package]",
+        `name = "${auxPkgName}"`,
+        'version = "0.1.0"',
+        `edition = "${auxEd}"`,
+        "",
+        "[lib]",
+        `name = "${aux.crateName}"`,
+        'path = "src/lib.rs"',
+        'crate-type = ["lib"]',
+        "",
+      ];
+      if (builtAuxDeps.length > 0) {
+        auxCargo.push("[dependencies]");
+        for (const prev of builtAuxDeps) {
+          auxCargo.push(`${prev.crateName} = { package = "${prev.pkgName}", path = "../${prev.dirName}" }`);
+        }
+        auxCargo.push("");
+      }
+      fs.writeFileSync(path.join(auxDir, "Cargo.toml"), auxCargo.join("\n"));
+
+      const auxRaw = sources.get(aux.path).toString("utf8");
+      const auxPrefix = /#!\[(?:deny|forbid)\b/.test(auxRaw) ? "" : "#![allow(warnings)]\n";
+      fs.writeFileSync(path.join(auxDir, "src", "lib.rs"), `${auxPrefix}${auxRaw}`);
+
+      depLines.push(`${aux.crateName} = { package = "${auxPkgName}", path = "${auxDirName}" }`);
+      builtAuxDeps.push({ crateName: aux.crateName, pkgName: auxPkgName, dirName: auxDirName });
+    }
+
+    const cargoLines = [
+      "[workspace]",
+      "",
+      "[package]",
+      `name = "mires_oracle_${shard.name}"`,
+      'version = "0.1.0"',
+      `edition = "${shard.edition}"`,
+      "autotests = false",
+      "",
+    ];
+    if (depLines.length > 0) {
+      cargoLines.push("[dependencies]");
+      cargoLines.push(...depLines);
+      cargoLines.push("");
+    }
+    const pf = shard.parsedFlags ?? {};
+    const profileSettings = [];
+    if (pf.optLevel !== null && pf.optLevel !== undefined) {
+      const optVal = /^[0-3]$/.test(pf.optLevel) ? pf.optLevel : `"${pf.optLevel}"`;
+      profileSettings.push(`opt-level = ${optVal}`);
+    }
+    if (pf.overflowChecks !== null && pf.overflowChecks !== undefined) {
+      profileSettings.push(`overflow-checks = ${pf.overflowChecks ? "true" : "false"}`);
+    }
+    if (pf.debugAssertions !== null && pf.debugAssertions !== undefined) {
+      profileSettings.push(`debug-assertions = ${pf.debugAssertions ? "true" : "false"}`);
+    }
+    if (profileSettings.length > 0) {
+      cargoLines.push("[profile.dev]");
+      cargoLines.push(...profileSettings);
+      cargoLines.push("");
+      cargoLines.push("[profile.release]");
+      cargoLines.push(...profileSettings);
+      cargoLines.push("");
+    }
+
+    cargoLines.push("[[test]]");
+    cargoLines.push(`name = "${shard.name}"`);
+    cargoLines.push(`path = "tests/${shard.name}.rs"`);
+    cargoLines.push("");
+
+    const relFile = path.join(pkgDir, "tests", `${shard.name}.rs`);
+    const rawSrc = sources.get(t.path).toString("utf8");
+    fs.writeFileSync(relFile, renderSoloTestSource(t, rawSrc));
+
+    const manifestPath = path.join(pkgDir, "Cargo.toml");
+    fs.writeFileSync(manifestPath, cargoLines.join("\n"));
+    fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
+    manifestByShard.set(shard.name, manifestPath);
+  }
+
+  return manifestByShard;
 }
 
 function parseCargoMiresOutput(output) {
@@ -770,7 +1005,12 @@ async function runRefTargetShard({
   verbose,
 }) {
   const triple = refTargetTriple(refTarget);
-  const env = { ...process.env, CARGO_TERM_COLOR: "never", CARGO_NET_OFFLINE: "true" };
+  const env = {
+    ...process.env,
+    CARGO_TERM_COLOR: "never",
+    CARGO_NET_OFFLINE: "true",
+    RUST_BACKTRACE: "0",
+  };
   delete env.CARGO_INCREMENTAL;
   delete env.RUSTUP_TOOLCHAIN;
   delete env.RUSTC_WRAPPER;
@@ -884,6 +1124,279 @@ async function runRefTargetShard({
   };
 }
 
+function extractMiresFailureStdout(stdout, testId) {
+  const lines = stripAnsi(stdout).split("\n");
+  const marker = `---- ${testId} stdout ----`;
+  const idx = lines.findIndex((l) => l.trim() === marker);
+  if (idx === -1) return "";
+  const out = [];
+  for (let i = idx + 1; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t === "failures:" || t.startsWith("test result: ") || /^---- .+ stdout ----$/.test(t)) {
+      break;
+    }
+    out.push(lines[i].replace(/\r$/, ""));
+  }
+  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  return out.join("\n");
+}
+
+function extractMiresRuntimeOutput(stdout, stderr) {
+  const cleanOut = stripAnsi(stdout);
+  const runIdx = cleanOut.search(/^running \d+ tests?$/m);
+  const rtOut = runIdx >= 0 ? cleanOut.slice(runIdx) : cleanOut;
+
+  const cleanErr = stripAnsi(stderr);
+  const finMatches = [...cleanErr.matchAll(/^\s*Finished `[^`]+` profile.*$/gm)];
+  let rtErr = cleanErr;
+  if (finMatches.length > 0) {
+    const last = finMatches[finMatches.length - 1];
+    rtErr = cleanErr.slice(last.index + last[0].length);
+  }
+  // Remove cargo-mires summary line so it cannot mask or match runtime patterns.
+  rtErr = rtErr.replace(/^error: test failed \([^\n]*\)\s*$/gm, "");
+  return `${rtOut}\n${rtErr}`;
+}
+
+function extractPanicMessage(block, isMires) {
+  if (!block) return null;
+  const lines = block.split("\n");
+  const hdrRe = isMires
+    ? /^thread '[^']+' panicked(?: at .*)?:$/
+    : /^thread '[^']+'(?:\s+\(\d+\))? panicked at .+:$/;
+  const start = lines.findIndex((l) => hdrRe.test(l));
+  if (start === -1) return null;
+  const msg = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (
+      /^note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace$/.test(
+        lines[i],
+      ) ||
+      lines[i] === "stack backtrace:"
+    ) {
+      break;
+    }
+    msg.push(lines[i]);
+  }
+  while (msg.length > 0 && msg[msg.length - 1] === "") msg.pop();
+  return msg.join("\n");
+}
+
+async function runFailShard({
+  cargoMires,
+  miresRoot,
+  manifestPath,
+  targetDir,
+  profile,
+  witness,
+  compareStdout,
+  refTarget,
+  shard,
+  nativeOnly,
+  verbose,
+  env,
+}) {
+  const started = Date.now();
+  const t = shard.tests[0];
+  const mismatches = [];
+
+  // 1. Run reference target (must compile cleanly and fail at runtime via Rust panic unwind).
+  const refRes = await runRefTargetShard({
+    manifestPath,
+    targetDir: nativeOnly ? targetDir : `${targetDir}-ref-${refTarget}`,
+    profile,
+    shard,
+    refTarget,
+    compareStdout: true,
+    verbose,
+  });
+
+  if (refRes.error) {
+    mismatches.push(`reference build failed: ${refRes.error}`);
+  }
+  const isWasiRef = refTarget === "wasm32-wasip1";
+  const refOutcome = refRes.outcomes.get(t.id);
+  const refWasiTrapped =
+    isWasiRef &&
+    (refRes.wasiAbortedTests.has(t.id) ||
+      /WebAssembly trap: unreachable/.test(refRes.combined));
+  if (!refRes.error) {
+    if (refRes.exitCode === 0) {
+      mismatches.push(`${shard.name}::${t.id}: reference ${refTarget} exited 0 (expected run-fail panic)`);
+    } else if (!isWasiRef && refOutcome !== "FAILED") {
+      mismatches.push(`${shard.name}::${t.id}: reference ${refTarget} outcome=${refOutcome ?? "MISSING"} (expected FAILED)`);
+    } else if (isWasiRef && refOutcome !== "FAILED" && !refWasiTrapped) {
+      mismatches.push(`${shard.name}::${t.id}: reference wasm32-wasip1 did not panic/trap`);
+    }
+  }
+
+  const refBlock = refRes.testStdout.get(t.id) ?? "";
+  const refRuntimeCombined = `${refBlock}\n${refRes.combined}`;
+  const nativePanicMsg = extractPanicMessage(refBlock, false);
+
+  if (!isWasiRef && !refRes.error) {
+    for (const pat of t.errorPatterns ?? []) {
+      if (!refRuntimeCombined.includes(pat)) {
+        mismatches.push(
+          `${shard.name}::${t.id}: reference ${refTarget} output missing error-pattern ${JSON.stringify(pat)}`,
+        );
+      }
+    }
+  }
+
+  if (nativeOnly) {
+    const durationMs = Date.now() - started;
+    const ok = mismatches.length === 0;
+    if (!ok && !verbose) {
+      process.stderr.write(`\n--- FAILURE LOG (run-fail): ${shard.name} [${profile}/${refTarget}] ---\n`);
+      process.stderr.write(`Mismatches (${mismatches.length}):\n  ${mismatches.join("\n  ")}\n`);
+      process.stderr.write((refRes.error ?? refRes.combined).slice(-2000));
+      process.stderr.write(`\n--- END FAILURE LOG ---\n`);
+    }
+    return {
+      shard: shard.name,
+      edition: shard.edition,
+      solo: true,
+      mode: "run-fail",
+      categories: [t.category],
+      expected: 1,
+      profile,
+      ok,
+      exitCode: ok ? 0 : 1,
+      durationMs,
+      passed: ok ? 1 : 0,
+      failed: ok ? 0 : 1,
+      ignored: 0,
+      wasiAbortSkipped: 0,
+      diffMatched: ok,
+      diffTotal: 1,
+      failedTests: ok ? [] : [t.id],
+      mismatches,
+      ...(ok ? {} : { errorTail: (mismatches.join("\n") || refRes.combined).slice(-2000) }),
+    };
+  }
+
+  // 2. Compile & run Mires (default cargo-mires test uses --panic unwind --panic-fmt full).
+  const miresArgs = [
+    "mires",
+    "test",
+    "--manifest-path",
+    manifestPath,
+    "--target-dir",
+    targetDir,
+    "--mires-root",
+    miresRoot,
+    "--test",
+    shard.name,
+  ];
+  if (profile !== "dev") miresArgs.push("--profile", profile);
+  const miresEnv = { ...env, MIRES_WITNESS_CHECK: witness };
+  const miresExec = await execAsync(cargoMires, miresArgs, {
+    env: miresEnv,
+    streamVerbose: verbose,
+  });
+  const miresParsed = parseMiresLibtestOutput(miresExec.stdout);
+  const miresOutcome = miresParsed.outcomes.get(t.id);
+  const miresBlock = extractMiresFailureStdout(miresExec.stdout, t.id);
+  const miresRuntimeCombined = extractMiresRuntimeOutput(miresExec.stdout, miresExec.stderr);
+  const miresPanicMsg = extractPanicMessage(miresBlock, true);
+
+  // Distinguish compile/link failure from expected runtime panic exit.
+  const miresCompiledAndRan = /running \d+ tests?/.test(stripAnsi(miresExec.stdout));
+  if (!miresCompiledAndRan) {
+    mismatches.push(`${shard.name}::${t.id}: Mires failed to compile or run (exit=${miresExec.code})`);
+  } else {
+    if (miresExec.code === 0) {
+      mismatches.push(`${shard.name}::${t.id}: Mires exited 0 (expected non-zero run-fail panic)`);
+    }
+    if (miresOutcome !== "FAILED") {
+      mismatches.push(`${shard.name}::${t.id}: Mires outcome=${miresOutcome ?? "MISSING"} (expected FAILED)`);
+    }
+
+    // Reject JS engine crashes and Mires runtime-guard aborts disguised as failures.
+    if (
+      /runtime error: mires:/.test(miresRuntimeCombined) ||
+      /mires: entered unreachable code/.test(miresRuntimeCombined) ||
+      /\b(?:TypeError|ReferenceError|RangeError|SyntaxError):/.test(miresRuntimeCombined)
+    ) {
+      mismatches.push(
+        `${shard.name}::${t.id}: Mires hit a runtime abort or JS exception instead of Rust panic unwind`,
+      );
+    }
+    const nativeDoublePanic = /panic in a destructor during cleanup/.test(refRuntimeCombined);
+    const miresDoublePanic = /panic in a destructor during cleanup/.test(miresRuntimeCombined);
+    if (miresDoublePanic && !nativeDoublePanic) {
+      mismatches.push(`${shard.name}::${t.id}: Mires hit unexpected double-panic abort`);
+    }
+
+    // Verify Rust panic unwind & panic message parity.
+    if (!isWasiRef && nativePanicMsg !== null) {
+      if (miresPanicMsg === null) {
+        mismatches.push(
+          `${shard.name}::${t.id}: Mires missing default Rust panic output (native panicked with ${JSON.stringify(nativePanicMsg)})`,
+        );
+      } else if (miresPanicMsg !== nativePanicMsg) {
+        mismatches.push(
+          `${shard.name}::${t.id}: panic message mismatch:\n    -ref  : ${JSON.stringify(nativePanicMsg)}\n    +mires: ${JSON.stringify(miresPanicMsg)}`,
+        );
+      }
+    }
+
+    // Verify all upstream `//@ error-pattern:` directives appear in Mires runtime output.
+    for (const pat of t.errorPatterns ?? []) {
+      if (!miresRuntimeCombined.includes(pat)) {
+        mismatches.push(
+          `${shard.name}::${t.id}: Mires runtime output missing error-pattern ${JSON.stringify(pat)}`,
+        );
+      }
+    }
+
+    // Verify stdout emitted before panic (when compareStdout is enabled and native didn't mix stderr).
+    if (compareStdout && !isWasiRef && nativePanicMsg !== null) {
+      const miresPreStdout = miresParsed.testStdout.get(t.id) ?? "";
+      const refPreStdout = stripNativePanicHook(refBlock);
+      // Only compare if native did not capture eprintln! after panic (which goes to Mires stderr).
+      if (miresPreStdout && !refPreStdout.includes(miresPreStdout)) {
+        mismatches.push(
+          `${shard.name}::${t.id}: pre-panic stdout mismatch:\n${formatStdoutDiff(refPreStdout, miresPreStdout)}`,
+        );
+      }
+    }
+  }
+
+  const durationMs = Date.now() - started;
+  const ok = mismatches.length === 0;
+  const combined = `${miresExec.stdout}\n${miresExec.stderr}\n${refRes.combined}`;
+  if (!ok && !verbose) {
+    process.stderr.write(`\n--- FAILURE LOG (run-fail): ${shard.name} [${profile}/${refTarget}] ---\n`);
+    process.stderr.write(`Mismatches (${mismatches.length}):\n  ${mismatches.join("\n  ")}\n`);
+    process.stderr.write(combined.slice(-3000));
+    process.stderr.write(`\n--- END FAILURE LOG ---\n`);
+  }
+
+  return {
+    shard: shard.name,
+    edition: shard.edition,
+    solo: true,
+    mode: "run-fail",
+    categories: [t.category],
+    expected: 1,
+    profile,
+    ok,
+    exitCode: ok ? 0 : 1,
+    durationMs,
+    passed: ok ? 1 : 0,
+    failed: ok ? 0 : 1,
+    ignored: 0,
+    wasiAbortSkipped: 0,
+    diffMatched: ok,
+    diffTotal: 1,
+    failedTests: ok ? [] : [t.id],
+    mismatches,
+    ...(ok ? {} : { errorTail: (mismatches.join("\n") || combined).slice(-2000) }),
+  };
+}
+
 async function runShard({
   cargoMires,
   miresRoot,
@@ -901,6 +1414,24 @@ async function runShard({
   const env = { ...process.env };
   delete env.CARGO_INCREMENTAL;
   env.CARGO_NET_OFFLINE = "true";
+  env.RUST_BACKTRACE = "0";
+
+  if (shard.mode === "run-fail") {
+    return runFailShard({
+      cargoMires,
+      miresRoot,
+      manifestPath,
+      targetDir,
+      profile,
+      witness,
+      compareStdout,
+      refTarget,
+      shard,
+      nativeOnly,
+      verbose,
+      env,
+    });
+  }
 
   if (nativeOnly && refTarget !== "native") {
     const refRes = await runRefTargetShard({
@@ -1168,8 +1699,12 @@ function renderScorecard(receipt) {
   lines.push(
     `- **Upstream**: \`rust-lang/rust@${receipt.rustcCommit.slice(0, 12)}\` (\`${receipt.rustcToolchain}\`) | **Tier**: \`${receipt.tier}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Ref Target**: \`${receipt.refTarget}\` | **Stdout Parity**: \`${receipt.compareStdout ? "on" : "off"}\` | **Witness**: \`${receipt.witnessCheck}\` | **Mires Commit**: \`${receipt.gitSha}\``,
   );
+  const auxSummary =
+    receipt.totals.auxBuildTests || receipt.totals.runFailTests
+      ? `, ${receipt.totals.auxBuildTests} \`aux-build\` + ${receipt.totals.runFailTests} \`run-fail\``
+      : "";
   lines.push(
-    `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity)**" : "**FAIL**"} — **${receipt.totals.passed} passed**, ${receipt.totals.failed} failed, ${receipt.totals.ignored} ignored across **${receipt.totals.uniqueTests} unmodified upstream tests** (${receipt.totals.rustcUiTests} \`tests/ui\` + ${receipt.totals.miriPassTests} \`miri/tests/pass\`, ${receipt.totals.shards} shards, ${receipt.totals.skippedTests} manifest skips / ${receipt.totals.discoveredBugs} discovered bugs, wall time ${formatDuration(receipt.totals.durationMs)})`,
+    `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity)**" : "**FAIL**"} — **${receipt.totals.passed} passed**, ${receipt.totals.failed} failed, ${receipt.totals.ignored} ignored across **${receipt.totals.uniqueTests} unmodified upstream tests** (${receipt.totals.rustcUiTests} \`tests/ui\` + ${receipt.totals.miriPassTests} \`miri/tests/pass\`${auxSummary}, ${receipt.totals.shards} shards, ${receipt.totals.skippedTests} manifest skips / ${receipt.totals.discoveredBugs} discovered bugs, wall time ${formatDuration(receipt.totals.durationMs)})`,
   );
   lines.push("");
   lines.push("## Profile Summary");
@@ -1221,6 +1756,8 @@ async function main() {
     const filters = opts.only;
     selectedTests = selectedTests.filter((t) =>
       filters.some((f) => {
+        if (f === "aux-build") return Boolean(t.auxBuilds && t.auxBuilds.length > 0);
+        if (f === "run-fail") return t.mode === "run-fail";
         if (knownCategories.has(f)) return t.category === f;
         if (knownSources.has(f)) return t.source === f;
         return t.id === f || t.path === f || t.path.includes(f);
@@ -1238,13 +1775,15 @@ async function main() {
   fs.mkdirSync(opts.outDir, { recursive: true });
   const workRoot = path.join(REPO_ROOT, "target", "oracle-work", "rustc-ui-upstream-work");
   fs.mkdirSync(workRoot, { recursive: true });
-  const manifestByEdition = materializeHarness(workRoot, shards, sources);
+  const manifestByShard = materializeHarness(workRoot, shards, sources);
 
   const rustcUiCount = selectedTests.filter((t) => t.source === "rustc-ui").length;
   const miriPassCount = selectedTests.filter((t) => t.source === "miri-pass").length;
+  const auxBuildCount = selectedTests.filter((t) => t.auxBuilds && t.auxBuilds.length > 0).length;
+  const runFailCount = selectedTests.filter((t) => t.mode === "run-fail").length;
 
   console.log(
-    `==> Mires Upstream rustc-ui & miri-pass Differential Oracle (tier=${opts.tier}, tests=${selectedTests.length} [${rustcUiCount} tests/ui + ${miriPassCount} miri/pass], shards=${shards.length}, profiles=${opts.profiles.join(",")}, ref=${opts.refTarget}, compare-stdout=${opts.compareStdout ? "on" : "off"}, witness=${opts.witness}, jobs=${opts.jobs}${opts.nativeOnly ? ", NATIVE-ONLY" : ""})`,
+    `==> Mires Upstream rustc-ui & miri-pass Differential Oracle (tier=${opts.tier}, tests=${selectedTests.length} [${rustcUiCount} tests/ui + ${miriPassCount} miri/pass; ${auxBuildCount} aux-build, ${runFailCount} run-fail], shards=${shards.length}, profiles=${opts.profiles.join(",")}, ref=${opts.refTarget}, compare-stdout=${opts.compareStdout ? "on" : "off"}, witness=${opts.witness}, jobs=${opts.jobs}${opts.nativeOnly ? ", NATIVE-ONLY" : ""})`,
   );
 
   const overallStart = Date.now();
@@ -1271,7 +1810,7 @@ async function main() {
     const firstRes = await runShard({
       cargoMires: opts.cargoMires,
       miresRoot: opts.miresRoot,
-      manifestPath: manifestByEdition.get(warmupShard.edition),
+      manifestPath: manifestByShard.get(warmupShard.name),
       targetDir: path.join(workRoot, `target-${profile}-w0`),
       profile,
       witness: opts.witness,
@@ -1293,7 +1832,7 @@ async function main() {
         const r = await runShard({
           cargoMires: opts.cargoMires,
           miresRoot: opts.miresRoot,
-          manifestPath: manifestByEdition.get(shard.edition),
+          manifestPath: manifestByShard.get(shard.name),
           targetDir,
           profile,
           witness: opts.witness,
@@ -1349,6 +1888,8 @@ async function main() {
       uniqueTests: selectedTests.length,
       rustcUiTests: rustcUiCount,
       miriPassTests: miriPassCount,
+      auxBuildTests: auxBuildCount,
+      runFailTests: runFailCount,
       shards: shards.length,
       runs: runs.length,
       passed: runs.reduce((s, r) => s + r.passed, 0),

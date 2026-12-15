@@ -29,7 +29,9 @@ use crate::plan::bstr_abi::{self, BstrAugmentCx};
 use crate::plan::names::{synthesized_static_item, NamePool};
 use mires_object::ident::push_json_string as push_string;
 
-use super::rewrite::{rewrite_callee_with, rewrite_calls, unbox_scalar_ref_cells};
+use super::rewrite::{
+    rewrite_callee_with_dynamic_witness, rewrite_calls_with_dynamic_witness, unbox_scalar_ref_cells,
+};
 use super::shapes::{
     build_ref_pointees, find_u32_type, flat_param_fallback_without_closure_flat,
     flat_param_with_opaque, flat_result_with_opaque, has_store_view_ty, niche_payload_needs_clone,
@@ -1407,7 +1409,8 @@ impl AbiPlan {
     fn rewrite_entries<'a>(
         &self,
         funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-        lookup_types: impl Fn(&JsName) -> Option<&'a TypeTable> + Sync,
+        emit_dynamic_witness: bool,
+        lookup_interns: impl Fn(&JsName) -> Option<&'a crate::jir::interns::Interns> + Sync,
     ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
         if self.flat.is_empty() {
             return funcs
@@ -1441,7 +1444,7 @@ impl AbiPlan {
                 .then(|| self.flat.get(&vf.item))
                 .flatten();
             let is_touched = self.touched.contains(&name);
-            let Some(types) = lookup_types(&name) else {
+            let Some(interns) = lookup_interns(&name) else {
                 return (
                     name,
                     Err(Decline::Lower(LowerDecline::Other {
@@ -1451,6 +1454,7 @@ impl AbiPlan {
                     })),
                 );
             };
+            let types = &interns.types;
             let carriers = vf.carrier_policy();
             let verified = vf
                 .try_rewrite_to_abi(types, carriers, |func| {
@@ -1473,10 +1477,22 @@ impl AbiPlan {
                         }
                     }
                     if let Some(sig) = callee_sig {
-                        rewrite_callee_with(func, sig, Some(types));
+                        rewrite_callee_with_dynamic_witness(
+                            func,
+                            sig,
+                            Some(types),
+                            Some(interns),
+                            emit_dynamic_witness,
+                        );
                     }
                     if is_touched {
-                        rewrite_calls(func, self, Some(types));
+                        rewrite_calls_with_dynamic_witness(
+                            func,
+                            self,
+                            Some(types),
+                            Some(interns),
+                            emit_dynamic_witness,
+                        );
                         unbox_scalar_ref_cells(func, types);
                     }
                 })
@@ -1516,12 +1532,11 @@ impl AbiPlan {
         source_table: &BTreeMap<JsName, LinkItem>,
         clone_items: &BTreeMap<JsName, LinkItem>,
     ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
-        self.rewrite_entries(funcs, |name| {
+        self.rewrite_entries(funcs, false, |name| {
             clone_items
                 .get(name)
                 .or_else(|| source_table.get(name))
                 .and_then(|item| item.jir.interns())
-                .map(|interns| &interns.types)
         })
     }
 
@@ -1533,19 +1548,10 @@ impl AbiPlan {
         funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         table: &BTreeMap<JsName, LinkItem>,
     ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
-        self.rewrite_entries(funcs, |name| type_table(table, name))
+        self.rewrite_entries(funcs, crate::opt::dynamic_witness::enabled(), |name| {
+            table.get(name).and_then(|item| item.jir.interns())
+        })
     }
-}
-
-/// The type table of the object `name` was read from.
-pub(super) fn type_table<'a>(
-    table: &'a BTreeMap<JsName, LinkItem>,
-    name: &JsName,
-) -> Option<&'a TypeTable> {
-    table
-        .get(name)
-        .and_then(|item| item.jir.interns())
-        .map(|interns| &interns.types)
 }
 
 /// Validates the eager physical summary against the decoded body before a planner may consume it.

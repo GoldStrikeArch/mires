@@ -11,10 +11,28 @@ globalThis.__rt.nstr_with_cap = (cap) => {
   return { s: "", cap: cap };
 };
 
+globalThis.__rt._nstr_grow_cap = (s, req) => {
+  let cap = s.cap * 2;
+  if (req > cap) cap = req;
+  if (cap < 8) cap = 8;
+  s.cap = cap > 2147483647 ? 2147483647 : cap;
+};
+
+globalThis.__rt.nstr_grow = (s) => {
+  const req = s.s.length;
+  if (req > s.cap) globalThis.__rt._nstr_grow_cap(s, req);
+};
+
+globalThis.__rt.nstr_push = (s, rhs) => {
+  s.s += rhs;
+  const req = s.s.length;
+  if (req > s.cap) globalThis.__rt._nstr_grow_cap(s, req);
+};
+
 globalThis.__rt.nstr_reserve = (s, add) => {
   const req = s.s.length + add;
   if (req > 2147483647) globalThis.__rt._cap_overflow();
-  if (req > s.cap) s.cap = req;
+  if (req > s.cap) globalThis.__rt._nstr_grow_cap(s, req);
 };
 
 globalThis.__rt.nstr_into_vec = (s) => {
@@ -304,6 +322,13 @@ globalThis.__rt.nv_box_track_slot = (b, i, x) => {
   b[i] = x;
   if (x !== null && typeof x === "object" && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(x, { $b: b, $o: i });
 };
+globalThis.__rt._nv_alias_of = null;
+globalThis.__rt._nv_transfer_identity = (src, dst) => {
+  if (src === dst) return;
+  if (globalThis.__rt._nv_alias_of === null) globalThis.__rt._nv_alias_of = new WeakMap();
+  globalThis.__rt._nv_alias_of.set(src, dst);
+  if (globalThis.__rt._addr_on_transfer !== null) globalThis.__rt._addr_on_transfer(src, dst);
+};
 globalThis.__rt.nv_from_raw_ta = (ptr, len, cap, k) => {
   if (cap === 0) return { buf: globalThis.__rt._nv_et(k), len: 0 };
   const Ctor = globalThis.__rt._nv_ctors[k];
@@ -321,6 +346,21 @@ globalThis.__rt.nv_from_raw_ta = (ptr, len, cap, k) => {
     const src = ptr.$b;
     const off = ptr.$o | 0;
     for (let i = 0; i < len; i++) nb[i] = src[off + i];
+  }
+  if (
+    ptr &&
+    typeof ptr === "object" &&
+    ptr.$o === 0 &&
+    ptr.$s === undefined &&
+    ptr.$pr === undefined &&
+    ptr.$bo === undefined &&
+    ptr.$f === undefined &&
+    ptr.$b !== null &&
+    typeof ptr.$b === "object" &&
+    (!_has_views || ptr.$b[globalThis.__rt._view_sym] === undefined) &&
+    !(_has_dangling && ptr.$b.length === 0 && globalThis.__rt._dangling_of.has(ptr.$b))
+  ) {
+    globalThis.__rt._nv_transfer_identity(ptr.$b, nb);
   }
   return { buf: nb, len: len };
 };
@@ -340,6 +380,21 @@ globalThis.__rt.nv_from_raw_arr = (ptr, len, cap, align) => {
     const src = ptr.$b;
     const off = ptr.$o | 0;
     for (let i = 0; i < len; i++) nb[i] = src[off + i];
+  }
+  if (
+    ptr &&
+    typeof ptr === "object" &&
+    ptr.$o === 0 &&
+    ptr.$s === undefined &&
+    ptr.$pr === undefined &&
+    ptr.$bo === undefined &&
+    ptr.$f === undefined &&
+    ptr.$b !== null &&
+    typeof ptr.$b === "object" &&
+    (!_has_views || ptr.$b[globalThis.__rt._view_sym] === undefined) &&
+    !(_has_dangling && ptr.$b.length === 0 && globalThis.__rt._dangling_of.has(ptr.$b))
+  ) {
+    globalThis.__rt._nv_transfer_identity(ptr.$b, nb);
   }
   return { buf: nb, len: len };
 };

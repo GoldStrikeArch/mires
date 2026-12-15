@@ -522,6 +522,8 @@ define_runtime_registry! {
         // -----------------------------------------------------------------------------------------
         DetachStrMemo => ("detach_str_memo", WRITE, true, arity!(1)),
         NstrWithCap => ("nstr_with_cap", ALLOC_THROW, true, arity!(1)),
+        NstrGrow => ("nstr_grow", READ_WRITE, true, arity!(1)),
+        NstrPush => ("nstr_push", READ_WRITE_ALLOC, true, arity!(2)),
         NstrReserve => ("nstr_reserve", READ_WRITE_THROW, true, arity!(2)),
         NstrIntoVec => ("nstr_into_vec", READ_ALLOC, true, arity!(1)),
         NstrIntoNvec => ("nstr_into_nvec", READ_ALLOC, true, arity!(1)),
@@ -580,6 +582,8 @@ define_runtime_registry! {
         JsNowMs => ("js_now_ms", READ, false, arity!(0)),
         JsEpochMs => ("js_epoch_ms", READ, false, arity!(0)),
         JsGetrandomBytes => ("js_getrandom_bytes", READ_WRITE_ALLOC, false, arity!(2)),
+        JsRofsOp => ("js_rofs_op", READ_WRITE_ALLOC, false, arity!(2)),
+        JsRofsTake => ("js_rofs_take", READ_WRITE_ALLOC, false, arity!(2)),
         JsLogI32 => ("js_log_i32", WRITE_THROW, false, arity!(1)),
         JsLogI64 => ("js_log_i64", WRITE_THROW, false, arity!(1)),
         JsLogF64 => ("js_log_f64", WRITE_THROW, false, arity!(1)),

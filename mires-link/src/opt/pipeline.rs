@@ -640,22 +640,11 @@ fn run<T: PipelineTarget>(
 
     if runs_dce {
         let (next, forwarded) =
-            target.run_step(cx, JirPass::SliceForward, &mut any_changed, |func| {
-                let forwarded = super::slice_forward::run(func, table);
-                if forwarded > 0 {
-                    PassResult::Changed(forwarded)
-                } else {
-                    PassResult::Unchanged(0)
-                }
-            })?;
+            run_slice_forward(target, cx, &dce_options, stats, &mut any_changed)?;
         target = next;
-        if forwarded > 0 {
+        if forwarded {
             pea_clean = false;
             promote_clean = false;
-            let (next, dce_changed) =
-                run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
-            target = next;
-            stats.ast_dce_changed |= dce_changed;
         }
     }
 
@@ -751,6 +740,9 @@ fn run<T: PipelineTarget>(
     if runs_dce {
         target = run_memo_slots(target, cx, &dce_options, stats, &mut any_changed)?;
     }
+    if cx.mode.dynamic_witness() {
+        target = run_enum_repr_dynamic_witness(target, cx, &mut any_changed)?;
+    }
     if runs_pea && cx.mode.sinks_pure_ops() {
         let (next, sunk) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
             let sunk = crate::profile::time("opt.sink_pure", || {
@@ -769,6 +761,58 @@ fn run<T: PipelineTarget>(
         }
     }
     Ok((target, any_changed))
+}
+
+/// Forwards indexed slice borrows and runs follow-up DCE when any borrow was rewritten.
+fn run_slice_forward<T: PipelineTarget>(
+    mut target: T,
+    cx: &PipelineCx<'_>,
+    dce_options: &dce::Options<'_>,
+    stats: &mut OptStats,
+    any_changed: &mut bool,
+) -> Result<(T, bool), Decline> {
+    let emit_dw = cx.mode.dynamic_witness();
+    let (next, forwarded) = target.run_step(cx, JirPass::SliceForward, any_changed, |func| {
+        let forwarded = super::slice_forward::run_with_dynamic_witness(
+            func,
+            cx.table,
+            Some(cx.interns),
+            emit_dw,
+        );
+        if forwarded > 0 {
+            PassResult::Changed(forwarded)
+        } else {
+            PassResult::Unchanged(0)
+        }
+    })?;
+    target = next;
+    if forwarded > 0 {
+        let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+        target = next;
+        stats.ast_dce_changed |= dce_changed;
+        Ok((target, true))
+    } else {
+        Ok((target, false))
+    }
+}
+
+/// Materializes `plan::enum_repr` dynamic shadow witnesses when `MIRES_DYNAMIC_WITNESS=1`.
+fn run_enum_repr_dynamic_witness<T: PipelineTarget>(
+    target: T,
+    cx: &PipelineCx<'_>,
+    any_changed: &mut bool,
+) -> Result<T, Decline> {
+    let (next, _) = target.run_step(cx, JirPass::Dce, any_changed, |func| {
+        let emitted = crate::profile::time("opt.dynamic_witness.enum_repr", || {
+            super::dynamic_witness::materialize_enum_repr_checks(func, cx.table, Some(cx.interns))
+        });
+        if emitted {
+            PassResult::Changed(true)
+        } else {
+            PassResult::Unchanged(false)
+        }
+    })?;
+    Ok(next)
 }
 
 /// Compacts dead React memo-cache slots and follows up with cleanup DCE when slots were removed.

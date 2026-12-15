@@ -28,7 +28,7 @@ use crate::lower::semantic_ops;
 use mires_runtime::rt_helper::EffectMask;
 
 use super::cfg::Cfg;
-use super::dynamic_witness::{self, ClonedHelper, LicmShadowSite};
+use super::dynamic_witness::{self, ClonedHelper, LicmShadowSite, WitnessPass};
 use super::gvn::{
     is_cse_result_ty, is_pure_str_to_bytes_cast, is_safe_ref_place, may_mutate_memory,
     normalize_place_path, peeled_desc, places_provably_disjoint, scan_defs_and_flags, DefsTable,
@@ -140,6 +140,11 @@ pub(crate) fn run_with_dynamic_witness(
 
     let mut changed = false;
     let mut hoisted_moved_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let shadow_protected = if emit_dynamic_witness {
+        dynamic_witness::collect_shadow_protected(func, interns)
+    } else {
+        dynamic_witness::ShadowProtected::default()
+    };
     let emit_shadows = emit_dynamic_witness && dynamic_witness::find_bool_ty(table).is_some();
     let mut all_shadows: Vec<LicmShadowSite> = Vec::new();
     let mut shadow_seq = 0usize;
@@ -175,6 +180,9 @@ pub(crate) fn run_with_dynamic_witness(
         let mut loop_new_shadows: Vec<(RBlockId, usize, LicmShadowSite)> = Vec::new();
 
         for &bb in &rpo_loop_blocks {
+            if shadow_protected.blocks.contains(&bb) {
+                continue;
+            }
             let guar_limit = guaranteed_ops.get(&bb).copied().unwrap_or(0);
             let op_count = func.blocks[bb].plain_ops.len();
             for op_idx in 0..op_count {
@@ -185,6 +193,9 @@ pub(crate) fn run_with_dynamic_witness(
                 let Some(res) = op.result else {
                     continue;
                 };
+                if shadow_protected.values.contains(&res) {
+                    continue;
+                }
                 if (val_flags[res] & FLAG_MUTATED) != 0 {
                     continue;
                 }
@@ -234,6 +245,7 @@ pub(crate) fn run_with_dynamic_witness(
                     if let Some(site) = build_licm_shadow_site(
                         func,
                         table,
+                        interns,
                         bb,
                         op,
                         res,
@@ -364,18 +376,21 @@ pub(crate) fn run_with_dynamic_witness(
     changed
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs an LICM dynamic shadow check site with optional interns for JsString classification"
+)]
 fn build_licm_shadow_site(
     func: &Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
     bb: RBlockId,
     op: &Op,
     res: ValueId,
     pending_consts: &[(RBlockId, usize, ValueId)],
     seq: usize,
 ) -> Option<LicmShadowSite> {
-    if !is_shadow_checked_licm_read(op) {
-        return None;
-    }
+    let pass = shadow_checked_licm_pass(func, table, interns, op)?;
     let res_def = func.values[res];
     if res_def.carrier != Carrier::Baseline
         || !dynamic_witness::is_checkable_scalar_ty(table, res_def.ty)
@@ -399,6 +414,7 @@ fn build_licm_shadow_site(
         None
     };
     Some(LicmShadowSite {
+        pass,
         block: bb,
         insert_at: 0,
         seq,
@@ -433,7 +449,12 @@ fn commit_loop_shadow_sites(
     }
 }
 
-fn is_shadow_checked_licm_read(op: &Op) -> bool {
+fn shadow_checked_licm_pass(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    op: &Op,
+) -> Option<WitnessPass> {
     match &op.kind {
         OpKind::Deref(_)
         | OpKind::CellLoad(_)
@@ -442,13 +463,25 @@ fn is_shadow_checked_licm_read(op: &Op) -> bool {
         | OpKind::Unary {
             op: UnaryOp::PtrMetadata,
             ..
-        } => true,
+        } => Some(WitnessPass::Licm),
         OpKind::Call {
             semantic: CallSemantic::Standard(std_op),
             args,
             ..
-        } => args.len() == 1 && StdReadOp::from_standard(*std_op).is_some(),
-        _ => false,
+        } if args.len() == 1 && StdReadOp::from_standard(*std_op).is_some() => {
+            Some(WitnessPass::Licm)
+        }
+        OpKind::Call {
+            semantic: semantic @ CallSemantic::Host(_),
+            args,
+            ..
+        } if interns
+            .and_then(|i| classify_pure_js_string_op(func, table, i, semantic, args, op.result))
+            .is_some() =>
+        {
+            Some(WitnessPass::JsString)
+        }
+        _ => None,
     }
 }
 

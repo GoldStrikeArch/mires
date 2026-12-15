@@ -138,32 +138,39 @@ impl JsCx<'_> {
                 };
                 let s = self.expr_of(*s_v)?;
                 let rhs = self.expr_of(*rhs_v)?;
-                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(
-                    jsast::compound_assign(
+                let stmt = if self.heap().string_capacity_observed {
+                    jsast::expr_stmt(shim_call(ShimHelper::NstrPush, vec![s, rhs]))
+                } else {
+                    jsast::expr_stmt(jsast::compound_assign(
                         jsast::CompoundOp::Add,
                         jsast::AssignTarget::member(s, "s"),
                         rhs,
-                    ),
-                )])))
+                    ))
+                };
+                Ok(Some(Lowered::Done(vec![stmt])))
             }
             StandardOperation::NativeStrPush => {
                 let [s_v, ch_v] = args else {
                     return Ok(None);
                 };
                 let s = self.expr_of(*s_v)?;
+                let track_cap = self.heap().string_capacity_observed;
                 if let Some(c) = self.const_scalar_u128(*ch_v) {
                     if let Some(ch) = u32::try_from(c).ok().and_then(char::from_u32) {
                         let mut buf = [0u8; 4];
                         let piece =
                             crate::lower::bstr::ByteStrExpr::literal(ch.encode_utf8(&mut buf))
                                 .into_expr();
-                        return Ok(Some(Lowered::Done(vec![jsast::expr_stmt(
-                            jsast::compound_assign(
+                        let stmt = if track_cap {
+                            jsast::expr_stmt(shim_call(ShimHelper::NstrPush, vec![s, piece]))
+                        } else {
+                            jsast::expr_stmt(jsast::compound_assign(
                                 jsast::CompoundOp::Add,
                                 jsast::AssignTarget::member(s, "s"),
                                 piece,
-                            ),
-                        )])));
+                            ))
+                        };
+                        return Ok(Some(Lowered::Done(vec![stmt])));
                     }
                 }
                 let mut setup = Vec::new();
@@ -175,11 +182,16 @@ impl JsCx<'_> {
                     jsast::method_call(jsast::id("String"), "fromCharCode", vec![ch.clone()]),
                     shim_call(ShimHelper::BstrChar, vec![ch]),
                 );
-                setup.push(jsast::expr_stmt(jsast::compound_assign(
-                    jsast::CompoundOp::Add,
-                    jsast::AssignTarget::member(s, "s"),
-                    piece,
-                )));
+                let stmt = if track_cap {
+                    jsast::expr_stmt(shim_call(ShimHelper::NstrPush, vec![s, piece]))
+                } else {
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(s, "s"),
+                        piece,
+                    ))
+                };
+                setup.push(stmt);
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::NativeStrClear => {
@@ -237,9 +249,12 @@ impl JsCx<'_> {
                     tail,
                 );
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(s, "s"),
+                    jsast::AssignTarget::member(s.clone(), "s"),
                     concat,
                 ));
+                if self.heap().string_capacity_observed {
+                    setup.push(jsast::expr_stmt(shim_call(ShimHelper::NstrGrow, vec![s])));
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::NativeStrExtendWithin => {
@@ -255,11 +270,16 @@ impl JsCx<'_> {
                 let end = self.bind_atom(end_expr, &mut setup);
                 let sub =
                     jsast::method_call(jsast::member(s.clone(), "s"), "slice", vec![start, end]);
-                setup.push(jsast::expr_stmt(jsast::compound_assign(
-                    jsast::CompoundOp::Add,
-                    jsast::AssignTarget::member(s, "s"),
-                    sub,
-                )));
+                let stmt = if self.heap().string_capacity_observed {
+                    jsast::expr_stmt(shim_call(ShimHelper::NstrPush, vec![s, sub]))
+                } else {
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(s, "s"),
+                        sub,
+                    ))
+                };
+                setup.push(stmt);
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::NativeStrCloneFrom => {
@@ -276,15 +296,19 @@ impl JsCx<'_> {
                     jsast::AssignTarget::member(dst.clone(), "s"),
                     src_s.clone(),
                 ));
-                let dst_cap = jsast::member(dst.clone(), "cap");
-                let src_len = jsast::member(src_s, "length");
-                setup.push(jsast::if_(
-                    jsast::binary(jsast::BinOp::Gt, src_len.clone(), dst_cap),
-                    vec![jsast::assign_stmt(
-                        jsast::AssignTarget::member(dst, "cap"),
-                        src_len,
-                    )],
-                ));
+                if self.heap().string_capacity_observed {
+                    setup.push(jsast::expr_stmt(shim_call(ShimHelper::NstrGrow, vec![dst])));
+                } else {
+                    let dst_cap = jsast::member(dst.clone(), "cap");
+                    let src_len = jsast::member(src_s, "length");
+                    setup.push(jsast::if_(
+                        jsast::binary(jsast::BinOp::Gt, src_len.clone(), dst_cap),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::member(dst, "cap"),
+                            src_len,
+                        )],
+                    ));
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             _ => unreachable!("matched in lower_native_string_call"),
@@ -839,5 +863,253 @@ mod tests {
             js_raw_no_i2p.contains("__rt.bstr_of("),
             "NativeStrFromVec without int-to-ptr must still decode via __rt.bstr_of: {js_raw_no_i2p}"
         );
+    }
+
+    fn lower_native_str_mut(op_kind: StandardOperation, string_capacity_observed: bool) -> String {
+        let mut interns = Interns::new();
+        let sym = interns.intern_str("alloc$string$mut_hook$h1");
+        let len_key = interns.intern_str("len");
+        let s_name = interns.intern_str("String");
+
+        let unit_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let char_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str_ty = TypeId(5);
+        let string_ty = TypeId(6);
+        let ref_mut_string_ty = TypeId(7);
+        let ref_string_ty = TypeId(8);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(3, TypeKind::Char, 4, false));
+        interns.types.insert(mk_desc(4, TypeKind::Str, 0, true));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        ));
+        let mut str_desc = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(len_key),
+                        ty: usize_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        interns.types.insert(str_desc);
+        interns.types.insert(mk_desc(
+            7,
+            TypeKind::Reference {
+                pointee: string_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Reference {
+                pointee: string_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+
+        let arg_tys: Vec<TypeId> = match op_kind {
+            StandardOperation::NativeStrPushStr => vec![ref_mut_string_ty, ref_str_ty],
+            StandardOperation::NativeStrPush => vec![ref_mut_string_ty, char_ty],
+            StandardOperation::NativeStrReplaceSlice => {
+                vec![ref_mut_string_ty, usize_ty, usize_ty, ref_str_ty]
+            }
+            StandardOperation::NativeStrExtendWithin => {
+                vec![ref_mut_string_ty, usize_ty, usize_ty]
+            }
+            StandardOperation::NativeStrCloneFrom => vec![ref_mut_string_ty, ref_string_ty],
+            _ => unreachable!(),
+        };
+        let params: Vec<ValueId> = (0..arg_tys.len()).map(|i| ValueId(i as u32)).collect();
+        let values: Vec<ValueDef> = arg_tys
+            .iter()
+            .map(|&ty| ValueDef {
+                ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            })
+            .collect();
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 2,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: arg_tys.clone(),
+                result: unit_ty,
+                abi: AbiSignature {
+                    parameters: arg_tys.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(values),
+            blocks: IndexVec::from(vec![RBlock {
+                params: params.clone(),
+                plain_ops: vec![Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 100,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: sym,
+                        },
+                        args: params,
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(op_kind),
+                    },
+                }],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let heap = HeapPlan {
+            typed_heap_enabled: true,
+            native_string_enabled: true,
+            string_capacity_observed,
+            native_vec_enabled: true,
+            raw_alloc_reachable: false,
+            non_rc_raw_alloc_reachable: false,
+            any_boxed: false,
+            all_non_adt_boxed: false,
+            all_adts_boxed: false,
+            all_zst_fields_observed: false,
+            ..HeapPlan::default()
+        };
+
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("test_nstr_mut"), None);
+        let js_name = JsName::new("test_nstr_mut".to_owned());
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::BuildOnly,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(&func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func_with_pass_plans(
+                &input,
+                &verified,
+                crate::lower::LowerPassPlans::default(),
+            )
+            .expect("lower")
+            .decl,
+        )
+    }
+
+    #[test]
+    fn native_str_mutators_track_capacity_iff_observed() {
+        for op in [
+            StandardOperation::NativeStrPushStr,
+            StandardOperation::NativeStrPush,
+            StandardOperation::NativeStrExtendWithin,
+        ] {
+            let tracked = lower_native_str_mut(op, true);
+            assert!(
+                tracked.contains("__rt.nstr_push("),
+                "{op:?} with string_capacity_observed=true must call __rt.nstr_push: {tracked}"
+            );
+            let fast = lower_native_str_mut(op, false);
+            assert!(
+                !fast.contains("__rt.nstr_push(") && fast.contains(".s +="),
+                "{op:?} with string_capacity_observed=false must stay inline `.s +=`: {fast}"
+            );
+        }
+
+        for op in [
+            StandardOperation::NativeStrReplaceSlice,
+            StandardOperation::NativeStrCloneFrom,
+        ] {
+            let tracked = lower_native_str_mut(op, true);
+            assert!(
+                tracked.contains("__rt.nstr_grow("),
+                "{op:?} with string_capacity_observed=true must call __rt.nstr_grow: {tracked}"
+            );
+            let fast = lower_native_str_mut(op, false);
+            assert!(
+                !fast.contains("__rt.nstr_grow("),
+                "{op:?} with string_capacity_observed=false must omit __rt.nstr_grow: {fast}"
+            );
+        }
     }
 }
