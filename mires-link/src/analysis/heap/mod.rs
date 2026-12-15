@@ -1662,6 +1662,12 @@ pub(super) fn is_rc_or_sync_item(item: &LinkItem) -> bool {
         || dp.starts_with("<alloc::rcs::")
         || dp.starts_with("rcs::")
         || dp.starts_with("<rcs::")
+        || dp.starts_with("std::rc::")
+        || dp.starts_with("<std::rc::")
+        || dp.starts_with("std::sync::Arc")
+        || dp.starts_with("<std::sync::Arc")
+        || dp.starts_with("std::sync::Weak")
+        || dp.starts_with("<std::sync::Weak")
         || name.starts_with("alloc$rc$")
         || name.starts_with("alloc$sync$")
         || name.starts_with("alloc$rcs$")
@@ -1669,7 +1675,14 @@ pub(super) fn is_rc_or_sync_item(item: &LinkItem) -> bool {
 
 pub(super) fn is_global_alloc_impl_item(item: &LinkItem) -> bool {
     let dp = item.debug_path.as_str();
-    dp.starts_with("alloc::alloc::") || item.name.as_str().starts_with("alloc$alloc$")
+    let name = item.name.as_str();
+    dp.starts_with("alloc::alloc::")
+        || dp.starts_with("<alloc::alloc::")
+        || dp.starts_with("alloc::Global::")
+        || dp.starts_with("<alloc::Global as ")
+        || dp.starts_with("std::alloc::")
+        || dp.starts_with("<std::alloc::")
+        || name.starts_with("alloc$alloc$")
 }
 
 fn is_global_alloc_impl_item_opt(item: Option<&LinkItem>) -> bool {

@@ -371,7 +371,37 @@
          };
          // SAFETY: Pointer is nonnull and matches the allocator.
          unsafe { Ok(Box::from_raw_in(ptr.as_ptr(), alloc)) }
-@@ -1051,7 +1067,9 @@ impl<T> Box<[T]> {
+@@ -794,7 +810,13 @@ impl<T, A: Allocator> Box<T, A> {
+             if size_of::<T>() != 0 {
+                 // SAFETY: `raw` isn't dangling since it points to a non-zero-sized
+                 // allocation and is never used again after this point.
+-                unsafe { alloc.deallocate(raw.cast(), Layout::for_value(&value)) }
++                unsafe {
++                    crate::alloc::ManagedDealloc::deallocate_managed(
++                        &alloc,
++                        raw.cast(),
++                        Layout::for_value(&value),
++                    );
++                }
+             }
+             Box::new_in(f(value), alloc)
+         }
+@@ -840,7 +862,13 @@ impl<T, A: Allocator> Box<T, A> {
+             if size_of::<T>() != 0 {
+                 // SAFETY: `raw` isn't dangling since it points to a non-zero-sized
+                 // allocation and is never used again after this point.
+-                unsafe { alloc.deallocate(raw.cast(), Layout::for_value(&value)) }
++                unsafe {
++                    crate::alloc::ManagedDealloc::deallocate_managed(
++                        &alloc,
++                        raw.cast(),
++                        Layout::for_value(&value),
++                    );
++                }
+             }
+             try { Box::new_in(f(value)?, alloc) }
+         }
+@@ -1051,7 +1079,9 @@ impl<T> Box<[T]> {
                  Ok(l) => l,
                  Err(_) => return Err(AllocError),
              };
@@ -382,7 +412,7 @@
          };
          // SAFETY: `ptr` was just allocated with `Global` with the layout for an array of length
          // `len`, and the layout creation would have failed if `len` overflowed an isize.
-@@ -1089,7 +1107,9 @@ impl<T> Box<[T]> {
+@@ -1089,7 +1119,9 @@ impl<T> Box<[T]> {
                  Ok(l) => l,
                  Err(_) => return Err(AllocError),
              };
@@ -393,7 +423,7 @@
          };
          // SAFETY: `ptr` was just allocated with `Global` with the layout for an array of length
          // `len`, and the layout creation would have failed if `len` overflowed an isize.
-@@ -1187,7 +1207,9 @@ impl<T, A: Allocator> Box<[T], A> {
+@@ -1187,7 +1219,9 @@ impl<T, A: Allocator> Box<[T], A> {
                  Ok(l) => l,
                  Err(_) => return Err(AllocError),
              };
@@ -404,7 +434,7 @@
          };
          // SAFETY: `ptr` was just allocated with `alloc` with the layout for an array of length
          // `len`, and the layout creation would have failed if `len` overflowed an isize.
-@@ -1230,7 +1252,9 @@ impl<T, A: Allocator> Box<[T], A> {
+@@ -1230,7 +1264,9 @@ impl<T, A: Allocator> Box<[T], A> {
                  Ok(l) => l,
                  Err(_) => return Err(AllocError),
              };
@@ -415,7 +445,7 @@
          };
          // SAFETY: `ptr` was just allocated with `alloc` with the layout for an array of length
          // `len`, and the layout creation would have failed if `len` overflowed an isize.
-@@ -2129,7 +2153,11 @@ unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Box<T, A> {
+@@ -2129,7 +2165,11 @@ unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Box<T, A> {
              // of this box and `layout` would fit that allocation. We also are the only ones
              // responsible for doing this deallocation and know that the pointer must be valid.
              unsafe {
@@ -428,6 +458,16 @@
              }
          }
      }
+@@ -2292,7 +2332,7 @@ impl<T: Clone, A: Allocator + Clone> Clone for Box<[T], A> {
+ #[stable(feature = "box_slice_clone", since = "1.3.0")]
+ impl<A: Allocator + Clone> Clone for Box<str, A> {
+     fn clone(&self) -> Self {
+-        let buf = Box::clone_from_ref_in(self.as_bytes(), self.1.clone());
++        let buf = self.as_bytes().to_vec_in(self.1.clone()).into_boxed_slice();
+         // SAFETY: We know the [u8] is a valid str.
+         unsafe { from_boxed_utf8_unchecked_in(buf) }
+     }
+ }
 --- a/library/alloc/src/boxed/convert.rs
 +++ b/library/alloc/src/boxed/convert.rs
 @@ -73,7 +73,7 @@ impl<T: Clone> From<&[T]> for Box<[T]> {

@@ -9042,5 +9042,33 @@ fn is_rc_or_sync_item_recognizes_alloc_rcs_layout() {
         "alloc$rcs$arc$from_str$h3",
         "<alloc::rcs::arc::Arc<str> as core::convert::From<&str>>::from"
     ));
+    assert!(check(
+        "std_rc_alias$h5",
+        "<std::sync::Arc<[u8]> as core::convert::From<&[u8]>>::from"
+    ));
     assert!(!check("my_crate$alloc_raw$h4", "my_crate::alloc_raw"));
+
+    let check_global = |name: &str, dp: &str| {
+        is_global_alloc_impl_item(&make_item(
+            name,
+            dp,
+            ItemKind::Fn,
+            false,
+            AllocatorProvider::Default,
+            None,
+            BodySemantic::Ordinary,
+        ))
+    };
+    assert!(check_global(
+        "alloc$alloc$impl_3_allocate$h1",
+        "<alloc::alloc::Global as core::alloc::Allocator>::allocate"
+    ));
+    assert!(check_global(
+        "global_alias$h2",
+        "<std::alloc::Global as core::alloc::Allocator>::deallocate"
+    ));
+    assert!(!check_global(
+        "my_crate$alloc_raw$h4",
+        "my_crate::alloc_raw"
+    ));
 }
