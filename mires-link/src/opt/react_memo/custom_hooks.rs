@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
-use crate::analysis::callgraph;
-use crate::item::{ItemKind, JsName, LinkItem};
+use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
@@ -20,8 +19,8 @@ use crate::opt::memo_slots::call_host_intrinsic;
 use crate::opt::tx::{try_rewrite_func, TxOutcome};
 use crate::opt::witness;
 
+use super::analysis::ProgramReactFacts;
 use super::common::*;
-use super::purity::*;
 use super::read_only::*;
 use super::MAX_CUSTOM_HOOK_DEPS;
 
@@ -451,13 +450,14 @@ pub(super) fn extract_arg_deps(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "whole-program SCC hook discovery, render-purity classification, and transactional memo insertion"
+    reason = "custom-hook memo site planning and transactional SSA cache insertion"
 )]
-pub(super) fn memoize_custom_hooks(
+pub(super) fn memoize_custom_hooks_with_facts(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
+    facts: &ProgramReactFacts,
 ) -> BTreeSet<JsName> {
     // Fail closed unless `react/compiler-runtime`'s `c` import is already prepared in `live`;
     // synthesizing an unprepared module import violates the linker's prepared-refs invariant.
@@ -469,6 +469,11 @@ pub(super) fn memoize_custom_hooks(
         return BTreeSet::new();
     }
 
+    let custom_hooks: Vec<JsName> = facts.unconditional_custom_hooks.iter().cloned().collect();
+    if custom_hooks.is_empty() {
+        return BTreeSet::new();
+    }
+
     let interns_map: BTreeMap<JsName, &Interns> = live
         .iter()
         .filter_map(|name| {
@@ -476,124 +481,9 @@ pub(super) fn memoize_custom_hooks(
             Some((name.clone(), interns))
         })
         .collect();
-    let graph = callgraph::build(funcs, &interns_map);
-
-    // 1. Discover React hook callers bottom-up on `Callgraph::sccs`.
-    let mut direct_hook: BTreeSet<JsName> = BTreeSet::new();
-    let mut has_cache: BTreeSet<JsName> = BTreeSet::new();
-    for name in live {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        if func_has_memo_cache(func, interns) {
-            has_cache.insert(name.clone());
-        }
-        let calls_hook = func
-            .blocks
-            .iter()
-            .any(|b| b.all_ops().any(|op| is_direct_react_hook_call(op, interns)));
-        if calls_hook {
-            direct_hook.insert(name.clone());
-        }
-    }
-
-    let mut calls_react_hook: BTreeSet<JsName> = direct_hook;
-    for scc in &graph.sccs {
-        if scc.len() > 1 {
-            continue;
-        }
-        let name = &scc[0];
-        if graph.recursive(name) || calls_react_hook.contains(name) {
-            continue;
-        }
-        if graph
-            .callees
-            .get(name)
-            .is_some_and(|cs| cs.iter().any(|c| calls_react_hook.contains(c)))
-        {
-            calls_react_hook.insert(name.clone());
-        }
-    }
-
-    let custom_hooks: Vec<JsName> = live
-        .iter()
-        .filter(|name| {
-            calls_react_hook.contains(*name)
-                && !has_cache.contains(*name)
-                && !graph.recursive(name)
-                && table.get(*name).is_some_and(|it| it.kind == ItemKind::Fn)
-                && matches!(
-                    (funcs.get(*name), interns_map.get(*name)),
-                    (Some(Ok(f)), Some(&ins))
-                        if calls_hook_unconditionally(f, ins, &calls_react_hook)
-                )
-        })
-        .cloned()
-        .collect();
-    if custom_hooks.is_empty() {
-        return BTreeSet::new();
-    }
-
-    // 2. Classify render-memoizable pure / arg-local-mutating functions bottom-up across
-    //    `Callgraph::sccs`.
-    let mut local_pure: BTreeMap<JsName, LocalPurityInfo> = BTreeMap::new();
-    for name in live {
-        if calls_react_hook.contains(name) || has_cache.contains(name) {
-            continue;
-        }
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        if let Some(info) = check_local_render_pure(func, interns, items, funcs) {
-            local_pure.insert(name.clone(), info);
-        }
-    }
-
-    let mut arg_mut_pure: BTreeSet<JsName> = BTreeSet::new();
-    let mut render_pure: BTreeSet<JsName> = BTreeSet::new();
-    let mut nontrivial_fn: BTreeSet<JsName> = BTreeSet::new();
-    // Iterate to fixpoint over `graph.sccs` so implicit closure edges (such as `BoxRef` closures
-    // not present in direct call-graph edges) converge regardless of SCC order.
-    for _ in 0..8 {
-        let mut progress = false;
-        for scc in &graph.sccs {
-            if scc.iter().all(|m| arg_mut_pure.contains(m)) {
-                continue;
-            }
-            let scc_set: BTreeSet<&JsName> = scc.iter().collect();
-            let all_local_ok = scc.iter().all(|m| local_pure.contains_key(m));
-            if !all_local_ok {
-                continue;
-            }
-            let all_callees_ok = scc.iter().all(|m| {
-                let info = &local_pure[m];
-                info.callees
-                    .iter()
-                    .all(|c| scc_set.contains(c) || arg_mut_pure.contains(c))
-            });
-            if all_callees_ok {
-                let any_nontrivial = scc.len() > 1
-                    || scc.iter().any(|m| {
-                        let info = &local_pure[m];
-                        info.nontrivial || info.callees.iter().any(|c| nontrivial_fn.contains(c))
-                    });
-                for m in scc {
-                    if arg_mut_pure.insert(m.clone()) {
-                        progress = true;
-                    }
-                    if !local_pure[m].takes_mut_input {
-                        render_pure.insert(m.clone());
-                    }
-                    if any_nontrivial {
-                        nontrivial_fn.insert(m.clone());
-                    }
-                }
-            }
-        }
-        if !progress {
-            break;
-        }
-    }
+    let arg_mut_pure = &facts.arg_mut_pure;
+    let render_pure = &facts.render_pure;
+    let nontrivial_fn = &facts.nontrivial_fn;
 
     // 3. Plan memoizable call sites inside each custom hook.
     let mut planned: BTreeMap<JsName, Vec<CustomHookMemoSite>> = BTreeMap::new();

@@ -19,6 +19,7 @@
 //!    and rewrites `BoxNew(val)` to 2-arg `BoxNew(val, $[slot])` (`__rt.box_replace`), preserving
 //!    exact JS `===` identity across re-renders while safely running drop glue on the prior closure.
 
+mod analysis;
 mod callbacks;
 mod common;
 mod custom_hooks;
@@ -51,8 +52,9 @@ pub(crate) fn run(
     heap: &HeapPlan,
 ) -> BTreeSet<JsName> {
     let mut touched = zero_copy::elide_memo_host_box_clones(table, funcs, live, items, heap);
-    touched.extend(custom_hooks::memoize_custom_hooks(
-        table, funcs, live, items,
+    let facts = analysis::analyze_program(table, funcs, live, items);
+    touched.extend(custom_hooks::memoize_custom_hooks_with_facts(
+        table, funcs, live, items, &facts,
     ));
     touched.extend(callbacks::stabilize_event_only_callbacks(
         table, funcs, live, items,
