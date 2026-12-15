@@ -484,10 +484,16 @@ fn fold_immutable_aggregate_fields(
             }
             // Also track values whose fields/storage are directly mutated (these propagate back
             // through `Field` as well as `Move`/`Aggregate`, unlike read-only `Cast`/`Call` uses of
-            // an extracted slice or scalar field).
+            // an extracted slice or scalar field) and values consumed by `OpKind::Move`.
             let mut directly_mutated = vec![false; func.values.len()];
+            let mut moved = vec![false; func.values.len()];
             for block in &func.blocks {
                 for op in block.all_ops() {
+                    if let Some(v) = op.kind.moved() {
+                        if let Some(slot) = moved.get_mut(v.0 as usize) {
+                            *slot = true;
+                        }
+                    }
                     match &op.kind {
                         OpKind::SetField { base: v, .. }
                         | OpKind::SetDiscriminant { base: v, .. }
@@ -518,25 +524,58 @@ fn fold_immutable_aggregate_fields(
                     }
                 }
             }
+            let mark_directly_mutated =
+                |v: ValueId,
+                 directly_mutated: &mut [bool],
+                 tainted: &mut [bool],
+                 worklist: &mut Vec<ValueId>| {
+                    if let Some(dm) = directly_mutated.get_mut(v.0 as usize) {
+                        if !*dm {
+                            *dm = true;
+                            if let Some(t) = tainted.get_mut(v.0 as usize) {
+                                *t = true;
+                            }
+                            worklist.push(v);
+                            return;
+                        }
+                    }
+                    mark_tainted(v, tainted, worklist);
+                };
             while let Some(v) = worklist.pop() {
                 match du.def_kind(func, v) {
                     Some(OpKind::Move(src)) => {
                         if directly_mutated[v.0 as usize] {
-                            directly_mutated[src.0 as usize] = true;
+                            mark_directly_mutated(
+                                *src,
+                                &mut directly_mutated,
+                                &mut tainted,
+                                &mut worklist,
+                            );
+                        } else {
+                            mark_tainted(*src, &mut tainted, &mut worklist);
                         }
-                        mark_tainted(*src, &mut tainted, &mut worklist);
                     }
                     Some(OpKind::Field { base: src, .. }) if directly_mutated[v.0 as usize] => {
-                        directly_mutated[src.0 as usize] = true;
-                        mark_tainted(*src, &mut tainted, &mut worklist);
+                        mark_directly_mutated(
+                            *src,
+                            &mut directly_mutated,
+                            &mut tainted,
+                            &mut worklist,
+                        );
                     }
                     Some(OpKind::Aggregate { fields, .. }) => {
                         for &f in fields {
                             if table.needs_clone(func.values[f].ty) {
                                 if directly_mutated[v.0 as usize] {
-                                    directly_mutated[f.0 as usize] = true;
+                                    mark_directly_mutated(
+                                        f,
+                                        &mut directly_mutated,
+                                        &mut tainted,
+                                        &mut worklist,
+                                    );
+                                } else {
+                                    mark_tainted(f, &mut tainted, &mut worklist);
                                 }
-                                mark_tainted(f, &mut tainted, &mut worklist);
                             }
                         }
                     }
@@ -558,7 +597,7 @@ fn fold_immutable_aggregate_fields(
                     else {
                         continue;
                     };
-                    if du.use_count(res) == 0 {
+                    if du.use_count(res) == 0 || moved[res.0 as usize] {
                         continue;
                     }
                     // Walk `base` through `Move` while verifying nothing on the chain is tainted.
@@ -595,6 +634,12 @@ fn fold_immutable_aggregate_fields(
                     let Some(&fv) = fields.get(*field as usize) else {
                         continue;
                     };
+                    // Never forward into or out of a moved value: turning `Move(res)` into
+                    // `Move(fv)` or adding uses of an already-moved `fv` can introduce
+                    // `UseAfterMove` on another path or sibling field read.
+                    if moved[fv.0 as usize] {
+                        continue;
+                    }
                     let rdef = func.values[res];
                     let fdef = func.values[fv];
                     if rdef.ty != fdef.ty || rdef.carrier != fdef.carrier {
@@ -3498,7 +3543,7 @@ fn sink_pure_ops_checked(func: &mut Func, cfg: &Cfg, is_sinkable: &[bool]) -> bo
 mod tests {
     use std::num::NonZeroU64;
 
-    use super::sink_pure_ops_standalone;
+    use super::{fold_immutable_aggregate_fields, sink_pure_ops_standalone, Cfg, DefUseCache};
     use crate::jir::interns::Interns;
     use crate::jir::origin::{CallerLocation, OriginId};
     use crate::jir::repr::{BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, Root, SwitchCase};
@@ -4405,5 +4450,217 @@ mod tests {
             .plain_ops
             .iter()
             .any(|op| op.result == Some(arr)));
+    }
+
+    #[test]
+    fn fold_immutable_aggregate_fields_preserves_move_invariants() {
+        let mut interns = mk_world();
+        let consume_sym = interns.intern_str("consume");
+        let tuple_ty = TypeId(200);
+        interns.intern_type(TypeDescriptor {
+            id: tuple_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![BOOL, ARR_U8_2]),
+            layout: LayoutFacts::sized(3, NonZeroU64::MIN),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: BOOL,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: ARR_U8_2,
+                        offset: 1,
+                    },
+                ],
+                ..js_facts(tuple_ty)
+            },
+        });
+
+        // Case 1 (exact `sqlparser` `-Zmir-opt-level=0` pattern):
+        // `f1 = Field(agg, 1)` is consumed by `Move(f1)` in `move_bb`, while `merge_bb` reads a
+        // sibling `f2 = Field(agg, 1)`. Forwarding `f1 -> val` and `f2 -> val` would turn
+        // `Move(f1)` into `Move(val)` followed by a use of `val` in `merge_bb` (`UseAfterMove`).
+        let sig = Signature {
+            arguments: vec![BOOL, ARR_U8_2],
+            result: U8,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(113), sig.clone());
+        let entry = FuncBuilder::ENTRY;
+        let cond = b.param(BOOL, O);
+        let val = b.param(ARR_U8_2, O);
+        let move_bb = b.block();
+        let merge_bb = b.block();
+
+        let agg = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: tuple_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![cond, val],
+            },
+            tuple_ty,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, move_bb)],
+                default: BlockTarget::bare(merge_bb),
+            },
+        );
+        let f1 = b.op(
+            move_bb,
+            OpKind::Field {
+                base: agg,
+                variant: None,
+                field: 1,
+            },
+            ARR_U8_2,
+            O,
+        );
+        let moved_f1 = b.op(move_bb, OpKind::Move(f1), ARR_U8_2, O);
+        let _ = b.op(
+            move_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(114),
+                    link_name: consume_sym,
+                },
+                args: vec![moved_f1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(move_bb, RTerm::Goto(BlockTarget::bare(merge_bb)));
+
+        let f2 = b.op(
+            merge_bb,
+            OpKind::Field {
+                base: agg,
+                variant: None,
+                field: 1,
+            },
+            ARR_U8_2,
+            O,
+        );
+        let elem = b.op(
+            merge_bb,
+            OpKind::Field {
+                base: f2,
+                variant: None,
+                field: 0,
+            },
+            U8,
+            O,
+        );
+        b.terminate(merge_bb, RTerm::Return(Some(elem)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("case1 pre verify");
+        let cfg = Cfg::of(&func);
+        let mut du_cache = DefUseCache::new();
+        let _ = fold_immutable_aggregate_fields(&mut func, &interns.types, &cfg, &mut du_cache);
+        func.verify(&interns.types).expect("case1 post verify");
+        assert!(
+            func.blocks[move_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.kind == OpKind::Move(f1)),
+            "must not rewrite Move(f1) into Move(val)"
+        );
+
+        // Case 2 (adjacent form): `val` itself is moved in `move_bb`, so `f2 = Field(agg, 1)` in
+        // `merge_bb` must not forward to the already-moved `val`.
+        let mut b2 = FuncBuilder::new(item(115), sig);
+        let entry2 = FuncBuilder::ENTRY;
+        let cond2 = b2.param(BOOL, O);
+        let val2 = b2.param(ARR_U8_2, O);
+        let move_bb2 = b2.block();
+        let merge_bb2 = b2.block();
+
+        let agg2 = b2.op(
+            entry2,
+            OpKind::Aggregate {
+                ty: tuple_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![cond2, val2],
+            },
+            tuple_ty,
+            O,
+        );
+        b2.terminate(
+            entry2,
+            RTerm::Switch {
+                scrut: cond2,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, move_bb2)],
+                default: BlockTarget::bare(merge_bb2),
+            },
+        );
+        let moved_val2 = b2.op(move_bb2, OpKind::Move(val2), ARR_U8_2, O);
+        let _ = b2.op(
+            move_bb2,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(116),
+                    link_name: consume_sym,
+                },
+                args: vec![moved_val2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b2.terminate(move_bb2, RTerm::Goto(BlockTarget::bare(merge_bb2)));
+
+        let f2_b = b2.op(
+            merge_bb2,
+            OpKind::Field {
+                base: agg2,
+                variant: None,
+                field: 1,
+            },
+            ARR_U8_2,
+            O,
+        );
+        let elem2 = b2.op(
+            merge_bb2,
+            OpKind::Field {
+                base: f2_b,
+                variant: None,
+                field: 0,
+            },
+            U8,
+            O,
+        );
+        b2.terminate(merge_bb2, RTerm::Return(Some(elem2)));
+
+        let mut func2 = b2.finish();
+        func2.verify(&interns.types).expect("case2 pre verify");
+        let cfg2 = Cfg::of(&func2);
+        let mut du_cache2 = DefUseCache::new();
+        assert!(!fold_immutable_aggregate_fields(
+            &mut func2,
+            &interns.types,
+            &cfg2,
+            &mut du_cache2,
+        ));
+        func2.verify(&interns.types).expect("case2 post verify");
     }
 }
