@@ -13886,3 +13886,490 @@ fn keyed_lists_memoize_callee_diamond_const_switch_and_inline_loop() {
         "expected comp_list to allocate new Map() for keyed list"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end JIR-R regression test for in-place BorrowView/StoreThrough mutations on ValueId and Cell"
+)]
+fn in_place_mutated_value_and_cell_are_never_zero_dep_cached() {
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let o = O;
+    let str_unsized_ty = TypeId(720);
+    let ref_str = TypeId(721);
+    let pair_ty = TypeId(722);
+    let mut_ref_u32 = TypeId(723);
+    let s_pair = interns.intern_str("BuilderPair");
+
+    interns.intern_type(TypeDescriptor {
+        id: str_unsized_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: plain_js(str_unsized_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_unsized_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(ref_str),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: pair_ty,
+        name: Some(s_pair),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 2101,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_pair,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: U32,
+                    offset: 4,
+                },
+            ],
+            ..plain_js(pair_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: mut_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(mut_ref_u32),
+    });
+
+    let s_c = interns.intern_str("react_c");
+    let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+    let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+    let s_null = interns.intern_str(HostIntrinsic::Null.section_name());
+    let s_init = interns.intern_str(HostIntrinsic::Init.section_name());
+    let s_k_typeof = interns.intern_str("$$typeof");
+    let s_k_type = interns.intern_str("type");
+    let s_k_key = interns.intern_str("key");
+    let s_k_ref = interns.intern_str("ref");
+    let s_k_props = interns.intern_str("props");
+    let s_k_val = interns.intern_str("val");
+    let s_div = interns.intern_str("div");
+    let s_consume = interns.intern_str("consume_pair");
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let mk_marker = |sec: StrId, hash: u64| {
+        CallSemantic::Host(HostPayload::Marker {
+            section: sec,
+            def: synthetic_def(hash),
+            helpers: vec![],
+        })
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut item_map: BTreeMap<ItemId, ItemEntry> = BTreeMap::new();
+
+    let mut add_fn = |name: &str,
+                      def: DefinitionId,
+                      args: Vec<TypeId>,
+                      ret: TypeId,
+                      func: Func,
+                      deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        let id = ItemId {
+            definition: def,
+            instantiation: 0,
+        };
+        table.insert(jn.clone(), mk_item(name, id, &interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .unwrap_or_else(|e| panic!("test fn {name} invalid: {e:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+        item_map.insert(
+            id,
+            ItemEntry {
+                name: name.to_owned(),
+                params: Some(args.len()),
+                result: Some(ret),
+                arguments: args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+    };
+
+    // Pure helper `consume_pair(p: BuilderPair) -> u32` reading `p.0`.
+    let d_consume = DefinitionId {
+        crate_id: 1,
+        local_hash: 401,
+    };
+    {
+        let id = ItemId {
+            definition: d_consume,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![pair_ty], U32));
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(pair_ty, o);
+        let f0 = b.op(
+            e,
+            OpKind::Field {
+                base: p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(f0)));
+        add_fn(
+            "consume_pair",
+            d_consume,
+            vec![pair_ty],
+            U32,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // Helper building a component that initializes `BuilderPair { 0, 0 }` either in an SSA
+    // `ValueId` (mutated via `BorrowView`+`StoreThrough` OR `SetField`) or a `Cell`, mutates
+    // field 0 in-place with reactive param `x`, then passes the mutated pair to `consume_pair`
+    // and builds a JSX element `ObjLit`.
+    #[derive(Clone, Copy)]
+    enum MutKind {
+        CellBorrow,
+        ValBorrow,
+        ValSetField,
+    }
+    let build_mut_comp = |def: DefinitionId, kind: MutKind| -> Func {
+        let id = ItemId {
+            definition: def,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], JS_VAL));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, o);
+        let z0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let _c0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(81),
+                        instantiation: 0,
+                    },
+                    link_name: s_c,
+                },
+                args: vec![z0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+            },
+            JS_VAL,
+            o,
+        );
+        let init_pair = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: pair_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![z0, z0],
+            },
+            pair_ty,
+            o,
+        );
+        let consumed_arg = match kind {
+            MutKind::CellBorrow => {
+                let cell = b.cell(pair_ty, false, o);
+                b.effect(e, OpKind::CellAlloc(cell), o);
+                b.effect(e, OpKind::CellStore { cell, v: init_pair }, o);
+                let field_ptr = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: vec![Proj::Field { field: 0, ty: U32 }],
+                        mutable: true,
+                    },
+                    mut_ref_u32,
+                    o,
+                );
+                b.effect(
+                    e,
+                    OpKind::StoreThrough {
+                        ptr: field_ptr,
+                        v: x,
+                    },
+                    o,
+                );
+                b.op(e, OpKind::CellLoad(cell), pair_ty, o)
+            }
+            MutKind::ValBorrow => {
+                let field_ptr = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(init_pair),
+                        path: vec![Proj::Field { field: 0, ty: U32 }],
+                        mutable: true,
+                    },
+                    mut_ref_u32,
+                    o,
+                );
+                b.effect(
+                    e,
+                    OpKind::StoreThrough {
+                        ptr: field_ptr,
+                        v: x,
+                    },
+                    o,
+                );
+                init_pair
+            }
+            MutKind::ValSetField => {
+                b.effect(
+                    e,
+                    OpKind::SetField {
+                        base: init_pair,
+                        variant: None,
+                        field: 0,
+                        v: x,
+                    },
+                    o,
+                );
+                init_pair
+            }
+        };
+        let v_out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_consume,
+                        instantiation: 0,
+                    },
+                    link_name: s_consume,
+                },
+                args: vec![consumed_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            o,
+        );
+        let kv = b.op(e, OpKind::Const(ConstTree::Str(s_k_val)), ref_str, o);
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(82),
+                        instantiation: 0,
+                    },
+                    link_name: s_objlit,
+                },
+                args: vec![kv, v_out],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 82),
+            },
+            JS_VAL,
+            o,
+        );
+        let u_val = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, o);
+        let sym = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(83),
+                        instantiation: 0,
+                    },
+                    link_name: s_init,
+                },
+                args: vec![u_val],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_init, 83),
+            },
+            JS_VAL,
+            o,
+        );
+        let null_v = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(84),
+                        instantiation: 0,
+                    },
+                    link_name: s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_null, 84),
+            },
+            JS_VAL,
+            o,
+        );
+        let k0 = b.op(e, OpKind::Const(ConstTree::Str(s_k_typeof)), ref_str, o);
+        let k1 = b.op(e, OpKind::Const(ConstTree::Str(s_k_type)), ref_str, o);
+        let v1 = b.op(e, OpKind::Const(ConstTree::Str(s_div)), ref_str, o);
+        let k2 = b.op(e, OpKind::Const(ConstTree::Str(s_k_key)), ref_str, o);
+        let k3 = b.op(e, OpKind::Const(ConstTree::Str(s_k_ref)), ref_str, o);
+        let k4 = b.op(e, OpKind::Const(ConstTree::Str(s_k_props)), ref_str, o);
+        let el = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(85),
+                        instantiation: 0,
+                    },
+                    link_name: s_objlit,
+                },
+                args: vec![k0, sym, k1, v1, k2, null_v, k3, null_v, k4, props],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 85),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(el)));
+        b.finish()
+    };
+
+    let d_val_mut = DefinitionId {
+        crate_id: 1,
+        local_hash: 402,
+    };
+    let d_cell_mut = DefinitionId {
+        crate_id: 1,
+        local_hash: 403,
+    };
+    let d_setfield_mut = DefinitionId {
+        crate_id: 1,
+        local_hash: 404,
+    };
+    add_fn(
+        "comp_val_mut",
+        d_val_mut,
+        vec![U32],
+        JS_VAL,
+        build_mut_comp(d_val_mut, MutKind::ValBorrow),
+        &["consume_pair"],
+    );
+    add_fn(
+        "comp_cell_mut",
+        d_cell_mut,
+        vec![U32],
+        JS_VAL,
+        build_mut_comp(d_cell_mut, MutKind::CellBorrow),
+        &["consume_pair"],
+    );
+    add_fn(
+        "comp_setfield_mut",
+        d_setfield_mut,
+        vec![U32],
+        JS_VAL,
+        build_mut_comp(d_setfield_mut, MutKind::ValSetField),
+        &["consume_pair"],
+    );
+
+    let heap = native_heap_plan();
+    let _touched = run(&mut table, &mut funcs, &live, &item_map, &heap);
+
+    let cache_size_of = |name: &str| -> Option<u128> {
+        let f = funcs[&JsName::from(name)].as_ref().unwrap();
+        let it = table[&JsName::from(name)].jir.interns().unwrap();
+        for blk in &f.blocks {
+            for op in blk.all_ops() {
+                if let Some(sz_v) = crate::opt::memo_slots::is_memo_cache_alloc(op, it) {
+                    for b2 in &f.blocks {
+                        for o2 in b2.all_ops() {
+                            if o2.result == Some(sz_v) {
+                                if let OpKind::Const(ConstTree::Scalar { bits, .. }) = o2.kind {
+                                    return Some(bits);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // None of the three components may collapse into a 0-dep constant scope (`c(1)`)!
+    // Each must either track the mutated dep (`c(>= 2)`) or decline cleanly (`None`).
+    for name in ["comp_val_mut", "comp_cell_mut", "comp_setfield_mut"] {
+        let sz = cache_size_of(name);
+        assert_ne!(
+            sz,
+            Some(1),
+            "{name}: in-place mutated value/cell must NEVER be memoized as a 0-dep constant (got c(1))"
+        );
+        assert!(
+            sz.is_none_or(|n| n >= 2),
+            "expected {name} to track dependency (c(>=2)) or decline, got {sz:?}"
+        );
+    }
+}

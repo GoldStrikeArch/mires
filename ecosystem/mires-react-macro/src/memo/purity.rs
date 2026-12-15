@@ -31,21 +31,6 @@ pub(crate) fn contains_early_return(block: &Block) -> bool {
     block.stmts.iter().any(stmt_has_early_return)
 }
 
-pub(crate) fn hooks_precede_early_returns(block: &Block) -> bool {
-    let mut saw_early_return = false;
-    for stmt in &block.stmts {
-        let has_hook = stmt_has_hook(stmt);
-        let has_ret = stmt_has_early_return(stmt);
-        if has_hook && (saw_early_return || has_ret) {
-            return false;
-        }
-        if has_ret {
-            saw_early_return = true;
-        }
-    }
-    true
-}
-
 pub(super) fn stmt_has_early_return(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
@@ -828,66 +813,6 @@ pub(super) fn is_bare_ident_expr(expr: &Expr) -> bool {
         Expr::Path(p)
             if p.qself.is_none() && p.path.leading_colon.is_none() && p.path.segments.len() == 1
     )
-}
-
-pub(super) fn expr_has_mut_ref_or_closure(expr: &Expr) -> bool {
-    match expr {
-        Expr::Closure(_) => true,
-        Expr::Reference(er) => er.mutability.is_some() || expr_has_mut_ref_or_closure(&er.expr),
-        Expr::Call(ec) => {
-            expr_has_mut_ref_or_closure(&ec.func) || ec.args.iter().any(expr_has_mut_ref_or_closure)
-        }
-        Expr::MethodCall(mc) => {
-            expr_has_mut_ref_or_closure(&mc.receiver)
-                || mc.args.iter().any(expr_has_mut_ref_or_closure)
-        }
-        Expr::Block(eb) => eb.block.stmts.iter().any(|s| match s {
-            Stmt::Local(l) => l
-                .init
-                .as_ref()
-                .is_some_and(|i| expr_has_mut_ref_or_closure(&i.expr)),
-            Stmt::Expr(e, _) => expr_has_mut_ref_or_closure(e),
-            _ => false,
-        }),
-        Expr::If(ei) => {
-            expr_has_mut_ref_or_closure(&ei.cond)
-                || ei.then_branch.stmts.iter().any(|s| match s {
-                    Stmt::Local(l) => l
-                        .init
-                        .as_ref()
-                        .is_some_and(|i| expr_has_mut_ref_or_closure(&i.expr)),
-                    Stmt::Expr(e, _) => expr_has_mut_ref_or_closure(e),
-                    _ => false,
-                })
-                || ei
-                    .else_branch
-                    .as_ref()
-                    .is_some_and(|(_, e)| expr_has_mut_ref_or_closure(e))
-        }
-        Expr::Tuple(et) => et.elems.iter().any(expr_has_mut_ref_or_closure),
-        Expr::Array(ea) => ea.elems.iter().any(expr_has_mut_ref_or_closure),
-        Expr::Binary(eb) => {
-            expr_has_mut_ref_or_closure(&eb.left) || expr_has_mut_ref_or_closure(&eb.right)
-        }
-        Expr::Unary(eu) => expr_has_mut_ref_or_closure(&eu.expr),
-        Expr::Paren(ep) => expr_has_mut_ref_or_closure(&ep.expr),
-        Expr::Group(eg) => expr_has_mut_ref_or_closure(&eg.expr),
-        Expr::Field(ef) => expr_has_mut_ref_or_closure(&ef.base),
-        Expr::Index(ei) => {
-            expr_has_mut_ref_or_closure(&ei.expr) || expr_has_mut_ref_or_closure(&ei.index)
-        }
-        Expr::Cast(ec) => expr_has_mut_ref_or_closure(&ec.expr),
-        Expr::Struct(es) => {
-            es.fields
-                .iter()
-                .any(|f| expr_has_mut_ref_or_closure(&f.expr))
-                || es
-                    .rest
-                    .as_ref()
-                    .is_some_and(|r| expr_has_mut_ref_or_closure(r))
-        }
-        _ => false,
-    }
 }
 
 pub(crate) fn stmts_mutate_ident(stmts: &[Stmt], target: &str) -> bool {

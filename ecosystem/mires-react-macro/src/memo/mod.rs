@@ -1,51 +1,31 @@
-//! Compile-time React 19 `c(N)` (`useMemoCache`) auto-memoization pass for `#[component]`.
-//!
-//! Upholds React's Rules of Hooks and Rust's ownership/aliasing rules unconditionally:
-//! - Emits at most one unconditional `let __mires_c = MemoCache::new(N);` at the top of a
-//!   component body (and emits nothing when `N == 0`).
-//! - Never wraps or moves any hook call (`use_*`), `use_ref`/`use_dom_ref` access, `js!`,
-//!   mutable binding, or side-effect statement into a conditional cache branch.
-//! - Uses deref-chain `memo_eq_probe` and `memo_eval_probe` so generated code compiles cleanly
-//!   for arbitrary Rust types without extra trait bounds.
+//! Shared memoization support retained for `dom_island.rs` and `ssr.rs` until macro Direct-DOM
+//! codegen moves to the linker. VDOM auto-memoization is handled by `mires-link` typed SSA.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Block, Ident, ItemFn, Stmt, Type};
+use syn::{Ident, Stmt, Type};
 
 mod bindings;
 mod export_sink;
-mod keyed;
 mod places;
 mod purity;
 mod transform;
 
-use bindings::{extract_fn_params, is_known_memo_dep_type, prescan_hook_roots};
-use export_sink::apply_export_memo_body;
+use bindings::{is_known_memo_dep_type, prescan_hook_roots};
 pub(crate) use export_sink::sink_export_prop_decodes;
 pub(crate) use places::{
     block_tail_is_fresh_unkeyed_html_rsx, collect_free_places_expr, collect_free_places_rsx,
     collect_param_leaf_deps, collect_pat_idents, is_rsx_macro, path_ends_with, unwrap_expr,
     unwrap_type, PlaceCollector,
 };
-use purity::hooks_precede_early_returns;
 pub(crate) use purity::{
     block_has_hook, collect_moved_idents, contains_early_return, direct_hook_callee_name,
     expr_contains_rsx, expr_has_early_return, expr_has_hook, is_diverging_tail, stmt_contains_rsx,
     stmt_has_cfg, stmt_has_hook, stmt_has_render_side_effect, stmts_mutate_ident,
 };
 pub(crate) use transform::{emit_dep_checks, transform_dom_local_stmt, DepCheckBundle};
-use transform::{transform_stmt_list, try_wrap_whole_component_memo, KeyedMode};
-
-pub(super) const MAX_RSX_SUBTREE_DEPS: usize = 8;
-
-/// Summary returned by [`apply_auto_memo_inner_only`] for flattened components.
-pub(crate) struct InnerMemoPlan {
-    pub(crate) sub_cache_count: usize,
-    pub(crate) inner_slots: u32,
-    pub(crate) tail_fresh_unkeyed_html: bool,
-}
 
 /// Conversion wrapper applied after decoding a JS export prop field.
 #[derive(Clone)]
@@ -134,7 +114,7 @@ pub(crate) struct ExportMemoParam<'a> {
 }
 
 /// Builds a JS array literal expression using `arr0..arr16` for <= 16 elements and `JsArray::new`
-/// for > 16 elements (eliminating the 16-slot cliff across `KeyedCache` entries).
+/// for > 16 elements.
 pub(crate) fn emit_js_array_expr(elems: &[TokenStream]) -> TokenStream {
     if elems.len() <= 16 {
         let arr_fn = format_ident!("arr{}", elems.len());
@@ -147,147 +127,6 @@ pub(crate) fn emit_js_array_expr(elems: &[TokenStream]) -> TokenStream {
             __mires_ent.as_value()
         }}
     }
-}
-
-/// Applies compile-time `c(N)` auto-memoization to `item_fn` in place.
-///
-/// Composes Transforms 2 & 3 (inner statement/RSX/KeyedCache memoization) with Transform 1
-/// (whole-component memo gate for hook-free, early-return-free prop components) using a single
-/// shared `MemoCache`.
-pub(crate) fn apply_auto_memo(item_fn: &mut ItemFn) {
-    if item_fn.block.stmts.is_empty()
-        || !hooks_precede_early_returns(&item_fn.block)
-        || is_diverging_tail(&item_fn.block.stmts)
-    {
-        return;
-    }
-
-    let params = extract_fn_params(&item_fn.sig);
-    let has_hooks = block_has_hook(&item_fn.block);
-    let has_early_return = contains_early_return(&item_fn.block);
-    let cache_ident = Ident::new("__mires_c", Span::mixed_site());
-
-    // For hook-free, early-return-free prop components, split leading side-effect statements
-    // (such as render counters) so Transform 1 can gate the remaining body while keeping
-    // Transforms 2 & 3 active inside the miss branch on the SAME `MemoCache`.
-    let leading_end = if !has_hooks && !has_early_return && !params.is_empty() {
-        let count = item_fn
-            .block
-            .stmts
-            .iter()
-            .take_while(|stmt| matches!(stmt, Stmt::Expr(_, Some(_))))
-            .count();
-        if count < item_fn.block.stmts.len() {
-            count
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let orig_stmts = core::mem::take(&mut item_fn.block.stmts);
-    let leading_stmts = orig_stmts[..leading_end].to_vec();
-    let body_orig = orig_stmts[leading_end..].to_vec();
-
-    let mut env = BindingEnv::new(&params, &body_orig);
-    let mut alloc = SlotAlloc::default();
-    let mut keyed_mode = KeyedMode::MemoSlot;
-
-    let transformed_body = transform_stmt_list(
-        body_orig.clone(),
-        &mut env,
-        &mut alloc,
-        &cache_ident,
-        &mut keyed_mode,
-        true,
-    );
-
-    let mut final_stmts = if !has_hooks && !has_early_return && !params.is_empty() {
-        if let Some(gated_stmt) = try_wrap_whole_component_memo(
-            &body_orig,
-            transformed_body.clone(),
-            &params,
-            &env,
-            &mut alloc,
-            &cache_ident,
-        ) {
-            let mut out = leading_stmts;
-            out.push(gated_stmt);
-            out
-        } else {
-            let mut out = leading_stmts;
-            out.extend(transformed_body);
-            out
-        }
-    } else {
-        let mut out = leading_stmts;
-        out.extend(transformed_body);
-        out
-    };
-
-    if alloc.count() > 0 {
-        let total = alloc.count();
-        let cache_stmt: Stmt = syn::parse_quote! {
-            #[allow(
-                unused_variables,
-                reason = "memo cache slots may be gated by cfg attributes"
-            )]
-            let #cache_ident = ::mires_react::__private::MemoCache::new(#total);
-        };
-        final_stmts.insert(0, cache_stmt);
-    }
-
-    item_fn.block.stmts = final_stmts;
-}
-
-/// Applies Transforms 2 & 3 ONLY to a flattened component companion body, storing child
-/// `KeyedCache`s in `__mires_sub0`, ... parameters and inner memo slots in `cache_name`
-/// (a per-key detached [`MemoCache`] passed in from the parent's `KeyedCache` entry).
-pub(crate) fn apply_auto_memo_inner_only(item_fn: &mut ItemFn, cache_name: &str) -> InnerMemoPlan {
-    let params = extract_fn_params(&item_fn.sig);
-    let orig_stmts = core::mem::take(&mut item_fn.block.stmts);
-
-    let mut env = BindingEnv::new(&params, &orig_stmts);
-    let mut alloc = SlotAlloc::default();
-    let cache_ident = Ident::new(cache_name, Span::call_site());
-    let mut sub_cache_count = 0usize;
-    let mut keyed_mode = KeyedMode::SubParams(&mut sub_cache_count);
-
-    let new_stmts = transform_stmt_list(
-        orig_stmts,
-        &mut env,
-        &mut alloc,
-        &cache_ident,
-        &mut keyed_mode,
-        true,
-    );
-
-    item_fn.block.stmts = new_stmts;
-    let tail_fresh_unkeyed_html = block_tail_is_fresh_unkeyed_html_rsx(&item_fn.block);
-
-    InnerMemoPlan {
-        sub_cache_count,
-        inner_slots: alloc.count(),
-        tail_fresh_unkeyed_html,
-    }
-}
-
-/// Optimizes the inlined body of a `#[cfg(mires)]` `#[component(export)]` entry point whose raw JS
-/// props have already been extracted into `params[i].raw_ident`, sinking expensive prop decodes
-/// into dirty branches and gating prop-only exports on raw JS `===` before decoding any prop.
-pub(crate) fn apply_auto_memo_export(
-    block: &mut Box<Block>,
-    params: &[ExportMemoParam<'_>],
-    cache_name: &str,
-) -> bool {
-    if block.stmts.is_empty()
-        || !hooks_precede_early_returns(block)
-        || is_diverging_tail(&block.stmts)
-    {
-        return false;
-    }
-    apply_export_memo_body(block, params, cache_name)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -314,16 +153,6 @@ impl ValueSlotIdx {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct KeyedSlotIdx(u32);
-
-impl KeyedSlotIdx {
-    pub(super) fn tokens(self) -> TokenStream {
-        let idx = self.0;
-        quote! { ::mires_react::__private::KeyedSlot::new(#idx) }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct SlotAlloc {
     pub(super) next: u32,
@@ -342,10 +171,6 @@ impl SlotAlloc {
 
     pub(crate) fn alloc_value(&mut self) -> ValueSlotIdx {
         ValueSlotIdx(self.alloc_raw())
-    }
-
-    pub(super) fn alloc_keyed(&mut self) -> KeyedSlotIdx {
-        KeyedSlotIdx(self.alloc_raw())
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -408,9 +233,7 @@ pub(crate) enum BindingState {
         is_value_derived: bool,
         is_closure: bool,
     },
-    Stable {
-        is_setter: bool,
-    },
+    Stable,
     ImpureRef,
     ImpureDerived,
     Mutable,
@@ -422,21 +245,21 @@ impl BindingState {
             Self::Reactive {
                 fallback_origin, ..
             } => fallback_origin.as_ref(),
-            Self::Stable { .. } | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
+            Self::Stable | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
         }
     }
 
     pub(super) fn producer_slot(&self) -> Option<u32> {
         match self {
             Self::Reactive { producer_slot, .. } => *producer_slot,
-            Self::Stable { .. } | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
+            Self::Stable | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
         }
     }
 
     pub(super) fn raw_js_dep(&self) -> Option<&Ident> {
         match self {
             Self::Reactive { raw_js_dep, .. } => raw_js_dep.as_ref(),
-            Self::Stable { .. } | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
+            Self::Stable | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
         }
     }
 
@@ -447,23 +270,19 @@ impl BindingState {
                 producer_slot,
                 ..
             } => *is_value_derived || producer_slot.is_some(),
-            Self::Stable { .. } | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => false,
+            Self::Stable | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => false,
         }
     }
 
     pub(super) fn root_sources(&self) -> Option<&BTreeSet<String>> {
         match self {
             Self::Reactive { root_sources, .. } => Some(root_sources),
-            Self::Stable { .. } | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
+            Self::Stable | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
         }
     }
 
     pub(super) fn is_impure_or_mut(&self) -> bool {
         matches!(self, Self::ImpureRef | Self::ImpureDerived | Self::Mutable)
-    }
-
-    pub(super) fn is_setter(&self) -> bool {
-        matches!(self, Self::Stable { is_setter: true })
     }
 }
 
@@ -565,30 +384,6 @@ impl BindingEnv {
         self.bindings.keys().cloned().collect()
     }
 
-    pub(super) fn stable_locals(&self) -> BTreeSet<String> {
-        self.bindings
-            .iter()
-            .filter(|(_, v)| matches!(v, BindingState::Stable { .. }))
-            .map(|(k, _)| k.clone())
-            .collect()
-    }
-
-    pub(super) fn impure_locals(&self) -> BTreeSet<String> {
-        self.bindings
-            .iter()
-            .filter(|(_, v)| v.is_impure_or_mut())
-            .map(|(k, _)| k.clone())
-            .collect()
-    }
-
-    pub(super) fn setter_locals(&self) -> BTreeSet<String> {
-        self.bindings
-            .iter()
-            .filter(|(_, v)| v.is_setter())
-            .map(|(k, _)| k.clone())
-            .collect()
-    }
-
     pub(super) fn is_unmoved(&self, name: &str) -> bool {
         !self.moved_idents.contains(name)
     }
@@ -636,7 +431,7 @@ impl BindingEnv {
                 ..
             } = state
             else {
-                if matches!(state, BindingState::Stable { .. }) {
+                if matches!(state, BindingState::Stable) {
                     continue;
                 }
                 return None;

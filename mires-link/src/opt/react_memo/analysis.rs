@@ -859,10 +859,52 @@ fn compute_hook_return_summary(
     let mut stable: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
     let mut stable_fields_of: BTreeMap<ValueId, BTreeSet<u32>> = BTreeMap::new();
     let mut cell_stores: IndexVec<CellId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_cells);
+    let mut cell_mutated_in_place: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
+    let mut val_mutated_in_place: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
     for block in &func.blocks {
         for op in block.all_ops() {
-            if let OpKind::CellStore { cell, v } = &op.kind {
-                cell_stores[*cell].push(*v);
+            match &op.kind {
+                OpKind::CellStore { cell, v } => cell_stores[*cell].push(*v),
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    val_mutated_in_place[*base] = true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    mutable,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    mutable,
+                    ..
+                } if *mutable
+                    || !is_deeply_freeze_for_memo_elision(
+                        types,
+                        func.cells[*cell].ty,
+                        MAX_EQ_DEPTH,
+                    ) =>
+                {
+                    cell_mutated_in_place[*cell] = true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    mutable,
+                    ..
+                } if *mutable
+                    || !is_deeply_freeze_for_memo_elision(
+                        types,
+                        func.values[*v].ty,
+                        MAX_EQ_DEPTH,
+                    ) =>
+                {
+                    val_mutated_in_place[*v] = true;
+                }
+                _ => {}
             }
         }
     }
@@ -885,7 +927,7 @@ fn compute_hook_return_summary(
         for (bi, block) in func.blocks.iter_enumerated() {
             if bi != RBlockId(0) {
                 for &p in &block.params {
-                    if !stable[p] && !param_in[p].is_empty() {
+                    if !stable[p] && !val_mutated_in_place[p] && !param_in[p].is_empty() {
                         let first = param_in[p][0];
                         if stable[first] && param_in[p].iter().all(|&a| a == first) {
                             stable[p] = true;
@@ -903,7 +945,7 @@ fn compute_hook_return_summary(
             }
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
-                if stable[res] {
+                if stable[res] || val_mutated_in_place[res] {
                     continue;
                 }
                 let next_stable = match &op.kind {
@@ -1054,7 +1096,11 @@ fn compute_hook_return_summary(
             }
         }
         for (ci, stores) in cell_stores.iter_enumerated() {
-            if !cell_stable[ci] && !stores.is_empty() && stores.iter().all(|&v| stable[v]) {
+            if !cell_stable[ci]
+                && !cell_mutated_in_place[ci]
+                && !stores.is_empty()
+                && stores.iter().all(|&v| stable[v])
+            {
                 cell_stable[ci] = true;
                 changed = true;
             }
@@ -1688,10 +1734,52 @@ impl FunctionReactAnalysis {
         let mut cell_stores: IndexVec<CellId, Vec<ValueId>> =
             IndexVec::from_elem(Vec::new(), n_cells);
         let mut param_in: IndexVec<ValueId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_vals);
+        let mut cell_mutated_in_place: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
+        let mut val_mutated_in_place: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
         for block in &func.blocks {
             for op in block.all_ops() {
-                if let OpKind::CellStore { cell, v } = &op.kind {
-                    cell_stores[*cell].push(*v);
+                match &op.kind {
+                    OpKind::CellStore { cell, v } => cell_stores[*cell].push(*v),
+                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                        val_mutated_in_place[*base] = true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        mutable,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(cell),
+                        mutable,
+                        ..
+                    } if *mutable
+                        || !is_deeply_freeze_for_memo_elision(
+                            types,
+                            func.cells[*cell].ty,
+                            MAX_EQ_DEPTH,
+                        ) =>
+                    {
+                        cell_mutated_in_place[*cell] = true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        mutable,
+                        ..
+                    } if *mutable
+                        || !is_deeply_freeze_for_memo_elision(
+                            types,
+                            func.values[*v].ty,
+                            MAX_EQ_DEPTH,
+                        ) =>
+                    {
+                        val_mutated_in_place[*v] = true;
+                    }
+                    _ => {}
                 }
             }
             block.term.for_each_target(|t| {
@@ -1708,7 +1796,8 @@ impl FunctionReactAnalysis {
             for (bi, block) in func.blocks.iter_enumerated() {
                 if bi != RBlockId(0) {
                     for &p in &block.params {
-                        if !stable_values[p] && !param_in[p].is_empty() {
+                        if !stable_values[p] && !val_mutated_in_place[p] && !param_in[p].is_empty()
+                        {
                             let first = param_in[p][0];
                             if stable_values[first] && param_in[p].iter().all(|&a| a == first) {
                                 stable_values[p] = true;
@@ -1719,7 +1808,7 @@ impl FunctionReactAnalysis {
                 }
                 for op in block.all_ops() {
                     let Some(res) = op.result else { continue };
-                    if stable_values[res] {
+                    if stable_values[res] || val_mutated_in_place[res] {
                         continue;
                     }
                     let next_stable = match &op.kind {
@@ -1916,6 +2005,7 @@ impl FunctionReactAnalysis {
             }
             for (ci, stores) in cell_stores.iter_enumerated() {
                 if !cell_stable[ci]
+                    && !cell_mutated_in_place[ci]
                     && !stores.is_empty()
                     && stores.iter().all(|&v| stable_values[v])
                 {

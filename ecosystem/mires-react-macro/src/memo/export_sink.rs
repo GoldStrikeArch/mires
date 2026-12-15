@@ -3,108 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use proc_macro2::Span;
 use quote::quote;
 use syn::{Block, Expr, Ident, Stmt};
 
 use super::places::{collect_pat_idents, unwrap_expr, PlaceCollector};
-use super::purity::{block_has_hook, contains_early_return, stmt_has_render_side_effect};
-use super::transform::{transform_stmt_list, KeyedMode};
-use super::{BindingEnv, ExportMemoParam, SlotAlloc};
-
-/// Transforms an exported component's inlined body into raw-JS-prop-checked memoized code,
-/// sinking expensive prop decodes into dirty branches whenever possible.
-pub(super) fn apply_export_memo_body(
-    block: &mut Box<Block>,
-    params: &[ExportMemoParam<'_>],
-    cache_name: &str,
-) -> bool {
-    let has_hooks = block_has_hook(block);
-    let has_early_return = contains_early_return(block);
-    let cache_ident = Ident::new(cache_name, Span::mixed_site());
-    let param_names: BTreeSet<String> = params.iter().map(|p| p.ident.to_string()).collect();
-
-    // Only split leading expression statements that do NOT reference any param (e.g. `bump_counter`).
-    let leading_end = if !has_hooks && !has_early_return && !params.is_empty() {
-        let count = block
-            .stmts
-            .iter()
-            .take_while(|stmt| {
-                if !matches!(stmt, Stmt::Expr(_, Some(_))) {
-                    return false;
-                }
-                let mut col = PlaceCollector::new(&param_names);
-                col.visit_stmt(stmt);
-                col.places.is_empty()
-            })
-            .count();
-        if count < block.stmts.len() {
-            count
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let orig_stmts = core::mem::take(&mut block.stmts);
-    let leading_stmts = orig_stmts[..leading_end].to_vec();
-    let body_orig = orig_stmts[leading_end..].to_vec();
-
-    let mut env = BindingEnv::new_for_export(params, &body_orig);
-    let mut alloc = SlotAlloc::default();
-    let mut keyed_mode = KeyedMode::MemoSlot;
-
-    let mut transformed_body = transform_stmt_list(
-        body_orig.clone(),
-        &mut env,
-        &mut alloc,
-        &cache_ident,
-        &mut keyed_mode,
-        true,
-    );
-
-    let used_indices =
-        sink_export_prop_decodes(&mut transformed_body, params, &mut alloc, &cache_ident);
-    let used_params: Vec<&ExportMemoParam<'_>> =
-        used_indices.into_iter().map(|i| &params[i]).collect();
-
-    let inner_stmts = transformed_body;
-
-    let can_outer_gate = !has_hooks
-        && !has_early_return
-        && !params.is_empty()
-        && !body_orig
-            .iter()
-            .any(|s| stmt_has_render_side_effect(s, &env));
-
-    let mut final_stmts = if can_outer_gate {
-        let gated =
-            emit_raw_whole_component_gate(&used_params, inner_stmts, &mut alloc, &cache_ident);
-        let mut out = leading_stmts;
-        out.push(gated);
-        out
-    } else {
-        let mut out = leading_stmts;
-        out.extend(inner_stmts);
-        out
-    };
-
-    if alloc.count() > 0 {
-        let total = alloc.count();
-        let cache_stmt: Stmt = syn::parse_quote! {
-            #[allow(
-                unused_variables,
-                reason = "memo cache slots may be gated by cfg attributes"
-            )]
-            let #cache_ident = ::mires_react::__private::MemoCache::new(#total);
-        };
-        final_stmts.insert(0, cache_stmt);
-    }
-
-    block.stmts = final_stmts;
-    true
-}
+use super::{ExportMemoParam, SlotAlloc};
 
 /// Scans `stmts` for exported parameter references and injects/prepends optimal raw-JS-prop
 /// decodes (sinking single-dep expensive props into dirty branches and caching multi-site ones).
@@ -256,73 +159,6 @@ fn emit_cached_decode_stmt(
     });
     syn::parse_quote! {
         let #mut_kw #id: #ty = #decoded;
-    }
-}
-
-fn emit_raw_whole_component_gate(
-    used_params: &[&ExportMemoParam<'_>],
-    inner_stmts: Vec<Stmt>,
-    alloc: &mut SlotAlloc,
-    cache_ident: &Ident,
-) -> Stmt {
-    if used_params.is_empty() {
-        let out_slot = alloc.alloc_value().0;
-        return syn::parse_quote! {
-            {
-                let __mires_slot =
-                    ::mires_react::__private::ValueSlot::<::mires_react::__private::Element>::new(#out_slot);
-                if #cache_ident.is_sentinel(__mires_slot) {
-                    let __mires_el: ::mires_react::__private::Element = { #(#inner_stmts)* };
-                    #cache_ident.set_element(__mires_slot, __mires_el);
-                    __mires_el
-                } else {
-                    #cache_ident.get_element(__mires_slot)
-                }
-            }
-        };
-    }
-
-    let dep_slots: Vec<u32> = used_params.iter().map(|_| alloc.alloc_dep().0).collect();
-    let out_slot = alloc.alloc_value().0;
-    let dirty_vars: Vec<Ident> = (0..used_params.len())
-        .map(|i| quote::format_ident!("__mires_rd{i}", span = Span::mixed_site()))
-        .collect();
-
-    let check_stmts = used_params
-        .iter()
-        .zip(&dep_slots)
-        .zip(&dirty_vars)
-        .map(|((p, slot), dv)| {
-            let raw = &p.raw_ident;
-            quote! {
-                let #dv = #cache_ident.dep_changed(::mires_react::__private::DepSlot::new(#slot), #raw);
-            }
-        });
-    let store_stmts = used_params
-        .iter()
-        .zip(&dep_slots)
-        .zip(&dirty_vars)
-        .map(|((p, slot), dv)| {
-            let raw = &p.raw_ident;
-            quote! {
-                if #dv {
-                    #cache_ident.set_dep(::mires_react::__private::DepSlot::new(#slot), #raw);
-                }
-            }
-        });
-
-    syn::parse_quote! {
-        {
-            #(#check_stmts)*
-            if #(#dirty_vars)||* {
-                #(#store_stmts)*
-                let __mires_el: ::mires_react::__private::Element = { #(#inner_stmts)* };
-                #cache_ident.set_element(::mires_react::__private::ValueSlot::new(#out_slot), __mires_el);
-                __mires_el
-            } else {
-                #cache_ident.get_element(::mires_react::__private::ValueSlot::new(#out_slot))
-            }
-        }
     }
 }
 

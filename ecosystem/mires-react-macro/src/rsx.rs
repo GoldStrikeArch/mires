@@ -995,14 +995,6 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
     expand_html_inner(el, expander, None)
 }
 
-pub(crate) fn expand_html_with_precomputed_key<E: NodeExpander>(
-    el: &HtmlElement,
-    key_ident: &Ident,
-    expander: &mut E,
-) -> TokenStream {
-    expand_html_inner(el, expander, Some(key_ident))
-}
-
 fn expand_html_inner<E: NodeExpander>(
     el: &HtmlElement,
     expander: &mut E,
@@ -1301,14 +1293,6 @@ pub(crate) fn expand_component_props<E: NodeExpander>(
     expander: &mut E,
 ) -> TokenStream {
     expand_component_props_inner(comp, None, expander)
-}
-
-pub(crate) fn expand_component_props_with_children<E: NodeExpander>(
-    comp: &ComponentElement,
-    children_expr: TokenStream,
-    expander: &mut E,
-) -> TokenStream {
-    expand_component_props_inner(comp, Some(children_expr), expander)
 }
 
 fn expand_component_props_inner<E: NodeExpander>(

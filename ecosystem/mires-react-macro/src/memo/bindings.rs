@@ -2,18 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use syn::{
-    Expr, ExprCall, FnArg, GenericArgument, Ident, Local, Pat, PathArguments, Signature, Stmt, Type,
-};
-
-use crate::rsx::RsxNode;
+use syn::{Expr, ExprCall, GenericArgument, Ident, Local, Pat, PathArguments, Stmt, Type};
 
 use super::places::{
     collect_free_places_expr, collect_pat_idents, is_rsx_macro, path_ends_with, single_type_arg,
     unwrap_expr, unwrap_type,
 };
 use super::purity::{direct_hook_callee_name, expr_contains_rsx, expr_is_impure, is_assign_binop};
-use super::{BindingEnv, BindingState, DepPlace, FnParam};
+use super::{BindingEnv, BindingState, DepPlace};
 
 pub(super) struct DerivedLocalMeta {
     pub(super) has_mut_pat: bool,
@@ -94,10 +90,7 @@ pub(super) fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) 
             "use_state" | "use_reducer" | "use_transition" => {
                 if let Some((state_id, setter_id)) = extract_tuple2_idents(pat) {
                     env.register_reactive_root(state_id.to_string(), false);
-                    env.register_state(
-                        setter_id.to_string(),
-                        BindingState::Stable { is_setter: true },
-                    );
+                    env.register_state(setter_id.to_string(), BindingState::Stable);
                     return;
                 }
             }
@@ -270,7 +263,7 @@ pub(super) fn register_derived_local(
         } else if refs_impure_or_mut || expr_impure {
             BindingState::ImpureDerived
         } else if roots.is_empty() && is_pure_constant_expr(init_expr) {
-            BindingState::Stable { is_setter: false }
+            BindingState::Stable
         } else {
             let mut my_roots = roots.clone();
             let mut my_fallback = fallback_origin.clone();
@@ -380,22 +373,6 @@ pub(super) fn detect_state_get_origin(expr: &Expr, env: &BindingEnv) -> Option<I
 // ---------------------------------------------------------------------------------------------
 // Classification heuristics (syntactic — always guarded by deref-chain probes)
 // ---------------------------------------------------------------------------------------------
-
-pub(super) fn extract_fn_params(sig: &Signature) -> Vec<FnParam<'_>> {
-    let mut params = Vec::new();
-    for arg in &sig.inputs {
-        if let FnArg::Typed(pat_type) = arg {
-            if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
-                params.push(FnParam {
-                    ident: pat_ident.ident.clone(),
-                    ty: pat_type.ty.as_ref(),
-                    is_mut: pat_ident.mutability.is_some(),
-                });
-            }
-        }
-    }
-    params
-}
 
 pub(super) fn is_known_memo_dep_type(ty: &Type) -> bool {
     match unwrap_type(ty) {
@@ -534,14 +511,6 @@ pub(super) fn is_worth_and_safe_to_memoize(
     // Any non-borrowing read of an expensive JS-exported prop (e.g. `let count = tabs.len();`)
     // is worth memoizing so the prop itself can be sunk cleanly into dirty branches.
     env.has_expensive_export_dep(raw_places)
-}
-
-pub(super) fn rsx_node_worth_dynamic_cache(node: &RsxNode) -> bool {
-    match node {
-        RsxNode::Component(_) => true,
-        RsxNode::Fragment(f) => f.children.len() >= 2,
-        RsxNode::Html(el) => !el.attrs.is_empty() || !el.children.is_empty(),
-    }
 }
 
 pub(super) fn is_borrowing_expr(expr: &Expr) -> bool {

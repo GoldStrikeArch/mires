@@ -89,7 +89,6 @@ mod tests {
             size_of::<crate::__private::ValueSlot<Element>>(),
             size_of::<u32>()
         );
-        assert_eq!(size_of::<crate::__private::KeyedSlot>(), size_of::<u32>());
 
         assert_eq!(Element::__MIRES_TS_TYPE, "React.ReactElement");
         assert_eq!(Element::__MIRES_TS_IMPORT, "* as React from \"react\"");
@@ -618,7 +617,7 @@ mod tests {
 
         // Type-check full runtime helper surface for Phase B codegen.
         fn check_phase_b_helpers(el: Element, node: ReactNode, comp: Component<i32>) {
-            use crate::__private::{DepSlot, KeyedSlot, ValueSlot};
+            use crate::__private::{DepSlot, ValueSlot};
 
             let cache = MemoCache::new(8);
             let dep0 = DepSlot::new(0);
@@ -688,18 +687,9 @@ mod tests {
             let _ = crate::__private::jsxs_component_unkeyed(comp, props);
             let _ = crate::__private::jsxs_component_keyed(comp, props, key);
 
-            // Breakthroughs #1-#4 runtime contracts: KeyedCache RAII guard, scalar-array MemoDep, SsrHtml.
+            // Scalar-array MemoDep and SsrHtml runtime contracts.
             let arr_dep = [1_i32, 2, 3, 4];
             assert!(MemoDepProbe(&arr_dep).__mires_dep_key().is_some());
-            let kc = crate::__private::KeyedCache::from_slot(cache, KeyedSlot::new(7));
-            {
-                let active = kc.begin_list();
-                let prev = active.get_prev(key);
-                let _sub = crate::__private::KeyedCache::entry_child_cache(prev, 0);
-                let _inner = crate::__private::KeyedCache::entry_inner_cache(prev, 1, 4);
-                active.touch_hit(key);
-                active.put_next(key, crate::__private::arr1(el.as_value()));
-            }
             let _ = crate::__private::set_fresh_element_key(el, key);
             let _ = crate::__private::clone_element_with_key(el, key);
             let frag: SsrHtml = crate::__private::ssr_add(

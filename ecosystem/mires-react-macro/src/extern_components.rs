@@ -814,19 +814,7 @@ fn emit_extern_component(
 
     let build_impl = emit_extern_build_impl(item, &raw_name, cfg_attrs, &builder_generics, &layout);
 
-    let declared_js_keys: Vec<String> = item
-        .params
-        .iter()
-        .map(|param| {
-            let raw_prop = strip_raw_ident(&param.ident);
-            param
-                .js_rename
-                .clone()
-                .unwrap_or_else(|| map_prop_key(&raw_prop, rename_mode))
-        })
-        .collect();
     let render_methods = emit_extern_render_methods(&getter_ident);
-    let keyed_cached_body = emit_extern_keyed_cached_body(&declared_js_keys);
     let dom_stub_methods = crate::dom_island::emit_extern_dom_stub_methods();
 
     Ok(quote! {
@@ -886,17 +874,6 @@ fn emit_extern_component(
             }
 
             #render_methods
-
-            #[doc(hidden)]
-            #[inline]
-            #[allow(dead_code, reason = "called by keyed-list macro expansion")]
-            pub fn __mires_render_keyed_cached(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                props: (::mires_react::__private::mires::JsObject, bool),
-            ) -> ::mires_react::__private::Element {
-                #keyed_cached_body
-            }
 
             #[doc(hidden)]
             #[inline]
@@ -1086,71 +1063,6 @@ fn emit_extern_build_impl(
                 pub fn build(self) -> (::mires_react::__private::mires::JsObject, bool) {
                     #build_body
                 }
-            }
-        }
-    }
-}
-
-fn emit_extern_keyed_cached_body(js_keys: &[String]) -> TokenStream {
-    let val_vars: Vec<Ident> = (0..js_keys.len())
-        .map(|i| format_ident!("__mires_v{i}", span = Span::mixed_site()))
-        .collect();
-
-    let (read_stmts, hit_cond, entry_arr) = if js_keys.is_empty() {
-        (
-            quote! {},
-            quote! { !__mires_prev.is_undefined() },
-            crate::memo::emit_js_array_expr(&[quote! { __mires_el.as_value() }]),
-        )
-    } else {
-        let gets = js_keys.iter().zip(&val_vars).map(|(k, v)| {
-            quote! {
-                let #v = ::mires_react::__private::mires::js_prop_get(__mires_obj, #k);
-            }
-        });
-        let eq_checks = val_vars.iter().enumerate().map(|(i, v)| {
-            let slot = (1 + i) as u32;
-            quote! {
-                ::mires_react::__private::mires::js_slot_get(__mires_prev, #slot).strictly_equals(#v)
-            }
-        });
-        let mut elems = Vec::with_capacity(1 + val_vars.len());
-        elems.push(quote! { __mires_el.as_value() });
-        for v in &val_vars {
-            elems.push(quote! { #v });
-        }
-        (
-            quote! {
-                let __mires_obj = props.0.as_value();
-                #(#gets)*
-            },
-            quote! { !__mires_prev.is_undefined() && #(#eq_checks)&&* },
-            crate::memo::emit_js_array_expr(&elems),
-        )
-    };
-
-    quote! {
-        #[allow(unexpected_cfgs, reason = "mires target cfg")]
-        {
-            #[cfg(not(all(mires, not(debug_assertions))))]
-            {
-                let _ = cache;
-                Self::__mires_render_keyed(props, key)
-            }
-            #[cfg(all(mires, not(debug_assertions)))]
-            {
-                if props.1 {
-                    return Self::__mires_render_keyed(props, key);
-                }
-                let __mires_prev = cache.get_prev(key);
-                #read_stmts
-                if #hit_cond {
-                    cache.touch_hit(key);
-                    return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
-                }
-                let __mires_el = Self::__mires_render_keyed(props, key);
-                cache.put_next(key, #entry_arr);
-                __mires_el
             }
         }
     }
@@ -1975,7 +1887,7 @@ mod tests {
             out.contains(":: mires_react :: __private :: obj2 (\"label\""),
             "{out}"
         );
-        assert!(out.contains("cache . touch_hit (key)"), "{out}");
+        assert!(!out.contains("__mires_render_keyed_cached"), "{out}");
     }
 
     #[test]
@@ -2059,12 +1971,7 @@ mod tests {
         assert!(!out.contains("marshal_prop_val"), "{out}");
         assert!(out.contains("JsValue :: erase (__mires_num)"), "{out}");
         assert!(out.contains("extern_prop_probe"), "{out}");
-        assert!(out.contains("if props . 1"), "{out}");
-        assert!(out.contains("cache . touch_hit (key)"), "{out}");
-        assert!(
-            out.contains("JsArray :: < :: mires_react :: __private :: mires :: JsValue > :: new ()"),
-            "extern component with >15 props should build KeyedCache entry via JsArray::new:\n{out}"
-        );
+        assert!(!out.contains("__mires_render_keyed_cached"), "{out}");
     }
 
     #[test]

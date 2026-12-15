@@ -5126,10 +5126,7 @@ fn register_use_state_pat(pat: &Pat, env: &mut BindingEnv) {
                 env.register_reactive_root(state_pi.ident.to_string(), false);
             }
             if let Pat::Ident(setter_pi) = &tup.elems[1] {
-                env.register_state(
-                    setter_pi.ident.to_string(),
-                    BindingState::Stable { is_setter: true },
-                );
+                env.register_state(setter_pi.ident.to_string(), BindingState::Stable);
             }
         }
     }
@@ -6102,7 +6099,7 @@ fn filter_row_dep_places(
             continue;
         }
         match outer_env.bindings.get(&root) {
-            Some(BindingState::Stable { .. }) => continue,
+            Some(BindingState::Stable) => continue,
             Some(BindingState::Reactive { raw_js_dep, .. }) => {
                 if let Some(raw_id) = raw_js_dep {
                     memo::push_unique_place(&mut out, DepPlace::Ident(raw_id.clone()));

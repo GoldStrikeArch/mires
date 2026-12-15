@@ -11,11 +11,11 @@ use syn::{
 
 /// Expands `#[component(...)]` on a React component function.
 pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
-    expand_component_with_ssa_memo(attr, item, ssa_memo_enabled())
+    expand_component_with_options(attr, item, no_dom_island_enabled())
 }
 
-fn ssa_memo_enabled() -> bool {
-    std::env::var_os("MIRES_REACT_SSA_MEMO")
+fn no_dom_island_enabled() -> bool {
+    std::env::var_os("MIRES_REACT_NO_DOM_ISLAND")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
@@ -29,10 +29,10 @@ fn emit_ssa_memo_anchor_tokens() -> TokenStream {
     }
 }
 
-fn expand_component_with_ssa_memo(
+fn expand_component_with_options(
     attr: TokenStream,
     item: TokenStream,
-    ssa_memo: bool,
+    no_dom_island: bool,
 ) -> syn::Result<TokenStream> {
     let parsed_attr: ComponentAttr = syn::parse2(attr)?;
     let mut item_fn: ItemFn = syn::parse2(item)?;
@@ -86,27 +86,8 @@ fn expand_component_with_ssa_memo(
             && !crate::memo::contains_early_return(&orig_fn.block)
             && !crate::memo::is_diverging_tail(&orig_fn.block.stmts);
 
-        let (flatten_plan, cached_companion) = if can_flatten {
-            build_flatten_plan(&orig_fn, &fn_raw_name, &params, &cfg_attrs, ssa_memo)
-        } else {
-            (None, quote! {})
-        };
+        let flatten_plan = can_flatten.then(|| build_flatten_plan(&orig_fn));
         is_flattened = flatten_plan.is_some();
-
-        let stateful_keyed_deps = if !ssa_memo
-            && !is_flattened
-            && !parsed_attr.no_memo
-            && !orig_fn.block.stmts.is_empty()
-            && !crate::memo::is_diverging_tail(&orig_fn.block.stmts)
-        {
-            let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
-            Some(crate::memo::collect_param_leaf_deps(
-                &param_idents_owned,
-                &orig_fn.block,
-            ))
-        } else {
-            None
-        };
 
         let export_sig_marker = if parsed_attr.is_exported() {
             hook_sig
@@ -135,7 +116,7 @@ fn expand_component_with_ssa_memo(
             crate::dom_island::plan_dom_component(&crate::dom_island::DomComponentInput {
                 orig_fn: &orig_fn,
                 fn_raw_name: &fn_raw_name,
-                no_memo: parsed_attr.no_memo || ssa_memo,
+                no_memo: parsed_attr.no_memo || no_dom_island,
                 is_exported: parsed_attr.is_exported(),
                 props_ident: internal_props_ident.as_ref(),
                 params: &dom_params,
@@ -174,7 +155,6 @@ fn expand_component_with_ssa_memo(
                     sig_marker: export_sig_marker.as_deref(),
                     dom_root_island_fn: dom_plan.root_island_fn.as_ref(),
                     dom_root_supported_fn: &dom_plan.root_supported_fn,
-                    ssa_memo,
                 };
                 (quote! {}, emit_export_props_wrapper(&export_ctx))
             }
@@ -186,7 +166,7 @@ fn expand_component_with_ssa_memo(
         js_export_attr = direct_export_attr;
         let dom_companions = &dom_plan.companions;
         let dom_impl_methods = &dom_plan.impl_methods;
-        let standalone_fiber_anchor = ssa_memo && !parsed_attr.no_memo && is_flattened;
+        let standalone_fiber_anchor = !parsed_attr.no_memo && is_flattened;
         let main_support = if params.is_empty() {
             emit_zero_param_support(
                 vis,
@@ -197,7 +177,6 @@ fn expand_component_with_ssa_memo(
                 hook_sig.as_deref(),
                 &cfg_attrs,
                 flatten_plan.as_ref(),
-                stateful_keyed_deps.is_some(),
                 ssr_plan.as_ref(),
                 dom_impl_methods,
                 standalone_fiber_anchor,
@@ -213,16 +192,14 @@ fn expand_component_with_ssa_memo(
                 &params,
                 &cfg_attrs,
                 flatten_plan.as_ref(),
-                stateful_keyed_deps.as_deref(),
                 ssr_plan.as_ref(),
                 dom_impl_methods,
                 standalone_fiber_anchor,
             )
         };
         support_tokens = quote! {
-            const _: ::core::option::Option<&'static str> = ::core::option_env!("MIRES_REACT_SSA_MEMO");
+            const _: ::core::option::Option<&'static str> = ::core::option_env!("MIRES_REACT_NO_DOM_ISLAND");
             #ssr_companion
-            #cached_companion
             #dom_companions
             #main_support
             #export_wrapper
@@ -230,13 +207,9 @@ fn expand_component_with_ssa_memo(
     }
 
     if !parsed_attr.no_memo && !is_flattened {
-        if ssa_memo {
-            let anchor_tokens = emit_ssa_memo_anchor_tokens();
-            let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
-            item_fn.block.stmts.insert(0, anchor_stmt);
-        } else {
-            crate::memo::apply_auto_memo(&mut item_fn);
-        }
+        let anchor_tokens = emit_ssa_memo_anchor_tokens();
+        let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
+        item_fn.block.stmts.insert(0, anchor_stmt);
     }
 
     if let Some((fn_id, supported_fn, island_fn)) = direct_export_dom_island {
@@ -980,7 +953,6 @@ struct ExportWrapperCtx<'a> {
     sig_marker: Option<&'a str>,
     dom_root_island_fn: Option<&'a Ident>,
     dom_root_supported_fn: &'a Ident,
-    ssa_memo: bool,
 }
 
 struct ExportPropPlan {
@@ -1418,77 +1390,62 @@ fn emit_export_mires_wrapper(
 
     let mut vdom_fallback_fn = quote! {};
     let body_tokens = if !ctx.attr.no_memo {
-        if ctx.ssa_memo {
+        let ssa_vdom_tokens = {
             let plain_body = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
             quote! {
                 let _ = ::mires_react::__private::MemoCache::new(0_u32);
                 #plain_body
             }
-        } else {
-            let milestone_b_tokens = {
-                let mut inlined_block = ctx.orig_fn.block.clone();
-                if crate::memo::apply_auto_memo_export(
-                    &mut inlined_block,
-                    export_memo_params,
-                    "__mires_c",
-                ) {
-                    let stmts = &inlined_block.stmts;
-                    quote! { #(#stmts)* }
-                } else {
-                    emit_uncached_export_forward(fn_ident, export_memo_params)
+        };
+        if let Some(dom_island_fn) = ctx.dom_root_island_fn {
+            let supported_fn = ctx.dom_root_supported_fn;
+            let fn_raw_name = ctx.fn_raw_name;
+            let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
+            let raw_idents: Vec<&Ident> = export_memo_params.iter().map(|p| &p.raw_ident).collect();
+            let raw_params = export_memo_params.iter().map(|p| {
+                let id = &p.raw_ident;
+                quote! { #id: ::mires_react::__private::mires::JsValue }
+            });
+            let plain_fallback = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
+            vdom_fallback_fn = quote! {
+                #[cfg(all(mires, not(debug_assertions)))]
+                #[cold]
+                #[inline(never)]
+                #[allow(
+                    non_snake_case,
+                    dead_code,
+                    unused_variables,
+                    unused_mut,
+                    clippy::all,
+                    reason = "cold non-DOM VDOM fallback for Direct-DOM exported component"
+                )]
+                #[doc(hidden)]
+                fn #vdom_fallback_ident(
+                    #(#raw_params),*
+                ) -> ::mires_react::__private::Element {
+                    #plain_fallback
                 }
             };
-            if let Some(dom_island_fn) = ctx.dom_root_island_fn {
-                let supported_fn = ctx.dom_root_supported_fn;
-                let fn_raw_name = ctx.fn_raw_name;
-                let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
-                let raw_idents: Vec<&Ident> =
-                    export_memo_params.iter().map(|p| &p.raw_ident).collect();
-                let raw_params = export_memo_params.iter().map(|p| {
-                    let id = &p.raw_ident;
-                    quote! { #id: ::mires_react::__private::mires::JsValue }
-                });
-                let plain_fallback = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
-                vdom_fallback_fn = quote! {
-                    #[cfg(all(mires, not(debug_assertions)))]
-                    #[cold]
-                    #[inline(never)]
-                    #[allow(
-                        non_snake_case,
-                        dead_code,
-                        unused_variables,
-                        unused_mut,
-                        clippy::all,
-                        reason = "cold non-DOM VDOM fallback for Direct-DOM exported component"
-                    )]
-                    #[doc(hidden)]
-                    fn #vdom_fallback_ident(
-                        #(#raw_params),*
-                    ) -> ::mires_react::__private::Element {
-                        #plain_fallback
-                    }
-                };
-                quote! {
-                    #[cfg(debug_assertions)]
-                    {
-                        #milestone_b_tokens
-                    }
-                    #[cfg(not(debug_assertions))]
-                    {
-                        if #fn_ident::#supported_fn() {
-                            if ::mires_react::__private::dom_island_available() {
-                                #dom_island_fn(#(#raw_idents),*)
-                            } else {
-                                #vdom_fallback_ident(#(#raw_idents),*)
-                            }
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    #ssa_vdom_tokens
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    if #fn_ident::#supported_fn() {
+                        if ::mires_react::__private::dom_island_available() {
+                            #dom_island_fn(#(#raw_idents),*)
                         } else {
-                            #milestone_b_tokens
+                            #vdom_fallback_ident(#(#raw_idents),*)
                         }
+                    } else {
+                        #ssa_vdom_tokens
                     }
                 }
-            } else {
-                milestone_b_tokens
             }
+        } else {
+            ssa_vdom_tokens
         }
     } else {
         emit_uncached_export_forward(fn_ident, export_memo_params)
@@ -1702,17 +1659,8 @@ fn is_cheap_o1_export_prop(ty: &Type) -> bool {
     }
 }
 
-struct SubCachePlan {
-    sub_cache_count: usize,
-    inner_slots: u32,
-    cached_fn_ident: Ident,
-    tail_fresh_unkeyed_html: bool,
-}
-
 struct FlattenPlan {
     fresh_html_tail: bool,
-    leaf_deps: Vec<crate::memo::DepPlace>,
-    sub_caches: Option<SubCachePlan>,
 }
 
 struct SsrPlan {
@@ -1720,354 +1668,15 @@ struct SsrPlan {
     ssr_fn_ident: Ident,
 }
 
-fn build_flatten_plan(
-    orig_fn: &ItemFn,
-    fn_raw_name: &str,
-    params: &[ComponentParam],
-    cfg_attrs: &[&Attribute],
-    ssa_memo: bool,
-) -> (Option<FlattenPlan>, TokenStream) {
+fn build_flatten_plan(orig_fn: &ItemFn) -> FlattenPlan {
     let fresh_html_tail = crate::memo::block_tail_is_fresh_unkeyed_html_rsx(&orig_fn.block);
-    if ssa_memo {
-        return (
-            Some(FlattenPlan {
-                fresh_html_tail,
-                leaf_deps: Vec::new(),
-                sub_caches: None,
-            }),
-            quote! {},
-        );
-    }
-    let mut cached_fn = orig_fn.clone();
-    let inner_plan = crate::memo::apply_auto_memo_inner_only(&mut cached_fn, "__mires_inner_c");
-    let (sub_caches, companion) = if inner_plan.sub_cache_count > 0 || inner_plan.inner_slots > 0 {
-        let cached_fn_ident = format_ident!("__mires_cached_{fn_raw_name}");
-        let companion = emit_cached_companion(
-            orig_fn,
-            &cached_fn_ident,
-            *cached_fn.block,
-            inner_plan.sub_cache_count,
-            inner_plan.inner_slots > 0,
-            cfg_attrs,
-        );
-        (
-            Some(SubCachePlan {
-                sub_cache_count: inner_plan.sub_cache_count,
-                inner_slots: inner_plan.inner_slots,
-                cached_fn_ident,
-                tail_fresh_unkeyed_html: inner_plan.tail_fresh_unkeyed_html,
-            }),
-            companion,
-        )
-    } else {
-        (None, quote! {})
-    };
-    let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
-    let leaf_deps = crate::memo::collect_param_leaf_deps(&param_idents_owned, &orig_fn.block);
-    (
-        Some(FlattenPlan {
-            fresh_html_tail,
-            leaf_deps,
-            sub_caches,
-        }),
-        companion,
-    )
-}
-
-fn emit_cached_companion(
-    orig_fn: &ItemFn,
-    cached_fn_ident: &Ident,
-    cached_block: syn::Block,
-    sub_cache_count: usize,
-    has_inner_cache: bool,
-    cfg_attrs: &[&Attribute],
-) -> TokenStream {
-    let mut cached_fn = orig_fn.clone();
-    cached_fn.vis = syn::Visibility::Inherited;
-    cached_fn
-        .attrs
-        .retain(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"));
-    cached_fn.sig.ident = cached_fn_ident.clone();
-    for i in 0..sub_cache_count {
-        let sub_ident = format_ident!("__mires_sub{i}");
-        let arg: FnArg = syn::parse_quote! {
-            #sub_ident: ::mires_react::__private::KeyedCache
-        };
-        cached_fn.sig.inputs.push(arg);
-    }
-    if has_inner_cache {
-        let arg: FnArg = syn::parse_quote! {
-            __mires_inner_c: ::mires_react::__private::MemoCache
-        };
-        cached_fn.sig.inputs.push(arg);
-    }
-    *cached_fn.block = cached_block;
-
-    quote! {
-        #(#cfg_attrs)*
-        #[cfg(not(debug_assertions))]
-        #[doc(hidden)]
-        #[allow(
-            non_snake_case,
-            unused_variables,
-            dead_code,
-            reason = "generated flattened component companion with parent-owned KeyedCaches and inner MemoCache"
-        )]
-        #cached_fn
-    }
-}
-
-fn emit_keyed_cached_body(
-    fn_ident: &Ident,
-    param_idents: &[&Ident],
-    flatten: Option<&FlattenPlan>,
-) -> TokenStream {
-    let Some(flatten) = flatten else {
-        return quote! {
-            let _ = cache;
-            Self::__mires_render_keyed(props, key)
-        };
-    };
-
-    let call_args: Vec<TokenStream> = param_idents.iter().map(|id| quote! { props.#id }).collect();
-    let props_ident = Ident::new("props", Span::call_site());
-    let dep_count = flatten.leaf_deps.len();
-    let header_slots: usize = if flatten.sub_caches.is_some() { 2 } else { 1 };
-
-    let check_vars: Vec<Ident> = (0..dep_count)
-        .map(|i| format_ident!("__mires_c{i}", span = Span::mixed_site()))
-        .collect();
-    let enc_vars: Vec<Ident> = (0..dep_count)
-        .map(|i| format_ident!("__mires_e{i}", span = Span::mixed_site()))
-        .collect();
-
-    let check_stmts: Vec<TokenStream> = flatten
-        .leaf_deps
-        .iter()
-        .zip(&check_vars)
-        .enumerate()
-        .map(|(i, (place, cv))| {
-            let slot = (header_slots + i) as u32;
-            let place_expr = place.to_props_expr_tokens(&props_ident);
-            quote! {
-                let #cv = ::mires_react::__private::memo_eq_probe(&#place_expr)
-                    .check_entry(__mires_prev, #slot);
-            }
-        })
-        .collect();
-
-    let hit_cond = if check_vars.is_empty() {
-        quote! { !__mires_prev.is_undefined() }
-    } else {
-        quote! { !__mires_prev.is_undefined() && #(!#check_vars.is_dirty())&&* }
-    };
-
-    let encode_stmts: Vec<TokenStream> = flatten
-        .leaf_deps
-        .iter()
-        .enumerate()
-        .map(|(i, place)| {
-            let slot = (header_slots + i) as u32;
-            let place_expr = place.to_props_expr_tokens(&props_ident);
-            let cv = &check_vars[i];
-            let ev = &enc_vars[i];
-            quote! {
-                let #ev = ::mires_react::__private::memo_eq_probe(&#place_expr)
-                    .encode_entry(__mires_prev, #slot, #cv);
-            }
-        })
-        .collect();
-
-    let render_and_store = if let Some(sub_plan) = &flatten.sub_caches {
-        let key_helper = if sub_plan.tail_fresh_unkeyed_html {
-            quote! { ::mires_react::__private::set_fresh_element_key }
-        } else {
-            quote! { ::mires_react::__private::clone_element_with_key }
-        };
-        let sub_idents: Vec<Ident> = (0..sub_plan.sub_cache_count)
-            .map(|i| format_ident!("__mires_sub{i}", span = Span::mixed_site()))
-            .collect();
-        let sub_inits: Vec<TokenStream> = sub_idents
-            .iter()
-            .enumerate()
-            .map(|(i, sid)| {
-                let idx = i as u32;
-                quote! {
-                    let #sid = ::mires_react::__private::KeyedCache::entry_child_cache(__mires_prev, #idx);
-                }
-            })
-            .collect();
-        let (inner_init, inner_arg, inner_val) = if sub_plan.inner_slots > 0 {
-            let inner_idx = sub_plan.sub_cache_count as u32;
-            let inner_size = sub_plan.inner_slots;
-            (
-                quote! {
-                    let __mires_inner_c = ::mires_react::__private::KeyedCache::entry_inner_cache(
-                        __mires_prev,
-                        #inner_idx,
-                        #inner_size,
-                    );
-                },
-                quote! { __mires_inner_c },
-                Some(quote! { __mires_inner_c.as_value() }),
-            )
-        } else {
-            (quote! {}, quote! {}, None)
-        };
-        let mut extra_call_args: Vec<TokenStream> =
-            sub_idents.iter().map(|sid| quote! { #sid }).collect();
-        if sub_plan.inner_slots > 0 {
-            extra_call_args.push(inner_arg);
-        }
-        let mut sub_vals: Vec<TokenStream> = sub_idents
-            .iter()
-            .map(|sid| quote! { #sid.as_value() })
-            .collect();
-        if let Some(iv) = inner_val {
-            sub_vals.push(iv);
-        }
-        let subs_arr = crate::memo::emit_js_array_expr(&sub_vals);
-        let mut entry_elems = Vec::with_capacity(2 + enc_vars.len());
-        entry_elems.push(quote! { __mires_el.as_value() });
-        entry_elems.push(subs_arr);
-        for ev in &enc_vars {
-            entry_elems.push(quote! { #ev });
-        }
-        let entry_arr = crate::memo::emit_js_array_expr(&entry_elems);
-        let cached_fn = &sub_plan.cached_fn_ident;
-        quote! {
-            #(#encode_stmts)*
-            #(#sub_inits)*
-            #inner_init
-            let __mires_el = #key_helper(#cached_fn(#(#call_args,)* #(#extra_call_args),*), key);
-            cache.put_next(key, #entry_arr);
-            __mires_el
-        }
-    } else {
-        let key_helper = if flatten.fresh_html_tail {
-            quote! { ::mires_react::__private::set_fresh_element_key }
-        } else {
-            quote! { ::mires_react::__private::clone_element_with_key }
-        };
-        let mut entry_elems = Vec::with_capacity(1 + enc_vars.len());
-        entry_elems.push(quote! { __mires_el.as_value() });
-        for ev in &enc_vars {
-            entry_elems.push(quote! { #ev });
-        }
-        let entry_arr = crate::memo::emit_js_array_expr(&entry_elems);
-        quote! {
-            #(#encode_stmts)*
-            let __mires_el = #key_helper(#fn_ident(#(#call_args),*), key);
-            cache.put_next(key, #entry_arr);
-            __mires_el
-        }
-    };
-
-    quote! {
-        #[cfg(debug_assertions)]
-        {
-            let _ = cache;
-            Self::__mires_render_keyed(props, key)
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            let __mires_prev = cache.get_prev(key);
-            #(#check_stmts)*
-            if #hit_cond {
-                cache.touch_hit(key);
-                return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
-            }
-            #render_and_store
-        }
-    }
-}
-
-fn emit_stateful_keyed_cached_body(
-    props_ident: &Ident,
-    leaf_deps: &[crate::memo::DepPlace],
-) -> TokenStream {
-    let owned_ident = Ident::new("__mires_owned", Span::mixed_site());
-    let dep_count = leaf_deps.len();
-    let check_vars: Vec<Ident> = (0..dep_count)
-        .map(|i| format_ident!("__mires_c{i}", span = Span::mixed_site()))
-        .collect();
-    let enc_vars: Vec<Ident> = (0..dep_count)
-        .map(|i| format_ident!("__mires_e{i}", span = Span::mixed_site()))
-        .collect();
-
-    let check_stmts: Vec<TokenStream> = leaf_deps
-        .iter()
-        .zip(&check_vars)
-        .enumerate()
-        .map(|(i, (place, cv))| {
-            let slot = (1 + i) as u32;
-            let place_expr = place.to_props_expr_tokens(&owned_ident);
-            quote! {
-                let #cv = ::mires_react::__private::memo_eq_probe(&#place_expr)
-                    .check_entry(__mires_prev, #slot);
-            }
-        })
-        .collect();
-
-    let hit_cond = if check_vars.is_empty() {
-        quote! { !__mires_prev.is_undefined() }
-    } else {
-        quote! { !__mires_prev.is_undefined() && #(!#check_vars.is_dirty())&&* }
-    };
-
-    let encode_stmts: Vec<TokenStream> = leaf_deps
-        .iter()
-        .enumerate()
-        .map(|(i, place)| {
-            let slot = (1 + i) as u32;
-            let place_expr = place.to_props_expr_tokens(&owned_ident);
-            let cv = &check_vars[i];
-            let ev = &enc_vars[i];
-            quote! {
-                let #ev = ::mires_react::__private::memo_eq_probe(&#place_expr)
-                    .encode_entry(__mires_prev, #slot, #cv);
-            }
-        })
-        .collect();
-
-    let mut entry_elems = Vec::with_capacity(1 + enc_vars.len());
-    entry_elems.push(quote! { __mires_el.as_value() });
-    for ev in &enc_vars {
-        entry_elems.push(quote! { #ev });
-    }
-    let entry_arr = crate::memo::emit_js_array_expr(&entry_elems);
-
-    quote! {
-        #[allow(unexpected_cfgs, reason = "mires target cfg")]
-        {
-            #[cfg(not(mires))]
-            {
-                let _ = cache;
-                Self::__mires_render_keyed(props, key)
-            }
-            #[cfg(mires)]
-            {
-                let #owned_ident: &#props_ident = ::core::borrow::Borrow::borrow(&props);
-                let __mires_prev = cache.get_prev(key);
-                #(#check_stmts)*
-                if #hit_cond {
-                    cache.touch_hit(key);
-                    return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
-                }
-                #(#encode_stmts)*
-                let __mires_el = Self::__mires_render_keyed(props, key);
-                cache.put_next(key, #entry_arr);
-                __mires_el
-            }
-        }
-    }
+    FlattenPlan { fresh_html_tail }
 }
 
 fn emit_zero_param_render_bodies(
     fn_ident: &Ident,
     flatten: Option<&FlattenPlan>,
-    enable_stateful_keyed_cache: bool,
-) -> (TokenStream, TokenStream, TokenStream) {
+) -> (TokenStream, TokenStream) {
     if let Some(flatten) = flatten {
         let key_helper = if flatten.fresh_html_tail {
             quote! { ::mires_react::__private::set_fresh_element_key }
@@ -2102,54 +1711,8 @@ fn emit_zero_param_render_bodies(
                     #key_helper(#fn_ident(), key)
                 }
             },
-            quote! {
-                #[cfg(debug_assertions)]
-                {
-                    let _ = cache;
-                    Self::__mires_render_keyed(_props, key)
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    let __mires_prev = cache.get_prev(key);
-                    if !__mires_prev.is_undefined() {
-                        cache.touch_hit(key);
-                        return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
-                    }
-                    let __mires_el = #key_helper(#fn_ident(), key);
-                    cache.put_next(key, ::mires_react::__private::arr1(__mires_el.as_value()));
-                    __mires_el
-                }
-            },
         )
     } else {
-        let cached_body = if enable_stateful_keyed_cache {
-            quote! {
-                #[allow(unexpected_cfgs, reason = "mires target cfg")]
-                {
-                    #[cfg(not(mires))]
-                    {
-                        let _ = cache;
-                        Self::__mires_render_keyed(_props, key)
-                    }
-                    #[cfg(mires)]
-                    {
-                        let __mires_prev = cache.get_prev(key);
-                        if !__mires_prev.is_undefined() {
-                            cache.touch_hit(key);
-                            return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
-                        }
-                        let __mires_el = Self::__mires_render_keyed(_props, key);
-                        cache.put_next(key, ::mires_react::__private::arr1(__mires_el.as_value()));
-                        __mires_el
-                    }
-                }
-            }
-        } else {
-            quote! {
-                let _ = cache;
-                Self::__mires_render_keyed(_props, key)
-            }
-        };
         (
             quote! {
                 ::mires_react::__private::jsx_component_unkeyed(
@@ -2164,7 +1727,6 @@ fn emit_zero_param_render_bodies(
                     key,
                 )
             },
-            cached_body,
         )
     }
 }
@@ -2182,7 +1744,6 @@ fn emit_zero_param_support(
     hook_sig: Option<&str>,
     cfg_attrs: &[&Attribute],
     flatten: Option<&FlattenPlan>,
-    enable_stateful_keyed_cache: bool,
     ssr: Option<&SsrPlan>,
     dom_impl_methods: &TokenStream,
     standalone_fiber_anchor: bool,
@@ -2227,8 +1788,7 @@ fn emit_zero_param_support(
         quote! { ::mires_react::__private::ssr_bailout() }
     };
 
-    let (render_unkeyed_body, render_keyed_body, render_keyed_cached_body) =
-        emit_zero_param_render_bodies(fn_ident, flatten, enable_stateful_keyed_cache);
+    let (render_unkeyed_body, render_keyed_body) = emit_zero_param_render_bodies(fn_ident, flatten);
 
     let fiber_anchor = standalone_fiber_anchor.then(emit_ssa_memo_anchor_tokens);
     let many_methods = emit_component_many_render_methods(None);
@@ -2338,17 +1898,6 @@ fn emit_zero_param_support(
 
             #[doc(hidden)]
             #[inline]
-            #[allow(dead_code, reason = "called by keyed-list macro expansion")]
-            pub fn __mires_render_keyed_cached(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                _props: (),
-            ) -> ::mires_react::__private::Element {
-                #render_keyed_cached_body
-            }
-
-            #[doc(hidden)]
-            #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn __mires_render(
                 _props: (),
@@ -2390,7 +1939,6 @@ fn emit_props_support(
     params: &[ComponentParam],
     cfg_attrs: &[&Attribute],
     flatten: Option<&FlattenPlan>,
-    stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
     dom_impl_methods: &TokenStream,
     standalone_fiber_anchor: bool,
@@ -2574,7 +2122,6 @@ fn emit_props_support(
         hook_sig,
         cfg_attrs,
         flatten,
-        stateful_keyed_deps,
         ssr,
         dom_impl_methods,
         standalone_fiber_anchor,
@@ -2691,7 +2238,6 @@ fn emit_props_marker_impl(
     hook_sig: Option<&str>,
     cfg_attrs: &[&Attribute],
     flatten: Option<&FlattenPlan>,
-    stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
     dom_impl_methods: &TokenStream,
     standalone_fiber_anchor: bool,
@@ -2715,14 +2261,8 @@ fn emit_props_marker_impl(
         }
     };
 
-    let (render_unkeyed_body, render_keyed_body, keyed_cached_signature) =
-        emit_props_render_and_keyed_bodies(
-            fn_ident,
-            props_ident,
-            param_idents,
-            flatten,
-            stateful_keyed_deps,
-        );
+    let (render_unkeyed_body, render_keyed_body) =
+        emit_props_render_bodies(fn_ident, props_ident, param_idents, flatten);
 
     let fiber_anchor = standalone_fiber_anchor.then(emit_ssa_memo_anchor_tokens);
     let many_methods = emit_component_many_render_methods(Some(props_ident));
@@ -2830,11 +2370,6 @@ fn emit_props_marker_impl(
 
             #[doc(hidden)]
             #[inline]
-            #[allow(dead_code, reason = "called by keyed-list macro expansion")]
-            #keyed_cached_signature
-
-            #[doc(hidden)]
-            #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
             pub fn __mires_render<
                 __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
@@ -2865,14 +2400,13 @@ fn emit_props_marker_impl(
     }
 }
 
-fn emit_props_render_and_keyed_bodies(
+fn emit_props_render_bodies(
     fn_ident: &Ident,
     props_ident: &Ident,
     param_idents: &[&Ident],
     flatten: Option<&FlattenPlan>,
-    stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
-) -> (TokenStream, TokenStream, TokenStream) {
-    let (render_unkeyed_body, render_keyed_body) = if let Some(flatten) = flatten {
+) -> (TokenStream, TokenStream) {
+    if let Some(flatten) = flatten {
         let key_helper = if flatten.fresh_html_tail {
             quote! { ::mires_react::__private::set_fresh_element_key }
         } else {
@@ -2925,58 +2459,7 @@ fn emit_props_render_and_keyed_bodies(
                 )
             },
         )
-    };
-
-    let render_keyed_cached_body = emit_keyed_cached_body(fn_ident, param_idents, flatten);
-    let keyed_cached_signature = if flatten.is_some() {
-        quote! {
-            pub fn __mires_render_keyed_cached(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                props: #props_ident,
-            ) -> ::mires_react::__private::Element
-            {
-                #render_keyed_cached_body
-            }
-        }
-    } else if let Some(stateful_deps) = stateful_keyed_deps {
-        let stateful_body = emit_stateful_keyed_cached_body(props_ident, stateful_deps);
-        quote! {
-            pub fn __mires_render_keyed_cached<
-                __MiresP: ::core::clone::Clone
-                    + ::core::convert::Into<#props_ident>
-                    + ::core::borrow::Borrow<#props_ident>
-                    + 'static,
-            >(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                props: __MiresP,
-            ) -> ::mires_react::__private::Element
-            {
-                #stateful_body
-            }
-        }
-    } else {
-        quote! {
-            pub fn __mires_render_keyed_cached<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                props: __MiresP,
-            ) -> ::mires_react::__private::Element
-            {
-                let _ = cache;
-                Self::__mires_render_keyed(props, key)
-            }
-        }
-    };
-
-    (
-        render_unkeyed_body,
-        render_keyed_body,
-        keyed_cached_signature,
-    )
+    }
 }
 
 fn emit_component_many_render_methods(props_ident: Option<&Ident>) -> TokenStream {
@@ -3483,9 +2966,9 @@ mod tests {
     }
 
     #[test]
-    fn no_memo_opts_out_of_auto_memoization_and_rejects_invalid_forms() {
-        // Pure internal hook-free components flatten in release builds (no internal `MemoCache`)
-        // and use parent-owned `KeyedCache` + compiled direct-to-HTML SSR companions.
+    fn flattening_ssr_context_and_no_memo_expand_cleanly() {
+        // Pure internal hook-free components flatten in release builds (no `c(0)` in fn body,
+        // `c(0)` only in standalone `__mires_component` closure) and emit direct-to-HTML SSR.
         let flattened = expand_ok(
             "",
             r#"fn StatCard(label: &'static str, value: String, test_id: &'static str) -> Element {
@@ -3498,12 +2981,22 @@ mod tests {
                 }
             }"#,
         );
-        assert!(!flattened.contains("MemoCache :: new"), "{flattened}");
+        let fn_end = flattened
+            .find("const _ :")
+            .expect("support tokens follow fn");
         assert!(
-            flattened.contains("__mires_render_keyed_cached"),
+            !flattened[..fn_end].contains("MemoCache :: new"),
             "{flattened}"
         );
-        assert!(flattened.contains("ActiveKeyedList"), "{flattened}");
+        assert!(
+            flattened[fn_end..].contains("MemoCache :: new (0_u32)"),
+            "{flattened}"
+        );
+        assert!(
+            !flattened.contains("__mires_render_keyed_cached"),
+            "{flattened}"
+        );
+        assert!(!flattened.contains("ActiveKeyedList"), "{flattened}");
         assert!(flattened.contains("set_fresh_element_key"), "{flattened}");
         assert!(flattened.contains("__mires_ssr_StatCard"), "{flattened}");
         assert!(flattened.contains("ssr_html_from_str"), "{flattened}");
@@ -3513,7 +3006,7 @@ mod tests {
             "direct-tail SSR companion should return SsrHtml directly without Element wrapper:\n{flattened}"
         );
 
-        // Exported prop components are NOT flattened and keep whole-component `MemoCache::new`.
+        // Exported prop components emit RawExportProps + c(0) anchor for linker SSA memoization.
         let exported_memo = expand_ok(
             "export",
             r#"pub fn StatCardExport(label: &'static str) -> Element {
@@ -3522,27 +3015,7 @@ mod tests {
             }"#,
         );
         assert!(
-            exported_memo.contains("MemoCache :: new (2u32)"),
-            "{exported_memo}"
-        );
-        assert!(
-            exported_memo.contains("memo_eq_probe (& label)"),
-            "{exported_memo}"
-        );
-        assert!(
-            exported_memo.contains(
-                "check_dep (__mires_c , :: mires_react :: __private :: DepSlot :: new (0u32))"
-            ),
-            "{exported_memo}"
-        );
-        assert!(
-            exported_memo
-                .contains("set_element (:: mires_react :: __private :: ValueSlot :: new (1u32)"),
-            "{exported_memo}"
-        );
-        assert!(
-            exported_memo
-                .contains("get_element (:: mires_react :: __private :: ValueSlot :: new (1u32))"),
+            exported_memo.contains("MemoCache :: new (0_u32)"),
             "{exported_memo}"
         );
         assert!(
@@ -3553,16 +3026,32 @@ mod tests {
             exported_memo.contains("assert_props_object"),
             "{exported_memo}"
         );
-        let bump_pos = exported_memo
-            .find(r#"bump_counter ("StatCardExport")"#)
-            .unwrap();
-        let dep_pos = exported_memo.find("memo_eq_probe (& label)").unwrap();
-        let cache_pos = exported_memo.find("MemoCache :: new").unwrap();
-        assert!(
-            cache_pos < bump_pos && bump_pos < dep_pos,
-            "{exported_memo}"
-        );
 
+        // SSR companion fuses static tags and rewrites `ctx.provider(...)` into `ssr_with_context`.
+        let ctx_out = expand_ok(
+            "export",
+            r#"pub fn Checkout() -> Element {
+                let (use_eur, set_use_eur) = use_state(|| false);
+                let (form, _set_form) = use_state(|| 0_i32);
+                let currency = if use_eur.get() { 92_i32 } else { 100_i32 };
+                let ctx = currency_context();
+                ctx.provider(
+                    currency,
+                    rsx! {
+                        <div>
+                            <h1>"Checkout"</h1>
+                            <span>{form.get()}</span>
+                            <button on_click={move |_| set_use_eur.update(|e| !*e)}>"Toggle"</button>
+                        </div>
+                    },
+                )
+            }"#,
+        );
+        assert!(ctx_out.contains("MemoCache :: new (0_u32)"), "{ctx_out}");
+        assert!(ctx_out.contains("ssr_with_context"), "{ctx_out}");
+        assert!(ctx_out.contains("register_component_with_ssr"), "{ctx_out}");
+
+        // `no_memo` opts out of flattening, SSA `c(0)`, and Direct-DOM islands.
         let opted_out = expand_ok(
             "no_memo",
             r#"fn StatCard(label: &'static str, value: String, test_id: &'static str) -> Element {
@@ -3596,441 +3085,6 @@ mod tests {
             expand_err("no_memo, no_memo", "pub fn A() -> Element { todo!() }")
                 .contains("duplicate `no_memo`")
         );
-    }
-
-    #[test]
-    fn stateful_auto_memo_caches_stable_callbacks_reactive_scopes_and_static_rsx_while_preserving_refs(
-    ) {
-        let out = expand_ok(
-            "export",
-            r#"pub fn Dashboard() -> Element {
-                let (items, _set_items) = use_state(|| vec![1_i32, 2, 3]);
-                let (dark, set_dark) = use_state(|| false);
-                let (selected, set_selected) = use_state(|| 0_i32);
-                let render_count = use_ref(|| 0_u32);
-                let renders = render_count.with_mut(|n| { *n += 1; *n });
-
-                let on_pick = Callback::new(move |id: i32| {
-                    set_selected.set(id);
-                });
-
-                let summary_el = {
-                    let count = items.with(|v| v.len() as i32);
-                    rsx! { <span>{format!("{count} items")}</span> }
-                };
-
-                let cls = if dark.get() { "dark" } else { "light" };
-                rsx! {
-                    <div class={cls}>
-                        <h1>"Title"</h1>
-                        <span data-testid="renders">{renders}</span>
-                        <button on_click={move |_| set_dark.update(|d| !*d)}>"Theme"</button>
-                        <p>{format!("{renders} renders")}</p>
-                        {summary_el}
-                    </div>
-                }
-            }"#,
-        );
-
-        // Unconditional `MemoCache::new` placed before hooks.
-        let cache_pos = out.find("MemoCache :: new").expect("emits MemoCache::new");
-        let hook_pos = out.find("use_state").expect("keeps use_state");
-        assert!(
-            cache_pos < hook_pos,
-            "MemoCache::new must precede hooks:\n{out}"
-        );
-
-        // Stable Callback cached once on sentinel via inline `set_callback`/`get_callback`.
-        assert!(
-            out.contains("set_callback") && out.contains("get_callback"),
-            "{out}"
-        );
-
-        // Pure reactive scope `summary_el` memoized via `memo_eval_probe`.
-        assert!(out.contains("memo_eval_probe"), "{out}");
-        assert!(out.contains("eval_slot"), "{out}");
-
-        // Static `<h1>` and static `<button>` cached via sentinel.
-        assert!(out.contains("is_sentinel"), "{out}");
-        assert!(out.contains("set_element"), "{out}");
-        assert!(out.contains("get_element"), "{out}");
-
-        // `render_count.with_mut` must remain unconditional (NOT inside `memo_eval_probe`), and
-        // `{format!("{renders} renders")}` must NOT be sentinel-cached as static!
-        let with_mut_pos = out.find("render_count . with_mut").unwrap();
-        let eval_pos = out.find("memo_eval_probe").unwrap();
-        assert!(with_mut_pos < eval_pos, "{out}");
-        assert!(
-            !out.contains(r#"is_sentinel (4u32) { let __mires_el = :: mires_react :: __private :: jsx_tag_unkeyed ("p""#),
-            "impure `renders` format capture must never be static-cached:\n{out}"
-        );
-    }
-
-    #[test]
-    fn custom_struct_prop_component_flattens_with_leaf_field_keyed_cache_and_fused_ssr() {
-        let out = expand_ok(
-            "",
-            r#"fn DataRow(row: AnalyticsRow, selected: bool, on_select: Callback<i32>) -> Element {
-                let row_id = row.id;
-                let cls = if selected { "sel" } else { "row" };
-                rsx! {
-                    <tr class={cls}>
-                        <td>{row.title}</td>
-                        <td>{row.region}</td>
-                        <td>
-                            <button on_click={move |_| on_select.emit(row_id)}>"Select"</button>
-                        </td>
-                    </tr>
-                }
-            }"#,
-        );
-        // Must NOT probe `&props.row` whole; MUST probe every accessed field leaf inside KeyedCache!
-        assert!(!out.contains("memo_eq_probe (& props . row)"), "{out}");
-        assert!(out.contains("memo_eq_probe (& props . row . id)"), "{out}");
-        assert!(
-            out.contains("memo_eq_probe (& props . row . title)"),
-            "{out}"
-        );
-        assert!(
-            out.contains("memo_eq_probe (& props . row . region)"),
-            "{out}"
-        );
-        assert!(out.contains("memo_eq_probe (& props . selected)"), "{out}");
-        assert!(out.contains("memo_eq_probe (& props . on_select)"), "{out}");
-        assert!(out.contains("cache . touch_hit (key)"), "{out}");
-        assert!(out.contains("entry_inner_cache"), "{out}");
-        assert!(!out.contains("MemoCache :: new"), "{out}");
-        // Compiled SSR companion fuses static tags and omits `on_click` closures completely.
-        assert!(out.contains("__mires_ssr_DataRow"), "{out}");
-        assert!(
-            out.contains(r#""</td><td><button>Select</button></td></tr>""#),
-            "expected pre-fused trailing HTML literal in SSR companion:\n{out}"
-        );
-    }
-
-    #[test]
-    fn nested_flattened_keyed_list_and_context_provider_memo_and_static_hoist() {
-        let row_out = expand_ok(
-            "",
-            r#"fn SheetRow(row: SheetRowData, active_cell: i32, on_focus: Callback<i32>) -> Element {
-                let row_index = row.row_index;
-                let cells: Vec<Element> = row.vals.iter().enumerate().map(|(c, &val)| {
-                    rsx! { <SheetCell key={c as i32} value={val} active={row_index == active_cell} on_focus={on_focus.clone()} /> }
-                }).collect();
-                rsx! { <tr class="sheet-row">{cells}</tr> }
-            }"#,
-        );
-        assert!(row_out.contains("fn __mires_cached_SheetRow"), "{row_out}");
-        assert!(row_out.contains("entry_child_cache"), "{row_out}");
-        assert!(
-            row_out.contains("SheetCell :: __mires_render_keyed_cached"),
-            "{row_out}"
-        );
-        assert!(
-            row_out.contains("memo_eq_probe (& props . row . vals)"),
-            "{row_out}"
-        );
-        assert!(row_out.contains("cache . touch_hit (key)"), "{row_out}");
-        assert!(row_out.contains("entry_inner_cache"), "{row_out}");
-
-        let ctx_out = expand_ok(
-            "export",
-            r#"pub fn Checkout() -> Element {
-                let (use_eur, set_use_eur) = use_state(|| false);
-                let (form, _set_form) = use_state(|| 0_i32);
-                let currency = if use_eur.get() { 92_i32 } else { 100_i32 };
-                let ctx = currency_context();
-                ctx.provider(
-                    currency,
-                    rsx! {
-                        <div>
-                            <h1>"Checkout"</h1>
-                            <span>{form.get()}</span>
-                            <button on_click={move |_| set_use_eur.update(|e| !*e)}>"Toggle"</button>
-                        </div>
-                    },
-                )
-            }"#,
-        );
-        // Zero-capture `<h1>"Checkout"</h1>` hoists to module-level `js_once`.
-        assert!(
-            ctx_out
-                .contains(r#"js_once (| | :: mires_react :: __private :: jsx_tag_unkeyed ("h1""#),
-            "{ctx_out}"
-        );
-        // Context provider value is memoized on `use_eur` via `__mires_encode_provider_val` + `__mires_provider_boxed`.
-        assert!(ctx_out.contains("__mires_provider_boxed"), "{ctx_out}");
-        assert!(
-            ctx_out.contains("__mires_encode_provider_val (currency)"),
-            "{ctx_out}"
-        );
-        // SSR companion rewrites `ctx.provider(...)` into `ssr_with_context`.
-        assert!(ctx_out.contains("ssr_with_context"), "{ctx_out}");
-        assert!(ctx_out.contains("register_component_with_ssr"), "{ctx_out}");
-    }
-
-    #[test]
-    fn early_return_in_component_bails_out_conservatively() {
-        let out = expand_ok(
-            "",
-            r#"fn Guarded(show: bool) -> Element {
-                if !show {
-                    return rsx! { <span /> };
-                }
-                rsx! { <div>"ok"</div> }
-            }"#,
-        );
-        assert!(!out.contains("MemoCache"), "{out}");
-
-        // Hook AFTER an early return MUST bail out of auto-memoization.
-        let hook_after = expand_ok(
-            "",
-            r#"fn HookAfterReturn(ready: bool, label: String) -> Element {
-                if !ready {
-                    return rsx! { <span /> };
-                }
-                let (n, _set_n) = use_state(|| 0_i32);
-                rsx! { <div><span>{label}</span><span>{n.get()}</span></div> }
-            }"#,
-        );
-        assert!(!hook_after.contains("MemoCache"), "{hook_after}");
-
-        // Hooks BEFORE an early return allow Transforms 2 & 3 on post-return code.
-        let hook_before = expand_ok(
-            "",
-            r#"fn HookBeforeReturn(items: Vec<RowData>) -> Element {
-                let (sel, _set_sel) = use_state(|| 0_i32);
-                let (other, _set_other) = use_state(|| 0_i32);
-                if items.is_empty() {
-                    return rsx! { <p>"empty"</p> };
-                }
-                let rows: Vec<Element> = items
-                    .iter()
-                    .map(|it| rsx! { <Row key={it.id} item={it.clone()} selected={it.id == sel.get()} /> })
-                    .collect();
-                rsx! { <div><span>{other.get()}</span><ul>{rows}</ul></div> }
-            }"#,
-        );
-        assert!(hook_before.contains("MemoCache :: new"), "{hook_before}");
-        assert!(
-            hook_before.contains("KeyedCache :: from_slot"),
-            "{hook_before}"
-        );
-        let cache_pos = hook_before.find("MemoCache :: new").unwrap();
-        let hook_pos = hook_before.find("use_state").unwrap();
-        let ret_pos = hook_before.find("if items . is_empty ()").unwrap();
-        assert!(cache_pos < hook_pos && hook_pos < ret_pos, "{hook_before}");
-    }
-
-    #[test]
-    fn memo_overhaul_composes_transforms_preserves_fusion_boundaries_and_tracks_producers() {
-        // 1. Prop-only exported component composes Transforms 2 & 3 inside Transform 1 on one cache,
-        //    supports tuple destructuring with producer-slot O(1) `get_slot_raw`, and sinks
-        //    single-use expensive export props into dirty branches on `#[cfg(mires)]`.
-        let analytics = expand_ok(
-            "export",
-            r#"pub fn Analytics(
-                data: Vec<Record>,
-                subtitle: String,
-                descending: bool,
-                unrelated: i32,
-            ) -> Element {
-                let (groups, months) = aggregate(&data);
-                let ordered = ranked(&groups, descending);
-                rsx! {
-                    <div>
-                        <p>{subtitle.clone()}</p>
-                        <span>{unrelated}</span>
-                        <span>{subtitle}</span>
-                        <span>{months.len()}</span>
-                        <span>{ordered.len()}</span>
-                    </div>
-                }
-            }"#,
-        );
-        assert!(analytics.contains("get_slot_raw"), "{analytics}");
-        assert!(
-            analytics.contains("RawExportProps < AnalyticsProps >"),
-            "{analytics}"
-        );
-        assert!(analytics.contains("export_decode_prop"), "{analytics}");
-        assert!(analytics.contains("export_decode_probe"), "{analytics}");
-        assert!(analytics.contains("decode_cached"), "{analytics}");
-        // `groups` and `ordered` must NOT be fused because `deps(groups) ⊂ deps(ordered)`.
-        assert!(
-            analytics.matches("memo_eval_probe").count() >= 4,
-            "expected separate memo_eval_probe scopes for `(groups, months)` and `ordered` in both bodies:\n{analytics}"
-        );
-
-        // 2. Reactive `Callback::new` is cached via `set_callback`/`get_callback` and NOT fused into `rows`.
-        let cb_not_fused = expand_ok(
-            "export",
-            r#"pub fn ItemCallbacks(items: Vec<Row>) -> Element {
-                let (step, set_step) = use_state(|| 1_i32);
-                let (other, _set_other) = use_state(|| 0_i32);
-                let on_bump = Callback::new(move |id: i32| set_step.update(move |s| s + id));
-                let rows: Vec<Element> = items
-                    .iter()
-                    .map(|it| rsx! { <RowItem key={it.id} label={it.label.clone()} on_click={on_bump} /> })
-                    .collect();
-                rsx! { <div><span>{step.get()}</span><span>{other.get()}</span>{rows}</div> }
-            }"#,
-        );
-        assert!(
-            cb_not_fused.contains("set_callback") && cb_not_fused.contains("get_callback"),
-            "{cb_not_fused}"
-        );
-        assert!(
-            cb_not_fused.contains("KeyedCache :: from_slot"),
-            "{cb_not_fused}"
-        );
-
-        // 3. `state.with(|b| rank(&b.items, b.desk))` checks projected fields inside `.with`.
-        let struct_state = expand_ok(
-            "export",
-            r#"pub fn Board() -> Element {
-                let (board, _set_board) = use_state(init_board);
-                let ranked = board.with(|b| rank(&b.items, b.desk));
-                rsx! { <div>{ranked.len()}</div> }
-            }"#,
-        );
-        assert!(
-            struct_state.contains("memo_eq_probe (& b . items)"),
-            "{struct_state}"
-        );
-        assert!(
-            struct_state.contains("memo_eq_probe (& b . desk)"),
-            "{struct_state}"
-        );
-
-        // 4. Branch-scoped `if` memoization + 0-dep local sentinel caching.
-        let branches = expand_ok(
-            "export",
-            r#"pub fn PanelView(open: bool, current: i32) -> Element {
-                let static_list: Vec<i32> = (0..10).collect();
-                let detail = if open {
-                    rsx! { <Detail current={current} /> }
-                } else {
-                    rsx! { <p>"collapsed"</p> }
-                };
-                rsx! { <div><span>{static_list.len()}</span>{detail}</div> }
-            }"#,
-        );
-        assert!(branches.contains("is_sentinel"), "{branches}");
-        assert!(branches.contains("js_once"), "{branches}");
-
-        // 5. Struct destructuring extracts leaf deps cleanly in flattened `KeyedCache`.
-        let destructured = expand_ok(
-            "",
-            r#"fn StructRow(item: Item, selected: bool) -> Element {
-                let Item { id, label, score } = item;
-                rsx! { <li data-id={id} data-sel={selected}><span>{label}</span><span>{score}</span></li> }
-            }"#,
-        );
-        assert!(
-            !destructured.contains("memo_eq_probe (& props . item)"),
-            "{destructured}"
-        );
-        assert!(
-            destructured.contains("memo_eq_probe (& props . item . id)"),
-            "{destructured}"
-        );
-        assert!(
-            destructured.contains("memo_eq_probe (& props . item . label)"),
-            "{destructured}"
-        );
-        assert!(
-            destructured.contains("memo_eq_probe (& props . item . score)"),
-            "{destructured}"
-        );
-    }
-
-    #[test]
-    fn keyed_cache_covers_wide_rows_stateful_components_for_push_inline_helper_and_children() {
-        // 1. >16 prop flattened row builds entry via `JsArray::new()` (no 16-slot cliff).
-        let wide = expand_ok(
-            "",
-            r#"fn WideRow(
-                p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32, p7: i32,
-                p8: i32, p9: i32, p10: i32, p11: i32, p12: i32, p13: i32, p14: i32, p15: i32,
-                p16: i32,
-            ) -> Element {
-                rsx! { <tr><td>{p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14 + p15 + p16}</td></tr> }
-            }"#,
-        );
-        assert!(
-            wide.contains(
-                "JsArray :: < :: mires_react :: __private :: mires :: JsValue > :: new ()"
-            ),
-            "{wide}"
-        );
-        assert!(wide.contains("cache . touch_hit (key)"), "{wide}");
-
-        // 2. Non-flattened stateful component gets a real `KeyedCache` with deferred `Clone` bound.
-        let stateful = expand_ok(
-            "",
-            r#"fn ToggleRow(id: i32, label: String, selected: bool) -> Element {
-                let (open, set_open) = use_state(|| false);
-                rsx! { <li data-id={id} data-sel={selected} on_click={move |_| set_open.update(|v| !*v)}>{label}{open.get()}</li> }
-            }"#,
-        );
-        assert!(stateful.contains("cache . touch_hit (key)"), "{stateful}");
-        assert!(
-            stateful.contains(":: core :: borrow :: Borrow < __MiresProps_ToggleRow >"),
-            "{stateful}"
-        );
-
-        // 3. Universal KeyedCache patterns: `for` in `rsx!`, imperative `push`, inline HTML + handler,
-        //    plain helper fn returning `Element`, and keyed component with inline children.
-        let patterns = expand_ok(
-            "export",
-            r#"pub fn ListPatterns(items: Vec<Item>) -> Element {
-                let (sel, set_sel) = use_state(|| 0_i32);
-                let current = sel.get();
-
-                let mut pushed: Vec<Element> = Vec::new();
-                for item in &items {
-                    pushed.push(rsx! { <Row key={item.id} label={item.label.clone()} active={item.id == current} /> });
-                }
-
-                let inline_html: Vec<Element> = items
-                    .iter()
-                    .map(|item| {
-                        let id = item.id;
-                        let cls = if id == current { "on" } else { "off" };
-                        rsx! { <li key={id} class={cls} on_click={move |_| set_sel.set(id)}>{item.label.clone()}</li> }
-                    })
-                    .collect();
-
-                let helper_rows: Vec<Element> = items.iter().map(|item| render_row(item, current)).collect();
-
-                let card_rows: Vec<Element> = items
-                    .iter()
-                    .map(|item| rsx! { <Card key={item.id} title={item.label.clone()}><span>{item.score}</span></Card> })
-                    .collect();
-
-                rsx! {
-                    <div>
-                        <ul>
-                            for item in &items {
-                                <Row key={item.id} label={item.label.clone()} active={item.id == current} />
-                            }
-                        </ul>
-                        <ul>{pushed}</ul>
-                        <ul>{inline_html}</ul>
-                        <ul>{helper_rows}</ul>
-                        <ul>{card_rows}</ul>
-                    </div>
-                }
-            }"#,
-        );
-        assert!(
-            patterns.matches("KeyedCache :: from_slot").count() >= 6,
-            "expected KeyedCache::from_slot for for-loop, push-loop, inline HTML, helper fn, component, and children companion:\n{patterns}"
-        );
-        assert!(patterns.contains("__mires_kc_ch"), "{patterns}");
-        assert!(patterns.contains("__mires_kidx"), "{patterns}");
-        assert!(patterns.contains("touch_hit"), "{patterns}");
     }
 
     #[test]
@@ -4435,8 +3489,37 @@ mod tests {
     }
 
     #[test]
-    fn ssa_memo_mode_emits_c0_anchor_without_syntactic_memo_or_dom_island() {
-        let export_zero = expand_component_with_ssa_memo(
+    fn default_ssa_memo_emits_c0_anchor_with_optional_dom_island() {
+        // Default mode emits BOTH Direct-DOM island dispatch (for eligible components) and the
+        // `c(0)` SSA memo anchor for VDOM fallback / debug builds.
+        let export_zero_default = expand_component_with_options(
+            quote! { export },
+            quote! {
+                pub fn App() -> Element {
+                    let (count, _set_count) = use_state(|| 0i32);
+                    rsx! { <div>{count.get()}</div> }
+                }
+            },
+            false,
+        )
+        .expect("zero-param export expands")
+        .to_string();
+        assert!(
+            export_zero_default.contains("MemoCache :: new (0_u32)"),
+            "0-param export must emit c(0) anchor:\n{export_zero_default}"
+        );
+        assert!(
+            export_zero_default.contains("dom_island_available"),
+            "default mode keeps Direct-DOM island dispatch enabled:\n{export_zero_default}"
+        );
+        assert!(
+            export_zero_default.contains("option_env ! (\"MIRES_REACT_NO_DOM_ISLAND\")"),
+            "must track MIRES_REACT_NO_DOM_ISLAND for Cargo depfile invalidation:\n{export_zero_default}"
+        );
+
+        // `no_dom_island = true` (`MIRES_REACT_NO_DOM_ISLAND=1`) disables macro Direct-DOM
+        // islands while keeping linker SSA `c(0)` anchors intact.
+        let export_zero_vdom = expand_component_with_options(
             quote! { export },
             quote! {
                 pub fn App() -> Element {
@@ -4446,22 +3529,19 @@ mod tests {
             },
             true,
         )
-        .expect("zero-param export expands")
+        .expect("zero-param VDOM export expands")
         .to_string();
         assert!(
-            export_zero.contains("MemoCache :: new (0_u32)"),
-            "0-param export must emit c(0) anchor:\n{export_zero}"
+            export_zero_vdom.contains("MemoCache :: new (0_u32)"),
+            "0-param VDOM export must emit c(0) anchor:\n{export_zero_vdom}"
         );
         assert!(
-            !export_zero.contains("memo_eq_probe") && !export_zero.contains("dom_island_available"),
-            "ssa_memo mode must skip syntactic memo & dom_island:\n{export_zero}"
-        );
-        assert!(
-            export_zero.contains("option_env ! (\"MIRES_REACT_SSA_MEMO\")"),
-            "must track MIRES_REACT_SSA_MEMO for Cargo depfile invalidation:\n{export_zero}"
+            !export_zero_vdom.contains("memo_eq_probe")
+                && !export_zero_vdom.contains("dom_island_available"),
+            "no_dom_island mode must skip syntactic memo & dom_island:\n{export_zero_vdom}"
         );
 
-        let export_props = expand_component_with_ssa_memo(
+        let export_props = expand_component_with_options(
             quote! { export },
             quote! {
                 pub fn Parent(items: Vec<i32>, selected: u32) -> Element {
@@ -4491,10 +3571,10 @@ mod tests {
         );
         assert!(
             !export_props.contains("dom_island_available"),
-            "ssa_memo mode must skip macro dom_island on props export:\n{export_props}"
+            "no_dom_island mode must skip macro dom_island on props export:\n{export_props}"
         );
 
-        let flat_row = expand_component_with_ssa_memo(
+        let flat_row = expand_component_with_options(
             quote! {},
             quote! {
                 fn Row(label: String) -> Element {
@@ -4517,7 +3597,7 @@ mod tests {
             "flattened component standalone __mires_component closure must emit c(0):\n{flat_row}"
         );
 
-        let no_memo = expand_component_with_ssa_memo(
+        let no_memo = expand_component_with_options(
             quote! { export, no_memo },
             quote! {
                 pub fn Plain() -> Element {

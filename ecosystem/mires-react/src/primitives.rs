@@ -165,16 +165,6 @@ impl Suspense {
 
     #[doc(hidden)]
     #[must_use]
-    pub fn __mires_render_keyed_cached(
-        _cache: &crate::__private::ActiveKeyedList<'_>,
-        key: JsValue,
-        props: (ReactNode, ReactNode),
-    ) -> Element {
-        Self::__mires_render_keyed(props, key)
-    }
-
-    #[doc(hidden)]
-    #[must_use]
     pub fn __mires_render(props: (ReactNode, ReactNode), key: Option<JsValue>) -> Element {
         match key {
             Some(k) => Self::__mires_render_keyed(props, k),
@@ -418,16 +408,6 @@ impl ErrorBoundary {
     #[must_use]
     pub fn __mires_render_boundary_many_keyed(props: ErrorBoundaryProps, key: JsValue) -> Element {
         Self::__mires_render_many_keyed(props, key)
-    }
-
-    #[doc(hidden)]
-    #[must_use]
-    pub fn __mires_render_keyed_cached(
-        _cache: &crate::__private::ActiveKeyedList<'_>,
-        key: JsValue,
-        props: ErrorBoundaryProps,
-    ) -> Element {
-        Self::__mires_render_keyed(props, key)
     }
 
     #[doc(hidden)]

@@ -887,6 +887,58 @@ pub(super) fn blocks_in_loops(func: &Func) -> Vec<bool> {
     in_loop
 }
 
+/// Returns `true` if any in-place mutation of SSA value `v` in `mut_locs` can execute at or after
+/// `(bi, anchor_oi)` on the same dynamic instance of `v`.
+///
+/// When `v` is freshly allocated by `Aggregate`/`Const`/`Repeat`/`Call` at `def_bi`, crossing
+/// `def_bi` creates a fresh storage instance, so CFG reachability from `bi`'s successors stops at
+/// `def_bi`. Otherwise (params, `Copy`/`Move`, projections), `def_block` is `None` so any mutation
+/// reachable across a backedge conservatively returns `true`.
+pub(super) fn val_mutated_after_anchor(
+    func: &Func,
+    du: &DefsAndUses,
+    v: ValueId,
+    mut_locs: &[(RBlockId, usize)],
+    bi: RBlockId,
+    anchor_oi: usize,
+) -> bool {
+    if mut_locs.is_empty() {
+        return false;
+    }
+    if mut_locs.iter().any(|&(mb, mo)| mb == bi && mo >= anchor_oi) {
+        return true;
+    }
+    let fresh_def_block = du.defs[v].and_then(|(db, do_)| {
+        matches!(
+            func.blocks[db].op(do_).map(|o| &o.kind),
+            Some(
+                OpKind::Aggregate { .. }
+                    | OpKind::Const(_)
+                    | OpKind::Repeat { .. }
+                    | OpKind::Call { .. }
+            )
+        )
+        .then_some(db)
+    });
+    let mut visited = vec![false; func.blocks.len()];
+    let mut work: Vec<RBlockId> = Vec::new();
+    func.blocks[bi].term.for_each_succ(|s| {
+        if Some(s) != fresh_def_block && !visited[s.0 as usize] {
+            visited[s.0 as usize] = true;
+            work.push(s);
+        }
+    });
+    while let Some(cur) = work.pop() {
+        func.blocks[cur].term.for_each_succ(|s| {
+            if Some(s) != fresh_def_block && !visited[s.0 as usize] {
+                visited[s.0 as usize] = true;
+                work.push(s);
+            }
+        });
+    }
+    mut_locs.iter().any(|&(mb, _)| visited[mb.0 as usize])
+}
+
 #[derive(Clone)]
 pub(super) struct DefsAndUses {
     pub(super) defs: IndexVec<ValueId, Option<(RBlockId, usize)>>,

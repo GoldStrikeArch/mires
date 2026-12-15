@@ -13,7 +13,6 @@ use crate::rsx::{
     RsxChild, RsxElse, RsxIf, RsxNode,
 };
 
-use super::bindings::is_pure_constant_expr;
 use super::{push_unique_place, DepPlace};
 
 pub(crate) fn collect_free_places_expr(expr: &Expr, known: &BTreeSet<String>) -> Vec<DepPlace> {
@@ -25,39 +24,6 @@ pub(crate) fn collect_free_places_expr(expr: &Expr, known: &BTreeSet<String>) ->
 pub(crate) fn collect_free_places_rsx(node: &RsxNode, known: &BTreeSet<String>) -> Vec<DepPlace> {
     let mut col = PlaceCollector::new(known);
     col.visit_rsx_node(node);
-    col.places
-}
-
-pub(super) fn collect_free_places_rsx_children(
-    children: &[RsxChild],
-    known: &BTreeSet<String>,
-) -> Vec<DepPlace> {
-    let mut col = PlaceCollector::new(known);
-    for child in children {
-        col.visit_rsx_child(child);
-    }
-    col.places
-}
-
-pub(super) fn collect_free_places_rsx_html_body(
-    el: &HtmlElement,
-    known: &BTreeSet<String>,
-) -> Vec<DepPlace> {
-    let mut col = PlaceCollector::new(known);
-    for attr in &el.attrs {
-        match attr {
-            HtmlAttr::Prop {
-                value: AttrValue::Expr(e),
-                ..
-            } => col.visit_expr(e),
-            HtmlAttr::Prop { .. } => {}
-            HtmlAttr::Event { handler, .. } => col.visit_expr(handler),
-            HtmlAttr::Spread(e) => col.visit_expr(e),
-        }
-    }
-    for child in &el.children {
-        col.visit_rsx_child(child);
-    }
     col.places
 }
 
@@ -688,32 +654,6 @@ pub(crate) fn is_rsx_macro(mac: &ExprMacro) -> bool {
 
 pub(crate) fn path_ends_with(path: &Path, name: &str) -> bool {
     path.segments.last().is_some_and(|seg| seg.ident == name)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Breakthroughs #1, #2, #3 helpers: Context provider memo, static hoisting, leaf deps, KeyedCache
-// ---------------------------------------------------------------------------------------------
-
-pub(super) fn rsx_node_has_component_or_event(node: &RsxNode) -> bool {
-    match node {
-        RsxNode::Component(_) => true,
-        RsxNode::Html(el) => {
-            el.attrs
-                .iter()
-                .any(|a| matches!(a, HtmlAttr::Event { .. } | HtmlAttr::Spread(_)))
-                || el.children.iter().any(rsx_child_prevents_module_hoist)
-        }
-        RsxNode::Fragment(frag) => frag.children.iter().any(rsx_child_prevents_module_hoist),
-    }
-}
-
-pub(super) fn rsx_child_prevents_module_hoist(child: &RsxChild) -> bool {
-    match child {
-        RsxChild::Node(n) => rsx_node_has_component_or_event(n),
-        RsxChild::Text(_) => false,
-        RsxChild::Expr(e) => !is_pure_constant_expr(e),
-        RsxChild::If(_) | RsxChild::For(_) => true,
-    }
 }
 
 /// Collects minimal leaf dependency places accessed from `params` across `block`.

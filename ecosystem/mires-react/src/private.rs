@@ -19,10 +19,10 @@ pub use crate::events::{
 };
 pub use crate::hooks::{make_state_init_thunk, use_state_with_thunk, StateInitThunk};
 pub use crate::memo_cache::{
-    memo_eq_probe, memo_eval_probe, memo_eval_probe_for, memo_sentinel, ActiveKeyedList,
-    ByValueCheck, DepSlot, DirectCheck, KeyedCache, KeyedSlot, MemoCache, MemoDep, MemoDepFallback,
-    MemoDepProbe, MemoEqProbe, MemoEvalBoxed, MemoEvalProbe, MemoEvalProbeFor, MemoSlot,
-    MemoSlotBoxed, MemoSlotProbe, UntrackedCheck, ValueSlot,
+    memo_eq_probe, memo_eval_probe, memo_eval_probe_for, memo_sentinel, ByValueCheck, DepSlot,
+    DirectCheck, MemoCache, MemoDep, MemoDepFallback, MemoDepProbe, MemoEqProbe, MemoEvalBoxed,
+    MemoEvalProbe, MemoEvalProbeFor, MemoSlot, MemoSlotBoxed, MemoSlotProbe, UntrackedCheck,
+    ValueSlot,
 };
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,

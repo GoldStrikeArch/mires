@@ -105,6 +105,7 @@ struct PlannedKeyedSite {
     out_ty: TypeId,
     key_val: ValueId,
     slice_ops: Vec<(RBlockId, usize)>,
+    noop_drops_to_erase: Vec<(RBlockId, usize)>,
     deps: Vec<KeyedDep>,
     has_nested_list: bool,
 }
@@ -2049,6 +2050,9 @@ fn plan_keyed_site(
         IndexVec::from_elem(Vec::new(), n_cells);
     let mut cell_uses: IndexVec<CellId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), n_cells);
+    let mut cell_mutated_in_place: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
+    let mut val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), func.values.len());
     let mut cell_has_real_drop: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
     let mut move_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), func.values.len());
@@ -2070,16 +2074,50 @@ fn plan_keyed_site(
                     cell_stores[*cell].push((b_idx, o_idx, *v));
                     cell_uses[*cell].push((b_idx, o_idx));
                 }
-                OpKind::CellLoad(cell)
-                | OpKind::BorrowView {
+                OpKind::CellLoad(cell) => {
+                    cell_uses[*cell].push((b_idx, o_idx));
+                }
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    val_mut_locs[*base].push((b_idx, o_idx));
+                }
+                OpKind::BorrowView {
                     root: Root::Cell(cell),
+                    mutable,
                     ..
                 }
                 | OpKind::RawView {
                     root: Root::Cell(cell),
+                    mutable,
                     ..
                 } => {
                     cell_uses[*cell].push((b_idx, o_idx));
+                    if *mutable
+                        || !super::common::is_deeply_freeze_for_memo_elision(
+                            types,
+                            func.cells[*cell].ty,
+                            8,
+                        )
+                    {
+                        cell_mutated_in_place[*cell] = true;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    mutable,
+                    ..
+                } if *mutable
+                    || !super::common::is_deeply_freeze_for_memo_elision(
+                        types,
+                        func.values[*v].ty,
+                        8,
+                    ) =>
+                {
+                    val_mut_locs[*v].push((b_idx, o_idx));
                 }
                 OpKind::Drop {
                     root: Root::Cell(cell),
@@ -2210,27 +2248,410 @@ fn plan_keyed_site(
         }
     }
 
-    let mut visited_vals: BTreeSet<ValueId> = BTreeSet::new();
-    while let Some(v) = worklist.pop() {
-        if !visited_vals.insert(v) {
-            continue;
+    let is_noop_drop_loc = |ub: RBlockId, uo: usize| -> bool {
+        let blk = &func.blocks[ub];
+        let Some(op) = blk.op(uo) else {
+            return false;
+        };
+        if uo == blk.plain_ops.len()
+            && !matches!(&blk.term, RTerm::Invoke { normal, .. } if normal.args.is_empty())
+        {
+            return false;
         }
-        let v_ty = func.values[v].ty;
-        if types.is_zst(v_ty) {
-            continue;
-        }
+        matches!(
+            &op.kind,
+            OpKind::Drop { root, path, glue }
+                if is_effectively_noop_drop(func, interns, funcs, Some(heap), *root, path, glue)
+        )
+    };
 
-        // Skip zero-cost constant / hoisted leaves (`Const`, `Undefined`, `Null`, `Init`, `Once`).
-        if let Some((db, do_)) = du.defs[v] {
-            if let Some(dop) = func.blocks[db].op(do_) {
-                if is_zero_cost_leaf_op(dop, interns) {
-                    continue;
+    let mut visited_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut deferred_multi_use: BTreeSet<ValueId> = BTreeSet::new();
+    let mut finalized_external: BTreeSet<ValueId> = BTreeSet::new();
+    loop {
+        while let Some(v) = worklist.pop() {
+            if !visited_vals.insert(v) {
+                continue;
+            }
+            let v_ty = func.values[v].ty;
+            if types.is_zst(v_ty) {
+                continue;
+            }
+
+            // Skip zero-cost constant / hoisted leaves (`Const`, `Undefined`, `Null`, `Init`, `Once`).
+            if let Some((db, do_)) = du.defs[v] {
+                if let Some(dop) = func.blocks[db].op(do_) {
+                    if is_zero_cost_leaf_op(dop, interns) {
+                        continue;
+                    }
                 }
             }
-        }
 
-        // Never absorb `key_val` or its defining ops into `miss_bb`.
-        if v == site.key_val {
+            // Never absorb `key_val` or its defining ops into `miss_bb`.
+            if v == site.key_val {
+                add_value_or_ref_dep(
+                    v,
+                    func,
+                    interns,
+                    heap,
+                    &du,
+                    doms,
+                    bi,
+                    anchor_oi,
+                    &cell_stores,
+                    &cell_mutated_in_place,
+                    &val_mut_locs,
+                    &mut dep_set,
+                    &mut worklist,
+                )?;
+                continue;
+            }
+
+            // Decide whether `v`'s defining op should be absorbed into `miss_bb` or treated as an
+            // external dep boundary.
+            if val_mut_locs[v].iter().all(|loc| slice_set.contains(loc)) {
+                if let Some((def_bi, def_oi)) = du.defs[v] {
+                    if is_in_slice_window(def_bi, def_oi)
+                        && !claimed.contains(&(def_bi, def_oi))
+                        && !key_protected.contains(&(def_bi, def_oi))
+                    {
+                        let def_is_invoke = def_oi == func.blocks[def_bi].plain_ops.len();
+                        let invoke_edges_bare = !def_is_invoke
+                            || matches!(
+                                &func.blocks[def_bi].term,
+                                RTerm::Invoke { normal, unwind, .. }
+                                    if normal.args.is_empty() && unwind.args.is_empty()
+                            );
+                        if invoke_edges_bare {
+                            if let Some(def_op) = func.blocks[def_bi].op(def_oi) {
+                                let single_scope_use = !du.term_uses[v]
+                                    && du.uses[v]
+                                        .iter()
+                                        .filter(|&&(ub, _)| doms.is_reachable(ub))
+                                        .all(|&(ub, uo)| {
+                                            slice_set.contains(&(ub, uo))
+                                                || is_noop_drop_loc(ub, uo)
+                                        });
+                                // STOP at cheap comparisons (`item.id == current`) so loop-invariant
+                                // state like `current` collapses to a 1-bit `bool` dep!
+                                let is_cheap_predicate = matches!(
+                                    def_op.kind,
+                                    OpKind::Binary {
+                                        op: BinaryOp::Eq
+                                            | BinaryOp::Ne
+                                            | BinaryOp::Lt
+                                            | BinaryOp::Le
+                                            | BinaryOp::Gt
+                                            | BinaryOp::Ge,
+                                        ..
+                                    }
+                                );
+                                // STOP at ordinary pure calls returning a comparable collection/value
+                                // (e.g. `group_of(&items[..], g) -> Vec<Item>`) whose inputs include a
+                                // slice (`&[T]`), because pulling the call inside `miss_bb` would expose
+                                // an incomparable raw slice/pointer dependency!
+                                let is_comparable_call_on_slice = eq_class_of(interns, heap, v_ty)
+                                    .is_comparable()
+                                    && matches!(
+                                        &def_op.kind,
+                                        OpKind::Call {
+                                            semantic: CallSemantic::Ordinary,
+                                            args,
+                                            ..
+                                        } if args.iter().any(|&a| matches!(
+                                            types.get(types.peeled(func.values[a].ty)).map(|d| &d.kind),
+                                            Some(TypeKind::Reference { pointee, .. })
+                                                if matches!(
+                                                    types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                                                    Some(TypeKind::Slice(_))
+                                                )
+                                        ))
+                                    );
+                                // STOP at direct comparable / `RefDeref`-comparable `Field` / `Deref`
+                                // projections off an external param, deref, or non-absorbable op
+                                // (e.g. `item.id`, `item.score`, `(&u32,).0`, `tup.1: &Item`) so we
+                                // depend on the exact leaf rather than exposing an incomparable
+                                // enclosing iterator/closure tuple!
+                                let is_dep_leaf_ty = eq_class_of(interns, heap, v_ty)
+                                    .is_comparable()
+                                    || matches!(
+                                        types.get(types.peeled(v_ty)).map(|d| &d.kind),
+                                        Some(
+                                            TypeKind::Reference { pointee, .. }
+                                                | TypeKind::RawPointer { pointee, .. }
+                                        ) if eq_class_of(interns, heap, *pointee).is_comparable()
+                                    );
+                                let is_ref_field_or_deref_leaf = is_dep_leaf_ty
+                                    && match &def_op.kind {
+                                        OpKind::Deref(ptr) => {
+                                            // Stop on deref of an external ref/ptr (not a local cell).
+                                            du.defs[*ptr]
+                                                .is_none_or(|(pb, po)| !is_in_slice_window(pb, po))
+                                                || !matches!(
+                                                    func.blocks[du.defs[*ptr].unwrap().0]
+                                                        .op(du.defs[*ptr].unwrap().1)
+                                                        .map(|o| &o.kind),
+                                                    Some(OpKind::BorrowView {
+                                                        root: Root::Cell(_),
+                                                        ..
+                                                    })
+                                                )
+                                        }
+                                        OpKind::BorrowView {
+                                            root: Root::Value(base),
+                                            path,
+                                            mutable: false,
+                                        }
+                                        | OpKind::RawView {
+                                            root: Root::Value(base),
+                                            path,
+                                            mutable: false,
+                                        } if !path.is_empty() => {
+                                            let base_is_local_agg = du.defs[*base]
+                                                .filter(|&(bb, bo)| is_in_slice_window(bb, bo))
+                                                .and_then(|(bb, bo)| func.blocks[bb].op(bo))
+                                                .is_some_and(|bop| {
+                                                    matches!(bop.kind, OpKind::Aggregate { .. })
+                                                });
+                                            !base_is_local_agg
+                                        }
+                                        OpKind::Field { base, .. } => {
+                                            // Stop at any comparable / `RefDeref`-comparable `Field`
+                                            // projection unless `base` is a locally constructed
+                                            // `Aggregate` or absorbable `Call` inside `slice_window`
+                                            // (e.g. props structs or `(JsObject, bool)` tuples whose
+                                            // sibling fields contain fresh JSX/ObjLit values).
+                                            let base_is_local_decomposable =
+                                                |mut cur: ValueId| -> bool {
+                                                    for _ in 0..16 {
+                                                        let Some((bb, bo)) = du.defs[cur] else {
+                                                            return false;
+                                                        };
+                                                        if !is_in_slice_window(bb, bo) {
+                                                            return false;
+                                                        }
+                                                        let Some(bop) = func.blocks[bb].op(bo)
+                                                        else {
+                                                            return false;
+                                                        };
+                                                        match &bop.kind {
+                                                            OpKind::Copy(s) | OpKind::Move(s) => {
+                                                                cur = *s
+                                                            }
+                                                            OpKind::Aggregate { .. } => {
+                                                                return true
+                                                            }
+                                                            OpKind::Call { .. } => {
+                                                                return op_is_keyed_absorbable(
+                                                                    bop, func, interns, facts,
+                                                                );
+                                                            }
+                                                            OpKind::CellLoad(cell)
+                                                                if !cell_mutated_in_place
+                                                                    [*cell]
+                                                                    && cell_stores[*cell].len()
+                                                                        == 1
+                                                                    && is_in_slice_window(
+                                                                        cell_stores[*cell][0].0,
+                                                                        cell_stores[*cell][0].1,
+                                                                    ) =>
+                                                            {
+                                                                cur = cell_stores[*cell][0].2;
+                                                            }
+                                                            _ => return false,
+                                                        }
+                                                    }
+                                                    false
+                                                };
+                                            !base_is_local_decomposable(*base)
+                                        }
+                                        _ => false,
+                                    };
+
+                                let absorbable_candidate = !is_cheap_predicate
+                                    && !is_comparable_call_on_slice
+                                    && !is_ref_field_or_deref_leaf
+                                    && op_is_keyed_absorbable(def_op, func, interns, facts);
+                                if absorbable_candidate
+                                    && !single_scope_use
+                                    && !finalized_external.contains(&v)
+                                {
+                                    // Sibling uses of `v` (e.g. multiple `Field` projections off a
+                                    // multi-field props struct) may not yet be in `slice_set`; defer
+                                    // until the current worklist drains so we re-check at fixpoint.
+                                    deferred_multi_use.insert(v);
+                                    continue;
+                                }
+
+                                if single_scope_use && absorbable_candidate {
+                                    match &def_op.kind {
+                                        OpKind::BorrowView {
+                                            root: Root::Cell(cell),
+                                            path,
+                                            mutable,
+                                        }
+                                        | OpKind::RawView {
+                                            root: Root::Cell(cell),
+                                            path,
+                                            mutable,
+                                        } => {
+                                            if !path.is_empty() {
+                                                return Err("borrow-cell-nonempty-path");
+                                            }
+                                            let stores = &cell_stores[*cell];
+                                            if stores.len() == 1 {
+                                                let (sbi, soi, stored_v) = stores[0];
+                                                if *mutable {
+                                                    if !is_in_slice_window(sbi, soi)
+                                                        || claimed.contains(&(sbi, soi))
+                                                        || cell_has_real_drop[*cell]
+                                                    {
+                                                        return Err("mut-cell-unsafe");
+                                                    }
+                                                    let exclusive =
+                                                        cell_uses[*cell].iter().all(|loc| {
+                                                            *loc == (def_bi, def_oi)
+                                                                || *loc == (sbi, soi)
+                                                                || slice_set.contains(loc)
+                                                        });
+                                                    if !exclusive {
+                                                        return Err("mut-cell-not-exclusive");
+                                                    }
+                                                    slice_set.insert((def_bi, def_oi));
+                                                    slice_set.insert((sbi, soi));
+                                                    local_cells_in_slice.insert(*cell);
+                                                    worklist.push(stored_v);
+                                                    continue;
+                                                }
+                                                if !cell_mutated_in_place[*cell]
+                                                    && doms.dominates(sbi, bi)
+                                                    && (sbi != bi || soi < anchor_oi)
+                                                {
+                                                    // Immutable borrow of a cell written once before us:
+                                                    // keep `BorrowView` inside `miss_bb` if `stored_v` is
+                                                    // pushed as a dep, or absorb `CellStore` if single-use!
+                                                    let cell_exclusive =
+                                                        is_in_slice_window(sbi, soi)
+                                                            && !claimed.contains(&(sbi, soi))
+                                                            && !cell_has_real_drop[*cell]
+                                                            && cell_uses[*cell].iter().all(|loc| {
+                                                                *loc == (def_bi, def_oi)
+                                                                    || *loc == (sbi, soi)
+                                                                    || slice_set.contains(loc)
+                                                            });
+                                                    if cell_exclusive {
+                                                        slice_set.insert((def_bi, def_oi));
+                                                        slice_set.insert((sbi, soi));
+                                                        local_cells_in_slice.insert(*cell);
+                                                        worklist.push(stored_v);
+                                                        continue;
+                                                    }
+                                                    if eq_class_of(
+                                                        interns,
+                                                        heap,
+                                                        func.cells[*cell].ty,
+                                                    )
+                                                    .is_comparable()
+                                                    {
+                                                        dep_set.insert(KeyedDep::CellLoad(
+                                                            *cell,
+                                                            func.cells[*cell].ty,
+                                                        ));
+                                                        slice_set.insert((def_bi, def_oi));
+                                                        continue;
+                                                    }
+                                                    worklist.push(stored_v);
+                                                    slice_set.insert((def_bi, def_oi));
+                                                    continue;
+                                                }
+                                            }
+                                            return Err("borrow-cell-multi-store");
+                                        }
+                                        OpKind::BorrowView {
+                                            root: Root::Value(base),
+                                            path,
+                                            mutable: true,
+                                        }
+                                        | OpKind::RawView {
+                                            root: Root::Value(base),
+                                            path,
+                                            mutable: true,
+                                        } => {
+                                            if !path.is_empty() {
+                                                return Err("mut-val-nonempty-path");
+                                            }
+                                            let exclusive_base = !du.term_uses[*base]
+                                                && du.uses[*base].iter().all(|loc| {
+                                                    *loc == (def_bi, def_oi)
+                                                        || slice_set.contains(loc)
+                                                });
+                                            if !exclusive_base {
+                                                return Err("mut-val-not-exclusive");
+                                            }
+                                            slice_set.insert((def_bi, def_oi));
+                                            worklist.push(*base);
+                                            continue;
+                                        }
+                                        OpKind::CellLoad(cell) => {
+                                            if cell_mutated_in_place[*cell] {
+                                                return Err("cell-load-mutated-in-place");
+                                            }
+                                            let stores = &cell_stores[*cell];
+                                            if stores.len() == 1 {
+                                                let (sbi, soi, stored_v) = stores[0];
+                                                if !cell_mutated_in_place[*cell]
+                                                    && doms.dominates(sbi, bi)
+                                                    && (sbi != bi || soi < anchor_oi)
+                                                {
+                                                    if eq_class_of(
+                                                        interns,
+                                                        heap,
+                                                        func.cells[*cell].ty,
+                                                    )
+                                                    .is_comparable()
+                                                    {
+                                                        dep_set.insert(KeyedDep::CellLoad(
+                                                            *cell,
+                                                            func.cells[*cell].ty,
+                                                        ));
+                                                        slice_set.insert((def_bi, def_oi));
+                                                        continue;
+                                                    }
+                                                    worklist.push(stored_v);
+                                                    slice_set.insert((def_bi, def_oi));
+                                                    continue;
+                                                }
+                                            }
+                                            return Err("cell-load-multi-store");
+                                        }
+                                        _ => {
+                                            slice_set.insert((def_bi, def_oi));
+                                            def_op.kind.for_each_use(|u| worklist.push(u));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // External dependency: try pure Switch diamond peeling for non-entry block params first,
+            // then comparable value / `&T` deref peeling.
+            if let Some(&(pbi, ppos)) = param_block.get(&v) {
+                if pbi != RBlockId(0) && !eq_class_of(interns, heap, v_ty).is_comparable() {
+                    if let Some(diamond_deps) = peel_pure_switch_diamond(
+                        func, interns, doms, &in_loop, &du, facts, pbi, ppos,
+                    ) {
+                        for dd in diamond_deps {
+                            worklist.push(dd);
+                        }
+                        continue;
+                    }
+                }
+            }
+
             add_value_or_ref_dep(
                 v,
                 func,
@@ -2241,282 +2662,46 @@ fn plan_keyed_site(
                 bi,
                 anchor_oi,
                 &cell_stores,
+                &cell_mutated_in_place,
+                &val_mut_locs,
                 &mut dep_set,
                 &mut worklist,
             )?;
+        }
+
+        // Re-check any deferred multi-use values now that sibling uses may have entered `slice_set`.
+        let ready: Vec<ValueId> = deferred_multi_use
+            .iter()
+            .copied()
+            .filter(|&dv| {
+                !du.term_uses[dv]
+                    && du.uses[dv]
+                        .iter()
+                        .filter(|&&(ub, _)| doms.is_reachable(ub))
+                        .all(|&(ub, uo)| slice_set.contains(&(ub, uo)) || is_noop_drop_loc(ub, uo))
+            })
+            .collect();
+        if !ready.is_empty() {
+            for dv in ready {
+                deferred_multi_use.remove(&dv);
+                visited_vals.remove(&dv);
+                worklist.push(dv);
+            }
             continue;
         }
-
-        // Decide whether `v`'s defining op should be absorbed into `miss_bb` or treated as an
-        // external dep boundary.
-        if let Some((def_bi, def_oi)) = du.defs[v] {
-            if is_in_slice_window(def_bi, def_oi)
-                && !claimed.contains(&(def_bi, def_oi))
-                && !key_protected.contains(&(def_bi, def_oi))
-            {
-                let def_is_invoke = def_oi == func.blocks[def_bi].plain_ops.len();
-                let invoke_edges_bare = !def_is_invoke
-                    || matches!(
-                        &func.blocks[def_bi].term,
-                        RTerm::Invoke { normal, unwind, .. }
-                            if normal.args.is_empty() && unwind.args.is_empty()
-                    );
-                if invoke_edges_bare {
-                    if let Some(def_op) = func.blocks[def_bi].op(def_oi) {
-                        let single_scope_use = !du.term_uses[v]
-                            && du.uses[v]
-                                .iter()
-                                .filter(|&&(ub, _)| doms.is_reachable(ub))
-                                .all(|loc| slice_set.contains(loc));
-                        // STOP at cheap comparisons (`item.id == current`) so loop-invariant
-                        // state like `current` collapses to a 1-bit `bool` dep!
-                        let is_cheap_predicate = matches!(
-                            def_op.kind,
-                            OpKind::Binary {
-                                op: BinaryOp::Eq
-                                    | BinaryOp::Ne
-                                    | BinaryOp::Lt
-                                    | BinaryOp::Le
-                                    | BinaryOp::Gt
-                                    | BinaryOp::Ge,
-                                ..
-                            }
-                        );
-                        // STOP at ordinary pure calls returning a comparable collection/value
-                        // (e.g. `group_of(&items[..], g) -> Vec<Item>`) whose inputs include a
-                        // slice (`&[T]`), because pulling the call inside `miss_bb` would expose
-                        // an incomparable raw slice/pointer dependency!
-                        let is_comparable_call_on_slice = eq_class_of(interns, heap, v_ty)
-                            .is_comparable()
-                            && matches!(
-                                &def_op.kind,
-                                OpKind::Call {
-                                    semantic: CallSemantic::Ordinary,
-                                    args,
-                                    ..
-                                } if args.iter().any(|&a| matches!(
-                                    types.get(types.peeled(func.values[a].ty)).map(|d| &d.kind),
-                                    Some(TypeKind::Reference { pointee, .. })
-                                        if matches!(
-                                            types.get(types.peeled(*pointee)).map(|d| &d.kind),
-                                            Some(TypeKind::Slice(_))
-                                        )
-                                ))
-                            );
-                        // STOP at direct comparable `Field` / `Deref` projections off a reference
-                        // (e.g. `item.id`, `item.score`) so we depend on the exact field rather
-                        // than absorbing the iterator pointer deref into `miss_bb`!
-                        let is_ref_field_or_deref_leaf = eq_class_of(interns, heap, v_ty)
-                            .is_comparable()
-                            && match &def_op.kind {
-                                OpKind::Deref(ptr) => {
-                                    // Stop on deref of an external ref/ptr (not a local cell).
-                                    du.defs[*ptr].is_none_or(|(pb, po)| !is_in_slice_window(pb, po))
-                                        || !matches!(
-                                            func.blocks[du.defs[*ptr].unwrap().0]
-                                                .op(du.defs[*ptr].unwrap().1)
-                                                .map(|o| &o.kind),
-                                            Some(OpKind::BorrowView {
-                                                root: Root::Cell(_),
-                                                ..
-                                            })
-                                        )
-                                }
-                                OpKind::Field {
-                                    base,
-                                    variant: None,
-                                    ..
-                                } => {
-                                    // Stop if `base` is an external struct/item (multi-field)
-                                    // deref/param/external-cell, NOT a 1-field wrapper or a local
-                                    // tuple cell built inside `slice_window` (e.g. `(JsObject, bool)`
-                                    // in `extern_components!`).
-                                    single_non_zst_field(types, func.values[*base].ty).is_none()
-                                        && match du.defs[*base].and_then(|(bb, bo)| {
-                                            func.blocks[bb].op(bo).map(|o| &o.kind)
-                                        }) {
-                                            None | Some(OpKind::Deref(_)) => true,
-                                            Some(OpKind::CellLoad(cell)) => {
-                                                !(cell_stores[*cell].len() == 1
-                                                    && is_in_slice_window(
-                                                        cell_stores[*cell][0].0,
-                                                        cell_stores[*cell][0].1,
-                                                    ))
-                                            }
-                                            _ => false,
-                                        }
-                                }
-                                _ => false,
-                            };
-
-                        if single_scope_use
-                            && !is_cheap_predicate
-                            && !is_comparable_call_on_slice
-                            && !is_ref_field_or_deref_leaf
-                            && op_is_keyed_absorbable(def_op, func, interns, facts)
-                        {
-                            match &def_op.kind {
-                                OpKind::BorrowView {
-                                    root: Root::Cell(cell),
-                                    path,
-                                    mutable,
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Cell(cell),
-                                    path,
-                                    mutable,
-                                } => {
-                                    if !path.is_empty() {
-                                        return Err("borrow-cell-nonempty-path");
-                                    }
-                                    let stores = &cell_stores[*cell];
-                                    if stores.len() == 1 {
-                                        let (sbi, soi, stored_v) = stores[0];
-                                        if *mutable {
-                                            if !is_in_slice_window(sbi, soi)
-                                                || claimed.contains(&(sbi, soi))
-                                                || cell_has_real_drop[*cell]
-                                            {
-                                                return Err("mut-cell-unsafe");
-                                            }
-                                            let exclusive = cell_uses[*cell].iter().all(|loc| {
-                                                *loc == (def_bi, def_oi)
-                                                    || *loc == (sbi, soi)
-                                                    || slice_set.contains(loc)
-                                            });
-                                            if !exclusive {
-                                                return Err("mut-cell-not-exclusive");
-                                            }
-                                            slice_set.insert((def_bi, def_oi));
-                                            slice_set.insert((sbi, soi));
-                                            local_cells_in_slice.insert(*cell);
-                                            worklist.push(stored_v);
-                                            continue;
-                                        }
-                                        if doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi)
-                                        {
-                                            // Immutable borrow of a cell written once before us:
-                                            // keep `BorrowView` inside `miss_bb` if `stored_v` is
-                                            // pushed as a dep, or absorb `CellStore` if single-use!
-                                            let cell_exclusive = is_in_slice_window(sbi, soi)
-                                                && !claimed.contains(&(sbi, soi))
-                                                && !cell_has_real_drop[*cell]
-                                                && cell_uses[*cell].iter().all(|loc| {
-                                                    *loc == (def_bi, def_oi)
-                                                        || *loc == (sbi, soi)
-                                                        || slice_set.contains(loc)
-                                                });
-                                            if cell_exclusive {
-                                                slice_set.insert((def_bi, def_oi));
-                                                slice_set.insert((sbi, soi));
-                                                local_cells_in_slice.insert(*cell);
-                                                worklist.push(stored_v);
-                                                continue;
-                                            }
-                                            if eq_class_of(interns, heap, func.cells[*cell].ty)
-                                                .is_comparable()
-                                            {
-                                                dep_set.insert(KeyedDep::CellLoad(
-                                                    *cell,
-                                                    func.cells[*cell].ty,
-                                                ));
-                                                slice_set.insert((def_bi, def_oi));
-                                                continue;
-                                            }
-                                            worklist.push(stored_v);
-                                            slice_set.insert((def_bi, def_oi));
-                                            continue;
-                                        }
-                                    }
-                                    return Err("borrow-cell-multi-store");
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Value(base),
-                                    path,
-                                    mutable: true,
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Value(base),
-                                    path,
-                                    mutable: true,
-                                } => {
-                                    if !path.is_empty() {
-                                        return Err("mut-val-nonempty-path");
-                                    }
-                                    let exclusive_base = !du.term_uses[*base]
-                                        && du.uses[*base].iter().all(|loc| {
-                                            *loc == (def_bi, def_oi) || slice_set.contains(loc)
-                                        });
-                                    if !exclusive_base {
-                                        return Err("mut-val-not-exclusive");
-                                    }
-                                    slice_set.insert((def_bi, def_oi));
-                                    worklist.push(*base);
-                                    continue;
-                                }
-                                OpKind::CellLoad(cell) => {
-                                    let stores = &cell_stores[*cell];
-                                    if stores.len() == 1 {
-                                        let (sbi, soi, stored_v) = stores[0];
-                                        if doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi)
-                                        {
-                                            if eq_class_of(interns, heap, func.cells[*cell].ty)
-                                                .is_comparable()
-                                            {
-                                                dep_set.insert(KeyedDep::CellLoad(
-                                                    *cell,
-                                                    func.cells[*cell].ty,
-                                                ));
-                                                slice_set.insert((def_bi, def_oi));
-                                                continue;
-                                            }
-                                            worklist.push(stored_v);
-                                            slice_set.insert((def_bi, def_oi));
-                                            continue;
-                                        }
-                                    }
-                                    return Err("cell-load-multi-store");
-                                }
-                                _ => {
-                                    slice_set.insert((def_bi, def_oi));
-                                    def_op.kind.for_each_use(|u| worklist.push(u));
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if deferred_multi_use.is_empty() {
+            break;
         }
-
-        // External dependency: try pure Switch diamond peeling for non-entry block params first,
-        // then comparable value / `&T` deref peeling.
-        if let Some(&(pbi, ppos)) = param_block.get(&v) {
-            if pbi != RBlockId(0) && !eq_class_of(interns, heap, v_ty).is_comparable() {
-                if let Some(diamond_deps) =
-                    peel_pure_switch_diamond(func, interns, doms, &in_loop, &du, facts, pbi, ppos)
-                {
-                    for dd in diamond_deps {
-                        worklist.push(dd);
-                    }
-                    continue;
-                }
-            }
+        // Remaining deferred values genuinely have uses outside `slice_set`; finalize them as
+        // external dependencies.
+        let remaining: Vec<ValueId> = core::mem::take(&mut deferred_multi_use)
+            .into_iter()
+            .collect();
+        for dv in remaining {
+            finalized_external.insert(dv);
+            visited_vals.remove(&dv);
+            worklist.push(dv);
         }
-
-        add_value_or_ref_dep(
-            v,
-            func,
-            interns,
-            heap,
-            &du,
-            doms,
-            bi,
-            anchor_oi,
-            &cell_stores,
-            &mut dep_set,
-            &mut worklist,
-        )?;
     }
 
     if dep_set.len() > MAX_KEYED_DEPS {
@@ -2524,7 +2709,9 @@ fn plan_keyed_site(
     }
 
     // Safety check 1: every op in `slice_set` (except anchor, and `el_val` def for InlinePropSet)
-    // must have ALL uses strictly inside `slice_set`.
+    // must have ALL non-noop-drop uses strictly inside `slice_set`. Collect any proven no-op
+    // `OpKind::Drop` uses so they are erased when their defining value moves into `miss_bb`.
+    let mut noop_drops_to_erase: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
     let inline_el_def = match site.kind {
         KeyedSiteKind::InlinePropSet { el_val } => du.defs[el_val],
         _ => None,
@@ -2534,13 +2721,18 @@ fn plan_keyed_site(
             continue;
         }
         if let Some(res) = func.blocks[sb].op(so).and_then(|o| o.result) {
-            if du.term_uses[res]
-                || du.uses[res]
-                    .iter()
-                    .filter(|&&(ub, _)| doms.is_reachable(ub))
-                    .any(|loc| !slice_set.contains(loc))
-            {
+            if du.term_uses[res] {
                 return Err("safety-use-outside-slice");
+            }
+            for &(ub, uo) in &du.uses[res] {
+                if !doms.is_reachable(ub) || slice_set.contains(&(ub, uo)) {
+                    continue;
+                }
+                if is_noop_drop_loc(ub, uo) {
+                    noop_drops_to_erase.insert((ub, uo));
+                } else {
+                    return Err("safety-use-outside-slice");
+                }
             }
         }
     }
@@ -2625,6 +2817,7 @@ fn plan_keyed_site(
         out_ty: site.out_ty,
         key_val: site.key_val,
         slice_ops,
+        noop_drops_to_erase: noop_drops_to_erase.into_iter().collect(),
         deps: dep_set.into_iter().collect(),
         has_nested_list,
     })
@@ -2644,15 +2837,23 @@ fn add_value_or_ref_dep(
     bi: RBlockId,
     anchor_oi: usize,
     cell_stores: &IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>>,
+    cell_mutated_in_place: &IndexVec<CellId, bool>,
+    val_mut_locs: &IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     dep_set: &mut BTreeSet<KeyedDep>,
     worklist: &mut Vec<ValueId>,
 ) -> Result<(), &'static str> {
+    if super::common::val_mutated_after_anchor(func, du, v, &val_mut_locs[v], bi, anchor_oi) {
+        return Err("ext-dep-val-mutated");
+    }
     let types = &interns.types;
     let v_ty = func.values[v].ty;
 
     if eq_class_of(interns, heap, v_ty).is_comparable() {
         dep_set.insert(KeyedDep::Val(v, v_ty));
         return Ok(());
+    }
+    if !val_mut_locs[v].is_empty() {
+        return Err("ext-dep-mutated-val-incomparable");
     }
 
     // Peel transparent/copy/view/slice/cell wrappers.
@@ -2686,7 +2887,10 @@ fn add_value_or_ref_dep(
                         root: Root::Cell(cell),
                         path,
                         mutable: false,
-                    } if path.is_empty() && cell_stores[*cell].len() == 1 => {
+                    } if path.is_empty()
+                        && !cell_mutated_in_place[*cell]
+                        && cell_stores[*cell].len() == 1 =>
+                    {
                         let (sbi, soi, sv) = cell_stores[*cell][0];
                         if doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi) {
                             if eq_class_of(interns, heap, func.cells[*cell].ty).is_comparable() {
@@ -3046,6 +3250,9 @@ fn apply_planned_keyed_sites(
     for (idx, s) in sites.iter().enumerate() {
         for &(sb, so) in &s.slice_ops {
             removed_by_block.entry(sb).or_default().insert(so);
+        }
+        for &(db, do_) in &s.noop_drops_to_erase {
+            removed_by_block.entry(db).or_default().insert(do_);
         }
         anchor_by_block.entry(s.anchor_block).or_default().push(idx);
     }
