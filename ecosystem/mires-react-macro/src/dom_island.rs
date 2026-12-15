@@ -882,7 +882,7 @@ fn sink_single_use_state_gets(
         }
 
         let mut local_set = BTreeSet::new();
-        local_set.insert(local_name.clone());
+        local_set.insert(local_name);
         let mut state_set = BTreeSet::new();
         state_set.insert(state_name.clone());
 
@@ -2750,7 +2750,7 @@ fn plan_svg_root_island(b: &mut PlanBuilder<'_>, el: &DomHtmlEl, root_var: Ident
                 let cv = b.fresh_var("svgc");
                 child_node_vars[idx] = Some(cv.clone());
                 let mut sub_html = String::new();
-                let sub_nav = plan_template_element(b, sub, false, true, cv.clone(), &mut sub_html);
+                let sub_nav = plan_template_element(b, sub, false, true, cv, &mut sub_html);
                 let _ = sub_html;
                 node.children.push(sub_nav);
             }

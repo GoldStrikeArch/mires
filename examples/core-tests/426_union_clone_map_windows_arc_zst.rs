@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use alloc::task::Wake;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::future::{Future, join};
+use core::future::{join, Future};
 use core::task::{Context, Poll};
 use prelude::*;
 
@@ -30,7 +30,11 @@ impl Iterator for UnfusedIter {
     fn next(&mut self) -> Option<usize> {
         let curr = self.0;
         self.0 += 1;
-        if curr % 7 == 0 { None } else { Some(curr) }
+        if curr % 7 == 0 {
+            None
+        } else {
+            Some(curr)
+        }
     }
 }
 
@@ -51,7 +55,7 @@ pub fn rust_entry() {
         ("\u{10000}\u{10ffff}", "\u{10000}\\u{10ffff}"),
         ("ab\u{200b}", "ab\\u{200b}"),
         ("\u{10d4ea}\r", "\\u{10d4ea}\\r"),
-        ("\u{301}a\u{301}bé\u{e000}", "\\u{301}a\u{301}bé\\u{e000}"),
+        ("\u{301}a\u{301}bé\u{e000}", "\\u{301}a\\u{301}bé\\u{e000}"),
     ] {
         if inp.escape_debug().to_string() != exp {
             escape_ok = false;

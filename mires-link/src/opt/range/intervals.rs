@@ -665,6 +665,28 @@ impl Analysis {
                             l_iv.hi().saturating_sub(r_iv.lo()),
                         )
                     }
+                    "integer_min"
+                        if args.len() == 2
+                            && self.widths[args[0]] == Some(bits)
+                            && self.widths[args[1]] == Some(bits) =>
+                    {
+                        let (l_iv, r_iv) = (
+                            self.interval_in(args[0], block)?,
+                            self.interval_in(args[1], block)?,
+                        );
+                        Iv::try_new(l_iv.lo().min(r_iv.lo()), l_iv.hi().min(r_iv.hi()))
+                    }
+                    "integer_max"
+                        if args.len() == 2
+                            && self.widths[args[0]] == Some(bits)
+                            && self.widths[args[1]] == Some(bits) =>
+                    {
+                        let (l_iv, r_iv) = (
+                            self.interval_in(args[0], block)?,
+                            self.interval_in(args[1], block)?,
+                        );
+                        Iv::try_new(l_iv.lo().max(r_iv.lo()), l_iv.hi().max(r_iv.hi()))
+                    }
                     _ if args.len() == 2 => {
                         let mapped = match iname {
                             "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),

@@ -533,7 +533,7 @@ impl<'a, 'tcx> StaticPathCx<'a, 'tcx> {
                     ..
                 } = self.query
                 {
-                    if static_types_match(tcx, *elem, element_ty) {
+                    if static_types_match(tcx, elem, element_ty) {
                         if !rem.bytes().is_multiple_of(stride) {
                             return None;
                         }
@@ -545,7 +545,7 @@ impl<'a, 'tcx> StaticPathCx<'a, 'tcx> {
                         return Some((Vec::new(), start_u32));
                     }
                 }
-                let elem_ty = *elem;
+                let elem_ty = elem;
                 let elem_layout = tcx.layout_of(typing_env().as_query_input(elem_ty)).ok()?;
                 let stride = elem_layout.size.bytes();
                 if stride == 0 {

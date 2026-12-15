@@ -264,7 +264,7 @@ function getToolchainChannel() {
     const m = fs.readFileSync(tcPath, "utf8").match(/channel\s*=\s*"([^"]+)"/);
     if (m) return m[1];
   }
-  return "nightly-2026-07-27";
+  return "nightly-2026-12-14";
 }
 
 function getRustcVersion(channel) {

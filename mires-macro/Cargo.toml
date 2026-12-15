@@ -5,7 +5,6 @@ edition = "2021"
 description = "Procedural macros for js!{}, js_bindings!, #[js_export], #[js_opaque], #[js_interface], and #[derive(ToJs, FromJs)] in mires"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GoldStrikeArch/mires"
-homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "proc-macro", "ffi", "mires", "interop"]
 categories = ["development-tools::procedural-macro-helpers", "development-tools::ffi", "web-programming"]
 

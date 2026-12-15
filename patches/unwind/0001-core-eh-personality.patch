@@ -12,7 +12,7 @@ an abort build even if the patch were applied there.
 
 --- a/library/core/src/lib.rs
 +++ b/library/core/src/lib.rs
-@@ -404,3 +404,15 @@
+@@ -417,3 +417,15 @@ include!("keyword_docs.rs");
  // the rustdoc documentation for primitive types. Using `include!`
  // because rustdoc only looks for these modules at the crate level.
  include!("primitive_docs.rs");
@@ -26,5 +26,5 @@ an abort build even if the patch were applied there.
 +#[cfg(panic = "unwind")]
 +#[lang = "eh_personality"]
 +fn rust_eh_personality() {
-+    crate::intrinsics::abort()
++    crate::intrinsics::abort_immediate()
 +}

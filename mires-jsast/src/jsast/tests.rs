@@ -1205,7 +1205,7 @@ fn visit_idents_sees_references_but_not_names() {
     // `caller` (its own name), `_0` (a declaration) and the two `callee` *keys* are absent;
     // the two genuine references are present.
     assert_eq!(seen, vec!["callee", "_1", "_0", "_0", "other", "_0"]);
-    assert!(!seen.contains(&"caller".to_string()));
+    assert!(!seen.iter().any(|s| s == "caller"));
 }
 
 #[test]

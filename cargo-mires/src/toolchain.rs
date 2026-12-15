@@ -23,7 +23,7 @@ use crate::util::TempDirGuard;
 pub const DEFAULT_RELEASE_URL: &str = "https://github.com/GoldStrikeArch/mires/releases/download";
 
 /// Fallback pinned Rust nightly channel matching the repository's `rust-toolchain.toml`.
-pub const DEFAULT_PINNED_CHANNEL: &str = "nightly-2026-07-27";
+pub const DEFAULT_PINNED_CHANNEL: &str = "nightly-2026-12-14";
 
 /// Current `manifest.json` schema version.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;

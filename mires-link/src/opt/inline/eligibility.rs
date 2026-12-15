@@ -700,6 +700,8 @@ pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsVi
                                 | "wrapping_mul"
                                 | "saturating_add"
                                 | "saturating_sub"
+                                | "integer_min"
+                                | "integer_max"
                                 | "add_with_overflow"
                                 | "sub_with_overflow"
                                 | "mul_with_overflow"

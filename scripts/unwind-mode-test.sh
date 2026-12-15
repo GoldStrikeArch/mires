@@ -77,7 +77,7 @@ refusal() {
 			'Use an `extern "C-unwind"` function pointer type'
 		;;
 	298_import_from_sysroot_named_crate)
-		printf '%s\n' '`compiler_builtins::host_note` is a foreign import with the "C" ABI, which cannot unwind' "$fix"
+		printf '%s\n' '`sysroot_named::host_note` is a foreign import with the "C" ABI, which cannot unwind' "$fix"
 		;;
 	310_transitive_extern_c_import_rejected)
 		printf '%s\n' '`bridge` has the "C" ABI, which cannot unwind' "$fix"

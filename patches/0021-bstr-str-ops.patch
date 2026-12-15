@@ -1,42 +1,3 @@
---- a/library/core/src/str/traits.rs	2026-11-23 23:53:26
-+++ b/library/core/src/str/traits.rs	2026-11-23 23:59:25
-@@ -14,11 +14,26 @@
- /// "alphabetical" order, which varies by language and locale. Sorting strings according to
- /// culturally-accepted standards requires locale-specific data that is outside the scope of
- /// the `str` type.
-+#[doc(hidden)]
-+#[inline(never)]
-+#[rustc_diagnostic_item = "mires_str_cmp"]
-+fn mires_str_cmp(a: &str, b: &str) -> Ordering {
-+    a.as_bytes().cmp(b.as_bytes())
-+}
-+
-+#[doc(hidden)]
-+#[inline(never)]
-+#[rustc_diagnostic_item = "mires_str_eq"]
-+#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
-+const fn mires_str_eq(a: &str, b: &str) -> bool {
-+    a.as_bytes() == b.as_bytes()
-+}
-+
- #[stable(feature = "rust1", since = "1.0.0")]
- impl Ord for str {
-     #[inline]
-     fn cmp(&self, other: &str) -> Ordering {
--        self.as_bytes().cmp(other.as_bytes())
-+        mires_str_cmp(self, other)
-     }
- }
- 
-@@ -27,7 +42,7 @@
- const impl PartialEq for str {
-     #[inline]
-     fn eq(&self, other: &str) -> bool {
--        self.as_bytes() == other.as_bytes()
-+        mires_str_eq(self, other)
-     }
- }
- 
 --- a/library/core/src/str/pattern.rs
 +++ b/library/core/src/str/pattern.rs
 @@ -38,7 +38,6 @@
@@ -47,13 +8,10 @@
  use crate::slice::memchr;
  use crate::{cmp, fmt};
  
-@@ -394,9 +393,137 @@
- impl CharSearcher<'_> {
-     fn utf8_size(&self) -> usize {
-         self.utf8_size.into()
-+    }
-+}
-+
+@@ -444,6 +443,134 @@ impl CharSearcher<'_> {
+     }
+ }
+ 
 +#[doc(hidden)]
 +#[inline(never)]
 +#[rustc_diagnostic_item = "mires_str_find_char"]
@@ -138,7 +96,7 @@
 +fn mires_str_contains(haystack: &str, needle: &str) -> bool {
 +    if needle.is_empty() {
 +        return true;
-     }
++    }
 +    if needle.len() > haystack.len() {
 +        return false;
 +    }
@@ -146,8 +104,8 @@
 +        return needle == haystack;
 +    }
 +    mires_str_find_str(haystack, 0, haystack.len(), needle) != usize::MAX
- }
- 
++}
++
 +#[doc(hidden)]
 +#[inline(never)]
 +#[rustc_diagnostic_item = "mires_str_find_str"]
@@ -185,7 +143,7 @@
  unsafe impl<'a> Searcher<'a> for CharSearcher<'a> {
      #[inline]
      fn haystack(&self) -> &'a str {
-@@ -431,44 +558,13 @@
+@@ -478,44 +605,13 @@ unsafe impl<'a> Searcher<'a> for CharSearcher<'a> {
      }
      #[inline]
      fn next_match(&mut self) -> Option<(usize, usize)> {
@@ -237,7 +195,7 @@
          }
      }
  
-@@ -498,51 +594,13 @@
+@@ -545,51 +641,13 @@ unsafe impl<'a> ReverseSearcher<'a> for CharSearcher<'a> {
      }
      #[inline]
      fn next_match_back(&mut self) -> Option<(usize, usize)> {
@@ -296,7 +254,7 @@
          }
      }
  
-@@ -581,12 +639,7 @@
+@@ -628,12 +686,7 @@ unsafe impl Pattern for char {
  
      #[inline]
      fn is_contained_in(self, haystack: &str) -> bool {
@@ -310,7 +268,7 @@
      }
  
      #[inline]
-@@ -612,7 +665,15 @@
+@@ -659,7 +712,15 @@ unsafe impl Pattern for char {
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
      {
@@ -327,7 +285,7 @@
      }
  
      #[inline]
-@@ -979,37 +1040,13 @@
+@@ -1026,37 +1087,13 @@ unsafe impl<'b> Pattern for &'b str {
      /// Checks whether the pattern matches at the front of the haystack.
      #[inline]
      fn is_prefix_of(self, haystack: &str) -> bool {
@@ -338,7 +296,7 @@
      /// Checks whether the pattern matches anywhere in the haystack
      #[inline]
      fn is_contained_in(self, haystack: &str) -> bool {
--        if self.len() == 0 {
+-        if self.is_empty() {
 -            return true;
 -        }
 -
@@ -367,16 +325,7 @@
      }
  
      /// Removes the pattern from the front of haystack, if it matches.
-@@ -1017,7 +1054,7 @@
-     fn strip_prefix_of(self, haystack: &str) -> Option<&str> {
-         if self.is_prefix_of(haystack) {
-             // SAFETY: prefix was just verified to exist.
--            unsafe { Some(haystack.get_unchecked(self.as_bytes().len()..)) }
-+            unsafe { Some(haystack.get_unchecked(self.len()..)) }
-         } else {
-             None
-         }
-@@ -1029,7 +1066,7 @@
+@@ -1076,7 +1113,7 @@ unsafe impl<'b> Pattern for &'b str {
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
      {
@@ -385,18 +334,38 @@
      }
  
      /// Removes the pattern from the back of haystack, if it matches.
-@@ -1039,7 +1076,7 @@
-         Self::Searcher<'a>: ReverseSearcher<'a>,
-     {
-         if self.is_suffix_of(haystack) {
--            let i = haystack.len() - self.as_bytes().len();
-+            let i = haystack.len() - self.len();
-             // SAFETY: suffix was just verified to exist.
-             unsafe { Some(haystack.get_unchecked(..i)) }
-         } else {
-@@ -1178,21 +1215,18 @@
+@@ -1257,38 +1294,33 @@ unsafe impl<'a, 'b> Searcher<'a> for StrSearcher<'a, 'b> {
                  }
              },
+             StrSearcherImpl::Byte(ref mut searcher) => {
+-                let bytes = self.haystack.as_bytes();
+-                if searcher.position >= bytes.len() {
+-                    return None;
+-                }
+-                match memchr::memchr(searcher.b, &bytes[searcher.position..]) {
+-                    Some(i) => {
+-                        let pos = searcher.position + i;
+-                        searcher.position = pos + 1;
+-                        Some((pos, pos + 1))
+-                    }
+-                    None => {
+-                        searcher.position = bytes.len();
+-                        None
+-                    }
++                let idx = mires_str_find_str(
++                    self.haystack,
++                    searcher.position,
++                    self.haystack.len(),
++                    self.needle,
++                );
++                if idx != usize::MAX {
++                    searcher.position = idx + 1;
++                    Some((idx, idx + 1))
++                } else {
++                    searcher.position = self.haystack.len();
++                    None
+                 }
+             }
              StrSearcherImpl::TwoWay(ref mut searcher) => {
 -                let is_long = searcher.memory == usize::MAX;
 -                // write out `true` and `false` cases to encourage the compiler
@@ -427,9 +396,32 @@
                  }
              }
          }
-@@ -1257,20 +1291,21 @@
+@@ -1366,36 +1398,31 @@ unsafe impl<'a, 'b> ReverseSearcher<'a> for StrSearcher<'a, 'b> {
                  }
              },
+             StrSearcherImpl::Byte(ref mut searcher) => {
+-                if searcher.end == 0 {
+-                    return None;
+-                }
+-                let bytes = self.haystack.as_bytes();
+-                match memchr::memrchr(searcher.b, &bytes[..searcher.end]) {
+-                    Some(i) => {
+-                        searcher.end = i;
+-                        Some((i, i + 1))
+-                    }
+-                    None => {
+-                        searcher.end = 0;
+-                        None
+-                    }
++                let idx = mires_str_rfind_str(self.haystack, 0, searcher.end, self.needle);
++                if idx != usize::MAX {
++                    searcher.end = idx;
++                    Some((idx, idx + 1))
++                } else {
++                    searcher.end = 0;
++                    None
+                 }
+             }
              StrSearcherImpl::TwoWay(ref mut searcher) => {
 -                let is_long = searcher.memory == usize::MAX;
 -                // write out `true` and `false`, like `next_match`
@@ -462,3 +454,44 @@
                  }
              }
          }
+--- a/library/core/src/str/traits.rs
++++ b/library/core/src/str/traits.rs
+@@ -14,12 +14,28 @@ use crate::{ops, range};
+ /// "alphabetical" order, which varies by language and locale. Sorting strings according to
+ /// culturally-accepted standards requires locale-specific data that is outside the scope of
+ /// the `str` type.
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_str_cmp"]
++#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++const fn mires_str_cmp(a: &str, b: &str) -> Ordering {
++    a.as_bytes().cmp(b.as_bytes())
++}
++
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_str_eq"]
++#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++const fn mires_str_eq(a: &str, b: &str) -> bool {
++    a.as_bytes() == b.as_bytes()
++}
++
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+ const impl Ord for str {
+     #[inline]
+     fn cmp(&self, other: &str) -> Ordering {
+-        self.as_bytes().cmp(other.as_bytes())
++        mires_str_cmp(self, other)
+     }
+ }
+ 
+@@ -28,7 +44,7 @@ const impl Ord for str {
+ const impl PartialEq for str {
+     #[inline]
+     fn eq(&self, other: &str) -> bool {
+-        self.as_bytes() == other.as_bytes()
++        mires_str_eq(self, other)
+     }
+ }
+ 

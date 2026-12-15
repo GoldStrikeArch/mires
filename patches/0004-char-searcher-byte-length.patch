@@ -1,13 +1,15 @@
 --- a/library/core/src/str/pattern.rs
 +++ b/library/core/src/str/pattern.rs
-@@ -39,6 +39,5 @@
+@@ -39,7 +39,6 @@
+ )]
  
  use crate::cmp::Ordering;
 -use crate::convert::TryInto as _;
  use crate::slice::memchr;
  use crate::{cmp, fmt};
  
-@@ -566,10 +565,9 @@
+@@ -612,11 +611,10 @@ unsafe impl Pattern for char {
+     #[inline]
      fn into_searcher<'a>(self, haystack: &'a str) -> Self::Searcher<'a> {
          let mut utf8_encoded = [0; char::MAX_LEN_UTF8];
 -        let utf8_size = self

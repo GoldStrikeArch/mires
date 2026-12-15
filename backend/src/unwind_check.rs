@@ -118,7 +118,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
                        a host exception thrown behind it would skip this function's destructors";
     // rustc deduplicates an identical diagnostic, so each instance of a generic reports once.
     for (block, data) in body.basic_blocks.iter_enumerated() {
-        let terminator = data.terminator();
+        let terminator = &data.terminator;
         let span = terminator.source_info.span;
         if ends_in_abi_terminate(tcx, &terminator.kind) {
             if let Some((callee, call)) =
@@ -156,7 +156,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
             continue;
         }
         let abi = abi.as_str();
-        let ty::FnDef(callee, args) = *callee_ty.kind() else {
+        let ty::FnDef(callee, args) = callee_ty.kind() else {
             tcx.dcx().span_err(
                 span,
                 format!(
@@ -272,7 +272,7 @@ fn callee_may_pass_host_exception<'tcx>(
 
         let body = tcx.instance_mir(inst.def);
         for data in body.basic_blocks.iter() {
-            let term = data.terminator();
+            let term = &data.terminator;
             if ends_in_abi_terminate(tcx, &term.kind) {
                 return Some(UnwindHazard::HostExceptionEscape);
             }
@@ -302,7 +302,7 @@ fn callee_may_pass_host_exception<'tcx>(
                         typing_env(),
                         ty::EarlyBinder::bind(tcx, func.ty(body, tcx)),
                     );
-                    let ty::FnDef(callee_def, callee_args) = *callee_ty.kind() else {
+                    let ty::FnDef(callee_def, callee_args) = callee_ty.kind() else {
                         return Some(UnwindHazard::IndirectCall);
                     };
                     match marker_section_unwind(tcx, callee_def) {
@@ -380,7 +380,7 @@ impl<'a, 'tcx> HeldDrops<'a, 'tcx> {
         if !droppable.iter().any(|&needs_drop| needs_drop) {
             return false;
         }
-        let terminator = body.basic_blocks[block].terminator();
+        let terminator = &body.basic_blocks[block].terminator;
         let returns_to = match &terminator.kind {
             TerminatorKind::Call {
                 target: Some(target),

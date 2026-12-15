@@ -1,7 +1,5 @@
 //! A single-threaded executor for host-driven local futures.
 
-#[cfg(not(mires))]
-use alloc::boxed::Box;
 use core::future::Future;
 #[cfg(mires)]
 use core::pin::Pin;
@@ -48,7 +46,7 @@ where
     }
     #[cfg(not(mires))]
     {
-        let mut future = Box::pin(future);
+        let mut future = core::pin::pin!(future);
         let mut cx = Context::from_waker(Waker::noop());
         let _ = future.as_mut().poll(&mut cx);
     }
@@ -122,7 +120,7 @@ fn host_promise_future<F>(future: F) -> JsValue
 where
     F: Future<Output = Result<JsValue, JsValue>> + 'static,
 {
-    let mut future = Box::pin(future);
+    let mut future = core::pin::pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     let _ = future.as_mut().poll(&mut cx);
     JsValue::undefined()

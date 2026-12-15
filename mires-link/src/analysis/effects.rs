@@ -1255,6 +1255,8 @@ fn is_pure_scalar_intrinsic(name: &str) -> bool {
             | "wrapping_mul"
             | "saturating_add"
             | "saturating_sub"
+            | "integer_min"
+            | "integer_max"
             | "unchecked_add"
             | "unchecked_sub"
             | "unchecked_mul"
@@ -2560,6 +2562,8 @@ mod tests {
             "wrapping_mul",
             "saturating_add",
             "saturating_sub",
+            "integer_min",
+            "integer_max",
             "unchecked_add",
             "unchecked_sub",
             "unchecked_mul",

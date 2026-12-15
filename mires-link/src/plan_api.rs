@@ -307,15 +307,19 @@ pub fn discover_test_main_symbol(objects: &[PathBuf], crate_name: &str) -> Optio
 }
 
 /// Returns `true` when `item` directly references the `mires-test` / `libtest` runner entry point
-/// (`__mires_test_main_static`, `test::test_main_static`, or `test::test_main_static_abort`).
+/// (`__mires_test_main_static`, `test::test_main_static*`, or `test::test_main_env_args*`).
 fn is_test_harness_main_item(item: &crate::item::LinkItem) -> bool {
     item.refs.iter().any(|dep| {
         let s = dep.as_str();
         s == "__mires_test_main_static"
             || s.starts_with("test$test_main_static$")
             || s.starts_with("test$test_main_static_abort$")
+            || s.starts_with("test$test_main_env_args$")
+            || s.starts_with("test$test_main_env_args_abort$")
             || s.contains("$test_main_static$")
             || s.contains("$test_main_static_abort$")
+            || s.contains("$test_main_env_args$")
+            || s.contains("$test_main_env_args_abort$")
     })
 }
 

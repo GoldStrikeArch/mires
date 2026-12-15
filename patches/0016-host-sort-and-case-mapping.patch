@@ -14,10 +14,9 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
    `mires_str_byte_at` (`s.charCodeAt(i)` under `js-str=bytes`) and slicing via
    `mires_str_slice_unchecked` (`s.slice(start, end)` under `js-str=bytes`).
 
-diff -ru a/library/alloc/src/str.rs b/library/alloc/src/str.rs
---- a/library/alloc/src/str.rs	2026-11-22 22:01:59
-+++ b/library/alloc/src/str.rs	2026-11-22 22:01:59
-@@ -210,6 +210,7 @@
+--- a/library/alloc/src/str.rs
++++ b/library/alloc/src/str.rs
+@@ -220,6 +220,7 @@ where
  
  /// Helper for final sigma lowercase
  #[cfg(not(no_global_oom_handling))]
@@ -25,7 +24,7 @@ diff -ru a/library/alloc/src/str.rs b/library/alloc/src/str.rs
  fn map_uppercase_sigma(from: &str, i: usize) -> char {
      fn case_ignorable_then_cased<I: Iterator<Item = char>>(iter: I) -> bool {
          match iter.skip_while(|&c| c.is_case_ignorable()).next() {
-@@ -430,38 +431,15 @@
+@@ -454,38 +455,15 @@ impl str {
      #[must_use = "this returns the lowercase string as a new String, \
                    without modifying the original"]
      #[stable(feature = "unicode_case_mapping", since = "1.2.0")]
@@ -64,14 +63,14 @@ diff -ru a/library/alloc/src/str.rs b/library/alloc/src/str.rs
 +            #[allow(improper_ctypes)]
 +            fn host_str_to_lowercase(s: &str) -> &str;
          }
--        return s;
+-        s
 +        // SAFETY: `__rt.host_str_to_lowercase` returns a valid string slice with
 +        // Unicode default lowercase mapping matching Rust; `String::from` copies it.
 +        String::from(unsafe { host_str_to_lowercase(self) })
      }
  
      /// Returns the titlecase equivalent of this string slice,
-@@ -645,26 +623,15 @@
+@@ -669,26 +647,15 @@ impl str {
      #[must_use = "this returns the uppercase string as a new String, \
                    without modifying the original"]
      #[stable(feature = "unicode_case_mapping", since = "1.2.0")]
@@ -105,10 +104,9 @@ diff -ru a/library/alloc/src/str.rs b/library/alloc/src/str.rs
      }
  
      /// Returns the case-folded equivalent of this string slice, as a new [`String`].
-diff -ru a/library/core/src/slice/sort/shared/mod.rs b/library/core/src/slice/sort/shared/mod.rs
---- a/library/core/src/slice/sort/shared/mod.rs	2026-11-22 22:01:59
-+++ b/library/core/src/slice/sort/shared/mod.rs	2026-11-22 22:01:59
-@@ -45,3 +45,16 @@
+--- a/library/core/src/slice/sort/shared/mod.rs
++++ b/library/core/src/slice/sort/shared/mod.rs
+@@ -45,3 +45,16 @@ pub(crate) fn find_existing_run<T, F: FnMut(&T, &T) -> bool>(
          (run_len, strictly_descending)
      }
  }
@@ -125,15 +123,14 @@ diff -ru a/library/core/src/slice/sort/shared/mod.rs b/library/core/src/slice/so
 +) -> bool {
 +    is_less(a, b)
 +}
-diff -ru a/library/core/src/slice/sort/stable/mod.rs b/library/core/src/slice/sort/stable/mod.rs
---- a/library/core/src/slice/sort/stable/mod.rs	2026-11-22 22:01:59
-+++ b/library/core/src/slice/sort/stable/mod.rs	2026-11-22 22:01:59
+--- a/library/core/src/slice/sort/stable/mod.rs
++++ b/library/core/src/slice/sort/stable/mod.rs
 @@ -1,3 +1,4 @@
 +#![allow(dead_code, unused_imports)]
  //! This module contains the entry points for `slice::sort`.
  
  #[cfg(not(any(feature = "optimize_for_size", target_pointer_width = "16")))]
-@@ -25,63 +26,29 @@
+@@ -25,63 +26,29 @@ pub(crate) mod tiny;
  ///
  /// Upholds all safety properties outlined here:
  /// <https://github.com/Voultapher/sort-research-rs/blob/main/writeup/sort_safety/text.md>
@@ -143,16 +140,16 @@ diff -ru a/library/core/src/slice/sort/stable/mod.rs b/library/core/src/slice/so
  pub fn sort<T, F: FnMut(&T, &T) -> bool, BufT: BufGuard<T>>(v: &mut [T], is_less: &mut F) {
 -    // Arrays of zero-sized types are always all-equal, and thus sorted.
 -    if T::IS_ZST {
-+    if T::IS_ZST || v.len() < 2 {
-         return;
-     }
+-        return;
+-    }
 -
 -    // Instrumenting the standard library showed that 90+% of the calls to sort
 -    // by rustc are either of size 0 or 1.
 -    let len = v.len();
 -    if intrinsics::likely(len < 2) {
--        return;
--    }
++    if T::IS_ZST || v.len() < 2 {
+         return;
+     }
 -
 -    cfg_select! {
 -        any(feature = "optimize_for_size", target_pointer_width = "16") => {
@@ -181,22 +178,7 @@ diff -ru a/library/core/src/slice/sort/stable/mod.rs b/library/core/src/slice/so
 -            }
 -
 -            tiny::mergesort(v, scratch, is_less);
-+    // Fallback for non-JIR lowering; JIR replaces this body with `__rt.slice_sort`
-+    // using the monomorphized `mires_sort_cmp::<T, F>` referenced below.
-+    let mut i = 1;
-+    while i < v.len() {
-+        let mut j = i;
-+        while j > 0
-+            && crate::slice::sort::shared::mires_sort_cmp(
-+                is_less,
-+                // SAFETY: `0 < j < v.len()`.
-+                unsafe { v.get_unchecked(j) },
-+                unsafe { v.get_unchecked(j - 1) },
-+            )
-+        {
-+            v.swap(j, j - 1);
-+            j -= 1;
-         }
+-        }
 -        _ => {
 -            // More advanced sorting methods than insertion sort are faster if called in
 -            // a hot loop for small inputs, but for general-purpose code the small
@@ -211,46 +193,6 @@ diff -ru a/library/core/src/slice/sort/stable/mod.rs b/library/core/src/slice/so
 -            }
 -
 -            driftsort_main::<T, F, BufT>(v, is_less);
--        }
-+        i += 1;
-     }
- }
- 
-diff -ru a/library/core/src/slice/sort/unstable/mod.rs b/library/core/src/slice/sort/unstable/mod.rs
---- a/library/core/src/slice/sort/unstable/mod.rs	2026-11-22 22:01:59
-+++ b/library/core/src/slice/sort/unstable/mod.rs	2026-11-22 22:01:59
-@@ -1,3 +1,4 @@
-+#![allow(dead_code, unused_imports)]
- //! This module contains the entry points for `slice::sort_unstable`.
- 
- use crate::mem::SizedTypeProperties;
-@@ -18,42 +19,32 @@
- ///
- /// Upholds all safety properties outlined here:
- /// <https://github.com/Voultapher/sort-research-rs/blob/main/writeup/sort_safety/text.md>
--#[inline(always)]
-+#[inline(never)]
-+#[rustc_diagnostic_item = "mires_slice_unstable_sort"]
- pub fn sort<T, F>(v: &mut [T], is_less: &mut F)
- where
-     F: FnMut(&T, &T) -> bool,
- {
--    // Arrays of zero-sized types are always all-equal, and thus sorted.
--    if T::IS_ZST {
-+    if T::IS_ZST || v.len() < 2 {
-         return;
-     }
--
--    // Instrumenting the standard library showed that 90+% of the calls to sort
--    // by rustc are either of size 0 or 1.
--    let len = v.len();
--    if intrinsics::likely(len < 2) {
--        return;
--    }
--
--    cfg_select! {
--        any(feature = "optimize_for_size", target_pointer_width = "16") => {
--            heapsort::heapsort(v, is_less);
 +    // Fallback for non-JIR lowering; JIR replaces this body with `__rt.slice_sort`
 +    // using the monomorphized `mires_sort_cmp::<T, F>` referenced below.
 +    let mut i = 1;
@@ -267,6 +209,45 @@ diff -ru a/library/core/src/slice/sort/unstable/mod.rs b/library/core/src/slice/
 +            v.swap(j, j - 1);
 +            j -= 1;
          }
++        i += 1;
+     }
+ }
+ 
+--- a/library/core/src/slice/sort/unstable/mod.rs
++++ b/library/core/src/slice/sort/unstable/mod.rs
+@@ -1,3 +1,4 @@
++#![allow(dead_code, unused_imports)]
+ //! This module contains the entry points for `slice::sort_unstable`.
+ 
+ use crate::mem::SizedTypeProperties;
+@@ -18,42 +19,32 @@ pub(crate) mod quicksort;
+ ///
+ /// Upholds all safety properties outlined here:
+ /// <https://github.com/Voultapher/sort-research-rs/blob/main/writeup/sort_safety/text.md>
+-#[inline(always)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_slice_unstable_sort"]
+ pub fn sort<T, F>(v: &mut [T], is_less: &mut F)
+ where
+     F: FnMut(&T, &T) -> bool,
+ {
+-    // Arrays of zero-sized types are always all-equal, and thus sorted.
+-    if T::IS_ZST {
+-        return;
+-    }
+-
+-    // Instrumenting the standard library showed that 90+% of the calls to sort
+-    // by rustc are either of size 0 or 1.
+-    let len = v.len();
+-    if intrinsics::likely(len < 2) {
++    if T::IS_ZST || v.len() < 2 {
+         return;
+     }
+-
+-    cfg_select! {
+-        any(feature = "optimize_for_size", target_pointer_width = "16") => {
+-            heapsort::heapsort(v, is_less);
+-        }
 -        _ => {
 -            // More advanced sorting methods than insertion sort are faster if called in
 -            // a hot loop for small inputs, but for general-purpose code the small
@@ -281,14 +262,28 @@ diff -ru a/library/core/src/slice/sort/unstable/mod.rs b/library/core/src/slice/
 -            }
 -
 -            ipnsort(v, is_less);
--        }
++    // Fallback for non-JIR lowering; JIR replaces this body with `__rt.slice_sort`
++    // using the monomorphized `mires_sort_cmp::<T, F>` referenced below.
++    let mut i = 1;
++    while i < v.len() {
++        let mut j = i;
++        while j > 0
++            && crate::slice::sort::shared::mires_sort_cmp(
++                is_less,
++                // SAFETY: `0 < j < v.len()`.
++                unsafe { v.get_unchecked(j) },
++                unsafe { v.get_unchecked(j - 1) },
++            )
++        {
++            v.swap(j, j - 1);
++            j -= 1;
+         }
 +        i += 1;
      }
  }
  
-diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
---- a/library/core/src/str/iter.rs	2026-11-22 22:01:59
-+++ b/library/core/src/str/iter.rs	2026-11-22 22:07:50
+--- a/library/core/src/str/iter.rs
++++ b/library/core/src/str/iter.rs
 @@ -1,6 +1,7 @@
  //! Iterators for `str` methods.
  
@@ -296,23 +291,23 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +#[allow(unused_imports)]
  use super::validations::{next_code_point, next_code_point_reverse};
  use super::{
-     BytesIsNotEmpty, CharEscapeDebugContinue, CharEscapeDefault, CharEscapeUnicode,
-@@ -8,12 +9,12 @@
- };
+     BytesIsNotEmpty, CharEscapeDebug, CharEscapeDefault, CharEscapeUnicode, IsAsciiWhitespace,
+@@ -9,12 +10,12 @@ use super::{
+ use crate::char as char_mod;
  use crate::fmt::{self, Write};
  use crate::iter::{
--    Chain, Copied, Filter, FlatMap, Flatten, FusedIterator, Map, TrustedLen, TrustedRandomAccess,
-+    Chain, Filter, FlatMap, Flatten, FusedIterator, Map, TrustedLen, TrustedRandomAccess,
+-    Copied, Filter, FlatMap, FusedIterator, Map, TrustedLen, TrustedRandomAccess,
++    Filter, FlatMap, FusedIterator, Map, TrustedLen, TrustedRandomAccess,
      TrustedRandomAccessNoCoerce,
  };
  use crate::num::NonZero;
  use crate::ops::Try;
 -use crate::slice::{self, Split as SliceSplit};
 +use crate::slice::Split as SliceSplit;
- use crate::{char as char_mod, option};
  
  /// An iterator over the [`char`]s of a string slice.
-@@ -24,11 +25,76 @@
+ ///
+@@ -24,11 +25,76 @@ use crate::slice::{self, Split as SliceSplit};
  ///
  /// [`char`]: prim@char
  /// [`chars`]: str::chars
@@ -390,7 +385,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
  }
  
  #[stable(feature = "rust1", since = "1.0.0")]
-@@ -37,74 +103,48 @@
+@@ -37,74 +103,48 @@ impl<'a> Iterator for Chars<'a> {
  
      #[inline]
      fn next(&mut self) -> Option<char> {
@@ -487,7 +482,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
          self.next_back()
      }
  }
-@@ -123,9 +163,15 @@
+@@ -123,9 +163,15 @@ impl fmt::Debug for Chars<'_> {
  impl<'a> DoubleEndedIterator for Chars<'a> {
      #[inline]
      fn next_back(&mut self) -> Option<char> {
@@ -506,7 +501,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
      }
  }
  
-@@ -133,29 +179,11 @@
+@@ -133,29 +179,11 @@ impl<'a> DoubleEndedIterator for Chars<'a> {
  impl FusedIterator for Chars<'_> {}
  
  impl<'a> Chars<'a> {
@@ -537,7 +532,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
      }
  }
  
-@@ -180,12 +208,12 @@
+@@ -180,12 +208,12 @@ impl<'a> Iterator for CharIndices<'a> {
  
      #[inline]
      fn next(&mut self) -> Option<(usize, char)> {
@@ -552,7 +547,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
                  self.front_offset += pre_len - len;
                  Some((index, ch))
              }
-@@ -214,7 +242,7 @@
+@@ -214,7 +242,7 @@ impl<'a> DoubleEndedIterator for CharIndices<'a> {
      #[inline]
      fn next_back(&mut self) -> Option<(usize, char)> {
          self.iter.next_back().map(|ch| {
@@ -561,7 +556,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
              (index, ch)
          })
      }
-@@ -281,7 +309,11 @@
+@@ -281,7 +309,11 @@ impl<'a> CharIndices<'a> {
  #[must_use = "iterators are lazy and do nothing unless consumed"]
  #[stable(feature = "rust1", since = "1.0.0")]
  #[derive(Clone, Debug)]
@@ -574,7 +569,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
  
  #[stable(feature = "rust1", since = "1.0.0")]
  impl Iterator for Bytes<'_> {
-@@ -289,74 +321,44 @@
+@@ -289,74 +321,44 @@ impl Iterator for Bytes<'_> {
  
      #[inline]
      fn next(&mut self) -> Option<u8> {
@@ -610,16 +605,9 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
      #[inline]
      fn nth(&mut self, n: usize) -> Option<Self::Item> {
 -        self.0.nth(n)
-+        if n >= self.end - self.start {
-+            self.start = self.end;
-+            return None;
-+        }
-+        let i = self.start + n;
-+        self.start = i + 1;
-+        Some(mires_str_byte_at(self.s, i))
-     }
- 
-     #[inline]
+-    }
+-
+-    #[inline]
 -    fn all<F>(&mut self, f: F) -> bool
 -    where
 -        F: FnMut(Self::Item) -> bool,
@@ -657,9 +645,16 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 -        P: FnMut(Self::Item) -> bool,
 -    {
 -        self.0.rposition(predicate)
--    }
--
--    #[inline]
++        if n >= self.end - self.start {
++            self.start = self.end;
++            return None;
++        }
++        let i = self.start + n;
++        self.start = i + 1;
++        Some(mires_str_byte_at(self.s, i))
+     }
+ 
+     #[inline]
      unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> u8 {
 -        // SAFETY: the caller must uphold the safety contract
 -        // for `Iterator::__iterator_get_unchecked`.
@@ -668,7 +663,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
      }
  }
  
-@@ -364,33 +366,34 @@
+@@ -364,20 +366,21 @@ impl Iterator for Bytes<'_> {
  impl DoubleEndedIterator for Bytes<'_> {
      #[inline]
      fn next_back(&mut self) -> Option<u8> {
@@ -683,13 +678,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
      #[inline]
      fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
 -        self.0.nth_back(n)
-+        if n >= self.end - self.start {
-+            self.end = self.start;
-+            return None;
-+        }
-+        self.end -= n + 1;
-+        Some(mires_str_byte_at(self.s, self.end))
-     }
+-    }
 -
 -    #[inline]
 -    fn rfind<P>(&mut self, predicate: P) -> Option<Self::Item>
@@ -697,10 +686,16 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 -        P: FnMut(&Self::Item) -> bool,
 -    {
 -        self.0.rfind(predicate)
--    }
++        if n >= self.end - self.start {
++            self.end = self.start;
++            return None;
++        }
++        self.end -= n + 1;
++        Some(mires_str_byte_at(self.s, self.end))
+     }
  }
  
- #[stable(feature = "rust1", since = "1.0.0")]
+@@ -385,12 +388,12 @@ impl DoubleEndedIterator for Bytes<'_> {
  impl ExactSizeIterator for Bytes<'_> {
      #[inline]
      fn len(&self) -> usize {
@@ -715,7 +710,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
      }
  }
  
-@@ -1519,7 +1522,7 @@
+@@ -1541,7 +1544,7 @@ impl<'a> Iterator for EncodeUtf16<'a> {
  
      #[inline]
      fn size_hint(&self) -> (usize, Option<usize>) {
@@ -724,10 +719,9 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
          // The highest bytes:code units ratio occurs for 3-byte sequences,
          // since a 4-byte sequence results in 2 code units. The lower bound
          // is therefore determined by assuming the remaining bytes contain as
-diff -ru a/library/core/src/str/mod.rs b/library/core/src/str/mod.rs
---- a/library/core/src/str/mod.rs	2026-11-22 22:01:59
-+++ b/library/core/src/str/mod.rs	2026-11-22 22:01:59
-@@ -1086,7 +1086,7 @@
+--- a/library/core/src/str/mod.rs
++++ b/library/core/src/str/mod.rs
+@@ -1107,7 +1107,7 @@ impl str {
      #[inline]
      #[rustc_diagnostic_item = "str_chars"]
      pub fn chars(&self) -> Chars<'_> {
@@ -736,7 +730,7 @@ diff -ru a/library/core/src/str/mod.rs b/library/core/src/str/mod.rs
      }
  
      /// Returns an iterator over the [`char`]s of a string slice, and their
-@@ -1166,7 +1166,7 @@
+@@ -1187,7 +1187,7 @@ impl str {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[inline]
      pub fn bytes(&self) -> Bytes<'_> {
@@ -745,10 +739,9 @@ diff -ru a/library/core/src/str/mod.rs b/library/core/src/str/mod.rs
      }
  
      /// Splits a string slice by whitespace.
-diff -ru a/library/core/src/str/pattern.rs b/library/core/src/str/pattern.rs
---- a/library/core/src/str/pattern.rs	2026-11-22 22:07:50
-+++ b/library/core/src/str/pattern.rs	2026-11-22 22:07:50
-@@ -415,11 +415,11 @@
+--- a/library/core/src/str/pattern.rs
++++ b/library/core/src/str/pattern.rs
+@@ -462,11 +462,11 @@ unsafe impl<'a> Searcher<'a> for CharSearcher<'a> {
          //    starts at the end and only decreases
          let slice = unsafe { self.haystack.get_unchecked(old_finger..self.finger_back) };
          let mut iter = slice.chars();
@@ -762,7 +755,7 @@ diff -ru a/library/core/src/str/pattern.rs b/library/core/src/str/pattern.rs
              if ch == self.needle {
                  SearchStep::Match(old_finger, self.finger)
              } else {
-@@ -497,11 +497,11 @@
+@@ -529,11 +529,11 @@ unsafe impl<'a> ReverseSearcher<'a> for CharSearcher<'a> {
          // SAFETY: see the comment for next() above
          let slice = unsafe { self.haystack.get_unchecked(self.finger..old_finger) };
          let mut iter = slice.chars();
@@ -776,7 +769,7 @@ diff -ru a/library/core/src/str/pattern.rs b/library/core/src/str/pattern.rs
              if ch == self.needle {
                  SearchStep::Match(self.finger_back, old_finger)
              } else {
-@@ -715,9 +715,9 @@
+@@ -737,9 +737,9 @@ unsafe impl<'a, C: MultiCharEq> Searcher<'a> for MultiCharEqSearcher<'a, C> {
          let s = &mut self.char_indices;
          // Compare lengths of the internal byte slice iterator
          // to find length of current char
@@ -788,7 +781,7 @@ diff -ru a/library/core/src/str/pattern.rs b/library/core/src/str/pattern.rs
              let char_len = pre_len - len;
              if self.char_eq.matches(c) {
                  return SearchStep::Match(i, i + char_len);
-@@ -735,9 +735,9 @@
+@@ -757,9 +757,9 @@ unsafe impl<'a, C: MultiCharEq> ReverseSearcher<'a> for MultiCharEqSearcher<'a,
          let s = &mut self.char_indices;
          // Compare lengths of the internal byte slice iterator
          // to find length of current char

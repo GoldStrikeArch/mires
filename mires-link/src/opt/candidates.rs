@@ -240,3 +240,185 @@ pub fn byte_array_transmute(table: &TypeTable, ty: TypeId, to: TypeId) -> Option
     }
     Some((*element, bits))
 }
+
+/// Whether `ty` is a zero-sized type with at least one valid inhabitant.
+///
+/// Rejects `!`, empty enums, and ZST aggregates whose fields are uninhabited so optimizers never
+/// synthesize `ConstTree::Unit` at an uninhabited type (e.g. `Infallible = !` in Rust 1.100+).
+pub(crate) fn is_inhabited_zst(table: &TypeTable, ty: TypeId) -> bool {
+    fn rec(table: &TypeTable, ty: TypeId, visiting: &mut Vec<TypeId>) -> bool {
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if !desc.layout.is_zst() {
+            return false;
+        }
+        if visiting.contains(&ty) {
+            return false;
+        }
+        visiting.push(ty);
+        let ok = match &desc.kind {
+            TypeKind::Never => false,
+            TypeKind::Pattern(base) => rec(table, *base, visiting),
+            TypeKind::Tuple(elems) => elems.iter().all(|e| rec(table, *e, visiting)),
+            TypeKind::Array { element, length } => *length == 0 || rec(table, *element, visiting),
+            TypeKind::Closure { upvars, .. } => upvars.iter().all(|u| rec(table, *u, visiting)),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    fields.iter().all(|f| rec(table, f.ty, visiting))
+                }
+                AdtKind::Enum { variants, .. } => variants
+                    .iter()
+                    .any(|v| v.fields.iter().all(|f| rec(table, f.ty, visiting))),
+                AdtKind::Opaque => true,
+            },
+            TypeKind::FnDef { .. } => true,
+            _ => true,
+        };
+        visiting.pop();
+        ok
+    }
+    rec(table, ty, &mut Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::interns::StrId;
+    use crate::jir::semantic::DefinitionId;
+    use crate::jir::types::{
+        AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, TypeDescriptor,
+        VariantDescriptor,
+    };
+
+    fn zst_desc(id: u128, kind: TypeKind) -> TypeDescriptor {
+        TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: TypeId(id),
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn is_inhabited_zst_rejects_never_and_empty_enums_and_accepts_partially_inhabited_enums() {
+        let mut table = TypeTable::new();
+        let unit = TypeId(1);
+        let never = TypeId(2);
+        let empty_enum = TypeId(3);
+        let cf_never_unit = TypeId(4);
+        let arr_never_0 = TypeId(5);
+        let arr_never_1 = TypeId(6);
+        let wrap_never = TypeId(7);
+
+        table.insert(zst_desc(1, TypeKind::Tuple(Vec::new())));
+        table.insert(zst_desc(2, TypeKind::Never));
+        table.insert(zst_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: Vec::new(),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+        ));
+        table.insert(zst_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            logical_discr: 0,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: never,
+                                offset: 0,
+                            }],
+                        },
+                        VariantDescriptor {
+                            name: StrId(1),
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: unit,
+                                offset: 0,
+                            }],
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+        ));
+        table.insert(zst_desc(
+            5,
+            TypeKind::Array {
+                element: never,
+                length: 0,
+            },
+        ));
+        table.insert(zst_desc(
+            6,
+            TypeKind::Array {
+                element: never,
+                length: 1,
+            },
+        ));
+        table.insert(zst_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: never,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+        ));
+
+        assert!(is_inhabited_zst(&table, unit));
+        assert!(!is_inhabited_zst(&table, never));
+        assert!(!is_inhabited_zst(&table, empty_enum));
+        assert!(is_inhabited_zst(&table, cf_never_unit));
+        assert!(is_inhabited_zst(&table, arr_never_0));
+        assert!(!is_inhabited_zst(&table, arr_never_1));
+        assert!(!is_inhabited_zst(&table, wrap_never));
+    }
+}

@@ -29,7 +29,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn floor(self) -> f32 {
-        intrinsics::floorf32(self)
+        intrinsics::floor(self)
     }
 
     /// Returns the smallest integer greater than or equal to `self`.
@@ -37,7 +37,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn ceil(self) -> f32 {
-        intrinsics::ceilf32(self)
+        intrinsics::ceil(self)
     }
 
     /// Returns the nearest integer to `self`, rounding half-way cases away from `0.0`.
@@ -45,7 +45,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn round(self) -> f32 {
-        intrinsics::roundf32(self)
+        intrinsics::round(self)
     }
 
     /// Returns the nearest integer to `self`, rounding ties to even.
@@ -53,7 +53,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn round_ties_even(self) -> f32 {
-        intrinsics::round_ties_even_f32(self)
+        intrinsics::round_ties_even(self)
     }
 
     /// Returns the integer part of `self`.
@@ -61,7 +61,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn trunc(self) -> f32 {
-        intrinsics::truncf32(self)
+        intrinsics::trunc(self)
     }
 
     /// Returns the fractional part of `self`.
@@ -106,7 +106,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn powi(self, n: i32) -> f32 {
-        intrinsics::powif32(self, n)
+        intrinsics::powi(self, n)
     }
 
     /// Raises `self` to a floating-point power.
@@ -114,7 +114,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn powf(self, n: f32) -> f32 {
-        intrinsics::powf32(self, n)
+        intrinsics::powf(self, n)
     }
 
     /// Returns the square root of `self`.
@@ -125,7 +125,7 @@ impl f32 {
         if self < 0.0 {
             f32::NAN
         } else {
-            intrinsics::sqrtf32(self)
+            intrinsics::sqrt(self)
         }
     }
 
@@ -134,7 +134,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn exp(self) -> f32 {
-        intrinsics::expf32(self)
+        intrinsics::exp(self)
     }
 
     /// Returns `2^(self)`.
@@ -142,7 +142,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn exp2(self) -> f32 {
-        intrinsics::exp2f32(self)
+        intrinsics::exp2(self)
     }
 
     /// Returns the natural logarithm of `self`.
@@ -150,7 +150,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn ln(self) -> f32 {
-        intrinsics::logf32(self)
+        intrinsics::log(self)
     }
 
     /// Returns the logarithm of `self` with respect to an arbitrary base.
@@ -166,7 +166,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn log2(self) -> f32 {
-        intrinsics::log2f32(self)
+        intrinsics::log2(self)
     }
 
     /// Returns the base-10 logarithm of `self`.
@@ -174,7 +174,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn log10(self) -> f32 {
-        intrinsics::log10f32(self)
+        intrinsics::log10(self)
     }
 
     /// Computes the sine of `self` (in radians).
@@ -182,7 +182,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn sin(self) -> f32 {
-        intrinsics::sinf32(self)
+        intrinsics::sin(self)
     }
 
     /// Computes the cosine of `self` (in radians).
@@ -190,7 +190,7 @@ impl f32 {
     #[must_use]
     #[inline]
     pub fn cos(self) -> f32 {
-        intrinsics::cosf32(self)
+        intrinsics::cos(self)
     }
 
     /// Simultaneously computes the sine and cosine of `self`.
@@ -340,7 +340,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn floor(self) -> f64 {
-        intrinsics::floorf64(self)
+        intrinsics::floor(self)
     }
 
     /// Returns the smallest integer greater than or equal to `self`.
@@ -348,7 +348,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn ceil(self) -> f64 {
-        intrinsics::ceilf64(self)
+        intrinsics::ceil(self)
     }
 
     /// Returns the nearest integer to `self`, rounding half-way cases away from `0.0`.
@@ -356,7 +356,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn round(self) -> f64 {
-        intrinsics::roundf64(self)
+        intrinsics::round(self)
     }
 
     /// Returns the nearest integer to `self`, rounding ties to even.
@@ -364,7 +364,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn round_ties_even(self) -> f64 {
-        intrinsics::round_ties_even_f64(self)
+        intrinsics::round_ties_even(self)
     }
 
     /// Returns the integer part of `self`.
@@ -372,7 +372,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn trunc(self) -> f64 {
-        intrinsics::truncf64(self)
+        intrinsics::trunc(self)
     }
 
     /// Returns the fractional part of `self`.
@@ -417,7 +417,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn powi(self, n: i32) -> f64 {
-        intrinsics::powif64(self, n)
+        intrinsics::powi(self, n)
     }
 
     /// Raises `self` to a floating-point power.
@@ -425,7 +425,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn powf(self, n: f64) -> f64 {
-        intrinsics::powf64(self, n)
+        intrinsics::powf(self, n)
     }
 
     /// Returns the square root of `self`.
@@ -436,7 +436,7 @@ impl f64 {
         if self < 0.0 {
             f64::NAN
         } else {
-            intrinsics::sqrtf64(self)
+            intrinsics::sqrt(self)
         }
     }
 
@@ -445,7 +445,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn exp(self) -> f64 {
-        intrinsics::expf64(self)
+        intrinsics::exp(self)
     }
 
     /// Returns `2^(self)`.
@@ -453,7 +453,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn exp2(self) -> f64 {
-        intrinsics::exp2f64(self)
+        intrinsics::exp2(self)
     }
 
     /// Returns the natural logarithm of `self`.
@@ -461,7 +461,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn ln(self) -> f64 {
-        intrinsics::logf64(self)
+        intrinsics::log(self)
     }
 
     /// Returns the logarithm of `self` with respect to an arbitrary base.
@@ -477,7 +477,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn log2(self) -> f64 {
-        intrinsics::log2f64(self)
+        intrinsics::log2(self)
     }
 
     /// Returns the base-10 logarithm of `self`.
@@ -485,7 +485,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn log10(self) -> f64 {
-        intrinsics::log10f64(self)
+        intrinsics::log10(self)
     }
 
     /// Computes the sine of `self` (in radians).
@@ -493,7 +493,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn sin(self) -> f64 {
-        intrinsics::sinf64(self)
+        intrinsics::sin(self)
     }
 
     /// Computes the cosine of `self` (in radians).
@@ -501,7 +501,7 @@ impl f64 {
     #[must_use]
     #[inline]
     pub fn cos(self) -> f64 {
-        intrinsics::cosf64(self)
+        intrinsics::cos(self)
     }
 
     /// Simultaneously computes the sine and cosine of `self`.

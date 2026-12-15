@@ -68,6 +68,8 @@ impl Intrinsic<'_, '_> {
                 | "disjoint_bitor"
                 | "saturating_add"
                 | "saturating_sub"
+                | "integer_min"
+                | "integer_max"
                 | "add_with_overflow"
                 | "sub_with_overflow"
                 | "mul_with_overflow"
@@ -275,6 +277,17 @@ impl Intrinsic<'_, '_> {
                     b,
                 ))
             }
+            "integer_min" | "integer_max" => {
+                let b = self.pair_arg(1)?;
+                Outcome::Pair(i64_pair::min_max_pair(
+                    self.cx,
+                    &mut self.prelude,
+                    name == "integer_max",
+                    signed,
+                    a,
+                    b,
+                ))
+            }
             "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
                 let b = self.pair_arg(1)?;
                 let bin_op = match name {
@@ -464,6 +477,18 @@ impl Intrinsic<'_, '_> {
                     b,
                 ))
             }
+            "integer_min" | "integer_max" => {
+                let a = self.limbs_arg(0)?;
+                let b = self.limbs_arg(1)?;
+                Outcome::Limbs(i128_limbs::min_max_limbs(
+                    self.cx,
+                    &mut self.prelude,
+                    name == "integer_max",
+                    signed,
+                    a,
+                    b,
+                ))
+            }
             "add_with_overflow" | "sub_with_overflow" => {
                 if self
                     .result_ty
@@ -556,6 +581,24 @@ impl Intrinsic<'_, '_> {
             }
             "saturating_add" | "saturating_sub" => {
                 self.saturating(name == "saturating_add", int)?
+            }
+            "integer_min" | "integer_max" => {
+                let lhs = if matches!(lhs, Expr::Ident(_) | Expr::Num(_) | Expr::BigInt(_)) {
+                    lhs
+                } else {
+                    self.temp(lhs)
+                };
+                let rhs = if matches!(rhs, Expr::Ident(_) | Expr::Num(_) | Expr::BigInt(_)) {
+                    rhs
+                } else {
+                    self.temp(rhs)
+                };
+                let lt = jsast::binary(BinOp::Lt, lhs.clone(), rhs.clone());
+                Outcome::Value(if name == "integer_min" {
+                    jsast::cond(lt, lhs, rhs)
+                } else {
+                    jsast::cond(lt, rhs, lhs)
+                })
             }
             "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
                 self.with_overflow(name, int)?

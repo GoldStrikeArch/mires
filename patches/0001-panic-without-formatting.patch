@@ -1,6 +1,6 @@
 --- a/library/core/Cargo.toml
 +++ b/library/core/Cargo.toml
-@@ -43,5 +43,6 @@
+@@ -42,5 +42,6 @@ check-cfg = [
      # Prevents use of a static variable for providing platform specific RawOsError
      # functionality
      'cfg(no_io_statics)',
@@ -9,7 +9,7 @@
  ]
 --- a/library/core/src/option.rs
 +++ b/library/core/src/option.rs
-@@ -2243,7 +2243,7 @@
+@@ -2248,7 +2248,7 @@ impl<T, E> Option<Result<T, E>> {
  #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
  #[cfg_attr(panic = "immediate-abort", inline)]
  #[cold]
@@ -18,7 +18,7 @@
  const fn unwrap_failed() -> ! {
      panic("called `Option::unwrap()` on a `None` value")
  }
-@@ -2252,7 +2252,7 @@
+@@ -2257,7 +2257,7 @@ const fn unwrap_failed() -> ! {
  #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
  #[cfg_attr(panic = "immediate-abort", inline)]
  #[cold]
@@ -29,18 +29,20 @@
  }
 --- a/library/core/src/panic.rs
 +++ b/library/core/src/panic.rs
-@@ -153,6 +153,7 @@
+@@ -128,6 +128,44 @@ pub fn abort_on_unwind<F: FnOnce() -> R, R>(f: F) -> R {
  /// where the first message will be printed in const-eval,
  /// and the second message will be printed at runtime.
  // All uses of this macro are FIXME(const-hack).
 +#[cfg(mires_panic_fmt_minimal)]
- #[unstable(feature = "panic_internals", issue = "none")]
- #[doc(hidden)]
- pub macro const_panic {
-@@ -162,6 +163,43 @@
-         // because both variants will panic, just with different messages.
-         #[rustc_allow_const_fn_unstable(const_eval_select)]
-         #[inline(always)] // inline the wrapper
++#[unstable(feature = "panic_internals", issue = "none")]
++#[doc(hidden)]
++pub macro const_panic {
++    ($const_msg:literal, $runtime_msg:literal, $($arg:ident : $ty:ty = $val:expr),* $(,)?) => {{
++        // Wrap call to `const_eval_select` in a function so that we can
++        // add the `rustc_allow_const_fn_unstable`. This is okay to do
++        // because both variants will panic, just with different messages.
++        #[rustc_allow_const_fn_unstable(const_eval_select)]
++        #[inline(always)] // inline the wrapper
 +        // rustc_codegen_js: in minimal panic-fmt mode both branches use `$const_msg`, so the
 +        // captured values are unused.
 +        #[allow(unused_variables)]
@@ -69,21 +71,12 @@
 +}
 +
 +#[cfg(not(mires_panic_fmt_minimal))]
-+#[unstable(feature = "panic_internals", issue = "none")]
-+#[doc(hidden)]
-+pub macro const_panic {
-+    ($const_msg:literal, $runtime_msg:literal, $($arg:ident : $ty:ty = $val:expr),* $(,)?) => {{
-+        // Wrap call to `const_eval_select` in a function so that we can
-+        // add the `rustc_allow_const_fn_unstable`. This is okay to do
-+        // because both variants will panic, just with different messages.
-+        #[rustc_allow_const_fn_unstable(const_eval_select)]
-+        #[inline(always)] // inline the wrapper
-         #[track_caller]
-         const fn do_panic($($arg: $ty),*) -> ! {
-             $crate::intrinsics::const_eval_select!(
+ #[unstable(feature = "panic_internals", issue = "none")]
+ #[doc(hidden)]
+ pub macro const_panic {
 --- a/library/core/src/panicking.rs
 +++ b/library/core/src/panicking.rs
-@@ -127,15 +127,50 @@
+@@ -127,15 +127,50 @@ pub const fn panic_nounwind_fmt(fmt: fmt::Arguments<'_>, force_no_backtrace: boo
  // Next we define a bunch of higher-level wrappers that all bottom out in the two core functions
  // above.
  
@@ -137,7 +130,7 @@
      // Use Arguments::from_str instead of format_args!("{expr}") to potentially
      // reduce size overhead. The format_args! macro uses str's Display trait to
      // write expr, which calls Formatter::pad, which must accommodate string
-@@ -167,10 +202,15 @@
+@@ -167,10 +202,15 @@ macro_rules! panic_const {
              // bloat at the call sites as much as possible
              #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold)]
              #[cfg_attr(panic = "immediate-abort", inline)]
@@ -154,7 +147,7 @@
                  // See the comment in `panic(&'static str)` for why we use `Arguments::from_str` here.
                  panic_fmt(fmt::Arguments::from_str($message));
              }
-@@ -256,18 +296,32 @@
+@@ -259,18 +299,32 @@ pub const fn panic_str_2015(expr: &str) -> ! {
  #[rustc_do_not_const_check] // hooked by const-eval
  #[rustc_const_stable_indirect] // must follow stable const rules since it is exposed to stable
  pub const fn panic_display<T: fmt::Display>(x: &T) -> ! {
@@ -176,7 +169,7 @@
  #[lang = "panic_bounds_check"] // needed by codegen for panic on OOB array/slice access
  fn panic_bounds_check(index: usize, len: usize) -> ! {
      if cfg!(panic = "immediate-abort") {
-         super::intrinsics::abort()
+         super::intrinsics::abort_immediate()
      }
  
 +    #[cfg(mires_panic_fmt_minimal)]
@@ -188,7 +181,7 @@
      panic!("index out of bounds: the len is {len} but the index is {index}")
  }
  
-@@ -390,9 +444,10 @@
+@@ -393,9 +447,10 @@ pub enum AssertKind {
  }
  
  /// Internal function for `assert_eq!` and `assert_ne!` macros
@@ -202,7 +195,7 @@
  #[doc(hidden)]
  pub fn assert_failed<T, U>(
      kind: AssertKind,
-@@ -404,27 +459,53 @@
+@@ -407,27 +462,53 @@ where
      T: fmt::Debug + ?Sized,
      U: fmt::Debug + ?Sized,
  {
@@ -266,19 +259,19 @@
  /// Non-generic version of the above functions, to avoid code bloat.
 --- a/library/core/src/result.rs
 +++ b/library/core/src/result.rs
-@@ -1862,12 +1862,28 @@
- }
- 
- // This is a separate function to reduce the code size of the methods
+@@ -1933,7 +1933,7 @@ impl<T, E> Result<Result<T, E>, E> {
+ //
+ // Take `error` by value so that `unwrap` doesn't need to include a landing pad to drop `error`
+ // during unwinding. This reduces the size of `unwrap` and allows it to be MIR inlined.
 -#[cfg(not(panic = "immediate-abort"))]
 +#[cfg(not(any(panic = "immediate-abort", mires_panic_fmt_minimal)))]
- #[inline(never)]
+ #[rustc_no_mir_inline]
  #[cold]
  #[track_caller]
- fn unwrap_failed(msg: &str, error: &dyn fmt::Debug) -> ! {
-     panic!("{msg}: {error:?}");
-+}
-+
+@@ -1948,6 +1948,22 @@ fn unwrap_failed<T: fmt::Debug>(msg: &str, error: T) -> ! {
+     unwrap_failed_inner(msg, &error)
+ }
+ 
 +// mires: in minimal panic formatting mode, avoid coercing `error` to `&dyn fmt::Debug`
 +// (whose vtable keeps `<E as Debug>::fmt` and `core::fmt::Formatter` alive).
 +#[cfg(all(not(panic = "immediate-abort"), mires_panic_fmt_minimal))]
@@ -291,14 +284,16 @@
 +#[cfg(all(not(panic = "immediate-abort"), mires_panic_fmt_minimal))]
 +#[inline]
 +#[cold]
-+const fn unwrap_failed<T>(_msg: &str, _error: &T) -> ! {
++const fn unwrap_failed<T>(_msg: &str, _error: T) -> ! {
 +    unwrap_failed_minimal()
- }
- 
++}
++
  // This is a separate function to avoid constructing a `dyn Debug`
+ // that gets immediately thrown away, since vtables don't get cleaned up
+ // by dead code elimination if a trait object is constructed even if it goes
 --- a/library/core/src/str/mod.rs
 +++ b/library/core/src/str/mod.rs
-@@ -80,52 +80,62 @@
+@@ -80,52 +80,62 @@ const fn slice_error_fail_ct(_: &str, _: usize, _: usize) -> ! {
      panic!("failed to slice string");
  }
  

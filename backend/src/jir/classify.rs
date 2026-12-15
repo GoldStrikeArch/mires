@@ -1,10 +1,11 @@
 //! Classification of rustc standard library operations and nominal ADT metadata directly into
 //! JIR-S schema enums (`StandardOperation` and `AdtMeta`).
 
+use rustc_attr_ir::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_hir::{LangItem, Mutability};
+use rustc_hir::Mutability;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{sym, Symbol};
 
@@ -20,7 +21,7 @@ use crate::value::typing_env;
 pub(crate) fn standard_operation<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
 ) -> Option<StandardOperation> {
     let diag = tcx.get_diagnostic_name(definition);
     if let Some(op) = diag.and_then(|name| diagnostic_item_op(name.as_str())) {
@@ -127,7 +128,7 @@ fn jir_diagnostic_item_op(name: &str) -> Option<StandardOperation> {
 fn free_fn_op<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
     diag: Option<Symbol>,
 ) -> Option<StandardOperation> {
     if tcx.intrinsic(definition).is_some() && tcx.item_name(definition).as_str() == "type_id_eq" {
@@ -170,7 +171,7 @@ fn free_fn_op<'tcx>(
             let is_vec_mut_ref = matches!(
                 dest.kind(),
                 ty::Ref(_, p, Mutability::Mut)
-                    if standard_owner(tcx, *p) == Some(RepresentationCandidate::Vec)
+                    if standard_owner(tcx, p) == Some(RepresentationCandidate::Vec)
             );
             (is_vec_mut_ref
                 && standard_owner(tcx, *src) == Some(RepresentationCandidate::Vec)
@@ -189,7 +190,7 @@ fn free_fn_op<'tcx>(
                 matches!(
                     ty.kind(),
                     ty::Ref(_, p, Mutability::Mut)
-                        if standard_owner(tcx, *p) == Some(RepresentationCandidate::Vec)
+                        if standard_owner(tcx, p) == Some(RepresentationCandidate::Vec)
                 )
             };
             (is_vec_mut_ref(*left) && is_vec_mut_ref(*right))
@@ -220,7 +221,7 @@ enum AssocContainerKind<'tcx> {
 struct AssocCall<'tcx> {
     tcx: TyCtxt<'tcx>,
     definition: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
     diag: Option<Symbol>,
     signature: ty::FnSig<'tcx>,
     container: AssocContainerKind<'tcx>,
@@ -288,7 +289,7 @@ impl<'tcx> AssocCall<'tcx> {
 fn associated_item_op<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
     diag: Option<Symbol>,
 ) -> Option<StandardOperation> {
     let associated = tcx.opt_associated_item(definition)?;
@@ -369,13 +370,13 @@ fn is_type_id_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 /// `LangItem::PartialEq` and `LangItem::TypeId`.
 fn type_id_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     let tcx = call.tcx;
-    if call.trait_id() != tcx.lang_items().eq_trait() {
+    if call.trait_id() != tcx.lang_items().get(LangItem::PartialEq) {
         return None;
     }
     let is_type_id_ref = |ty: Ty<'tcx>| {
         matches!(
             ty.kind(),
-            ty::Ref(_, pointee, Mutability::Not) if is_type_id_ty(tcx, *pointee)
+            ty::Ref(_, pointee, Mutability::Not) if is_type_id_ty(tcx, pointee)
         )
     };
     if !matches!(
@@ -877,7 +878,7 @@ fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standar
 pub(crate) fn str_op<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
 ) -> Option<StandardOperation> {
     if let Some(diag) = tcx.get_diagnostic_name(definition) {
         match diag.as_str() {
@@ -905,7 +906,7 @@ pub(crate) fn str_op<'tcx>(
     let name = symbol.as_str();
     let byte_slice = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Slice(element) if matches!(element.kind(), ty::Uint(ty::UintTy::U8)));
     if byte_slice(owner) {
-        let byte_slice_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, pointee, Mutability::Not) if byte_slice(*pointee));
+        let byte_slice_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, pointee, Mutability::Not) if byte_slice(pointee));
         let exact = trait_id.is_none()
             && name == "is_ascii"
             && matches!(signature.inputs(), [receiver] if byte_slice_ref(*receiver))
@@ -958,7 +959,7 @@ pub(crate) fn str_op<'tcx>(
             Some(StandardOperation::StrIndex)
         }
         (Some(trait_id), "eq", [other])
-            if lang.eq_trait() == Some(trait_id) && is_shared_str_ref(*other) =>
+            if lang.get(LangItem::PartialEq) == Some(trait_id) && is_shared_str_ref(*other) =>
         {
             Some(StandardOperation::StrEq)
         }
@@ -1020,7 +1021,7 @@ fn shared_primitive_display<'tcx>(inputs: &[Ty<'tcx>]) -> Option<PrimitiveDispla
 fn format_to_string_operation<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
 ) -> Option<StandardOperation> {
     if !tcx
         .opt_item_name(definition)
@@ -1036,21 +1037,21 @@ fn format_to_string_operation<'tcx>(
     let [input] = signature.inputs() else {
         return None;
     };
-    let ty::Adt(result, _) = *signature.output().kind() else {
+    let ty::Adt(result, _) = signature.output().kind() else {
         return None;
     };
-    let ty::Adt(arguments_ty, _) = *input.kind() else {
+    let ty::Adt(arguments_ty, _) = input.kind() else {
         return None;
     };
     (tcx.lang_items().string() == Some(result.did())
-        && tcx.is_lang_item(arguments_ty.did(), rustc_hir::LangItem::FormatArguments))
+        && tcx.is_lang_item(arguments_ty.did(), LangItem::FormatArguments))
     .then_some(StandardOperation::FormatArgsToString)
 }
 
 fn format_args_item_operation<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
 ) -> Option<StandardOperation> {
     let name_sym = tcx.opt_item_name(definition)?;
     let name = name_sym.as_str();
@@ -1072,7 +1073,7 @@ fn format_args_item_operation<'tcx>(
     let is_format_argument = matches!(
         signature.output().kind(),
         ty::Adt(result, _)
-            if tcx.is_lang_item(result.did(), rustc_hir::LangItem::FormatArgument)
+            if tcx.is_lang_item(result.did(), LangItem::FormatArgument)
     );
     if !is_format_argument {
         return None;
@@ -1095,7 +1096,7 @@ fn format_args_item_operation<'tcx>(
 }
 
 fn proven_display_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
-    while let ty::Ref(_, pointee, _) = *ty.kind() {
+    while let ty::Ref(_, pointee, _) = ty.kind() {
         ty = pointee;
     }
     match ty.kind() {
@@ -1107,7 +1108,7 @@ fn proven_display_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
 }
 
 fn proven_int_ty<'tcx>(mut ty: Ty<'tcx>) -> bool {
-    while let ty::Ref(_, pointee, _) = *ty.kind() {
+    while let ty::Ref(_, pointee, _) = ty.kind() {
         ty = pointee;
     }
     matches!(ty.kind(), ty::Int(_) | ty::Uint(_))
@@ -1127,7 +1128,8 @@ fn vec_elem_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     if tcx.get_diagnostic_name(definition.did()) != Some(sym::Vec) {
         return None;
     }
-    args.types().next()
+    let elem = args.types().next();
+    elem
 }
 
 fn btree_map_key_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -1140,7 +1142,8 @@ fn btree_map_key_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     {
         return None;
     }
-    args.types().next()
+    let key = args.types().next();
+    key
 }
 
 fn btree_map_global_kv<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
@@ -1181,7 +1184,8 @@ fn btree_map_iter_kind<'tcx>(
     if kind == BTreeMapIterKind::IntoIter && allocator_matches_global(tcx, args, 2) != Some(true) {
         return None;
     }
-    Some((kind, args.types().next()?))
+    let key_ty = args.types().next()?;
+    Some((kind, key_ty))
 }
 
 fn is_exact_size_iterator_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
@@ -1233,7 +1237,7 @@ fn is_native_map_lookup_key_ty<'tcx>(
     key_ty: Ty<'tcx>,
     arg_ty: Ty<'tcx>,
 ) -> bool {
-    let ty::Ref(_, q_ty, Mutability::Not) = *arg_ty.kind() else {
+    let ty::Ref(_, q_ty, Mutability::Not) = arg_ty.kind() else {
         return false;
     };
     if q_ty == key_ty || (is_shared_str_ref(key_ty) && is_shared_str_ref(q_ty)) {
@@ -1536,7 +1540,7 @@ pub(crate) fn adt_meta<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     definition: ty::AdtDef<'tcx>,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
     boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
 ) -> AdtMeta {
     let did = definition.did();
@@ -1576,7 +1580,7 @@ fn classify_representation_candidate<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     definition: ty::AdtDef<'tcx>,
-    _arguments: ty::GenericArgsRef<'tcx>,
+    _arguments: ty::GenericArgs<'tcx>,
 ) -> RepresentationCandidate {
     match classify_known_type(tcx, definition.did()) {
         Some(KnownType::Box) => return RepresentationCandidate::Box,
@@ -1609,7 +1613,7 @@ fn has_derived_structural_eq_and_hash<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> 
     {
         return false;
     }
-    let Some(partial_eq_trait) = tcx.lang_items().eq_trait() else {
+    let Some(partial_eq_trait) = tcx.lang_items().get(LangItem::PartialEq) else {
         return false;
     };
     let Some(eq_trait) = tcx.get_diagnostic_item(sym::Eq) else {
@@ -1646,7 +1650,7 @@ fn is_structural_eq_enum<'tcx>(
     }
     let mut visited = FxHashSet::default();
     visited.insert(ty);
-    let ty::Adt(_, args) = *ty.kind() else {
+    let ty::Adt(_, args) = ty.kind() else {
         return false;
     };
     definition.variants().iter().all(|variant| {
@@ -1670,7 +1674,7 @@ fn is_pure_structural_eq_hash_ty<'tcx>(
     if !visited.insert(ty) {
         return true;
     }
-    match *ty.kind() {
+    match ty.kind() {
         ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str | ty::Never => true,
         ty::Ref(_, pointee, Mutability::Not) => {
             is_pure_structural_eq_hash_ty(tcx, pointee, visited)
@@ -1748,7 +1752,7 @@ fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
         if !definition.is_struct() || !definition.repr().transparent() {
             return false;
         }
-        let Some((_, inner)) = crate::value::single_non_zst_field(tcx, *definition, arguments)
+        let Some((_, inner)) = crate::value::single_non_zst_field(tcx, definition, arguments)
         else {
             return false;
         };
@@ -1759,7 +1763,7 @@ fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
 
 pub(crate) fn allocator_matches_global<'tcx>(
     tcx: TyCtxt<'tcx>,
-    arguments: ty::GenericArgsRef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
     arg_index: usize,
 ) -> Option<bool> {
     let allocator = arguments.types().nth(arg_index)?;

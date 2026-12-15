@@ -156,7 +156,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         if let ty::Slice(element) = peeled.kind() {
                             return Ok(Constant::Memory(
                                 self.core
-                                    .static_slice_const_tree(def_id, offset, *element, meta, ty)?,
+                                    .static_slice_const_tree(def_id, offset, element, meta, ty)?,
                             ));
                         }
                         return Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) });
@@ -182,7 +182,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 if let ty::Slice(element) = peeled.kind() {
                     return Ok(Constant::Memory(
                         self.core
-                            .const_slice_tree(allocation, offset, *element, meta, 0)?,
+                            .const_slice_tree(allocation, offset, element, meta, 0)?,
                     ));
                 }
                 if peeled.is_str() {
@@ -244,7 +244,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             let length = meta.ok_or_else(|| EncodeDecline::SliceConstantNoLength {
                 pointee: type_name(pointee),
             })?;
-            return self.const_slice_tree(allocation, target_offset, *element, length, depth);
+            return self.const_slice_tree(allocation, target_offset, element, length, depth);
         }
         if crate::value::unsized_tail_indexed(self.tcx(), pointee).is_some() {
             let length = meta.ok_or_else(|| EncodeDecline::SliceConstantNoLength {
@@ -258,7 +258,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             let pointee_align = self
                 .tcx()
                 .layout_of(typing_env().as_query_input(pointee))
-                .map_or(1, |l| l.align.abi.bytes().max(1));
+                .map_or(1, |l| l.align.bytes().max(1));
             let base = allocation.align.bytes().max(pointee_align).max(1);
             let mask = if self.tcx().data_layout.pointer_size().bits() == 32 {
                 u32::MAX as u64
@@ -391,7 +391,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                     ty::Slice(element) => ConstTree::Slice(self.const_slice(
                         allocation,
                         field_offset,
-                        *element,
+                        element,
                         length,
                         depth,
                     )?),
@@ -424,11 +424,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         if (length == 0 && allocation.len() == 0)
             || (layout.is_zst() && length > MAX_MATERIALIZED_ZST_SLICE_LEN)
         {
-            let base = allocation
-                .align
-                .bytes()
-                .max(layout.align.abi.bytes())
-                .max(1);
+            let base = allocation.align.bytes().max(layout.align.bytes()).max(1);
             let mask = if tcx.data_layout.pointer_size().bits() == 32 {
                 u32::MAX as u64
             } else {
@@ -536,10 +532,10 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                     bytes: int.size().bytes() as u8,
                 })
             }
-            ty::Pat(base, _) => self.const_tree(allocation, offset, *base, depth),
+            ty::Pat(base, _) => self.const_tree(allocation, offset, base, depth),
             ty::Adt(def, args) if def.is_enum() => {
                 let variant_index =
-                    match crate::const_raw::variant_index(tcx, allocation, offset, layout, *def) {
+                    match crate::const_raw::variant_index(tcx, allocation, offset, layout, def) {
                         Ok(index) => index,
                         Err(crate::const_raw::TagError::NoSuchVariant(bits))
                             if crate::value::direct_tag(tcx, ty).is_some() =>
@@ -624,9 +620,9 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                     return Ok(ConstTree::Aggregate(Vec::new()));
                 }
                 let element_layout = tcx
-                    .layout_of(typing_env().as_query_input(*element))
+                    .layout_of(typing_env().as_query_input(element))
                     .map_err(|_| EncodeDecline::ConstantNoLayout {
-                        ty: type_name(*element),
+                        ty: type_name(element),
                     })?;
                 if element_layout.is_zst() && count as u64 > MAX_MATERIALIZED_ZST_SLICE_LEN {
                     return Ok(ConstTree::Unit);
@@ -640,7 +636,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                         self.const_tree(
                             allocation,
                             offset + Size::from_bytes(stride * index as u64),
-                            *element,
+                            element,
                             depth,
                         )
                     })
@@ -809,7 +805,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 })?;
                 let peeled = crate::value::peel_transparent(tcx, pointee);
                 if let (Some(length), ty::Slice(element)) = (meta_len, peeled.kind()) {
-                    return self.static_slice_const_tree(def_id, ptr_offset, *element, length, ty);
+                    return self.static_slice_const_tree(def_id, ptr_offset, element, length, ty);
                 }
                 Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) })
             }

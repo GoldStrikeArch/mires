@@ -24,7 +24,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 ## Toolchain, Target, Panic Modes & Options
 
-- **Toolchain:** `nightly-2026-07-27` pinned by `./rust-toolchain.toml` (`rust-src`, `rustc-dev`, `llvm-tools`).
+- **Toolchain:** `nightly-2026-12-14` pinned by `./rust-toolchain.toml` (`rust-src`, `rustc-dev`, `llvm-tools`).
 - **Targets & panic modes:** Both 32-bit `wasm32`-compatible targets are supported (nothing is handed to LLVM; the target determines 32-bit `usize`/`isize` layouts, niches, `size_of`, and const folding):
   - **Unwind mode (`PanicMode::Unwind`):** `targets/mires32-unwind.json` with `-Cpanic=unwind`. Default for `cargo mires test` and compiler test scripts (`scripts/test.sh`, `oracle/`).
   - **Abort mode (`PanicMode::Abort`):** `wasm32-unknown-unknown` with `-Cpanic=abort`. Default for `cargo mires build`/`compile` and `mires-build` (smaller bundles, zero landing-pad overhead; pass `--panic unwind` or `.panic_mode(PanicMode::Unwind)` to opt into unwind).

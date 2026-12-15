@@ -29,9 +29,10 @@ use rustc_codegen_ssa::back::link::{each_linked_rlib, link_binary};
 use rustc_codegen_ssa::diagnostics::LinkRlibError;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind};
 use rustc_metadata::EncodedMetadata;
-use rustc_session::config::{CrateType, OutFileName, OutputFilenames, OutputType};
-use rustc_session::output::out_filename;
+use rustc_session::config::{OutFileName, OutputFilenames};
+use rustc_session::output::{out_filename, OutputType};
 use rustc_session::Session;
+use rustc_structures::CrateType;
 
 use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
@@ -143,7 +144,6 @@ pub(crate) fn link(
         bytecode: None,
         assembly: None,
         llvm_ir: None,
-        links_from_incr_cache: Vec::new(),
     });
     // Strip already-linked program crate types so `link_binary` only archives non-program outputs
     // (such as `.rlib`) and never invokes a native linker on JavaScript CGU objects.

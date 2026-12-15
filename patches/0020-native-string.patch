@@ -1,50 +1,52 @@
-diff -ruN a/library/alloc/src/str.rs b/library/alloc/src/str.rs
---- a/library/alloc/src/str.rs	2026-11-23 05:54:04
-+++ b/library/alloc/src/str.rs	2026-11-23 23:01:37
-@@ -249,7 +249,7 @@
+--- a/library/alloc/src/str.rs
++++ b/library/alloc/src/str.rs
+@@ -259,8 +259,7 @@ impl ToOwned for str {
  
      #[inline]
      fn to_owned(&self) -> String {
+-        // SAFETY: `self` is a valid UTF-8 str.
 -        unsafe { String::from_utf8_unchecked(self.as_bytes().to_owned()) }
 +        crate::string::mires_str_from_str(self)
      }
  
      #[inline]
-@@ -781,7 +781,7 @@
+@@ -806,8 +805,7 @@ impl str {
      #[stable(feature = "repeat_str", since = "1.16.0")]
      #[inline]
      pub fn repeat(&self, n: usize) -> String {
+-        // SAFETY: The created Vec<u8> is valid UTF-8 because `self` is str.
 -        unsafe { String::from_utf8_unchecked(self.as_bytes().repeat(n)) }
 +        crate::string::mires_str_repeat(self, n)
      }
  
      /// Returns a copy of this string where each character is mapped to its
-@@ -811,9 +811,7 @@
+@@ -837,10 +835,7 @@ impl str {
      #[stable(feature = "ascii_methods_on_intrinsics", since = "1.23.0")]
      #[inline]
      pub fn to_ascii_uppercase(&self) -> String {
--        let mut s = self.to_owned();
--        s.make_ascii_uppercase();
--        s
+-        let bytes = self.as_bytes().to_ascii_uppercase();
+-        // SAFETY: ASCII case conversion only maps a-z to A-Z and leaves
+-        // all other bytes unchanged as valid UTF-8
+-        unsafe { String::from_utf8_unchecked(bytes) }
 +        crate::string::mires_str_to_ascii_uppercase(self)
      }
  
      /// Returns a copy of this string where each character is mapped to its
-@@ -843,9 +841,7 @@
+@@ -870,10 +865,7 @@ impl str {
      #[stable(feature = "ascii_methods_on_intrinsics", since = "1.23.0")]
      #[inline]
      pub fn to_ascii_lowercase(&self) -> String {
--        let mut s = self.to_owned();
--        s.make_ascii_lowercase();
--        s
+-        let bytes = self.as_bytes().to_ascii_lowercase();
+-        // SAFETY: ASCII case conversion only maps A-Z to a-z and leaves
+-        // all other bytes unchanged as valid UTF-8
+-        unsafe { String::from_utf8_unchecked(bytes) }
 +        crate::string::mires_str_to_ascii_lowercase(self)
      }
  }
  
-diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
---- a/library/alloc/src/string.rs	2026-11-23 05:54:04
-+++ b/library/alloc/src/string.rs	2026-11-23 23:15:19
-@@ -347,13 +347,210 @@
+--- a/library/alloc/src/string.rs
++++ b/library/alloc/src/string.rs
+@@ -351,13 +351,210 @@ use crate::vec::{self, Vec};
  /// [Deref]: core::ops::Deref "ops::Deref"
  /// [`Deref`]: core::ops::Deref "ops::Deref"
  /// [`as_str()`]: String::as_str
@@ -256,7 +258,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
  /// A possible error value when converting a `String` from a UTF-8 byte vector.
  ///
  /// This type is the error type for the [`from_utf8`] method on [`String`]. It
-@@ -444,7 +641,7 @@
+@@ -448,7 +645,7 @@ impl String {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[must_use]
      pub const fn new() -> String {
@@ -265,7 +267,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Creates a new empty `String` with at least the specified capacity.
-@@ -491,7 +688,7 @@
+@@ -495,7 +692,7 @@ impl String {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[must_use]
      pub fn with_capacity(capacity: usize) -> String {
@@ -274,7 +276,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Creates a new empty `String` with at least the specified capacity.
-@@ -568,7 +765,7 @@
+@@ -572,7 +769,7 @@ impl String {
      #[rustc_diagnostic_item = "string_from_utf8"]
      pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error> {
          match str::from_utf8(&vec) {
@@ -283,7 +285,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
              Err(e) => Err(FromUtf8Error { bytes: vec, error: e }),
          }
      }
-@@ -1014,7 +1211,7 @@
+@@ -1060,7 +1257,7 @@ impl String {
      #[must_use]
      #[stable(feature = "rust1", since = "1.0.0")]
      pub unsafe fn from_utf8_unchecked(bytes: Vec<u8>) -> String {
@@ -292,7 +294,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Converts a `String` into a byte vector.
-@@ -1035,7 +1232,7 @@
+@@ -1081,7 +1278,7 @@ impl String {
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
      #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
      pub const fn into_bytes(self) -> Vec<u8> {
@@ -301,7 +303,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Extracts a string slice containing the entire `String`.
-@@ -1053,9 +1250,7 @@
+@@ -1099,9 +1296,7 @@ impl String {
      #[rustc_diagnostic_item = "string_as_str"]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
      pub const fn as_str(&self) -> &str {
@@ -312,7 +314,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Converts a `String` into a mutable string slice.
-@@ -1102,7 +1297,7 @@
+@@ -1148,7 +1343,7 @@ impl String {
      #[rustc_confusables("append", "push")]
      #[rustc_diagnostic_item = "string_push_str"]
      pub fn push_str(&mut self, string: &str) {
@@ -321,7 +323,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Appends a given string slice onto the end of this `String`, returning
-@@ -1121,17 +1316,10 @@
+@@ -1167,19 +1362,10 @@ impl String {
      #[cfg(not(no_global_oom_handling))]
      #[inline]
      fn push_str_slice(&mut self, slice: &[&str]) {
@@ -329,6 +331,8 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
          let additional: Saturating<usize> = slice.iter().map(|x| Saturating(x.len())).sum();
          self.reserve(additional.0);
 -        let (ptr, len, cap) = core::mem::take(self).into_raw_parts();
+-        // SAFETY: `self` have reserved enough space for strs in `slice`, and we are copying from valid UTF-8 slices.
+-        // Therefore all unsafe operations are safe.
 -        unsafe {
 -            let mut dst = ptr.add(len);
 -            for new in slice {
@@ -341,7 +345,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
          }
      }
  
-@@ -1164,12 +1352,12 @@
+@@ -1212,12 +1398,12 @@ impl String {
      where
          R: RangeBounds<usize>,
      {
@@ -356,7 +360,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Returns this `String`'s capacity, in bytes.
-@@ -1186,7 +1374,7 @@
+@@ -1234,7 +1420,7 @@ impl String {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
      pub const fn capacity(&self) -> usize {
@@ -365,7 +369,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Reserves capacity for at least `additional` bytes more than the
-@@ -1233,7 +1421,7 @@
+@@ -1281,7 +1467,7 @@ impl String {
      #[inline]
      #[stable(feature = "rust1", since = "1.0.0")]
      pub fn reserve(&mut self, additional: usize) {
@@ -374,7 +378,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Reserves the minimum capacity for at least `additional` bytes more than
-@@ -1283,7 +1471,7 @@
+@@ -1331,7 +1517,7 @@ impl String {
      #[inline]
      #[stable(feature = "rust1", since = "1.0.0")]
      pub fn reserve_exact(&mut self, additional: usize) {
@@ -383,7 +387,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Tries to reserve capacity for at least `additional` bytes more than the
-@@ -1379,7 +1567,7 @@
+@@ -1427,7 +1613,7 @@ impl String {
      #[inline]
      #[stable(feature = "rust1", since = "1.0.0")]
      pub fn shrink_to_fit(&mut self) {
@@ -392,7 +396,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Shrinks the capacity of this `String` with a lower bound.
-@@ -1406,7 +1594,7 @@
+@@ -1454,7 +1640,7 @@ impl String {
      #[inline]
      #[stable(feature = "shrink_to", since = "1.56.0")]
      pub fn shrink_to(&mut self, min_capacity: usize) {
@@ -401,7 +405,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Appends the given [`char`] to the end of this `String`.
-@@ -1430,15 +1618,7 @@
+@@ -1478,15 +1664,7 @@ impl String {
      #[inline]
      #[stable(feature = "rust1", since = "1.0.0")]
      pub fn push(&mut self, ch: char) {
@@ -418,7 +422,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Returns a byte slice of this `String`'s contents.
-@@ -1459,7 +1639,7 @@
+@@ -1507,7 +1685,7 @@ impl String {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
      pub const fn as_bytes(&self) -> &[u8] {
@@ -427,19 +431,20 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Shortens this `String` to the specified length.
-@@ -1489,7 +1669,7 @@
-     pub fn truncate(&mut self, new_len: usize) {
-         if new_len <= self.len() {
-             assert!(self.is_char_boundary(new_len));
--            self.vec.truncate(new_len)
-+            mires_str_truncate_unchecked(self, new_len)
+@@ -1539,7 +1717,7 @@ impl String {
+             return;
          }
+         assert!(self.is_char_boundary(new_len));
+-        self.vec.truncate(new_len)
++        mires_str_truncate_unchecked(self, new_len)
      }
  
-@@ -1513,9 +1693,7 @@
+     /// Removes the last character from the string buffer and returns it.
+@@ -1562,10 +1740,7 @@ impl String {
      pub fn pop(&mut self) -> Option<char> {
          let ch = self.chars().rev().next()?;
          let newlen = self.len() - ch.len_utf8();
+-        // SAFETY: `newlen` is less than old length.
 -        unsafe {
 -            self.vec.set_len(newlen);
 -        }
@@ -447,11 +452,16 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
          Some(ch)
      }
  
-@@ -1550,11 +1728,7 @@
+@@ -1600,16 +1775,7 @@ impl String {
          };
  
          let next = idx + ch.len_utf8();
 -        let len = self.len();
+-        // SAFETY:
+-        // * Since `next` is not bigger than `len`, `self.vec.as_ptr().add(next)`
+-        //   is valid for reads and `self.vec.as_mut_ptr().add(idx)` is valid for writes.
+-        //   Both pointers are valid for `len - next` bytes.
+-        // * new length is less than old length.
 -        unsafe {
 -            ptr::copy(self.vec.as_ptr().add(next), self.vec.as_mut_ptr().add(idx), len - next);
 -            self.vec.set_len(len - (next - idx));
@@ -460,7 +470,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
          ch
      }
  
-@@ -1683,7 +1857,7 @@
+@@ -1740,7 +1906,7 @@ impl String {
                  // SAFETY: `guard.idx` is positive-or-zero and less that len so the `get_unchecked`
                  // is in bound. `self` is valid UTF-8 like string and the returned slice starts at
                  // a unicode code point so the `Chars` always return one character.
@@ -469,7 +479,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
              let ch_len = ch.len_utf8();
  
              if !f(ch) {
-@@ -1741,32 +1915,9 @@
+@@ -1798,33 +1964,9 @@ impl String {
      #[rustc_confusables("set")]
      pub fn insert(&mut self, idx: usize, ch: char) {
          assert!(self.is_char_boundary(idx));
@@ -478,9 +488,8 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
 -        let ch_len = ch.len_utf8();
 -        self.reserve(ch_len);
 -
--        // SAFETY: Move the bytes starting from `idx` to their new location `ch_len`
--        // bytes ahead. This is safe because sufficient capacity was reserved, and `idx`
--        // is a char boundary.
+-        // Move the bytes starting from `idx` to their new location `ch_len` bytes ahead.
+-        // SAFETY: Sufficient capacity was reserved, and `idx` is a char boundary.
 -        unsafe {
 -            ptr::copy(
 -                self.vec.as_ptr().add(idx),
@@ -489,13 +498,15 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
 -            );
 -        }
 -
--        // SAFETY: Encode the character into the vacated region if `idx != len`,
+-        // Encode the character into the vacated region if `idx != len`,
 -        // or into the uninitialized spare capacity otherwise.
+-        // SAFETY: `idx + ch_len` is in bounds in either case, and `idx` is a char boundary.
 -        unsafe {
 -            core::char::encode_utf8_raw_unchecked(ch as u32, self.vec.as_mut_ptr().add(idx));
 -        }
 -
--        // SAFETY: Update the length to include the newly added bytes.
+-        // Update the length to include the newly added bytes.
+-        // SAFETY: We just wrote to all locations in the range `idx..len + ch_len`.
 -        unsafe {
 -            self.vec.set_len(len + ch_len);
 -        }
@@ -505,7 +516,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Inserts a string slice into this `String` at byte position `idx`.
-@@ -1798,29 +1949,7 @@
+@@ -1856,29 +1998,7 @@ impl String {
      #[rustc_diagnostic_item = "string_insert_str"]
      pub fn insert_str(&mut self, idx: usize, string: &str) {
          assert!(self.is_char_boundary(idx));
@@ -514,21 +525,21 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
 -        let amt = string.len();
 -        self.reserve(amt);
 -
--        // SAFETY: Move the bytes starting from `idx` to their new location `amt` bytes
--        // ahead. This is safe because sufficient capacity was just reserved, and `idx`
--        // is a char boundary.
+-        // Move the bytes starting from `idx` to their new location `amt` bytes ahead.
+-        // SAFETY: Sufficient capacity was just reserved, and `idx` is a char boundary.
 -        unsafe {
 -            ptr::copy(self.vec.as_ptr().add(idx), self.vec.as_mut_ptr().add(idx + amt), len - idx);
 -        }
 -
--        // SAFETY: Copy the new string slice into the vacated region if `idx != len`,
--        // or into the uninitialized spare capacity otherwise. The borrow checker
--        // ensures that the source and destination do not overlap.
+-        // Copy the new string slice into the vacated region if `idx != len`,
+-        // or into the uninitialized spare capacity otherwise.
+-        // SAFETY: The borrow checker ensures that the source and destination do not overlap.
 -        unsafe {
 -            ptr::copy_nonoverlapping(string.as_ptr(), self.vec.as_mut_ptr().add(idx), amt);
 -        }
 -
--        // SAFETY: Update the length to include the newly added bytes.
+-        // Update the length to include the newly added bytes.
+-        // SAFETY: We just wrote to all locations in the range `idx..len + amt`.
 -        unsafe {
 -            self.vec.set_len(len + amt);
 -        }
@@ -536,20 +547,21 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Returns a mutable reference to the contents of this `String`.
-@@ -1874,7 +2003,7 @@
+@@ -1932,7 +2052,7 @@ impl String {
      #[rustc_confusables("length", "size")]
-     #[rustc_no_implicit_autorefs]
+     #[lint::no_implicit_autorefs]
      pub const fn len(&self) -> usize {
 -        self.vec.len()
 +        mires_str_len(self)
      }
  
      /// Returns `true` if this `String` has a length of zero, and `false` otherwise.
-@@ -1927,8 +2056,9 @@
+@@ -1985,9 +2105,9 @@ impl String {
      #[must_use = "use `.truncate()` if you don't need the other half"]
      pub fn split_off(&mut self, at: usize) -> String {
          assert!(self.is_char_boundary(at));
 -        let other = self.vec.split_off(at);
+-        // SAFETY: `other` contains only valid UTF-8 because `at` is on a `UTF-8` code point boundary.
 -        unsafe { String::from_utf8_unchecked(other) }
 +        let other = mires_str_from_str(&self.as_str()[at..]);
 +        mires_str_truncate_unchecked(self, at);
@@ -557,7 +569,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Truncates this `String`, removing all contents.
-@@ -1950,7 +2080,7 @@
+@@ -2009,7 +2129,7 @@ impl String {
      #[inline]
      #[stable(feature = "rust1", since = "1.0.0")]
      pub fn clear(&mut self) {
@@ -566,25 +578,33 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Removes the specified range from the string in bulk, returning all
-@@ -2104,7 +2234,7 @@
+@@ -2159,15 +2279,7 @@ impl String {
              "end of range should be a character boundary"
          );
  
+-        if replace_with.len() > checked_range.len() {
+-            self.reserve(replace_with.len() - checked_range.len());
+-        }
+-        // SAFETY: We ensure that we're not replacing across a char boundary and
+-        // that the new contents are valid UTF-8. The only potentially-unsound
+-        // unwind from `splice` that would leave the string in an invalid state
+-        // would be from an error growing the allocation, which we protect against
+-        // by reserving it preemptively.
 -        unsafe { self.as_mut_vec() }.splice(checked_range, replace_with.bytes());
 +        mires_str_replace_slice(self, checked_range.start, checked_range.end, replace_with);
      }
  
      /// Replaces the leftmost occurrence of a pattern with another string, in-place.
-@@ -2188,7 +2318,7 @@
+@@ -2251,7 +2363,7 @@ impl String {
      #[must_use = "`self` will be dropped if the result is not used"]
      #[inline]
      pub fn into_boxed_str(self) -> Box<str> {
 -        let slice = self.vec.into_boxed_slice();
 +        let slice = self.into_bytes().into_boxed_slice();
+         // SAFETY: `slice` contains only valid UTF-8 because `String` is guaranteed to be valid UTF-8.
          unsafe { from_boxed_utf8_unchecked(slice) }
      }
- 
-@@ -2386,7 +2516,7 @@
+@@ -2451,7 +2563,7 @@ impl Error for FromUtf16Error {}
  #[stable(feature = "rust1", since = "1.0.0")]
  impl Clone for String {
      fn clone(&self) -> Self {
@@ -593,7 +613,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  
      /// Clones the contents of `source` into `self`.
-@@ -2394,7 +2524,7 @@
+@@ -2459,7 +2571,7 @@ impl Clone for String {
      /// This method is preferred over simply assigning `source.clone()` to `self`,
      /// as it avoids reallocation if possible.
      fn clone_from(&mut self, source: &Self) {
@@ -602,7 +622,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  }
  
-@@ -2616,12 +2746,14 @@
+@@ -2723,12 +2835,14 @@ impl<'a> Extend<Cow<'a, str>> for String {
  impl Extend<core::ascii::Char> for String {
      #[inline]
      fn extend<I: IntoIterator<Item = core::ascii::Char>>(&mut self, iter: I) {
@@ -619,7 +639,7 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
      }
  }
  
-@@ -2635,7 +2767,7 @@
+@@ -2742,7 +2856,7 @@ impl<'a> Extend<&'a core::ascii::Char> for String {
  
      #[inline]
      fn extend_one(&mut self, c: &'a core::ascii::Char) {

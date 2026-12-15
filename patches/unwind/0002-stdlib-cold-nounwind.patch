@@ -14,7 +14,7 @@ Only the OOM allocation error handler (`__rust_alloc_error_handler`, `handle_all
 
 --- a/library/alloc/src/alloc.rs
 +++ b/library/alloc/src/alloc.rs
-@@ -592,6 +592,7 @@
+@@ -631,6 +631,7 @@ unsafe extern "Rust" {
      // This is the magic symbol to call the global alloc error handler. rustc generates
      // it to call `__rg_oom` if there is a `#[alloc_error_handler]`, or to call the
      // default implementations below (`__rdl_alloc_error_handler`) otherwise.
@@ -22,7 +22,7 @@ Only the OOM allocation error handler (`__rust_alloc_error_handler`, `handle_all
      #[rustc_std_internal_symbol]
      fn __rust_alloc_error_handler(size: usize, align: usize) -> !;
  }
-@@ -625,12 +626,15 @@
+@@ -664,12 +665,15 @@ unsafe extern "Rust" {
  #[rustc_const_unstable(feature = "const_alloc_error", issue = "92523")]
  #[cfg(not(no_global_oom_handling))]
  #[cold]
@@ -37,12 +37,12 @@ Only the OOM allocation error handler (`__rust_alloc_error_handler`, `handle_all
 +    #[rustc_nounwind]
      #[inline]
      fn rt_error(layout: Layout) -> ! {
-         unsafe {
-@@ -654,6 +658,7 @@
+         // SAFETY: Safe to call; we control this function.
+@@ -693,6 +697,7 @@ pub const fn handle_alloc_error(layout: Layout) -> ! {
  pub mod __alloc_error_handler {
      // called via generated `__rust_alloc_error_handler` if there is no
      // `#[alloc_error_handler]`.
 +    #[rustc_nounwind]
      #[rustc_std_internal_symbol]
-     pub unsafe fn __rdl_alloc_error_handler(size: usize, _align: usize) -> ! {
+     pub unsafe fn __rdl_alloc_error_handler(size: usize, align: usize) -> ! {
          core::panicking::panic_nounwind_fmt(

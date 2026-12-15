@@ -18,14 +18,15 @@ use rustc_codegen_ssa::back::write::{
     CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
 };
 use rustc_codegen_ssa::traits::{ExtraBackendMethods, WriteBackendMethods};
-use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
+use rustc_codegen_ssa::{CachedModuleCodegen, CompiledModule, ModuleCodegen, ModuleKind};
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxt;
-use rustc_middle::dep_graph::WorkProduct;
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{OptLevel, OutputFilenames, OutputType};
+use rustc_session::config::OutputFilenames;
+use rustc_session::output::OutputType;
 use rustc_session::Session;
 use rustc_span::Symbol;
 
@@ -273,10 +274,9 @@ fn emit_module(
     }
 
     if prof.enabled() {
-        let artifact_name = tmp_file.file_name().map_or_else(
-            || Cow::Borrowed(name.as_str()),
-            |file| file.to_string_lossy(),
-        );
+        let artifact_name = tmp_file
+            .file_name()
+            .map_or(Cow::Borrowed(name.as_str()), |file| file.to_string_lossy());
         prof.artifact_size("object_file", artifact_name, bytes.len() as u64);
     }
 
@@ -289,7 +289,6 @@ fn emit_module(
         bytecode: None,
         assembly: None,
         llvm_ir: None,
-        links_from_incr_cache: Vec::new(),
     })
 }
 
@@ -320,6 +319,7 @@ impl ExtraBackendMethods for JsDriver {
         &self,
         tcx: TyCtxt<'_>,
         cgu_name: Symbol,
+        _bitcode_needed: bool,
     ) -> (ModuleCodegen<Self::Module>, u64) {
         let start_time = Instant::now();
 
@@ -344,12 +344,7 @@ impl WriteBackendMethods for JsDriver {
     type TargetMachine = ();
     type ThinData = Infallible;
 
-    fn target_machine_factory(
-        &self,
-        _sess: &Session,
-        _opt_level: OptLevel,
-        _target_features: &[String],
-    ) -> TargetMachineFactoryFn<Self> {
+    fn target_machine_factory(&self, _sess: &Session) -> TargetMachineFactoryFn<Self> {
         Arc::new(|_, _| ())
     }
 
@@ -366,13 +361,13 @@ impl WriteBackendMethods for JsDriver {
     }
 
     fn run_thin_lto(
+        _sess: &Session,
         _cgcx: &CodegenContext,
-        _prof: &SelfProfilerRef,
-        _dcx: rustc_errors::DiagCtxtHandle<'_>,
+        _incr_comp_session: Option<&IncrCompSession>,
         _exported_symbols_for_lto: &[String],
         _each_linked_rlib_for_lto: &[PathBuf],
         _modules: Vec<ThinLtoInput<Self>>,
-    ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
+    ) -> (Vec<ThinModule<Self>>, Vec<CachedModuleCodegen>) {
         unreachable!("LTO is rejected in CodegenBackend::init")
     }
 

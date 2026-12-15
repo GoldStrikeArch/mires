@@ -22,8 +22,9 @@ use crate::metadata::{self, PackageContext, ResolvedConfig, ResolvedNpmConfig, S
 use crate::npm::{self, NpmChunkExport, NpmPackageInput};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
 use crate::util::{
-    append_ext, find_artifact_manifest as find_single_artifact_manifest, fingerprint,
-    print_artifact_summary, target_rustflags_env_name, TempFileGuard,
+    append_ext, collect_cargo_artifact_dirs,
+    find_artifact_manifest as find_single_artifact_manifest, fingerprint, print_artifact_summary,
+    target_rustflags_env_name, TempFileGuard,
 };
 use crate::wrapper::{self, CodegenConfig, WrapperConfig, WrapperMode};
 
@@ -1369,8 +1370,9 @@ pub(crate) fn external_shim_relative_path_str(shim_module: &str) -> Option<Strin
     SafeRelPath::parse_dot_slash(shim_module).map(SafeRelPath::into_string)
 }
 
-/// Locate the actual output path `rustc` / `mires-link` wrote (usually inside `deps/`),
-/// where `.map`, `.d.ts`, and `.artifacts.json` sidecars reside.
+/// Locate the actual output path `rustc` / `mires-link` wrote (inside `deps/` or
+/// Cargo 1.102+'s `build/<pkg>/<hash>/out/`), where `.map`, `.d.ts`, and `.artifacts.json`
+/// sidecars reside.
 fn locate_raw_artifact(
     uplifted: &Path,
     recorded_raw: Option<&Path>,
@@ -1382,74 +1384,88 @@ fn locate_raw_artifact(
         }
     }
 
-    if append_ext(uplifted, ".map").is_file()
-        || uplifted.with_extension("d.ts").is_file()
-        || append_ext(uplifted, ".artifacts.json").is_file()
-        || parts_dir_for(uplifted).is_some_and(|dir| dir.is_dir())
-    {
+    if has_any_sidecar(uplifted) {
         return uplifted.to_path_buf();
     }
 
-    if let (Some(parent), Some(file_name)) = (uplifted.parent(), uplifted.file_name()) {
-        let deps_dir = parent.join("deps");
-        let stem = uplifted.file_stem().and_then(|s| s.to_str());
+    let (Some(parent), Some(file_name)) = (uplifted.parent(), uplifted.file_name()) else {
+        return uplifted.to_path_buf();
+    };
+    let stem = uplifted.file_stem().and_then(|s| s.to_str());
+    let crate_stem = stem.map(|s| s.replace('-', "_"));
+    let ext = uplifted.extension().and_then(|s| s.to_str());
 
-        // Prefer bare `<stem>` in `deps/` when it has sidecars or matches bytes
-        // (`backend/src/link.rs` writes `outputs.path(Exe)` without `.wasm`).
-        if let Some(stem) = stem {
-            let bare_candidates = [deps_dir.join(stem), deps_dir.join(stem.replace('-', "_"))];
-            for candidate in bare_candidates {
-                if candidate.is_file()
-                    && (has_any_sidecar(&candidate)
-                        || fs::read(&candidate).is_ok_and(|bytes| bytes == uplifted_bytes))
-                {
-                    return candidate;
-                }
+    let mut best_match: Option<((u8, SystemTime), PathBuf)> = None;
+    for dir in collect_cargo_artifact_dirs(parent) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if !candidate.is_file() {
+                continue;
+            }
+            let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_exact_bare =
+                stem.is_some_and(|s| name == s) || crate_stem.as_deref().is_some_and(|s| name == s);
+            let cand_ext = candidate.extension().and_then(|e| e.to_str());
+            let cand_stem = candidate.file_stem().and_then(|s| s.to_str());
+            let is_exact_ext = cand_ext == ext
+                && (stem.is_some_and(|s| cand_stem == Some(s))
+                    || crate_stem.as_deref().is_some_and(|s| cand_stem == Some(s)));
+            let is_prefixed = stem.is_some_and(|s| {
+                name.starts_with(s) && name.as_bytes().get(s.len()) == Some(&b'-')
+            }) || crate_stem.as_deref().is_some_and(|s| {
+                name.starts_with(s) && name.as_bytes().get(s.len()) == Some(&b'-')
+            });
+            let is_bare = is_exact_bare || cand_ext.is_none();
+            let matches_name = is_exact_bare
+                || is_exact_ext
+                || (is_prefixed && (cand_ext.is_none() || cand_ext == ext));
+            if !matches_name {
+                continue;
+            }
+            if !fs::read(&candidate).is_ok_and(|bytes| bytes == uplifted_bytes) {
+                continue;
+            }
+            let rank = match (has_any_sidecar(&candidate), is_bare) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
+            };
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let key = (rank, modified);
+            if best_match
+                .as_ref()
+                .is_none_or(|(best_key, best_p)| (key, &candidate) > (*best_key, best_p))
+            {
+                best_match = Some((key, candidate));
             }
         }
+    }
 
-        let direct_dep = deps_dir.join(file_name);
-        if direct_dep.is_file() && has_any_sidecar(&direct_dep) {
-            return direct_dep;
-        }
+    if let Some((_, found)) = best_match {
+        return found;
+    }
 
-        if let Some(stem) = stem {
-            let ext = uplifted.extension().and_then(|s| s.to_str());
-            let prefix = format!("{stem}-");
-            let crate_prefix = format!("{}-", stem.replace('-', "_"));
-            if let Ok(entries) = fs::read_dir(&deps_dir) {
-                let mut fallback_match: Option<PathBuf> = None;
-                for entry in entries.flatten() {
-                    let candidate = entry.path();
-                    let name = candidate.file_name().and_then(|n| n.to_str());
-                    let matches_prefix = name
-                        .is_some_and(|n| n.starts_with(&prefix) || n.starts_with(&crate_prefix));
-                    if !matches_prefix {
-                        continue;
-                    }
-                    let cand_ext = candidate.extension().and_then(|e| e.to_str());
-                    let is_bare_or_matching_ext = cand_ext.is_none() || cand_ext == ext;
-                    if !is_bare_or_matching_ext || !candidate.is_file() {
-                        continue;
-                    }
-                    if fs::read(&candidate).is_ok_and(|bytes| bytes == uplifted_bytes) {
-                        if has_any_sidecar(&candidate) {
-                            return candidate;
-                        }
-                        if cand_ext.is_none() || fallback_match.is_none() {
-                            fallback_match = Some(candidate);
-                        }
-                    }
-                }
-                if let Some(found) = fallback_match {
-                    return found;
-                }
+    let deps_dir = parent.join("deps");
+    if let Some(stem) = stem {
+        let bare_candidates = [deps_dir.join(stem), deps_dir.join(stem.replace('-', "_"))];
+        for candidate in bare_candidates {
+            if candidate.is_file() && has_any_sidecar(&candidate) {
+                return candidate;
             }
         }
-
-        if direct_dep.is_file() {
-            return direct_dep;
-        }
+    }
+    let direct_dep = deps_dir.join(file_name);
+    if direct_dep.is_file() {
+        return direct_dep;
     }
 
     uplifted.to_path_buf()
@@ -2298,6 +2314,49 @@ export function add(a, b) { return a + b; }
 
         let located = locate_raw_artifact(&uplifted, None, body);
         assert_eq!(located, bare_dep);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locates_raw_artifact_in_cargo_build_unit_out_dir_on_cached_builds() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "cargo-mires-raw-build-dir-{}-{nanos}",
+            std::process::id()
+        ));
+        let stale_out = root
+            .join("build")
+            .join("my-app")
+            .join("1111111111111111")
+            .join("out");
+        let active_out = root
+            .join("build")
+            .join("my-app")
+            .join("2222222222222222")
+            .join("out");
+        fs::create_dir_all(&stale_out).unwrap();
+        fs::create_dir_all(&active_out).unwrap();
+
+        let body = b"export function main() { return 2; }\n";
+        let stale_body = b"export function main() { return 1; }\n";
+        let uplifted = root.join("my-app.wasm");
+        let stale_raw = stale_out.join("my_app");
+        let active_raw = active_out.join("my_app");
+        let active_wasm = active_out.join("my_app.wasm");
+
+        fs::write(&uplifted, body).unwrap();
+        fs::write(&stale_raw, stale_body).unwrap();
+        fs::write(stale_out.join("my_app.map"), "{}").unwrap();
+        fs::write(&active_raw, body).unwrap();
+        fs::write(active_out.join("my_app.map"), "{}").unwrap();
+        fs::write(&active_wasm, body).unwrap();
+
+        let located = locate_raw_artifact(&uplifted, None, body);
+        assert_eq!(located, active_raw);
 
         let _ = fs::remove_dir_all(&root);
     }

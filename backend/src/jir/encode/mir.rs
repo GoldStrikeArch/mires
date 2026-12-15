@@ -2,9 +2,9 @@
 //! operands, places, and pure MIR-to-JIR enum conversions.
 
 use mires_marker_abi::export::ExportFieldFlags;
+use rustc_attr_ir::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
-use rustc_hir::LangItem;
 use rustc_middle::mir;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
@@ -128,7 +128,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 // dependencies.
                 let origin = self.origin(
                     OriginKind::Terminator,
-                    mir.basic_blocks[mir::START_BLOCK].terminator().source_info,
+                    mir.basic_blocks[mir::START_BLOCK].terminator.source_info,
                     None,
                 );
                 self.core.origins.push_terminator(origin);
@@ -186,11 +186,11 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         InlineHint::None
                     } else {
                         match self.tcx().codegen_fn_attrs(def_id).inline {
-                            rustc_hir::attrs::InlineAttr::Never => InlineHint::Never,
-                            rustc_hir::attrs::InlineAttr::Hint => InlineHint::Hint,
-                            rustc_hir::attrs::InlineAttr::Always
-                            | rustc_hir::attrs::InlineAttr::Force { .. } => InlineHint::Always,
-                            rustc_hir::attrs::InlineAttr::None => InlineHint::None,
+                            rustc_attr_ir::InlineAttr::Never => InlineHint::Never,
+                            rustc_attr_ir::InlineAttr::Hint => InlineHint::Hint,
+                            rustc_attr_ir::InlineAttr::Always
+                            | rustc_attr_ir::InlineAttr::Force { .. } => InlineHint::Always,
+                            rustc_attr_ir::InlineAttr::None => InlineHint::None,
                         }
                     }
                 } else {
@@ -293,7 +293,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     })?;
             statements.push(Statement { kind });
         }
-        let terminator = data.terminator();
+        let terminator = &data.terminator;
         let origin = self.origin(OriginKind::Terminator, terminator.source_info, None);
         self.core.origins.push_terminator(origin);
         let terminator = self
@@ -351,6 +351,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             | mir::StatementKind::AscribeUserType(..)
             | mir::StatementKind::Coverage(..)
             | mir::StatementKind::ConstEvalCounter
+            | mir::StatementKind::StorageAlloc(_)
             | mir::StatementKind::Nop
             | mir::StatementKind::BackwardIncompatibleDropHint { .. } => StatementKind::Nop,
         })
@@ -379,7 +380,12 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 let from_ty = self.monomorphize(value.ty(&self.mir.local_decls, tcx));
                 let to_ty = self.monomorphize(*result);
                 self.record_cast_refs(*kind, from_ty, to_ty);
-                if matches!(kind, mir::CastKind::PtrToPtr | mir::CastKind::Transmute) {
+                if matches!(
+                    kind,
+                    mir::CastKind::PtrToPtr
+                        | mir::CastKind::Transmute
+                        | mir::CastKind::BoxDerefTransmute
+                ) {
                     let peeled_from = crate::value::peel_transparent(tcx, from_ty);
                     let peeled_to = crate::value::peel_transparent(tcx, to_ty);
                     if let (Some(fp), Some(tp)) = (
@@ -466,7 +472,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         terminator: &mir::TerminatorKind<'tcx>,
     ) -> Result<Terminator, EncodeDecline> {
         Ok(match terminator {
-            mir::TerminatorKind::Goto { target } => Terminator::Goto(block_id(*target)),
+            mir::TerminatorKind::Goto { target, .. } => Terminator::Goto(block_id(*target)),
             mir::TerminatorKind::SwitchInt { discr, targets } => Terminator::Switch {
                 discriminant: self.operand(discr)?,
                 targets: targets
@@ -651,7 +657,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     pub(super) fn place(&mut self, place: mir::Place<'tcx>) -> Result<Place, EncodeDecline> {
         let tcx = self.tcx();
         let mut projection = Vec::with_capacity(place.projection.len());
-        for element in place.projection {
+        for (base_ref, element) in place.iter_projections() {
             projection.push(match element {
                 mir::PlaceElem::Deref => Projection::Deref,
                 mir::PlaceElem::Field(field, ty) => Projection::Field {
@@ -677,6 +683,16 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 mir::PlaceElem::OpaqueCast(ty) => Projection::OpaqueCast(self.type_id(ty)?),
                 mir::PlaceElem::UnwrapUnsafeBinder(ty) => {
                     Projection::UnwrapUnsafeBinder(self.type_id(ty)?)
+                }
+                mir::PlaceElem::PhantomDeref => {
+                    return Err(EncodeDecline::Invalid {
+                        message: "encountered `PhantomDeref` projection in codegen MIR".to_owned(),
+                    });
+                }
+                mir::PlaceElem::Wrap(wrapper) => {
+                    let base_ty = self.monomorphize(base_ref.ty(&self.mir.local_decls, tcx).ty);
+                    let wrapped_ty = wrapper.wrap_type(tcx, base_ty);
+                    Projection::OpaqueCast(self.type_id(wrapped_ty)?)
                 }
             });
         }
@@ -721,7 +737,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         match coercion {
             PointerCoercion::Unsize => self.record_unsize_vtables(from_ty, to_ty),
             PointerCoercion::ReifyFnPointer(_) => {
-                if let ty::FnDef(def, args) = *crate::value::peel_pattern(from_ty).kind() {
+                if let ty::FnDef(def, args) = crate::value::peel_pattern(from_ty).kind() {
                     if let Some(Ok(Some(inst))) = args
                         .no_bound_vars()
                         .map(|a| Instance::try_resolve(tcx, typing_env(), def, a))
@@ -733,7 +749,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 }
             }
             PointerCoercion::ClosureFnPointer(_) => {
-                if let ty::Closure(def, args) = *crate::value::peel_pattern(from_ty).kind() {
+                if let ty::Closure(def, args) = crate::value::peel_pattern(from_ty).kind() {
                     let shim = Instance::resolve_closure(tcx, def, args, ty::ClosureKind::FnOnce);
                     self.core
                         .extra_refs
@@ -777,7 +793,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 ty::Ref(_, target, _) | ty::RawPtr(target, _),
             ) => {
                 let (source_tail, target_tail) =
-                    tcx.struct_lockstep_tails_for_codegen(*source, *target, typing_env());
+                    tcx.struct_lockstep_tails_for_codegen(source, target, typing_env());
                 if matches!(source_tail.kind(), ty::Dynamic(..))
                     && matches!(target_tail.kind(), ty::Dynamic(..))
                 {
@@ -830,7 +846,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 ty::Ref(_, target, _) | ty::RawPtr(target, _),
             ) => {
                 let (source, target) =
-                    tcx.struct_lockstep_tails_for_codegen(*source, *target, typing_env());
+                    tcx.struct_lockstep_tails_for_codegen(source, target, typing_env());
                 if !matches!(source.kind(), ty::Dynamic(..)) {
                     if let ty::Dynamic(data, ..) = target.kind() {
                         let principal = data
@@ -956,8 +972,8 @@ fn is_codec_ty_eligible<'tcx>(
         ty::Tuple(elems) => elems
             .iter()
             .all(|elem| is_codec_ty_eligible(tcx, elem, dir, boundary_cache, visited)),
-        ty::Array(elem, _) => is_codec_ty_eligible(tcx, *elem, dir, boundary_cache, visited),
-        ty::Adt(def, args) => is_codec_adt_eligible(tcx, *def, args, dir, boundary_cache, visited),
+        ty::Array(elem, _) => is_codec_ty_eligible(tcx, elem, dir, boundary_cache, visited),
+        ty::Adt(def, args) => is_codec_adt_eligible(tcx, def, args, dir, boundary_cache, visited),
         _ => false,
     }
 }
@@ -965,7 +981,7 @@ fn is_codec_ty_eligible<'tcx>(
 fn is_codec_adt_eligible<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: ty::AdtDef<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     dir: CodecDir,
     boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
     visited: &mut FxHashSet<Ty<'tcx>>,
@@ -1123,7 +1139,7 @@ fn cast_kind(kind: mir::CastKind) -> CastKind {
         mir::CastKind::IntToFloat => CastKind::IntToFloat,
         mir::CastKind::PtrToPtr => CastKind::PtrToPtr,
         mir::CastKind::FnPtrToPtr => CastKind::FnPtrToPtr,
-        mir::CastKind::Transmute => CastKind::Transmute,
+        mir::CastKind::Transmute | mir::CastKind::BoxDerefTransmute => CastKind::Transmute,
         mir::CastKind::Subtype => CastKind::Subtype,
     }
 }

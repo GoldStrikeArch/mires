@@ -4159,7 +4159,7 @@ fn install_and_rewrite_partition_abis(
                     table.remove(clone);
                     part_rewritten.remove(clone);
                 }
-                for (name, pre_res) in pre_abi_touched {
+                for (name, pre_res) in std::mem::take(&mut pre_abi_touched) {
                     part_rewritten.insert(
                         name,
                         pre_res.map(VerifiedFunc::into_abi_rewritten_unchanged),
@@ -4167,7 +4167,6 @@ fn install_and_rewrite_partition_abis(
                 }
                 part_abi = AbiPlan::default();
                 abi_clones.clear();
-                pre_abi_touched = BTreeMap::new();
             } else {
                 for clone in &abi_clones {
                     defined.insert(clone.clone());

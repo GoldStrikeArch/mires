@@ -1279,6 +1279,8 @@ fn is_pure_intrinsic(m: &str) -> bool {
         "wrapping_add"
             | "wrapping_sub"
             | "wrapping_mul"
+            | "integer_min"
+            | "integer_max"
             | "unchecked_add"
             | "unchecked_sub"
             | "unchecked_mul"

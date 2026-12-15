@@ -2936,6 +2936,7 @@ fn screen_intrinsic(
         | "prefetch_write_instruction"
         | "forget"
         | "abort"
+        | "abort_immediate"
         | "unreachable"
         | "is_val_statically_known"
         | "ub_checks"
@@ -2946,6 +2947,15 @@ fn screen_intrinsic(
             (call.arguments.len() == 1).then_some(None)
         }
         "select_unpredictable" => (call.arguments.len() == 3).then_some(None),
+        "integer_min" | "integer_max" => {
+            if call.arguments.len() != 2 {
+                return None;
+            }
+            let a_info = table.int_info(call.arguments[0].ty)?;
+            let b_info = table.int_info(call.arguments[1].ty)?;
+            let d_info = table.int_info(call.destination.ty)?;
+            (a_info == b_info && a_info == d_info).then_some(None)
+        }
         "assert_inhabited" => (!types.is_empty()).then_some(None),
         "size_of" => {
             let ty = *types.first()?;

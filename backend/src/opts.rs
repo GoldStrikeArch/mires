@@ -8,15 +8,15 @@
 
 use std::sync::OnceLock;
 
-use rustc_session::Session;
+use rustc_session::EarlySession;
 
 pub(crate) use mires_object::opts::*;
 
 static OPTS: OnceLock<Opts> = OnceLock::new();
 
-/// A [`Session`] as a [`Diagnostics`] sink. A newtype because neither the trait nor `Session` is
-/// this crate's.
-pub(crate) struct SessionDiagnostics<'a>(pub(crate) &'a Session);
+/// An [`EarlySession`] as a [`Diagnostics`] sink. A newtype because neither the trait nor
+/// `EarlySession` is this crate's.
+pub(crate) struct SessionDiagnostics<'a>(pub(crate) &'a EarlySession);
 
 impl Diagnostics for SessionDiagnostics<'_> {
     fn err(&self, message: &str) {
@@ -29,7 +29,7 @@ impl Diagnostics for SessionDiagnostics<'_> {
 }
 
 /// Parses `-Cllvm-args` and installs the result. Reports bad options on `sess`.
-pub(crate) fn init(sess: &Session) {
+pub(crate) fn init(sess: &EarlySession) {
     let _ = OPTS.set(parse_args(
         &sess.opts.cg.llvm_args,
         &SessionDiagnostics(sess),

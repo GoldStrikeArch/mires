@@ -1,13 +1,28 @@
 //! The producer binary is a tracked input to rustc and executable MIR transport.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rustc_session::Session;
+use rustc_session::{EarlySession, Session};
 use sha2::{Digest, Sha256};
+
+/// Verifies `js-producer` during `CodegenBackend::init` when the backend was loaded from an
+/// explicit file path (`-Zcodegen-backend=<path>`). Returns `false` for named sysroot backends,
+/// whose filename resolution needs `Session::cfg_version` in `codegen_crate`.
+pub(crate) fn init_early(sess: &EarlySession) -> bool {
+    let Some(path) = explicit_backend_path(sess) else {
+        return false;
+    };
+    verify_backend_path(sess, &path);
+    true
+}
 
 pub(crate) fn init(sess: &Session) {
     let path = backend_path(sess);
-    let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+    verify_backend_path(&sess.early_sess, &path);
+}
+
+fn verify_backend_path(sess: &EarlySession, path: &Path) {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| {
         sess.dcx()
             .fatal(format!("cannot hash backend {}: {error}", path.display()))
     });
@@ -39,21 +54,29 @@ pub(crate) fn init(sess: &Session) {
     }
 }
 
+fn backend_name(sess: &EarlySession) -> &str {
+    sess.opts
+        .unstable_opts
+        .codegen_backend
+        .as_deref()
+        .or(sess.target.default_codegen_backend.as_deref())
+        .unwrap_or("js")
+}
+
+fn explicit_backend_path(sess: &EarlySession) -> Option<PathBuf> {
+    let name = backend_name(sess);
+    name.contains('.').then(|| PathBuf::from(name))
+}
+
 /// Resolve the same library as the pinned rustc loader, including a named sysroot backend.
 fn backend_path(sess: &Session) -> PathBuf {
     use rustc_session::{config::host_tuple, filesearch::make_target_lib_path};
     use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 
-    let name = sess
-        .opts
-        .unstable_opts
-        .codegen_backend
-        .as_deref()
-        .or(sess.target.default_codegen_backend.as_deref())
-        .unwrap_or("js");
-    if name.contains('.') {
-        return PathBuf::from(name);
+    if let Some(path) = explicit_backend_path(&sess.early_sess) {
+        return path;
     }
+    let name = backend_name(&sess.early_sess);
     let directory = sess
         .opts
         .sysroot

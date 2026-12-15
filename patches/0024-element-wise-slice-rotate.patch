@@ -1,0 +1,40 @@
+mires: keep slice::rotate element-wise on the JavaScript heap.
+
+Upstream #162754 added a word-wise rotation path casting `*mut T` to
+`*mut MaybeUninit<usize>` for large aligned types, which reinterprets
+non-scalar aggregate elements as raw `usize` words. Always dispatch on `T`.
+
+--- a/library/core/src/slice/rotate.rs
++++ b/library/core/src/slice/rotate.rs
+@@ -20,27 +20,10 @@
+         return;
+     }
+ 
+-    // For huge slices, GCD has poor locality because it jumps by large element-sized
+-    // strides and carries a large temporary. Since rotation only permutes raw storage,
+-    // a large element whose size/alignment permits it can instead be viewed as multiple
+-    // `MaybeUninit<usize>` words. This makes dispatch choose the contiguous swap algorithm,
+-    // which has much better cache/TLB locality.
+-    if !cfg!(feature = "optimize_for_size")
+-        && size_of::<T>() > size_of::<[usize; 4]>()
+-        && size_of::<T>() % size_of::<usize>() == 0
+-        && align_of::<T>() >= align_of::<usize>()
+-    {
+-        let ratio = size_of::<T>() / size_of::<usize>();
+-
+-        // SAFETY: this covers exactly the same bytes as `[mid-left, mid+right)` because
+-        // `ratio * size_of::<usize>() == size_of::<T>()`. The check above guarantees
+-        // `mid` is aligned for `usize`, and preserving the total byte length introduces
+-        // no new overflow.
+-        unsafe { ptr_rotate_dispatch(left * ratio, mid as *mut MaybeUninit<usize>, right * ratio) }
+-    } else {
+-        // SAFETY: guaranteed by the caller
+-        unsafe { ptr_rotate_dispatch(left, mid, right) }
+-    }
++    // mires: rotate elements of `T` directly rather than reinterpreting non-scalar
++    // aggregates as `*mut MaybeUninit<usize>` words on the JavaScript object heap.
++    // SAFETY: guaranteed by the caller
++    unsafe { ptr_rotate_dispatch(left, mid, right) }
+ }
+ 
+ /// Chooses between the three rotation algorithms. See the algorithm docs below.

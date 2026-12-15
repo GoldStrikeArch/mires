@@ -1796,7 +1796,7 @@ mod tests {
                 let col_r = line1.find(&rec_victim).unwrap() as u32;
                 caller.map = ItemMap {
                     sources: vec!["src/lib.rs".to_owned()],
-                    names: vec![name.clone()],
+                    names: vec![name],
                     segments: vec![
                         crate::item::MapSegment {
                             line: 1,
@@ -1886,9 +1886,9 @@ mod tests {
             items.push(item(&l1, &format!("function {l1}(x){{return x+{g};}}\n")));
             let mut l2_item = item(&l2, &format!("function {l2}(x){{return x+{g};}}\n"));
             if g % 7 == 0 {
-                l2_item.linkage = Linkage::exported(JsName::new(l2.clone()));
+                l2_item.linkage = Linkage::exported(JsName::new(l2));
             } else if g % 7 == 1 {
-                pinned.insert(JsName::new(l2.clone()));
+                pinned.insert(JsName::new(l2));
             }
             items.push(l2_item);
 

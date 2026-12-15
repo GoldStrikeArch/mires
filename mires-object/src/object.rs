@@ -1408,7 +1408,7 @@ mod tests {
             let origins = origins_for(&body, &mut interns);
             let mut header = test_header("codec_test");
             header.codec = codec;
-            let mut writer = Writer::new(header.clone(), interns);
+            let mut writer = Writer::new(header, interns);
             writer.push_item(input("a", &[], Some((&body, &origins))));
             let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn a() {}\n".to_owned())]);
             let bytes = writer.finish(&sources);

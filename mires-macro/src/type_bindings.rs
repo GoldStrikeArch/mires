@@ -805,7 +805,7 @@ fn expand_binding_type(
             GenericParam::Type(tp) => {
                 let ident = &tp.ident;
                 phantom_elems.push(quote! { #ident });
-                ts_type_params.push(strip_raw_ident(ident).to_owned());
+                ts_type_params.push(strip_raw_ident(ident));
             }
             GenericParam::Lifetime(lt) => {
                 let lifetime = &lt.lifetime;

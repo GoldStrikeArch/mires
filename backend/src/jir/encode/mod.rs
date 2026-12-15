@@ -311,7 +311,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         let (size, align) = match tcx.layout_of(typing_env().as_query_input(ty)) {
             Ok(layout) => (
                 layout.size.bytes(),
-                NonZeroU64::new(layout.align.abi.bytes()).unwrap_or(NonZeroU64::MIN),
+                NonZeroU64::new(layout.align.bytes()).unwrap_or(NonZeroU64::MIN),
             ),
             Err(_) => (0, NonZeroU64::MIN),
         };

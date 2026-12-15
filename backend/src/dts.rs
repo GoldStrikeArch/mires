@@ -302,10 +302,14 @@ fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<String>
     )]
     let attrs = tcx.get_all_attrs(def_id);
     for attr in attrs {
-        let Some(doc) = attr.doc_str() else {
+        let rustc_attr_ir::Attribute::Parsed(rustc_attr_ir::AttributeKind::DocComment {
+            comment,
+            ..
+        }) = attr
+        else {
             continue;
         };
-        for line in doc.as_str().lines() {
+        for line in comment.as_str().lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
                 lines.push(trimmed.to_owned());
@@ -333,7 +337,8 @@ fn option_inner_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     if classify_boundary(tcx, def.did()) != BoundaryKind::Option {
         return None;
     }
-    args.types().next()
+    let inner = args.types().next();
+    inner
 }
 
 /// If `ty` is `Result<T, E>`, returns `Some((T, E))`.
@@ -356,7 +361,8 @@ fn typed_promise_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>
     if classify_boundary(tcx, def.did()) != BoundaryKind::TypedPromise {
         return None;
     }
-    args.types().next()
+    let inner = args.types().next();
+    inner
 }
 
 /// Whether map key type `ty` is a string key (`String`, `&str`, or `str`), which marshals to
@@ -374,7 +380,7 @@ fn is_string_key_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 /// allocator.
 fn has_custom_allocator<'tcx>(
     tcx: TyCtxt<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     alloc_arg: usize,
 ) -> bool {
     let Some(allocator) = args.types().nth(alloc_arg) else {
@@ -392,7 +398,7 @@ fn has_custom_allocator<'tcx>(
 /// Formats a map-like `(K, V)` generic type as `Record<string, V>` or `Map<K, V>`.
 fn ts_map_type<'tcx>(
     state: &mut DtsState<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
 ) -> String {
     let mut type_args = args.types();
@@ -414,7 +420,7 @@ fn ts_map_type<'tcx>(
 /// Formats a set-like `T` generic type as `Set<T>`.
 fn ts_set_type<'tcx>(
     state: &mut DtsState<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
 ) -> String {
     let elem_ts = args
@@ -439,7 +445,7 @@ fn register_host_box_type(types: &mut BTreeMap<String, DtsTypeDecl>) {
 /// declared in `state.types`.
 fn ts_host_box_type<'tcx>(
     state: &mut DtsState<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
 ) -> String {
     register_host_box_type(&mut state.types);
@@ -453,11 +459,7 @@ fn ts_host_box_type<'tcx>(
 
 /// Formats a callable `(Args, Ret)` generic type (`JsFn` / `DisposableCallback`) as
 /// `(arg0: A, ...) => Ret`.
-fn ts_fn_type<'tcx>(
-    state: &mut DtsState<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
-    depth: u32,
-) -> String {
+fn ts_fn_type<'tcx>(state: &mut DtsState<'tcx>, args: ty::GenericArgs<'tcx>, depth: u32) -> String {
     let mut type_args = args.types();
     let params_ts = match type_args.next() {
         Some(args_ty) => match args_ty.kind() {
@@ -491,7 +493,7 @@ fn format_disposable_callback_ts(fn_sig: &str) -> String {
 fn boundary_adt_ts<'tcx>(
     state: &mut DtsState<'tcx>,
     kind: BoundaryKind,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
 ) -> Option<String> {
     let tcx = state.tcx;
@@ -625,7 +627,7 @@ fn ts_type<'tcx>(
         ty::Ref(_, pointee, mutbl) => {
             if is_js_export && !mutbl.is_mut() {
                 if let ty::Slice(elem) = pointee.kind() {
-                    let elem_ts = ts_type(state, *elem, depth + 1, true);
+                    let elem_ts = ts_type(state, elem, depth + 1, true);
                     return ts_array_type(elem_ts);
                 }
             }
@@ -636,7 +638,7 @@ fn ts_type<'tcx>(
                 // a pointer into a buffer, which has no useful TypeScript type: it is the model's
                 // own bookkeeping.
                 true => "unknown".to_owned(),
-                false => ts_type(state, *pointee, depth + 1, is_js_export),
+                false => ts_type(state, pointee, depth + 1, is_js_export),
             }
         }
         ty::Tuple(fields) if fields.is_empty() => "undefined".to_owned(),
@@ -648,7 +650,7 @@ fn ts_type<'tcx>(
             format!("[{}]", members.join(", "))
         }
         ty::Array(elem, len) => {
-            let elem_ts = ts_type(state, *elem, depth + 1, is_js_export);
+            let elem_ts = ts_type(state, elem, depth + 1, is_js_export);
             match len.try_to_target_usize(tcx) {
                 Some(n) if n <= 16 => {
                     let members = vec![elem_ts; n as usize];
@@ -671,8 +673,8 @@ fn ts_type<'tcx>(
                 }
             }
             match def.is_enum() {
-                true => ts_enum(state, ty, *def, args, depth, is_js_export),
-                false => ts_struct(state, ty, *def, args, depth, is_js_export),
+                true => ts_enum(state, ty, def, args, depth, is_js_export),
+                false => ts_struct(state, ty, def, args, depth, is_js_export),
             }
         }
         _ => "unknown".to_owned(),
@@ -701,7 +703,7 @@ fn is_structural_interface_template(template: &str) -> bool {
 fn register_interface_ts_deps<'tcx>(
     state: &mut DtsState<'tcx>,
     def_id: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
 ) {
     let tcx = state.tcx;
@@ -752,7 +754,7 @@ fn render_opaque_ts<'tcx>(
     state: &mut DtsState<'tcx>,
     ty: Ty<'tcx>,
     def_id: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
     is_js_export: bool,
 ) -> Option<String> {
@@ -876,7 +878,7 @@ fn render_opaque_ts<'tcx>(
 fn opaque_type_param_names<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 ) -> Vec<String> {
     let generics = tcx.generics_of(def_id);
     let mut names = Vec::new();
@@ -1088,7 +1090,7 @@ enum DtsRenderMode<'a> {
 struct VariantFieldsCtx<'a, 'tcx> {
     def_id: DefId,
     is_enum: bool,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
     mode: DtsRenderMode<'a>,
 }
@@ -1185,7 +1187,7 @@ fn ts_struct<'tcx>(
     state: &mut DtsState<'tcx>,
     ty: Ty<'tcx>,
     def: ty::AdtDef<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
     is_js_export: bool,
 ) -> String {
@@ -1299,7 +1301,7 @@ fn ts_enum<'tcx>(
     state: &mut DtsState<'tcx>,
     ty: Ty<'tcx>,
     def: ty::AdtDef<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     depth: u32,
     is_js_export: bool,
 ) -> String {
@@ -1437,9 +1439,9 @@ fn ts_short_fragment<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: u32) -> Strin
             }
             out
         }
-        ty::Ref(_, pointee, _) => ts_short_fragment(tcx, *pointee, depth + 1),
-        ty::Slice(elem) => format!("Slice{}", ts_short_fragment(tcx, *elem, depth + 1)),
-        ty::Array(elem, _) => format!("Array{}", ts_short_fragment(tcx, *elem, depth + 1)),
+        ty::Ref(_, pointee, _) => ts_short_fragment(tcx, pointee, depth + 1),
+        ty::Slice(elem) => format!("Slice{}", ts_short_fragment(tcx, elem, depth + 1)),
+        ty::Array(elem, _) => format!("Array{}", ts_short_fragment(tcx, elem, depth + 1)),
         ty::Tuple(fields) if fields.is_empty() => "Unit".to_owned(),
         ty::Tuple(fields) => {
             let mut out = String::from("Tuple");

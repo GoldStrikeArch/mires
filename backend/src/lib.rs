@@ -11,6 +11,7 @@
 
 extern crate rustc_abi;
 extern crate rustc_ast;
+extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_errors;
@@ -22,6 +23,7 @@ extern crate rustc_middle;
 extern crate rustc_mir_dataflow;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
@@ -38,16 +40,17 @@ use std::sync::OnceLock;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
+use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::Mutability;
 use rustc_metadata::EncodedMetadata;
-use rustc_middle::dep_graph::WorkProductMap;
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_session::config::OutputFilenames;
-use rustc_session::Session;
+use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_span::{sym, Symbol};
 use rustc_target::spec::{Arch, Os};
 
@@ -98,11 +101,11 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
         return false;
     }
     let self_ty = tcx.type_of(parent).skip_binder();
-    let owner_ty = match *self_ty.kind() {
+    let owner_ty = match self_ty.kind() {
         ty::Ref(_, inner, Mutability::Not) => inner,
         _ => self_ty,
     };
-    let ty::Adt(adt_def, _) = *owner_ty.kind() else {
+    let ty::Adt(adt_def, _) = owner_ty.kind() else {
         return false;
     };
     let adt_did = adt_def.did();
@@ -193,7 +196,7 @@ fn provide_local_codegen_fn_attrs(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Codege
         .expect("default local codegen_fn_attrs provider initialized");
     let mut attrs = orig(tcx, def_id);
     if should_prevent_mir_inline(tcx, def_id.to_def_id()) {
-        attrs.inline = rustc_hir::attrs::InlineAttr::Never;
+        attrs.inline = rustc_attr_ir::InlineAttr::Never;
     }
     attrs
 }
@@ -204,12 +207,14 @@ fn provide_extern_codegen_fn_attrs(tcx: TyCtxt<'_>, def_id: DefId) -> CodegenFnA
         .expect("default extern codegen_fn_attrs provider initialized");
     let mut attrs = orig(tcx, def_id);
     if should_prevent_mir_inline(tcx, def_id) {
-        attrs.inline = rustc_hir::attrs::InlineAttr::Never;
+        attrs.inline = rustc_attr_ir::InlineAttr::Never;
     }
     attrs
 }
 
-pub struct JsCodegenBackend;
+pub struct JsCodegenBackend {
+    identity_verified: bool,
+}
 
 impl CodegenBackend for JsCodegenBackend {
     fn name(&self) -> &'static str {
@@ -223,25 +228,19 @@ impl CodegenBackend for JsCodegenBackend {
         providers.extern_queries.codegen_fn_attrs = provide_extern_codegen_fn_attrs;
     }
 
-    fn init(&self, sess: &Session) {
-        use rustc_session::config::Lto;
+    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
+        use rustc_session::config::LtoCli;
 
         opts::init(sess);
-        identity::init(sess);
+        self.identity_verified = identity::init_early(sess);
 
-        match sess.lto() {
-            Lto::No | Lto::ThinLocal => {}
-            Lto::Thin | Lto::Fat => {
+        match (sess.target.requires_lto, sess.early_lto()) {
+            (true, _) | (false, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin) => {
                 sess.dcx().fatal("LTO is not supported by mires");
             }
+            (false, LtoCli::Unspecified | LtoCli::No) => {}
         }
-    }
 
-    fn thin_lto_supported(&self) -> bool {
-        false
-    }
-
-    fn target_config(&self, sess: &Session) -> TargetConfig {
         // We never emit machine code, but rustc still checks that the target's ABI-required
         // features are enabled and warns otherwise, so report the mandated ones (cg_clif
         // src/lib.rs:156-172).
@@ -262,15 +261,54 @@ impl CodegenBackend for JsCodegenBackend {
             _ => vec![],
         };
 
-        // `f16`/`f128` are out of scope for the spike.
-        TargetConfig {
-            unstable_target_features: target_features.clone(),
-            target_features,
+        // Intrinsics lowered natively by `mires-link` whose `core` fallback bodies (notably `libm`
+        // wrappers for float math and branch bodies for `integer_min`/`integer_max`) are never
+        // needed. Leave `fallback_rustc_intrinsics` empty so MIR inlining never bypasses native
+        // `type_id_eq` optimization and lowering.
+        let init = CodegenBackendInit {
+            backend_target_features: vec![],
+            replaced_rustc_intrinsics: vec![
+                sym::sqrt,
+                sym::powi,
+                sym::sin,
+                sym::cos,
+                sym::powf,
+                sym::exp,
+                sym::exp2,
+                sym::log,
+                sym::log10,
+                sym::log2,
+                sym::fma,
+                sym::fmuladd,
+                sym::floor,
+                sym::ceil,
+                sym::trunc,
+                sym::round,
+                sym::round_ties_even,
+                sym::minimum,
+                sym::maximum,
+                sym::minimum_number_nsz,
+                sym::maximum_number_nsz,
+                sym::fabs,
+                sym::copysign,
+                sym::integer_min,
+                sym::integer_max,
+            ],
+            fallback_rustc_intrinsics: vec![],
+            thin_lto_supported: false,
+        };
+
+        // `f16`/`f16b`/`f128` are out of scope for JS lowering.
+        let config = TargetConfig {
+            rust_target_features: UnordSet::from_iter(target_features),
             has_reliable_f16: false,
             has_reliable_f16_math: false,
+            has_reliable_f16b: false,
             has_reliable_f128: false,
             has_reliable_f128_math: false,
-        }
+        };
+
+        (init, config)
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
@@ -286,6 +324,9 @@ impl CodegenBackend for JsCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if !self.identity_verified {
+            identity::init(tcx.sess);
+        }
         Box::new(rustc_codegen_ssa::base::codegen_crate(
             driver::JsDriver,
             tcx,
@@ -296,13 +337,25 @@ impl CodegenBackend for JsCodegenBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
-        _outputs: &OutputFilenames,
-        crate_info: &CrateInfo,
-    ) -> (CompiledModules, WorkProductMap) {
+        incr_comp_session: Option<&mut IncrCompSession>,
+    ) -> Box<dyn Any> {
         ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::JsDriver>>()
             .unwrap()
-            .join(sess, crate_info)
+            .join(sess, incr_comp_session)
+    }
+
+    fn perform_lto(
+        &self,
+        pending_lto: Box<dyn Any>,
+        sess: &Session,
+        incr_comp_session: Option<&mut IncrCompSession>,
+        crate_info: &CrateInfo,
+    ) -> CompiledModules {
+        pending_lto
+            .downcast::<rustc_codegen_ssa::back::write::PendingLto<driver::JsDriver>>()
+            .unwrap()
+            .perform_lto(sess, incr_comp_session, crate_info)
     }
 
     fn link(
@@ -325,5 +378,7 @@ impl CodegenBackend for JsCodegenBackend {
 )]
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    Box::new(JsCodegenBackend)
+    Box::new(JsCodegenBackend {
+        identity_verified: false,
+    })
 }

@@ -5,7 +5,6 @@ edition = "2021"
 description = "Cargo driver and toolchain manager for the Mires Rust-to-JavaScript compiler"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GoldStrikeArch/mires"
-homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "compiler", "cargo", "codegen", "mires"]
 categories = ["development-tools::cargo-plugins", "web-programming"]
 

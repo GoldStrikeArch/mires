@@ -52,7 +52,7 @@ pub(crate) fn typing_env<'tcx>() -> ty::TypingEnv<'tcx> {
 /// is asked of the base type.
 pub(crate) fn peel_pattern<'tcx>(mut ty: Ty<'tcx>) -> Ty<'tcx> {
     while let ty::Pat(base, _) = ty.kind() {
-        ty = *base;
+        ty = base;
     }
     ty
 }
@@ -70,7 +70,7 @@ pub(crate) fn is_zst<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 pub(crate) fn single_non_zst_field<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: AdtDef<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 ) -> Option<(FieldIdx, Ty<'tcx>)> {
     let mut live = def
         .non_enum_variant()
@@ -124,12 +124,12 @@ pub(crate) fn transparent_field_indexed<'tcx>(
     if !def.is_union() && !def.is_struct() {
         return None;
     }
-    let field = single_non_zst_field(tcx, *def, args)?;
+    let field = single_non_zst_field(tcx, def, args)?;
     let qualifies = def.is_union()
         || def.repr().transparent()
         || def.is_box()
-        || tcx.is_lang_item(def.did(), rustc_hir::LangItem::DynMetadata)
-        || layout_identical_newtype(tcx, peeled, *def, field.0, field.1);
+        || tcx.is_lang_item(def.did(), rustc_attr_ir::LangItem::DynMetadata)
+        || layout_identical_newtype(tcx, peeled, def, field.0, field.1);
     qualifies.then_some(field)
 }
 
@@ -256,23 +256,26 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(IntWi
             tag,
             tag_encoding: TagEncoding::Direct,
             ..
-        } => {
-            let rustc_abi::Primitive::Int(integer, signed) = tag.primitive() else {
-                return None;
-            };
-            let width = IntWidth::from_bits(integer.size().bits() as u32)?;
-            Some((width, signed))
-        }
+        } => match tag.primitive() {
+            rustc_abi::Primitive::Int(integer, signedness) => {
+                let width = IntWidth::from_bits(integer.size().bits() as u32)?;
+                Some((width, signedness.is_signed()))
+            }
+            rustc_abi::Primitive::Bool => Some((IntWidth::W8, false)),
+            _ => None,
+        },
         Variants::Single { .. } if def.variants().len() == 1 && !layout.is_zst() => {
             // A 1-variant fieldless `#[repr(int)]` enum (e.g. `#[repr(u8)] enum One { A = 42 }`)
             // is laid out as `Variants::Single` with `int_repr`'s non-zero integer size rather
             // than `Variants::Multiple`; represent it directly as its discriminant number.
-            let (size, signed) = match int_repr {
-                rustc_abi::IntegerType::Fixed(integer, signed) => (integer.size(), signed),
-                rustc_abi::IntegerType::Pointer(signed) => (tcx.data_layout.pointer_size(), signed),
+            let (size, signedness) = match int_repr {
+                rustc_abi::IntegerType::Fixed(integer, signedness) => (integer.size(), signedness),
+                rustc_abi::IntegerType::Pointer(signedness) => {
+                    (tcx.data_layout.pointer_size(), signedness)
+                }
             };
             let width = IntWidth::from_bits(size.bits() as u32)?;
-            (layout.size == size).then_some((width, signed))
+            (layout.size == size).then_some((width, signedness.is_signed()))
         }
         _ => None,
     }
@@ -576,14 +579,14 @@ pub(crate) fn field_key<'tcx>(
     match base_ty.kind() {
         ty::Adt(def, _) => {
             let name =
-                namer.adt_field_name(def.did(), def.is_enum(), variant_def(*def, variant), field);
+                namer.adt_field_name(def.did(), def.is_enum(), variant_def(def, variant), field);
             Some(FieldKey::Name(interns.intern_str(&name)))
         }
         ty::Tuple(_) | ty::Closure(..) | ty::CoroutineClosure(..) => {
             Some(FieldKey::Index(field.as_u32()))
         }
         ty::Coroutine(def_id, args) => {
-            coroutine_field_key(tcx, interns, *def_id, args, variant, field)
+            coroutine_field_key(tcx, interns, def_id, args, variant, field)
         }
         _ => None,
     }
@@ -605,7 +608,7 @@ fn coroutine_field_key<'tcx>(
     tcx: TyCtxt<'tcx>,
     interns: &mut Interns,
     def_id: rustc_hir::def_id::DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
     variant: Option<VariantIdx>,
     field: FieldIdx,
 ) -> Option<FieldKey> {
@@ -675,8 +678,8 @@ pub(crate) fn is_slot_pointee<'tcx>(tcx: TyCtxt<'tcx>, pointee: Ty<'tcx>) -> boo
 /// Whether a value of pointer type `pointer_ty` is a `{ buf, off }` slot record.
 pub(crate) fn is_slot<'tcx>(tcx: TyCtxt<'tcx>, pointer_ty: Ty<'tcx>) -> bool {
     match peel_transparent(tcx, pointer_ty).kind() {
-        ty::Ref(_, pointee, _) => !is_indirect(tcx, *pointee) && is_slot_pointee(tcx, *pointee),
-        ty::RawPtr(pointee, _) => is_slot_pointee(tcx, *pointee),
+        ty::Ref(_, pointee, _) => !is_indirect(tcx, pointee) && is_slot_pointee(tcx, pointee),
+        ty::RawPtr(pointee, _) => is_slot_pointee(tcx, pointee),
         _ => false,
     }
 }

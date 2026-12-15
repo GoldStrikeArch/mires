@@ -9016,3 +9016,31 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
         true
     ));
 }
+
+#[test]
+fn is_rc_or_sync_item_recognizes_alloc_rcs_layout() {
+    let check = |name: &str, dp: &str| {
+        is_rc_or_sync_item(&make_item(
+            name,
+            dp,
+            ItemKind::Fn,
+            false,
+            AllocatorProvider::Default,
+            None,
+            BodySemantic::Ordinary,
+        ))
+    };
+    assert!(check(
+        "alloc$rcs$arc$mires_arc_alloc_slice$h1",
+        "alloc::rcs::arc::mires_arc_alloc_slice::<u8>"
+    ));
+    assert!(check(
+        "alloc$rcs$rc$allocate_for_layout$h2",
+        "alloc::rcs::rc::Rc::<[u8]>::allocate_for_layout"
+    ));
+    assert!(check(
+        "alloc$rcs$arc$from_str$h3",
+        "<alloc::rcs::arc::Arc<str> as core::convert::From<&str>>::from"
+    ));
+    assert!(!check("my_crate$alloc_raw$h4", "my_crate::alloc_raw"));
+}

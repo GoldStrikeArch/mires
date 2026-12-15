@@ -17,7 +17,7 @@ use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::patch;
 use crate::sysroot::scrub_cargo_env;
 use crate::toolchain;
-use crate::util::{target_rustflags_env_name, TempDirGuard};
+use crate::util::{collect_cargo_artifact_dirs, target_rustflags_env_name, TempDirGuard};
 
 /// Request to ensure or build a native sysroot on disk.
 #[derive(Clone, Debug)]
@@ -358,6 +358,7 @@ fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str)
     }
     flags.push(format!("-Zcodegen-backend={}", req.dylib_path.display()));
     flags.push("-Zinline-mir".to_owned());
+    flags.push("-Zembed-metadata=yes".to_owned());
     flags.push(format!("-Cpanic={}", panic.as_str()));
     flags.push("-Zforce-unstable-if-unmarked".to_owned());
     flags.push("-Ccodegen-units=1".to_owned());
@@ -409,16 +410,17 @@ fn stage_and_install_sysroot(
     fs::create_dir_all(&install_lib)
         .map_err(|err| io_err(format!("failed to create `{}`", install_lib.display()), err))?;
 
-    let deps_dir = stdlib_dir
-        .join("library/target")
+    let release_dir = stdlib_dir
+        .join("library")
+        .join("target")
         .join(target_name)
-        .join("release/deps");
+        .join("release");
 
     for prefix in ["libcore-", "libcompiler_builtins-", "liballoc-"] {
-        let newest = find_newest_rlib(&deps_dir, prefix).ok_or_else(|| {
+        let newest = find_newest_rlib(&release_dir, prefix).ok_or_else(|| {
             MiresError::Toolchain(format!(
-                "expected `{prefix}*.rlib` in `{}` after sysroot build",
-                deps_dir.display()
+                "expected `{prefix}*.rlib` in `{}` (`deps/` or `build/*/*/out/`) after sysroot build",
+                release_dir.display()
             ))
         })?;
         let file_name = newest.file_name().ok_or_else(|| {
@@ -582,26 +584,33 @@ fn compile_mires_sysroot_crate(
     Ok(())
 }
 
-fn find_newest_rlib(deps_dir: &Path, prefix: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(deps_dir).ok()?;
+fn find_newest_rlib(profile_dir: &Path, prefix: &str) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    for dir in collect_cargo_artifact_dirs(profile_dir) {
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        if !name.starts_with(prefix) || !name.ends_with(".rlib") {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(best_t, _)| modified >= *best_t) {
-            best = Some((modified, path));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(prefix) || !name.ends_with(".rlib") {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best
+                .as_ref()
+                .is_none_or(|(best_t, best_p)| (modified, &path) >= (*best_t, best_p))
+            {
+                best = Some((modified, path));
+            }
         }
     }
     best.map(|(_, path)| path)
@@ -1003,7 +1012,7 @@ mod tests {
                 unwind_minimal_key = Some(rust_key.clone());
             }
             if rust_opt_level == Some(mires_config::RustOptLevel::Oz) {
-                unwind_full_oz_key = Some(rust_key.clone());
+                unwind_full_oz_key = Some(rust_key);
             }
         }
 
@@ -1055,5 +1064,46 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--cfg", "mires_panic_fmt_minimal"]));
         assert!(min_flags.contains(&"-Copt-level=z".to_owned()));
+    }
+
+    #[test]
+    fn find_newest_rlib_supports_legacy_deps_and_build_unit_out_layouts() {
+        let base = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-rlib").unwrap();
+        let legacy_release = base.path().join("legacy");
+        let legacy_deps = legacy_release.join("deps");
+        fs::create_dir_all(&legacy_deps).unwrap();
+        let legacy_core = legacy_deps.join("libcore-0123456789abcdef.rlib");
+        fs::write(&legacy_core, b"rlib").unwrap();
+        assert_eq!(
+            find_newest_rlib(&legacy_release, "libcore-"),
+            Some(legacy_core)
+        );
+
+        let modern_release = base.path().join("modern");
+        let modern_core_out = modern_release
+            .join("build")
+            .join("core")
+            .join("0123456789abcdef")
+            .join("out");
+        let modern_cb_out = modern_release
+            .join("build")
+            .join("compiler_builtins")
+            .join("fedcba9876543210")
+            .join("out");
+        fs::create_dir_all(&modern_core_out).unwrap();
+        fs::create_dir_all(&modern_cb_out).unwrap();
+        let modern_core = modern_core_out.join("libcore-0123456789abcdef.rlib");
+        let modern_cb = modern_cb_out.join("libcompiler_builtins-fedcba9876543210.rlib");
+        fs::write(&modern_core, b"rlib").unwrap();
+        fs::write(&modern_cb, b"rlib").unwrap();
+        assert_eq!(
+            find_newest_rlib(&modern_release, "libcore-"),
+            Some(modern_core)
+        );
+        assert_eq!(
+            find_newest_rlib(&modern_release, "libcompiler_builtins-"),
+            Some(modern_cb)
+        );
+        assert_eq!(find_newest_rlib(&modern_release, "liballoc-"), None);
     }
 }

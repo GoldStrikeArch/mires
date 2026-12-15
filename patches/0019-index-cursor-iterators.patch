@@ -1,9 +1,9 @@
---- a/library/alloc/src/vec/in_place_collect.rs	2026-11-23 21:55:42
-+++ b/library/alloc/src/vec/in_place_collect.rs	2026-11-23 21:58:18
-@@ -269,14 +269,14 @@
-     I: Iterator<Item = T> + InPlaceCollect,
+--- a/library/alloc/src/vec/in_place_collect.rs
++++ b/library/alloc/src/vec/in_place_collect.rs
+@@ -270,14 +270,14 @@ where
      <I as SourceIter>::Source: AsVecIntoIter,
  {
+     // ignore-tidy-undocumented-unsafe
 -    let (src_buf, src_ptr, src_cap, mut dst_buf, dst_end, dst_cap) = unsafe {
 +    let (src_buf, src_pos, src_cap, mut dst_buf, dst_end, dst_cap) = unsafe {
          let inner = iterator.as_inner().as_into_iter();
@@ -18,31 +18,34 @@
              // SAFETY: the multiplication can not overflow, since `inner.cap * size_of::<I::SRC>()` is the size of the allocation.
              inner.cap.unchecked_mul(size_of::<I::Src>()) / size_of::<T>(),
          )
-@@ -294,9 +294,9 @@
+@@ -296,10 +296,10 @@ where
      // check InPlaceIterable contract. This is only possible if the iterator advanced the
      // source pointer at all. If it uses unchecked access via TrustedRandomAccess
      // then the source pointer will stay in its initial position and we can't use it as reference
 -    if src.ptr != src_ptr {
 +    if src.pos != src_pos {
          debug_assert!(
+             // ignore-tidy-undocumented-unsafe
 -            unsafe { dst_buf.add(len).cast() } <= src.ptr,
 +            unsafe { dst_buf.add(len).cast() } <= src.cur_ptr(),
              "InPlaceIterable contract violation, write pointer advanced beyond read pointer"
          );
      }
---- a/library/alloc/src/vec/into_iter.rs	2026-11-23 21:55:42
-+++ b/library/alloc/src/vec/into_iter.rs	2026-11-23 21:59:28
-@@ -18,17 +18,6 @@
+--- a/library/alloc/src/vec/into_iter.rs
++++ b/library/alloc/src/vec/into_iter.rs
+@@ -18,19 +18,6 @@ use crate::alloc::{Allocator, Global};
  use crate::collections::VecDeque;
  use crate::raw_vec::RawVec;
  
 -macro non_null {
 -    (mut $place:expr, $t:ident) => {{
 -        #![allow(unused_unsafe)] // we're sometimes used within an unsafe block
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe { &mut *((&raw mut $place) as *mut NonNull<$t>) }
 -    }},
 -    ($place:expr, $t:ident) => {{
 -        #![allow(unused_unsafe)] // we're sometimes used within an unsafe block
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe { *((&raw const $place) as *const NonNull<$t>) }
 -    }},
 -}
@@ -50,7 +53,7 @@
  /// An iterator that moves out of a vector.
  ///
  /// This `struct` is created by the `into_iter` method on [`Vec`](super::Vec)
-@@ -52,12 +41,10 @@
+@@ -54,12 +41,10 @@ pub struct IntoIter<
      // the drop impl reconstructs a RawVec from buf, cap and alloc
      // to avoid dropping the allocator twice we need to wrap it into ManuallyDrop
      pub(super) alloc: ManuallyDrop<A>,
@@ -67,7 +70,7 @@
  }
  
  // Manually mirroring what `Vec` has,
-@@ -73,6 +60,24 @@
+@@ -75,6 +60,24 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
  }
  
  impl<T, A: Allocator> IntoIter<T, A> {
@@ -92,16 +95,16 @@
      /// Returns the remaining items of this iterator as a slice.
      ///
      /// # Examples
-@@ -86,7 +91,7 @@
-     /// ```
+@@ -89,7 +92,7 @@ impl<T, A: Allocator> IntoIter<T, A> {
      #[stable(feature = "vec_into_iter_as_slice", since = "1.15.0")]
      pub fn as_slice(&self) -> &[T] {
+         // ignore-tidy-undocumented-unsafe
 -        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len()) }
 +        unsafe { slice::from_raw_parts(self.cur_ptr().as_ptr(), self.len()) }
      }
  
      /// Returns the remaining items of this iterator as a mutable slice.
-@@ -115,7 +120,7 @@
+@@ -119,7 +122,7 @@ impl<T, A: Allocator> IntoIter<T, A> {
      }
  
      fn as_raw_mut_slice(&mut self) -> *mut [T] {
@@ -110,7 +113,7 @@
      }
  
      /// Drops remaining elements and relinquishes the backing allocation.
-@@ -148,8 +153,8 @@
+@@ -152,8 +155,8 @@ impl<T, A: Allocator> IntoIter<T, A> {
          // this creates less assembly
          self.cap = 0;
          self.buf = RawVec::new().non_null();
@@ -121,7 +124,7 @@
  
          // Dropping the remaining elements can panic, so this needs to be
          // done only after updating the other fields.
-@@ -164,9 +169,7 @@
+@@ -169,9 +172,7 @@ impl<T, A: Allocator> IntoIter<T, A> {
      /// If consuming `self` is possible, consider calling
      /// [`Self::forget_remaining_elements_and_dealloc()`] instead.
      pub(crate) fn forget_remaining_elements(&mut self) {
@@ -132,16 +135,26 @@
      }
  
      /// Forgets to Drop the remaining elements and frees the backing allocation.
-@@ -223,7 +226,7 @@
-                 // say that they're all at the beginning of the "allocation".
-                 0..this.len()
-             } else {
--                this.ptr.offset_from_unsigned(this.buf)..this.end.offset_from_unsigned(buf)
-+                this.pos..this.end
-             };
-             let cap = this.cap;
-             let alloc = ManuallyDrop::take(&mut this.alloc);
-@@ -250,46 +253,29 @@
+@@ -227,15 +228,9 @@ impl<T, A: Allocator> IntoIter<T, A> {
+             // satisfies the requirements of `from_contiguous_raw_parts_in`.
+             0..this.len()
+         } else {
+-            // SAFETY: `this.ptr` and `this.end` are created via offsets of `this.buf`,
+-            // so they point to the same allocation. We have `this.buf` ≤ `this.ptr` ≤ `this.end`,
+-            // so this cannot wrap, and will produce a well-formed range that spans exactly
+-            // the elements of this iterator.
+-            //
+-            // Additionally, due to `end ≤ buf + cap`, we have `init.start` ≤ `init.end` ≤ `cap`.
+-            // Due to the length check above, `init.start < cap`, so the range satisfies the
+-            // requirements of `from_contiguous_raw_parts_in`.
+-            unsafe { this.ptr.offset_from_unsigned(this.buf)..this.end.offset_from_unsigned(buf) }
++            // `0 <= this.pos < this.end <= this.cap`, so the range is well-formed,
++            // spans the remaining elements, and satisfies `init.start < cap`.
++            this.pos..this.end
+         };
+ 
+         let cap = this.cap;
+@@ -267,49 +262,29 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
  
      #[inline]
      fn next(&mut self) -> Option<T> {
@@ -158,9 +171,11 @@
 -                return None;
 -            }
 -            let old = self.ptr;
+-            // ignore-tidy-undocumented-unsafe
 -            self.ptr = unsafe { old.add(1) };
 -            old
 -        };
+-        // ignore-tidy-undocumented-unsafe
 -        Some(unsafe { ptr.read() })
 +        let pos = self.pos;
 +        if pos == self.end {
@@ -178,6 +193,7 @@
 -        let exact = if T::IS_ZST {
 -            self.end.addr().wrapping_sub(self.ptr.as_ptr().addr())
 -        } else {
+-            // ignore-tidy-undocumented-unsafe
 -            unsafe { non_null!(self.end, T).offset_from_unsigned(self.ptr) }
 -        };
 +        let exact = unsafe { self.end.unchecked_sub(self.pos) };
@@ -201,26 +217,26 @@
          // SAFETY: the min() above ensures that step_size is in bounds
          unsafe {
              ptr::drop_in_place(to_drop);
-@@ -320,7 +306,7 @@
+@@ -340,7 +315,7 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
                  return Err(unsafe { array::IntoIter::new_unchecked(raw_ary, 0..len) });
              }
  
 -            self.end = self.end.wrapping_byte_sub(N);
 +            self.pos = unsafe { self.pos.unchecked_add(N) };
-             // Safety: ditto
+             // SAFETY: ditto
              return Ok(unsafe { raw_ary.transpose().assume_init() });
          }
-@@ -329,7 +315,7 @@
-             // Safety: `len` indicates that this many elements are available and we just checked that
-             // it fits into the array.
+@@ -349,7 +324,7 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
+             // SAFETY: `len` indicates that this many elements are available and we
+             // just checked that it fits into the array.
              unsafe {
 -                ptr::copy_nonoverlapping(self.ptr.as_ptr(), raw_ary.as_mut_ptr() as *mut T, len);
 +                ptr::copy_nonoverlapping(self.cur_ptr().as_ptr(), raw_ary.as_mut_ptr() as *mut T, len);
                  self.forget_remaining_elements();
                  return Err(array::IntoIter::new_unchecked(raw_ary, 0..len));
              }
-@@ -338,8 +324,8 @@
-         // Safety: `len` is larger than the array size. Copy a fixed amount here to fully initialize
+@@ -358,8 +333,8 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
+         // SAFETY: `len` is larger than the array size. Copy a fixed amount here to fully initialize
          // the array.
          unsafe {
 -            ptr::copy_nonoverlapping(self.ptr.as_ptr(), raw_ary.as_mut_ptr() as *mut T, N);
@@ -230,7 +246,7 @@
              Ok(raw_ary.transpose().assume_init())
          }
      }
-@@ -348,24 +334,14 @@
+@@ -369,24 +344,14 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
      where
          F: FnMut(B, Self::Item) -> B,
      {
@@ -263,7 +279,7 @@
          }
  
          // There are in fact no remaining elements to forget, but by doing this we can avoid
-@@ -382,24 +358,14 @@
+@@ -404,24 +369,14 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
          F: FnMut(B, Self::Item) -> R,
          R: core::ops::Try<Output = B>,
      {
@@ -296,7 +312,7 @@
          }
          R::from_output(accum)
      }
-@@ -408,15 +374,13 @@
+@@ -430,15 +385,13 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
      where
          Self: TrustedRandomAccessNoCoerce,
      {
@@ -319,7 +335,7 @@
      }
  }
  
-@@ -424,25 +388,14 @@
+@@ -446,27 +399,14 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
  impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
      #[inline]
      fn next_back(&mut self) -> Option<T> {
@@ -332,11 +348,13 @@
 -            // Note that even though this is next_back() we're reading from `self.ptr`, not
 -            // `self.end`. We track our length using the byte offset from `self.ptr` to `self.end`,
 -            // so the end pointer may not be suitably aligned for T.
+-            // ignore-tidy-undocumented-unsafe
 -            Some(unsafe { ptr::read(self.ptr.as_ptr()) })
 -        } else {
 -            if self.ptr == non_null!(self.end, T) {
 -                return None;
 -            }
+-            // ignore-tidy-undocumented-unsafe
 -            unsafe {
 -                self.end = self.end.sub(1);
 -                Some(ptr::read(self.end))
@@ -352,26 +370,26 @@
      }
  
      #[inline]
-@@ -458,7 +411,7 @@
+@@ -482,7 +422,7 @@ impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
                  return Err(unsafe { array::IntoIter::new_unchecked(raw_ary, N - len..N) });
              }
  
 -            self.end = self.end.wrapping_byte_sub(N);
 +            self.end = unsafe { self.end.unchecked_sub(N) };
-             // Safety: ditto
+             // SAFETY: ditto
              return Ok(unsafe { MaybeUninit::array_assume_init(raw_ary) });
          }
-@@ -467,7 +420,7 @@
-             // Safety: `len` indicates that this many elements are available and we just checked that
-             // it fits into the array.
+@@ -491,7 +431,7 @@ impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
+             // SAFETY: `len` indicates that this many elements are available
+             // and we just checked that it fits into the array.
              unsafe {
 -                ptr::copy_nonoverlapping(self.ptr.as_ptr(), raw_ary.as_mut_ptr() as *mut T, len);
 +                ptr::copy_nonoverlapping(self.cur_ptr().as_ptr(), raw_ary.as_mut_ptr() as *mut T, len);
                  self.forget_remaining_elements();
                  return Err(array::IntoIter::new_unchecked(raw_ary, 0..len));
              }
-@@ -476,12 +429,13 @@
-         // Safety: `len` is larger than the array size. Copy a fixed amount here to fully initialize
+@@ -500,12 +440,13 @@ impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
+         // SAFETY: `len` is larger than the array size. Copy a fixed amount here to fully initialize
          // the array.
          unsafe {
 +            let new_end = self.end.unchecked_sub(N);
@@ -386,7 +404,7 @@
              Ok(MaybeUninit::array_assume_init(raw_ary))
          }
      }
-@@ -489,18 +443,12 @@
+@@ -513,18 +454,12 @@ impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
      #[inline]
      fn advance_back_by(&mut self, n: usize) -> Result<(), NonZero<usize>> {
          let step_size = self.len().min(n);
@@ -408,7 +426,7 @@
          };
          // SAFETY: same as for advance_by()
          unsafe {
-@@ -512,12 +460,9 @@
+@@ -536,12 +471,9 @@ impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
  
  #[stable(feature = "rust1", since = "1.0.0")]
  impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {
@@ -423,10 +441,10 @@
      }
  }
  
---- a/library/alloc/src/vec/mod.rs	2026-11-23 21:55:42
-+++ b/library/alloc/src/vec/mod.rs	2026-11-23 21:58:15
-@@ -4032,14 +4032,9 @@
-             let me = ManuallyDrop::new(self);
+--- a/library/alloc/src/vec/mod.rs
++++ b/library/alloc/src/vec/mod.rs
+@@ -4185,14 +4185,9 @@ impl<T, A: Allocator> IntoIterator for Vec<T, A> {
+         unsafe {
              let alloc = ManuallyDrop::new(ptr::read(me.allocator()));
              let buf = me.buf.non_null();
 -            let begin = buf.as_ptr();
@@ -442,26 +460,130 @@
          }
      }
  }
---- a/library/alloc/src/vec/spec_from_iter.rs	2026-11-23 22:01:40
-+++ b/library/alloc/src/vec/spec_from_iter.rs	2026-11-23 22:01:49
-@@ -44,12 +44,12 @@
+--- a/library/alloc/src/vec/spec_from_iter.rs
++++ b/library/alloc/src/vec/spec_from_iter.rs
+@@ -44,13 +44,13 @@ impl<T> SpecFromIter<T, IntoIter<T>> for Vec<T> {
          // than creating it through the generic FromIterator implementation would. That limitation
          // is not strictly necessary as Vec's allocation behavior is intentionally unspecified.
          // But it is a conservative choice.
 -        let has_advanced = iterator.buf != iterator.ptr;
 +        let has_advanced = iterator.pos != 0;
          if !has_advanced || iterator.len() >= iterator.cap / 2 {
+             let it = ManuallyDrop::new(iterator);
+             // ignore-tidy-undocumented-unsafe
              unsafe {
-                 let it = ManuallyDrop::new(iterator);
                  if has_advanced {
 -                    ptr::copy(it.ptr.as_ptr(), it.buf.as_ptr(), it.len());
 +                    ptr::copy(it.cur_ptr().as_ptr(), it.buf.as_ptr(), it.len());
                  }
                  return Vec::from_parts(it.buf, it.len(), it.cap);
              }
---- a/library/core/src/array/iter/iter_inner.rs	2026-11-23 21:55:42
-+++ b/library/core/src/array/iter/iter_inner.rs	2026-11-23 21:58:13
-@@ -95,6 +95,99 @@
+--- a/library/core/src/array/iter.rs
++++ b/library/core/src/array/iter.rs
+@@ -28,6 +28,7 @@ impl<T, const N: usize> IntoIter<T, N> {
+         self.inner.deref()
+     }
+     #[inline]
++    #[allow(dead_code)]
+     #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
+     const fn unsize_mut(&mut self) -> &mut InnerUnsized<T> {
+         self.inner.deref_mut()
+@@ -218,7 +219,7 @@ impl<T, const N: usize> IntoIter<T, N> {
+     #[stable(feature = "array_value_iter", since = "1.51.0")]
+     #[inline]
+     pub fn as_slice(&self) -> &[T] {
+-        self.unsize().as_slice()
++        self.inner.as_slice_sized()
+     }
+ 
+     /// Returns a mutable slice of all elements that have not been yielded yet.
+@@ -226,7 +227,7 @@ impl<T, const N: usize> IntoIter<T, N> {
+     #[inline]
+     #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
+     pub const fn as_mut_slice(&mut self) -> &mut [T] {
+-        self.unsize_mut().as_mut_slice()
++        self.inner.as_mut_slice_sized()
+     }
+ }
+ 
+@@ -243,12 +244,12 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
+ 
+     #[inline]
+     fn next(&mut self) -> Option<Self::Item> {
+-        self.unsize_mut().next()
++        self.inner.next_sized()
+     }
+ 
+     #[inline]
+     fn size_hint(&self) -> (usize, Option<usize>) {
+-        self.unsize().size_hint()
++        self.inner.size_hint_sized()
+     }
+ 
+     #[inline]
+@@ -256,7 +257,7 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
+     where
+         Fold: FnMut(Acc, Self::Item) -> Acc,
+     {
+-        self.unsize_mut().fold(init, fold)
++        self.inner.fold_sized(init, fold)
+     }
+ 
+     #[inline]
+@@ -266,7 +267,7 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
+         F: FnMut(B, Self::Item) -> R,
+         R: Try<Output = B>,
+     {
+-        self.unsize_mut().try_fold(init, f)
++        self.inner.try_fold_sized(init, f)
+     }
+ 
+     #[inline]
+@@ -281,7 +282,7 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
+ 
+     #[inline]
+     fn advance_by(&mut self, n: usize) -> Result<(), NonZero<usize>> {
+-        self.unsize_mut().advance_by(n)
++        self.inner.advance_by_sized(n)
+     }
+ 
+     #[inline]
+@@ -298,7 +299,7 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
+ impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
+     #[inline]
+     fn next_back(&mut self) -> Option<Self::Item> {
+-        self.unsize_mut().next_back()
++        self.inner.next_back_sized()
+     }
+ 
+     #[inline]
+@@ -306,7 +307,7 @@ impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
+     where
+         Fold: FnMut(Acc, Self::Item) -> Acc,
+     {
+-        self.unsize_mut().rfold(init, rfold)
++        self.inner.rfold_sized(init, rfold)
+     }
+ 
+     #[inline]
+@@ -316,12 +317,12 @@ impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
+         F: FnMut(B, Self::Item) -> R,
+         R: Try<Output = B>,
+     {
+-        self.unsize_mut().try_rfold(init, f)
++        self.inner.try_rfold_sized(init, f)
+     }
+ 
+     #[inline]
+     fn advance_back_by(&mut self, n: usize) -> Result<(), NonZero<usize>> {
+-        self.unsize_mut().advance_back_by(n)
++        self.inner.advance_back_by_sized(n)
+     }
+ }
+ 
+--- a/library/core/src/array/iter/iter_inner.rs
++++ b/library/core/src/array/iter/iter_inner.rs
+@@ -95,6 +95,99 @@ impl<T, const N: usize> PolymorphicIter<[MaybeUninit<T>; N]> {
      pub(super) const unsafe fn new_unchecked(alive: IndexRange, data: [MaybeUninit<T>; N]) -> Self {
          Self { alive, data }
      }
@@ -561,7 +683,7 @@
  }
  
  impl<T: Clone, const N: usize> Clone for PolymorphicIter<[MaybeUninit<T>; N]> {
-@@ -167,6 +260,7 @@
+@@ -167,6 +260,7 @@ impl<T: TrivialClone, const N: usize> SpecPolymorphicIterClone<N> for T {
      }
  }
  
@@ -569,7 +691,7 @@
  impl<T> PolymorphicIter<[MaybeUninit<T>]> {
      #[inline]
      pub(super) fn as_slice(&self) -> &[T] {
-@@ -201,6 +295,7 @@
+@@ -201,6 +295,7 @@ impl<T: fmt::Debug> fmt::Debug for PolymorphicIter<[MaybeUninit<T>]> {
  ///
  /// We don't implement the actual iterator traits because we want to implement
  /// things like `try_fold` that require `Self: Sized` (which we're not).
@@ -577,111 +699,145 @@
  impl<T> PolymorphicIter<[MaybeUninit<T>]> {
      #[inline]
      pub(super) fn next(&mut self) -> Option<T> {
---- a/library/core/src/array/iter.rs	2026-11-23 21:55:42
-+++ b/library/core/src/array/iter.rs	2026-11-23 21:58:10
-@@ -28,6 +28,7 @@
-         self.inner.deref()
-     }
-     #[inline]
-+    #[allow(dead_code)]
-     #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
-     const fn unsize_mut(&mut self) -> &mut InnerUnsized<T> {
-         self.inner.deref_mut()
-@@ -218,7 +219,7 @@
-     #[stable(feature = "array_value_iter", since = "1.51.0")]
-     #[inline]
-     pub fn as_slice(&self) -> &[T] {
--        self.unsize().as_slice()
-+        self.inner.as_slice_sized()
+--- a/library/core/src/slice/iter.rs
++++ b/library/core/src/slice/iter.rs
+@@ -9,7 +9,7 @@ use crate::iter::{FusedIterator, TrustedLen, TrustedRandomAccess, TrustedRandomA
+ use crate::marker::PhantomData;
+ use crate::mem::{self, SizedTypeProperties};
+ use crate::num::NonZero;
+-use crate::ptr::{NonNull, without_provenance, without_provenance_mut};
++use crate::ptr::NonNull;
+ use crate::{cmp, fmt};
+ 
+ #[stable(feature = "boxed_slice_into_iter", since = "1.80.0")]
+@@ -65,15 +65,12 @@ impl<'a, T> IntoIterator for &'a mut [T] {
+ #[must_use = "iterators are lazy and do nothing unless consumed"]
+ #[rustc_diagnostic_item = "SliceIter"]
+ pub struct Iter<'a, T: 'a> {
+-    /// The pointer to the next element to return, or the past-the-end location
+-    /// if the iterator is empty.
+-    ///
+-    /// This address will be used for all ZST elements, never changed.
++    /// Base pointer to the start of the original slice. Never mutated during iteration.
+     ptr: NonNull<T>,
+-    /// For non-ZSTs, the non-null pointer to the past-the-end element.
+-    ///
+-    /// For ZSTs, this is `ptr::without_provenance_mut(len)`.
+-    end_or_len: *const T,
++    /// Index of the next element to yield from the front.
++    pos: usize,
++    /// One-past-the-end index of the remaining slice (`pos <= end`).
++    end: usize,
+     _marker: PhantomData<&'a T>,
+ }
+ 
+@@ -94,13 +91,7 @@ impl<'a, T> Iter<'a, T> {
+     pub(super) const fn new(slice: &'a [T]) -> Self {
+         let len = slice.len();
+         let ptr: NonNull<T> = NonNull::from_ref(slice).cast();
+-        // SAFETY: Similar to `IterMut::new`.
+-        unsafe {
+-            let end_or_len =
+-                if T::IS_ZST { without_provenance(len) } else { ptr.as_ptr().add(len) };
+-
+-            Self { ptr, end_or_len, _marker: PhantomData }
+-        }
++        Self { ptr, pos: 0, end: len, _marker: PhantomData }
      }
  
-     /// Returns a mutable slice of all elements that have not been yielded yet.
-@@ -226,7 +227,7 @@
+     /// Views the underlying data as a subslice of the original data.
+@@ -151,7 +142,7 @@ iterator! {struct Iter -> *const T, &'a T, const, {/* no mut */}, as_ref, each_r
+ impl<T> Clone for Iter<'_, T> {
      #[inline]
-     #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
-     pub const fn as_mut_slice(&mut self) -> &mut [T] {
--        self.unsize_mut().as_mut_slice()
-+        self.inner.as_mut_slice_sized()
+     fn clone(&self) -> Self {
+-        Iter { ptr: self.ptr, end_or_len: self.end_or_len, _marker: self._marker }
++        Iter { ptr: self.ptr, pos: self.pos, end: self.end, _marker: self._marker }
      }
  }
  
-@@ -243,12 +244,12 @@
+@@ -190,15 +181,12 @@ impl<T> AsRef<[T]> for Iter<'_, T> {
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[must_use = "iterators are lazy and do nothing unless consumed"]
+ pub struct IterMut<'a, T: 'a> {
+-    /// The pointer to the next element to return, or the past-the-end location
+-    /// if the iterator is empty.
+-    ///
+-    /// This address will be used for all ZST elements, never changed.
++    /// Base pointer to the start of the original slice. Never mutated during iteration.
+     ptr: NonNull<T>,
+-    /// For non-ZSTs, the non-null pointer to the past-the-end element.
+-    ///
+-    /// For ZSTs, this is `ptr::without_provenance_mut(len)`.
+-    end_or_len: *mut T,
++    /// Index of the next element to yield from the front.
++    pos: usize,
++    /// One-past-the-end index of the remaining slice (`pos <= end`).
++    end: usize,
+     _marker: PhantomData<&'a mut T>,
+ }
  
-     #[inline]
-     fn next(&mut self) -> Option<Self::Item> {
--        self.unsize_mut().next()
-+        self.inner.next_sized()
+@@ -219,28 +207,7 @@ impl<'a, T> IterMut<'a, T> {
+     pub(super) const fn new(slice: &'a mut [T]) -> Self {
+         let len = slice.len();
+         let ptr: NonNull<T> = NonNull::from_mut(slice).cast();
+-        // SAFETY: There are several things here:
+-        //
+-        // `ptr` has been obtained by `slice.as_ptr()` where `slice` is a valid
+-        // reference thus it is non-NUL and safe to use and pass to
+-        // `NonNull::new_unchecked` .
+-        //
+-        // Adding `slice.len()` to the starting pointer gives a pointer
+-        // at the end of `slice`. `end` will never be dereferenced, only checked
+-        // for direct pointer equality with `ptr` to check if the iterator is
+-        // done.
+-        //
+-        // In the case of a ZST, the end pointer is just the length.  It's never
+-        // used as a pointer at all, and thus it's fine to have no provenance.
+-        //
+-        // See the `next_unchecked!` and `is_empty!` macros as well as the
+-        // `post_inc_start` method for more information.
+-        unsafe {
+-            let end_or_len =
+-                if T::IS_ZST { without_provenance_mut(len) } else { ptr.as_ptr().add(len) };
+-
+-            Self { ptr, end_or_len, _marker: PhantomData }
+-        }
++        Self { ptr, pos: 0, end: len, _marker: PhantomData }
      }
  
-     #[inline]
-     fn size_hint(&self) -> (usize, Option<usize>) {
--        self.unsize().size_hint()
-+        self.inner.size_hint_sized()
+     /// Views the underlying data as a subslice of the original data.
+@@ -273,9 +240,11 @@ impl<'a, T> IterMut<'a, T> {
+     #[stable(feature = "iter_to_slice", since = "1.4.0")]
+     pub fn into_slice(self) -> &'a mut [T] {
+         // SAFETY: the iterator was created from a mutable slice with pointer
+-        // `self.ptr` and length `len!(self)`. This guarantees that all the prerequisites
+-        // for `from_raw_parts_mut` are fulfilled.
+-        unsafe { from_raw_parts_mut(self.ptr.as_ptr(), len!(self)) }
++        // `self.ptr` and remaining range `self.pos..self.end`.
++        unsafe {
++            let ptr = if T::IS_ZST { self.ptr } else { self.ptr.add(self.pos) };
++            from_raw_parts_mut(ptr.as_ptr(), len!(self))
++        }
      }
  
-     #[inline]
-@@ -256,7 +257,7 @@
-     where
-         Fold: FnMut(Acc, Self::Item) -> Acc,
-     {
--        self.unsize_mut().fold(init, fold)
-+        self.inner.fold_sized(init, fold)
-     }
- 
-     #[inline]
-@@ -266,7 +267,7 @@
-         F: FnMut(B, Self::Item) -> R,
-         R: Try<Output = B>,
-     {
--        self.unsize_mut().try_fold(init, f)
-+        self.inner.try_fold_sized(init, f)
-     }
- 
-     #[inline]
-@@ -281,7 +282,7 @@
- 
-     #[inline]
-     fn advance_by(&mut self, n: usize) -> Result<(), NonZero<usize>> {
--        self.unsize_mut().advance_by(n)
-+        self.inner.advance_by_sized(n)
-     }
- 
-     #[inline]
-@@ -298,7 +299,7 @@
- impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
-     #[inline]
-     fn next_back(&mut self) -> Option<Self::Item> {
--        self.unsize_mut().next_back()
-+        self.inner.next_back_sized()
-     }
- 
-     #[inline]
-@@ -306,7 +307,7 @@
-     where
-         Fold: FnMut(Acc, Self::Item) -> Acc,
-     {
--        self.unsize_mut().rfold(init, rfold)
-+        self.inner.rfold_sized(init, rfold)
-     }
- 
-     #[inline]
-@@ -316,12 +317,12 @@
-         F: FnMut(B, Self::Item) -> R,
-         R: Try<Output = B>,
-     {
--        self.unsize_mut().try_rfold(init, f)
-+        self.inner.try_rfold_sized(init, f)
-     }
- 
-     #[inline]
-     fn advance_back_by(&mut self, n: usize) -> Result<(), NonZero<usize>> {
--        self.unsize_mut().advance_back_by(n)
-+        self.inner.advance_back_by_sized(n)
+     /// Views the underlying data as a subslice of the original data.
+@@ -345,9 +314,11 @@ impl<'a, T> IterMut<'a, T> {
+     #[unstable(feature = "slice_iter_mut_as_mut_slice", issue = "93079")]
+     pub fn as_mut_slice(&mut self) -> &mut [T] {
+         // SAFETY: the iterator was created from a mutable slice with pointer
+-        // `self.ptr` and length `len!(self)`. This guarantees that all the prerequisites
+-        // for `from_raw_parts_mut` are fulfilled.
+-        unsafe { from_raw_parts_mut(self.ptr.as_ptr(), len!(self)) }
++        // `self.ptr` and remaining range `self.pos..self.end`.
++        unsafe {
++            let ptr = if T::IS_ZST { self.ptr } else { self.ptr.add(self.pos) };
++            from_raw_parts_mut(ptr.as_ptr(), len!(self))
++        }
      }
  }
  
---- a/library/core/src/slice/iter/macros.rs	2026-11-23 21:55:42
-+++ b/library/core/src/slice/iter/macros.rs	2026-11-23 22:01:03
+--- a/library/core/src/slice/iter/macros.rs
++++ b/library/core/src/slice/iter/macros.rs
 @@ -1,62 +1,17 @@
  //! Macros used by iterators of slice.
  
@@ -749,7 +905,7 @@
      }};
  }
  
-@@ -88,9 +43,11 @@
+@@ -88,9 +43,11 @@ macro_rules! iterator {
              #[inline(always)]
              fn make_slice(&self) -> &'a [T] {
                  // SAFETY: the iterator was created from a slice with pointer
@@ -764,7 +920,7 @@
              }
  
              // Helper function for moving the start of the iterator forwards by `offset` elements,
-@@ -98,18 +55,11 @@
+@@ -98,18 +55,11 @@ macro_rules! iterator {
              // Unsafe because the offset must not exceed `self.len()`.
              #[inline(always)]
              unsafe fn post_inc_start(&mut self, offset: usize) -> NonNull<T> {
@@ -786,7 +942,7 @@
              }
  
              // Helper function for moving the end of the iterator backwards by `offset` elements,
-@@ -117,22 +67,11 @@
+@@ -117,22 +67,11 @@ macro_rules! iterator {
              // Unsafe because the offset must not exceed `self.len()`.
              #[inline(always)]
              unsafe fn pre_dec_end(&mut self, offset: usize) -> NonNull<T> {
@@ -814,7 +970,7 @@
              }
          }
  
-@@ -155,39 +94,14 @@
+@@ -155,39 +94,14 @@ macro_rules! iterator {
  
              #[inline]
              fn next(&mut self) -> Option<$elem> {
@@ -861,7 +1017,7 @@
                  }
              }
  
-@@ -228,17 +142,15 @@
+@@ -223,17 +137,15 @@ macro_rules! iterator {
              #[inline]
              fn nth(&mut self, n: usize) -> Option<$elem> {
                  if n >= len!(self) {
@@ -884,7 +1040,7 @@
                  }
              }
  
-@@ -260,30 +172,15 @@
+@@ -255,30 +167,15 @@ macro_rules! iterator {
                  where
                      F: FnMut(B, Self::Item) -> B,
              {
@@ -922,7 +1078,7 @@
                  }
                  acc
              }
-@@ -416,17 +313,11 @@
+@@ -411,17 +308,11 @@ macro_rules! iterator {
  
              #[inline]
              unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> Self::Item {
@@ -945,7 +1101,7 @@
              }
  
              $($extra)*
-@@ -452,17 +343,16 @@
+@@ -447,17 +338,16 @@ macro_rules! iterator {
              #[inline]
              fn nth_back(&mut self, n: usize) -> Option<$elem> {
                  if n >= len!(self) {
@@ -969,141 +1125,4 @@
 +                    Some({ p }.$into_ref())
                  }
              }
- 
---- a/library/core/src/slice/iter.rs	2026-11-23 21:55:42
-+++ b/library/core/src/slice/iter.rs	2026-11-23 21:56:33
-@@ -9,7 +9,7 @@
- use crate::marker::PhantomData;
- use crate::mem::{self, SizedTypeProperties};
- use crate::num::NonZero;
--use crate::ptr::{NonNull, without_provenance, without_provenance_mut};
-+use crate::ptr::NonNull;
- use crate::{cmp, fmt};
- 
- #[stable(feature = "boxed_slice_into_iter", since = "1.80.0")]
-@@ -65,15 +65,12 @@
- #[must_use = "iterators are lazy and do nothing unless consumed"]
- #[rustc_diagnostic_item = "SliceIter"]
- pub struct Iter<'a, T: 'a> {
--    /// The pointer to the next element to return, or the past-the-end location
--    /// if the iterator is empty.
--    ///
--    /// This address will be used for all ZST elements, never changed.
-+    /// Base pointer to the start of the original slice. Never mutated during iteration.
-     ptr: NonNull<T>,
--    /// For non-ZSTs, the non-null pointer to the past-the-end element.
--    ///
--    /// For ZSTs, this is `ptr::without_provenance_mut(len)`.
--    end_or_len: *const T,
-+    /// Index of the next element to yield from the front.
-+    pos: usize,
-+    /// One-past-the-end index of the remaining slice (`pos <= end`).
-+    end: usize,
-     _marker: PhantomData<&'a T>,
- }
- 
-@@ -94,13 +91,7 @@
-     pub(super) const fn new(slice: &'a [T]) -> Self {
-         let len = slice.len();
-         let ptr: NonNull<T> = NonNull::from_ref(slice).cast();
--        // SAFETY: Similar to `IterMut::new`.
--        unsafe {
--            let end_or_len =
--                if T::IS_ZST { without_provenance(len) } else { ptr.as_ptr().add(len) };
--
--            Self { ptr, end_or_len, _marker: PhantomData }
--        }
-+        Self { ptr, pos: 0, end: len, _marker: PhantomData }
-     }
- 
-     /// Views the underlying data as a subslice of the original data.
-@@ -151,7 +142,7 @@
- impl<T> Clone for Iter<'_, T> {
-     #[inline]
-     fn clone(&self) -> Self {
--        Iter { ptr: self.ptr, end_or_len: self.end_or_len, _marker: self._marker }
-+        Iter { ptr: self.ptr, pos: self.pos, end: self.end, _marker: self._marker }
-     }
- }
- 
-@@ -190,15 +181,12 @@
- #[stable(feature = "rust1", since = "1.0.0")]
- #[must_use = "iterators are lazy and do nothing unless consumed"]
- pub struct IterMut<'a, T: 'a> {
--    /// The pointer to the next element to return, or the past-the-end location
--    /// if the iterator is empty.
--    ///
--    /// This address will be used for all ZST elements, never changed.
-+    /// Base pointer to the start of the original slice. Never mutated during iteration.
-     ptr: NonNull<T>,
--    /// For non-ZSTs, the non-null pointer to the past-the-end element.
--    ///
--    /// For ZSTs, this is `ptr::without_provenance_mut(len)`.
--    end_or_len: *mut T,
-+    /// Index of the next element to yield from the front.
-+    pos: usize,
-+    /// One-past-the-end index of the remaining slice (`pos <= end`).
-+    end: usize,
-     _marker: PhantomData<&'a mut T>,
- }
- 
-@@ -219,28 +207,7 @@
-     pub(super) const fn new(slice: &'a mut [T]) -> Self {
-         let len = slice.len();
-         let ptr: NonNull<T> = NonNull::from_mut(slice).cast();
--        // SAFETY: There are several things here:
--        //
--        // `ptr` has been obtained by `slice.as_ptr()` where `slice` is a valid
--        // reference thus it is non-NUL and safe to use and pass to
--        // `NonNull::new_unchecked` .
--        //
--        // Adding `slice.len()` to the starting pointer gives a pointer
--        // at the end of `slice`. `end` will never be dereferenced, only checked
--        // for direct pointer equality with `ptr` to check if the iterator is
--        // done.
--        //
--        // In the case of a ZST, the end pointer is just the length.  It's never
--        // used as a pointer at all, and thus it's fine to have no provenance.
--        //
--        // See the `next_unchecked!` and `is_empty!` macros as well as the
--        // `post_inc_start` method for more information.
--        unsafe {
--            let end_or_len =
--                if T::IS_ZST { without_provenance_mut(len) } else { ptr.as_ptr().add(len) };
--
--            Self { ptr, end_or_len, _marker: PhantomData }
--        }
-+        Self { ptr, pos: 0, end: len, _marker: PhantomData }
-     }
- 
-     /// Views the underlying data as a subslice of the original data.
-@@ -273,9 +240,11 @@
-     #[stable(feature = "iter_to_slice", since = "1.4.0")]
-     pub fn into_slice(self) -> &'a mut [T] {
-         // SAFETY: the iterator was created from a mutable slice with pointer
--        // `self.ptr` and length `len!(self)`. This guarantees that all the prerequisites
--        // for `from_raw_parts_mut` are fulfilled.
--        unsafe { from_raw_parts_mut(self.ptr.as_ptr(), len!(self)) }
-+        // `self.ptr` and remaining range `self.pos..self.end`.
-+        unsafe {
-+            let ptr = if T::IS_ZST { self.ptr } else { self.ptr.add(self.pos) };
-+            from_raw_parts_mut(ptr.as_ptr(), len!(self))
-+        }
-     }
- 
-     /// Views the underlying data as a subslice of the original data.
-@@ -345,9 +314,11 @@
-     #[unstable(feature = "slice_iter_mut_as_mut_slice", issue = "93079")]
-     pub fn as_mut_slice(&mut self) -> &mut [T] {
-         // SAFETY: the iterator was created from a mutable slice with pointer
--        // `self.ptr` and length `len!(self)`. This guarantees that all the prerequisites
--        // for `from_raw_parts_mut` are fulfilled.
--        unsafe { from_raw_parts_mut(self.ptr.as_ptr(), len!(self)) }
-+        // `self.ptr` and remaining range `self.pos..self.end`.
-+        unsafe {
-+            let ptr = if T::IS_ZST { self.ptr } else { self.ptr.add(self.pos) };
-+            from_raw_parts_mut(ptr.as_ptr(), len!(self))
-+        }
-     }
- }
  

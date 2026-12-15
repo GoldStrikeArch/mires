@@ -198,6 +198,45 @@ pub fn print_program_artifact_summary(
     print_artifact_summary(header, &files);
 }
 
+/// Return every Cargo unit output directory under `profile_dir` (e.g. `target/<triple>/release`).
+///
+/// Supports both Cargo's legacy flat `deps/` layout and Cargo 1.102+'s per-unit
+/// `build/<pkg>/<unit-hash>/out/` layout, returned in deterministic order.
+pub(crate) fn collect_cargo_artifact_dirs(profile_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let deps_dir = profile_dir.join("deps");
+    if deps_dir.is_dir() {
+        dirs.push(deps_dir);
+    }
+    let build_dir = profile_dir.join("build");
+    if let Ok(pkg_entries) = fs::read_dir(&build_dir) {
+        let mut pkg_dirs: Vec<PathBuf> = pkg_entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        pkg_dirs.sort();
+        for pkg_dir in pkg_dirs {
+            let Ok(unit_entries) = fs::read_dir(&pkg_dir) else {
+                continue;
+            };
+            let mut unit_dirs: Vec<PathBuf> = unit_entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            unit_dirs.sort();
+            for unit_dir in unit_dirs {
+                let out_dir = unit_dir.join("out");
+                if out_dir.is_dir() {
+                    dirs.push(out_dir);
+                }
+            }
+        }
+    }
+    dirs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

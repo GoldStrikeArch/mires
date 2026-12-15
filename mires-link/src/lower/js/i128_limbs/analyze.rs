@@ -660,7 +660,7 @@ fn classify_op_profitability(
                 Some(
                     "rotate_left" | "rotate_right" | "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz"
                     | "cttz_nonzero" | "bitreverse" | "bswap" | "saturating_add" | "saturating_sub"
-                    | "three_way_compare",
+                    | "integer_min" | "integer_max" | "three_way_compare",
                 ) => args
                     .first()
                     .is_some_and(|&a| is_i128(table, func.values[a].ty)),
@@ -799,7 +799,7 @@ fn seed_op_limbs(
             match iname {
                 "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add"
                 | "unchecked_sub" | "unchecked_mul" | "disjoint_bitor" | "saturating_add"
-                | "saturating_sub"
+                | "saturating_sub" | "integer_min" | "integer_max"
                     if args.len() >= 2 && is_i128(table, func.values[args[0]].ty) =>
                 {
                     seed(args[0]);

@@ -20,8 +20,8 @@ use mires_object::opts::{Opts, Profile};
 
 pub(super) use analyze::{analyze_i128_function, const_u128_from_tree, I128FuncAnalysis};
 pub use arith::{
-    add_limbs, cmp_limbs, mul_limbs, mul_limbs_values, neg_limbs, saturating_limbs, sub_limbs,
-    three_way_ordering_limbs, with_overflow_limbs,
+    add_limbs, cmp_limbs, min_max_limbs, mul_limbs, mul_limbs_values, neg_limbs, saturating_limbs,
+    sub_limbs, three_way_ordering_limbs, with_overflow_limbs,
 };
 pub use bitwise::{
     bit_count_intrinsic_limbs, bit_not_limbs, bit_permute_limbs, bitwise_limbs,

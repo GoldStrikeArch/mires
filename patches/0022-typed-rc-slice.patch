@@ -1,127 +1,6 @@
---- a/library/alloc/src/rc.rs
-+++ b/library/alloc/src/rc.rs
-@@ -2317,19 +2317,65 @@
-     }
- }
- 
--impl<T> Rc<[T]> {
--    /// Allocates an `RcInner<[T]>` with the given length.
--    #[cfg(not(no_global_oom_handling))]
--    unsafe fn allocate_for_slice(len: usize) -> *mut RcInner<[T]> {
--        unsafe {
--            Self::allocate_for_layout(
-+#[cfg(not(no_global_oom_handling))]
-+#[doc(hidden)]
-+#[inline(never)]
-+#[rustc_diagnostic_item = "mires_rc_alloc_slice"]
-+unsafe fn mires_rc_alloc_slice<T>(len: usize) -> *mut RcInner<[T]> {
-+    unsafe {
-+        Rc::<[T]>::allocate_for_layout(
-+            Layout::array::<T>(len).unwrap(),
-+            |layout| Global.allocate(layout),
-+            |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
-+        )
-+    }
-+}
-+
-+#[cfg(not(no_global_oom_handling))]
-+trait RcSliceAlloc<T>: Allocator {
-+    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]>;
-+}
-+
-+#[cfg(not(no_global_oom_handling))]
-+impl<T, A: Allocator> RcSliceAlloc<T> for A {
-+    #[inline]
-+    default unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
-+        unsafe {
-+            Rc::<[T]>::allocate_for_layout(
-                 Layout::array::<T>(len).unwrap(),
--                |layout| Global.allocate(layout),
-+                |layout| self.allocate(layout),
-                 |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
-             )
-         }
-+    }
-+}
-+
-+#[cfg(not(no_global_oom_handling))]
-+impl<T> RcSliceAlloc<T> for Global {
-+    #[inline]
-+    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
-+        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { mires_rc_alloc_slice::<T>(len) }
-     }
-+}
- 
-+#[cfg(not(no_global_oom_handling))]
-+impl<T> RcSliceAlloc<T> for &Global {
-+    #[inline]
-+    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
-+        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { mires_rc_alloc_slice::<T>(len) }
-+    }
-+}
-+
-+impl<T> Rc<[T]> {
-+    /// Allocates an `RcInner<[T]>` with the given length.
-+    #[cfg(not(no_global_oom_handling))]
-+    unsafe fn allocate_for_slice(len: usize) -> *mut RcInner<[T]> {
-+        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
-+        unsafe { mires_rc_alloc_slice::<T>(len) }
-+    }
-+
-     /// Copy elements from slice into newly allocated `Rc<[T]>`
-     ///
-     /// Unsafe because the caller must either take ownership, bind `T: Copy` or
-@@ -2364,7 +2410,7 @@
-                     let slice = from_raw_parts_mut(self.elems, self.n_elems);
-                     ptr::drop_in_place(slice);
- 
--                    Global.deallocate(self.mem, self.layout);
-+                    crate::alloc::ManagedDealloc::deallocate_managed(&Global, self.mem, self.layout);
-                 }
-             }
-         }
-@@ -2398,13 +2444,7 @@
-     #[inline]
-     #[cfg(not(no_global_oom_handling))]
-     unsafe fn allocate_for_slice_in(len: usize, alloc: &A) -> *mut RcInner<[T]> {
--        unsafe {
--            Rc::<[T]>::allocate_for_layout(
--                Layout::array::<T>(len).unwrap(),
--                |layout| alloc.allocate(layout),
--                |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
--            )
--        }
-+        unsafe { <A as RcSliceAlloc<T>>::alloc_rc_slice(alloc, len) }
-     }
- }
- 
-@@ -2931,7 +2971,9 @@
-     #[inline]
-     fn from(v: &str) -> Rc<str> {
-         let rc = Rc::<[u8]>::from(v.as_bytes());
--        unsafe { Rc::from_raw(Rc::into_raw(rc) as *const str) }
-+        let ptr = rc.ptr.as_ptr() as *mut RcInner<str>;
-+        core::mem::forget(rc);
-+        unsafe { Rc::from_ptr(ptr) }
-     }
- }
- 
-@@ -4526,8 +4568,8 @@
- 
-     /// Returns the pointer to be written into to initialize the [`Rc`].
-     fn data_ptr(&mut self) -> *mut T {
--        let offset = data_offset_alignment(self.layout_for_value.alignment());
--        unsafe { self.ptr.as_ptr().byte_add(offset) as *mut T }
-+        let ptr: *mut RcInner<T> = NonNull::as_ptr(self.ptr);
-+        unsafe { &raw mut (*ptr).value }
-     }
- 
-     /// Upgrade this into a normal [`Rc`].
---- a/library/alloc/src/sync.rs
-+++ b/library/alloc/src/sync.rs
-@@ -2262,19 +2262,65 @@
+--- a/library/alloc/src/rcs/arc.rs
++++ b/library/alloc/src/rcs/arc.rs
+@@ -2373,19 +2373,64 @@ impl<T: ?Sized, A: Allocator> Arc<T, A> {
      }
  }
  
@@ -129,8 +8,7 @@
 -    /// Allocates an `ArcInner<[T]>` with the given length.
 -    #[cfg(not(no_global_oom_handling))]
 -    unsafe fn allocate_for_slice(len: usize) -> *mut ArcInner<[T]> {
--        unsafe {
--            Self::allocate_for_layout(
+-        // ignore-tidy-undocumented-unsafe
 +#[cfg(not(no_global_oom_handling))]
 +#[doc(hidden)]
 +#[inline(never)]
@@ -154,7 +32,8 @@
 +impl<T, A: Allocator> ArcSliceAlloc<T> for A {
 +    #[inline]
 +    default unsafe fn alloc_arc_slice(&self, len: usize) -> *mut ArcInner<[T]> {
-+        unsafe {
+         unsafe {
+-            Self::allocate_for_layout(
 +            Arc::allocate_for_layout(
                  Layout::array::<T>(len).unwrap(),
 -                |layout| Global.allocate(layout),
@@ -162,7 +41,7 @@
                  |mem| mem.cast::<T>().cast_slice(len) as *mut ArcInner<[T]>,
              )
          }
-+    }
+     }
 +}
 +
 +#[cfg(not(no_global_oom_handling))]
@@ -171,9 +50,9 @@
 +    unsafe fn alloc_arc_slice(&self, len: usize) -> *mut ArcInner<[T]> {
 +        let _ = arcinner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
 +        unsafe { mires_arc_alloc_slice::<T>(len) }
-     }
++    }
 +}
- 
++
 +#[cfg(not(no_global_oom_handling))]
 +impl<T> ArcSliceAlloc<T> for &Global {
 +    #[inline]
@@ -190,11 +69,10 @@
 +        let _ = arcinner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
 +        unsafe { mires_arc_alloc_slice::<T>(len) }
 +    }
-+
+ 
      /// Copy elements from slice into newly allocated `Arc<[T]>`
      ///
-     /// Unsafe because the caller must either take ownership, bind `T: Copy` or
-@@ -2311,7 +2357,7 @@
+@@ -2425,7 +2470,7 @@ impl<T> Arc<[T]> {
                      let slice = from_raw_parts_mut(self.elems, self.n_elems);
                      ptr::drop_in_place(slice);
  
@@ -203,10 +81,11 @@
                  }
              }
          }
-@@ -2345,13 +2391,7 @@
+@@ -2460,14 +2505,7 @@ impl<T, A: Allocator> Arc<[T], A> {
      #[inline]
      #[cfg(not(no_global_oom_handling))]
      unsafe fn allocate_for_slice_in(len: usize, alloc: &A) -> *mut ArcInner<[T]> {
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe {
 -            Arc::allocate_for_layout(
 -                Layout::array::<T>(len).unwrap(),
@@ -218,10 +97,11 @@
      }
  }
  
-@@ -3993,7 +4033,9 @@
+@@ -4141,8 +4179,9 @@ impl From<&str> for Arc<str> {
      #[inline]
      fn from(v: &str) -> Arc<str> {
          let arc = Arc::<[u8]>::from(v.as_bytes());
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe { Arc::from_raw(Arc::into_raw(arc) as *const str) }
 +        let ptr = arc.ptr.as_ptr() as *mut ArcInner<str>;
 +        core::mem::forget(arc);
@@ -229,14 +109,138 @@
      }
  }
  
-@@ -4311,8 +4353,8 @@
+@@ -4462,9 +4501,8 @@ impl<T: ?Sized, A: Allocator> UniqueArcUninit<T, A> {
  
      /// Returns the pointer to be written into to initialize the [`Arc`].
      fn data_ptr(&mut self) -> *mut T {
 -        let offset = data_offset_alignment(self.layout_for_value.alignment());
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe { self.ptr.as_ptr().byte_add(offset) as *mut T }
 +        let ptr: *mut ArcInner<T> = NonNull::as_ptr(self.ptr);
 +        unsafe { &raw mut (*ptr).data }
      }
  
      /// Upgrade this into a normal [`Arc`].
+--- a/library/alloc/src/rcs/rc.rs
++++ b/library/alloc/src/rcs/rc.rs
+@@ -2471,19 +2471,64 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
+     }
+ }
+ 
+-impl<T> Rc<[T]> {
+-    /// Allocates an `RcInner<[T]>` with the given length.
+-    #[cfg(not(no_global_oom_handling))]
+-    unsafe fn allocate_for_slice(len: usize) -> *mut RcInner<[T]> {
+-        // ignore-tidy-undocumented-unsafe
++#[cfg(not(no_global_oom_handling))]
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_alloc_slice"]
++unsafe fn mires_rc_alloc_slice<T>(len: usize) -> *mut RcInner<[T]> {
++    unsafe {
++        Rc::<[T]>::allocate_for_layout(
++            Layout::array::<T>(len).unwrap(),
++            |layout| Global.allocate(layout),
++            |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
++        )
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait RcSliceAlloc<T>: Allocator {
++    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T, A: Allocator> RcSliceAlloc<T> for A {
++    #[inline]
++    default unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
+         unsafe {
+-            Self::allocate_for_layout(
++            Rc::<[T]>::allocate_for_layout(
+                 Layout::array::<T>(len).unwrap(),
+-                |layout| Global.allocate(layout),
++                |layout| self.allocate(layout),
+                 |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
+             )
+         }
+     }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> RcSliceAlloc<T> for Global {
++    #[inline]
++    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
++        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
++        unsafe { mires_rc_alloc_slice::<T>(len) }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T> RcSliceAlloc<T> for &Global {
++    #[inline]
++    unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
++        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
++        unsafe { mires_rc_alloc_slice::<T>(len) }
++    }
++}
++
++impl<T> Rc<[T]> {
++    /// Allocates an `RcInner<[T]>` with the given length.
++    #[cfg(not(no_global_oom_handling))]
++    unsafe fn allocate_for_slice(len: usize) -> *mut RcInner<[T]> {
++        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
++        unsafe { mires_rc_alloc_slice::<T>(len) }
++    }
+ 
+     /// Copies elements from a slice into a newly allocated `Rc<[T]>`.
+     ///
+@@ -2522,7 +2567,7 @@ impl<T> Rc<[T]> {
+                     let slice = from_raw_parts_mut(self.elems, self.n_elems);
+                     ptr::drop_in_place(slice);
+ 
+-                    Global.deallocate(self.mem, self.layout);
++                    crate::alloc::ManagedDealloc::deallocate_managed(&Global, self.mem, self.layout);
+                 }
+             }
+         }
+@@ -2557,14 +2602,7 @@ impl<T, A: Allocator> Rc<[T], A> {
+     #[inline]
+     #[cfg(not(no_global_oom_handling))]
+     unsafe fn allocate_for_slice_in(len: usize, alloc: &A) -> *mut RcInner<[T]> {
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            Rc::<[T]>::allocate_for_layout(
+-                Layout::array::<T>(len).unwrap(),
+-                |layout| alloc.allocate(layout),
+-                |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
+-            )
+-        }
++        unsafe { <A as RcSliceAlloc<T>>::alloc_rc_slice(alloc, len) }
+     }
+ }
+ 
+@@ -3098,8 +3136,9 @@ impl From<&str> for Rc<str> {
+     #[inline]
+     fn from(v: &str) -> Rc<str> {
+         let rc = Rc::<[u8]>::from(v.as_bytes());
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { Rc::from_raw(Rc::into_raw(rc) as *const str) }
++        let ptr = rc.ptr.as_ptr() as *mut RcInner<str>;
++        core::mem::forget(rc);
++        unsafe { Rc::from_ptr(ptr) }
+     }
+ }
+ 
+@@ -4776,9 +4815,8 @@ impl<T: ?Sized, A: Allocator> UniqueRcUninit<T, A> {
+ 
+     /// Returns the pointer to be written into to initialize the [`Rc`].
+     fn data_ptr(&mut self) -> *mut T {
+-        let offset = data_offset_alignment(self.layout_for_value.alignment());
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { self.ptr.as_ptr().byte_add(offset) as *mut T }
++        let ptr: *mut RcInner<T> = NonNull::as_ptr(self.ptr);
++        unsafe { &raw mut (*ptr).value }
+     }
+ 
+     /// Upgrades this into a normal [`Rc`].

@@ -2636,3 +2636,431 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
 }
+
+fn lower_integer_min_max_pair(
+    interns: &Interns,
+    items: &host::ItemIndex,
+    vtables: &unsize::VtableIndex,
+    link_table: &std::collections::BTreeMap<JsName, crate::item::LinkItem>,
+    (label, ty): (&str, TypeId),
+    (op_label, op_sym): (&str, mires_object::jir::interns::StrId),
+) -> (String, Option<String>) {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::{
+        BasicBlock, BlockId, Call, CallSemantic, Callee, Local, LocalId, LocalRole, Operand,
+        OperandKind, Place, Terminator, Unwind,
+    };
+
+    let item_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 42,
+            local_hash: (ty.0 as u64) * 10 + u64::from(op_label == "max"),
+        },
+        instantiation: 1,
+    };
+    let sig = Signature {
+        arguments: vec![ty, ty],
+        result: ty,
+        abi: abi_params(2),
+    };
+    let vdef = || ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let func = Func {
+        item: item_id,
+        sig: sig.clone(),
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(), vdef(), vdef()]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![Op {
+                result: Some(ValueId(2)),
+                origin: OriginId(0),
+                kind: OpKind::Intrinsic {
+                    name: op_sym,
+                    types: vec![ty],
+                    fallback: None,
+                    args: vec![ValueId(0), ValueId(1)],
+                    track_caller: super::CallerLocation::None,
+                },
+            }],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let body = Body::Function(FnBody {
+        item: item_id,
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+        semantic: BodySemantic::Ordinary,
+        signature: sig.clone(),
+    });
+    let js_name = JsName::new(format!("ssa_{op_label}_{label}"));
+    let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+    let opts = Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..Opts::default()
+    };
+    let input = LowerInput {
+        name: &js_name,
+        summary: &summary,
+        body: crate::item::BodyRef::Decoded(&body),
+        origins: None,
+        interns,
+        table: &interns.types,
+        opts: &opts,
+        items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables,
+        phase: crate::lower::LoweringPhase::BuildOnly,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: None,
+        nested_clone: NestedClone::default(),
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        track_panic_unwind: false,
+    };
+    let ssa_js = verify_and_lower(&input, &func);
+    assert!(
+        !ssa_js.contains("not supported"),
+        "ssa_{op_label}_{label} must lower natively without zombie:\n{ssa_js}"
+    );
+
+    let place_of = |idx: u32| Place {
+        local: LocalId(idx),
+        projection: Vec::new(),
+        ty,
+    };
+    let fn_body = FnBody {
+        item: item_id,
+        semantic: BodySemantic::Ordinary,
+        signature: sig,
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty,
+            },
+        ]),
+        blocks: IndexVec::from(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: op_sym,
+                        types: vec![ty],
+                        fallback: None,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![
+                        Operand {
+                            ty,
+                            kind: OperandKind::Copy(place_of(1)),
+                        },
+                        Operand {
+                            ty,
+                            kind: OperandKind::Copy(place_of(2)),
+                        },
+                    ],
+                    destination: place_of(0),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Unreachable,
+                    track_caller: super::CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ]),
+    };
+    let fd_name = JsName::new(format!("fd_{op_label}_{label}"));
+    let fd_opts = Opts {
+        fast_dev: true,
+        ..Opts::default()
+    };
+    let fd_input = crate::lower::fast_dev::FastDevInput {
+        name: &fd_name,
+        body: &fn_body,
+        interns,
+        origins: None,
+        table: &interns.types,
+        items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        opts: &fd_opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table,
+    };
+    let expect_fast_dev = !matches!(interns.types.int_info(ty), Some((_, 128)));
+    let fd_js = match crate::lower::fast_dev::try_lower_fn(&fd_input) {
+        crate::lower::fast_dev::FastDevOutcome::Emitted(fd_item) => {
+            assert!(
+                expect_fast_dev,
+                "fast_dev unexpectedly emitted W128 integer_{op_label}<{label}>"
+            );
+            assert!(
+                fd_item.zombies.is_empty(),
+                "fast_dev {fd_name:?} emitted zombies"
+            );
+            Some(fd_item.js)
+        }
+        crate::lower::fast_dev::FastDevOutcome::Fallback => {
+            assert!(
+                !expect_fast_dev,
+                "fast_dev should lower integer_{op_label}<{label}> directly"
+            );
+            None
+        }
+    };
+    (ssa_js, fd_js)
+}
+
+#[test]
+fn integer_min_max_lowers_and_executes_for_signed_and_unsigned_widths() {
+    use mires_object::jir::types::IntWidth;
+    use std::collections::BTreeMap;
+
+    let mut interns = Interns::new();
+    let min_name = interns.intern_str("integer_min");
+    let max_name = interns.intern_str("integer_max");
+
+    let specs: &[(&str, u128, bool, IntWidth, u64)] = &[
+        ("i8", 1, true, IntWidth::W8, 1),
+        ("u8", 2, false, IntWidth::W8, 1),
+        ("i32", 3, true, IntWidth::W32, 4),
+        ("u32", 4, false, IntWidth::W32, 4),
+        ("i64", 5, true, IntWidth::W64, 8),
+        ("u64", 6, false, IntWidth::W64, 8),
+        ("i128", 7, true, IntWidth::W128, 16),
+        ("u128", 8, false, IntWidth::W128, 16),
+    ];
+    for &(_, id, signed, width, size) in specs {
+        interns
+            .types
+            .insert(mk_desc(id, TypeKind::Integer { signed, width }, size));
+    }
+
+    let items = host::ItemIndex::new();
+    let vtables = unsize::VtableIndex::new();
+    let link_table = BTreeMap::new();
+    let mut emitted = Vec::new();
+    for &(label, id, _, _, _) in specs {
+        for (op_label, op_sym) in [("min", min_name), ("max", max_name)] {
+            let (ssa_js, fd_js) = lower_integer_min_max_pair(
+                &interns,
+                &items,
+                &vtables,
+                &link_table,
+                (label, TypeId(id)),
+                (op_label, op_sym),
+            );
+            emitted.push(ssa_js);
+            if let Some(fd) = fd_js {
+                emitted.push(fd);
+            }
+        }
+    }
+
+    let script = format!(
+        "{shim}\n{code}\n\
+         const eq = (a, b, msg) => {{ if (a !== b) throw new Error(msg + ': ' + a + ' !== ' + b); }};\n\
+         for (const p of ['ssa', 'fd']) {{\n\
+           const f = (k) => eval(p + '_' + k);\n\
+           eq(f('min_i8')(-128, 127), -128, p + ' min_i8');\n\
+           eq(f('max_i8')(-128, 127), 127, p + ' max_i8');\n\
+           eq(f('min_u8')(255, 0), 0, p + ' min_u8');\n\
+           eq(f('max_u8')(255, 0), 255, p + ' max_u8');\n\
+           eq(f('min_i32')(-2147483648, 2147483647), -2147483648, p + ' min_i32');\n\
+           eq(f('max_i32')(-2147483648, 2147483647), 2147483647, p + ' max_i32');\n\
+           eq(f('min_u32')(0x80000000, 1), 1, p + ' min_u32 high bit');\n\
+           eq(f('max_u32')(0x80000000, 1), 0x80000000, p + ' max_u32 high bit');\n\
+           eq(f('min_u32')(0xffffffff, 0x7fffffff), 0x7fffffff, p + ' min_u32 max');\n\
+           eq(f('max_u32')(0xffffffff, 0x7fffffff), 0xffffffff, p + ' max_u32 max');\n\
+           eq(f('min_i64')(-9223372036854775808n, 9223372036854775807n), -9223372036854775808n, p + ' min_i64');\n\
+           eq(f('max_i64')(-9223372036854775808n, 9223372036854775807n), 9223372036854775807n, p + ' max_i64');\n\
+           eq(f('min_i64')(-1n, 0n), -1n, p + ' min_i64 -1/0');\n\
+           eq(f('max_i64')(-1n, 0n), 0n, p + ' max_i64 -1/0');\n\
+           eq(f('min_i64')(0x1000000080000000n, 0x1000000000000001n), 0x1000000000000001n, p + ' min_i64 lo high-bit');\n\
+           eq(f('max_i64')(0x1000000080000000n, 0x1000000000000001n), 0x1000000080000000n, p + ' max_i64 lo high-bit');\n\
+           eq(f('min_u64')(0xffffffffffffffffn, 0n), 0n, p + ' min_u64');\n\
+           eq(f('max_u64')(0xffffffffffffffffn, 0n), 0xffffffffffffffffn, p + ' max_u64');\n\
+           eq(f('min_u64')(0x8000000000000000n, 0x7fffffffffffffffn), 0x7fffffffffffffffn, p + ' min_u64 sign bit');\n\
+           eq(f('max_u64')(0x8000000000000000n, 0x7fffffffffffffffn), 0x8000000000000000n, p + ' max_u64 sign bit');\n\
+         }}\n\
+         eq(ssa_min_i128(-(1n << 127n), (1n << 127n) - 1n), -(1n << 127n), 'ssa min_i128');\n\
+         eq(ssa_max_i128(-(1n << 127n), (1n << 127n) - 1n), (1n << 127n) - 1n, 'ssa max_i128');\n\
+         eq(ssa_min_u128((1n << 128n) - 1n, 1n), 1n, 'ssa min_u128');\n\
+         eq(ssa_max_u128((1n << 128n) - 1n, 1n), (1n << 128n) - 1n, 'ssa max_u128');\n\
+         console.log('OK');\n",
+        shim = crate::runtime_shim::SHIM,
+        code = emitted.join("\n"),
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "stderr: {}\nscript:\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}
+
+#[test]
+fn abort_immediate_lowers_to_js_abort_in_ssa_and_fast_dev() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::{
+        BasicBlock, Call, CallSemantic, Callee, Local, LocalId, LocalRole, Place, Terminator,
+        Unwind,
+    };
+    use std::collections::BTreeMap;
+
+    let mut interns = Interns::new();
+    let abort_name = interns.intern_str("abort_immediate");
+    let never = TypeId(1);
+    interns.types.insert(mk_desc(1, TypeKind::Never, 0));
+
+    let item_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 43,
+            local_hash: 1,
+        },
+        instantiation: 1,
+    };
+    let sig = Signature {
+        arguments: Vec::new(),
+        result: never,
+        abi: abi_params(0),
+    };
+    let func = Func {
+        item: item_id,
+        sig: sig.clone(),
+        cells: IndexVec::new(),
+        values: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: vec![Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Intrinsic {
+                    name: abort_name,
+                    types: Vec::new(),
+                    fallback: None,
+                    args: Vec::new(),
+                    track_caller: super::CallerLocation::None,
+                },
+            }],
+            term: RTerm::Unreachable,
+        }]),
+    };
+
+    let body = Body::Function(FnBody {
+        item: item_id,
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+        semantic: BodySemantic::Ordinary,
+        signature: sig.clone(),
+    });
+    let js_name = JsName::new("crash_ssa".to_owned());
+    let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+    let opts = Opts::default();
+    let items = host::ItemIndex::new();
+    let vtables = unsize::VtableIndex::new();
+    let input = LowerInput {
+        name: &js_name,
+        summary: &summary,
+        body: crate::item::BodyRef::Decoded(&body),
+        origins: None,
+        interns: &interns,
+        table: &interns.types,
+        opts: &opts,
+        items: &items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables: &vtables,
+        phase: crate::lower::LoweringPhase::BuildOnly,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: None,
+        nested_clone: NestedClone::default(),
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        track_panic_unwind: false,
+    };
+    let js = verify_and_lower(&input, &func);
+    assert!(
+        js.contains("__rt.js_abort(") && !js.contains("not supported"),
+        "abort_immediate must lower to __rt.js_abort in SSA:\n{js}"
+    );
+
+    let fn_body = FnBody {
+        item: item_id,
+        semantic: BodySemantic::Ordinary,
+        signature: sig,
+        locals: IndexVec::from(vec![Local {
+            role: LocalRole::Return,
+            ty: never,
+        }]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Call(Call {
+                callee: Callee::Intrinsic {
+                    name: abort_name,
+                    types: Vec::new(),
+                    fallback: None,
+                },
+                semantic: CallSemantic::Ordinary,
+                arguments: Vec::new(),
+                destination: Place {
+                    local: LocalId(0),
+                    projection: Vec::new(),
+                    ty: never,
+                },
+                target: None,
+                unwind: Unwind::Unreachable,
+                track_caller: super::CallerLocation::None,
+            }),
+        }]),
+    };
+    let fd_name = JsName::new("crash_fd".to_owned());
+    let fd_opts = Opts {
+        fast_dev: true,
+        ..Opts::default()
+    };
+    let link_table = BTreeMap::new();
+    let fd_input = crate::lower::fast_dev::FastDevInput {
+        name: &fd_name,
+        body: &fn_body,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        opts: &fd_opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &link_table,
+    };
+    match crate::lower::fast_dev::try_lower_fn(&fd_input) {
+        crate::lower::fast_dev::FastDevOutcome::Emitted(item) => {
+            assert!(
+                item.js.contains("__rt.js_abort(") && item.zombies.is_empty(),
+                "abort_immediate must lower to __rt.js_abort in fast_dev:\n{}",
+                item.js
+            );
+        }
+        crate::lower::fast_dev::FastDevOutcome::Fallback => {
+            panic!("fast_dev should lower abort_immediate directly");
+        }
+    }
+}

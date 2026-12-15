@@ -186,7 +186,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     fn closure_fn_pointer_shim(
         &mut self,
         definition: DefId,
-        arguments: ty::GenericArgsRef<'tcx>,
+        arguments: ty::GenericArgs<'tcx>,
     ) -> Option<DirectItemRef> {
         let tcx = self.tcx;
         let instance =
@@ -204,7 +204,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     fn fn_def_instance(
         &mut self,
         definition: DefId,
-        arguments: ty::Binder<'tcx, ty::GenericArgsRef<'tcx>>,
+        arguments: ty::Binder<'tcx, ty::GenericArgs<'tcx>>,
     ) -> Option<DirectItemRef> {
         let tcx = self.tcx;
         let arguments = arguments.no_bound_vars()?;
@@ -254,7 +254,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let js = self.js_facts(ty, &kind)?;
         if let ty::Adt(definition, arguments) = ty.kind() {
             if let TypeKind::Adt { kind: adt_kind, .. } = &kind {
-                self.record_export_schema(id, *definition, arguments, adt_kind);
+                self.record_export_schema(id, definition, arguments, adt_kind);
             }
         }
         Ok(TypeDescriptor {
@@ -276,7 +276,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         &mut self,
         id: TypeId,
         definition: ty::AdtDef<'tcx>,
-        arguments: ty::GenericArgsRef<'tcx>,
+        arguments: ty::GenericArgs<'tcx>,
         adt_kind: &AdtKind,
     ) {
         let Some(loaded) = self.namer.export_schema_loaded(definition.did()) else {
@@ -436,27 +436,27 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                     .collect::<Result<_, _>>()?,
             ),
             ty::Array(element, length) => TypeKind::Array {
-                element: self.type_id(*element)?,
+                element: self.type_id(element)?,
                 length: length
                     .try_to_target_usize(tcx)
                     .ok_or_else(|| EncodeDecline::ArrayLength { ty: type_name(ty) })?,
             },
-            ty::Slice(element) => TypeKind::Slice(self.type_id(*element)?),
+            ty::Slice(element) => TypeKind::Slice(self.type_id(element)?),
             ty::Ref(_, pointee, mutable) => TypeKind::Reference {
-                pointee: self.type_id(*pointee)?,
+                pointee: self.type_id(pointee)?,
                 mutable: mutable.is_mut(),
             },
             ty::RawPtr(pointee, mutable) => TypeKind::RawPointer {
-                pointee: self.type_id(*pointee)?,
+                pointee: self.type_id(pointee)?,
                 mutable: mutable.is_mut(),
             },
-            ty::Adt(definition, arguments) => self.adt_kind(ty, *definition, arguments)?,
-            ty::Foreign(definition) => TypeKind::Foreign(definition_id(tcx, *definition)),
+            ty::Adt(definition, arguments) => self.adt_kind(ty, definition, arguments)?,
+            ty::Foreign(definition) => TypeKind::Foreign(definition_id(tcx, definition)),
             ty::FnDef(definition, arguments) => {
-                let sig = self.sig(ty.fn_sig(tcx), Some(*definition))?;
-                let instance = self.fn_def_instance(*definition, *arguments);
+                let sig = self.sig(ty.fn_sig(tcx), Some(definition))?;
+                let instance = self.fn_def_instance(definition, arguments);
                 TypeKind::FnDef {
-                    def: definition_id(tcx, *definition),
+                    def: definition_id(tcx, definition),
                     sig,
                     instance,
                 }
@@ -475,17 +475,18 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                     .collect(),
             },
             ty::Closure(definition, arguments) => TypeKind::Closure {
-                def: definition_id(tcx, *definition),
+                def: definition_id(tcx, definition),
                 upvars: self.upvars(arguments.as_closure().upvar_tys())?,
-                fn_pointer_shim: self.closure_fn_pointer_shim(*definition, arguments),
+                fn_pointer_shim: self.closure_fn_pointer_shim(definition, arguments),
             },
             ty::CoroutineClosure(definition, arguments) => TypeKind::CoroutineClosure {
-                def: definition_id(tcx, *definition),
+                def: definition_id(tcx, definition),
                 upvars: self.upvars(arguments.as_coroutine_closure().upvar_tys())?,
             },
-            ty::Coroutine(definition, arguments) => self.coroutine_kind(*definition, arguments)?,
-            ty::Pat(base, _) => TypeKind::Pattern(self.type_id(*base)?),
-            ty::Alias(..)
+            ty::Coroutine(definition, arguments) => self.coroutine_kind(definition, arguments)?,
+            ty::Pat(base, _) => TypeKind::Pattern(self.type_id(base)?),
+            ty::View(..)
+            | ty::Alias(..)
             | ty::Param(_)
             | ty::Bound(..)
             | ty::Placeholder(_)
@@ -552,7 +553,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         &mut self,
         ty: Ty<'tcx>,
         definition: ty::AdtDef<'tcx>,
-        arguments: ty::GenericArgsRef<'tcx>,
+        arguments: ty::GenericArgs<'tcx>,
     ) -> Result<TypeKind, EncodeDecline> {
         let tcx = self.tcx;
         let args = arguments
@@ -659,7 +660,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     fn coroutine_kind(
         &mut self,
         definition: DefId,
-        arguments: ty::GenericArgsRef<'tcx>,
+        arguments: ty::GenericArgs<'tcx>,
     ) -> Result<TypeKind, EncodeDecline> {
         let tcx = self.tcx;
         let upvars = self.upvars(arguments.as_coroutine().upvar_tys())?;
@@ -725,7 +726,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let shape = match layout {
             Some(layout) if layout.is_sized() => LayoutShape::Sized {
                 size: layout.size.bytes(),
-                align: NonZeroU64::new(layout.align.abi.bytes()).unwrap_or(NonZeroU64::MIN),
+                align: NonZeroU64::new(layout.align.bytes()).unwrap_or(NonZeroU64::MIN),
             },
             Some(layout) => {
                 // For an unsized struct, record the actual unpadded byte offset of its unsized tail
@@ -742,7 +743,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                     };
                 LayoutShape::Unsized {
                     prefix_size,
-                    align: NonZeroU64::new(layout.align.abi.bytes()).unwrap_or(NonZeroU64::MIN),
+                    align: NonZeroU64::new(layout.align.bytes()).unwrap_or(NonZeroU64::MIN),
                 }
             }
             None => LayoutShape::Unknown {
@@ -785,8 +786,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         };
         let enum_repr = value::jir_enum_repr(tcx, ty);
         let pointer_form = match ty.kind() {
-            ty::Ref(_, pointee, mutbl) => Some(self.pointer_form(*pointee, false, mutbl.is_mut())),
-            ty::RawPtr(pointee, mutbl) => Some(self.pointer_form(*pointee, true, mutbl.is_mut())),
+            ty::Ref(_, pointee, mutbl) => Some(self.pointer_form(pointee, false, mutbl.is_mut())),
+            ty::RawPtr(pointee, mutbl) => Some(self.pointer_form(pointee, true, mutbl.is_mut())),
             _ => None,
         };
         let fields = self.aggregate_fields(ty, kind)?;

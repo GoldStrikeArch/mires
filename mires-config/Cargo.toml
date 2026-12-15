@@ -5,7 +5,6 @@ edition = "2021"
 description = "Shared zero-heavy-dependency configuration types and toolchain helpers for mires"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GoldStrikeArch/mires"
-homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "config", "mires", "compiler"]
 categories = ["compilers", "development-tools"]
 

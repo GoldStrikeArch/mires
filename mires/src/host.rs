@@ -1528,19 +1528,49 @@ marker!(
     pub(crate) host_u8array_into_bytes(source: crate::JsUint8Array, destination: &mut [u8]),
     "mires.host.u8arrayintobytes"
 );
-marker!(host_is_undefined(value: JsValue) -> bool, "mires.host.isundefined");
+marker!(
+    host_is_undefined(value: JsValue) -> bool,
+    "mires.host.isundefined"
+);
 marker!(host_is_null(value: JsValue) -> bool, "mires.host.isnull");
 marker!(host_is_truthy(value: JsValue) -> bool, "mires.host.truthy");
-marker!(host_add(value: JsValue, other: JsValue) -> JsValue, "mires.host.add");
-marker!(host_strictly_equals(value: JsValue, other: JsValue) -> bool, "mires.host.stricteq");
-marker!(host_is_boolean(value: JsValue) -> bool, "mires.host.isboolean");
-marker!(host_is_number(value: JsValue) -> bool, "mires.host.isnumber");
-marker!(host_is_string(value: JsValue) -> bool, "mires.host.isstring");
-marker!(host_is_function(value: JsValue) -> bool, "mires.host.isfunction");
-marker!(host_is_object(value: JsValue) -> bool, "mires.host.isobject");
+marker!(
+    host_add(value: JsValue, other: JsValue) -> JsValue,
+    "mires.host.add"
+);
+marker!(
+    host_strictly_equals(value: JsValue, other: JsValue) -> bool,
+    "mires.host.stricteq"
+);
+marker!(
+    host_is_boolean(value: JsValue) -> bool,
+    "mires.host.isboolean"
+);
+marker!(
+    host_is_number(value: JsValue) -> bool,
+    "mires.host.isnumber"
+);
+marker!(
+    host_is_string(value: JsValue) -> bool,
+    "mires.host.isstring"
+);
+marker!(
+    host_is_function(value: JsValue) -> bool,
+    "mires.host.isfunction"
+);
+marker!(
+    host_is_object(value: JsValue) -> bool,
+    "mires.host.isobject"
+);
 marker!(host_is_error(value: JsValue) -> bool, "mires.host.iserror");
-marker!(host_is_bigint(value: JsValue) -> bool, "mires.host.isbigint");
-marker!(host_is_integer(value: JsValue) -> bool, "mires.host.isinteger");
+marker!(
+    host_is_bigint(value: JsValue) -> bool,
+    "mires.host.isbigint"
+);
+marker!(
+    host_is_integer(value: JsValue) -> bool,
+    "mires.host.isinteger"
+);
 marker!(
     host_bigint_range(value: JsValue, min: JsValue, max: JsValue) -> bool,
     "mires.host.bigintrange"

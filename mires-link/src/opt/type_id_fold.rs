@@ -42,8 +42,9 @@ const MAX_LOCAL_ROUNDS: usize = 8;
 /// Extracts `(type_id, 128_bit_hash)` from a constant `TypeId` tree.
 ///
 /// Matches `core::any::TypeId`'s representation as nested single-field aggregates around 4
-/// pointer-sized `GlobalReference::Type(ty)` chunks (carrying the 32-bit LE words of
-/// `tcx.type_id_hash(ty)` in `offset`), as well as a direct single `GlobalReference::Type(ty)`
+/// pointer-sized words — either all 4 carrying `GlobalReference::Type(ty)` provenance (rustc
+/// <= 1.99) or `GlobalReference::Type(ty)` on word 0 followed by raw `ConstTree::Address` hash
+/// words on words 1..4 (rustc 1.102+) — as well as a direct single `GlobalReference::Type(ty)`
 /// leaf.
 pub(crate) fn extract_const_type_id(tree: &ConstTree) -> Option<(TypeId, u128)> {
     let mut cur = tree;
@@ -63,21 +64,24 @@ pub(crate) fn extract_const_type_id(tree: &ConstTree) -> Option<(TypeId, u128)> 
                 let mut target_ty: Option<TypeId> = None;
                 let mut bits = 0u128;
                 for (i, field) in fields.iter().enumerate() {
-                    let ConstTree::Global {
-                        target: GlobalReference::Type(ty),
-                        offset,
-                    } = field
-                    else {
-                        return None;
-                    };
-                    if let Some(prev) = target_ty {
-                        if prev != *ty {
-                            return None;
+                    let offset = match field {
+                        ConstTree::Global {
+                            target: GlobalReference::Type(ty),
+                            offset,
+                        } => {
+                            if let Some(prev) = target_ty {
+                                if prev != *ty {
+                                    return None;
+                                }
+                            } else {
+                                target_ty = Some(*ty);
+                            }
+                            *offset
                         }
-                    } else {
-                        target_ty = Some(*ty);
-                    }
-                    bits |= u128::from(*offset as u32) << (i * 32);
+                        ConstTree::Address(offset) if i > 0 && target_ty.is_some() => *offset,
+                        _ => return None,
+                    };
+                    bits |= u128::from(offset as u32) << (i * 32);
                 }
                 return Some((target_ty?, bits));
             }
@@ -1417,5 +1421,29 @@ mod tests {
             !has_dead_assert,
             "dead TypeId branch should have been pruned from caller"
         );
+    }
+
+    #[test]
+    fn extract_const_type_id_handles_first_word_provenance_and_trailing_addresses() {
+        let ty = TypeId(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
+        let tree = ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![
+            ConstTree::Global {
+                target: GlobalReference::Type(ty),
+                offset: 0xddee_ff00,
+            },
+            ConstTree::Address(0x99aa_bbcc),
+            ConstTree::Address(0x5566_7788),
+            ConstTree::Address(0x1122_3344),
+        ])]);
+        assert_eq!(extract_const_type_id(&tree), Some((ty, ty.0)));
+
+        // Four bare addresses without provenance on word 0 must not be mistaken for a TypeId.
+        let bare = ConstTree::Aggregate(vec![
+            ConstTree::Address(1),
+            ConstTree::Address(2),
+            ConstTree::Address(3),
+            ConstTree::Address(4),
+        ]);
+        assert_eq!(extract_const_type_id(&bare), None);
     }
 }

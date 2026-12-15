@@ -123,7 +123,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         let origin = self.origin(
             OriginKind::Terminator,
             self.mir.basic_blocks[mir::START_BLOCK]
-                .terminator()
+                .terminator
                 .source_info,
             None,
         );
@@ -179,7 +179,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         tcx,
                         self.monomorphize(arg.node.ty(&self.mir.local_decls, tcx)),
                     );
-                    if let ty::FnDef(def, fn_args) = *runtime_ty.kind() {
+                    if let ty::FnDef(def, fn_args) = runtime_ty.kind() {
                         if let Some(Ok(Some(inst))) = fn_args
                             .no_bound_vars()
                             .map(|a| Instance::try_resolve(tcx, typing_env(), def, a))
@@ -192,7 +192,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 }
             }
         }
-        let link_section = match *function_ty.kind() {
+        let link_section = match function_ty.kind() {
             ty::FnDef(definition, _) => tcx.codegen_fn_attrs(definition).link_section,
             _ => None,
         };
@@ -380,7 +380,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         function_ty: Ty<'tcx>,
     ) -> Result<ResolvedCallee<'tcx>, EncodeDecline> {
         let tcx = self.tcx();
-        let ty::FnDef(definition, arguments) = *function_ty.kind() else {
+        let ty::FnDef(definition, arguments) = function_ty.kind() else {
             return self.indirect_callee(func, function_ty);
         };
         if tcx.is_foreign_item(definition) {
@@ -416,10 +416,16 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         let mut tracks_caller = instance.def.requires_caller_location(tcx);
         let callee = match instance.def {
             ty::InstanceKind::Intrinsic(def_id) => {
-                let must_override = tcx
-                    .intrinsic(def_id)
-                    .is_some_and(|intrinsic| intrinsic.must_be_overridden);
-                let fallback = if !must_override && tcx.is_mir_available(def_id) {
+                let is_replaced = tcx.intrinsic(def_id).is_some_and(|intrinsic| {
+                    intrinsic.must_be_overridden
+                        || (!tcx.sess.opts.unstable_opts.force_intrinsic_fallback
+                            && matches!(
+                                intrinsic.name,
+                                ty::Intrinsic::Rustc(sym_name)
+                                    if tcx.sess.replaced_rustc_intrinsics.contains(&sym_name)
+                            ))
+                });
+                let fallback = if !is_replaced && tcx.is_mir_available(def_id) {
                     let fallback = Instance::new_raw(def_id, instance.args);
                     Some(self.core.direct_item(fallback))
                 } else {
@@ -446,12 +452,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         self.core.types.record_type_name(*argument)?;
                     }
                 }
-                let encoded_name =
-                    if name.as_str() == "overflow_checks" && tcx.sess.overflow_checks() {
-                        "overflow_checks_on"
-                    } else {
-                        name.as_str()
-                    };
+                let encoded_name = canonical_intrinsic_name(tcx, name.as_str(), &arguments);
                 Callee::Intrinsic {
                     name: self.core.types.str(encoded_name),
                     types,
@@ -481,7 +482,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         resolved: Option<Instance<'tcx>>,
     ) -> CallSemantic {
         let tcx = self.tcx();
-        let ty::FnDef(definition, arguments) = *function_ty.kind() else {
+        let ty::FnDef(definition, arguments) = function_ty.kind() else {
             return CallSemantic::Ordinary;
         };
         let Some(arguments) = arguments.no_bound_vars() else {
@@ -541,7 +542,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
     ) -> Result<Option<HostPayload>, EncodeDecline> {
         let tcx = self.tcx();
-        let ty::FnDef(definition, _) = *function_ty.kind() else {
+        let ty::FnDef(definition, _) = function_ty.kind() else {
             return Ok(None);
         };
         Ok(match marker {
@@ -656,7 +657,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         let tcx = self.tcx();
         if tcx
             .lang_items()
-            .get(rustc_hir::LangItem::PanicLocation)
+            .get(rustc_attr_ir::LangItem::PanicLocation)
             .is_some()
         {
             self.type_id(tcx.caller_location_ty())?;
@@ -728,7 +729,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 }
             }
             let peeled = crate::value::peel_transparent(tcx, arg_ty);
-            match *peeled.kind() {
+            match peeled.kind() {
                 ty::Closure(def, cl_args) => {
                     let inst = Instance::new_raw(def, cl_args);
                     self.core
@@ -751,6 +752,129 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     }
 }
 
+fn canonical_intrinsic_name<'a, 'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    name: &'a str,
+    type_args: &[Ty<'tcx>],
+) -> &'a str {
+    if name == "overflow_checks" && tcx.sess.overflow_checks() {
+        return "overflow_checks_on";
+    }
+    if name == "abort_immediate" {
+        return "abort";
+    }
+    if let Some(ty) = type_args.first() {
+        if let ty::Float(float_ty) = ty.kind() {
+            if let Some(suffixed) = canonical_float_intrinsic_name(name, float_ty) {
+                return suffixed;
+            }
+        }
+    }
+    name
+}
+
+/// Normalizes Rust 1.102+ generic float intrinsics (`sqrt::<f32>`, `powf::<f64>`,
+/// `round_ties_even::<f32>`, etc.) to the canonical suffixed JIR intrinsic names consumed by
+/// `mires-link` and `mires-jsast`, keeping the JIR-S wire schema unchanged.
+fn canonical_float_intrinsic_name(name: &str, float_ty: ty::FloatTy) -> Option<&'static str> {
+    use ty::FloatTy::{F128, F16, F32, F64};
+    Some(match (name, float_ty) {
+        ("sqrt", F16) => "sqrtf16",
+        ("sqrt", F32) => "sqrtf32",
+        ("sqrt", F64) => "sqrtf64",
+        ("sqrt", F128) => "sqrtf128",
+        ("powi", F16) => "powif16",
+        ("powi", F32) => "powif32",
+        ("powi", F64) => "powif64",
+        ("powi", F128) => "powif128",
+        ("sin", F16) => "sinf16",
+        ("sin", F32) => "sinf32",
+        ("sin", F64) => "sinf64",
+        ("sin", F128) => "sinf128",
+        ("cos", F16) => "cosf16",
+        ("cos", F32) => "cosf32",
+        ("cos", F64) => "cosf64",
+        ("cos", F128) => "cosf128",
+        ("powf", F16) => "powf16",
+        ("powf", F32) => "powf32",
+        ("powf", F64) => "powf64",
+        ("powf", F128) => "powf128",
+        ("exp", F16) => "expf16",
+        ("exp", F32) => "expf32",
+        ("exp", F64) => "expf64",
+        ("exp", F128) => "expf128",
+        ("exp2", F16) => "exp2f16",
+        ("exp2", F32) => "exp2f32",
+        ("exp2", F64) => "exp2f64",
+        ("exp2", F128) => "exp2f128",
+        ("log", F16) => "logf16",
+        ("log", F32) => "logf32",
+        ("log", F64) => "logf64",
+        ("log", F128) => "logf128",
+        ("log10", F16) => "log10f16",
+        ("log10", F32) => "log10f32",
+        ("log10", F64) => "log10f64",
+        ("log10", F128) => "log10f128",
+        ("log2", F16) => "log2f16",
+        ("log2", F32) => "log2f32",
+        ("log2", F64) => "log2f64",
+        ("log2", F128) => "log2f128",
+        ("fma", F16) => "fmaf16",
+        ("fma", F32) => "fmaf32",
+        ("fma", F64) => "fmaf64",
+        ("fma", F128) => "fmaf128",
+        ("fmuladd", F16) => "fmuladdf16",
+        ("fmuladd", F32) => "fmuladdf32",
+        ("fmuladd", F64) => "fmuladdf64",
+        ("fmuladd", F128) => "fmuladdf128",
+        ("floor", F16) => "floorf16",
+        ("floor", F32) => "floorf32",
+        ("floor", F64) => "floorf64",
+        ("floor", F128) => "floorf128",
+        ("ceil", F16) => "ceilf16",
+        ("ceil", F32) => "ceilf32",
+        ("ceil", F64) => "ceilf64",
+        ("ceil", F128) => "ceilf128",
+        ("trunc", F16) => "truncf16",
+        ("trunc", F32) => "truncf32",
+        ("trunc", F64) => "truncf64",
+        ("trunc", F128) => "truncf128",
+        ("round", F16) => "roundf16",
+        ("round", F32) => "roundf32",
+        ("round", F64) => "roundf64",
+        ("round", F128) => "roundf128",
+        ("round_ties_even", F16) => "round_ties_even_f16",
+        ("round_ties_even", F32) => "round_ties_even_f32",
+        ("round_ties_even", F64) => "round_ties_even_f64",
+        ("round_ties_even", F128) => "round_ties_even_f128",
+        ("minimum", F16) => "minimumf16",
+        ("minimum", F32) => "minimumf32",
+        ("minimum", F64) => "minimumf64",
+        ("minimum", F128) => "minimumf128",
+        ("maximum", F16) => "maximumf16",
+        ("maximum", F32) => "maximumf32",
+        ("maximum", F64) => "maximumf64",
+        ("maximum", F128) => "maximumf128",
+        ("minimum_number_nsz", F16) => "minimum_number_nsz_f16",
+        ("minimum_number_nsz", F32) => "minimum_number_nsz_f32",
+        ("minimum_number_nsz", F64) => "minimum_number_nsz_f64",
+        ("minimum_number_nsz", F128) => "minimum_number_nsz_f128",
+        ("maximum_number_nsz", F16) => "maximum_number_nsz_f16",
+        ("maximum_number_nsz", F32) => "maximum_number_nsz_f32",
+        ("maximum_number_nsz", F64) => "maximum_number_nsz_f64",
+        ("maximum_number_nsz", F128) => "maximum_number_nsz_f128",
+        ("fabs", F16) => "fabsf16",
+        ("fabs", F32) => "fabsf32",
+        ("fabs", F64) => "fabsf64",
+        ("fabs", F128) => "fabsf128",
+        ("copysign", F16) => "copysignf16",
+        ("copysign", F32) => "copysignf32",
+        ("copysign", F64) => "copysignf64",
+        ("copysign", F128) => "copysignf128",
+        _ => return None,
+    })
+}
+
 fn call_semantic_for_operation(operation: StandardOperation) -> CallSemantic {
     // Proven format sinks are inlined by the format kernel; keeping those calls Ordinary lets a
     // user function join a native String region without staging `format` itself.
@@ -764,5 +888,71 @@ fn call_semantic_for_operation(operation: StandardOperation) -> CallSemantic {
         | StandardOperation::F64FromStr
         | StandardOperation::F32FromStr => CallSemantic::Ordinary,
         other => CallSemantic::Standard(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_float_intrinsic_name;
+    use rustc_middle::ty::FloatTy;
+
+    #[test]
+    fn canonical_float_intrinsic_names_match_mires_link_spelling() {
+        let cases = [
+            ("sqrt", "sqrtf32", "sqrtf64"),
+            ("powi", "powif32", "powif64"),
+            ("sin", "sinf32", "sinf64"),
+            ("cos", "cosf32", "cosf64"),
+            ("powf", "powf32", "powf64"),
+            ("exp", "expf32", "expf64"),
+            ("exp2", "exp2f32", "exp2f64"),
+            ("log", "logf32", "logf64"),
+            ("log10", "log10f32", "log10f64"),
+            ("log2", "log2f32", "log2f64"),
+            ("fma", "fmaf32", "fmaf64"),
+            ("fmuladd", "fmuladdf32", "fmuladdf64"),
+            ("floor", "floorf32", "floorf64"),
+            ("ceil", "ceilf32", "ceilf64"),
+            ("trunc", "truncf32", "truncf64"),
+            ("round", "roundf32", "roundf64"),
+            (
+                "round_ties_even",
+                "round_ties_even_f32",
+                "round_ties_even_f64",
+            ),
+            ("minimum", "minimumf32", "minimumf64"),
+            ("maximum", "maximumf32", "maximumf64"),
+            (
+                "minimum_number_nsz",
+                "minimum_number_nsz_f32",
+                "minimum_number_nsz_f64",
+            ),
+            (
+                "maximum_number_nsz",
+                "maximum_number_nsz_f32",
+                "maximum_number_nsz_f64",
+            ),
+            ("fabs", "fabsf32", "fabsf64"),
+            ("copysign", "copysignf32", "copysignf64"),
+        ];
+        for (generic, expected_f32, expected_f64) in cases {
+            assert_eq!(
+                canonical_float_intrinsic_name(generic, FloatTy::F32),
+                Some(expected_f32)
+            );
+            assert_eq!(
+                canonical_float_intrinsic_name(generic, FloatTy::F64),
+                Some(expected_f64)
+            );
+            assert!(canonical_float_intrinsic_name(generic, FloatTy::F16)
+                .is_some_and(|s| s.ends_with("f16")));
+            assert!(canonical_float_intrinsic_name(generic, FloatTy::F128)
+                .is_some_and(|s| s.ends_with("f128")));
+        }
+        assert_eq!(
+            canonical_float_intrinsic_name("fadd_fast", FloatTy::F32),
+            None
+        );
+        assert_eq!(canonical_float_intrinsic_name("scalbn", FloatTy::F64), None);
     }
 }

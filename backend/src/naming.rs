@@ -169,7 +169,7 @@ impl<'tcx> Namer<'tcx> {
         with_no_trimmed_paths!(format!("{c}"))
     }
 
-    fn stable_generic_args(&self, args: &[ty::GenericArg<'tcx>]) -> String {
+    fn stable_generic_args(&self, args: ty::GenericArgs<'tcx>) -> String {
         let parts: Vec<String> = args
             .iter()
             .filter_map(|arg| match arg.kind() {
@@ -206,44 +206,44 @@ impl<'tcx> Namer<'tcx> {
                     self.stable_generic_args(generics)
                 )
             }
-            ty::Foreign(def_id) => self.stem(*def_id),
+            ty::Foreign(def_id) => self.stem(def_id),
             ty::Closure(def_id, generics) => {
                 format!(
                     "{}{}",
-                    self.stem(*def_id),
+                    self.stem(def_id),
                     self.stable_generic_args(generics)
                 )
             }
             ty::FnDef(def_id, generics) => format!(
                 "{}{}",
-                self.stem(*def_id),
+                self.stem(def_id),
                 self.stable_generic_args(generics.skip_binder())
             ),
             ty::Coroutine(def_id, generics) => {
                 format!(
                     "{}{}",
-                    self.stem(*def_id),
+                    self.stem(def_id),
                     self.stable_generic_args(generics)
                 )
             }
             ty::CoroutineClosure(def_id, generics) => {
                 format!(
                     "{}{}",
-                    self.stem(*def_id),
+                    self.stem(def_id),
                     self.stable_generic_args(generics)
                 )
             }
             ty::Ref(_, inner, mutability) => {
-                format!("&{}{}", mutability.prefix_str(), self.stable_ty(*inner))
+                format!("&{}{}", mutability.prefix_str(), self.stable_ty(inner))
             }
             ty::RawPtr(inner, mutability) => {
-                format!("*{} {}", mutability.ptr_str(), self.stable_ty(*inner))
+                format!("*{} {}", mutability.ptr_str(), self.stable_ty(inner))
             }
-            ty::Slice(element) => format!("[{}]", self.stable_ty(*element)),
+            ty::Slice(element) => format!("[{}]", self.stable_ty(element)),
             ty::Array(element, len) => {
-                format!("[{};{}]", self.stable_ty(*element), self.stable_const(*len))
+                format!("[{};{}]", self.stable_ty(element), self.stable_const(len))
             }
-            ty::Pat(base, _) => self.stable_ty(*base),
+            ty::Pat(base, _) => self.stable_ty(base),
             ty::Tuple(elements) => {
                 let parts: Vec<String> = elements
                     .iter()
@@ -425,11 +425,9 @@ impl<'tcx> Namer<'tcx> {
         }
         let attrs = self.tcx.codegen_fn_attrs(def_id);
         attrs.symbol_name.is_some()
-            || attrs.flags.intersects(
-                CodegenFnAttrFlags::NO_MANGLE
-                    | CodegenFnAttrFlags::USED_COMPILER
-                    | CodegenFnAttrFlags::USED_LINKER,
-            )
+            || attrs
+                .flags
+                .intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER)
     }
 
     /// The exact name of an item that [keeps its symbol](Namer::has_fixed_name), validated as a

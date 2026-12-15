@@ -568,7 +568,7 @@ fn emit_intrinsic_call(
         | "prefetch_read_instruction"
         | "prefetch_write_instruction" => None,
         "forget" => Some("undefined".to_owned()),
-        "abort" => {
+        "abort" | "abort_immediate" => {
             em.record_rt();
             let _ = writeln!(
                 em.out,
@@ -604,6 +604,19 @@ fn emit_intrinsic_call(
             let t = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
             let f = expr::emit_operand(em, op_indent, call.arguments.get(2)?)?;
             Some(format!("(({c}) ? ({t}) : ({f}))"))
+        }
+        "integer_min" | "integer_max" => {
+            let lhs = expr::emit_operand(em, op_indent, call.arguments.first()?)?;
+            let rhs = expr::emit_operand(em, op_indent, call.arguments.get(1)?)?;
+            let a = em.alloc_temp();
+            let b = em.alloc_temp();
+            let _ = writeln!(em.out, "{op_indent}{a} = {lhs};");
+            let _ = writeln!(em.out, "{op_indent}{b} = {rhs};");
+            if name == "integer_min" {
+                Some(format!("({a} < {b} ? {a} : {b})"))
+            } else {
+                Some(format!("({a} < {b} ? {b} : {a})"))
+            }
         }
         "is_val_statically_known" | "ub_checks" | "contract_checks" | "overflow_checks" => {
             Some("false".to_owned())

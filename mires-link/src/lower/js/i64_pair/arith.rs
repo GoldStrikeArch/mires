@@ -1148,3 +1148,23 @@ pub fn saturating_pair(
     )
     .into_pair()
 }
+
+/// Computes `(lo, hi)` for `integer_min` / `integer_max`.
+pub fn min_max_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    is_max: bool,
+    signed: bool,
+    a: (Expr, Expr),
+    b: (Expr, Expr),
+) -> (Expr, Expr) {
+    let a = I64PairExpr::from_pair(a).materialize(cx, stmts);
+    let b = I64PairExpr::from_pair(b).materialize(cx, stmts);
+    let cmp_op = if is_max { BinaryOp::Gt } else { BinaryOp::Lt };
+    let cmp = cmp_pair_typed(cx, stmts, cmp_op, signed, a.clone(), b.clone());
+    let pick_a = materialize(cx, stmts, cmp);
+    (
+        jsast::cond(pick_a.clone(), a.lo.into_expr(), b.lo.into_expr()),
+        jsast::cond(pick_a, a.hi.into_expr(), b.hi.into_expr()),
+    )
+}

@@ -2882,3 +2882,86 @@ fn uninitialized_zst_array_partial_move_drop_agrees_between_semantic_and_repr() 
         "JIR-S and JIR-R must agree on partial-move ZST array subslice and index drops"
     );
 }
+
+#[test]
+fn integer_min_max_intrinsics_cover_signed_and_unsigned_widths() {
+    let interns = Interns::new();
+    let mut heap = Heap::new();
+    let eval_pair = |name: &str, a: Value, b: Value, heap: &mut Heap| {
+        eval::intrinsic(name, &[], &[a, b], None, &interns.types, heap).unwrap()
+    };
+
+    let i8v = |v: i8| Value::from_int(v as u128, IntWidth::W8, true);
+    let u8v = |v: u8| Value::from_int(u128::from(v), IntWidth::W8, false);
+    let i32v = |v: i32| Value::from_int(v as u128, IntWidth::W32, true);
+    let u32v = |v: u32| Value::from_int(u128::from(v), IntWidth::W32, false);
+    let i64v = |v: i64| Value::from_int(v as u128, IntWidth::W64, true);
+    let u64v = |v: u64| Value::from_int(u128::from(v), IntWidth::W64, false);
+    let i128v = |v: i128| Value::from_int(v as u128, IntWidth::W128, true);
+    let u128v = |v: u128| Value::from_int(v, IntWidth::W128, false);
+
+    assert_eq!(
+        eval_pair("integer_min", i8v(-128), i8v(127), &mut heap),
+        i8v(-128)
+    );
+    assert_eq!(
+        eval_pair("integer_max", i8v(-128), i8v(127), &mut heap),
+        i8v(127)
+    );
+    assert_eq!(
+        eval_pair("integer_min", u8v(255), u8v(0), &mut heap),
+        u8v(0)
+    );
+    assert_eq!(
+        eval_pair("integer_max", u8v(255), u8v(0), &mut heap),
+        u8v(255)
+    );
+    assert_eq!(
+        eval_pair("integer_min", i32v(-5), i32v(3), &mut heap),
+        i32v(-5)
+    );
+    assert_eq!(
+        eval_pair("integer_max", i32v(-5), i32v(3), &mut heap),
+        i32v(3)
+    );
+    assert_eq!(
+        eval_pair("integer_min", u32v(u32::MAX), u32v(1), &mut heap),
+        u32v(1)
+    );
+    assert_eq!(
+        eval_pair("integer_max", u32v(u32::MAX), u32v(1), &mut heap),
+        u32v(u32::MAX)
+    );
+    assert_eq!(
+        eval_pair("integer_min", i64v(i64::MIN), i64v(i64::MAX), &mut heap),
+        i64v(i64::MIN)
+    );
+    assert_eq!(
+        eval_pair("integer_max", i64v(i64::MIN), i64v(i64::MAX), &mut heap),
+        i64v(i64::MAX)
+    );
+    assert_eq!(
+        eval_pair("integer_min", u64v(u64::MAX), u64v(0), &mut heap),
+        u64v(0)
+    );
+    assert_eq!(
+        eval_pair("integer_max", u64v(u64::MAX), u64v(0), &mut heap),
+        u64v(u64::MAX)
+    );
+    assert_eq!(
+        eval_pair("integer_min", i128v(i128::MIN), i128v(0), &mut heap),
+        i128v(i128::MIN)
+    );
+    assert_eq!(
+        eval_pair("integer_max", i128v(i128::MIN), i128v(0), &mut heap),
+        i128v(0)
+    );
+    assert_eq!(
+        eval_pair("integer_min", u128v(u128::MAX), u128v(0), &mut heap),
+        u128v(0)
+    );
+    assert_eq!(
+        eval_pair("integer_max", u128v(u128::MAX), u128v(0), &mut heap),
+        u128v(u128::MAX)
+    );
+}

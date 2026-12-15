@@ -9,7 +9,7 @@ direct scalar scans for both `memchr` and `memrchr` in this custom sysroot.
 
 --- a/library/core/src/slice/memchr.rs
 +++ b/library/core/src/slice/memchr.rs
-@@ -1,34 +1,11 @@
+@@ -1,33 +1,13 @@
  // Original implementation taken from rust-memchr.
  // Copyright 2015 Andrew Gallant, bluss and Nicolas Koch
  
@@ -36,16 +36,16 @@ direct scalar scans for both `memchr` and `memrchr` in this custom sysroot.
  #[must_use]
  pub const fn memchr(x: u8, text: &[u8]) -> Option<usize> {
 -    // Fast path for small slices.
--    if text.len() < 2 * USIZE_BYTES {
--        return memchr_naive(x, text);
--    }
--
--    memchr_aligned(x, text)
-+    memchr_naive(x, text)
- }
- 
- #[inline]
-@@ -47,115 +24,16 @@
+-    let result =
+-        if text.len() < 2 * USIZE_BYTES { memchr_naive(x, text) } else { memchr_aligned(x, text) };
++    let result = memchr_naive(x, text);
+     if let Some(index) = result {
+-        // SAFETY: Both implementations only return an index from within `text`.
++        // SAFETY: `memchr_naive` only returns an index from within `text`.
+         unsafe { crate::hint::assert_unchecked(index < text.len()) };
+     }
+     result
+@@ -49,125 +29,26 @@ const fn memchr_naive(x: u8, text: &[u8]) -> Option<usize> {
      None
  }
  
@@ -109,9 +109,20 @@ direct scalar scans for both `memchr` and `memrchr` in this custom sysroot.
 -}
 -
  /// Returns the last index matching the byte `x` in `text`.
-+#[inline]
+ #[inline]
  #[must_use]
  pub fn memrchr(x: u8, text: &[u8]) -> Option<usize> {
+-    let result = memrchr_aligned(x, text);
++    let result = memrchr_naive(x, text);
+     if let Some(index) = result {
+-        // SAFETY: `memrchr_aligned` only returns the index of a matching byte in `text`.
++        // SAFETY: `memrchr_naive` only returns the index of a matching byte in `text`.
+         unsafe { crate::hint::assert_unchecked(index < text.len()) };
+     }
+     result
+ }
+ 
+-fn memrchr_aligned(x: u8, text: &[u8]) -> Option<usize> {
 -    // Scan for a single byte value by reading two `usize` words at a time.
 -    //
 -    // Split `text` in three parts:
@@ -155,6 +166,8 @@ direct scalar scans for both `memchr` and `memrchr` in this custom sysroot.
 -            if zu || zv {
 -                break;
 -            }
++#[inline]
++fn memrchr_naive(x: u8, text: &[u8]) -> Option<usize> {
 +    let mut i = text.len();
 +    while i > 0 {
 +        i -= 1;

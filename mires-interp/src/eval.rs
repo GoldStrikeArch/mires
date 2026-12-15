@@ -86,28 +86,48 @@ pub fn zero_sized(ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
         TypeKind::Tuple(elements) if elements.is_empty() => Ok(Value::Unit),
         TypeKind::FnDef { .. } => Ok(Value::opaque(OpaqueKind::FnItem)),
         TypeKind::Never => Err(Trap::Ub("value of the never type")),
-        TypeKind::Adt { kind, .. } => {
-            let variant = 0;
-            let fields: Vec<TypeId> = match kind {
-                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                    fields.iter().map(|field| field.ty).collect()
+        TypeKind::Adt { kind, .. } => match kind {
+            AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                let fields = fields
+                    .iter()
+                    .map(|field| zero_sized(field.ty, table))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Value::Aggregate {
+                    ty,
+                    variant: 0,
+                    fields,
+                })
+            }
+            AdtKind::Enum { variants, .. } => {
+                for (idx, variant) in variants.iter().enumerate() {
+                    let mut built = Vec::with_capacity(variant.fields.len());
+                    let mut inhabited = true;
+                    for field in &variant.fields {
+                        match zero_sized(field.ty, table) {
+                            Ok(val) => built.push(val),
+                            Err(Trap::Ub(_)) => {
+                                inhabited = false;
+                                break;
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    if inhabited {
+                        return Ok(Value::Aggregate {
+                            ty,
+                            variant: idx as u32,
+                            fields: built,
+                        });
+                    }
                 }
-                AdtKind::Enum { variants, .. } => variants
-                    .first()
-                    .map(|variant| variant.fields.iter().map(|field| field.ty).collect())
-                    .unwrap_or_default(),
-                AdtKind::Opaque => Vec::new(),
-            };
-            let fields = fields
-                .into_iter()
-                .map(|field| zero_sized(field, table))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Value::Aggregate {
+                Err(Trap::Ub("value of an uninhabited enum"))
+            }
+            AdtKind::Opaque => Ok(Value::Aggregate {
                 ty,
-                variant,
-                fields,
-            })
-        }
+                variant: 0,
+                fields: Vec::new(),
+            }),
+        },
         TypeKind::Tuple(elements) => Ok(Value::Aggregate {
             ty,
             variant: 0,
@@ -119,7 +139,11 @@ pub fn zero_sized(ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
         TypeKind::Array { element, length } => Ok(Value::Aggregate {
             ty,
             variant: 0,
-            fields: vec![zero_sized(*element, table)?; *length as usize],
+            fields: if *length == 0 {
+                Vec::new()
+            } else {
+                vec![zero_sized(*element, table)?; *length as usize]
+            },
         }),
         TypeKind::Closure { upvars, .. } => Ok(Value::Aggregate {
             ty,
@@ -859,6 +883,17 @@ pub fn intrinsic(
                 }
             };
             Ok(Value::from_int(value as u128, width, signed))
+        }
+        "integer_min" | "integer_max" if args.len() == 2 => {
+            let (l, width, signed) = require_int(&args[0])?;
+            let (r, _, _) = require_int(&args[1])?;
+            let lt = if signed {
+                l < r
+            } else {
+                width.truncate(l as u128) < width.truncate(r as u128)
+            };
+            let chosen = if (name == "integer_min") == lt { l } else { r };
+            Ok(Value::from_int(chosen as u128, width, signed))
         }
         "ctlz" | "ctlz_nonzero" if args.len() == 1 => {
             let (v, width, _) = require_int(&args[0])?;

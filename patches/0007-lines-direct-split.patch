@@ -10,7 +10,7 @@ JavaScript output.
 
 --- a/library/core/src/str/iter.rs
 +++ b/library/core/src/str/iter.rs
-@@ -1174,7 +1174,19 @@ impl<'a> Iterator for Lines<'a> {
+@@ -1177,7 +1177,19 @@ impl<'a> Iterator for Lines<'a> {
  
      #[inline]
      fn next(&mut self) -> Option<&'a str> {

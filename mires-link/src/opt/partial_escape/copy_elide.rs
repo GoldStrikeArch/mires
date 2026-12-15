@@ -451,8 +451,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
                 let Some(&first_aj) = first_args.get(j) else {
                     continue;
                 };
-                for i in 0..j {
-                    let pi = block.params[i];
+                for (i, &pi) in block.params.iter().enumerate().take(j) {
                     let di = func.values[pi];
                     if di.ty != dj.ty || di.carrier != dj.carrier {
                         continue;

@@ -23,7 +23,7 @@ impl Intrinsic<'_, '_> {
 
     pub(super) fn control(&mut self, name: &str) -> Res<Option<Outcome>> {
         Ok(Some(match name {
-            "abort" => Outcome::Done(vec![jsast::expr_stmt(shim_call(
+            "abort" | "abort_immediate" => Outcome::Done(vec![jsast::expr_stmt(shim_call(
                 ShimHelper::JsAbort,
                 vec![jsast::string("mires: `abort` intrinsic")],
             ))]),

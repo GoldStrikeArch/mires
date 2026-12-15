@@ -13,28 +13,28 @@ ordinary `from_iter` impls, which collect into a fresh allocation.
 
 --- a/library/alloc/src/vec/in_place_collect.rs
 +++ b/library/alloc/src/vec/in_place_collect.rs
-@@ -172,6 +172,24 @@
-     // Require matching alignments because an alignment-changing realloc is inefficient on many
-     // system allocators and better implementations would require the unstable Allocator trait.
+@@ -174,6 +174,24 @@ const fn in_place_collectible<DEST, SRC>(
      if const { SRC::IS_ZST || DEST::IS_ZST || align_of::<SRC>() != align_of::<DEST>() } {
-+        return false;
-+    }
+         return false;
+     }
 +    // rustc_codegen_js: reuse the source allocation only when the element type stays the same.
 +    // Collecting in place reinterprets a heap block of `SRC` elements as one of `DEST` elements
 +    // while the rest of the source is still being read, and a block on this target is a
 +    // JavaScript array of one element representation, retyped at most once: the cast between the
 +    // two element pointers has an answer only when the two types share a representation. Use
-+    // `core::intrinsics::type_id` / `type_id_eq` for exact nominal type identity (which erases
++    // `core::intrinsics::reflection::type_id` / `type_id_eq` for exact nominal type identity (which erases
 +    // lifetimes — lifetimes do not change JS representation — and works for non-`'static` types
 +    // while distinguishing distinct types that share a `type_name`, such as two local `struct S`
 +    // definitions in the same function). Everything else collects into a fresh allocation.
 +    if const {
 +        size_of::<SRC>() != size_of::<DEST>()
-+            || !core::intrinsics::type_id_eq(
-+                core::intrinsics::type_id::<SRC>(),
-+                core::intrinsics::type_id::<DEST>(),
++            || !core::intrinsics::reflection::type_id_eq(
++                core::intrinsics::reflection::type_id::<SRC>(),
++                core::intrinsics::reflection::type_id::<DEST>(),
 +            )
 +    } {
-         return false;
-     }
++        return false;
++    }
  
+     match (step_merge, step_expand) {
+         (Some(step_merge), Some(step_expand)) => {

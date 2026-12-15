@@ -3824,6 +3824,7 @@ fn is_safe_non_memory_intrinsic(name: &str) -> bool {
             | "assume"
             | "cold_path"
             | "abort"
+            | "abort_immediate"
             | "unreachable"
             | "caller_location"
             | "type_id"

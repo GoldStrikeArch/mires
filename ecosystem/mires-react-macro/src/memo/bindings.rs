@@ -533,11 +533,7 @@ pub(super) fn is_worth_and_safe_to_memoize(
 
     // Any non-borrowing read of an expensive JS-exported prop (e.g. `let count = tabs.len();`)
     // is worth memoizing so the prop itself can be sunk cleanly into dirty branches.
-    if env.has_expensive_export_dep(raw_places) {
-        return true;
-    }
-
-    false
+    env.has_expensive_export_dep(raw_places)
 }
 
 pub(super) fn rsx_node_worth_dynamic_cache(node: &RsxNode) -> bool {

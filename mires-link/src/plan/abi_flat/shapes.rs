@@ -2957,7 +2957,7 @@ fn enum_discr_type(
 pub(super) fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
     let descriptor = table.get(ty)?;
     if descriptor.layout.is_zst() {
-        return Some(ConstTree::Unit);
+        return candidates::is_inhabited_zst(table, ty).then_some(ConstTree::Unit);
     }
     if let Some(inner) = descriptor.js.transparent {
         return default_const_tree(table, inner.ty);
@@ -2979,13 +2979,22 @@ pub(super) fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstT
             kind: AdtKind::Enum { variants, .. },
             ..
         } if table.is_primitive_enum(ty) && !variants.is_empty() => {
-            let fields = variants
-                .first()?
-                .fields
-                .iter()
-                .map(|field| table.is_zst(field.ty).then_some(ConstTree::Unit))
-                .collect::<Option<Vec<_>>>()?;
-            Some(ConstTree::Variant { variant: 0, fields })
+            for (idx, variant) in variants.iter().enumerate() {
+                if let Some(fields) = variant
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        candidates::is_inhabited_zst(table, field.ty).then_some(ConstTree::Unit)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                {
+                    return Some(ConstTree::Variant {
+                        variant: idx as u32,
+                        fields,
+                    });
+                }
+            }
+            None
         }
         _ => None,
     }

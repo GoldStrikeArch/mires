@@ -850,9 +850,9 @@ fn imul16_i32(x: Int32Expr, y: Int32Expr) -> Int32Expr {
 }
 
 fn apply_zero_mask(stmts: &mut Vec<Stmt>, mut limbs: I128LimbsExpr, mask: u8) -> I128LimbsExpr {
-    for k in 0..4usize {
-        if (mask & (1 << k)) != 0 && !limbs.0[k].is_zero() {
-            let old = std::mem::replace(&mut limbs.0[k], Int32Expr::zero());
+    for (k, limb) in limbs.0.iter_mut().enumerate() {
+        if (mask & (1 << k)) != 0 && !limb.is_zero() {
+            let old = std::mem::replace(limb, Int32Expr::zero());
             discard_i32_effect(stmts, old);
         }
     }
@@ -1227,6 +1227,29 @@ pub fn cmp_limbs(
         I128LimbsExpr::from_array(a),
         I128LimbsExpr::from_array(b),
     )
+}
+
+pub fn min_max_limbs(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    is_max: bool,
+    signed: bool,
+    a: [Expr; 4],
+    b: [Expr; 4],
+) -> [Expr; 4] {
+    let a = I128LimbsExpr::from_array(a).materialize(cx, stmts);
+    let b = I128LimbsExpr::from_array(b).materialize(cx, stmts);
+    let cmp_op = if is_max { BinaryOp::Gt } else { BinaryOp::Lt };
+    let cmp = cmp_limbs_typed(cx, stmts, cmp_op, signed, a.clone(), b.clone());
+    let pick_a = materialize(cx, stmts, cmp);
+    let [a0, a1, a2, a3] = a.0;
+    let [b0, b1, b2, b3] = b.0;
+    [
+        jsast::cond(pick_a.clone(), a0.into_expr(), b0.into_expr()),
+        jsast::cond(pick_a.clone(), a1.into_expr(), b1.into_expr()),
+        jsast::cond(pick_a.clone(), a2.into_expr(), b2.into_expr()),
+        jsast::cond(pick_a, a3.into_expr(), b3.into_expr()),
+    ]
 }
 
 pub fn three_way_ordering_limbs(

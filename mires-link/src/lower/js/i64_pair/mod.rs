@@ -33,8 +33,8 @@ use crate::plan::flat_i64_array::FlatI64ArrayPlan;
 use analyze::analyze_i64_function;
 pub(super) use analyze::{FusedBeBytesRole, FusedDivRemRole, I64FuncAnalysis};
 pub use arith::{
-    add_pair, cmp_pair, div_rem_both_pair, div_rem_pair, mul_pair, mul_pair_values, neg_pair,
-    saturating_pair, sub_pair, three_way_ordering, with_overflow_pair,
+    add_pair, cmp_pair, div_rem_both_pair, div_rem_pair, min_max_pair, mul_pair, mul_pair_values,
+    neg_pair, saturating_pair, sub_pair, three_way_ordering, with_overflow_pair,
 };
 pub(super) use arrays::{
     emit_assign_interleaved_pair, emit_assign_typed_array_pair, emit_pack_elems_to_interleaved,

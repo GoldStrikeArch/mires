@@ -1144,7 +1144,7 @@ fn build_monotone_witness<'a>(
 
         // Tier 1: add only tiny-closure return-flow callees (`<= 16` funcs each, e.g. `as_ptr`).
         let mut tier1 = base_closure.clone();
-        let mut tier1_pinned_div = base_pinned_div.clone();
+        let mut tier1_pinned_div = base_pinned_div;
         for &c_idx in &ret_flow_callees {
             if let Some((sub, sub_pinned_div)) = expand_complete_closure(
                 &[c_idx],

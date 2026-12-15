@@ -1,6 +1,6 @@
 --- a/library/alloc/src/macros.rs
 +++ b/library/alloc/src/macros.rs
-@@ -56,9 +56,7 @@
+@@ -56,9 +56,7 @@ macro_rules! vec {
          //
          // `box_assume_init_into_vec_unsafe` isn't actually safe but the way we use it here is. We
          // can't use an unsafe block as that would also wrap `$x`.
@@ -13,7 +13,7 @@
  
 --- a/library/alloc/src/slice.rs
 +++ b/library/alloc/src/slice.rs
-@@ -373,7 +373,31 @@
+@@ -373,7 +373,31 @@ impl<T> [T] {
      where
          T: Clone,
      {
@@ -46,7 +46,7 @@
      }
  
      /// Copies `self` into a new `Vec` with an allocator.
-@@ -408,34 +432,9 @@
+@@ -408,34 +432,9 @@ impl<T> [T] {
          impl<T: Clone> ConvertVec for T {
              #[inline]
              default fn to_vec<A: Allocator>(s: &[Self], alloc: A) -> Vec<Self, A> {
@@ -85,7 +85,7 @@
              }
 --- a/library/alloc/src/vec/mod.rs
 +++ b/library/alloc/src/vec/mod.rs
-@@ -135,7 +135,7 @@
+@@ -161,7 +161,7 @@ pub use self::peek_mut::PeekMut;
  mod peek_mut;
  
  #[cfg(not(no_global_oom_handling))]
@@ -94,12 +94,18 @@
  
  #[cfg(not(no_global_oom_handling))]
  mod spec_from_elem;
-@@ -436,6 +436,610 @@
- pub struct Vec<T, #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global> {
-     buf: RawVec<T, A>,
+@@ -197,6 +197,7 @@ use self::spec_extend::SpecExtend;
+ mod spec_extend;
+ 
+ #[cfg(not(no_global_oom_handling))]
++#[allow(unused_imports)]
+ use self::spec_extend_with::SpecExtendWith;
+ 
+ #[cfg(not(no_global_oom_handling))]
+@@ -451,6 +452,608 @@ pub struct Vec<T, #[stable(feature = "allocator_api", since = "1.100.0")] A: All
      len: usize,
-+}
-+
+ }
+ 
 +
 +// Compiler-recognized universal flat `Vec<T, Global>` hooks (`ReleaseSpeed` + `Default` allocator
 +// + `!byte_views` + `!non_rc_raw_alloc_reachable`). Every fallback body implements the exact
@@ -360,12 +366,10 @@
 +        v.buf.non_null()
 +    }
 +    #[inline]
-+    #[rustc_allow_const_fn_unstable(core_intrinsics)]
 +    default fn vec_as_slice(v: &Vec<T, Self>) -> &[T] {
 +        unsafe { &*core::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(v.buf.ptr().cast_const(), v.len) }
 +    }
 +    #[inline]
-+    #[rustc_allow_const_fn_unstable(core_intrinsics)]
 +    default fn vec_as_mut_slice(v: &mut Vec<T, Self>) -> &mut [T] {
 +        unsafe { &mut *core::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(v.buf.ptr(), v.len) }
 +    }
@@ -702,10 +706,12 @@
 +    fn vec_into_boxed_slice(v: Vec<T, Self>) -> Box<[T], Self> {
 +        mires_vec_into_boxed_slice(v)
 +    }
- }
- 
++}
++
  ////////////////////////////////////////////////////////////////////////////////
-@@ -459,7 +1063,7 @@
+ // Inherent methods
+ ////////////////////////////////////////////////////////////////////////////////
+@@ -472,7 +1075,7 @@ impl<T> Vec<T> {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[must_use]
      pub const fn new() -> Self {
@@ -714,16 +720,16 @@
      }
  
      /// Constructs a new, empty `Vec<T>` with at least the specified capacity.
-@@ -972,7 +1576,7 @@
+@@ -937,7 +1540,7 @@ const impl<T, A: [const] Allocator + [const] Destruct> Vec<T, A> {
      #[inline]
-     #[unstable(feature = "allocator_api", issue = "32838")]
+     #[stable(feature = "allocator_api", since = "1.100.0")]
      pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
 -        Vec { buf: RawVec::with_capacity_in(capacity, alloc), len: 0 }
 +        <A as ConstAllocVecOps<T>>::vec_with_capacity_in(capacity, alloc)
      }
  
      /// Appends an element to the back of a collection.
-@@ -999,7 +1603,7 @@
+@@ -964,7 +1567,7 @@ const impl<T, A: [const] Allocator + [const] Destruct> Vec<T, A> {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[rustc_confusables("push_back", "put", "append")]
      pub fn push(&mut self, value: T) {
@@ -732,7 +738,7 @@
      }
  
      /// Appends an element to the back of a collection, returning a reference to it.
-@@ -1031,20 +1635,7 @@
+@@ -996,21 +1599,7 @@ const impl<T, A: [const] Allocator + [const] Destruct> Vec<T, A> {
      #[stable(feature = "push_mut", since = "1.95.0")]
      #[must_use = "if you don't need a reference to the value, use `Vec::push` instead"]
      pub fn push_mut(&mut self, value: T) -> &mut T {
@@ -743,6 +749,7 @@
 -        if len == self.buf.capacity() {
 -            self.buf.grow_one();
 -        }
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe {
 -            let end = self.as_mut_ptr().add(len);
 -            ptr::write(end, value);
@@ -754,10 +761,10 @@
      }
  }
  
-@@ -1064,8 +1655,9 @@
-     /// ```
+@@ -1029,8 +1618,9 @@ impl<T, A: Allocator> Vec<T, A> {
      #[inline]
-     #[unstable(feature = "allocator_api", issue = "32838")]
+     #[stable(feature = "allocator_api", since = "1.100.0")]
+     #[rustc_const_unstable(feature = "allocator_ext", issue = "163177")]
 +    #[rustc_allow_const_fn_unstable(const_trait_impl, const_heap)]
      pub const fn new_in(alloc: A) -> Self {
 -        Vec { buf: RawVec::new_in(alloc), len: 0 }
@@ -765,8 +772,8 @@
      }
  
      /// Constructs a new, empty `Vec<T, A>` with at least the specified capacity
-@@ -1083,7 +1675,7 @@
-     #[unstable(feature = "allocator_api", issue = "32838")]
+@@ -1050,7 +1640,7 @@ impl<T, A: Allocator> Vec<T, A> {
+     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
      // #[unstable(feature = "try_with_capacity", issue = "91913")]
      pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Self, TryReserveError> {
 -        Ok(Vec { buf: RawVec::try_with_capacity_in(capacity, alloc)?, len: 0 })
@@ -774,35 +781,35 @@
      }
  
      /// Creates a `Vec<T, A>` directly from a pointer, a length, a capacity,
-@@ -1188,6 +1780,7 @@
+@@ -1131,6 +1721,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[inline]
-     #[unstable(feature = "allocator_api", issue = "32838")]
-     #[rustc_const_unstable(feature = "allocator_api", issue = "32838")]
+     #[stable(feature = "allocator_api", since = "1.100.0")]
+     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
 +    #[rustc_allow_const_fn_unstable(const_trait_impl, const_heap)]
      pub const unsafe fn from_raw_parts_in(
          ptr: *mut T,
          length: usize,
-@@ -1199,7 +1792,7 @@
-             "Vec::from_raw_parts_in requires that length <= capacity",
+@@ -1143,7 +1734,7 @@ impl<T, A: Allocator> Vec<T, A> {
              (length: usize = length, capacity: usize = capacity) => length <= capacity
          );
+         // SAFETY: Upheld by caller.
 -        unsafe { Vec { buf: RawVec::from_raw_parts_in(ptr, capacity, alloc), len: length } }
 +        unsafe { <A as ConstNativeVecOps<T>>::vec_from_raw_parts_in(ptr, length, capacity, alloc) }
      }
  
      #[doc(alias = "from_non_null_parts_in")]
-@@ -1303,6 +1896,7 @@
+@@ -1223,6 +1814,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[inline]
-     #[unstable(feature = "allocator_api", issue = "32838")]
-     #[rustc_const_unstable(feature = "allocator_api", issue = "32838")]
+     #[stable(feature = "allocator_api", since = "1.100.0")]
+     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
 +    #[rustc_allow_const_fn_unstable(const_trait_impl, const_heap)]
-     // #[unstable(feature = "box_vec_non_null", issue = "130364")]
      pub const unsafe fn from_parts_in(
          ptr: NonNull<T>,
-@@ -1315,7 +1909,14 @@
-             "Vec::from_parts_in requires that length <= capacity",
+         length: usize,
+@@ -1235,7 +1827,14 @@ impl<T, A: Allocator> Vec<T, A> {
              (length: usize = length, capacity: usize = capacity) => length <= capacity
          );
+         // SAFETY: Upheld by caller.
 -        unsafe { Vec { buf: RawVec::from_nonnull_in(ptr, capacity, alloc), len: length } }
 +        unsafe {
 +            <A as ConstNativeVecOps<T>>::vec_from_raw_parts_in(
@@ -815,7 +822,7 @@
      }
  
      /// Decomposes a `Vec<T>` into its raw components: `(pointer, length, capacity, allocator)`.
-@@ -1441,8 +2042,9 @@
+@@ -1357,8 +1956,9 @@ impl<T, A: Allocator> Vec<T, A> {
      #[inline]
      #[stable(feature = "rust1", since = "1.0.0")]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
@@ -826,7 +833,7 @@
      }
  
      /// Reserves capacity for at least `additional` more elements to be inserted
-@@ -1466,7 +2068,7 @@
+@@ -1382,7 +1982,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[rustc_diagnostic_item = "vec_reserve"]
      pub fn reserve(&mut self, additional: usize) {
@@ -835,7 +842,7 @@
      }
  
      /// Reserves the minimum capacity for at least `additional` more elements to
-@@ -1496,7 +2098,7 @@
+@@ -1412,7 +2012,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[cfg(not(no_global_oom_handling))]
      #[stable(feature = "rust1", since = "1.0.0")]
      pub fn reserve_exact(&mut self, additional: usize) {
@@ -844,7 +851,7 @@
      }
  
      /// Tries to reserve capacity for at least `additional` more elements to be inserted
-@@ -1533,7 +2135,7 @@
+@@ -1449,7 +2049,7 @@ impl<T, A: Allocator> Vec<T, A> {
      /// ```
      #[stable(feature = "try_reserve", since = "1.57.0")]
      pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
@@ -853,7 +860,7 @@
      }
  
      /// Tries to reserve the minimum capacity for at least `additional`
-@@ -1576,7 +2178,7 @@
+@@ -1492,7 +2092,7 @@ impl<T, A: Allocator> Vec<T, A> {
      /// ```
      #[stable(feature = "try_reserve", since = "1.57.0")]
      pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
@@ -862,7 +869,7 @@
      }
  
      /// Shrinks the capacity of the vector as much as possible.
-@@ -1604,7 +2206,7 @@
+@@ -1521,7 +2121,7 @@ impl<T, A: Allocator> Vec<T, A> {
          // they are equal, so we can avoid the panic case in `RawVec::shrink_to_fit`
          // by only calling it with a greater capacity.
          if self.capacity() > self.len {
@@ -871,7 +878,7 @@
          }
      }
  
-@@ -1630,7 +2232,7 @@
+@@ -1547,7 +2147,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[stable(feature = "shrink_to", since = "1.56.0")]
      pub fn shrink_to(&mut self, min_capacity: usize) {
          if self.capacity() > min_capacity {
@@ -880,7 +887,7 @@
          }
      }
  
-@@ -1662,7 +2264,7 @@
+@@ -1579,7 +2179,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[unstable(feature = "vec_fallible_shrink", issue = "152350")]
      #[inline]
      pub fn try_shrink_to_fit(&mut self) -> Result<(), TryReserveError> {
@@ -889,7 +896,7 @@
      }
  
      /// Shrinks the capacity of the vector with a lower bound.
-@@ -1695,7 +2297,7 @@
+@@ -1612,7 +2212,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[inline]
      pub fn try_shrink_to(&mut self, min_capacity: usize) -> Result<(), TryReserveError> {
          if self.capacity() > min_capacity {
@@ -898,14 +905,15 @@
          } else {
              Ok(())
          }
-@@ -1728,14 +2330,8 @@
+@@ -1649,15 +2249,8 @@ impl<T, A: Allocator> Vec<T, A> {
      /// ```
      #[cfg(not(no_global_oom_handling))]
      #[stable(feature = "rust1", since = "1.0.0")]
 -    pub fn into_boxed_slice(mut self) -> Box<[T], A> {
+-        self.shrink_to_fit();
+-        let me = ManuallyDrop::new(self);
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe {
--            self.shrink_to_fit();
--            let me = ManuallyDrop::new(self);
 -            let buf = ptr::read(&me.buf);
 -            let len = me.len();
 -            buf.into_box(len).assume_init()
@@ -915,7 +923,7 @@
      }
  
      /// Converts the Vec into a boxed array. This conversion will discard any spare capacity,
-@@ -1853,25 +2449,9 @@
+@@ -1771,25 +2364,9 @@ impl<T, A: Allocator> Vec<T, A> {
      #[stable(feature = "vec_as_slice", since = "1.7.0")]
      #[rustc_diagnostic_item = "vec_as_slice"]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
@@ -943,7 +951,7 @@
      }
  
      /// Extracts a mutable slice of the entire vector.
-@@ -1889,28 +2469,9 @@
+@@ -1807,28 +2384,9 @@ impl<T, A: Allocator> Vec<T, A> {
      #[stable(feature = "vec_as_slice", since = "1.7.0")]
      #[rustc_diagnostic_item = "vec_as_mut_slice"]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
@@ -974,14 +982,14 @@
      }
  
      /// Returns a raw pointer to the vector's buffer, or a dangling raw pointer
-@@ -1968,13 +2529,14 @@
-     /// [`as_non_null`]: Vec::as_non_null
+@@ -1887,13 +2445,14 @@ impl<T, A: Allocator> Vec<T, A> {
+     /// [didn't allocate]: self#memory-layout
      #[stable(feature = "vec_as_ptr", since = "1.37.0")]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
 +    #[rustc_allow_const_fn_unstable(const_trait_impl, const_heap)]
-     #[rustc_never_returns_null_ptr]
-     #[rustc_as_ptr]
      #[inline]
+     #[lint::as_ptr]
+     #[lint::never_returns_null_ptr]
      pub const fn as_ptr(&self) -> *const T {
          // We shadow the slice method of the same name to avoid going through
          // `deref`, which creates an intermediate reference.
@@ -990,13 +998,13 @@
      }
  
      /// Returns a raw mutable pointer to the vector's buffer, or a dangling
-@@ -2052,13 +2614,14 @@
-     /// [`ManuallyDrop`]: core::mem::ManuallyDrop
+@@ -1972,13 +2531,14 @@ impl<T, A: Allocator> Vec<T, A> {
+     /// [didn't allocate]: self#memory-layout
      #[stable(feature = "vec_as_ptr", since = "1.37.0")]
      #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
 +    #[rustc_allow_const_fn_unstable(const_trait_impl, const_heap)]
-     #[rustc_never_returns_null_ptr]
-     #[rustc_as_ptr]
+     #[lint::as_ptr]
+     #[lint::never_returns_null_ptr]
      #[inline]
      pub const fn as_mut_ptr(&mut self) -> *mut T {
          // We shadow the slice method of the same name to avoid going through
@@ -1006,11 +1014,12 @@
      }
  
      /// Returns a `NonNull` pointer to the vector's buffer, or a dangling
-@@ -2119,17 +2682,19 @@
-     /// [`as_non_null`]: Vec::as_non_null
-     #[unstable(feature = "box_vec_non_null", issue = "130364")]
-     #[rustc_const_unstable(feature = "box_vec_non_null", issue = "130364")]
+@@ -2040,18 +2600,20 @@ impl<T, A: Allocator> Vec<T, A> {
+     /// [didn't allocate]: self#memory-layout
+     #[unstable(feature = "vec_as_non_null", issue = "157843")]
+     #[rustc_const_unstable(feature = "vec_as_non_null", issue = "157843")]
 +    #[rustc_allow_const_fn_unstable(const_trait_impl, const_heap)]
+     #[lint::as_ptr]
      #[inline]
      pub const fn as_non_null(&mut self) -> NonNull<T> {
 -        self.buf.non_null()
@@ -1018,7 +1027,7 @@
      }
  
      /// Returns a reference to the underlying allocator.
-     #[unstable(feature = "allocator_api", issue = "32838")]
+     #[stable(feature = "allocator_api", since = "1.100.0")]
      #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
 +    #[rustc_allow_const_fn_unstable(const_trait_impl, const_heap)]
      #[inline]
@@ -1028,7 +1037,7 @@
      }
  
      /// Forces the length of the vector to `new_len`.
-@@ -2352,8 +2917,8 @@
+@@ -2275,8 +2837,8 @@ impl<T, A: Allocator> Vec<T, A> {
          }
  
          // space for the new element
@@ -1038,8 +1047,8 @@
 +            <A as NativeVecOps<T>>::vec_grow_one(self);
          }
  
-         unsafe {
-@@ -2840,7 +3405,7 @@
+         // ignore-tidy-undocumented-unsafe
+@@ -2808,7 +3370,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[inline]
      #[unstable(feature = "vec_push_within_capacity", issue = "100486")]
      pub fn push_within_capacity(&mut self, value: T) -> Result<&mut T, T> {
@@ -1048,15 +1057,16 @@
              return Err(value);
          }
  
-@@ -2877,15 +3442,7 @@
+@@ -2845,16 +3407,7 @@ impl<T, A: Allocator> Vec<T, A> {
      #[stable(feature = "rust1", since = "1.0.0")]
      #[rustc_diagnostic_item = "vec_pop"]
      pub fn pop(&mut self) -> Option<T> {
 -        if self.len == 0 {
 -            None
 -        } else {
+-            self.len -= 1;
+-            // ignore-tidy-undocumented-unsafe
 -            unsafe {
--                self.len -= 1;
 -                core::hint::assert_unchecked(self.len < self.capacity());
 -                Some(ptr::read(self.as_ptr().add(self.len())))
 -            }
@@ -1065,7 +1075,7 @@
      }
  
      /// Removes and returns the last element from a vector if the predicate
-@@ -3310,7 +3867,7 @@
+@@ -3293,7 +3846,7 @@ impl<T, A: Allocator> Vec<T, A> {
          unsafe {
              slice::from_raw_parts_mut(
                  self.as_mut_ptr().add(self.len) as *mut MaybeUninit<T>,
@@ -1074,7 +1084,7 @@
              )
          }
      }
-@@ -3388,7 +3945,7 @@
+@@ -3372,7 +3925,7 @@ impl<T, A: Allocator> Vec<T, A> {
          // uninitialized
          let spare_ptr = unsafe { ptr.add(self.len) };
          let spare_ptr = spare_ptr.cast_uninit();
@@ -1083,7 +1093,7 @@
  
          // SAFETY:
          // - `ptr` is guaranteed to be valid for `self.len` elements
-@@ -3441,7 +3998,7 @@
+@@ -3425,7 +3978,7 @@ impl<T, A: Allocator> Vec<T, A> {
  
          let cap_remainder = cap % N;
          if !T::IS_ZST && cap_remainder != 0 {
@@ -1091,53 +1101,45 @@
 +            <A as NativeVecOps<T>>::vec_shrink_to(&mut self, cap - cap_remainder);
          }
  
-         let (ptr, _, _, alloc) = self.into_raw_parts_with_alloc();
-@@ -3717,29 +4274,11 @@
-     /// Extend the vector by `n` clones of value.
-     fn extend_with(&mut self, n: usize, value: T) {
-         self.reserve(n);
--
--        unsafe {
--            let mut ptr = self.as_mut_ptr().add(self.len());
--            // Use SetLenOnDrop to work around bug where compiler
--            // might not realize the store through `ptr` through self.set_len()
--            // don't alias.
--            let mut local_len = SetLenOnDrop::new(&mut self.len);
--
--            // Write all elements except the last one
-+        if n > 0 {
-             for _ in 1..n {
--                ptr::write(ptr, value.clone());
--                ptr = ptr.add(1);
--                // Increment the length in every step in case clone() panics
--                local_len.increment_len(1);
-+                self.push(value.clone());
-             }
--
--            if n > 0 {
--                // We can write the last element directly without cloning needlessly
--                ptr::write(ptr, value);
--                local_len.increment_len(1);
--            }
--
--            // len set by scope guard
-+            self.push(value);
-         }
+         let (ptr, _, _, alloc) = self.into_raw_parts_with_allocator();
+@@ -3550,7 +4103,7 @@ impl<T: Clone> Vec<T, Global> {
+     #[unstable(feature = "vec_repeat", issue = "164215")]
+     #[inline]
+     pub fn repeat(elem: T, n: usize) -> Self {
+-        <T as SpecFromElem>::from_elem(elem, n, Global)
++        <T as SpecFromElemGlobal>::from_elem_global(elem, n)
      }
  }
-@@ -3775,7 +4314,7 @@
- #[stable(feature = "rust1", since = "1.0.0")]
+ 
+@@ -3759,7 +4312,13 @@ impl<T: Clone, A: Allocator> Vec<T, A> {
+     #[cfg(not(no_global_oom_handling))]
+     /// Extend the vector by `n` clones of value.
+     fn extend_with(&mut self, n: usize, value: T) {
+-        self.spec_extend_with(n, value);
++        self.reserve(n);
++        if n > 0 {
++            for _ in 1..n {
++                self.push(value.clone());
++            }
++            self.push(value);
++        }
+     }
+ }
+ 
+@@ -3937,7 +4496,7 @@ pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
+ #[unstable(feature = "liballoc_internals", issue = "none")]
  #[rustc_diagnostic_item = "vec_from_elem"]
- pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
--    <T as SpecFromElem>::from_elem(elem, n, Global)
+ pub fn from_elem_global<T: Clone>(elem: T, n: usize) -> Vec<T> {
+-    Vec::repeat(elem, n)
 +    <T as SpecFromElemGlobal>::from_elem_global(elem, n)
  }
  
- #[doc(hidden)]
-@@ -3871,6 +4410,28 @@
+ #[cfg(not(no_global_oom_handling))]
+@@ -4025,6 +4584,28 @@ const impl<T, A: Allocator> ops::DerefMut for Vec<T, A> {
+ #[unstable(feature = "deref_pure_trait", issue = "87121")]
  unsafe impl<T, A: Allocator> ops::DerefPure for Vec<T, A> {}
  
- #[cfg(not(no_global_oom_handling))]
++#[cfg(not(no_global_oom_handling))]
 +trait SpecVecClone {
 +    fn spec_clone(&self) -> Self;
 +}
@@ -1159,26 +1161,27 @@
 +    }
 +}
 +
-+#[cfg(not(no_global_oom_handling))]
+ #[cfg(not(no_global_oom_handling))]
  #[stable(feature = "rust1", since = "1.0.0")]
  impl<T: Clone, A: Allocator + Clone> Clone for Vec<T, A> {
-     /// Creates a new `Vec` by deep-copying the contents of an existing `Vec`.
-@@ -3879,8 +4440,7 @@
+@@ -4034,8 +4615,7 @@ impl<T: Clone, A: Allocator + Clone> Clone for Vec<T, A> {
      /// into it. The capacity of the duplicate `Vec` is not forced to match the
      /// capacity of the original.
      fn clone(&self) -> Self {
 -        let alloc = self.allocator().clone();
--        <[T]>::to_vec_in(&**self, alloc)
+-        <[T]>::to_vec_in(self, alloc)
 +        SpecVecClone::spec_clone(self)
      }
  
      /// Overwrites the contents of `self` with a clone of the contents of `source`.
-@@ -4026,11 +4586,11 @@
+@@ -4180,13 +4760,13 @@ impl<T, A: Allocator> IntoIterator for Vec<T, A> {
+     /// ```
      #[inline]
      fn into_iter(self) -> Self::IntoIter {
+-        let me = ManuallyDrop::new(self);
++        let mut me = ManuallyDrop::new(self);
+         // ignore-tidy-undocumented-unsafe
          unsafe {
--            let me = ManuallyDrop::new(self);
-+            let mut me = ManuallyDrop::new(self);
              let alloc = ManuallyDrop::new(ptr::read(me.allocator()));
 -            let buf = me.buf.non_null();
 +            let buf = me.as_non_null();
@@ -1188,7 +1191,7 @@
              IntoIter { buf, phantom: PhantomData, cap, alloc, pos: 0, end }
          }
      }
-@@ -4090,26 +4650,12 @@
+@@ -4246,27 +4826,12 @@ impl<T, A: Allocator> Vec<T, A> {
      // they have no further optimizations to apply
      #[cfg(not(no_global_oom_handling))]
      fn extend_desugared<I: Iterator<Item = T>>(&mut self, mut iterator: I) {
@@ -1206,6 +1209,7 @@
                  let (lower, _) = iterator.size_hint();
                  self.reserve(lower.saturating_add(1));
              }
+-            // ignore-tidy-undocumented-unsafe
 -            unsafe {
 -                ptr::write(self.as_mut_ptr().add(len), element);
 -                // Since next() executes user code which can panic we have to bump the length
@@ -1217,13 +1221,14 @@
          }
      }
  
-@@ -4126,17 +4672,9 @@
+@@ -4283,18 +4848,9 @@ impl<T, A: Allocator> Vec<T, A> {
                  (low, high)
              );
              self.reserve(additional);
+-            let ptr = self.as_mut_ptr();
+-            let mut local_len = SetLenOnDrop::new(&mut self.len);
+-            // ignore-tidy-undocumented-unsafe
 -            unsafe {
--                let ptr = self.as_mut_ptr();
--                let mut local_len = SetLenOnDrop::new(&mut self.len);
 -                iterator.for_each(move |element| {
 -                    ptr::write(ptr.add(local_len.current_len()), element);
 -                    // Since the loop executes user code which can panic we have to update
@@ -1240,10 +1245,11 @@
              // truly exceeds usize::MAX, which would eventually lead to a capacity overflow anyway.
 --- a/library/alloc/src/vec/spec_extend.rs
 +++ b/library/alloc/src/vec/spec_extend.rs
-@@ -30,10 +30,7 @@
+@@ -30,11 +30,7 @@ where
  
  impl<T, A1: Allocator, A2: Allocator> SpecExtend<T, IntoIter<T, A2>> for Vec<T, A1> {
      fn spec_extend(&mut self, iterator: IntoIter<T, A2>) {
+-        // ignore-tidy-undocumented-unsafe
 -        unsafe {
 -            self.append_elements(iterator.as_slice() as _);
 -        }
@@ -1298,7 +1304,7 @@
  pub(super) trait SpecFromElem: Sized {
      fn from_elem<A: Allocator>(elem: Self, n: usize, alloc: A) -> Vec<Self, A>;
  }
-@@ -21,7 +51,7 @@
+@@ -21,7 +51,7 @@ impl<T: Clone + IsZero> SpecFromElem for T {
      #[inline]
      default fn from_elem<A: Allocator>(elem: T, n: usize, alloc: A) -> Vec<T, A> {
          if elem.is_zero() {
@@ -1307,7 +1313,7 @@
          }
          let mut v = Vec::with_capacity_in(n, alloc);
          v.extend_with(n, elem);
-@@ -33,7 +63,7 @@
+@@ -33,7 +63,7 @@ impl SpecFromElem for i8 {
      #[inline]
      fn from_elem<A: Allocator>(elem: i8, n: usize, alloc: A) -> Vec<i8, A> {
          if elem == 0 {
@@ -1315,8 +1321,8 @@
 +            return <A as NativeVecOps<i8>>::vec_from_elem_zeroed(n, alloc);
          }
          let mut v = Vec::with_capacity_in(n, alloc);
-         unsafe {
-@@ -48,7 +78,7 @@
+         // ignore-tidy-undocumented-unsafe
+@@ -49,7 +79,7 @@ impl SpecFromElem for u8 {
      #[inline]
      fn from_elem<A: Allocator>(elem: u8, n: usize, alloc: A) -> Vec<u8, A> {
          if elem == 0 {
@@ -1324,7 +1330,7 @@
 +            return <A as NativeVecOps<u8>>::vec_from_elem_zeroed(n, alloc);
          }
          let mut v = Vec::with_capacity_in(n, alloc);
-         unsafe {
+         // ignore-tidy-undocumented-unsafe
 --- a/library/alloc/src/vec/spec_from_iter_nested.rs
 +++ b/library/alloc/src/vec/spec_from_iter_nested.rs
 @@ -1,5 +1,5 @@
@@ -1334,12 +1340,12 @@
  
  use super::{SpecExtend, Vec};
  use crate::raw_vec::RawVec;
-@@ -28,11 +28,7 @@
+@@ -28,11 +28,7 @@ where
                  let initial_capacity =
                      cmp::max(RawVec::<T>::MIN_NON_ZERO_CAP, lower.saturating_add(1));
                  let mut vector = Vec::with_capacity(initial_capacity);
+-                // SAFETY: We requested capacity at least 1
 -                unsafe {
--                    // SAFETY: We requested capacity at least 1
 -                    ptr::write(vector.as_mut_ptr(), element);
 -                    vector.set_len(1);
 -                }
@@ -1349,12 +1355,12 @@
          };
 --- a/library/alloc/src/vec/splice.rs
 +++ b/library/alloc/src/vec/splice.rs
-@@ -123,7 +123,7 @@
-     unsafe fn move_tail(&mut self, additional: usize) {
+@@ -127,7 +127,7 @@ impl<T, A: Allocator> Drain<'_, T, A> {
+         // SAFETY: Pointer is valid.
          let vec = unsafe { self.vec.as_mut() };
          let len = self.tail_start + self.tail_len;
 -        vec.buf.reserve(len, additional);
 +        <A as super::NativeVecOps<T>>::vec_reserve(vec, len, additional);
  
          let new_tail_start = self.tail_start + additional;
-         unsafe {
+         // ignore-tidy-undocumented-unsafe

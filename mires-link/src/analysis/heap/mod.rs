@@ -1653,10 +1653,18 @@ pub(super) fn is_raw_alloc_shim_name(name: &str) -> bool {
 
 pub(super) fn is_rc_or_sync_item(item: &LinkItem) -> bool {
     let dp = item.debug_path.as_str();
+    let name = item.name.as_str();
     dp.starts_with("alloc::rc::")
+        || dp.starts_with("<alloc::rc::")
         || dp.starts_with("alloc::sync::")
-        || item.name.as_str().starts_with("alloc$rc$")
-        || item.name.as_str().starts_with("alloc$sync$")
+        || dp.starts_with("<alloc::sync::")
+        || dp.starts_with("alloc::rcs::")
+        || dp.starts_with("<alloc::rcs::")
+        || dp.starts_with("rcs::")
+        || dp.starts_with("<rcs::")
+        || name.starts_with("alloc$rc$")
+        || name.starts_with("alloc$sync$")
+        || name.starts_with("alloc$rcs$")
 }
 
 pub(super) fn is_global_alloc_impl_item(item: &LinkItem) -> bool {

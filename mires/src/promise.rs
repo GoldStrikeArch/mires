@@ -659,6 +659,10 @@ mod tests {
         let raw = Promise::from_raw(123);
         let typed: TypedPromise<String> = TypedPromise::from_promise(raw);
         let copied = typed;
+        #[expect(
+            clippy::clone_on_copy,
+            reason = "explicitly verify Clone impl on Copy TypedPromise<T>"
+        )]
         let cloned = Clone::clone(&copied);
         assert_eq!(typed.into_promise().raw(), 123);
         let as_promise: Promise = cloned.into();

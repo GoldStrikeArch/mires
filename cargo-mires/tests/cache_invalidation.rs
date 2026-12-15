@@ -48,25 +48,45 @@ mod unix_e2e {
     }
 
     fn find_dep_rlib(target_dir: &Path) -> (PathBuf, SystemTime) {
-        let deps_dir = target_dir.join("mires32-unwind/debug/deps");
+        let profile_dir = target_dir.join("mires32-unwind").join("debug");
+        let mut search_dirs = Vec::new();
+        let deps_dir = profile_dir.join("deps");
+        if deps_dir.is_dir() {
+            search_dirs.push(deps_dir);
+        }
+        let build_dir = profile_dir.join("build");
+        if let Ok(pkgs) = fs::read_dir(&build_dir) {
+            for pkg in pkgs.flatten() {
+                if let Ok(units) = fs::read_dir(pkg.path()) {
+                    for unit in units.flatten() {
+                        let out = unit.path().join("out");
+                        if out.is_dir() {
+                            search_dirs.push(out);
+                        }
+                    }
+                }
+            }
+        }
         let mut matches = Vec::new();
-        for entry in fs::read_dir(&deps_dir).expect("read deps dir").flatten() {
-            let path = entry.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with("libcache_dep-") && name.ends_with(".rlib") {
-                let mtime = entry
-                    .metadata()
-                    .expect("stat dep rlib")
-                    .modified()
-                    .expect("mtime dep rlib");
-                matches.push((path, mtime));
+        for dir in &search_dirs {
+            for entry in fs::read_dir(dir).expect("read artifact dir").flatten() {
+                let path = entry.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("libcache_dep-") && name.ends_with(".rlib") {
+                    let mtime = entry
+                        .metadata()
+                        .expect("stat dep rlib")
+                        .modified()
+                        .expect("mtime dep rlib");
+                    matches.push((path, mtime));
+                }
             }
         }
         assert_eq!(
             matches.len(),
             1,
-            "expected exactly one libcache_dep-*.rlib in {}, found {:?}",
-            deps_dir.display(),
+            "expected exactly one libcache_dep-*.rlib under {}, found {:?}",
+            profile_dir.display(),
             matches
         );
         matches.pop().expect("one dep rlib")

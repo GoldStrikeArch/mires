@@ -9,7 +9,7 @@
 #![allow(internal_features)]
 #![feature(
     alloc_error_handler,
-    allocator_api,
+    allocator_ext,
     allow_internal_unstable,
     const_eval_select,
     const_format_args,
@@ -17,7 +17,6 @@
     custom_test_frameworks,
     edition_panic,
     lang_items,
-    never_type,
     panic_can_unwind,
     panic_internals,
     rustc_attrs,
@@ -67,11 +66,17 @@ pub use core_crate::default;
 pub use core_crate::error;
 pub use core_crate::future;
 pub use core_crate::hint;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::i8;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::i16;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::i32;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::i64;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::i128;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::isize;
 pub use core_crate::iter;
 pub use core_crate::marker;
@@ -83,11 +88,17 @@ pub use core_crate::pin;
 pub use core_crate::primitive;
 pub use core_crate::ptr;
 pub use core_crate::result;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::u8;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::u16;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::u32;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::u64;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::u128;
+#[expect(deprecated, reason = "re-exported for upstream std compatibility")]
 pub use core_crate::usize;
 
 // Re-export `alloc` modules.
@@ -114,6 +125,14 @@ pub mod alloc {
     /// recurse back into `__rust_alloc`.
     #[derive(Debug, Default, Copy, Clone)]
     pub struct System;
+
+    // SAFETY: `System` is a ZST handle to the single process-wide JS runtime heap, so all
+    // clones/copies are equivalent and never unwind when cloned.
+    unsafe impl AllocatorClone for System {}
+
+    // SAFETY: Allocations from `System` live on the global runtime heap until explicitly
+    // deallocated and are never invalidated by dropping a `System` handle.
+    unsafe impl StaticAllocator for System {}
 
     unsafe impl GlobalAlloc for System {
         #[inline]

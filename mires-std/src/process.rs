@@ -1,6 +1,5 @@
 //! Process termination, exit codes, and aborting.
 
-use crate::convert::Infallible;
 use crate::ffi::OsStr;
 use crate::fmt;
 use crate::io;
@@ -9,6 +8,7 @@ use crate::vec::Vec;
 
 /// The status code returned by `main` or `process::exit`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
 pub struct ExitCode(u8);
 
 impl ExitCode {
@@ -21,6 +21,13 @@ impl ExitCode {
     #[inline]
     pub(crate) const fn to_isize(self) -> isize {
         self.0 as isize
+    }
+}
+
+impl Default for ExitCode {
+    #[inline]
+    fn default() -> Self {
+        ExitCode::SUCCESS
     }
 }
 
@@ -49,13 +56,6 @@ impl Termination for ! {
     #[inline]
     fn report(self) -> ExitCode {
         self
-    }
-}
-
-impl Termination for Infallible {
-    #[inline]
-    fn report(self) -> ExitCode {
-        match self {}
     }
 }
 

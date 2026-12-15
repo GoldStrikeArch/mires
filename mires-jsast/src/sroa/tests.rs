@@ -1517,10 +1517,10 @@ fn pod_init_slot_verifies_many_candidates_and_control_flow_invalidation() {
         let arr = format!("a{i}");
         let w = format!("w{i}");
         lets.push((arr.clone(), Some(jsast::array(vec![]))));
-        lets.push((w.clone(), None));
+        lets.push((w, None));
         // Define slot `a{i}` with a definite value before an unrelated `if`.
         stmts.push(jsast::assign_stmt(
-            AssignTarget::index(jsast::id(arr.clone()), jsast::num(0.0)),
+            AssignTarget::index(jsast::id(arr), jsast::num(0.0)),
             jsast::num(i as f64),
         ));
     }

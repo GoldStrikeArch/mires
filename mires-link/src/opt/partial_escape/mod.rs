@@ -303,8 +303,7 @@ fn has_dedup_param_candidate(func: &Func) -> bool {
             let Some(&first_aj) = first_args.get(j) else {
                 continue;
             };
-            for i in 0..j {
-                let pi = block.params[i];
+            for (i, &pi) in block.params.iter().enumerate().take(j) {
                 let di = func.values[pi];
                 if di.ty != dj.ty || di.carrier != dj.carrier {
                     continue;
@@ -1986,7 +1985,7 @@ fn fits_int(value: i128, signed: bool, bits: u32) -> bool {
 fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
     let descriptor = table.get(ty)?;
     if descriptor.layout.is_zst() {
-        return Some(ConstTree::Unit);
+        return candidates::is_inhabited_zst(table, ty).then_some(ConstTree::Unit);
     }
     if let Some(inner) = descriptor.js.transparent {
         return default_const_tree(table, inner.ty);
@@ -2037,13 +2036,20 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
             )
         ) && !variants.is_empty() =>
         {
-            let fields = variants
-                .first()?
-                .fields
-                .iter()
-                .map(|field| default_const_tree(table, field.ty))
-                .collect::<Option<Vec<_>>>()?;
-            Some(ConstTree::Variant { variant: 0, fields })
+            for (idx, variant) in variants.iter().enumerate() {
+                if let Some(fields) = variant
+                    .fields
+                    .iter()
+                    .map(|field| default_const_tree(table, field.ty))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    return Some(ConstTree::Variant {
+                        variant: idx as u32,
+                        fields,
+                    });
+                }
+            }
+            None
         }
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
