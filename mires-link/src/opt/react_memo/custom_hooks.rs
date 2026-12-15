@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
+use crate::analysis::heap::HeapPlan;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
@@ -457,6 +458,7 @@ pub(super) fn memoize_custom_hooks_with_facts(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
+    heap: &HeapPlan,
     facts: &ProgramReactFacts,
 ) -> BTreeSet<JsName> {
     // Fail closed unless `react/compiler-runtime`'s `c` import is already prepared in `live`;
@@ -606,7 +608,8 @@ pub(super) fn memoize_custom_hooks_with_facts(
                             funcs,
                             live,
                             items,
-                            &render_pure,
+                            render_pure,
+                            Some(heap),
                             &hook_name,
                             call_res,
                         )
@@ -622,7 +625,8 @@ pub(super) fn memoize_custom_hooks_with_facts(
                         funcs,
                         live,
                         items,
-                        &render_pure,
+                        render_pure,
+                        Some(heap),
                         &hook_name,
                         call_res,
                     )

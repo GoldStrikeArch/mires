@@ -760,12 +760,17 @@ pub(super) fn is_read_only_vec_arr_js(
 /// aggregate/collection `out_val` (e.g., `Vec<Item>`) returned from a custom-hook memo site is
 /// never mutably borrowed, never mutated, never dropped with observable glue, and never escapes
 /// to an unanalyzed or exported boundary — making zero-copy `RawToJs`/`RawFromJs` caching sound.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "interprocedural read-only GC audit threads program tables, purity set, and HeapPlan"
+)]
 pub(super) fn is_read_only_gc_result(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
     render_pure: &BTreeSet<JsName>,
+    heap: Option<&HeapPlan>,
     hook_name: &JsName,
     out_val: ValueId,
 ) -> bool {
@@ -776,7 +781,7 @@ pub(super) fn is_read_only_gc_result(
         live,
         items,
         render_pure,
-        None,
+        heap,
         &[(hook_name.clone(), out_val, false)],
         &empty_ignored,
     )

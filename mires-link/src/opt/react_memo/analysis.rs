@@ -18,7 +18,8 @@ use mires_object::index_vec::IndexVec;
 
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::heap::{
-    global_vec_elem_ty, is_global_vec_ty, is_unsafe_cell_descriptor, HeapPlan,
+    global_vec_elem_ty, is_global_vec_ty, is_unsafe_cell_descriptor, ty_effectively_needs_drop,
+    HeapPlan,
 };
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
@@ -35,9 +36,9 @@ use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 use super::callbacks::static_str_of;
 use super::common::{
     blocks_in_loops, build_defs_and_uses, calls_hook_unconditionally, can_reach_return,
-    const_u32_val, decode_extern_desc, is_any_ref_or_ptr, is_deeply_freeze_gc_ty,
+    const_u32_val, decode_extern_desc, is_any_ref_or_ptr, is_deeply_freeze_for_memo_elision,
     is_fieldless_comparable_enum, is_host_handle_like, is_jsx_element_creation_call,
-    single_non_zst_field, ty_needs_raw_layout_drop, DefsAndUses, SmallFieldPath,
+    single_non_zst_field, DefsAndUses, SmallFieldPath,
 };
 use super::purity::{check_local_render_pure, LocalPurityInfo};
 
@@ -136,10 +137,6 @@ pub(super) struct ProgramReactFacts {
 }
 
 /// Intra-function reactivity and structural metadata for a component or custom hook.
-#[expect(
-    dead_code,
-    reason = "shared per-function analysis consumed across scopes, keyed, and island passes"
-)]
 pub(super) struct FunctionReactAnalysis {
     pub(super) du: DefsAndUses,
     pub(super) doms: Dominators,
@@ -192,6 +189,15 @@ pub(super) fn match_react_element_objlit(
     }
 }
 
+fn ty_needs_effective_drop(types: &TypeTable, heap: &HeapPlan, ty: TypeId) -> bool {
+    ty_effectively_needs_drop(
+        types,
+        ty,
+        heap.native_string_enabled,
+        heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
+    )
+}
+
 /// Classifies `ty` into its structural-equality strategy under `heap`.
 pub(super) fn classify_eq_class(
     interns: &Interns,
@@ -230,7 +236,9 @@ pub(super) fn classify_eq_class(
         | TypeKind::FnPtr { .. }
         | TypeKind::Closure { .. } => EqClass::Opaque,
         TypeKind::Tuple(elems) => {
-            if !is_deeply_freeze_gc_ty(types, ty, depth) || ty_needs_raw_layout_drop(types, ty) {
+            if !is_deeply_freeze_for_memo_elision(types, ty, depth)
+                || ty_needs_effective_drop(types, heap, ty)
+            {
                 return EqClass::Opaque;
             }
             if elems
@@ -243,7 +251,9 @@ pub(super) fn classify_eq_class(
             }
         }
         TypeKind::Array { element, .. } => {
-            if !is_deeply_freeze_gc_ty(types, ty, depth) || ty_needs_raw_layout_drop(types, ty) {
+            if !is_deeply_freeze_for_memo_elision(types, ty, depth)
+                || ty_needs_effective_drop(types, heap, ty)
+            {
                 return EqClass::Opaque;
             }
             if classify_eq_class(interns, heap, *element, depth - 1).is_comparable() {
@@ -267,8 +277,9 @@ pub(super) fn classify_eq_class(
                 let Some(elem_ty) = global_vec_elem_ty(types, ty) else {
                     return EqClass::Opaque;
                 };
-                if !is_deeply_freeze_gc_ty(types, elem_ty, depth - 1)
-                    || ty_needs_raw_layout_drop(types, elem_ty)
+                if (!types.is_zst(elem_ty)
+                    && !is_deeply_freeze_for_memo_elision(types, elem_ty, depth - 1))
+                    || ty_needs_effective_drop(types, heap, elem_ty)
                 {
                     return EqClass::Opaque;
                 }
@@ -281,7 +292,9 @@ pub(super) fn classify_eq_class(
             if is_fieldless_comparable_enum(types, ty) {
                 return EqClass::ScalarEq;
             }
-            if !is_deeply_freeze_gc_ty(types, ty, depth) || ty_needs_raw_layout_drop(types, ty) {
+            if !is_deeply_freeze_for_memo_elision(types, ty, depth)
+                || ty_needs_effective_drop(types, heap, ty)
+            {
                 return EqClass::Opaque;
             }
             match kind {
@@ -731,7 +744,13 @@ pub(super) fn analyze_program(
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(&name), interns_map.get(&name)) else {
             continue;
         };
-        let summary = compute_boxref_read_summary(func, interns);
+        let summary = compute_boxref_read_summary_interproc(
+            func,
+            interns,
+            funcs,
+            &interns_map,
+            &arg_mut_pure,
+        );
         boxref_field_reads.insert(name, summary);
     }
 
@@ -772,6 +791,27 @@ fn op_directly_reads_capacity(op: &Op, func: &Func, interns: &Interns) -> bool {
         }
         _ => false,
     }
+}
+
+/// Computes the intersection of stable field indices across all incoming arguments to a hook
+/// return merge block parameter (e.g., SSR vs CSR branches of `use_state`/`use_reducer`).
+fn intersect_param_stable_fields(
+    args: &[ValueId],
+    stable: &IndexVec<ValueId, bool>,
+    stable_fields_of: &BTreeMap<ValueId, BTreeSet<u32>>,
+) -> Option<BTreeSet<u32>> {
+    let mut common: Option<BTreeSet<u32>> = None;
+    for &arg in args {
+        if stable[arg] {
+            continue;
+        }
+        let sf = stable_fields_of.get(&arg)?;
+        common = Some(match common {
+            None => sf.clone(),
+            Some(prev) => prev.intersection(sf).copied().collect(),
+        });
+    }
+    common.filter(|sf| !sf.is_empty())
 }
 
 /// Computes `HookReturnSummary` for a hook-calling wrapper function by tracking render-invariant
@@ -820,12 +860,19 @@ fn compute_hook_return_summary(
         for (bi, block) in func.blocks.iter_enumerated() {
             if bi != RBlockId(0) {
                 for &p in &block.params {
-                    if !stable[p]
-                        && !param_in[p].is_empty()
-                        && param_in[p].iter().all(|&a| stable[a])
-                    {
-                        stable[p] = true;
-                        changed = true;
+                    if !stable[p] && !param_in[p].is_empty() {
+                        let first = param_in[p][0];
+                        if stable[first] && param_in[p].iter().all(|&a| a == first) {
+                            stable[p] = true;
+                            changed = true;
+                        } else if let Some(sf) =
+                            intersect_param_stable_fields(&param_in[p], &stable, &stable_fields_of)
+                        {
+                            if stable_fields_of.get(&p) != Some(&sf) {
+                                stable_fields_of.insert(p, sf);
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -905,12 +952,30 @@ fn compute_hook_return_summary(
                                         false
                                     }
                                 }
+                                HostIntrinsic::ArrLit => {
+                                    let mut sf = BTreeSet::new();
+                                    let mut all_stable = true;
+                                    for (i, &a) in args.iter().enumerate() {
+                                        if stable[a] || types.is_zst(func.values[a].ty) {
+                                            sf.insert(i as u32);
+                                        } else {
+                                            all_stable = false;
+                                        }
+                                    }
+                                    if !all_stable
+                                        && !sf.is_empty()
+                                        && stable_fields_of.get(&res) != Some(&sf)
+                                    {
+                                        stable_fields_of.insert(res, sf);
+                                        changed = true;
+                                    }
+                                    all_stable
+                                }
                                 HostIntrinsic::Erase
                                 | HostIntrinsic::Read
                                 | HostIntrinsic::RawToJs
                                 | HostIntrinsic::RawFromJs
                                 | HostIntrinsic::ObjLit
-                                | HostIntrinsic::ArrLit
                                 | HostIntrinsic::StrictEq
                                 | HostIntrinsic::Add => args.iter().all(|&a| stable[a]),
                                 _ => false,
@@ -1028,18 +1093,59 @@ fn compute_hook_return_summary(
 }
 
 /// Analyzes the `&T` parameter (`params[1]`) of a 2-arg `HostIntrinsic::BoxRef` closure to
-/// determine whether it only projects a finite set of struct fields from `*param[1]`.
-pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> BoxRefReadSummary {
+/// determine whether it only projects a finite set of struct fields from `*param[1]` (recursing
+/// interprocedurally through pure single-arg forwarding callees such as `HostBox::with_ref`
+/// user-closure calls).
+pub(super) fn compute_boxref_read_summary_interproc(
+    func: &Func,
+    interns: &Interns,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    arg_mut_pure: &BTreeSet<JsName>,
+) -> BoxRefReadSummary {
+    let mut visited = BTreeSet::new();
+    compute_param_field_reads(
+        func,
+        interns,
+        funcs,
+        interns_map,
+        arg_mut_pure,
+        1,
+        4,
+        &mut visited,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "tracks struct field projections of a `&T` parameter through local ops and pure callees"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "interprocedural field-read audit threads program maps, param index, recursion depth, and cycle guard"
+)]
+fn compute_param_field_reads(
+    func: &Func,
+    interns: &Interns,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    arg_mut_pure: &BTreeSet<JsName>,
+    param_idx: usize,
+    depth: u8,
+    visited: &mut BTreeSet<(JsName, usize)>,
+) -> BoxRefReadSummary {
     let params = func.params();
-    if params.len() < 2 {
+    let Some(&val_ref) = params.get(param_idx) else {
         return BoxRefReadSummary::Whole;
-    }
-    let val_ref = params[1];
+    };
     let types = &interns.types;
-    let pointee_ty = match types
-        .get(types.peeled(func.values[val_ref].ty))
-        .map(|d| &d.kind)
-    {
+    let raw_param_ty = types.peeled(func.values[val_ref].ty);
+    // Closures in `FnOnce::call_once` / `Fn::call` sometimes pack `(&T,)` as a 1-tuple.
+    let (is_one_tuple, ref_ty) = match types.get(raw_param_ty).map(|d| &d.kind) {
+        Some(TypeKind::Tuple(elems)) if elems.len() == 1 => (true, types.peeled(elems[0])),
+        _ => (false, raw_param_ty),
+    };
+    let pointee_ty = match types.get(ref_ty).map(|d| &d.kind) {
         Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
             *pointee
         }
@@ -1059,45 +1165,145 @@ pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> Box
     let du = build_defs_and_uses(func);
     let reach_ret = can_reach_return(func);
 
-    // Map each tracked value (derived from `val_ref` or `*val_ref`) to its field path relative to
-    // `*val_ref`. A value at the empty path represents `&T` or `*val_ref` itself and MUST only be
-    // projected by `Field` / `BorrowView` / `RawView` / `Deref` (never passed whole).
-    let mut tracked: BTreeMap<ValueId, SmallFieldPath> = BTreeMap::new();
+    // Precompute single-store cells so `CellStore`/`CellLoad` of `&T` tracks cleanly.
+    let mut cell_stores: IndexVec<CellId, Vec<ValueId>> =
+        IndexVec::from_elem(Vec::new(), func.cells.len());
+    let mut cell_loads: IndexVec<CellId, Vec<ValueId>> =
+        IndexVec::from_elem(Vec::new(), func.cells.len());
+    for (bi, block) in func.blocks.iter_enumerated() {
+        if !reach_ret[bi.0 as usize] {
+            continue;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::CellStore { cell, v } => cell_stores[*cell].push(*v),
+                OpKind::CellLoad(cell) => {
+                    if let Some(r) = op.result {
+                        cell_loads[*cell].push(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TrackedRef {
+        /// `(&T,)` 1-tuple wrapper around `&T` — ONLY `Field(0)` unwraps it to `Path([])`.
+        OneTuple,
+        /// Value at `SmallFieldPath` relative to `*val_ref`.
+        Path(SmallFieldPath),
+    }
+
+    let mut tracked: BTreeMap<ValueId, TrackedRef> = BTreeMap::new();
     let mut queue: Vec<ValueId> = vec![val_ref];
-    tracked.insert(val_ref, SmallFieldPath::empty());
+    tracked.insert(
+        val_ref,
+        if is_one_tuple {
+            TrackedRef::OneTuple
+        } else {
+            TrackedRef::Path(SmallFieldPath::empty())
+        },
+    );
     let mut read_paths: BTreeSet<SmallFieldPath> = BTreeSet::new();
 
     while let Some(v) = queue.pop() {
-        let cur_path = tracked[&v];
+        let cur_ref = tracked[&v];
         if du.term_uses[v] {
-            if cur_path.is_empty() {
-                return BoxRefReadSummary::Whole;
+            let mut non_edge_term_use = false;
+            for (bi, block) in func.blocks.iter_enumerated() {
+                if !reach_ret[bi.0 as usize] {
+                    continue;
+                }
+                match &block.term {
+                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == v => {
+                        non_edge_term_use = true;
+                    }
+                    RTerm::Switch { scrut, .. } if *scrut == v => {
+                        non_edge_term_use = true;
+                    }
+                    _ => {}
+                }
+                block.term.for_each_target(|t| {
+                    if !reach_ret[t.block.0 as usize] {
+                        return;
+                    }
+                    for (pos, &arg) in t.args.iter().enumerate() {
+                        if arg == v {
+                            if let Some(&param) = func.blocks[t.block].params.get(pos) {
+                                if let Some(&prev) = tracked.get(&param) {
+                                    if prev != cur_ref {
+                                        non_edge_term_use = true;
+                                    }
+                                } else {
+                                    tracked.insert(param, cur_ref);
+                                    queue.push(param);
+                                }
+                            } else {
+                                non_edge_term_use = true;
+                            }
+                        }
+                    }
+                });
             }
-            read_paths.insert(cur_path);
+            if non_edge_term_use {
+                match cur_ref {
+                    TrackedRef::OneTuple => return BoxRefReadSummary::Whole,
+                    TrackedRef::Path(p) if p.is_empty() => return BoxRefReadSummary::Whole,
+                    TrackedRef::Path(p) => {
+                        read_paths.insert(p);
+                    }
+                }
+            }
         }
         for &(bi, oi) in &du.uses[v] {
             if !reach_ret[bi.0 as usize] {
                 continue;
             }
-            let Some(op) = func.blocks[bi].plain_ops.get(oi) else {
-                if cur_path.is_empty() {
-                    return BoxRefReadSummary::Whole;
+            let Some(op) = func.blocks[bi].op(oi) else {
+                match cur_ref {
+                    TrackedRef::OneTuple => return BoxRefReadSummary::Whole,
+                    TrackedRef::Path(p) if p.is_empty() => return BoxRefReadSummary::Whole,
+                    TrackedRef::Path(p) => {
+                        read_paths.insert(p);
+                    }
                 }
-                read_paths.insert(cur_path);
                 continue;
             };
             match &op.kind {
                 OpKind::Drop { .. } => {}
+                OpKind::CellStore { cell, v: sv } if *sv == v => {
+                    if cell_stores[*cell].len() != 1 {
+                        match cur_ref {
+                            TrackedRef::OneTuple => return BoxRefReadSummary::Whole,
+                            TrackedRef::Path(p) if p.is_empty() => return BoxRefReadSummary::Whole,
+                            TrackedRef::Path(p) => {
+                                read_paths.insert(p);
+                            }
+                        }
+                        continue;
+                    }
+                    for &loaded in &cell_loads[*cell] {
+                        if let Some(&prev) = tracked.get(&loaded) {
+                            if prev != cur_ref {
+                                return BoxRefReadSummary::Whole;
+                            }
+                        } else {
+                            tracked.insert(loaded, cur_ref);
+                            queue.push(loaded);
+                        }
+                    }
+                }
                 OpKind::Copy(s) | OpKind::Move(s) if *s == v => {
                     let Some(r) = op.result else {
                         return BoxRefReadSummary::Whole;
                     };
                     if let Some(&prev) = tracked.get(&r) {
-                        if prev != cur_path {
+                        if prev != cur_ref {
                             return BoxRefReadSummary::Whole;
                         }
                     } else {
-                        tracked.insert(r, cur_path);
+                        tracked.insert(r, cur_ref);
                         queue.push(r);
                     }
                 }
@@ -1105,17 +1311,21 @@ pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> Box
                     let Some(r) = op.result else {
                         return BoxRefReadSummary::Whole;
                     };
-                    if cur_path.is_empty() {
-                        if let Some(&prev) = tracked.get(&r) {
-                            if prev != cur_path {
-                                return BoxRefReadSummary::Whole;
+                    match cur_ref {
+                        TrackedRef::OneTuple => return BoxRefReadSummary::Whole,
+                        TrackedRef::Path(cur_path) if cur_path.is_empty() => {
+                            if let Some(&prev) = tracked.get(&r) {
+                                if prev != cur_ref {
+                                    return BoxRefReadSummary::Whole;
+                                }
+                            } else {
+                                tracked.insert(r, cur_ref);
+                                queue.push(r);
                             }
-                        } else {
-                            tracked.insert(r, cur_path);
-                            queue.push(r);
                         }
-                    } else {
-                        read_paths.insert(cur_path);
+                        TrackedRef::Path(cur_path) => {
+                            read_paths.insert(cur_path);
+                        }
                     }
                 }
                 OpKind::Field {
@@ -1123,6 +1333,27 @@ pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> Box
                     variant: None,
                     field,
                 } if *base == v => {
+                    if cur_ref == TrackedRef::OneTuple {
+                        if *field != 0 {
+                            return BoxRefReadSummary::Whole;
+                        }
+                        let Some(r) = op.result else {
+                            return BoxRefReadSummary::Whole;
+                        };
+                        let unwrapped = TrackedRef::Path(SmallFieldPath::empty());
+                        if let Some(&prev) = tracked.get(&r) {
+                            if prev != unwrapped {
+                                return BoxRefReadSummary::Whole;
+                            }
+                        } else {
+                            tracked.insert(r, unwrapped);
+                            queue.push(r);
+                        }
+                        continue;
+                    }
+                    let TrackedRef::Path(cur_path) = cur_ref else {
+                        return BoxRefReadSummary::Whole;
+                    };
                     let Some(next) = cur_path.push(*field) else {
                         if cur_path.is_empty() {
                             return BoxRefReadSummary::Whole;
@@ -1143,12 +1374,13 @@ pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> Box
                                 .get(r_ty)
                                 .is_none_or(|d| d.candidate() != RepresentationCandidate::String);
                         if can_refine {
+                            let next_ref = TrackedRef::Path(next);
                             if let Some(&prev) = tracked.get(&r) {
-                                if prev != next {
+                                if prev != next_ref {
                                     read_paths.insert(next);
                                 }
                             } else {
-                                tracked.insert(r, next);
+                                tracked.insert(r, next_ref);
                                 queue.push(r);
                             }
                         } else {
@@ -1168,6 +1400,9 @@ pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> Box
                     path: projs,
                     ..
                 } if *base == v => {
+                    let TrackedRef::Path(cur_path) = cur_ref else {
+                        return BoxRefReadSummary::Whole;
+                    };
                     let mut next = cur_path;
                     let mut saw_field = !cur_path.is_empty();
                     let mut ok = true;
@@ -1192,14 +1427,14 @@ pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> Box
                         }
                     }
                     if !saw_field {
-                        // Reborrow of the whole `&T`: continue tracking.
                         if let Some(r) = op.result {
+                            let next_ref = TrackedRef::Path(next);
                             if let Some(&prev) = tracked.get(&r) {
-                                if prev != next {
+                                if prev != next_ref {
                                     return BoxRefReadSummary::Whole;
                                 }
                             } else {
-                                tracked.insert(r, next);
+                                tracked.insert(r, next_ref);
                                 queue.push(r);
                             }
                         }
@@ -1209,12 +1444,84 @@ pub(super) fn compute_boxref_read_summary(func: &Func, interns: &Interns) -> Box
                         read_paths.insert(cur_path);
                     }
                 }
-                _ => {
-                    if cur_path.is_empty() {
+                OpKind::Aggregate { fields, .. }
+                    if cur_ref == TrackedRef::Path(SmallFieldPath::empty())
+                        && fields.len() == 1
+                        && fields[0] == v =>
+                {
+                    if let Some(r) = op.result {
+                        if matches!(
+                            types.get(types.peeled(func.values[r].ty)).map(|d| &d.kind),
+                            Some(TypeKind::Tuple(elems)) if elems.len() == 1
+                        ) {
+                            if let Some(&prev) = tracked.get(&r) {
+                                if prev != TrackedRef::OneTuple {
+                                    return BoxRefReadSummary::Whole;
+                                }
+                            } else {
+                                tracked.insert(r, TrackedRef::OneTuple);
+                                queue.push(r);
+                            }
+                            continue;
+                        }
+                    }
+                    return BoxRefReadSummary::Whole;
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } if matches!(
+                    cur_ref,
+                    TrackedRef::OneTuple | TrackedRef::Path(SmallFieldPath { len: 0, .. })
+                ) && depth > 0 =>
+                {
+                    let Some(cname_str) = interns.str(*link_name) else {
+                        return BoxRefReadSummary::Whole;
+                    };
+                    let cname = JsName::new(cname_str.to_owned());
+                    if !arg_mut_pure.contains(&cname) {
                         return BoxRefReadSummary::Whole;
                     }
-                    read_paths.insert(cur_path);
+                    let (Some(Ok(cfunc)), Some(&cinterns)) =
+                        (funcs.get(&cname), interns_map.get(&cname))
+                    else {
+                        return BoxRefReadSummary::Whole;
+                    };
+                    for (ai, &a) in args.iter().enumerate() {
+                        if a != v {
+                            continue;
+                        }
+                        if !visited.insert((cname.clone(), ai)) {
+                            return BoxRefReadSummary::Whole;
+                        }
+                        let sub = compute_param_field_reads(
+                            cfunc,
+                            cinterns,
+                            funcs,
+                            interns_map,
+                            arg_mut_pure,
+                            ai,
+                            depth - 1,
+                            visited,
+                        );
+                        visited.remove(&(cname.clone(), ai));
+                        match sub {
+                            BoxRefReadSummary::Whole => return BoxRefReadSummary::Whole,
+                            BoxRefReadSummary::Fields(sub_paths) => {
+                                read_paths.extend(sub_paths);
+                            }
+                        }
+                    }
                 }
+                _ => match cur_ref {
+                    TrackedRef::OneTuple => return BoxRefReadSummary::Whole,
+                    TrackedRef::Path(p) if p.is_empty() => return BoxRefReadSummary::Whole,
+                    TrackedRef::Path(p) => {
+                        read_paths.insert(p);
+                    }
+                },
             }
         }
     }
@@ -1331,6 +1638,23 @@ impl FunctionReactAnalysis {
                     jsx_ops.insert((bi, oi));
                 }
             }
+            if let Some(inv) = block.invoke_op() {
+                let inv_oi = block.plain_ops.len();
+                if let Some(res) = inv.result {
+                    if call_host_intrinsic(inv, interns) == Some(HostIntrinsic::PropGet) {
+                        if let OpKind::Call { args, .. } = &inv.kind {
+                            if args.len() == 2 && param_aliases.contains(&args[0]) {
+                                if let Some(key_sid) = static_str_id_of(func, &du.defs, args[1]) {
+                                    raw_prop_reads.insert(res, (args[0], key_sid));
+                                }
+                            }
+                        }
+                    }
+                }
+                if op_produces_jsx(inv, func, interns, &du.defs, items, facts) {
+                    jsx_ops.insert((bi, inv_oi));
+                }
+            }
         }
 
         // Propagate render-invariant (`stable_values`) forward through ops, cells, and block params.
@@ -1359,12 +1683,12 @@ impl FunctionReactAnalysis {
             for (bi, block) in func.blocks.iter_enumerated() {
                 if bi != RBlockId(0) {
                     for &p in &block.params {
-                        if !stable_values[p]
-                            && !param_in[p].is_empty()
-                            && param_in[p].iter().all(|&a| stable_values[a])
-                        {
-                            stable_values[p] = true;
-                            changed = true;
+                        if !stable_values[p] && !param_in[p].is_empty() {
+                            let first = param_in[p][0];
+                            if stable_values[first] && param_in[p].iter().all(|&a| a == first) {
+                                stable_values[p] = true;
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -1384,8 +1708,13 @@ impl FunctionReactAnalysis {
                             }
                             stable_values[*s]
                         }
-                        OpKind::Unary { v, .. } => stable_values[*v],
+                        OpKind::Unary { v, .. }
+                        | OpKind::Repeat { v, .. }
+                        | OpKind::Discriminant(v) => stable_values[*v],
                         OpKind::Binary { l, r, .. } => stable_values[*l] && stable_values[*r],
+                        OpKind::SliceView { ptr, len } => {
+                            stable_values[*ptr] && stable_values[*len]
+                        }
                         OpKind::CellLoad(c) => cell_stable[*c],
                         OpKind::BorrowView {
                             root: Root::Cell(c),
@@ -1466,12 +1795,30 @@ impl FunctionReactAnalysis {
                                             false
                                         }
                                     }
+                                    HostIntrinsic::ArrLit => {
+                                        let mut sf = BTreeSet::new();
+                                        let mut all_stable = true;
+                                        for (i, &a) in args.iter().enumerate() {
+                                            if stable_values[a] || types.is_zst(func.values[a].ty) {
+                                                sf.insert(i as u32);
+                                            } else {
+                                                all_stable = false;
+                                            }
+                                        }
+                                        if !all_stable
+                                            && !sf.is_empty()
+                                            && stable_fields_of.get(&res) != Some(&sf)
+                                        {
+                                            stable_fields_of.insert(res, sf);
+                                            changed = true;
+                                        }
+                                        all_stable
+                                    }
                                     HostIntrinsic::Erase
                                     | HostIntrinsic::Read
                                     | HostIntrinsic::RawToJs
                                     | HostIntrinsic::RawFromJs
                                     | HostIntrinsic::ObjLit
-                                    | HostIntrinsic::ArrLit
                                     | HostIntrinsic::StrictEq
                                     | HostIntrinsic::Add
                                     | HostIntrinsic::VecArr
@@ -1501,6 +1848,12 @@ impl FunctionReactAnalysis {
                                 }
                             } else if is_jsx_element_creation_call(op, interns) {
                                 args.iter().all(|&a| stable_values[a])
+                            } else if matches!(semantic, CallSemantic::GlobalAllocator) {
+                                args.iter().all(|&a| stable_values[a])
+                            } else if matches!(semantic, CallSemantic::Standard(_)) {
+                                !args.iter().any(|&a| {
+                                    super::common::is_mut_ref_or_mut_ptr(types, func.values[a].ty)
+                                }) && args.iter().all(|&a| stable_values[a])
                             } else if let RCallee::Direct { link_name, .. } = callee {
                                 if let Some(cname) = interns.str(*link_name) {
                                     let jn = JsName::new(cname.to_owned());
@@ -1619,9 +1972,11 @@ pub(super) fn eq_class_of(interns: &Interns, heap: &HeapPlan, ty: TypeId) -> EqC
 }
 
 /// Returns `true` if `ty` can be stored directly in a `c(K)` cache slot without `HostBox` via
-/// `RawToJs`/`RawFromJs` (deeply-`Freeze`, no raw-layout drop, not a ref/ptr).
-pub(super) fn is_raw_js_slot_storable(types: &TypeTable, ty: TypeId) -> bool {
+/// `RawToJs`/`RawFromJs` (deeply-`Freeze`, effectively no-op drop under GC `HeapPlan`, not a
+/// ref/ptr or top-level host handle).
+pub(super) fn is_raw_js_slot_storable(types: &TypeTable, heap: &HeapPlan, ty: TypeId) -> bool {
     !is_any_ref_or_ptr(types, ty)
-        && is_deeply_freeze_gc_ty(types, ty, MAX_EQ_DEPTH)
-        && !ty_needs_raw_layout_drop(types, ty)
+        && !is_host_handle_like(types, ty)
+        && is_deeply_freeze_for_memo_elision(types, ty, MAX_EQ_DEPTH)
+        && !ty_needs_effective_drop(types, heap, ty)
 }

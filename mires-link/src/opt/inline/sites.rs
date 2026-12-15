@@ -53,6 +53,21 @@ impl SiteCollector<'_> {
         mut stats: Option<&mut InlineStats>,
     ) -> Vec<Site> {
         let caller_interns = self.resolver.caller_interns(caller_metadata);
+        let caller_has_c0_anchor = func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                let Some(size_v) = crate::opt::memo_slots::is_memo_cache_alloc(op, caller_interns)
+                else {
+                    return false;
+                };
+                blk.all_ops().any(|def_op| {
+                    def_op.result == Some(size_v)
+                        && matches!(
+                            def_op.kind,
+                            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 0, .. })
+                        )
+                })
+            })
+        });
         let cx = CollectSiteCx {
             caller,
             func,
@@ -65,6 +80,7 @@ impl SiteCollector<'_> {
             } else {
                 BTreeMap::new()
             },
+            caller_has_c0_anchor,
         };
         let mut sites = Vec::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
@@ -185,7 +201,9 @@ impl SiteCollector<'_> {
             callee.as_str(),
             callee_func,
             args,
-        ) {
+        ) || (cx.caller_has_c0_anchor
+            && self.is_c0_memoizable_derived_helper(callee_func, callee_interns))
+        {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
         let is_sole_caller = (self.config.sole_referrer)(&callee, cx.caller);
@@ -572,6 +590,93 @@ impl SiteCollector<'_> {
                 _ => None,
             })
     }
+    /// Preserves non-`#[inline(always)]` multi-block user derived helpers (e.g. ranking/filtering
+    /// helpers returning collections or summaries) as explicit call boundaries inside `c(0)`
+    /// React components so `opt::react_memo` can wrap them in reactive memo scopes with
+    /// value-equality retention before lowering.
+    fn is_c0_memoizable_derived_helper(
+        &self,
+        callee_func: &Func,
+        callee_interns: InternsView<'_>,
+    ) -> bool {
+        if callee_func.sig.abi.inline.is_always() || callee_func.blocks.len() <= 2 {
+            return false;
+        }
+        if self
+            .config
+            .items
+            .get(&callee_func.item)
+            .is_some_and(|e| e.is_core)
+        {
+            return false;
+        }
+        let types = &callee_interns.base_interns().types;
+        if types.is_zst(callee_func.sig.result) {
+            return false;
+        }
+        // Keep closures (`with_ref$closure_0`, iterator adapters) inlineable.
+        if let Some(&p0) = callee_func.blocks[RBlockId(0)].params.first() {
+            let mut ty = callee_func.values[p0].ty;
+            for _ in 0..3 {
+                let Some(desc) = types.get(types.peeled(ty)) else {
+                    break;
+                };
+                match &desc.kind {
+                    crate::jir::types::TypeKind::Closure { .. } => return false,
+                    crate::jir::types::TypeKind::Reference { pointee, .. }
+                    | crate::jir::types::TypeKind::RawPointer { pointee, .. } => ty = *pointee,
+                    _ => break,
+                }
+            }
+        }
+        // Keep JSX-producing / hook-calling / `c(N)` child components inlineable for flattening.
+        let base_interns = callee_interns.base_interns();
+        let mut has_nontrivial_call = false;
+        for blk in &callee_func.blocks {
+            for op in blk.all_ops() {
+                if crate::opt::memo_slots::is_memo_cache_alloc(op, base_interns).is_some() {
+                    return false;
+                }
+                if matches!(
+                    crate::opt::memo_slots::call_host_intrinsic(op, base_interns),
+                    Some(mires_marker_abi::host::HostIntrinsic::ObjLit)
+                ) {
+                    return false;
+                }
+                if let OpKind::Call { semantic, .. } = &op.kind {
+                    if let Some(crate::jir::semantic::HostPayload::Extern(desc_id)) =
+                        semantic.host_payload()
+                    {
+                        if let Some(text) = base_interns
+                            .bytes(*desc_id)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                        {
+                            if let Ok(desc) = mires_marker_abi::descriptor::Descriptor::decode(text)
+                            {
+                                let is_react = matches!(
+                                    &desc.op,
+                                    mires_marker_abi::descriptor::JsOp::Call {
+                                        root: mires_marker_abi::descriptor::BindingRoot::Module(
+                                            spec
+                                        ),
+                                        ..
+                                    } if spec.as_str() == "react"
+                                        || spec.as_str() == "react/jsx-runtime"
+                                );
+                                if is_react {
+                                    return false;
+                                }
+                            }
+                        }
+                    } else if matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
+                    {
+                        has_nontrivial_call = true;
+                    }
+                }
+            }
+        }
+        has_nontrivial_call
+    }
 }
 
 /// Shared caller-level inputs for [`InlineCx::collect_sites`] and its helper checks.
@@ -583,4 +688,5 @@ pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) lookup: SiteLookup<'a, 'm>,
     pub(super) caller_retargets: Option<&'a crate::lower::CallRetargets>,
     pub(super) direct_site_counts: BTreeMap<&'a str, usize>,
+    pub(super) caller_has_c0_anchor: bool,
 }

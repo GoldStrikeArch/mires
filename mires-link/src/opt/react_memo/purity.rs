@@ -236,6 +236,45 @@ pub(super) fn check_local_render_pure(
                             changed = true;
                         }
                     }
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: s,
+                        ..
+                    }
+                    | OpKind::SliceView { ptr: s, .. } => {
+                        if is_static_ptr[*s] && !is_static_ptr[res] {
+                            is_static_ptr[res] = true;
+                            changed = true;
+                        }
+                        if is_local_ptr[*s] && !is_local_ptr[res] {
+                            is_local_ptr[res] = true;
+                            changed = true;
+                        }
+                        if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
+                            is_mut_param_ptr[res] = true;
+                            changed = true;
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. } => {
+                        if let Some(iname) = interns.str(*name) {
+                            if matches!(iname, "offset" | "arith_offset") {
+                                if let Some(&s) = args.first() {
+                                    if is_static_ptr[s] && !is_static_ptr[res] {
+                                        is_static_ptr[res] = true;
+                                        changed = true;
+                                    }
+                                    if is_local_ptr[s] && !is_local_ptr[res] {
+                                        is_local_ptr[res] = true;
+                                        changed = true;
+                                    }
+                                    if is_mut_param_ptr[s] && !is_mut_param_ptr[res] {
+                                        is_mut_param_ptr[res] = true;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     OpKind::Cast { v: s, .. } => {
                         if is_static_ptr[*s] && !is_static_ptr[res] {
                             is_static_ptr[res] = true;
@@ -344,13 +383,35 @@ pub(super) fn check_local_render_pure(
     }
 
     let mut direct_callees: Vec<JsName> = Vec::new();
-    let mut nontrivial = func.blocks.len() > 1;
+    let mut nontrivial = false;
+    let mut real_ops = 0usize;
 
     for (bi, block) in func.blocks.iter_enumerated() {
         if !reach_ret[bi.0 as usize] {
             continue;
         }
+        if matches!(block.term, RTerm::Switch { .. }) {
+            nontrivial = true;
+        }
         for op in block.all_ops() {
+            if !matches!(
+                op.kind,
+                OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+            ) {
+                real_ops += 1;
+                if real_ops >= 8 {
+                    nontrivial = true;
+                }
+            }
             match &op.kind {
                 OpKind::StoreThrough { ptr, .. } => {
                     if is_static_ptr[*ptr] || (!is_local_ptr[*ptr] && !is_mut_param_ptr[*ptr]) {
@@ -404,6 +465,14 @@ pub(super) fn check_local_render_pure(
                                 if !args.first().is_some_and(|&a| is_local_obj[a]) {
                                     return None;
                                 }
+                            }
+                            HostIntrinsic::BoxNew
+                            | HostIntrinsic::Callback0
+                            | HostIntrinsic::Callback1
+                            | HostIntrinsic::Callback2
+                            | HostIntrinsic::Callback3
+                            | HostIntrinsic::Callback4 => {
+                                nontrivial = true;
                             }
                             HostIntrinsic::BoxRef => {
                                 nontrivial = true;
@@ -463,13 +532,15 @@ pub(super) fn check_local_render_pure(
                         // All `StandardOperation`s operate purely on their arguments / allocator
                         // (never mutating statics or external JS state), except arbitrary
                         // formatting (`FormatArgsToString`/`StringFmtWriteFmt`) which may invoke
-                        // user `Display` impls. Every `&mut`/`*mut` argument has already been
-                        // proven frame-local or `&mut`-param-derived above.
+                        // user `Display` impls. When every `FormatArgumentNew*` in this function
+                        // formats only primitives / `&str` / `String`, no user `Display` impl can
+                        // run.
                         if !matches!(
                             std_op,
                             StandardOperation::FormatArgsToString
                                 | StandardOperation::StringFmtWriteFmt
-                        ) {
+                        ) || func_only_formats_primitive_display(func, types)
+                        {
                             continue;
                         }
                         if let RCallee::Direct { link_name, .. } = callee {
@@ -487,7 +558,6 @@ pub(super) fn check_local_render_pure(
                         RCallee::Direct { link_name, .. } => {
                             let cname = interns.str(*link_name)?;
                             direct_callees.push(JsName::new(cname.to_owned()));
-                            nontrivial = true;
                         }
                         RCallee::Indirect { .. }
                         | RCallee::Virtual { .. }
@@ -505,6 +575,60 @@ pub(super) fn check_local_render_pure(
         nontrivial,
         takes_mut_input,
     })
+}
+
+/// Returns `true` if every `FormatArgumentNew*` op in `func` formats only built-in primitive /
+/// `&str` / `String` types (never an arbitrary user `Display` impl that could have side effects).
+fn func_only_formats_primitive_display(func: &Func, types: &TypeTable) -> bool {
+    let mut saw_fmt_arg = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                args,
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::FormatArgumentNewDisplay
+                        | StandardOperation::FormatArgumentNewLowerHex
+                        | StandardOperation::FormatArgumentNewUpperHex,
+                    ),
+                ..
+            } = &op.kind
+            {
+                saw_fmt_arg = true;
+                let Some(&arg0) = args.first() else {
+                    return false;
+                };
+                if !is_builtin_display_ref(types, func.values[arg0].ty) {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_fmt_arg
+}
+
+fn is_builtin_display_ref(types: &TypeTable, mut ty: TypeId) -> bool {
+    for _ in 0..4 {
+        let peeled = types.peeled(ty);
+        let Some(desc) = types.get(peeled) else {
+            return false;
+        };
+        if desc.candidate() == RepresentationCandidate::String {
+            return true;
+        }
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str => return true,
+            TypeKind::Reference { pointee, .. } => {
+                ty = *pointee;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Checks whether a function body is strictly clone-pure locally: no hooks, no extern/block JS

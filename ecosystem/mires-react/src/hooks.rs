@@ -1383,6 +1383,7 @@ impl<T: 'static> Context<T> {
     ///
     /// Resolves `ctx.Provider || ctx` so the provider works seamlessly on both React 18 and
     /// React 19.
+    #[inline(always)]
     #[must_use]
     pub fn provider(&self, value: T, children: impl IntoReactNode) -> Element {
         self.__mires_provider_boxed(self.__mires_encode_provider_val(value), children)
@@ -1464,6 +1465,7 @@ impl<T> JsContext<T> {
     /// Renders a React context provider supplying a marshaled JavaScript `value` to `children`.
     ///
     /// Resolves `ctx.Provider || ctx` so the provider works on both React 18 and React 19.
+    #[inline(always)]
     #[must_use]
     pub fn provider(&self, value: T, children: impl IntoReactNode) -> Element {
         self.__mires_provider_boxed(self.__mires_encode_provider_val(value), children)

@@ -23,8 +23,10 @@ mod analysis;
 mod callbacks;
 mod common;
 mod custom_hooks;
+mod eq_synth;
 mod purity;
 mod read_only;
+mod scopes;
 #[cfg(test)]
 mod tests;
 mod zero_copy;
@@ -54,7 +56,10 @@ pub(crate) fn run(
     let mut touched = zero_copy::elide_memo_host_box_clones(table, funcs, live, items, heap);
     let facts = analysis::analyze_program(table, funcs, live, items);
     touched.extend(custom_hooks::memoize_custom_hooks_with_facts(
-        table, funcs, live, items, &facts,
+        table, funcs, live, items, heap, &facts,
+    ));
+    touched.extend(scopes::memoize_c0_components(
+        table, funcs, live, items, heap, &facts,
     ));
     touched.extend(callbacks::stabilize_event_only_callbacks(
         table, funcs, live, items,
