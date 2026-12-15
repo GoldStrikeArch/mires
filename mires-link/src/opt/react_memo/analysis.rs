@@ -559,15 +559,23 @@ pub(super) fn analyze_program(
         }
     }
 
-    // 2. Propagate `calls_react_hook`, `produces_jsx`, and `reads_capacity` bottom-up on SCCs
-    //    (also following `HostIntrinsic::BoxRef` closure edges).
+    // 2. Propagate `calls_react_hook`, `produces_jsx`, and `reads_capacity` bottom-up on SCCs.
+    //    `calls_react_hook` only follows *synchronous* call edges (direct `CallSemantic::Ordinary`
+    //    calls and `HostIntrinsic::BoxRef` closures on reachable blocks), never deferred
+    //    `HostIntrinsic::Once`/`Init`/`Callback` function references (e.g. `ToggleRow::__mires_component`).
+    let mut sync_callees: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
     let mut extra_callees: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
     for name in live {
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
             continue;
         };
+        let doms = Dominators::of(func);
+        let mut sync_c = Vec::new();
         let mut extra = Vec::new();
-        for block in &func.blocks {
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(bi) {
+                continue;
+            }
             for op in block.all_ops() {
                 if call_host_intrinsic(op, interns) == Some(HostIntrinsic::BoxRef) {
                     if let OpKind::Call { args, .. } = &op.kind {
@@ -577,12 +585,27 @@ pub(super) fn analyze_program(
                                 interns,
                                 items,
                             ) {
+                                sync_c.push(cfn.clone());
                                 extra.push(cfn);
                             }
                         }
                     }
+                    continue;
+                }
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } = &op.kind
+                {
+                    if let Some(cname) = interns.str(*link_name) {
+                        sync_c.push(JsName::new(cname.to_owned()));
+                    }
                 }
             }
+        }
+        if !sync_c.is_empty() {
+            sync_callees.insert(name.clone(), sync_c);
         }
         if !extra.is_empty() {
             extra_callees.insert(name.clone(), extra);
@@ -599,12 +622,14 @@ pub(super) fn analyze_program(
             let mut scc_jsx = scc.iter().any(|m| produces_jsx.contains(m));
             let mut scc_cap = scc.iter().any(|m| reads_capacity.contains(m));
             for m in scc {
-                let direct = graph.callees.get(m).into_iter().flatten();
-                let implicit = extra_callees.get(m).into_iter().flatten();
-                for c in direct.chain(implicit) {
+                for c in sync_callees.get(m).into_iter().flatten() {
                     if calls_react_hook.contains(c) {
                         scc_hook = true;
                     }
+                }
+                let direct = graph.callees.get(m).into_iter().flatten();
+                let implicit = extra_callees.get(m).into_iter().flatten();
+                for c in direct.chain(implicit) {
                     if produces_jsx.contains(c) {
                         scc_jsx = true;
                     }

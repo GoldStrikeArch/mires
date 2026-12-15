@@ -293,6 +293,46 @@ pub(super) fn check_local_render_pure(
                             changed = true;
                         }
                     }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => {
+                        let res_ty = func.values[res].ty;
+                        if is_local_obj[*base]
+                            && !is_local_obj[res]
+                            && !is_any_ref_or_ptr(types, res_ty)
+                            && super::common::single_non_zst_field(types, func.values[*base].ty)
+                                .map(|(f, _)| f)
+                                == Some(*field)
+                        {
+                            is_local_obj[res] = true;
+                            changed = true;
+                        }
+                        if is_static_ptr[*base]
+                            && is_any_ref_or_ptr(types, res_ty)
+                            && !is_static_ptr[res]
+                        {
+                            is_static_ptr[res] = true;
+                            changed = true;
+                        }
+                        if is_mut_param_ptr[*base]
+                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
+                                || is_any_ref_or_ptr(types, res_ty))
+                            && !is_mut_param_ptr[res]
+                        {
+                            is_mut_param_ptr[res] = true;
+                            changed = true;
+                        }
+                        if (is_local_obj[*base] || is_local_ptr[*base])
+                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
+                                || is_any_ref_or_ptr(types, res_ty))
+                            && !is_local_ptr[res]
+                        {
+                            is_local_ptr[res] = true;
+                            changed = true;
+                        }
+                    }
                     OpKind::Field { base, .. } | OpKind::Deref(base) => {
                         let res_ty = func.values[res].ty;
                         if is_static_ptr[*base]
@@ -843,6 +883,46 @@ pub(super) fn check_local_clone_pure(
                         }
                         if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
                             is_mut_param_ptr[res] = true;
+                            changed = true;
+                        }
+                    }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => {
+                        let res_ty = func.values[res].ty;
+                        if is_local_obj[*base]
+                            && !is_local_obj[res]
+                            && !is_any_ref_or_ptr(types, res_ty)
+                            && super::common::single_non_zst_field(types, func.values[*base].ty)
+                                .map(|(f, _)| f)
+                                == Some(*field)
+                        {
+                            is_local_obj[res] = true;
+                            changed = true;
+                        }
+                        if is_static_ptr[*base]
+                            && is_any_ref_or_ptr(types, res_ty)
+                            && !is_static_ptr[res]
+                        {
+                            is_static_ptr[res] = true;
+                            changed = true;
+                        }
+                        if is_mut_param_ptr[*base]
+                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
+                                || is_any_ref_or_ptr(types, res_ty))
+                            && !is_mut_param_ptr[res]
+                        {
+                            is_mut_param_ptr[res] = true;
+                            changed = true;
+                        }
+                        if (is_local_obj[*base] || is_local_ptr[*base])
+                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
+                                || is_any_ref_or_ptr(types, res_ty))
+                            && !is_local_ptr[res]
+                        {
+                            is_local_ptr[res] = true;
                             changed = true;
                         }
                     }

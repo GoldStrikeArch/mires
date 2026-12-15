@@ -7,9 +7,12 @@ use std::collections::BTreeMap;
 
 use mires_jsast::ptr::PtrProp;
 use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, MemberRoot, ReturnKind};
-use mires_object::jir::semantic::{BinaryOp, CallSemantic, ConstTree, HostPayload, ItemId, TypeId};
+use mires_object::jir::semantic::{
+    BinaryOp, CallSemantic, ConstTree, DirectItemRef, HostPayload, ItemId, TypeId,
+};
 use mires_object::jir::types::{
-    AdtKind, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeTable,
+    AdtKind, IntWidth, JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor, TypeKind,
+    TypeTable,
 };
 
 use crate::analysis::heap::HeapPlan;
@@ -31,26 +34,22 @@ pub(super) struct SynthIds {
     pub(super) base: MemoInternIds,
     pub(super) symbol_for_bytes: BytesId,
     pub(super) object_is_bytes: BytesId,
-    #[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
     pub(super) map_new_bytes: BytesId,
-    #[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
     pub(super) map_get_bytes: BytesId,
-    #[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
     pub(super) map_set_bytes: BytesId,
     pub(super) s_propget: StrId,
-    #[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
-    pub(super) s_propset: StrId,
-    #[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
     pub(super) s_arrlit: StrId,
     pub(super) s_isundefined: StrId,
+    pub(super) s_undefined: StrId,
+    pub(super) s_init: StrId,
     pub(super) s_sentinel_str: StrId,
     pub(super) s_s: StrId,
     pub(super) s_len: StrId,
+    pub(super) s_length: StrId,
     pub(super) s_buf: StrId,
     pub(super) s_box_val: StrId,
-    #[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
-    pub(super) s_key: StrId,
     pub(super) str_ref_ty: TypeId,
+    pub(super) array_fndef_ty: TypeId,
 }
 
 fn encode_desc_body(desc: &Descriptor) -> String {
@@ -117,15 +116,17 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
     let map_set_bytes = interns.intern_bytes(map_set_body.as_bytes());
 
     let s_propget = interns.intern_str("mires.host.propget");
-    let s_propset = interns.intern_str("mires.host.propset");
     let s_arrlit = interns.intern_str("mires.host.arrlit");
     let s_isundefined = interns.intern_str("mires.host.isundefined");
+    let s_undefined = interns.intern_str("mires.host.undefined");
+    let s_init = interns.intern_str("mires.host.init");
+    let s_array_fn = interns.intern_str("Array");
     let s_sentinel_str = interns.intern_str("react.memo_cache_sentinel");
     let s_s = interns.intern_str("s");
     let s_len = interns.intern_str("len");
+    let s_length = interns.intern_str("length");
     let s_buf = interns.intern_str("buf");
     let s_box_val = interns.intern_str(PtrProp::BoxVal.as_str());
-    let s_key = interns.intern_str("key");
 
     // Reuse an existing `&str` type in `interns.types` if present; otherwise intern one.
     let mut max_ty_id = 0u128;
@@ -193,6 +194,39 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         id
     });
 
+    // Intern a zero-sized `FnDef` resolving to JS global `Array` so `HostIntrinsic::Init` hoists
+    // one module-scoped `const $mires_init_<hash> = Array();` active-keyed-list stack cell without
+    // polluting `globalThis` or adding any extra Rust items.
+    let array_sig = interns.intern_sig(SigDescriptor {
+        inputs: Vec::new(),
+        output: base.js_val_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let array_fndef_ty = {
+        max_ty_id = max_ty_id.saturating_add(1);
+        let id = TypeId(max_ty_id);
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::FnDef {
+                def: synthetic_def(120),
+                sig: array_sig,
+                instance: Some(DirectItemRef {
+                    item: ItemId {
+                        definition: synthetic_def(120),
+                        instantiation: 0,
+                    },
+                    link_name: s_array_fn,
+                }),
+            },
+            layout: LayoutFacts::zst(),
+            js: plain_js(id),
+        });
+        id
+    };
+
     SynthIds {
         base,
         symbol_for_bytes,
@@ -201,16 +235,18 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         map_get_bytes,
         map_set_bytes,
         s_propget,
-        s_propset,
         s_arrlit,
         s_isundefined,
+        s_undefined,
+        s_init,
         s_sentinel_str,
         s_s,
         s_len,
+        s_length,
         s_buf,
         s_box_val,
-        s_key,
         str_ref_ty,
+        array_fndef_ty,
     }
 }
 
@@ -482,7 +518,50 @@ pub(super) fn emit_is_undefined(
     res
 }
 
-#[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
+pub(super) fn emit_undefined(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    origin: OriginId,
+) -> ValueId {
+    let res = func.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(host_marker_op(
+        Some(res),
+        origin,
+        ids.s_undefined,
+        ids.base.s_memo_synth,
+        Vec::new(),
+        114,
+    ));
+    res
+}
+
+/// Emits a handle to the module-scoped `[active_frame, child_slot_box]` JS array cell via
+/// `HostIntrinsic::Init(Array)`.
+pub(super) fn emit_keyed_stack_cell(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    origin: OriginId,
+) -> ValueId {
+    let fndef = func.push_value(ids.array_fndef_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(Op {
+        result: Some(fndef),
+        origin,
+        kind: OpKind::Const(ConstTree::Unit),
+    });
+    let res = func.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(host_marker_op(
+        Some(res),
+        origin,
+        ids.s_init,
+        ids.base.s_memo_synth,
+        vec![fndef],
+        115,
+    ));
+    res
+}
+
 pub(super) fn emit_arr_lit(
     func: &mut Func,
     bb: RBlockId,
@@ -502,7 +581,6 @@ pub(super) fn emit_arr_lit(
     res
 }
 
-#[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
 pub(super) fn emit_map_new(
     func: &mut Func,
     bb: RBlockId,
@@ -522,7 +600,6 @@ pub(super) fn emit_map_new(
     .expect("new Map() returns JsValue")
 }
 
-#[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
 pub(super) fn emit_map_get(
     func: &mut Func,
     bb: RBlockId,
@@ -544,7 +621,6 @@ pub(super) fn emit_map_get(
     .expect("Map.get returns JsValue")
 }
 
-#[expect(dead_code, reason = "consumed by keyed.rs in Step 3")]
 pub(super) fn emit_map_set(
     func: &mut Func,
     bb: RBlockId,
@@ -564,6 +640,76 @@ pub(super) fn emit_map_set(
         113,
         origin,
     );
+}
+
+/// Emits an element-by-element JS `===` equality check over two plain JS arrays (`a.length ===
+/// b.length && ∀i a[i] === b[i]`), jumping to `eq_bb` or `ne_bb`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits JS Array length + indexed StrictEq comparison loop into eq_bb/ne_bb"
+)]
+pub(super) fn emit_js_array_strict_eq(
+    func: &mut Func,
+    ids: &SynthIds,
+    bb: RBlockId,
+    a: ValueId,
+    b: ValueId,
+    eq_bb: RBlockId,
+    ne_bb: RBlockId,
+    origin: OriginId,
+) {
+    let len_a_raw = emit_prop_get_str(func, bb, ids, a, ids.s_length, origin);
+    let len_b_raw = emit_prop_get_str(func, bb, ids, b, ids.s_length, origin);
+    let len_eq = emit_strict_eq(func, bb, ids, len_a_raw, len_b_raw, origin);
+    let init_bb = push_empty_block(func);
+    emit_branch_bool(func, bb, ids, len_eq, init_bb, ne_bb);
+
+    let len_u32 = emit_read_typed(func, init_bb, ids, len_a_raw, ids.base.u32_ty, origin);
+    let zero = emit_const_u32(func, init_bb, ids, 0, origin);
+    let loop_bb = push_empty_block(func);
+    let idx_p = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+    func.blocks[loop_bb].params.push(idx_p);
+    func.blocks[init_bb].term = RTerm::Goto(BlockTarget {
+        block: loop_bb,
+        args: vec![zero],
+    });
+
+    let done = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+    func.blocks[loop_bb].plain_ops.push(Op {
+        result: Some(done),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: idx_p,
+            r: len_u32,
+            ty: ids.base.u32_ty,
+        },
+    });
+    let body_bb = push_empty_block(func);
+    emit_branch_bool(func, loop_bb, ids, done, eq_bb, body_bb);
+
+    let ea = emit_slot_get_val(func, body_bb, ids, a, idx_p, origin);
+    let eb = emit_slot_get_val(func, body_bb, ids, b, idx_p, origin);
+    let elem_eq = emit_strict_eq(func, body_bb, ids, ea, eb, origin);
+    let step_bb = push_empty_block(func);
+    emit_branch_bool(func, body_bb, ids, elem_eq, step_bb, ne_bb);
+
+    let one = emit_const_u32(func, step_bb, ids, 1, origin);
+    let next_idx = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+    func.blocks[step_bb].plain_ops.push(Op {
+        result: Some(next_idx),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Add,
+            l: idx_p,
+            r: one,
+            ty: ids.base.u32_ty,
+        },
+    });
+    func.blocks[step_bb].term = RTerm::Goto(BlockTarget {
+        block: loop_bb,
+        args: vec![next_idx],
+    });
 }
 
 pub(super) fn emit_branch_bool(

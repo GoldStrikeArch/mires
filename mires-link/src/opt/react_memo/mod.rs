@@ -24,6 +24,7 @@ mod callbacks;
 mod common;
 mod custom_hooks;
 mod eq_synth;
+mod keyed;
 mod purity;
 mod read_only;
 mod scopes;
@@ -58,12 +59,16 @@ pub(crate) fn run(
     touched.extend(custom_hooks::memoize_custom_hooks_with_facts(
         table, funcs, live, items, heap, &facts,
     ));
-    touched.extend(scopes::memoize_c0_components(
+    touched.extend(scopes::memoize_c0_components_keeping_empty(
         table, funcs, live, items, heap, &facts,
     ));
     touched.extend(callbacks::stabilize_event_only_callbacks(
         table, funcs, live, items,
     ));
+    touched.extend(keyed::memoize_keyed_lists(
+        table, funcs, live, items, heap, &facts,
+    ));
+    touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
     touched
 }
 

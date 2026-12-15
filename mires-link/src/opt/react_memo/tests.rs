@@ -13175,7 +13175,7 @@ fn scopes_memoizes_c0_with_boxref_fields_trivial_params_and_removes_unused_c0() 
     let mut slot_set_count = 0usize;
     for blk in &comp_fn.blocks {
         for op in blk.all_ops() {
-            if let Some(sz_v) = is_memo_cache_alloc(op, comp_interns) {
+            if let Some(sz_v) = crate::opt::memo_slots::is_memo_cache_alloc(op, comp_interns) {
                 for b2 in &comp_fn.blocks {
                     for o2 in b2.all_ops() {
                         if o2.result == Some(sz_v) {
@@ -13237,4 +13237,652 @@ fn scopes_memoizes_c0_with_boxref_fields_trivial_params_and_removes_unused_c0() 
             .any(|op| is_memo_cache_alloc(op, noop_interns).is_some())
     });
     assert!(!noop_has_c, "expected unused c(0) anchor to be removed");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end JIR-R test constructing Switch diamond, constant-discriminant Switch, and inline-loop list owner"
+)]
+fn keyed_lists_memoize_callee_diamond_const_switch_and_inline_loop() {
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let o = O;
+    let opt_js_ty = TypeId(709);
+    let builder_ty = TypeId(710);
+    let str_unsized_ty = TypeId(711);
+    let ref_str = TypeId(712);
+
+    let s_opt = interns.intern_str("Option");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_builder = interns.intern_str("PropsBuilder");
+
+    interns.intern_type(TypeDescriptor {
+        id: opt_js_ty,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 2001,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    crate::jir::types::VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: Vec::new(),
+                    },
+                    crate::jir::types::VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: JS_VAL,
+                            offset: 4,
+                        }],
+                    },
+                ],
+                tag_layout: crate::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(opt_js_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: builder_ty,
+        name: Some(s_builder),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 2002,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_builder,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: opt_js_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U32,
+                        offset: 8,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: opt_js_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: U32,
+                    offset: 8,
+                },
+            ],
+            ..plain_js(builder_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: str_unsized_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: plain_js(str_unsized_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_unsized_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(ref_str),
+    });
+
+    let s_c = interns.intern_str("react_c");
+    let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+    let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+    let s_arrlit = interns.intern_str(HostIntrinsic::ArrLit.section_name());
+    let s_null = interns.intern_str(HostIntrinsic::Null.section_name());
+    let s_init = interns.intern_str(HostIntrinsic::Init.section_name());
+    let s_k_typeof = interns.intern_str("$$typeof");
+    let s_k_type = interns.intern_str("type");
+    let s_k_key = interns.intern_str("key");
+    let s_k_ref = interns.intern_str("ref");
+    let s_k_props = interns.intern_str("props");
+    let s_k_class = interns.intern_str("className");
+    let s_k_id = interns.intern_str("id");
+    let s_tr = interns.intern_str("tr");
+    let s_sel = interns.intern_str("sel");
+    let s_empty = interns.intern_str("");
+    let s_render_row = interns.intern_str("render_row");
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let mk_marker = |sec: StrId, hash: u64| {
+        CallSemantic::Host(HostPayload::Marker {
+            section: sec,
+            def: synthetic_def(hash),
+            helpers: vec![],
+        })
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut item_map: BTreeMap<ItemId, ItemEntry> = BTreeMap::new();
+
+    let mut add_fn = |name: &str,
+                      def: DefinitionId,
+                      args: Vec<TypeId>,
+                      ret: TypeId,
+                      func: Func,
+                      deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        let id = ItemId {
+            definition: def,
+            instantiation: 0,
+        };
+        table.insert(jn.clone(), mk_item(name, id, &interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .unwrap_or_else(|e| panic!("test fn {name} invalid: {e:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+        item_map.insert(
+            id,
+            ItemEntry {
+                name: name.to_owned(),
+                params: Some(args.len()),
+                result: Some(ret),
+                arguments: args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+    };
+
+    // 1. Pure row helper `render_row(id: u32, cur: u32) -> Element` with:
+    //    - 2-branch Switch diamond: `cls = if id == cur { "sel" } else { "" }`
+    //    - constant-discriminant Switch over `PropsBuilder { spread: None, id }` whose live arm
+    //      builds `props = ObjLit("className", cls, "id", id)` and merges into `el_bb` via a
+    //      block param (verifying constant-Switch folding + ObjLit absorption + diamond peeling!).
+    let d_row = DefinitionId {
+        crate_id: 1,
+        local_hash: 301,
+    };
+    {
+        let id = ItemId {
+            definition: d_row,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32, U32], JS_VAL));
+        let e = FuncBuilder::ENTRY;
+        let row_id = b.param(U32, o);
+        let cur = b.param(U32, o);
+        let sel = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                ty: U32,
+                l: row_id,
+                r: cur,
+            },
+            BOOL,
+            o,
+        );
+        let t_bb = b.block();
+        let f_bb = b.block();
+        let sw_bb = b.block();
+        let cls_param = b.block_param(sw_bb, ref_str, o);
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: sel,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(t_bb),
+                }],
+                default: BlockTarget::bare(f_bb),
+            },
+        );
+        let s_t = b.op(t_bb, OpKind::Const(ConstTree::Str(s_sel)), ref_str, o);
+        b.terminate(
+            t_bb,
+            RTerm::Goto(BlockTarget {
+                block: sw_bb,
+                args: vec![s_t],
+            }),
+        );
+        let s_f = b.op(f_bb, OpKind::Const(ConstTree::Str(s_empty)), ref_str, o);
+        b.terminate(
+            f_bb,
+            RTerm::Goto(BlockTarget {
+                block: sw_bb,
+                args: vec![s_f],
+            }),
+        );
+
+        let none_v = b.op(
+            sw_bb,
+            OpKind::Const(ConstTree::Variant {
+                variant: 0,
+                fields: vec![],
+            }),
+            opt_js_ty,
+            o,
+        );
+        let bld = b.op(
+            sw_bb,
+            OpKind::Aggregate {
+                ty: builder_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![none_v, row_id],
+            },
+            builder_ty,
+            o,
+        );
+        let sp_fld = b.op(
+            sw_bb,
+            OpKind::Field {
+                base: bld,
+                variant: None,
+                field: 0,
+            },
+            opt_js_ty,
+            o,
+        );
+        let disc = b.op(sw_bb, OpKind::Discriminant(sp_fld), U32, o);
+        let none_arm = b.block();
+        let some_arm = b.block();
+        let el_bb = b.block();
+        let props_param = b.block_param(el_bb, JS_VAL, o);
+        b.terminate(
+            sw_bb,
+            RTerm::Switch {
+                scrut: disc,
+                scrut_ty: U32,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::bare(none_arm),
+                }],
+                default: BlockTarget::bare(some_arm),
+            },
+        );
+
+        let kc = b.op(
+            none_arm,
+            OpKind::Const(ConstTree::Str(s_k_class)),
+            ref_str,
+            o,
+        );
+        let ki = b.op(none_arm, OpKind::Const(ConstTree::Str(s_k_id)), ref_str, o);
+        let props_obj = b.op(
+            none_arm,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(71),
+                        instantiation: 0,
+                    },
+                    link_name: s_objlit,
+                },
+                args: vec![kc, cls_param, ki, row_id],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 71),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(
+            none_arm,
+            RTerm::Goto(BlockTarget {
+                block: el_bb,
+                args: vec![props_obj],
+            }),
+        );
+
+        let dead_null = b.op(
+            some_arm,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(72),
+                        instantiation: 0,
+                    },
+                    link_name: s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_null, 72),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(
+            some_arm,
+            RTerm::Goto(BlockTarget {
+                block: el_bb,
+                args: vec![dead_null],
+            }),
+        );
+
+        let u_val = b.op(el_bb, OpKind::Const(ConstTree::Unit), UNIT, o);
+        let sym = b.op(
+            el_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(73),
+                        instantiation: 0,
+                    },
+                    link_name: s_init,
+                },
+                args: vec![u_val],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_init, 73),
+            },
+            JS_VAL,
+            o,
+        );
+        let null_v = b.op(
+            el_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(74),
+                        instantiation: 0,
+                    },
+                    link_name: s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_null, 74),
+            },
+            JS_VAL,
+            o,
+        );
+        let k0 = b.op(el_bb, OpKind::Const(ConstTree::Str(s_k_typeof)), ref_str, o);
+        let k1 = b.op(el_bb, OpKind::Const(ConstTree::Str(s_k_type)), ref_str, o);
+        let v1 = b.op(el_bb, OpKind::Const(ConstTree::Str(s_tr)), ref_str, o);
+        let k2 = b.op(el_bb, OpKind::Const(ConstTree::Str(s_k_key)), ref_str, o);
+        let k3 = b.op(el_bb, OpKind::Const(ConstTree::Str(s_k_ref)), ref_str, o);
+        let k4 = b.op(el_bb, OpKind::Const(ConstTree::Str(s_k_props)), ref_str, o);
+        let el = b.op(
+            el_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(75),
+                        instantiation: 0,
+                    },
+                    link_name: s_objlit,
+                },
+                args: vec![k0, sym, k1, v1, k2, row_id, k3, null_v, k4, props_param],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 75),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(el_bb, RTerm::Return(Some(el)));
+        add_fn("render_row", d_row, vec![U32, U32], JS_VAL, b.finish(), &[]);
+    }
+
+    // 2. Component `comp_list(n: u32, cur: u32) -> JsValue` with `c(0)` anchor and an inline loop
+    //    building a `JsArray` (`ArrLit([])`) while invoking `render_row(i, cur)`.
+    let d_comp = DefinitionId {
+        crate_id: 1,
+        local_hash: 302,
+    };
+    {
+        let id = ItemId {
+            definition: d_comp,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32, U32], JS_VAL));
+        let e = FuncBuilder::ENTRY;
+        let n = b.param(U32, o);
+        let cur = b.param(U32, o);
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let _c0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(76),
+                        instantiation: 0,
+                    },
+                    link_name: s_c,
+                },
+                args: vec![zero],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+            },
+            JS_VAL,
+            o,
+        );
+        let out_arr = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(77),
+                        instantiation: 0,
+                    },
+                    link_name: s_arrlit,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_arrlit, 77),
+            },
+            JS_VAL,
+            o,
+        );
+        let hdr = b.block();
+        let idx = b.block_param(hdr, U32, o);
+        let body = b.block();
+        let exit = b.block();
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![zero],
+            }),
+        );
+        let cond = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                ty: U32,
+                l: idx,
+                r: n,
+            },
+            BOOL,
+            o,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(body),
+                }],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        let _row = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_row,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_row,
+                },
+                args: vec![idx, cur],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            o,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            o,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                ty: U32,
+                l: idx,
+                r: one,
+            },
+            U32,
+            o,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![next_i],
+            }),
+        );
+        b.terminate(exit, RTerm::Return(Some(out_arr)));
+        add_fn(
+            "comp_list",
+            d_comp,
+            vec![U32, U32],
+            JS_VAL,
+            b.finish(),
+            &["render_row"],
+        );
+    }
+
+    let heap = native_heap_plan();
+    let touched = run(&mut table, &mut funcs, &live, &item_map, &heap);
+    assert!(
+        touched.contains(&JsName::from("render_row")),
+        "expected render_row to be keyed-instrumented"
+    );
+    assert!(
+        touched.contains(&JsName::from("comp_list")),
+        "expected comp_list to own a keyed list cache slot"
+    );
+
+    // Verify `render_row` folded the constant Switch, absorbed the inner props ObjLit into
+    // `miss_bb` (storing `id` + `sel: bool`, NOT `props_param` or `cur`), and reads `$kc[0]`.
+    let row_fn = funcs[&JsName::from("render_row")].as_ref().unwrap();
+    let row_interns = table[&JsName::from("render_row")].jir.interns().unwrap();
+    let mut has_map_get = false;
+    let mut has_map_set = false;
+    let mut objlit_blocks: BTreeSet<crate::jir::repr::RBlockId> = BTreeSet::new();
+    for (bi, blk) in row_fn.blocks.iter_enumerated() {
+        for op in blk.all_ops() {
+            if call_host_intrinsic(op, row_interns) == Some(HostIntrinsic::ObjLit) {
+                objlit_blocks.insert(bi);
+            }
+            if let Some(desc) = super::common::decode_extern_desc(op, row_interns) {
+                if desc.name == "get" {
+                    has_map_get = true;
+                }
+                if desc.name == "set" {
+                    has_map_set = true;
+                }
+            }
+        }
+    }
+    assert!(
+        has_map_get && has_map_set,
+        "expected Map.get/set in render_row"
+    );
+    assert_eq!(
+        objlit_blocks.len(),
+        1,
+        "expected inner props ObjLit to be absorbed into the same miss_bb as element ObjLit"
+    );
+
+    // Verify `comp_list` upgraded `c(0)` -> `c(N > 0)` and constructs `new Map()`.
+    let comp_fn = funcs[&JsName::from("comp_list")].as_ref().unwrap();
+    let comp_interns = table[&JsName::from("comp_list")].jir.interns().unwrap();
+    let mut comp_cache_n = None;
+    let mut has_map_new = false;
+    for blk in &comp_fn.blocks {
+        for op in blk.all_ops() {
+            if let Some(sz_v) = crate::opt::memo_slots::is_memo_cache_alloc(op, comp_interns) {
+                for b2 in &comp_fn.blocks {
+                    for o2 in b2.all_ops() {
+                        if o2.result == Some(sz_v) {
+                            if let OpKind::Const(ConstTree::Scalar { bits, .. }) = o2.kind {
+                                comp_cache_n = Some(bits);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(desc) = super::common::decode_extern_desc(op, comp_interns) {
+                if desc.name == "Map" {
+                    has_map_new = true;
+                }
+            }
+        }
+    }
+    assert!(
+        comp_cache_n.is_some_and(|n| n >= 1),
+        "expected comp_list c(0) upgraded to c(N >= 1), got {comp_cache_n:?}"
+    );
+    assert!(
+        has_map_new,
+        "expected comp_list to allocate new Map() for keyed list"
+    );
 }

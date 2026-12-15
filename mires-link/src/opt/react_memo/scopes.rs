@@ -107,8 +107,15 @@ enum ExtractedOp {
     },
 }
 
-/// Runs general SSA reactive scope memoization over every live function with a `c(0)` anchor.
-/// Returns the set of modified function names.
+/// Runs general SSA reactive scope memoization over every live function with a `c(0)` anchor,
+/// removing unused `c(0)` anchors immediately. Returns the set of modified function names.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience entrypoint for tests; production pipeline keeps c(0) until keyed.rs finishes"
+    )
+)]
 pub(super) fn memoize_c0_components(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -116,6 +123,71 @@ pub(super) fn memoize_c0_components(
     items: &ItemIndex,
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
+) -> BTreeSet<JsName> {
+    memoize_c0_components_impl(table, funcs, live, items, heap, facts, true)
+}
+
+/// Runs general SSA reactive scope memoization while retaining `c(0)` anchors on components with
+/// 0 non-list scopes so `keyed.rs` can still upgrade them before [`strip_unused_c0_anchors`] runs.
+pub(super) fn memoize_c0_components_keeping_empty(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+    facts: &ProgramReactFacts,
+) -> BTreeSet<JsName> {
+    memoize_c0_components_impl(table, funcs, live, items, heap, facts, false)
+}
+
+/// Removes any remaining `c(0)` placeholder anchors on `facts.c0_anchors` components that needed
+/// zero cache slots across both `scopes.rs` and `keyed.rs`.
+pub(super) fn strip_unused_c0_anchors(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    facts: &ProgramReactFacts,
+) -> BTreeSet<JsName> {
+    let mut touched = BTreeSet::new();
+    for fn_name in facts.c0_anchors.keys() {
+        let Some(interns) = table.get(fn_name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let Some(Ok(func_mut)) = funcs.get_mut(fn_name) else {
+            continue;
+        };
+        let du = super::common::build_defs_and_uses(func_mut);
+        let doms = crate::jir::repr::Dominators::of(func_mut);
+        let in_loop = super::common::blocks_in_loops(func_mut);
+        let (Some(anchor), false) =
+            super::analysis::inspect_memo_cache_anchors(func_mut, interns, &du, &doms, &in_loop)
+        else {
+            continue;
+        };
+        let outcome = try_rewrite_func(
+            func_mut,
+            &interns.types,
+            |candidate| {
+                remove_c0_anchor(candidate, &interns.types, anchor);
+                Some(())
+            },
+            |verified, _| witness::check_all(&[], verified, &interns.types).is_ok(),
+        );
+        if let TxOutcome::Committed { func: updated, .. } = outcome {
+            *func_mut = updated;
+            touched.insert(fn_name.clone());
+        }
+    }
+    touched
+}
+
+fn memoize_c0_components_impl(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+    facts: &ProgramReactFacts,
+    strip_empty_c0: bool,
 ) -> BTreeSet<JsName> {
     if facts.c0_anchors.is_empty() {
         return BTreeSet::new();
@@ -191,6 +263,9 @@ pub(super) fn memoize_c0_components(
             continue;
         };
         let outcome = if total_slots == 0 {
+            if !strip_empty_c0 {
+                continue;
+            }
             try_rewrite_func(
                 func_mut,
                 &next_interns.types,
@@ -235,24 +310,146 @@ pub(super) fn memoize_c0_components(
 /// `react_memo`, preserving reachable block indices so `C0Anchor` stays valid) and substitutes
 /// trivial non-entry block parameters whose reachable incoming arguments are all one dominating
 /// unmoved value.
-fn cleanup_c0_cfg_and_params(func: &mut Func) -> bool {
+#[expect(
+    clippy::too_many_lines,
+    reason = "single fixpoint loop folding constant Switch terminators, pruning unreachable unwind blocks, and peeling trivial single-arg params"
+)]
+pub(super) fn cleanup_c0_cfg_and_params(func: &mut Func) -> bool {
     let mut changed_any = false;
 
-    let doms0 = crate::jir::repr::Dominators::of(func);
-    for (bi, blk) in func.blocks.iter_enumerated_mut() {
-        if !doms0.is_reachable(bi)
-            && (!blk.params.is_empty()
-                || !blk.plain_ops.is_empty()
-                || !matches!(blk.term, RTerm::Unreachable))
-        {
-            blk.params.clear();
-            blk.plain_ops.clear();
-            blk.term = RTerm::Unreachable;
+    for _ in 0..10 {
+        // Fold constant `Switch` terminators (e.g. `match None { Some(sp) => ..., None => ... }`
+        // in `extern_components!` prop builders) so dead branches become unreachable and their
+        // merge-block params collapse to the single live value (`ObjLit`).
+        let mut folded_switch = false;
+        let defs0 = super::common::build_defs_and_uses(func).defs;
+        let mut single_cell_store: BTreeMap<CellId, Option<ValueId>> = BTreeMap::new();
+        let doms_pre = crate::jir::repr::Dominators::of(func);
+        for (bi, blk) in func.blocks.iter_enumerated() {
+            if !doms_pre.is_reachable(bi) {
+                continue;
+            }
+            for op in blk.all_ops() {
+                if let OpKind::CellStore { cell, v } = op.kind {
+                    single_cell_store
+                        .entry(cell)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(v));
+                }
+            }
+        }
+        let resolve_const_discrim = |func: &Func, mut v: ValueId| -> Option<u128> {
+            fn eval_const_tree_field<'a>(
+                ct: &'a ConstTree,
+                field_stack: &[u32],
+            ) -> Option<&'a ConstTree> {
+                let mut cur = ct;
+                for &fi in field_stack.iter().rev() {
+                    match cur {
+                        ConstTree::Aggregate(elems) => cur = elems.get(fi as usize)?,
+                        _ => return None,
+                    }
+                }
+                Some(cur)
+            }
+            for _ in 0..24 {
+                let (db, do_) = defs0[v]?;
+                let dop = func.blocks[db].op(do_)?;
+                match &dop.kind {
+                    OpKind::Const(ConstTree::Scalar { bits, .. }) => return Some(*bits),
+                    OpKind::Copy(s) | OpKind::Move(s) => v = *s,
+                    OpKind::Discriminant(base) => {
+                        let mut b = *base;
+                        let mut field_stack: Vec<u32> = Vec::new();
+                        for _ in 0..32 {
+                            let (bb, bo) = defs0[b]?;
+                            let bop = func.blocks[bb].op(bo)?;
+                            match &bop.kind {
+                                OpKind::Copy(s) | OpKind::Move(s) => b = *s,
+                                OpKind::Field {
+                                    base: fb,
+                                    variant: None,
+                                    field,
+                                } => {
+                                    field_stack.push(*field);
+                                    b = *fb;
+                                }
+                                OpKind::Aggregate {
+                                    variant, fields, ..
+                                } => {
+                                    if let Some(fi) = field_stack.pop() {
+                                        b = *fields.get(fi as usize)?;
+                                    } else {
+                                        return Some(u128::from(*variant));
+                                    }
+                                }
+                                OpKind::Const(ct) => {
+                                    let leaf = eval_const_tree_field(ct, &field_stack)?;
+                                    return match leaf {
+                                        ConstTree::Variant { variant, .. } => {
+                                            Some(u128::from(*variant))
+                                        }
+                                        ConstTree::Scalar { bits, .. } => Some(*bits),
+                                        _ => None,
+                                    };
+                                }
+                                OpKind::CellLoad(c) => {
+                                    b = single_cell_store.get(c).copied().flatten()?;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        return None;
+                    }
+                    OpKind::CellLoad(c) => {
+                        v = single_cell_store.get(c).copied().flatten()?;
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let mut switch_rewrites: Vec<(RBlockId, BlockTarget)> = Vec::new();
+        for (bi, blk) in func.blocks.iter_enumerated() {
+            if !doms_pre.is_reachable(bi) {
+                continue;
+            }
+            if let RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } = &blk.term
+            {
+                if let Some(val) = resolve_const_discrim(func, *scrut) {
+                    let target = cases
+                        .iter()
+                        .find(|c| c.value == val)
+                        .map_or_else(|| default.clone(), |c| c.target.clone());
+                    switch_rewrites.push((bi, target));
+                }
+            }
+        }
+        for (bi, target) in switch_rewrites {
+            func.blocks[bi].term = RTerm::Goto(target);
+            folded_switch = true;
             changed_any = true;
         }
-    }
 
-    for _ in 0..10 {
+        let doms0 = crate::jir::repr::Dominators::of(func);
+        for (bi, blk) in func.blocks.iter_enumerated_mut() {
+            if !doms0.is_reachable(bi)
+                && (!blk.params.is_empty()
+                    || !blk.plain_ops.is_empty()
+                    || !matches!(blk.term, RTerm::Unreachable))
+            {
+                blk.params.clear();
+                blk.plain_ops.clear();
+                blk.term = RTerm::Unreachable;
+                changed_any = true;
+            }
+        }
+
         let doms = crate::jir::repr::Dominators::of(func);
         let in_loop = super::common::blocks_in_loops(func);
         let n_vals = func.values.len();
@@ -375,6 +572,9 @@ fn cleanup_c0_cfg_and_params(func: &mut Func) -> bool {
         }
 
         if subst.is_empty() {
+            if folded_switch {
+                continue;
+            }
             break;
         }
         changed_any = true;
