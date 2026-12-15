@@ -11,6 +11,29 @@ use syn::{
 
 /// Expands `#[component(...)]` on a React component function.
 pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    expand_component_with_ssa_memo(attr, item, ssa_memo_enabled())
+}
+
+fn ssa_memo_enabled() -> bool {
+    std::env::var_os("MIRES_REACT_SSA_MEMO")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn emit_ssa_memo_anchor_tokens() -> TokenStream {
+    quote! {
+        #[allow(unexpected_cfgs, reason = "mires target cfg")]
+        {
+            #[cfg(mires)]
+            let _ = ::mires_react::__private::MemoCache::new(0_u32);
+        }
+    }
+}
+
+fn expand_component_with_ssa_memo(
+    attr: TokenStream,
+    item: TokenStream,
+    ssa_memo: bool,
+) -> syn::Result<TokenStream> {
     let parsed_attr: ComponentAttr = syn::parse2(attr)?;
     let mut item_fn: ItemFn = syn::parse2(item)?;
 
@@ -64,50 +87,14 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             && !crate::memo::is_diverging_tail(&orig_fn.block.stmts);
 
         let (flatten_plan, cached_companion) = if can_flatten {
-            let mut cached_fn = orig_fn.clone();
-            let inner_plan =
-                crate::memo::apply_auto_memo_inner_only(&mut cached_fn, "__mires_inner_c");
-            let (sub_caches, companion) =
-                if inner_plan.sub_cache_count > 0 || inner_plan.inner_slots > 0 {
-                    let cached_fn_ident = format_ident!("__mires_cached_{fn_raw_name}");
-                    let companion = emit_cached_companion(
-                        &orig_fn,
-                        &cached_fn_ident,
-                        *cached_fn.block,
-                        inner_plan.sub_cache_count,
-                        inner_plan.inner_slots > 0,
-                        &cfg_attrs,
-                    );
-                    (
-                        Some(SubCachePlan {
-                            sub_cache_count: inner_plan.sub_cache_count,
-                            inner_slots: inner_plan.inner_slots,
-                            cached_fn_ident,
-                            tail_fresh_unkeyed_html: inner_plan.tail_fresh_unkeyed_html,
-                        }),
-                        companion,
-                    )
-                } else {
-                    (None, quote! {})
-                };
-            let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
-            let leaf_deps =
-                crate::memo::collect_param_leaf_deps(&param_idents_owned, &orig_fn.block);
-            let fresh_html_tail = crate::memo::block_tail_is_fresh_unkeyed_html_rsx(&orig_fn.block);
-            (
-                Some(FlattenPlan {
-                    fresh_html_tail,
-                    leaf_deps,
-                    sub_caches,
-                }),
-                companion,
-            )
+            build_flatten_plan(&orig_fn, &fn_raw_name, &params, &cfg_attrs, ssa_memo)
         } else {
             (None, quote! {})
         };
         is_flattened = flatten_plan.is_some();
 
-        let stateful_keyed_deps = if !is_flattened
+        let stateful_keyed_deps = if !ssa_memo
+            && !is_flattened
             && !parsed_attr.no_memo
             && !orig_fn.block.stmts.is_empty()
             && !crate::memo::is_diverging_tail(&orig_fn.block.stmts)
@@ -148,7 +135,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             crate::dom_island::plan_dom_component(&crate::dom_island::DomComponentInput {
                 orig_fn: &orig_fn,
                 fn_raw_name: &fn_raw_name,
-                no_memo: parsed_attr.no_memo,
+                no_memo: parsed_attr.no_memo || ssa_memo,
                 is_exported: parsed_attr.is_exported(),
                 props_ident: internal_props_ident.as_ref(),
                 params: &dom_params,
@@ -187,6 +174,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                     sig_marker: export_sig_marker.as_deref(),
                     dom_root_island_fn: dom_plan.root_island_fn.as_ref(),
                     dom_root_supported_fn: &dom_plan.root_supported_fn,
+                    ssa_memo,
                 };
                 (quote! {}, emit_export_props_wrapper(&export_ctx))
             }
@@ -198,6 +186,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
         js_export_attr = direct_export_attr;
         let dom_companions = &dom_plan.companions;
         let dom_impl_methods = &dom_plan.impl_methods;
+        let standalone_fiber_anchor = ssa_memo && !parsed_attr.no_memo && is_flattened;
         let main_support = if params.is_empty() {
             emit_zero_param_support(
                 vis,
@@ -211,6 +200,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 stateful_keyed_deps.is_some(),
                 ssr_plan.as_ref(),
                 dom_impl_methods,
+                standalone_fiber_anchor,
             )
         } else {
             emit_props_support(
@@ -226,9 +216,11 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 stateful_keyed_deps.as_deref(),
                 ssr_plan.as_ref(),
                 dom_impl_methods,
+                standalone_fiber_anchor,
             )
         };
         support_tokens = quote! {
+            const _: ::core::option::Option<&'static str> = ::core::option_env!("MIRES_REACT_SSA_MEMO");
             #ssr_companion
             #cached_companion
             #dom_companions
@@ -238,7 +230,13 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
     }
 
     if !parsed_attr.no_memo && !is_flattened {
-        crate::memo::apply_auto_memo(&mut item_fn);
+        if ssa_memo {
+            let anchor_tokens = emit_ssa_memo_anchor_tokens();
+            let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
+            item_fn.block.stmts.insert(0, anchor_stmt);
+        } else {
+            crate::memo::apply_auto_memo(&mut item_fn);
+        }
     }
 
     if let Some((fn_id, supported_fn, island_fn)) = direct_export_dom_island {
@@ -982,6 +980,7 @@ struct ExportWrapperCtx<'a> {
     sig_marker: Option<&'a str>,
     dom_root_island_fn: Option<&'a Ident>,
     dom_root_supported_fn: &'a Ident,
+    ssa_memo: bool,
 }
 
 struct ExportPropPlan {
@@ -1419,68 +1418,77 @@ fn emit_export_mires_wrapper(
 
     let mut vdom_fallback_fn = quote! {};
     let body_tokens = if !ctx.attr.no_memo {
-        let milestone_b_tokens = {
-            let mut inlined_block = ctx.orig_fn.block.clone();
-            if crate::memo::apply_auto_memo_export(
-                &mut inlined_block,
-                export_memo_params,
-                "__mires_c",
-            ) {
-                let stmts = &inlined_block.stmts;
-                quote! { #(#stmts)* }
-            } else {
-                emit_uncached_export_forward(fn_ident, export_memo_params)
-            }
-        };
-        if let Some(dom_island_fn) = ctx.dom_root_island_fn {
-            let supported_fn = ctx.dom_root_supported_fn;
-            let fn_raw_name = ctx.fn_raw_name;
-            let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
-            let raw_idents: Vec<&Ident> = export_memo_params.iter().map(|p| &p.raw_ident).collect();
-            let raw_params = export_memo_params.iter().map(|p| {
-                let id = &p.raw_ident;
-                quote! { #id: ::mires_react::__private::mires::JsValue }
-            });
-            let plain_fallback = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
-            vdom_fallback_fn = quote! {
-                #[cfg(all(mires, not(debug_assertions)))]
-                #[cold]
-                #[inline(never)]
-                #[allow(
-                    non_snake_case,
-                    dead_code,
-                    unused_variables,
-                    unused_mut,
-                    clippy::all,
-                    reason = "cold non-DOM VDOM fallback for Direct-DOM exported component"
-                )]
-                #[doc(hidden)]
-                fn #vdom_fallback_ident(
-                    #(#raw_params),*
-                ) -> ::mires_react::__private::Element {
-                    #plain_fallback
-                }
-            };
+        if ctx.ssa_memo {
+            let plain_body = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
             quote! {
-                #[cfg(debug_assertions)]
-                {
-                    #milestone_b_tokens
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    if #fn_ident::#supported_fn() {
-                        if ::mires_react::__private::dom_island_available() {
-                            #dom_island_fn(#(#raw_idents),*)
-                        } else {
-                            #vdom_fallback_ident(#(#raw_idents),*)
-                        }
-                    } else {
-                        #milestone_b_tokens
-                    }
-                }
+                let _ = ::mires_react::__private::MemoCache::new(0_u32);
+                #plain_body
             }
         } else {
-            milestone_b_tokens
+            let milestone_b_tokens = {
+                let mut inlined_block = ctx.orig_fn.block.clone();
+                if crate::memo::apply_auto_memo_export(
+                    &mut inlined_block,
+                    export_memo_params,
+                    "__mires_c",
+                ) {
+                    let stmts = &inlined_block.stmts;
+                    quote! { #(#stmts)* }
+                } else {
+                    emit_uncached_export_forward(fn_ident, export_memo_params)
+                }
+            };
+            if let Some(dom_island_fn) = ctx.dom_root_island_fn {
+                let supported_fn = ctx.dom_root_supported_fn;
+                let fn_raw_name = ctx.fn_raw_name;
+                let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
+                let raw_idents: Vec<&Ident> =
+                    export_memo_params.iter().map(|p| &p.raw_ident).collect();
+                let raw_params = export_memo_params.iter().map(|p| {
+                    let id = &p.raw_ident;
+                    quote! { #id: ::mires_react::__private::mires::JsValue }
+                });
+                let plain_fallback = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
+                vdom_fallback_fn = quote! {
+                    #[cfg(all(mires, not(debug_assertions)))]
+                    #[cold]
+                    #[inline(never)]
+                    #[allow(
+                        non_snake_case,
+                        dead_code,
+                        unused_variables,
+                        unused_mut,
+                        clippy::all,
+                        reason = "cold non-DOM VDOM fallback for Direct-DOM exported component"
+                    )]
+                    #[doc(hidden)]
+                    fn #vdom_fallback_ident(
+                        #(#raw_params),*
+                    ) -> ::mires_react::__private::Element {
+                        #plain_fallback
+                    }
+                };
+                quote! {
+                    #[cfg(debug_assertions)]
+                    {
+                        #milestone_b_tokens
+                    }
+                    #[cfg(not(debug_assertions))]
+                    {
+                        if #fn_ident::#supported_fn() {
+                            if ::mires_react::__private::dom_island_available() {
+                                #dom_island_fn(#(#raw_idents),*)
+                            } else {
+                                #vdom_fallback_ident(#(#raw_idents),*)
+                            }
+                        } else {
+                            #milestone_b_tokens
+                        }
+                    }
+                }
+            } else {
+                milestone_b_tokens
+            }
         }
     } else {
         emit_uncached_export_forward(fn_ident, export_memo_params)
@@ -1710,6 +1718,60 @@ struct FlattenPlan {
 struct SsrPlan {
     register_root_ssr: bool,
     ssr_fn_ident: Ident,
+}
+
+fn build_flatten_plan(
+    orig_fn: &ItemFn,
+    fn_raw_name: &str,
+    params: &[ComponentParam],
+    cfg_attrs: &[&Attribute],
+    ssa_memo: bool,
+) -> (Option<FlattenPlan>, TokenStream) {
+    let fresh_html_tail = crate::memo::block_tail_is_fresh_unkeyed_html_rsx(&orig_fn.block);
+    if ssa_memo {
+        return (
+            Some(FlattenPlan {
+                fresh_html_tail,
+                leaf_deps: Vec::new(),
+                sub_caches: None,
+            }),
+            quote! {},
+        );
+    }
+    let mut cached_fn = orig_fn.clone();
+    let inner_plan = crate::memo::apply_auto_memo_inner_only(&mut cached_fn, "__mires_inner_c");
+    let (sub_caches, companion) = if inner_plan.sub_cache_count > 0 || inner_plan.inner_slots > 0 {
+        let cached_fn_ident = format_ident!("__mires_cached_{fn_raw_name}");
+        let companion = emit_cached_companion(
+            orig_fn,
+            &cached_fn_ident,
+            *cached_fn.block,
+            inner_plan.sub_cache_count,
+            inner_plan.inner_slots > 0,
+            cfg_attrs,
+        );
+        (
+            Some(SubCachePlan {
+                sub_cache_count: inner_plan.sub_cache_count,
+                inner_slots: inner_plan.inner_slots,
+                cached_fn_ident,
+                tail_fresh_unkeyed_html: inner_plan.tail_fresh_unkeyed_html,
+            }),
+            companion,
+        )
+    } else {
+        (None, quote! {})
+    };
+    let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
+    let leaf_deps = crate::memo::collect_param_leaf_deps(&param_idents_owned, &orig_fn.block);
+    (
+        Some(FlattenPlan {
+            fresh_html_tail,
+            leaf_deps,
+            sub_caches,
+        }),
+        companion,
+    )
 }
 
 fn emit_cached_companion(
@@ -2123,6 +2185,7 @@ fn emit_zero_param_support(
     enable_stateful_keyed_cache: bool,
     ssr: Option<&SsrPlan>,
     dom_impl_methods: &TokenStream,
+    standalone_fiber_anchor: bool,
 ) -> TokenStream {
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
 
@@ -2167,6 +2230,7 @@ fn emit_zero_param_support(
     let (render_unkeyed_body, render_keyed_body, render_keyed_cached_body) =
         emit_zero_param_render_bodies(fn_ident, flatten, enable_stateful_keyed_cache);
 
+    let fiber_anchor = standalone_fiber_anchor.then(emit_ssa_memo_anchor_tokens);
     let many_methods = emit_component_many_render_methods(None);
 
     quote! {
@@ -2221,7 +2285,10 @@ fn emit_zero_param_support(
                     let __mires_func = ::mires_react::__private::mires::JsFn::<
                         (::mires_react::__private::mires::JsValue,),
                         ::mires_react::__private::Element,
-                    >::new(|_raw: ::mires_react::__private::mires::JsValue| #fn_ident());
+                    >::new(|_raw: ::mires_react::__private::mires::JsValue| {
+                        #fiber_anchor
+                        #fn_ident()
+                    });
                     #register_call
                 })
             }
@@ -2326,6 +2393,7 @@ fn emit_props_support(
     stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
     dom_impl_methods: &TokenStream,
+    standalone_fiber_anchor: bool,
 ) -> TokenStream {
     let props_ident = format_ident!("__MiresProps_{fn_raw_name}");
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
@@ -2509,6 +2577,7 @@ fn emit_props_support(
         stateful_keyed_deps,
         ssr,
         dom_impl_methods,
+        standalone_fiber_anchor,
     );
 
     quote! {
@@ -2625,6 +2694,7 @@ fn emit_props_marker_impl(
     stateful_keyed_deps: Option<&[crate::memo::DepPlace]>,
     ssr: Option<&SsrPlan>,
     dom_impl_methods: &TokenStream,
+    standalone_fiber_anchor: bool,
 ) -> TokenStream {
     let register_call = emit_props_register_call(
         props_ident,
@@ -2654,6 +2724,7 @@ fn emit_props_marker_impl(
             stateful_keyed_deps,
         );
 
+    let fiber_anchor = standalone_fiber_anchor.then(emit_ssa_memo_anchor_tokens);
     let many_methods = emit_component_many_render_methods(Some(props_ident));
 
     quote! {
@@ -2684,6 +2755,7 @@ fn emit_props_marker_impl(
                         (::mires_react::__private::mires::JsValue,),
                         ::mires_react::__private::Element,
                     >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
+                        #fiber_anchor
                         ::mires_react::__private::unpack_rust_props::<
                             __MiresP,
                             ::mires_react::__private::Element,
@@ -4360,5 +4432,105 @@ mod tests {
 
         let p3 = Sample::builder().count(None).title(Into::into("c")).build();
         assert_eq!(Sample(p3.title, p3.count), (String::from("c"), None));
+    }
+
+    #[test]
+    fn ssa_memo_mode_emits_c0_anchor_without_syntactic_memo_or_dom_island() {
+        let export_zero = expand_component_with_ssa_memo(
+            quote! { export },
+            quote! {
+                pub fn App() -> Element {
+                    let count = use_state(|| 0i32);
+                    rsx! { <div>{count.get()}</div> }
+                }
+            },
+            true,
+        )
+        .expect("zero-param export expands")
+        .to_string();
+        assert!(
+            export_zero.contains("MemoCache :: new (0_u32)"),
+            "0-param export must emit c(0) anchor:\n{export_zero}"
+        );
+        assert!(
+            !export_zero.contains("memo_eq_probe") && !export_zero.contains("dom_island_available"),
+            "ssa_memo mode must skip syntactic memo & dom_island:\n{export_zero}"
+        );
+        assert!(
+            export_zero.contains("option_env ! (\"MIRES_REACT_SSA_MEMO\")"),
+            "must track MIRES_REACT_SSA_MEMO for Cargo depfile invalidation:\n{export_zero}"
+        );
+
+        let export_props = expand_component_with_ssa_memo(
+            quote! { export },
+            quote! {
+                pub fn Parent(items: Vec<i32>, selected: u32) -> Element {
+                    rsx! { <div>{selected}</div> }
+                }
+            },
+            true,
+        )
+        .expect("props export expands")
+        .to_string();
+        let wrapper_start = export_props
+            .find("fn __mires_export_Parent")
+            .expect("emits export wrapper");
+        let wrapper_tail = &export_props[wrapper_start..];
+        let prop_get_pos = wrapper_tail
+            .rfind("js_prop_get")
+            .expect("extracts raw JS props");
+        let c0_pos = wrapper_tail
+            .find("MemoCache :: new (0_u32)")
+            .expect("emits c(0) anchor in export wrapper");
+        let decode_pos = wrapper_tail
+            .find("export_decode_prop")
+            .expect("decodes props inside export wrapper");
+        assert!(
+            prop_get_pos < c0_pos && c0_pos < decode_pos,
+            "c(0) must sit between raw js_prop_get and export_decode_prop:\n{wrapper_tail}"
+        );
+        assert!(
+            !export_props.contains("dom_island_available"),
+            "ssa_memo mode must skip macro dom_island on props export:\n{export_props}"
+        );
+
+        let flat_row = expand_component_with_ssa_memo(
+            quote! {},
+            quote! {
+                fn Row(label: String) -> Element {
+                    rsx! { <li>{label}</li> }
+                }
+            },
+            true,
+        )
+        .expect("flattened row expands")
+        .to_string();
+        let fn_end = flat_row
+            .find("const _ :")
+            .expect("support tokens follow fn Row");
+        assert!(
+            !flat_row[..fn_end].contains("MemoCache :: new"),
+            "flattened stateless component fn must not emit c(0):\n{flat_row}"
+        );
+        assert!(
+            flat_row[fn_end..].contains("MemoCache :: new (0_u32)"),
+            "flattened component standalone __mires_component closure must emit c(0):\n{flat_row}"
+        );
+
+        let no_memo = expand_component_with_ssa_memo(
+            quote! { export, no_memo },
+            quote! {
+                pub fn Plain() -> Element {
+                    rsx! { <div /> }
+                }
+            },
+            true,
+        )
+        .expect("no_memo export expands")
+        .to_string();
+        assert!(
+            !no_memo.contains("MemoCache :: new"),
+            "no_memo component must not emit c(0):\n{no_memo}"
+        );
     }
 }
