@@ -2338,6 +2338,7 @@ mod btree_map {
         path.join(shardDir, "main.rs"),
         `${commonHeader}
 mod vec_deque {
+    pub use alloc::alloc::{AllocError, Allocator, Global, Layout};
     pub use alloc::collections::vec_deque::*;
     pub use alloc::vec::Vec;
     pub use alloc::vec;
@@ -2418,11 +2419,29 @@ function generateStdTestsHarness(workDir, sysroot, tier, profile) {
     fs.readFileSync(path.join(__dirname, "std-tests", "skiplist.json"), "utf8"),
   );
   const stdDir = path.join(sysroot, "lib", "rustlib", "src", "rust", "library", "std");
+  const allocIoTestsDir = path.join(
+    sysroot,
+    "lib",
+    "rustlib",
+    "src",
+    "rust",
+    "library",
+    "alloctests",
+    "tests",
+    "io",
+  );
   if (!fs.existsSync(stdDir)) {
     throw new Error(
       `Upstream rust-src std not found at ${stdDir}. Install component 'rust-src'.`,
     );
   }
+  const resolveIoTestFile = (allocRel, stdRelParts) => {
+    const allocCandidate = path.join(allocIoTestsDir, allocRel);
+    if (fs.existsSync(allocCandidate)) return allocCandidate;
+    return path.join(stdDir, ...stdRelParts);
+  };
+  const patchAllocIoImports = (raw) =>
+    raw.replace(/\buse alloc::io\b/g, "use crate::io").replace(/\balloc::io::/g, "crate::io::");
 
   const isRelease = profile === "release-size" || profile === "release-speed";
   const isReleaseSpeed = profile === "release-speed";
@@ -2470,11 +2489,16 @@ rand_xorshift = { path = "../oracle-rand-xorshift-stub" }
 #![allow(internal_features)]
 #![feature(
     assert_matches,
+    borrowed_buf_init,
     buf_read_has_data_left,
     bufreader_peek,
     can_vector,
     clone_to_uninit,
+    const_default,
+    const_trait_impl,
     core_io_borrowed_buf,
+    core_io_internals,
+    cursor_split,
     error_generic_member_access,
     exact_size_is_empty,
     hashmap_internals,
@@ -2484,6 +2508,7 @@ rand_xorshift = { path = "../oracle-rand-xorshift-stub" }
     iter_order_by,
     map_try_insert,
     read_buf,
+    seek_io_take_position,
     seek_stream_len,
     test,
     try_reserve_kind,
@@ -2527,45 +2552,45 @@ mod test_helpers {
     },
     io_root: {
       kind: "src_mod",
-      file: path.join(stdDir, "src", "io", "tests.rs"),
+      file: resolveIoTestFile("mod.rs", ["src", "io", "tests.rs"]),
       superImports: "pub use crate::io::*;",
       patchRaw: (raw) =>
         replaceTopLevelBlock(
-          raw.replace("BorrowedBuf, ", ""),
+          patchAllocIoImports(raw).replace(/^mod (?:buffered|copy|cursor|util);\r?\n/gm, ""),
           /^impl\s+Read\s+for\s+DataAndErrorReader\b/,
           null,
         ),
     },
     io_cursor: {
       kind: "src_mod",
-      file: path.join(stdDir, "src", "io", "cursor", "tests.rs"),
+      file: resolveIoTestFile("cursor.rs", ["src", "io", "cursor", "tests.rs"]),
       superImports: "pub use crate::io::*;",
+      patchRaw: patchAllocIoImports,
     },
     io_util: {
       kind: "src_mod",
-      file: path.join(stdDir, "src", "io", "util", "tests.rs"),
+      file: resolveIoTestFile("util.rs", ["src", "io", "util", "tests.rs"]),
       superImports: "pub use crate::io::*;",
-      patchRaw: (raw) => raw.replace("BorrowedBuf, ", ""),
+      patchRaw: patchAllocIoImports,
     },
     io_copy: {
       kind: "src_mod",
-      file: path.join(stdDir, "src", "io", "copy", "tests.rs"),
+      file: resolveIoTestFile("copy.rs", ["src", "io", "copy", "tests.rs"]),
       superImports: "pub use crate::io::*;",
+      patchRaw: patchAllocIoImports,
     },
     io_buffered: {
       kind: "src_mod",
-      file: path.join(stdDir, "src", "io", "buffered", "tests.rs"),
+      file: resolveIoTestFile("buffered.rs", ["src", "io", "buffered", "tests.rs"]),
       superImports: "pub use crate::io::*;",
-      patchRaw: (raw) => raw.replace("BorrowedBuf, ", ""),
+      patchRaw: patchAllocIoImports,
     },
     io_error: {
       kind: "src_mod",
       file: path.join(stdDir, "src", "io", "error", "tests.rs"),
       superImports: "pub use crate::io::*;",
       patchRaw: (raw) =>
-        raw
-          .replace("use crate::io::{Error, ErrorKind, const_error};", "use crate::io::{Error, ErrorKind};")
-          .replace("use crate::sys::io::{decode_error_kind, error_string};", ""),
+        raw.replace(/^use crate::sys::io::\{[^}]*\};\r?\n?/m, ""),
     },
     path: {
       kind: "standalone",
@@ -2968,6 +2993,24 @@ function testUsesUnwind(srcPath, testName) {
   return false;
 }
 
+function testPrintsRawPointers(srcPath, testName) {
+  if (!srcPath) return false;
+  const leaf = testName.includes("::") ? testName.slice(testName.lastIndexOf("::") + 2) : testName;
+  for (const filePath of candidateSourceFilesForTest(srcPath, testName)) {
+    if (!fs.existsSync(filePath)) continue;
+    const src = fs.readFileSync(filePath, "utf8");
+    const body = extractRustFnBody(src, leaf);
+    if (body && /\b(?:e?print(?:ln)?!)\s*\([^)]*\{[^}]*:p\}/.test(body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizePointerHex(text) {
+  return text.replace(/\b0x[0-9a-fA-F]+\b/g, (tok) => (/^0x0+$/.test(tok) ? "0x0" : "0x<ptr>"));
+}
+
 function stripNativePanicHook(text) {
   if (!text || !text.includes("panicked at ")) return text;
   const lines = text.split("\n");
@@ -3246,9 +3289,20 @@ function runCargoMiresVsRefTarget({
     } else if (compareStdout && miresOutcome === "ok") {
       const rawRo = refStdout.get(key) ?? "";
       const mo = miresParsed.testStdout.get(key) ?? "";
-      const ro = rawRo === mo ? rawRo : stripNativePanicHook(rawRo);
-      if (ro !== mo) {
-        mismatches.push(`  ${key}: stdout mismatch:\n${formatStdoutDiff(ro, mo)}`);
+      let ro = rawRo === mo ? rawRo : stripNativePanicHook(rawRo);
+      let cmpMo = mo;
+      if (ro !== cmpMo) {
+        const sep = key.indexOf("::");
+        const binKey = sep !== -1 ? key.slice(0, sep) : "";
+        const testName = sep !== -1 ? key.slice(sep + 2) : key;
+        const binMeta = refBinsByKey.get(binKey);
+        if (binMeta && testPrintsRawPointers(binMeta.srcPath, testName)) {
+          ro = normalizePointerHex(ro);
+          cmpMo = normalizePointerHex(cmpMo);
+        }
+      }
+      if (ro !== cmpMo) {
+        mismatches.push(`  ${key}: stdout mismatch:\n${formatStdoutDiff(ro, cmpMo)}`);
       }
     }
   }

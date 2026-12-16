@@ -929,7 +929,7 @@ fn thin_raw_ptr_or_alloc_wrapper_ptr(
 /// same-size stdlib alloc wrapper carrying that same thin byte pointer (e.g.
 /// `*mut u8 -> Option<NonNull<u8>>` from `NonNull::new`), rejecting integer/float/struct
 /// reinterpretation and pointee-type mismatches.
-fn is_same_byte_ptr_alloc_wrapper_transmute(
+pub(super) fn is_same_byte_ptr_alloc_wrapper_transmute(
     table: &TypeTable,
     interns: &Interns,
     from: TypeId,

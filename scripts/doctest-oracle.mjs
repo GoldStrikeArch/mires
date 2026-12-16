@@ -489,18 +489,6 @@ function classifySnippetContent(code, crateName) {
   ) {
     return { ok: false, reason: "nondeterministic_hash_order" };
   }
-  // mires-std API gaps (Rust 1.88+ methods not yet implemented on mires-std types):
-  //   - `std::io::BufWriter::into_parts` (IntoInnerError::into_parts is supported)
-  //   - `std::collections::{HashMap,HashSet}::extract_if`
-  if (
-    crateName === "std" &&
-    ((/\bBufWriter\b/.test(scanned) &&
-      !/\binto_inner_err\.into_parts\s*\(\s*\)/.test(scanned) &&
-      /\.into_parts\s*\(\s*\)/.test(scanned)) ||
-      (/\b(?:HashMap|HashSet)\b/.test(scanned) && /\.extract_if\s*\(/.test(scanned)))
-  ) {
-    return { ok: false, reason: "mires_std_gap" };
-  }
   // Intentional fail-closed Mires boundaries on raw-byte/type-punning unsafe ops:
   //   1. `*mut i32` -> `*mut [u32; 2]` type-punning cast in `core::ptr::swap` doc
   //   2. `ptr::write_bytes` filling a non-zero byte over multi-byte typed elements

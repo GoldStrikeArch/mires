@@ -897,7 +897,20 @@ impl<'a> JsCx<'a> {
         off: Expr,
         value: Expr,
     ) -> Res<Vec<Stmt>> {
-        self.soa_write_agg(layout, &layout.root, buf, off, value)
+        self.soa_write_agg_maybe_uninit(layout, &layout.root, buf, off, value, false)
+    }
+
+    /// Like [`Self::soa_write_elem`], guarding non-literal runtime values against `undefined` when
+    /// storing through a transparent union such as `MaybeUninit<T>`.
+    pub fn soa_write_elem_maybe_uninit(
+        &mut self,
+        layout: &SoaLayout,
+        buf: Expr,
+        off: Expr,
+        value: Expr,
+        maybe_uninit: bool,
+    ) -> Res<Vec<Stmt>> {
+        self.soa_write_agg_maybe_uninit(layout, &layout.root, buf, off, value, maybe_uninit)
     }
 
     /// Stores a by-value aggregate expression for `agg` (either the root SoA element or a nested
@@ -910,6 +923,33 @@ impl<'a> JsCx<'a> {
         off: Expr,
         value: Expr,
     ) -> Res<Vec<Stmt>> {
+        self.soa_write_agg_maybe_uninit(layout, agg, buf, off, value, false)
+    }
+
+    pub fn soa_write_agg_maybe_uninit(
+        &mut self,
+        layout: &SoaLayout,
+        agg: &SoaAggregate,
+        buf: Expr,
+        off: Expr,
+        value: Expr,
+        maybe_uninit: bool,
+    ) -> Res<Vec<Stmt>> {
+        let is_undef_lit = matches!(&value, Expr::Ident(s) if s == "undefined")
+            || matches!(
+                &value,
+                Expr::Unary(jsast::UnOp::Void, arg) if jsast::is_droppable(arg)
+            );
+        if is_undef_lit {
+            let mut stmts = Vec::new();
+            if !jsast::is_droppable(&buf) {
+                stmts.push(jsast::expr_stmt(buf));
+            }
+            if !jsast::is_droppable(&off) {
+                stmts.push(jsast::expr_stmt(off));
+            }
+            return Ok(stmts);
+        }
         let mut stmts = Vec::new();
         let b = self.bind_temp_if_needed(buf, &mut stmts);
         let o = if matches!(off, Expr::Ident(_) | Expr::Num(_)) {
@@ -919,6 +959,31 @@ impl<'a> JsCx<'a> {
             stmts.push(bind);
             id
         };
+        if maybe_uninit && !matches!(&value, Expr::Object(_) | Expr::Array(_)) {
+            let v = if matches!(value, Expr::Ident(_)) {
+                value
+            } else {
+                let (bind, id) = self.temp(value);
+                stmts.push(bind);
+                id
+            };
+            let mut inner = Vec::new();
+            let mut leaves = Vec::with_capacity(layout.fields.len());
+            self.collect_agg_leaf_exprs(layout, agg, v.clone(), false, &mut inner, &mut leaves);
+            leaves.sort_by_key(|(col_idx, _)| *col_idx);
+            for (col_idx, rhs) in leaves {
+                let col_name = layout.fields[col_idx].col_name.clone();
+                inner.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.clone()),
+                    rhs,
+                ));
+            }
+            stmts.push(jsast::if_(
+                jsast::binary(BinOp::StrictNe, v, jsast::undefined()),
+                inner,
+            ));
+            return Ok(stmts);
+        }
         let mut leaves = Vec::with_capacity(layout.fields.len());
         self.collect_agg_leaf_exprs(layout, agg, value, false, &mut stmts, &mut leaves);
         leaves.sort_by_key(|(col_idx, _)| *col_idx);
@@ -938,16 +1003,18 @@ impl<'a> JsCx<'a> {
         self.soa_read_elem(layout, buf, off)
     }
 
-    /// Writes an entire SoA element through a raw pointer `{ buf, off }`.
-    pub fn soa_deref_write(
+    /// Writes an entire SoA element through a raw pointer `{ buf, off }`, guarding runtime
+    /// `undefined` when storing through a transparent union such as `MaybeUninit<T>`.
+    pub fn soa_deref_write_maybe_uninit(
         &mut self,
         layout: &SoaLayout,
         pointer: Expr,
         value: Expr,
+        maybe_uninit: bool,
     ) -> Res<Vec<Stmt>> {
         let mut stmts = Vec::new();
         let (buf, off) = self.soa_unpack_slot_stmts(pointer, &mut stmts);
-        stmts.extend(self.soa_write_elem(layout, buf, off, value)?);
+        stmts.extend(self.soa_write_elem_maybe_uninit(layout, buf, off, value, maybe_uninit)?);
         Ok(stmts)
     }
 

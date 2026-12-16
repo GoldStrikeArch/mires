@@ -1267,6 +1267,19 @@ fn extract_obj_lit_defs(
                 }
             }
         }
+        Stmt::ExprStmt(Expr::Seq(arms)) => {
+            for arm in arms {
+                if let Expr::Assign(AssignTarget::Ident(name), rhs) = arm {
+                    if allowed(name) {
+                        if let Expr::Object(entries) = rhs.as_ref() {
+                            if is_valid_plain_obj_lit(entries) {
+                                out.push((name.as_str(), entries.as_slice()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Stmt::Let(name, Some(Expr::Object(entries))) | Stmt::Const(name, Expr::Object(entries)) => {
             if allowed(name) && is_valid_plain_obj_lit(entries) {
                 out.push((name.as_str(), entries.as_slice()));
@@ -1500,6 +1513,67 @@ fn collect_non_escaping_obj_lit_candidates(
     let mut dominated: BTreeMap<String, ObjLitProps> = BTreeMap::new();
     visit_local_blocks(body, |stmts| {
         for (i, stmt) in stmts.iter().enumerate() {
+            if let Stmt::ExprStmt(Expr::Seq(arms)) = stmt {
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    let Expr::Assign(AssignTarget::Ident(name), rhs) = arm else {
+                        continue;
+                    };
+                    if !raw_cands.contains(name.as_str()) {
+                        continue;
+                    }
+                    let Expr::Object(entries) = rhs.as_ref() else {
+                        continue;
+                    };
+                    if !is_valid_plain_obj_lit(entries) {
+                        continue;
+                    }
+                    let mut reads_before_or_in_def = 0usize;
+                    for prefix in &arms[..=arm_idx] {
+                        visit_ident_reads_expr(prefix, |id| {
+                            if id == name {
+                                reads_before_or_in_def += 1;
+                            }
+                        });
+                    }
+                    if reads_before_or_in_def != 0 {
+                        continue;
+                    }
+                    let mut reads_after = 0usize;
+                    for trailing_arm in &arms[arm_idx + 1..] {
+                        visit_ident_reads_expr(trailing_arm, |id| {
+                            if id == name {
+                                reads_after += 1;
+                            }
+                        });
+                    }
+                    for trailing in &stmts[i + 1..] {
+                        visit_ident_reads_stmt(trailing, |id| {
+                            if id == name {
+                                reads_after += 1;
+                            }
+                        });
+                    }
+                    let total_reads = rw.usage.get(name.as_str()).map_or(0, |u| u.reads);
+                    if reads_after == total_reads {
+                        let mut own_props = BTreeSet::new();
+                        let mut num_init_props = BTreeSet::new();
+                        for (k, v) in entries {
+                            own_props.insert(k.clone());
+                            if is_finite_num_lit(v) {
+                                num_init_props.insert(k.clone());
+                            }
+                        }
+                        dominated.insert(
+                            name.clone(),
+                            ObjLitProps {
+                                own_props,
+                                num_init_props,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
             for (name, entries) in extract_obj_lit_defs(stmt, |n| raw_cands.contains(n)) {
                 let mut reads_in_def = 0usize;
                 visit_ident_reads_stmt(stmt, |id| {
@@ -1936,6 +2010,17 @@ fn unwrap_single_field_read_obj_lits(body: &mut [Stmt], local_names: &HashSet<St
                         }
                     }
                 }
+                Stmt::ExprStmt(Expr::Seq(arms)) => {
+                    for arm in arms {
+                        if let Expr::Assign(AssignTarget::Ident(name), rhs) = arm {
+                            if let Some(sole) = self.approved.get(name.as_str()) {
+                                if take_sole_field(rhs, sole) {
+                                    self.changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs) => {
                     if let Some(sole) = self.approved.get(name.as_str()) {
                         if take_sole_field(rhs, sole) {
@@ -2101,43 +2186,70 @@ fn collect_self_update_only_locals(
     cands
 }
 
-fn match_continue_cond(cond: &Expr) -> Option<(&str, u32)> {
-    let Expr::Binary(op, lhs, rhs) = cond else {
-        return None;
-    };
-    let (idx, bound) = match (op, lhs.as_ref(), rhs.as_ref()) {
-        (BinOp::StrictNe | BinOp::Ne | BinOp::Lt, Expr::Ident(id), val)
-        | (BinOp::StrictNe | BinOp::Ne | BinOp::Gt, val, Expr::Ident(id)) => {
-            (id.as_str(), exact_u32(val)?)
-        }
-        (BinOp::Le, Expr::Ident(id), val) | (BinOp::Ge, val, Expr::Ident(id)) => {
-            (id.as_str(), exact_u32(val)?.checked_add(1)?)
-        }
-        _ => return None,
-    };
-    (bound <= i32::MAX as u32).then_some((idx, bound))
+fn resolve_const_u32<'a>(
+    expr: &'a Expr,
+    tracker: &ZeroFillTracker,
+) -> Option<(u32, Option<&'a str>)> {
+    if let Some(n) = exact_u32(expr) {
+        return (n <= i32::MAX as u32).then_some((n, None));
+    }
+    if let Expr::Ident(id) = expr {
+        let &n = tracker.known_const_u32.get(id.as_str())?;
+        return (n <= i32::MAX as u32).then_some((n, Some(id.as_str())));
+    }
+    None
 }
 
-fn match_exit_cond(cond: &Expr) -> Option<(&str, u32)> {
+fn match_continue_cond<'a>(
+    cond: &'a Expr,
+    tracker: &ZeroFillTracker,
+) -> Option<(&'a str, u32, Option<&'a str>)> {
     let Expr::Binary(op, lhs, rhs) = cond else {
         return None;
     };
-    let (idx, bound) = match (op, lhs.as_ref(), rhs.as_ref()) {
-        (BinOp::StrictEq | BinOp::Eq | BinOp::Ge, Expr::Ident(id), val)
-        | (BinOp::StrictEq | BinOp::Eq | BinOp::Le, val, Expr::Ident(id)) => {
-            (id.as_str(), exact_u32(val)?)
+    let (idx, bound, bound_var) = match (op, lhs.as_ref(), rhs.as_ref()) {
+        (BinOp::StrictNe | BinOp::Ne | BinOp::Lt, Expr::Ident(id), val)
+        | (BinOp::StrictNe | BinOp::Ne | BinOp::Gt, val, Expr::Ident(id)) => {
+            let (n, bv) = resolve_const_u32(val, tracker)?;
+            (id.as_str(), n, bv)
         }
-        (BinOp::Gt, Expr::Ident(id), val) | (BinOp::Lt, val, Expr::Ident(id)) => {
-            (id.as_str(), exact_u32(val)?.checked_add(1)?)
+        (BinOp::Le, Expr::Ident(id), val) | (BinOp::Ge, val, Expr::Ident(id)) => {
+            let (n, bv) = resolve_const_u32(val, tracker)?;
+            (id.as_str(), n.checked_add(1)?, bv)
         }
         _ => return None,
     };
-    (bound <= i32::MAX as u32).then_some((idx, bound))
+    (bound <= i32::MAX as u32 && bound_var != Some(idx)).then_some((idx, bound, bound_var))
+}
+
+fn match_exit_cond<'a>(
+    cond: &'a Expr,
+    tracker: &ZeroFillTracker,
+) -> Option<(&'a str, u32, Option<&'a str>)> {
+    let Expr::Binary(op, lhs, rhs) = cond else {
+        return None;
+    };
+    let (idx, bound, bound_var) = match (op, lhs.as_ref(), rhs.as_ref()) {
+        (BinOp::StrictEq | BinOp::Eq | BinOp::Ge, Expr::Ident(id), val)
+        | (BinOp::StrictEq | BinOp::Eq | BinOp::Le, val, Expr::Ident(id)) => {
+            let (n, bv) = resolve_const_u32(val, tracker)?;
+            (id.as_str(), n, bv)
+        }
+        (BinOp::Gt, Expr::Ident(id), val) | (BinOp::Lt, val, Expr::Ident(id)) => {
+            let (n, bv) = resolve_const_u32(val, tracker)?;
+            (id.as_str(), n.checked_add(1)?, bv)
+        }
+        _ => return None,
+    };
+    (bound <= i32::MAX as u32 && bound_var != Some(idx)).then_some((idx, bound, bound_var))
 }
 
 struct CountedLoopParts<'a> {
     idx_var: &'a str,
+    index_alias: Option<&'a str>,
     bound: u32,
+    bound_var: Option<&'a str>,
+    header_copy_stmt: Option<&'a Stmt>,
     cond: &'a Expr,
     fill_body: &'a [Stmt],
     exit_tail: &'a [Stmt],
@@ -2299,26 +2411,67 @@ fn extract_unconditional_loop_exit<'a>(
 fn extract_loop_forever_parts<'a>(
     body: &'a [Stmt],
     outer_lbl: Option<&str>,
+    tracker: &ZeroFillTracker,
 ) -> Option<CountedLoopParts<'a>> {
     let first_idx = body.iter().position(|s| !is_trivia_stmt(s))?;
-    let has_later_exec = body[first_idx + 1..].iter().any(|s| !is_trivia_stmt(s));
+    // Allow an optional leading `tmp = idx;` copy at the top of `for (;;)` before the header `if`.
+    let (header_copy, if_idx) = match &body[first_idx] {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(alias), rhs)) => {
+            if let Expr::Ident(src) = rhs.as_ref() {
+                if alias != src {
+                    let next_idx = body[first_idx + 1..]
+                        .iter()
+                        .position(|s| !is_trivia_stmt(s))
+                        .map(|rel| first_idx + 1 + rel)?;
+                    (
+                        Some((alias.as_str(), src.as_str(), &body[first_idx])),
+                        next_idx,
+                    )
+                } else {
+                    (None, first_idx)
+                }
+            } else {
+                (None, first_idx)
+            }
+        }
+        _ => (None, first_idx),
+    };
+    let resolve_header_idx =
+        |cond_var: &'a str| -> Option<(&'a str, Option<&'a str>, Option<&'a Stmt>)> {
+            match header_copy {
+                Some((alias, src, copy_stmt)) => {
+                    (cond_var == alias).then_some((src, Some(alias), Some(copy_stmt)))
+                }
+                None => Some((cond_var, None, None)),
+            }
+        };
+
+    let has_later_exec = body[if_idx + 1..].iter().any(|s| !is_trivia_stmt(s));
     if !has_later_exec {
-        if let Stmt::If(cond, then_b, Some(else_b)) = &body[first_idx] {
+        if let Stmt::If(cond, then_b, Some(else_b)) = &body[if_idx] {
             if let Some(exit_tail) = extract_unconditional_loop_exit(else_b, outer_lbl) {
-                let (idx_var, bound) = match_continue_cond(cond)?;
+                let (cond_var, bound, bound_var) = match_continue_cond(cond, tracker)?;
+                let (idx_var, index_alias, header_copy_stmt) = resolve_header_idx(cond_var)?;
                 return Some(CountedLoopParts {
                     idx_var,
+                    index_alias,
                     bound,
+                    bound_var,
+                    header_copy_stmt,
                     cond,
                     fill_body: then_b.as_slice(),
                     exit_tail,
                 });
             }
             if let Some(exit_tail) = extract_unconditional_loop_exit(then_b, outer_lbl) {
-                let (idx_var, bound) = match_exit_cond(cond)?;
+                let (cond_var, bound, bound_var) = match_exit_cond(cond, tracker)?;
+                let (idx_var, index_alias, header_copy_stmt) = resolve_header_idx(cond_var)?;
                 return Some(CountedLoopParts {
                     idx_var,
+                    index_alias,
                     bound,
+                    bound_var,
+                    header_copy_stmt,
                     cond,
                     fill_body: else_b.as_slice(),
                     exit_tail,
@@ -2327,14 +2480,18 @@ fn extract_loop_forever_parts<'a>(
         }
         return None;
     }
-    if let Stmt::If(exit_cond, then_b, None) = &body[first_idx] {
+    if let Stmt::If(exit_cond, then_b, None) = &body[if_idx] {
         if let Some(exit_tail) = extract_unconditional_loop_exit(then_b, outer_lbl) {
-            let (idx_var, bound) = match_exit_cond(exit_cond)?;
+            let (cond_var, bound, bound_var) = match_exit_cond(exit_cond, tracker)?;
+            let (idx_var, index_alias, header_copy_stmt) = resolve_header_idx(cond_var)?;
             return Some(CountedLoopParts {
                 idx_var,
+                index_alias,
                 bound,
+                bound_var,
+                header_copy_stmt,
                 cond: exit_cond,
-                fill_body: &body[first_idx + 1..],
+                fill_body: &body[if_idx + 1..],
                 exit_tail,
             });
         }
@@ -2342,31 +2499,42 @@ fn extract_loop_forever_parts<'a>(
     None
 }
 
-fn extract_counted_loop_parts(stmt: &Stmt) -> Option<CountedLoopParts<'_>> {
+fn extract_counted_loop_parts<'a>(
+    stmt: &'a Stmt,
+    tracker: &ZeroFillTracker,
+) -> Option<CountedLoopParts<'a>> {
     match stmt {
         Stmt::While(cond, body) => {
-            let (idx_var, bound) = match_continue_cond(cond)?;
+            let (idx_var, bound, bound_var) = match_continue_cond(cond, tracker)?;
             Some(CountedLoopParts {
                 idx_var,
+                index_alias: None,
                 bound,
+                bound_var,
+                header_copy_stmt: None,
                 cond,
                 fill_body: body.as_slice(),
                 exit_tail: &[],
             })
         }
-        Stmt::LoopForever(body) => extract_loop_forever_parts(body, None),
+        Stmt::LoopForever(body) => extract_loop_forever_parts(body, None, tracker),
         Stmt::Labeled(lbl, inner) => match inner.as_ref() {
             Stmt::While(cond, body) => {
-                let (idx_var, bound) = match_continue_cond(cond)?;
+                let (idx_var, bound, bound_var) = match_continue_cond(cond, tracker)?;
                 Some(CountedLoopParts {
                     idx_var,
+                    index_alias: None,
                     bound,
+                    bound_var,
+                    header_copy_stmt: None,
                     cond,
                     fill_body: body.as_slice(),
                     exit_tail: &[],
                 })
             }
-            Stmt::LoopForever(body) => extract_loop_forever_parts(body, Some(lbl.as_str())),
+            Stmt::LoopForever(body) => {
+                extract_loop_forever_parts(body, Some(lbl.as_str()), tracker)
+            }
             _ => None,
         },
         _ => None,
@@ -2446,12 +2614,31 @@ fn is_killed_straight_line_after(stmts: &[Stmt], loop_idx: usize, var: &str) -> 
     false
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FreshTaSource {
+    Local(String),
+    ObjField(String, String),
+}
+
+impl FreshTaSource {
+    fn refers_to(&self, name: &str) -> bool {
+        match self {
+            Self::Local(id) => id == name,
+            Self::ObjField(obj, _) => obj == name,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ZeroFillTracker {
     fresh_zero_ta: BTreeMap<String, u32>,
     fresh_obj_ta_field: BTreeMap<(String, String), u32>,
     ta_obj_alias: BTreeMap<String, (String, String)>,
+    slot_ta_source: BTreeMap<String, FreshTaSource>,
+    known_zero_obj_field: BTreeSet<(String, String)>,
+    pure_slot_wrapper_def: BTreeSet<String>,
     known_zero: BTreeSet<String>,
+    known_const_u32: BTreeMap<String, u32>,
     known_num: BTreeSet<String>,
 }
 
@@ -2459,6 +2646,7 @@ impl ZeroFillTracker {
     fn clear_all(&mut self) {
         self.clear_arrays();
         self.known_zero.clear();
+        self.known_const_u32.clear();
         self.known_num.clear();
     }
 
@@ -2466,24 +2654,62 @@ impl ZeroFillTracker {
         self.fresh_zero_ta.clear();
         self.fresh_obj_ta_field.clear();
         self.ta_obj_alias.clear();
+        self.slot_ta_source.clear();
+        self.known_zero_obj_field.clear();
+        self.pure_slot_wrapper_def.clear();
+    }
+
+    fn invalidate_slot_wrappers_by<F: Fn(&FreshTaSource) -> bool>(&mut self, pred: F) {
+        let doomed: Vec<String> = self
+            .slot_ta_source
+            .iter()
+            .filter(|(_, src)| pred(src))
+            .map(|(w, _)| w.clone())
+            .collect();
+        for w in doomed {
+            self.slot_ta_source.remove(&w);
+            self.pure_slot_wrapper_def.remove(&w);
+            self.fresh_obj_ta_field.retain(|(o, _), _| o != &w);
+            self.known_zero_obj_field.retain(|(o, _)| o != &w);
+        }
     }
 
     fn rebind_ident(&mut self, name: &str) {
         self.known_zero.remove(name);
+        self.known_const_u32.remove(name);
         self.known_num.remove(name);
         self.fresh_zero_ta.remove(name);
         self.ta_obj_alias.remove(name);
+        self.slot_ta_source.remove(name);
+        self.pure_slot_wrapper_def.remove(name);
         self.fresh_obj_ta_field.retain(|(obj, _), _| obj != name);
-        // Existing aliases (`t = g.array`) still point to the old array even if `g` is rebound;
-        // just unlink them from `g`.
+        self.known_zero_obj_field.retain(|(obj, _)| obj != name);
+        // Existing aliases (`t = g.array`, `e = { $b: c, $o: 0 }`) still point to the old array
+        // even if `g` or `c` is rebound; just unlink them from `name`.
         self.ta_obj_alias.retain(|_, (obj, _)| obj != name);
+        self.slot_ta_source.retain(|_, src| !src.refers_to(name));
     }
 
     fn mutate_or_escape_ident(&mut self, name: &str) {
+        if let Some(src) = self.slot_ta_source.remove(name) {
+            match src {
+                FreshTaSource::Local(base) => {
+                    self.fresh_zero_ta.remove(&base);
+                    self.invalidate_slot_wrappers_by(
+                        |s| matches!(s, FreshTaSource::Local(b) if b == &base),
+                    );
+                }
+                FreshTaSource::ObjField(obj, prop) => {
+                    self.invalidate_obj_field(&obj, &prop);
+                }
+            }
+        }
         if let Some(key) = self.ta_obj_alias.remove(name) {
             self.invalidate_obj_field(&key.0, &key.1);
         }
         self.fresh_zero_ta.remove(name);
+        self.pure_slot_wrapper_def.remove(name);
+        self.invalidate_slot_wrappers_by(|src| src.refers_to(name));
         let obj_aliases: Vec<String> = self
             .ta_obj_alias
             .iter()
@@ -2495,10 +2721,13 @@ impl ZeroFillTracker {
             self.fresh_zero_ta.remove(&alias);
         }
         self.fresh_obj_ta_field.retain(|(obj, _), _| obj != name);
+        self.known_zero_obj_field.retain(|(obj, _)| obj != name);
     }
 
     fn invalidate_obj_field(&mut self, obj: &str, prop: &str) {
         self.fresh_obj_ta_field
+            .remove(&(obj.to_owned(), prop.to_owned()));
+        self.known_zero_obj_field
             .remove(&(obj.to_owned(), prop.to_owned()));
         let aliases: Vec<String> = self
             .ta_obj_alias
@@ -2510,6 +2739,9 @@ impl ZeroFillTracker {
             self.ta_obj_alias.remove(&alias);
             self.fresh_zero_ta.remove(&alias);
         }
+        self.invalidate_slot_wrappers_by(
+            |src| matches!(src, FreshTaSource::ObjField(o, p) if o == obj && p == prop),
+        );
     }
 
     fn invalidate_mentioned_arrays(&mut self, expr: &Expr) {
@@ -2551,11 +2783,131 @@ impl ZeroFillTracker {
                 .is_none_or(|u| !u.in_closure && !u.shadowed)
     }
 
-    fn record_assign(&mut self, dst: &str, rhs: &Expr, ctx: &ZeroFillCtx<'_>) {
+    fn expr_is_known_zero(&self, expr: &Expr) -> bool {
+        exact_int_lit(expr) == Some(0)
+            || matches!(expr, Expr::Ident(id) if self.known_zero.contains(id.as_str()))
+    }
+
+    /// Resolves `expr` to a currently tracked fresh zero-initialized integer TypedArray
+    /// `(optional_source_link, len)` when `expr` is either a direct `new <IntTA>(N)`, a tracked
+    /// local ident `c`, or a tracked object property `g.array` (never aliasing `dst`).
+    fn resolve_fresh_zero_ta_ref(
+        &self,
+        expr: &Expr,
+        dst: &str,
+        ctx: &ZeroFillCtx<'_>,
+    ) -> Option<(Option<FreshTaSource>, u32)> {
+        if let Some(len) = fresh_zero_int_typed_array_len(expr, ctx.local_names) {
+            return Some((None, len));
+        }
+        if let Expr::Ident(id) = expr {
+            if id != dst {
+                let &len = self.fresh_zero_ta.get(id.as_str())?;
+                return Some((Some(FreshTaSource::Local(id.clone())), len));
+            }
+        }
+        if let Some((obj, prop)) = static_ident_prop_expr(expr) {
+            if obj != dst {
+                let &len = self
+                    .fresh_obj_ta_field
+                    .get(&(obj.to_owned(), prop.to_owned()))?;
+                return Some((
+                    Some(FreshTaSource::ObjField(obj.to_owned(), prop.to_owned())),
+                    len,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Matches a zero-offset slot or slice wrapper over a fresh zero-initialized integer
+    /// TypedArray:
+    /// - `{ $b: <fresh TA>, $o: 0 }` or `{ $b: <fresh TA>, $o: 0, $l: <pure_num> }`
+    /// - `__rt.sfp({ $b: <fresh TA>, $o: 0 }, <finite_num>)`
+    /// - 2-arg `__rt.slice_from_parts({ $b: <fresh TA>, $o: 0 }, <finite_num>)` (no `byte` arg).
+    fn match_fresh_zero_slot_wrapper(
+        &self,
+        rhs: &Expr,
+        dst: &str,
+        ctx: &ZeroFillCtx<'_>,
+    ) -> Option<(Option<FreshTaSource>, u32)> {
+        let match_slot_obj =
+            |entries: &[(String, Expr)], allow_len: bool| -> Option<(Option<FreshTaSource>, u32)> {
+                if !is_valid_plain_obj_lit(entries) {
+                    return None;
+                }
+                let mut buf_expr = None;
+                let mut off_ok = false;
+                for (k, v) in entries {
+                    if k == mires_jsast::ptr::BUF {
+                        buf_expr = Some(v);
+                    } else if k == mires_jsast::ptr::OFF {
+                        off_ok = self.expr_is_known_zero(v);
+                    } else if allow_len && k == mires_jsast::ptr::LEN {
+                        if !is_finite_num_lit(v)
+                            && !matches!(v, Expr::Ident(id) if self.known_num.contains(id.as_str()))
+                        {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                if !off_ok {
+                    return None;
+                }
+                self.resolve_fresh_zero_ta_ref(buf_expr?, dst, ctx)
+            };
+
+        if let Expr::Object(entries) = rhs {
+            return match_slot_obj(entries, true);
+        }
+        if let Some((helper, args)) = rt_shim_call(rhs) {
+            if matches!(helper, ShimHelper::Sfp | ShimHelper::SliceFromParts) {
+                if let [ArgOrElem::Value(Expr::Object(entries)), ArgOrElem::Value(len_expr)] = args
+                {
+                    if is_finite_num_lit(len_expr) {
+                        return match_slot_obj(entries, false);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn record_assign(
+        &mut self,
+        dst: &str,
+        rhs: &Expr,
+        standalone_stmt: bool,
+        ctx: &ZeroFillCtx<'_>,
+    ) {
         if let Some(len) = fresh_zero_int_typed_array_len(rhs, ctx.local_names) {
             self.rebind_ident(dst);
             if Self::is_eligible_local(dst, ctx) {
                 self.fresh_zero_ta.insert(dst.to_owned(), len);
+            }
+            return;
+        }
+        if let Some((src, len)) = self.match_fresh_zero_slot_wrapper(rhs, dst, ctx) {
+            self.rebind_ident(dst);
+            if Self::is_eligible_local(dst, ctx) {
+                self.fresh_obj_ta_field
+                    .insert((dst.to_owned(), mires_jsast::ptr::BUF.to_owned()), len);
+                self.known_zero_obj_field
+                    .insert((dst.to_owned(), mires_jsast::ptr::OFF.to_owned()));
+                if let Some(s) = src {
+                    self.slot_ta_source.insert(dst.to_owned(), s);
+                }
+                if standalone_stmt
+                    && ctx
+                        .rw
+                        .usage
+                        .get(dst)
+                        .is_some_and(|u| u.writes == 1 && !u.in_closure && !u.shadowed)
+                {
+                    self.pure_slot_wrapper_def.insert(dst.to_owned());
+                }
             }
             return;
         }
@@ -2577,6 +2929,9 @@ impl ZeroFillTracker {
                         if let Some(len) = fresh_zero_int_typed_array_len(v, ctx.local_names) {
                             self.fresh_obj_ta_field
                                 .insert((dst.to_owned(), k.clone()), len);
+                        } else if self.expr_is_known_zero(v) {
+                            self.known_zero_obj_field
+                                .insert((dst.to_owned(), k.clone()));
                         }
                     }
                 }
@@ -2599,11 +2954,14 @@ impl ZeroFillTracker {
                 }
             }
         }
-        if exact_int_lit(rhs) == Some(0) {
+        if let Some(val) = exact_u32(rhs).filter(|&n| n <= i32::MAX as u32) {
             self.rebind_ident(dst);
             if Self::is_eligible_local(dst, ctx) {
-                self.known_zero.insert(dst.to_owned());
+                self.known_const_u32.insert(dst.to_owned(), val);
                 self.known_num.insert(dst.to_owned());
+                if val == 0 {
+                    self.known_zero.insert(dst.to_owned());
+                }
             }
             return;
         }
@@ -2635,14 +2993,16 @@ impl ZeroFillTracker {
         }
     }
 
-    fn record_expr(&mut self, expr: &Expr, ctx: &ZeroFillCtx<'_>) {
+    fn record_expr(&mut self, expr: &Expr, standalone_stmt: bool, ctx: &ZeroFillCtx<'_>) {
         match expr {
             Expr::Seq(arms) => {
                 for arm in arms {
-                    self.record_expr(arm, ctx);
+                    self.record_expr(arm, false, ctx);
                 }
             }
-            Expr::Assign(AssignTarget::Ident(dst), rhs) => self.record_assign(dst, rhs, ctx),
+            Expr::Assign(AssignTarget::Ident(dst), rhs) => {
+                self.record_assign(dst, rhs, standalone_stmt, ctx);
+            }
             Expr::Assign(lhs, rhs)
                 if static_ident_prop_target(lhs).is_some()
                     && !expr_has_call(rhs)
@@ -2674,17 +3034,19 @@ impl ZeroFillTracker {
         match stmt {
             Stmt::Comment(_) | Stmt::Loc(_) => {}
             Stmt::Let(dst, None) => self.rebind_ident(dst),
-            Stmt::Let(dst, Some(rhs)) | Stmt::Const(dst, rhs) => self.record_assign(dst, rhs, ctx),
+            Stmt::Let(dst, Some(rhs)) | Stmt::Const(dst, rhs) => {
+                self.record_assign(dst, rhs, false, ctx);
+            }
             Stmt::Lets(decls) => {
                 for (dst, init) in decls {
                     if let Some(rhs) = init {
-                        self.record_assign(dst, rhs, ctx);
+                        self.record_assign(dst, rhs, false, ctx);
                     } else {
                         self.rebind_ident(dst);
                     }
                 }
             }
-            Stmt::ExprStmt(expr) => self.record_expr(expr, ctx),
+            Stmt::ExprStmt(expr) => self.record_expr(expr, true, ctx),
             _ => self.clear_all(),
         }
     }
@@ -2701,35 +3063,122 @@ struct ZeroFillReplacement {
     set_idx: Option<(String, u32)>,
     exit_tail: Vec<Stmt>,
     deleted_reads: HashMap<String, usize>,
+    dead_slot_wrappers: Vec<String>,
 }
 
 fn match_zero_offset_index<'a>(
     key: &'a Expr,
     idx_var: &str,
+    index_alias: Option<&str>,
     tracker: &ZeroFillTracker,
 ) -> Option<Option<&'a str>> {
+    let is_idx = |expr: &Expr| -> bool {
+        matches!(expr, Expr::Ident(k) if k == idx_var || index_alias == Some(k.as_str()))
+    };
     let check_zero = |expr: &'a Expr| -> Option<Option<&'a str>> {
         if exact_int_lit(expr) == Some(0) {
             Some(None)
         } else if let Expr::Ident(z) = expr {
-            (z != idx_var && tracker.known_zero.contains(z.as_str())).then_some(Some(z.as_str()))
+            (z != idx_var
+                && index_alias != Some(z.as_str())
+                && tracker.known_zero.contains(z.as_str()))
+            .then_some(Some(z.as_str()))
+        } else if let Some((obj, prop)) = static_ident_prop_expr(expr) {
+            (obj != idx_var
+                && index_alias != Some(obj)
+                && tracker
+                    .known_zero_obj_field
+                    .contains(&(obj.to_owned(), prop.to_owned())))
+            .then_some(None)
         } else {
             None
         }
     };
-    match key {
-        Expr::Ident(k) if k == idx_var => Some(None),
-        Expr::Binary(BinOp::Add, lhs, rhs) => {
-            if matches!(lhs.as_ref(), Expr::Ident(k) if k == idx_var) {
-                check_zero(rhs)
-            } else if matches!(rhs.as_ref(), Expr::Ident(k) if k == idx_var) {
-                check_zero(lhs)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    if is_idx(key) {
+        return Some(None);
     }
+    if let Expr::Binary(BinOp::Add, lhs, rhs) = key {
+        if is_idx(lhs) {
+            return check_zero(rhs);
+        }
+        if is_idx(rhs) {
+            return check_zero(lhs);
+        }
+    }
+    None
+}
+
+/// Matches a two-op clamped/saturating unit-step increment emitted by Rust `saturating_add(1)`:
+/// `tmp = idx + 1; idx = tmp > MAX ? MAX : tmp < MIN ? MIN : tmp;` (or MIN/MAX arms swapped),
+/// where `bound <= MAX` and `MIN <= 0` so the clamp never saturates during `0 <= idx < bound`.
+fn match_saturating_unit_step_inc<'a>(
+    op0: &'a Expr,
+    op1: &'a Expr,
+    idx_var: &str,
+    bound: u32,
+) -> Option<&'a str> {
+    let Expr::Assign(AssignTarget::Ident(tmp), rhs0) = op0 else {
+        return None;
+    };
+    if tmp == idx_var || !is_ident_plus_one(rhs0, idx_var) {
+        return None;
+    }
+    let Expr::Assign(AssignTarget::Ident(dst), rhs1) = op1 else {
+        return None;
+    };
+    if dst != idx_var {
+        return None;
+    }
+    let match_upper = |cond: &Expr, then_e: &Expr| -> bool {
+        let Some(max_val) = exact_f64_lit(then_e) else {
+            return false;
+        };
+        if !max_val.is_finite() || max_val < f64::from(bound) {
+            return false;
+        }
+        matches!(
+            cond,
+            Expr::Binary(BinOp::Gt | BinOp::Ge, l, r)
+                if matches!(l.as_ref(), Expr::Ident(id) if id == tmp)
+                    && exact_f64_lit(r) == Some(max_val)
+        ) || matches!(
+            cond,
+            Expr::Binary(BinOp::Lt | BinOp::Le, l, r)
+                if matches!(r.as_ref(), Expr::Ident(id) if id == tmp)
+                    && exact_f64_lit(l) == Some(max_val)
+        )
+    };
+    let match_lower = |cond: &Expr, then_e: &Expr| -> bool {
+        let Some(min_val) = exact_f64_lit(then_e) else {
+            return false;
+        };
+        if !min_val.is_finite() || min_val > 0.0 {
+            return false;
+        }
+        matches!(
+            cond,
+            Expr::Binary(BinOp::Lt | BinOp::Le, l, r)
+                if matches!(l.as_ref(), Expr::Ident(id) if id == tmp)
+                    && exact_f64_lit(r) == Some(min_val)
+        ) || matches!(
+            cond,
+            Expr::Binary(BinOp::Gt | BinOp::Ge, l, r)
+                if matches!(r.as_ref(), Expr::Ident(id) if id == tmp)
+                    && exact_f64_lit(l) == Some(min_val)
+        )
+    };
+    let Expr::Cond(c1, t1, e1) = rhs1.as_ref() else {
+        return None;
+    };
+    let Expr::Cond(c2, t2, e2) = e1.as_ref() else {
+        return None;
+    };
+    if !matches!(e2.as_ref(), Expr::Ident(id) if id == tmp) {
+        return None;
+    }
+    let ok = (match_upper(c1, t1) && match_lower(c2, t2))
+        || (match_lower(c1, t1) && match_upper(c2, t2));
+    ok.then_some(tmp.as_str())
 }
 
 fn visit_ident_reads_expr(expr: &Expr, mut f: impl FnMut(&str)) {
@@ -2765,10 +3214,20 @@ fn try_match_zero_fill_loop(
     ctx: &ZeroFillCtx<'_>,
 ) -> Option<ZeroFillReplacement> {
     let stmt = &stmts[loop_idx];
-    let parts = extract_counted_loop_parts(stmt)?;
+    let parts = extract_counted_loop_parts(stmt, tracker)?;
     let idx_var = parts.idx_var;
+    let index_alias = parts.index_alias;
     let bound = parts.bound;
+    let bound_var = parts.bound_var;
     if !tracker.known_zero.contains(idx_var) || !ZeroFillTracker::is_eligible_local(idx_var, ctx) {
+        return None;
+    }
+    if let Some(alias) = index_alias {
+        if alias == idx_var || !ZeroFillTracker::is_eligible_local(alias, ctx) {
+            return None;
+        }
+    }
+    if bound_var == Some(idx_var) || (index_alias.is_some() && bound_var == index_alias) {
         return None;
     }
     let ops = flatten_expr_stmts(parts.fill_body)?;
@@ -2780,27 +3239,50 @@ fn try_match_zero_fill_loop(
     let mut zero_writes = 0usize;
     let mut zero_index_locals: BTreeSet<&str> = BTreeSet::new();
     let mut secondary_counters: BTreeSet<&str> = BTreeSet::new();
+    let mut sat_temp: Option<&str> = None;
+    let mut used_slot_wrappers: BTreeSet<String> = BTreeSet::new();
 
-    for op in ops {
+    let mut op_i = 0usize;
+    while op_i < ops.len() {
+        let op = ops[op_i];
         if let Expr::Assign(AssignTarget::Index(base, key), rhs) = op {
-            let base_matches = match base.as_ref() {
-                Expr::Ident(arr) => {
-                    arr != idx_var && tracker.fresh_zero_ta.get(arr.as_str()) == Some(&bound)
-                }
-                _ => static_ident_prop_expr(base).is_some_and(|(obj, prop)| {
-                    obj != idx_var
-                        && tracker
-                            .fresh_obj_ta_field
-                            .get(&(obj.to_owned(), prop.to_owned()))
-                            == Some(&bound)
-                }),
+            let (base_matches, wrapper_obj) = match base.as_ref() {
+                Expr::Ident(arr) => (
+                    arr != idx_var
+                        && index_alias != Some(arr.as_str())
+                        && tracker.fresh_zero_ta.get(arr.as_str()) == Some(&bound),
+                    None,
+                ),
+                _ => match static_ident_prop_expr(base) {
+                    Some((obj, prop))
+                        if obj != idx_var
+                            && index_alias != Some(obj)
+                            && tracker
+                                .fresh_obj_ta_field
+                                .get(&(obj.to_owned(), prop.to_owned()))
+                                == Some(&bound) =>
+                    {
+                        let w = tracker
+                            .pure_slot_wrapper_def
+                            .contains(obj)
+                            .then(|| obj.to_owned());
+                        (true, w)
+                    }
+                    _ => (false, None),
+                },
             };
             if !idx_incremented && exact_int_lit(rhs) == Some(0) && base_matches {
-                if let Some(zero_local) = match_zero_offset_index(key, idx_var, tracker) {
+                if let Some(zero_local) =
+                    match_zero_offset_index(key, idx_var, index_alias, tracker)
+                {
                     if let Some(z) = zero_local {
                         zero_index_locals.insert(z);
                     }
+                    if let Some(w) = wrapper_obj {
+                        used_slot_wrappers.insert(w);
+                    }
                     zero_writes += 1;
+                    op_i += 1;
                     continue;
                 }
             }
@@ -2808,16 +3290,37 @@ fn try_match_zero_fill_loop(
         if let Some(inc_var) = match_unit_step_inc(op) {
             if inc_var == idx_var && !idx_incremented {
                 idx_incremented = true;
+                op_i += 1;
                 continue;
+            }
+        }
+        if !idx_incremented && op_i + 1 < ops.len() {
+            if let Some(tmp) = match_saturating_unit_step_inc(op, ops[op_i + 1], idx_var, bound) {
+                if ZeroFillTracker::is_eligible_local(tmp, ctx)
+                    && index_alias != Some(tmp)
+                    && bound_var != Some(tmp)
+                    && !tracker.fresh_zero_ta.contains_key(tmp)
+                    && !zero_index_locals.contains(tmp)
+                    && !secondary_counters.contains(tmp)
+                {
+                    sat_temp = Some(tmp);
+                    idx_incremented = true;
+                    op_i += 2;
+                    continue;
+                }
             }
         }
         if let Some(sec_var) = match_pure_numeric_self_update(op) {
             if sec_var != idx_var
+                && index_alias != Some(sec_var)
+                && bound_var != Some(sec_var)
+                && sat_temp != Some(sec_var)
                 && tracker.known_num.contains(sec_var)
                 && !tracker.fresh_zero_ta.contains_key(sec_var)
                 && ZeroFillTracker::is_eligible_local(sec_var, ctx)
             {
                 secondary_counters.insert(sec_var);
+                op_i += 1;
                 continue;
             }
         }
@@ -2827,17 +3330,22 @@ fn try_match_zero_fill_loop(
     if zero_writes == 0 || !idx_incremented {
         return None;
     }
-    // Any local assumed to stay `0` in `arr[z + idx] = 0` must not be mutated inside the loop.
+    // Any local assumed constant (`0` offset or bound) must not be mutated inside the loop.
     if zero_index_locals
         .iter()
-        .any(|z| secondary_counters.contains(z))
+        .any(|z| secondary_counters.contains(z) || sat_temp == Some(*z))
     {
         return None;
     }
 
-    // Count reads strictly in the deleted portion (`cond` + `fill_body`), excluding `exit_tail`
-    // which stays in place and may still read `idx_var` or a secondary counter.
+    // Count reads strictly in the deleted portion (`header_copy` + `cond` + `fill_body`),
+    // excluding `exit_tail` which stays in place and may still read `idx_var` or other locals.
     let mut deleted_reads: HashMap<String, usize> = HashMap::new();
+    if let Some(copy_stmt) = parts.header_copy_stmt {
+        visit_ident_reads_stmt(copy_stmt, |name| {
+            *deleted_reads.entry(name.to_owned()).or_default() += 1;
+        });
+    }
     visit_ident_reads_expr(parts.cond, |name| {
         *deleted_reads.entry(name.to_owned()).or_default() += 1;
     });
@@ -2847,21 +3355,39 @@ fn try_match_zero_fill_loop(
         });
     }
 
-    let is_dead_after = |var: &str| -> bool {
+    let is_globally_dead_after = |var: &str| -> bool {
         let total = ctx.rw.usage.get(var).map_or(0, |u| u.reads);
         let in_loop = deleted_reads.get(var).copied().unwrap_or(0);
         let prior_deleted = ctx.deleted_reads.get(var).copied().unwrap_or(0);
         in_loop + prior_deleted == total
+    };
+    let is_dead_after = |var: &str| -> bool {
+        is_globally_dead_after(var)
             || (parts.exit_tail.is_empty()
                 && !in_try
                 && is_killed_straight_line_after(stmts, loop_idx, var))
     };
 
+    if let Some(alias) = index_alias {
+        if !is_dead_after(alias) {
+            return None;
+        }
+    }
+    if let Some(tmp) = sat_temp {
+        if !is_dead_after(tmp) {
+            return None;
+        }
+    }
     for sec in secondary_counters {
         if !ctx.self_update_only.contains(sec) && !is_dead_after(sec) {
             return None;
         }
     }
+
+    let dead_slot_wrappers: Vec<String> = used_slot_wrappers
+        .into_iter()
+        .filter(|w| is_globally_dead_after(w))
+        .collect();
 
     let set_idx = if bound == 0 || is_dead_after(idx_var) {
         None
@@ -2872,6 +3398,7 @@ fn try_match_zero_fill_loop(
         set_idx,
         exit_tail: parts.exit_tail.to_vec(),
         deleted_reads,
+        dead_slot_wrappers,
     })
 }
 
@@ -2915,6 +3442,7 @@ fn elide_zero_fill_loops_in_block(
     ctx: &mut ZeroFillCtx<'_>,
 ) -> bool {
     let mut tracker = ZeroFillTracker::default();
+    let mut dead_wrappers: BTreeSet<String> = BTreeSet::new();
     let mut changed = false;
     let mut i = 0usize;
     while i < stmts.len() {
@@ -2922,6 +3450,7 @@ fn elide_zero_fill_loops_in_block(
             for (name, cnt) in repl.deleted_reads {
                 *ctx.deleted_reads.entry(name).or_default() += cnt;
             }
+            dead_wrappers.extend(repl.dead_slot_wrappers);
             changed = true;
             let mut spliced = Vec::with_capacity(repl.exit_tail.len() + 1);
             if let Some((idx_var, bound)) = repl.set_idx {
@@ -2937,6 +3466,15 @@ fn elide_zero_fill_loops_in_block(
         tracker.record_stmt(&stmts[i], ctx);
         changed |= recurse_zero_fill_stmt_children(&mut stmts[i], in_try, ctx);
         i += 1;
+    }
+    if !dead_wrappers.is_empty() {
+        stmts.retain(|stmt| {
+            !matches!(
+                stmt,
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), _))
+                    if dead_wrappers.contains(dst.as_str())
+            )
+        });
     }
     changed
 }
@@ -6528,5 +7066,441 @@ mod tests {
             !js_live.contains("for (;;)") && js_live.contains("h = 16;"),
             "live induction variable read in exit tail must emit `h = 16;`:\n{js_live}"
         );
+    }
+
+    #[test]
+    fn zero_fill_elision_handles_slot_wrappers_and_sfp() {
+        let mk_maybe_uninit_slice = |var: &str| {
+            jsast::cond(
+                jsast::binary(BinOp::StrictNe, jsast::id(var), Expr::Undefined),
+                jsast::method_call(jsast::id(var), "slice", vec![]),
+                Expr::Undefined,
+            )
+        };
+
+        // 1. Slot-wrapped fresh TA (`chacha20poly1305` `$bl`/`$Y`/`$P`):
+        //    `c = new Uint8Array(64); e = { $b: c, $o: 0 }; ... e.$b[e.$o + b] = 0 ...`
+        //    Full cascade deletes loop, removes dead `e = { $b: c, $o: 0 }`, and elides `.slice()`.
+        let mut slot_wrap = vec![
+            jsast::lets(vec![
+                ("c".into(), None),
+                ("e".into(), None),
+                ("b".into(), None),
+                ("d".into(), None),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(64.0)]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("e"),
+                jsast::object_of(vec![
+                    (mires_jsast::ptr::BUF, jsast::id("c")),
+                    (mires_jsast::ptr::OFF, Expr::Num(0.0)),
+                ]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("b"), Expr::Num(0.0)),
+            jsast::assign_stmt(AssignTarget::ident("d"), Expr::Num(0.0)),
+            Stmt::LoopForever(vec![jsast::if_else(
+                jsast::binary(BinOp::StrictNe, jsast::id("b"), Expr::Num(64.0)),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(
+                            jsast::member(jsast::id("e"), mires_jsast::ptr::BUF),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("e"), mires_jsast::ptr::OFF),
+                                jsast::id("b"),
+                            ),
+                        ),
+                        Expr::Num(0.0),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("b"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("b"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("d"),
+                        jsast::binary(
+                            BinOp::BitOr,
+                            jsast::binary(BinOp::Add, jsast::id("d"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+                vec![Stmt::Return(Some(mk_maybe_uninit_slice("c")))],
+            )]),
+        ];
+        let slot_locals: HashSet<String> = ["c", "e", "b", "d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        fold_constants_and_switches(&mut slot_wrap, &slot_locals, &slot_locals);
+        let js_slot = jsast::stmt_to_string(&jsast::function("slot_wrap", vec![], slot_wrap));
+        assert!(
+            !js_slot.contains("for (;;)")
+                && !js_slot.contains("$b:")
+                && !js_slot.contains(".slice()")
+                && js_slot.contains("return c;"),
+            "slot-wrapped fresh TA loop + dead slot + MaybeUninit slice must collapse:\n{js_slot}"
+        );
+
+        // 2. `ArrayBuilder` + `__rt.sfp` inside `Expr::Seq` (`chacha20poly1305` `$al`):
+        let mut sfp_builder = vec![
+            jsast::lets(vec![
+                ("i".into(), None),
+                ("o".into(), None),
+                ("j".into(), None),
+                ("p".into(), None),
+                ("q".into(), None),
+                ("t".into(), None),
+            ]),
+            jsast::expr_stmt(jsast::seq(vec![
+                jsast::assign(
+                    AssignTarget::ident("i"),
+                    jsast::object_of(vec![
+                        (
+                            "array",
+                            jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(64.0)]),
+                        ),
+                        ("position", Expr::Num(0.0)),
+                    ]),
+                ),
+                jsast::assign(AssignTarget::ident("j"), Expr::Num(0.0)),
+            ])),
+            jsast::assign_stmt(
+                AssignTarget::ident("o"),
+                jsast::rt_call(
+                    ShimHelper::Sfp.name(),
+                    vec![
+                        jsast::object_of(vec![
+                            (
+                                mires_jsast::ptr::BUF,
+                                jsast::member(jsast::id("i"), "array"),
+                            ),
+                            (mires_jsast::ptr::OFF, Expr::Num(0.0)),
+                        ]),
+                        Expr::Num(64.0),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("p"), Expr::Num(0.0)),
+            jsast::while_(
+                jsast::binary(BinOp::StrictNe, jsast::id("j"), Expr::Num(64.0)),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(
+                            jsast::member(jsast::id("o"), mires_jsast::ptr::BUF),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("o"), mires_jsast::ptr::OFF),
+                                jsast::id("j"),
+                            ),
+                        ),
+                        Expr::Num(0.0),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::Index(
+                            Box::new(jsast::id("i")),
+                            Box::new(jsast::string("position")),
+                        ),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(
+                                BinOp::Add,
+                                Expr::Index(
+                                    Box::new(jsast::id("i")),
+                                    Box::new(jsast::string("position")),
+                                ),
+                                Expr::Num(1.0),
+                            ),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("j"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("j"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("p"),
+                        jsast::binary(
+                            BinOp::BitOr,
+                            jsast::binary(BinOp::Add, jsast::id("p"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("q"),
+                jsast::member(jsast::id("i"), "array"),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("t"), mk_maybe_uninit_slice("q")),
+            Stmt::Return(Some(jsast::id("t"))),
+        ];
+        let sfp_locals: HashSet<String> = ["i", "o", "j", "p", "q", "t"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        fold_constants_and_switches(&mut sfp_builder, &sfp_locals, &sfp_locals);
+        let js_sfp = jsast::stmt_to_string(&jsast::function("sfp_builder", vec![], sfp_builder));
+        assert!(
+            !js_sfp.contains("while")
+                && !js_sfp.contains("position")
+                && !js_sfp.contains("sfp(")
+                && !js_sfp.contains(".slice()")
+                && js_sfp.contains("i = new Uint8Array(64)"),
+            "ArrayBuilder + __rt.sfp + Seq init must collapse completely:\n{js_sfp}"
+        );
+    }
+
+    #[test]
+    fn zero_fill_elision_handles_sha2_saturating_inc_and_fails_closed() {
+        // 1. `sha2` shape: const bound local `g = 32`, leading header copy `d = c`,
+        //    and saturating `u32` increment `b = c + 1; c = b > 4294967295 ? 4294967295 : b < 0 ? 0 : b`.
+        let mk_sha2_body = |max_clamp: f64, return_expr: Expr| {
+            vec![
+                jsast::lets(vec![
+                    ("b".into(), None),
+                    ("c".into(), None),
+                    ("d".into(), None),
+                    ("e".into(), None),
+                    ("g".into(), None),
+                    ("h".into(), None),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("e"),
+                    jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(32.0)]),
+                ),
+                jsast::expr_stmt(jsast::seq(vec![
+                    jsast::seq(vec![
+                        jsast::assign(AssignTarget::ident("h"), Expr::Num(0.0)),
+                        jsast::assign(AssignTarget::ident("g"), Expr::Num(32.0)),
+                    ]),
+                    jsast::assign(AssignTarget::ident("c"), Expr::Num(0.0)),
+                ])),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(AssignTarget::ident("d"), jsast::id("c")),
+                    jsast::if_else(
+                        jsast::binary(BinOp::Lt, jsast::id("d"), jsast::id("g")),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::index(
+                                    jsast::id("e"),
+                                    jsast::binary(BinOp::Add, jsast::id("h"), jsast::id("d")),
+                                ),
+                                Expr::Num(0.0),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("b"),
+                                jsast::binary(BinOp::Add, jsast::id("c"), Expr::Num(1.0)),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("c"),
+                                jsast::cond(
+                                    jsast::binary(BinOp::Gt, jsast::id("b"), Expr::Num(max_clamp)),
+                                    Expr::Num(max_clamp),
+                                    jsast::cond(
+                                        jsast::binary(BinOp::Lt, jsast::id("b"), Expr::Num(0.0)),
+                                        Expr::Num(0.0),
+                                        jsast::id("b"),
+                                    ),
+                                ),
+                            ),
+                        ],
+                        vec![Stmt::Return(Some(return_expr))],
+                    ),
+                ]),
+            ]
+        };
+        let sha2_locals: HashSet<String> = ["b", "c", "d", "e", "g", "h"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut sha2_ok = mk_sha2_body(4_294_967_295.0, jsast::id("e"));
+        assert!(elide_fresh_typed_array_zero_fill_loops(
+            &mut sha2_ok,
+            &sha2_locals
+        ));
+        let js_sha2 = jsast::stmt_to_string(&jsast::function("sha2_ok", vec![], sha2_ok));
+        assert!(
+            !js_sha2.contains("for (;;)") && js_sha2.contains("return e;"),
+            "sha2 saturating zero-fill loop must elide cleanly:\n{js_sha2}"
+        );
+
+        // 4. Fail-closed negatives:
+        //    (a) Clamp max < bound (`16 < 32`) -> saturates mid-loop, MUST fail closed.
+        let mut sha2_sat = mk_sha2_body(16.0, jsast::id("e"));
+        assert!(!elide_fresh_typed_array_zero_fill_loops(
+            &mut sha2_sat,
+            &sha2_locals
+        ));
+        //    (b) Live header copy `d` read in exit tail -> MUST fail closed.
+        let mut sha2_live_d = mk_sha2_body(4_294_967_295.0, jsast::id("d"));
+        assert!(!elide_fresh_typed_array_zero_fill_loops(
+            &mut sha2_live_d,
+            &sha2_locals
+        ));
+        //    (c) Live saturating temp `b` read in exit tail -> MUST fail closed.
+        let mut sha2_live_b = mk_sha2_body(4_294_967_295.0, jsast::id("b"));
+        assert!(!elide_fresh_typed_array_zero_fill_loops(
+            &mut sha2_live_b,
+            &sha2_locals
+        ));
+        let slot_locals: HashSet<String> = ["b", "c", "e"].into_iter().map(str::to_owned).collect();
+        //    (d) Non-zero slot offset `$o: 1` or pre-mutated backing TA -> MUST fail closed.
+        let mut nonzero_off = vec![
+            jsast::lets(vec![
+                ("c".into(), None),
+                ("e".into(), None),
+                ("b".into(), None),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("e"),
+                jsast::object_of(vec![
+                    (mires_jsast::ptr::BUF, jsast::id("c")),
+                    (mires_jsast::ptr::OFF, Expr::Num(1.0)),
+                ]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("b"), Expr::Num(0.0)),
+            jsast::while_(
+                jsast::binary(BinOp::StrictNe, jsast::id("b"), Expr::Num(16.0)),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(
+                            jsast::member(jsast::id("e"), mires_jsast::ptr::BUF),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("e"), mires_jsast::ptr::OFF),
+                                jsast::id("b"),
+                            ),
+                        ),
+                        Expr::Num(0.0),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("b"),
+                        jsast::binary(BinOp::Add, jsast::id("b"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("c"))),
+        ];
+        assert!(!elide_fresh_typed_array_zero_fill_loops(
+            &mut nonzero_off,
+            &slot_locals
+        ));
+        //    (e) Backing TA mutated via `c[0] = 7` after slot wrapper creation -> MUST fail closed.
+        let mut aliased_mut = vec![
+            jsast::lets(vec![
+                ("c".into(), None),
+                ("e".into(), None),
+                ("b".into(), None),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("e"),
+                jsast::object_of(vec![
+                    (mires_jsast::ptr::BUF, jsast::id("c")),
+                    (mires_jsast::ptr::OFF, Expr::Num(0.0)),
+                ]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("c"), Expr::Num(0.0)),
+                Expr::Num(7.0),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("b"), Expr::Num(0.0)),
+            jsast::while_(
+                jsast::binary(BinOp::StrictNe, jsast::id("b"), Expr::Num(16.0)),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(
+                            jsast::member(jsast::id("e"), mires_jsast::ptr::BUF),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("e"), mires_jsast::ptr::OFF),
+                                jsast::id("b"),
+                            ),
+                        ),
+                        Expr::Num(0.0),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("b"),
+                        jsast::binary(BinOp::Add, jsast::id("b"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("c"))),
+        ];
+        assert!(!elide_fresh_typed_array_zero_fill_loops(
+            &mut aliased_mut,
+            &slot_locals
+        ));
+        //    (f) 3-arg `__rt.slice_from_parts(..., true)` (byte-view mode) -> MUST fail closed.
+        let mut three_arg_sfp = vec![
+            jsast::lets(vec![
+                ("c".into(), None),
+                ("e".into(), None),
+                ("b".into(), None),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("e"),
+                jsast::rt_call(
+                    ShimHelper::SliceFromParts.name(),
+                    vec![
+                        jsast::object_of(vec![
+                            (mires_jsast::ptr::BUF, jsast::id("c")),
+                            (mires_jsast::ptr::OFF, Expr::Num(0.0)),
+                        ]),
+                        Expr::Num(16.0),
+                        Expr::Bool(true),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("b"), Expr::Num(0.0)),
+            jsast::while_(
+                jsast::binary(BinOp::StrictNe, jsast::id("b"), Expr::Num(16.0)),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(
+                            jsast::member(jsast::id("e"), mires_jsast::ptr::BUF),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::member(jsast::id("e"), mires_jsast::ptr::OFF),
+                                jsast::id("b"),
+                            ),
+                        ),
+                        Expr::Num(0.0),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("b"),
+                        jsast::binary(BinOp::Add, jsast::id("b"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("c"))),
+        ];
+        assert!(!elide_fresh_typed_array_zero_fill_loops(
+            &mut three_arg_sfp,
+            &slot_locals
+        ));
     }
 }

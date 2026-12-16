@@ -9095,15 +9095,81 @@ fn is_rc_or_sync_item_recognizes_alloc_rcs_layout() {
 
 #[test]
 fn world2_mode_activates_when_raw_alloc_reachable_and_respects_pod_only() {
-    assert_eq!(World2Mode::Off, World2Mode::compute(false, false, false));
-    assert_eq!(World2Mode::Off, World2Mode::compute(false, true, true));
-    assert_eq!(World2Mode::Off, World2Mode::compute(true, false, false));
-    assert_eq!(World2Mode::Off, World2Mode::compute(true, true, false));
-    assert_eq!(World2Mode::Off, World2Mode::compute(true, false, true));
+    let base = World2Demand {
+        default_allocator: true,
+        ..World2Demand::default()
+    };
     assert_eq!(
-        World2Mode::Active { all_raw: false },
-        World2Mode::compute(true, true, true)
+        World2Mode::Off,
+        World2Mode::compute(World2Demand::default())
     );
+    assert_eq!(
+        World2Mode::Off,
+        World2Mode::compute(World2Demand {
+            default_allocator: false,
+            raw_alloc_non_rc: true,
+            has_int_to_ptr: true,
+            has_ptr_mask_or_bitop: true,
+            has_over_aligned: true,
+            has_mixed_scalar_retype: true,
+        })
+    );
+    // Pure World-1 safe crates (and raw-alloc-only crates without World-2 hazards) stay Off.
+    assert_eq!(World2Mode::Off, World2Mode::compute(base));
+    assert_eq!(
+        World2Mode::Off,
+        World2Mode::compute(World2Demand {
+            raw_alloc_non_rc: true,
+            ..base
+        })
+    );
+    assert_eq!(
+        World2Mode::Off,
+        World2Mode::compute(World2Demand {
+            has_int_to_ptr: true,
+            ..base
+        })
+    );
+    assert_eq!(
+        World2Mode::Off,
+        World2Mode::compute(World2Demand {
+            has_over_aligned: true,
+            ..base
+        })
+    );
+    assert_eq!(
+        World2Mode::Off,
+        World2Mode::compute(World2Demand {
+            has_mixed_scalar_retype: true,
+            ..base
+        })
+    );
+    // Genuine World-2 workloads auto-route to `Active { all_raw: false }` (never full `all_raw: true`).
+    for demand in [
+        World2Demand {
+            raw_alloc_non_rc: true,
+            has_int_to_ptr: true,
+            ..base
+        },
+        World2Demand {
+            raw_alloc_non_rc: true,
+            has_over_aligned: true,
+            ..base
+        },
+        World2Demand {
+            raw_alloc_non_rc: true,
+            has_mixed_scalar_retype: true,
+            ..base
+        },
+        World2Demand {
+            has_ptr_mask_or_bitop: true,
+            ..base
+        },
+    ] {
+        let mode = World2Mode::compute(demand);
+        assert_eq!(World2Mode::Active { all_raw: false }, mode, "{demand:?}");
+        assert!(!mode.is_all_raw());
+    }
     assert_eq!(World2Mode::Off.tag(), 0);
     assert_eq!(World2Mode::Active { all_raw: false }.tag(), 1);
     assert_eq!(World2Mode::Active { all_raw: true }.tag(), 2);
@@ -9869,4 +9935,572 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
     assert!(!whole.is_packed_arr_vec(&interns.types, vec_some_ty));
     assert!(!whole.is_packed_arr_vec(&interns.types, vec_global_ty));
     assert!(!whole.is_packed_arr_vec(&interns.types, vec_union_ty));
+}
+
+#[test]
+fn world2_auto_routing_signals_and_partition_facts_parity() {
+    use mires_object::jir::semantic::CastKind;
+
+    let mut interns = Interns::new();
+    let s_raw_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+    let s_ptr_mask = interns.intern_str("ptr_mask");
+    let s_atomic_or = interns.intern_str("atomic_or_seqcst");
+    let s_transmute = interns.intern_str("transmute");
+
+    let unit_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let i32_ty = TypeId(4);
+    let u64_ty = TypeId(5);
+    let f32_ty = TypeId(6);
+    let ptr_u8 = TypeId(10);
+    let ptr_u32 = TypeId(11);
+    let ptr_i32 = TypeId(12);
+    let ptr_u64 = TypeId(13);
+    let ptr_f32 = TypeId(14);
+    let aligned16_ty = TypeId(15);
+    let aligned64_ty = TypeId(16);
+    let ptr_aligned64 = TypeId(17);
+
+    let insert_prim = |interns: &mut Interns, id: u128, kind: TypeKind, size: u64| {
+        interns.types.insert(make_desc(id, kind, size, false));
+    };
+    insert_prim(&mut interns, 1, TypeKind::Tuple(Vec::new()), 0);
+    insert_prim(
+        &mut interns,
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+    );
+    insert_prim(
+        &mut interns,
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+    );
+    insert_prim(
+        &mut interns,
+        4,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+    );
+    insert_prim(
+        &mut interns,
+        5,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+    );
+    insert_prim(&mut interns, 6, TypeKind::Float(FloatWidth::F32), 4);
+    for (id, pt) in [
+        (10, u8_ty),
+        (11, u32_ty),
+        (12, i32_ty),
+        (13, u64_ty),
+        (14, f32_ty),
+        (17, aligned64_ty),
+    ] {
+        insert_prim(
+            &mut interns,
+            id,
+            TypeKind::RawPointer {
+                pointee: pt,
+                mutable: true,
+            },
+            4,
+        );
+    }
+    let mut a16 = make_desc(15, TypeKind::Tuple(vec![u64_ty, u64_ty]), 16, true);
+    a16.layout = LayoutFacts::sized(16, std::num::NonZeroU64::new(16).unwrap());
+    interns.types.insert(a16);
+    let mut a64 = make_desc(16, TypeKind::Tuple(vec![u64_ty, u64_ty]), 64, true);
+    a64.layout = LayoutFacts::sized(64, std::num::NonZeroU64::new(64).unwrap());
+    interns.types.insert(a64);
+
+    let val_def = |ty: TypeId| ValueDef {
+        ty,
+        origin: OriginId(0),
+        carrier: Carrier::Baseline,
+    };
+    let raw_alloc_call = |size_v: ValueId, align_v: ValueId, res: ValueId| Op {
+        result: Some(res),
+        origin: OriginId(0),
+        kind: OpKind::Call {
+            callee: RCallee::Foreign {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                symbol: s_raw_alloc,
+            },
+            args: vec![size_v, align_v],
+            semantic: CallSemantic::Ordinary,
+            track_caller: CallerLocation::None,
+        },
+    };
+    let const_u32 = |v: ValueId, bits: u128| Op {
+        result: Some(v),
+        origin: OriginId(0),
+        kind: OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+    };
+
+    let run_both = |entry_func: Func,
+                    provider: AllocatorProvider,
+                    bv: ByteViewPlan,
+                    opt: bool|
+     -> (HeapAnalysis, HeapAnalysis) {
+        let entry_name = JsName::new("entry".to_owned());
+        let alloc_name = JsName::new("_RNvCs1_7___rustc12___rust_alloc".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(
+            entry_name.clone(),
+            make_item(
+                "entry",
+                "app::entry",
+                ItemKind::Fn,
+                true,
+                provider,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            alloc_name.clone(),
+            make_item(
+                alloc_name.as_str(),
+                "alloc::alloc::__rust_alloc",
+                ItemKind::Alloc,
+                false,
+                provider,
+                None,
+                BodySemantic::Ordinary,
+            ),
+        );
+        let mut funcs = BTreeMap::new();
+        funcs.insert(entry_name.clone(), Ok(entry_func));
+        let opts = if opt {
+            crate::opts::Opts {
+                optimizer: crate::opts::OptimizerConfig::on(),
+                profile: Some(Profile::ReleaseSpeed),
+                ..crate::opts::Opts::default()
+            }
+        } else {
+            crate::opts::Opts::default()
+        };
+        let mono = analyze_reachable_with_str_prov_and_pod_flat_ex(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            bv,
+            false,
+            false,
+            None,
+        );
+        // Split across two partitions and round-trip through wire bytes to verify ThinLTO parity.
+        let p0 = partition_facts::scan_partition_heap_facts(
+            &table,
+            &funcs,
+            &[entry_name],
+            &BTreeSet::new(),
+            None,
+        );
+        let p1 = partition_facts::scan_partition_heap_facts(
+            &table,
+            &funcs,
+            &[alloc_name],
+            &BTreeSet::new(),
+            None,
+        );
+        let p0_rt = partition_facts::PartitionHeapFacts::from_wire_bytes(&p0.to_wire_bytes())
+            .expect("wire round-trip p0");
+        let p1_rt = partition_facts::PartitionHeapFacts::from_wire_bytes(&p1.to_wire_bytes())
+            .expect("wire round-trip p1");
+        let iso_override = if opt {
+            let iso = run_exact_tier_a_isolation(
+                &table,
+                &funcs,
+                &BTreeMap::new(),
+                &opts,
+                bv,
+                false,
+                false,
+                None,
+            );
+            Some(iso)
+        } else {
+            None
+        };
+        let solved = partition_facts::solve_heap_and_byte_views_from_partition_facts(
+            &[&p0_rt, &p1_rt],
+            &opts,
+            false,
+            false,
+            &BTreeMap::new(),
+            iso_override,
+        );
+        assert_eq!(
+            solved.analysis.plan.world2_mode, mono.plan.world2_mode,
+            "monolithic vs ThinLTO world2_mode parity mismatch"
+        );
+        (mono, solved.analysis)
+    };
+
+    // 1. Safe World-1 function: single-width `*mut u8 -> *mut u32`, sign-only `*mut u32 -> *mut i32`,
+    //    `align = 16`, and atomic_or on plain `u32` (not a raw pointer) => World2Mode::Off.
+    {
+        let mut f = empty_func(
+            1,
+            vec![
+                const_u32(ValueId(0), 16),
+                const_u32(ValueId(1), 16),
+                raw_alloc_call(ValueId(0), ValueId(1), ValueId(2)),
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: ptr_u8,
+                        to: ptr_u32,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(3),
+                        from: ptr_u32,
+                        to: ptr_i32,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(5)),
+                    origin: OriginId(0),
+                    kind: OpKind::Intrinsic {
+                        name: s_atomic_or,
+                        types: vec![u32_ty],
+                        args: vec![ValueId(3), ValueId(0)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(6)),
+                    origin: OriginId(0),
+                    kind: OpKind::Aggregate {
+                        ty: aligned16_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                },
+            ],
+            vec![
+                val_def(u32_ty),
+                val_def(u32_ty),
+                val_def(ptr_u8),
+                val_def(ptr_u32),
+                val_def(ptr_i32),
+                val_def(u32_ty),
+                val_def(aligned16_ty),
+            ],
+        );
+        f.sig.result = unit_ty;
+        let (mono, _) = run_both(
+            f,
+            AllocatorProvider::Default,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            true,
+        );
+        assert_eq!(mono.plan.world2_mode, World2Mode::Off);
+    }
+
+    // 2. Multi-width byte-to-scalar retype on isolated raw alloc (`ThinBox`/`bumpalo`: u8 -> u32 & u8 -> u64)
+    //    auto-routes to `Active { all_raw: false }` in BOTH opt and dev, while keeping Tier-A isolated!
+    {
+        let make_mixed_func = || {
+            let mut f = empty_func(
+                2,
+                vec![
+                    const_u32(ValueId(0), 16),
+                    const_u32(ValueId(1), 8),
+                    raw_alloc_call(ValueId(0), ValueId(1), ValueId(2)),
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: ptr_u8,
+                            to: ptr_u32,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: ptr_u8,
+                            to: ptr_u64,
+                        },
+                    },
+                ],
+                vec![
+                    val_def(u32_ty),
+                    val_def(u32_ty),
+                    val_def(ptr_u8),
+                    val_def(ptr_u32),
+                    val_def(ptr_u64),
+                ],
+            );
+            f.sig.result = unit_ty;
+            f
+        };
+        let (mono_opt, _) = run_both(
+            make_mixed_func(),
+            AllocatorProvider::Default,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            true,
+        );
+        assert_eq!(
+            mono_opt.plan.world2_mode,
+            World2Mode::Active { all_raw: false }
+        );
+        assert!(
+            mono_opt.plan.typed_heap_enabled,
+            "isolated raw alloc should preserve Tier-A fast paths alongside World2Mode::Active"
+        );
+        let (mono_dev, _) = run_both(
+            make_mixed_func(),
+            AllocatorProvider::Default,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            false,
+        );
+        assert_eq!(
+            mono_dev.plan.world2_mode,
+            World2Mode::Active { all_raw: false }
+        );
+        // Custom allocator must remain Off.
+        let (mono_custom, _) = run_both(
+            make_mixed_func(),
+            AllocatorProvider::Custom,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            true,
+        );
+        assert_eq!(mono_custom.plan.world2_mode, World2Mode::Off);
+    }
+
+    // 3. Direct cross-kind scalar pointer reinterpretation (`*mut u32 -> *mut f32`) via transmute + raw alloc.
+    {
+        let mut f = empty_func(
+            3,
+            vec![
+                const_u32(ValueId(0), 16),
+                const_u32(ValueId(1), 4),
+                raw_alloc_call(ValueId(0), ValueId(1), ValueId(2)),
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: ptr_u8,
+                        to: ptr_u32,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::Intrinsic {
+                        name: s_transmute,
+                        types: vec![ptr_u32, ptr_f32],
+                        args: vec![ValueId(3)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                },
+            ],
+            vec![
+                val_def(u32_ty),
+                val_def(u32_ty),
+                val_def(ptr_u8),
+                val_def(ptr_u32),
+                val_def(ptr_f32),
+            ],
+        );
+        f.sig.result = unit_ty;
+        let (mono, _) = run_both(
+            f,
+            AllocatorProvider::Default,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            true,
+        );
+        assert_eq!(mono.plan.world2_mode, World2Mode::Active { all_raw: false });
+    }
+
+    // 4. Over-aligned raw alloc (const align = 64 > 16) and over-aligned pointee type (`align = 64`).
+    {
+        let mut f_const_align = empty_func(
+            4,
+            vec![
+                const_u32(ValueId(0), 64),
+                const_u32(ValueId(1), 64),
+                raw_alloc_call(ValueId(0), ValueId(1), ValueId(2)),
+            ],
+            vec![val_def(u32_ty), val_def(u32_ty), val_def(ptr_u8)],
+        );
+        f_const_align.sig.result = unit_ty;
+        let (mono, _) = run_both(
+            f_const_align,
+            AllocatorProvider::Default,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            true,
+        );
+        assert_eq!(mono.plan.world2_mode, World2Mode::Active { all_raw: false });
+
+        let mut f_ty_align = empty_func(
+            5,
+            vec![
+                const_u32(ValueId(0), 64),
+                const_u32(ValueId(1), 8),
+                raw_alloc_call(ValueId(0), ValueId(1), ValueId(2)),
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: ptr_u8,
+                        to: ptr_aligned64,
+                    },
+                },
+            ],
+            vec![
+                val_def(u32_ty),
+                val_def(u32_ty),
+                val_def(ptr_u8),
+                val_def(ptr_aligned64),
+            ],
+        );
+        f_ty_align.sig.result = unit_ty;
+        let (mono, _) = run_both(
+            f_ty_align,
+            AllocatorProvider::Default,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            true,
+        );
+        assert_eq!(mono.plan.world2_mode, World2Mode::Active { all_raw: false });
+    }
+
+    // 5. `ptr_mask` and atomic raw-pointer bitops activate World2Mode even without raw `__rust_alloc`.
+    {
+        let mut f_mask = empty_func(
+            6,
+            vec![
+                const_u32(ValueId(0), 0xFFFF_FFF0),
+                Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Intrinsic {
+                        name: s_ptr_mask,
+                        types: vec![ptr_u32],
+                        args: vec![ValueId(2), ValueId(0)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                },
+            ],
+            vec![val_def(u32_ty), val_def(ptr_u32), val_def(ptr_u32)],
+        );
+        f_mask.blocks[RBlockId(0)].params.push(ValueId(2));
+        f_mask.sig.result = unit_ty;
+        let (mono, _) = run_both(
+            f_mask,
+            AllocatorProvider::Default,
+            ByteViewPlan::proxy_free_elide_scalar(),
+            true,
+        );
+        assert_eq!(mono.plan.world2_mode, World2Mode::Active { all_raw: false });
+
+        let mut f_atomic_ptr = empty_func(
+            7,
+            vec![
+                const_u32(ValueId(0), 1),
+                Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Intrinsic {
+                        name: s_atomic_or,
+                        types: vec![ptr_u32],
+                        args: vec![ValueId(2), ValueId(0)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                },
+            ],
+            vec![val_def(u32_ty), val_def(ptr_u32), val_def(ptr_u32)],
+        );
+        f_atomic_ptr.blocks[RBlockId(0)].params.push(ValueId(2));
+        f_atomic_ptr.sig.result = unit_ty;
+        let (mono, _) = run_both(
+            f_atomic_ptr,
+            AllocatorProvider::Default,
+            ByteViewPlan::proxy_free_elide_scalar(),
+            true,
+        );
+        assert_eq!(mono.plan.world2_mode, World2Mode::Active { all_raw: false });
+    }
+
+    // 6. Isolated raw alloc + `PointerWithExposedProvenance` keeps Tier-A enabled AND activates World-2.
+    {
+        let mut f_iso_prov = empty_func(
+            8,
+            vec![
+                const_u32(ValueId(0), 16),
+                const_u32(ValueId(1), 8),
+                raw_alloc_call(ValueId(0), ValueId(1), ValueId(2)),
+                const_u32(ValueId(3), 0x1_0000),
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PointerWithExposedProvenance,
+                        v: ValueId(3),
+                        from: u32_ty,
+                        to: ptr_u32,
+                    },
+                },
+            ],
+            vec![
+                val_def(u32_ty),
+                val_def(u32_ty),
+                val_def(ptr_u8),
+                val_def(u32_ty),
+                val_def(ptr_u32),
+            ],
+        );
+        f_iso_prov.sig.result = unit_ty;
+        let (mono, _) = run_both(
+            f_iso_prov,
+            AllocatorProvider::Default,
+            ByteViewPlan::raw_byte_derefs_plan(),
+            true,
+        );
+        assert_eq!(mono.plan.world2_mode, World2Mode::Active { all_raw: false });
+        assert!(mono.plan.typed_heap_enabled);
+    }
 }

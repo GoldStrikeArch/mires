@@ -41,9 +41,9 @@ pub(crate) use self::tables::SLICE_POOL_MAX_ELEMS;
 use self::tables::{
     collect_bound_idents, collect_bound_idents_in_set, collect_declared_locals,
     collect_potential_table_locals, compact_const_stmt, compact_const_tables, decl_binds_any,
-    exact_int_lit, find_read_only_local_init, is_pure_scalar_lit, is_scalar_array_lit,
-    pool_small_slice_consts, strip_hoisted_table_stmts, upgrade_readonly_static_int_arrays,
-    wrap_typed_num_array, ConstEnv, ReadOnlyKind,
+    exact_int_lit, find_read_only_local_init, fold_known_typed_array_guards, is_pure_scalar_lit,
+    is_scalar_array_lit, pool_small_slice_consts, strip_hoisted_table_stmts,
+    upgrade_readonly_static_int_arrays, wrap_typed_num_array, ConstEnv, ReadOnlyKind,
 };
 use self::tag_encode::encode_internal_tags;
 
@@ -2967,6 +2967,11 @@ fn run_inner(
         &mutated_idents,
         opts,
     );
+
+    // Pass 5: Fold redundant `ArrayBuffer.isView` / constructor / length guards over immutable
+    // exact-length top-level `TypedArray` tables (e.g. static `Uint8Array` LUTs) and their local
+    // aliases, refreshing item refs so dead `__rt.array_ref` fallbacks can tree-shake away.
+    fold_known_typed_array_guards(table, lowered, defined, live, &exclusions, &mutated_idents);
 
     // In external-ESM-shim mode, `__rt` is a linkable import item in `defined`; if compact
     // decoding introduced the first `__rt.*` call in the program, mark `__rt` live and signal

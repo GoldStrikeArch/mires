@@ -56,6 +56,7 @@ define_shim_parts!(
     "11_std_interop.js",
     "12_table_decoders.js",
     "13_world2_heap.js",
+    "14_devtools_formatters.js",
 );
 
 /// SHA-256 hex digest of the bundled `runtime/shim.js` source.
@@ -1826,10 +1827,25 @@ if (dst[0]?.k !== "live") throw new Error("opaque copy mismatch");
 "#,
             src = live_esm.source
         );
-        let out = std::process::Command::new("node")
-            .args(["--input-type=module", "-e", &script])
-            .output()
+        let mut child = std::process::Command::new("node")
+            .arg("--input-type=module")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .expect("spawn node for live multi-region/opaque ESM test");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("piped stdin")
+                .write_all(script.as_bytes())
+                .expect("write script to node stdin");
+        }
+        let out = child
+            .wait_with_output()
+            .expect("wait for node live multi-region/opaque ESM test");
         assert!(
             out.status.success(),
             "minified live ESM failed in Node:\nstdout: {}\nstderr: {}",

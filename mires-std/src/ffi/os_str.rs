@@ -2,6 +2,7 @@
 
 use crate::borrow::{Borrow, Cow, ToOwned};
 use crate::boxed::Box;
+use crate::clone::CloneToUninit;
 use crate::cmp::Ordering;
 use crate::collections::TryReserveError;
 use crate::convert::Infallible;
@@ -12,6 +13,7 @@ use crate::rc::Rc;
 use crate::str::FromStr;
 use crate::string::String;
 use crate::sync::Arc;
+use crate::vec::Vec;
 
 /// Borrowed reference to an OS string (UTF-8-backed on JS targets).
 #[repr(transparent)]
@@ -266,14 +268,28 @@ impl OsString {
     #[must_use]
     #[inline]
     pub fn leak<'a>(self) -> &'a mut OsStr {
-        Box::leak(self.into_boxed_os_str())
+        OsStr::from_str_mut(self.inner.leak())
     }
 
     /// Consumes the `OsString` and returns the underlying bytes.
     #[must_use]
     #[inline]
-    pub fn into_encoded_bytes(self) -> crate::vec::Vec<u8> {
+    pub fn into_encoded_bytes(self) -> Vec<u8> {
         self.inner.into_bytes()
+    }
+
+    /// Converts a vector of bytes obtained from [`OsString::into_encoded_bytes`] back into an
+    /// `OsString`.
+    ///
+    /// # Safety
+    /// The bytes must be valid UTF-8 (encoded by [`OsString::into_encoded_bytes`]).
+    #[must_use]
+    #[inline]
+    pub unsafe fn from_encoded_bytes_unchecked(bytes: Vec<u8>) -> OsString {
+        // SAFETY: Caller guarantees `bytes` is valid UTF-8 from `into_encoded_bytes`.
+        OsString {
+            inner: unsafe { String::from_utf8_unchecked(bytes) },
+        }
     }
 
     /// Converts an owned `OsString` into a `Box<OsStr>`.
@@ -316,6 +332,21 @@ impl ToOwned for OsStr {
     #[inline]
     fn to_owned(&self) -> OsString {
         self.to_os_string()
+    }
+
+    #[inline]
+    fn clone_into(&self, target: &mut OsString) {
+        self.inner.clone_into(&mut target.inner);
+    }
+}
+
+// SAFETY: `OsStr` is `#[repr(transparent)]` over `str`, so layout and initialization match.
+unsafe impl CloneToUninit for OsStr {
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    unsafe fn clone_to_uninit(&self, dst: *mut u8) {
+        // SAFETY: Forwarded directly to `str::clone_to_uninit` on the transparent inner slice.
+        unsafe { self.inner.clone_to_uninit(dst) }
     }
 }
 
@@ -449,10 +480,24 @@ impl PartialEq<str> for OsString {
     }
 }
 
+impl PartialEq<OsString> for str {
+    #[inline]
+    fn eq(&self, other: &OsString) -> bool {
+        self == other.inner
+    }
+}
+
 impl PartialEq<&str> for OsString {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
         self.inner == *other
+    }
+}
+
+impl PartialEq<OsString> for &str {
+    #[inline]
+    fn eq(&self, other: &OsString) -> bool {
+        *self == other.inner
     }
 }
 

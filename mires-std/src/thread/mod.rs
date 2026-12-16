@@ -126,7 +126,8 @@ impl Builder {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "spawning threads is not supported on JavaScript targets",
         ))
     }
@@ -141,7 +142,8 @@ impl Builder {
         F: FnOnce() -> T + Send + 'scope,
         T: Send + 'scope,
     {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "spawning threads is not supported on JavaScript targets",
         ))
     }

@@ -736,6 +736,10 @@ impl EffectiveHeapState {
     ) {
         self.byte_views = byte_views;
         self.heap = analysis.plan;
+        // Stage 1's pre-O `AddrFreeRefParams` is a sound whole-program greatest fixpoint over all
+        // reachable JIR items (including `repr.bodies` callees excluded from `compute_from_funcs`)
+        // and matches Section 9 of each partition's Stage 1 cache key.
+        self.heap.addr_free_ref_params = plan.heap.addr_free_ref_params.clone();
         if !repr_bodies.is_empty() {
             self.heap.native_string_enabled &= self.locked_native_modes.0;
             self.heap.native_vec_enabled &= self.locked_native_modes.1;

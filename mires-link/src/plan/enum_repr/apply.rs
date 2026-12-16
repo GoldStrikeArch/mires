@@ -9,8 +9,8 @@ use mires_object::jir::semantic::{
     Body, ConstTree, Constant, Operand, OperandKind, Rvalue, StatementKind, Terminator, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, FieldKey, PointerForm, SpecializedEnumRepr, TransparentField, TypeDescriptor,
-    TypeKind, TypeTable,
+    AdtKind, FieldKey, NominalAbi, PinnedBoundary, PointerForm, SpecializedEnumRepr,
+    TransparentField, TypeDescriptor, TypeKind, TypeTable,
 };
 
 use crate::analysis::type_escape::{peel_global, transparent_step, InternsKey, TypeCycleGuard};
@@ -195,6 +195,7 @@ fn rewrite_shared_interns_inner(
                 sentinel_str,
                 err_box_str,
             );
+            split_float_keys_on_int_tag_enums(&mut cloned, &plan.decisions);
             cloned.types.compact_base();
             (key, Arc::new(cloned))
         };
@@ -866,6 +867,204 @@ fn apply_decisions_to_table(
     for (id, pointer_form) in ptr_wrapper_updates {
         if let Some(desc) = table.get_mut(id) {
             desc.js.pointer_form = pointer_form;
+        }
+    }
+}
+
+/// Splits/isolates `Float`-typed fields on internal uniform `IntTag { fieldless: false }` enums
+/// onto dedicated `$f`-suffixed property keys (e.g. `_0` -> `_0$f`) when they either share a key
+/// with a non-`Float` variant (such as `F64(f64)` vs `U64(u64)`/`I64(i64)`) or use the global
+/// tuple key `_0`.
+///
+/// Isolating float-only keys (paired with `-0` padding in `value::uniform_int_tag_pad_expr`) keeps
+/// V8's hidden-class field representation stably `Double` (`d`) across both `HeapNumber` floats and
+/// Smi-valued integral doubles (e.g. `91.0` after Maglev tier-up), preventing cross-enum
+/// `HeapObject -> Tagged` Map generalizations and `dependent field representation changed` deopts
+/// across unrelated `{ TAG, _0 }` enums.
+fn split_float_keys_on_int_tag_enums(
+    interns: &mut Interns,
+    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
+) {
+    if decisions.is_empty() {
+        return;
+    }
+
+    let candidate_ids: Vec<TypeId> = if interns.types.len() < decisions.len() {
+        interns
+            .types
+            .iter()
+            .filter_map(|desc| {
+                matches!(
+                    decisions.get(&desc.id),
+                    Some(SpecializedEnumRepr::IntTag { fieldless: false })
+                )
+                .then_some(desc.id)
+            })
+            .collect()
+    } else {
+        decisions
+            .iter()
+            .filter_map(|(&id, &repr)| {
+                (repr == SpecializedEnumRepr::IntTag { fieldless: false }
+                    && interns.types.get(id).is_some())
+                .then_some(id)
+            })
+            .collect()
+    };
+
+    for id in candidate_ids {
+        let Some(desc) = interns.types.get(id) else {
+            continue;
+        };
+        if desc.tag_key().is_some()
+            || desc.boundary() != PinnedBoundary::None
+            || desc.abi() == NominalAbi::C
+        {
+            continue;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        if variants.len() < 2 {
+            continue;
+        }
+
+        let mut union_keys: Vec<String> = Vec::new();
+        let mut key_stats: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+        let mut eligible = true;
+        'scan: for variant in variants {
+            for field in &variant.fields {
+                if matches!(field.key, FieldKey::Transparent) {
+                    continue;
+                }
+                if interns.types.is_zst(field.ty) {
+                    if let FieldKey::Name(sym) = field.key {
+                        if matches!(interns.str(sym), Some("__proto__" | value::TAG)) {
+                            eligible = false;
+                            break 'scan;
+                        }
+                    }
+                    continue;
+                }
+                let FieldKey::Name(sym) = field.key else {
+                    eligible = false;
+                    break 'scan;
+                };
+                let Some(key) = interns.str(sym) else {
+                    eligible = false;
+                    break 'scan;
+                };
+                if key == "__proto__" || key == value::TAG {
+                    eligible = false;
+                    break 'scan;
+                }
+                let peeled_field_ty = interns.types.peeled(field.ty);
+                let Some(field_desc) = interns.types.get(peeled_field_ty) else {
+                    eligible = false;
+                    break 'scan;
+                };
+                let is_float = matches!(field_desc.kind, TypeKind::Float(_));
+                if !key_stats.contains_key(key) {
+                    union_keys.push(key.to_owned());
+                    if union_keys.len() > value::UNIFORM_INT_TAG_MAX_KEYS {
+                        eligible = false;
+                        break 'scan;
+                    }
+                }
+                let entry = key_stats.entry(key.to_owned()).or_insert((false, false));
+                if is_float {
+                    entry.0 = true;
+                } else {
+                    entry.1 = true;
+                }
+            }
+        }
+        if !eligible || union_keys.is_empty() {
+            continue;
+        }
+
+        let mut total_keys = union_keys.len();
+        let mut occupied: BTreeSet<String> = union_keys.iter().cloned().collect();
+        let mut renames: BTreeMap<String, String> = BTreeMap::new();
+        for key in &union_keys {
+            let &(has_float, has_non_float) = &key_stats[key];
+            if !has_float || (!has_non_float && key != "_0") {
+                continue;
+            }
+            let extra = usize::from(has_non_float);
+            if total_keys + extra > value::UNIFORM_INT_TAG_MAX_KEYS {
+                continue;
+            }
+            let float_key = format!("{key}$f");
+            if occupied.contains(&float_key) {
+                continue;
+            }
+            occupied.insert(float_key.clone());
+            total_keys += extra;
+            renames.insert(key.clone(), float_key);
+        }
+        if renames.is_empty() {
+            continue;
+        }
+
+        // Resolve original -> new `StrId`s before taking a mutable borrow of `interns.types`.
+        let mut sym_renames: Vec<(
+            mires_object::jir::interns::StrId,
+            mires_object::jir::interns::StrId,
+        )> = Vec::with_capacity(renames.len());
+        let mut float_positions: Vec<(usize, usize, mires_object::jir::interns::StrId)> =
+            Vec::new();
+        for (orig_k, new_k) in &renames {
+            let new_sym = interns.intern_str(new_k);
+            let orig_sym = interns.intern_str(orig_k);
+            sym_renames.push((orig_sym, new_sym));
+        }
+        if let Some(desc) = interns.types.get(id) {
+            if let TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } = &desc.kind
+            {
+                for (vi, variant) in variants.iter().enumerate() {
+                    for (fi, field) in variant.fields.iter().enumerate() {
+                        if interns.types.is_zst(field.ty) {
+                            continue;
+                        }
+                        let FieldKey::Name(sym) = field.key else {
+                            continue;
+                        };
+                        let peeled_field_ty = interns.types.peeled(field.ty);
+                        if !matches!(
+                            interns.types.get(peeled_field_ty).map(|d| &d.kind),
+                            Some(TypeKind::Float(_))
+                        ) {
+                            continue;
+                        }
+                        if let Some(&(_, new_sym)) =
+                            sym_renames.iter().find(|&&(orig, _)| orig == sym)
+                        {
+                            float_positions.push((vi, fi, new_sym));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(desc) = interns.types.get_mut(id) {
+            if let TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } = &mut desc.kind
+            {
+                for (vi, fi, new_sym) in float_positions {
+                    if let Some(field) = variants.get_mut(vi).and_then(|v| v.fields.get_mut(fi)) {
+                        field.key = FieldKey::Name(new_sym);
+                    }
+                }
+            }
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::borrow::{Borrow, Cow, ToOwned};
 use crate::boxed::Box;
+use crate::clone::CloneToUninit;
 use crate::cmp::Ordering;
 use crate::collections::TryReserveError;
 use crate::convert::Infallible;
@@ -433,7 +434,17 @@ impl FusedIterator for Components<'_> {}
 
 impl fmt::Debug for Components<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
+        struct DebugHelper<'a>(&'a Path);
+
+        impl fmt::Debug for DebugHelper<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.components()).finish()
+            }
+        }
+
+        f.debug_tuple("Components")
+            .field(&DebugHelper(self.as_path()))
+            .finish()
     }
 }
 
@@ -781,6 +792,13 @@ impl Path {
         crate::fs::metadata(self).is_ok()
     }
 
+    /// Returns `Ok(true)` if the path points at an existing entity, `Ok(false)` if not found,
+    /// or an I/O error if existence cannot be verified.
+    #[inline]
+    pub fn try_exists(&self) -> io::Result<bool> {
+        crate::fs::exists(self)
+    }
+
     /// Returns `true` if the path points at an existing file.
     #[must_use]
     #[inline]
@@ -1070,7 +1088,7 @@ impl PathBuf {
     #[must_use]
     #[inline]
     pub fn leak<'a>(self) -> &'a mut Path {
-        Box::leak(self.into_boxed_path())
+        Path::from_mut_os_str(self.inner.leak())
     }
 }
 
@@ -1103,6 +1121,21 @@ impl ToOwned for Path {
     #[inline]
     fn to_owned(&self) -> PathBuf {
         self.to_path_buf()
+    }
+
+    #[inline]
+    fn clone_into(&self, target: &mut PathBuf) {
+        self.inner.clone_into(&mut target.inner);
+    }
+}
+
+// SAFETY: `Path` is `#[repr(transparent)]` over `OsStr`, so layout and initialization match.
+unsafe impl CloneToUninit for Path {
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    unsafe fn clone_to_uninit(&self, dst: *mut u8) {
+        // SAFETY: Forwarded directly to `OsStr::clone_to_uninit` on the transparent inner slice.
+        unsafe { self.inner.clone_to_uninit(dst) }
     }
 }
 
@@ -1391,10 +1424,52 @@ impl PartialEq<str> for Path {
     }
 }
 
+impl PartialEq<Path> for str {
+    #[inline]
+    fn eq(&self, other: &Path) -> bool {
+        other == self
+    }
+}
+
+impl PartialEq<String> for Path {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<Path> for String {
+    #[inline]
+    fn eq(&self, other: &Path) -> bool {
+        self.as_str() == other
+    }
+}
+
 impl PartialEq<str> for PathBuf {
     #[inline]
     fn eq(&self, other: &str) -> bool {
-        self.as_path() == Path::new(other)
+        self.as_path() == other
+    }
+}
+
+impl PartialEq<PathBuf> for str {
+    #[inline]
+    fn eq(&self, other: &PathBuf) -> bool {
+        self == other.as_path()
+    }
+}
+
+impl PartialEq<String> for PathBuf {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_path() == other.as_str()
+    }
+}
+
+impl PartialEq<PathBuf> for String {
+    #[inline]
+    fn eq(&self, other: &PathBuf) -> bool {
+        self.as_str() == other.as_path()
     }
 }
 

@@ -97,6 +97,18 @@ impl<T, S> HashSet<T, S> {
         self.map.retain(|k, _| f(k));
     }
 
+    /// Creates an iterator which uses a closure to determine if an element should be removed.
+    #[inline]
+    pub fn extract_if<F>(&mut self, pred: F) -> ExtractIf<'_, T, F>
+    where
+        F: FnMut(&T) -> bool,
+    {
+        ExtractIf {
+            raw: self.map.extract_if_raw(),
+            pred,
+        }
+    }
+
     /// Clears the set, removing all values.
     #[inline]
     pub fn clear(&mut self) {
@@ -400,6 +412,38 @@ impl<K: fmt::Debug> fmt::Debug for Drain<'_, K> {
     }
 }
 
+/// A draining, filtering iterator over the items of a [`HashSet`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct ExtractIf<'a, K, F> {
+    raw: hash_map::ExtractIfRaw<'a, K, ()>,
+    pred: F,
+}
+
+impl<K, F> Iterator for ExtractIf<'_, K, F>
+where
+    F: FnMut(&K) -> bool,
+{
+    type Item = K;
+
+    #[inline]
+    fn next(&mut self) -> Option<K> {
+        self.raw.next(|k, _| (self.pred)(k)).map(|(k, _)| k)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.raw.remaining()))
+    }
+}
+
+impl<K, F> FusedIterator for ExtractIf<'_, K, F> where F: FnMut(&K) -> bool {}
+
+impl<K, F> fmt::Debug for ExtractIf<'_, K, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractIf").finish_non_exhaustive()
+    }
+}
+
 /// A lazy iterator producing elements in the difference of `HashSet`s.
 pub struct Difference<'a, T: 'a, S: 'a> {
     iter: Iter<'a, T>,
@@ -574,7 +618,7 @@ impl<T: Clone, S: Clone> Clone for HashSet<T, S> {
     }
 }
 
-impl<T, S: Default> Default for HashSet<T, S> {
+const impl<T, S: [const] Default> Default for HashSet<T, S> {
     #[inline]
     fn default() -> HashSet<T, S> {
         HashSet {

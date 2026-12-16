@@ -11,7 +11,8 @@ pub use core_crate::net::{
 };
 
 fn unsupported<T>() -> io::Result<T> {
-    Err(io::Error::unsupported(
+    Err(io::const_error!(
+        io::ErrorKind::Unsupported,
         "networking sockets are not supported on JavaScript targets",
     ))
 }

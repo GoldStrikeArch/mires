@@ -760,6 +760,19 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
         ref_fast_js.contains("buf.subarray(off, off + 16)"),
         "identity-free &[u8; 16] must emit subarray fast path: {ref_fast_js}"
     );
+    let ref_zero_off = cx_arr.raw_array_to_ref(
+        t_arr16,
+        t_u8,
+        16,
+        ptr::window_slot(jsast::id("buf"), jsast::num(0), 16),
+    );
+    let ref_zero_off_js = jsast::expr_to_string(&ref_zero_off);
+    assert!(
+        ref_zero_off_js.contains("buf.subarray(0, 16)")
+            && !ref_zero_off_js.contains("typeof 0")
+            && !ref_zero_off_js.contains("0 >= 0"),
+        "constant non-negative offset in raw_array_to_ref must omit typeof/ge guards: {ref_zero_off_js}"
+    );
 
     let mut func_arr_esc = func_arr_local;
     func_arr_esc.sig.result = t_ref_arr16;
@@ -949,6 +962,30 @@ fn inline_unscale_scalar_read_write_and_array_overwrite_execute_in_node() {
         "must strip .slice(): {ov_js}"
     );
     assert!(!ov_js.contains("__rt.overwrite"), "{ov_js}");
+
+    // `overwrite_indirect` on `[u8; 16]` with a fresh `new Uint8Array(16)` fills in place without
+    // allocating a temporary `Uint8Array`; mismatched length fails closed to `.set`.
+    let zero_ta = jsast::new(jsast::id("Uint8Array"), vec![jsast::num(16)]);
+    let ov_zero_stmts = cx
+        .overwrite_indirect(t_arr16, jsast::id("dst"), zero_ta)
+        .expect("overwrite [u8; 16] with new Uint8Array(16)");
+    let ov_zero_js = jsast::stmt_to_string(&Stmt::Block(ov_zero_stmts));
+    assert!(
+        ov_zero_js.contains("dst.fill(0, 0, 16)")
+            && !ov_zero_js.contains("new Uint8Array(16)")
+            && ov_zero_js.contains("dst[")
+            && ov_zero_js.contains("= 0;"),
+        "overwrite with fresh zero-init Uint8Array(16) must emit in-place fill(0, 0, 16):\n{ov_zero_js}"
+    );
+    let bad_len_ta = jsast::new(jsast::id("Uint8Array"), vec![jsast::num(8)]);
+    let ov_bad_stmts = cx
+        .overwrite_indirect(t_arr16, jsast::id("dst"), bad_len_ta)
+        .expect("overwrite [u8; 16] with mismatched new Uint8Array(8)");
+    let ov_bad_js = jsast::stmt_to_string(&Stmt::Block(ov_bad_stmts));
+    assert!(
+        !ov_bad_js.contains(".fill(") && ov_bad_js.contains("new Uint8Array(8)"),
+        "mismatched-length new Uint8Array(8) must not rewrite to .fill:\n{ov_bad_js}"
+    );
 
     // Verify unused types still bind cleanly (`t_u16`, `t_i16`, `t_i32`, `t_i64`).
     assert!(cx

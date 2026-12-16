@@ -363,15 +363,41 @@ pub(super) fn print_units_with_box_sym_mode(
             let js_slices: Vec<&str> = refs.iter().map(|item| item.js.as_str()).collect();
             crate::plan::cost::runtime_members_parallel(&js_slices)
         };
+        let item_closure = if !item_members.is_empty() {
+            Some(crate::plan::cost::helper_closure(&item_members))
+        } else {
+            None
+        };
         let mut wide_bv_js = String::new();
         if wide_byte_views
-            && !item_members.is_empty()
-            && !crate::plan::cost::helper_closure(&item_members).contains("_bv_enable")
+            && item_closure
+                .as_ref()
+                .is_some_and(|closure| !closure.contains("_bv_enable"))
         {
             wide_bv_js.push_str("__rt._bv_enable;\n");
         }
         if world2_mode.is_all_raw() && !item_members.is_empty() {
             wide_bv_js.push_str("__rt.w2_set_all_raw(true);\n");
+        } else if (!opts.is_optimized()
+            || matches!(
+                world2_mode,
+                crate::analysis::heap::World2Mode::Active { .. }
+            ))
+            && wide_byte_views
+            && item_closure
+                .as_ref()
+                .is_some_and(|closure| closure.contains("unscale_scalar"))
+        {
+            wide_bv_js.push_str("__rt._set_pod_reinterp(true);\n");
+        }
+        if opts.runtime_mode() == RuntimeMode::External
+            && should_include_devtools_formatters(opts)
+            && unit
+                .items
+                .iter()
+                .any(|item| item.kind == ItemKind::Import && item.name.as_str() == SHIM_NAMESPACE)
+        {
+            wide_bv_js.push_str("__rt._install_devtools_formatters;\n");
         }
         let prologue_str = prologue(&unit.label);
         // Synthesize ES6 wrapper classes for `#[js_export] impl ClassName` groups after all items
@@ -898,6 +924,10 @@ pub(super) fn select_box_sym_mode_with_prescan(
     }
 }
 
+const fn should_include_devtools_formatters(opts: &Opts) -> bool {
+    matches!(opts.profile, Some(crate::opts::Profile::Dev)) && !opts.is_optimized()
+}
+
 fn prepare_inline_runtime(
     dcx: &Sink,
     opts: &Opts,
@@ -907,7 +937,8 @@ fn prepare_inline_runtime(
     prepared: &mut PreparedItems<'_>,
     tails: &mut InlineRuntimeTails<'_>,
 ) -> Option<String> {
-    if members.is_empty() {
+    let include_devtools_formatters = should_include_devtools_formatters(opts);
+    if members.is_empty() && !include_devtools_formatters {
         return None;
     }
 
@@ -915,7 +946,8 @@ fn prepare_inline_runtime(
     let (direct, external): (BTreeSet<_>, BTreeSet<_>) = members
         .into_iter()
         .partition(|member| helpers.contains_key(member));
-    if !external.is_empty() {
+    let has_external = !external.is_empty();
+    if has_external {
         let (wbg, other): (BTreeSet<_>, BTreeSet<_>) = external
             .into_iter()
             .partition(|member| is_wasm_bindgen_symbol(member));
@@ -929,7 +961,7 @@ fn prepare_inline_runtime(
             ));
         }
     }
-    if direct.is_empty() {
+    if direct.is_empty() && (!include_devtools_formatters || has_external) {
         return None;
     }
 
@@ -943,11 +975,17 @@ fn prepare_inline_runtime(
         let refs = prepared.as_refs();
         !unit_may_construct_window_slots(&refs, &extra_tails, &direct)
     };
+    let elide_signed_byte_views = whole_program && {
+        let refs = prepared.as_refs();
+        !unit_may_use_signed_byte_views(&refs, &extra_tails, &direct)
+    };
     let minify_runtime = opts.minify != crate::opts::MinifyMode::Off;
     let bundle_options = RuntimeBundleOptions {
         minify: minify_runtime,
         box_sym_mode,
         elide_window_slots,
+        elide_signed_byte_views,
+        include_devtools_formatters,
     };
     if minify_runtime {
         let direct_lookup: HashSet<&str> = direct.iter().map(String::as_str).collect();
@@ -1080,6 +1118,159 @@ fn unit_may_construct_window_slots(
                 return;
             }
             if source_may_construct_window_slot(&item.js) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
+/// Fail-closed lexical scan proving whether a closed whole-program unit can ever request a
+/// signed byte view (`byte_sign`, `pod_byte_*`, `byte_slice_ref(p, truthy)`,
+/// `slice_from_parts(p, len, -1 | non-1)`, `thin(p, size, truthy)`, or
+/// `scale_scalar(p, size, kind, truthy)`).
+fn source_may_use_signed_byte_views(source: &str) -> bool {
+    if !source.contains(SHIM_NAMESPACE) {
+        return false;
+    }
+    let tokens: Vec<crate::jslex::Token> = crate::jslex::Lexer::new(source)
+        .filter(|tok| !tok.is_trivia())
+        .collect();
+    let len = tokens.len();
+    for i in 0..len {
+        let tok = tokens[i];
+        if tok.kind != TokenKind::Ident || tok.text(source) != SHIM_NAMESPACE {
+            continue;
+        }
+        // Ignore property access like `globalThis.__rt` (the `.__rt` is a property name, not the
+        // receiver of a standalone bare reference unless followed by `.` below).
+        let next_dot = tokens.get(i + 1).map(|t| (t.kind, t.text(source)));
+        if !matches!(next_dot, Some((TokenKind::Punct, "."))) {
+            // Bare `__rt` reference or computed lookup `__rt[...]` — fail closed.
+            return true;
+        }
+        let Some(member_tok) = tokens.get(i + 2) else {
+            return true;
+        };
+        if member_tok.kind != TokenKind::Ident {
+            return true;
+        }
+        let member = member_tok.text(source);
+        if !matches!(
+            member,
+            "byte_slice_ref" | "slice_from_parts" | "thin" | "scale_scalar"
+        ) {
+            continue;
+        }
+        let Some(open_tok) = tokens.get(i + 3) else {
+            return true;
+        };
+        if open_tok.kind != TokenKind::Punct || open_tok.text(source) != "(" {
+            // Helper function value escapes without an immediate call — fail closed.
+            return true;
+        }
+        // Parse top-level arguments inside `(...)` without skipping nested `__rt.*` checks in the
+        // outer loop.
+        let mut depth = 1usize;
+        let mut arg_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut arg_start = i + 4;
+        let mut j = i + 4;
+        let mut closed = false;
+        while j < len {
+            let t = tokens[j];
+            let txt = t.text(source);
+            if t.kind == TokenKind::Punct {
+                match txt {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if j > arg_start || !arg_ranges.is_empty() {
+                                arg_ranges.push((arg_start, j));
+                            }
+                            closed = true;
+                            break;
+                        }
+                    }
+                    "," if depth == 1 => {
+                        arg_ranges.push((arg_start, j));
+                        arg_start = j + 1;
+                    }
+                    "..." if depth == 1 => return true,
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        if !closed {
+            return true;
+        }
+        let arg_is_literal = |idx: usize, kind: TokenKind, expected: &str| -> bool {
+            let Some(&(s, e)) = arg_ranges.get(idx) else {
+                return false;
+            };
+            e == s + 1 && tokens[s].kind == kind && tokens[s].text(source) == expected
+        };
+        let safe = match member {
+            "byte_slice_ref" => {
+                arg_ranges.len() <= 1
+                    || (arg_ranges.len() == 2 && arg_is_literal(1, TokenKind::Ident, "false"))
+            }
+            "slice_from_parts" => {
+                arg_ranges.len() <= 2
+                    || (arg_ranges.len() == 3 && arg_is_literal(2, TokenKind::Number, "1"))
+            }
+            "thin" => {
+                arg_ranges.len() <= 2
+                    || (arg_ranges.len() == 3 && arg_is_literal(2, TokenKind::Ident, "false"))
+            }
+            "scale_scalar" => {
+                arg_ranges.len() <= 3
+                    || (arg_ranges.len() == 4 && arg_is_literal(3, TokenKind::Ident, "false"))
+            }
+            _ => false,
+        };
+        if !safe {
+            return true;
+        }
+    }
+    false
+}
+
+fn unit_may_use_signed_byte_views(
+    items: &[&LinkItem],
+    extra_slices: &[&str],
+    direct: &BTreeSet<String>,
+) -> bool {
+    if direct.contains("byte_sign")
+        || direct.contains("pod_byte_view")
+        || direct.contains("pod_unbyte_view")
+        || direct.contains("pod_byte_array_view")
+        || direct.contains("pod_byte_elem_view")
+    {
+        return true;
+    }
+    if extra_slices
+        .iter()
+        .any(|slice| source_may_use_signed_byte_views(slice))
+    {
+        return true;
+    }
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 64 {
+        return items
+            .iter()
+            .any(|item| source_may_use_signed_byte_views(&item.js));
+    }
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let found = AtomicBool::new(false);
+    crate::par::map(&chunks, |chunk| {
+        for &item in *chunk {
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            if source_may_use_signed_byte_views(&item.js) {
                 found.store(true, Ordering::Relaxed);
                 return;
             }
@@ -4396,6 +4587,143 @@ assert.strictEqual(bare('ok'), 'ok');
         for (a, b) in stubs_a.iter().zip(&stubs_b) {
             assert_eq!(a.name, b.name);
             assert_eq!(a.js, b.js);
+        }
+    }
+
+    #[test]
+    fn signed_byte_view_lexical_scan_elides_unsigned_and_fails_closed_on_signed_or_escapes() {
+        // Unsigned-only calls must allow `elide_signed_byte_views = true`.
+        for safe in [
+            "function f(p, n) { return __rt.byte_slice_ref(__rt.slice_from_parts(p, n, 1)); }",
+            "function f(p, n) { return __rt.byte_slice_ref(p, false); }",
+            "function f(p, n) { return __rt.slice_from_parts(p, n); }",
+            "function f(p) { return __rt.thin(p, 8); }",
+            "function f(p) { return __rt.thin(p, 1, false); }",
+            "function f(p) { return __rt.scale_scalar(p, 4, \"u32\"); }",
+            "function f(p) { return __rt.scale_scalar(p, 4, \"u32\", false); }",
+            "__rt._bv_enable;\n",
+        ] {
+            assert!(
+                !source_may_use_signed_byte_views(safe),
+                "unsigned-only JS should allow signed-byte elision: {safe}"
+            );
+        }
+
+        // Signed calls, dynamic flags, nested signed calls, spreads, and bare/escaped refs MUST
+        // fail closed (`true`).
+        for unsafe_js in [
+            "function f(p) { return __rt.byte_slice_ref(p, true); }",
+            "function f(p, flag) { return __rt.byte_slice_ref(p, flag); }",
+            "function f(p, n) { return __rt.slice_from_parts(p, n, -1); }",
+            "function f(p, n) { return __rt.byte_slice_ref(__rt.slice_from_parts(p, n, -1)); }",
+            "function f(p, n, s) { return __rt.slice_from_parts(p, n, s); }",
+            "function f(p) { return __rt.thin(p, 1, true); }",
+            "function f(p) { return __rt.scale_scalar(p, 4, \"u32\", true); }",
+            "const g = __rt.byte_slice_ref;",
+            "function f(a) { return __rt.slice_from_parts(...a); }",
+            "const r = __rt; r.byte_slice_ref(p, true);",
+            "__rt[\"byte_slice_ref\"](p, true);",
+        ] {
+            assert!(
+                source_may_use_signed_byte_views(unsafe_js),
+                "signed/dynamic/escaped JS MUST fail closed: {unsafe_js}"
+            );
+        }
+    }
+
+    #[test]
+    fn devtools_formatters_only_emitted_in_dev_profile_and_omitted_in_release() {
+        use crate::opts::Profile;
+
+        let rt_user = make_exported_fn(
+            "greet".to_owned(),
+            "function greet(s) { return __rt.bstr_in(s); }\n".to_owned(),
+        );
+        let pure_fn = make_exported_fn(
+            "make_some".to_owned(),
+            "function make_some(x) { return { TAG: \"Some\", _0: x }; }\n".to_owned(),
+        );
+
+        let emit_with = |opts: &Opts, items: Vec<&LinkItem>| -> PrintedUnit {
+            let dcx = Sink::new();
+            let printed = print_units_with_opts(
+                &dcx,
+                opts,
+                &BTreeMap::new(),
+                &[Unit {
+                    label: "unit".to_owned(),
+                    dest: UnitDest::Stdout,
+                    items,
+                    exports: BTreeSet::new(),
+                    test_main: None,
+                }],
+                false,
+            );
+            assert_eq!(dcx.errors(), 0);
+            printed.into_iter().next().expect("single unit")
+        };
+
+        // 1. `Profile::Dev` + `RuntimeDelivery::Inline` emits DevTools formatters both when
+        //    runtime helpers are used AND when the program makes zero `__rt.*` calls.
+        let mut dev_inline = Opts::for_profile(Profile::Dev);
+        dev_inline.runtime = RuntimeDelivery::Inline;
+        let dev_with_rt = emit_with(&dev_inline, vec![&rt_user]);
+        assert!(
+            dev_with_rt.text.contains("devtoolsFormatters")
+                && dev_with_rt.text.contains("_install_devtools_formatters"),
+            "dev inline build with __rt calls must include devtools formatters"
+        );
+        let dev_no_rt = emit_with(&dev_inline, vec![&pure_fn]);
+        assert!(
+            dev_no_rt.text.contains("devtoolsFormatters")
+                && dev_no_rt.text.contains("_install_devtools_formatters"),
+            "dev inline build without __rt calls must still include devtools formatters"
+        );
+
+        // 2. `Profile::Dev` + `RuntimeDelivery::External` pulls `_install_devtools_formatters`
+        //    when the unit imports `__rt`.
+        let mut dev_ext = Opts::for_profile(Profile::Dev);
+        dev_ext.runtime = RuntimeDelivery::External {
+            shim_module: "./shim.js".to_owned(),
+        };
+        let rt_import = shim_import(&dev_ext, "./shim.js");
+        let dev_ext_unit = emit_with(&dev_ext, vec![&rt_import, &rt_user]);
+        assert!(
+            dev_ext_unit
+                .text
+                .contains("__rt._install_devtools_formatters;"),
+            "dev external build importing __rt must pull _install_devtools_formatters"
+        );
+
+        // 3. `ReleaseSpeed`, `ReleaseSize`, `ReleaseFast`, `Dev` + `js-opt=on`, and `Opts::default()`
+        //    (`profile: None`) MUST emit 0 bytes of DevTools formatters!
+        let mut dev_opt_on = Opts::for_profile(Profile::Dev);
+        dev_opt_on.runtime = RuntimeDelivery::Inline;
+        dev_opt_on.optimizer = OptimizerConfig::on();
+
+        let default_inline = Opts {
+            runtime: RuntimeDelivery::Inline,
+            ..Opts::default()
+        };
+
+        for (label, mut opts) in [
+            ("release-speed", Opts::for_profile(Profile::ReleaseSpeed)),
+            ("release-size", Opts::for_profile(Profile::ReleaseSize)),
+            ("release-fast", Opts::for_profile(Profile::ReleaseFast)),
+            ("dev+opt=on", dev_opt_on),
+            ("default", default_inline),
+        ] {
+            opts.runtime = RuntimeDelivery::Inline;
+            for items in [vec![&rt_user], vec![&pure_fn]] {
+                let unit = emit_with(&opts, items);
+                assert!(
+                    !unit.text.contains("devtoolsFormatters")
+                        && !unit.text.contains("_install_devtools_formatters")
+                        && !unit.text.contains("mires.devtools-formatter"),
+                    "{label} must emit 0 bytes of devtools formatters:\n{}",
+                    unit.text
+                );
+            }
         }
     }
 }

@@ -116,6 +116,26 @@ impl Once {
     pub fn is_completed(&self) -> bool {
         self.state.get() == OncePhase::Complete
     }
+
+    /// Blocks until initialization has completed (panics if incomplete/poisoned on single-threaded JS).
+    #[inline]
+    pub fn wait(&self) {
+        match self.state.get() {
+            OncePhase::Complete => {}
+            OncePhase::Poisoned => panic!("Once instance has previously been poisoned"),
+            OncePhase::Incomplete | OncePhase::Running => {
+                panic!("Once::wait would deadlock on single-threaded JavaScript target")
+            }
+        }
+    }
+
+    /// Blocks until initialization has completed, ignoring poisoning.
+    #[inline]
+    pub fn wait_force(&self) {
+        if self.state.get() != OncePhase::Complete {
+            panic!("Once::wait_force would deadlock on single-threaded JavaScript target");
+        }
+    }
 }
 
 impl Default for Once {
@@ -177,6 +197,15 @@ impl<T> OnceLock<T> {
         match self.state.get_mut() {
             OnceLockState::Init(val) => Some(val),
             OnceLockState::Uninit | OnceLockState::Initializing => None,
+        }
+    }
+
+    /// Blocks the current thread until the cell is initialized, then returns a reference.
+    #[inline]
+    pub fn wait(&self) -> &T {
+        match self.get() {
+            Some(val) => val,
+            None => panic!("OnceLock::wait would deadlock on single-threaded JavaScript target"),
         }
     }
 

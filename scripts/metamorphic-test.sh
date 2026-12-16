@@ -159,8 +159,18 @@ LLVM_WASM32_RUNTIME_GUARD_SKIP=(
 	396_lazy_proxy_non_scalar_abort
 	404_realloc_scaled_non_scalar_abort
 	guard_heap_retype
+	guard_rc_str
 	guard_use_after_free
 	guard_zeroed_retype
+)
+
+# Fixtures that intentionally recurse past V8's default WebAssembly call-stack
+# limit to verify Mires's SSA self-tail-call elimination and iterative recursive
+# `Box<T>` drop-glue lowering (`opt/tail_call.rs`). LLVM wasm32 does not loopify
+# recursive drop glue, so V8 traps with `RangeError: Maximum call stack size
+# exceeded`; all 4 Mires profiles still run and cross-check against `.expected`.
+LLVM_WASM32_TCO_DEPTH_SKIP=(
+	523_tail_call_and_deep_drop
 )
 
 # Explicit, documented skip list for genuine pre-existing `MIRES_RUST_MIR_INLINE=on`
@@ -337,6 +347,10 @@ llvm_wasm32_skip_reason() {
 	fi
 	if item_in_list "$name" "${LLVM_WASM32_RUNTIME_GUARD_SKIP[@]}"; then
 		printf 'mires-runtime-guard'
+		return 1
+	fi
+	if item_in_list "$name" "${LLVM_WASM32_TCO_DEPTH_SKIP[@]}"; then
+		printf 'mires-tco-deep-drop'
 		return 1
 	fi
 	if grep -qE '\bmires::|\buse mires\b' "$src"; then

@@ -1,6 +1,7 @@
 //! Runtime shim rendering (Script / ESM / Inline prelude), manifest verification, and emission
 //! orchestration.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -21,7 +22,7 @@ use super::mangle::{
 };
 use super::{
     BoxSymMode, DirectInlinePrelude, EmitRuntimeOptions, LexicalFormat, RuntimeBundleOptions,
-    RuntimeEmitError, RuntimeFormat, ShimMode,
+    RuntimeEmitError, RuntimeFormat, ShimMode, DEVTOOLS_FORMATTERS_MEMBER,
 };
 
 #[derive(Debug)]
@@ -371,13 +372,31 @@ pub(super) fn emit_minimal_shim_from(
     )
 }
 
+fn effective_direct_members<'a>(
+    index: &ShimIndex,
+    direct: &'a BTreeSet<String>,
+    options: RuntimeBundleOptions,
+) -> Cow<'a, BTreeSet<String>> {
+    if options.include_devtools_formatters
+        && index.members.contains_key(DEVTOOLS_FORMATTERS_MEMBER)
+        && !direct.contains(DEVTOOLS_FORMATTERS_MEMBER)
+    {
+        let mut extended = direct.clone();
+        extended.insert(DEVTOOLS_FORMATTERS_MEMBER.to_owned());
+        Cow::Owned(extended)
+    } else {
+        Cow::Borrowed(direct)
+    }
+}
+
 pub(super) fn emit_minimal_shim_from_with_options(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
     options: RuntimeBundleOptions,
 ) -> Result<EmittedShim, RuntimeEmitError> {
-    if format == RuntimeFormat::InlinePrelude && direct.is_empty() {
+    let effective_direct = effective_direct_members(index, direct, options);
+    if format == RuntimeFormat::InlinePrelude && effective_direct.is_empty() {
         return Ok(EmittedShim {
             names: Vec::new(),
             source: String::new(),
@@ -387,12 +406,12 @@ pub(super) fn emit_minimal_shim_from_with_options(
     let mode = ShimMode::from(format);
     let prune_dead_branches = options.minify && matches!(mode, ShimMode::Lexical(_));
     let (names, needed, pruned_stmts) =
-        resolve_minimal_subset(index, direct, prune_dead_branches, options)?;
+        resolve_minimal_subset(index, &effective_direct, prune_dead_branches, options)?;
     let raw_source = render_shim(
         index,
         &names,
         &needed,
-        direct,
+        &effective_direct,
         mode,
         if prune_dead_branches {
             Some(&pruned_stmts)
@@ -427,19 +446,21 @@ pub(super) fn emit_inline_direct_prelude_from_with_options(
     forbidden_idents: &BTreeSet<String>,
     options: RuntimeBundleOptions,
 ) -> Result<DirectInlinePrelude, RuntimeEmitError> {
-    if direct.is_empty() {
+    let effective_direct = effective_direct_members(index, direct, options);
+    if effective_direct.is_empty() {
         return Ok(DirectInlinePrelude {
             source: String::new(),
             member_idents: BTreeMap::new(),
         });
     }
 
-    let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, true, options)?;
+    let (names, needed, pruned_stmts) =
+        resolve_minimal_subset(index, &effective_direct, true, options)?;
     let raw_source = render_lexical_shim(
         index,
         &names,
         &needed,
-        direct,
+        &effective_direct,
         LexicalFormat::InlineDirect,
         Some(&pruned_stmts),
         options,
@@ -448,7 +469,7 @@ pub(super) fn emit_inline_direct_prelude_from_with_options(
         &raw_source,
         MangleScope::InlinePrelude,
         Some(forbidden_idents),
-        Some(direct),
+        Some(&effective_direct),
     );
     let mut member_idents = BTreeMap::new();
     for name in direct {

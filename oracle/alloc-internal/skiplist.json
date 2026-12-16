@@ -19,6 +19,7 @@
   "compile_skipped_tests": {
     "btree_map::test_basic_small": "Asserts private BTreeMap::height() internal node height",
     "btree_map::test_clear": "Asserts private BTreeMap::height() internal node height",
+    "btree_map::test_drop_empty_map_allocator": "Accesses private BTreeMap.root field directly and uses unstable btreemap_alloc",
     "btree_map::test_extract_if::empty": "Asserts private BTreeMap::height() internal node height",
     "btree_map::test_insert_into_full_height_1": "Accesses private BTreeMap.root field directly",
     "btree_map::test_levels": "Asserts private BTreeMap::height() / node::Root internal tree levels",

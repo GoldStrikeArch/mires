@@ -197,6 +197,7 @@ const bundle = await rollup({
     "react/jsx-runtime",
     "react/jsx-dev-runtime",
     "react/compiler-runtime",
+    "react-dom",
     "react-dom/server",
     "onboarding-ui",
   ],
@@ -238,6 +239,7 @@ fs.writeFileSync(
     "export const useMemo = (fn) => fn();",
     "export const useRef = (v) => ({ current: v });",
     "export const useEffect = () => {};",
+    "export const useLayoutEffect = () => {};",
     "export const useCallback = (fn) => fn;",
     "export const useId = () => ':r0:';",
     "",
@@ -254,7 +256,7 @@ fs.writeFileSync(
 );
 fs.writeFileSync(
   path.join(distNm, "react", "compiler-runtime.mjs"),
-  "export const c = (n) => new Array(n);\n"
+  "const S = Symbol.for('react.memo_cache_sentinel');\nexport const c = (n) => new Array(n).fill(S);\n"
 );
 fs.mkdirSync(path.join(distNm, "react-dom"), { recursive: true });
 fs.writeFileSync(
@@ -262,8 +264,12 @@ fs.writeFileSync(
   JSON.stringify({
     name: "react-dom",
     type: "module",
-    exports: { "./server": "./server.mjs" },
+    exports: { ".": "./index.mjs", "./server": "./server.mjs" },
   })
+);
+fs.writeFileSync(
+  path.join(distNm, "react-dom", "index.mjs"),
+  "export const createPortal = (children) => children;\n"
 );
 fs.writeFileSync(
   path.join(distNm, "react-dom", "server.mjs"),

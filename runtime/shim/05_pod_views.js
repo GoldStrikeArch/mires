@@ -483,7 +483,7 @@ globalThis.__rt._extract_field_back = (p) => {
       const fv = globalThis.__rt._field_view_of.get(p.$b);
       if (fv !== undefined) return { $b: undefined, $fp: fv.obj, $fk: fv.key, $bo: p.$o };
     }
-    if (globalThis.__rt._bv !== null) {
+    if (globalThis.__rt._bv !== null && globalThis.__rt._bv.field_back !== undefined) {
       const hit = globalThis.__rt._bv.field_back(p);
       if (hit !== undefined) return hit;
     }
@@ -2992,13 +2992,13 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
           }
         }
       }
-      const hit = globalThis.__rt._bv.unscale_scalar(p, size, mk, kind);
+      const hit = globalThis.__rt._bv.unscale_scalar(p, size, mk, kind, globalThis.__rt._scalar_view);
       if (hit !== undefined) return hit;
     }
     if (globalThis.__rt._blocks !== null) {
       const block = globalThis.__rt._heap_block(p.$b);
       if (globalThis.__rt._region_of !== null && block !== undefined && block.regions !== undefined && typeof p.$o === "number") {
-        const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size, kind);
+        const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size, kind, undefined, undefined, undefined, globalThis.__rt._scalar_view);
         if (regSlot !== undefined) return regSlot;
       }
       if (block !== undefined && block.es === 1 && !block.fresh) {
@@ -3021,7 +3021,7 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
       if (globalThis.__rt._bv === null && block.es === size && !block.fresh && block.typed === undefined && p.$o === 0) {
         return p;
       }
-      return globalThis.__rt._retype(p, block, size, mk, kind);
+      return globalThis.__rt._retype(p, block, size, mk, kind, undefined, globalThis.__rt._scalar_view);
     }
     return globalThis.__rt._scalar_view(p, size, kind);
   }

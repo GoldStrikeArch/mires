@@ -865,6 +865,7 @@ pub(crate) fn compute_full_key(
                 crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar => 0u8,
                 crate::analysis::byte_views::ByteViewPlan::DirectInline => 1u8,
                 crate::analysis::byte_views::ByteViewPlan::RawByteDerefs => 2u8,
+                crate::analysis::byte_views::ByteViewPlan::RawByteInitialized => 3u8,
             };
             hasher.write(&[
                 u8::from(tp.fat_str),

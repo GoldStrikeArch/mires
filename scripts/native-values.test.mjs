@@ -3831,3 +3831,149 @@ test("thin bare-object fast path, _offset0_of prefix chains, _boxes FastDirect/N
   assert.equal(pCtx.__rt._track_elem(pArr, 1, 16).n, 2);
   assert.equal(pCtx.__rt._boxes.get(pArr[1]).$es, 16);
 });
+
+test("Track 2.1: hashbrown-style split-block lifecycle runs cleanly under minimalShim with _bv === null", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const extracted = minimalShim([], shimSource, {
+    direct: [
+      "alloc",
+      "write_bytes",
+      "unscale",
+      "read_byte",
+      "write_byte",
+      "byte_slice_ref",
+      "copy_nonoverlapping",
+      "scale",
+      "ptr_eq",
+      "addr",
+      "dealloc",
+    ],
+  });
+  assert.equal(extracted.names.includes("_bv_enable"), false, "minimalShim must exclude _bv_enable");
+  assert.equal(extracted.names.includes("_byte_view"), false, "minimalShim must exclude _byte_view");
+  const ctx = { console };
+  vm.runInNewContext(extracted.source, ctx);
+  const min = ctx.__rt;
+  assert.equal(min._bv, null, "minimalShim without _bv_enable must keep _bv === null");
+
+  // 1. Allocate 96-byte raw block: [0..64) = 8 x 8-byte buckets, [64..96) = 32 ctrl bytes.
+  const raw = min.alloc(96, 8);
+  const ctrl = { $b: raw.$b, $o: 64 };
+  assert.equal(min._blk_get(raw.$b).fresh, true);
+  min.write_bytes(ctrl, 0xff, 32);
+  assert.equal(min._blk_get(raw.$b).fresh, false);
+
+  // 2. Unscale ctrl back to bucket pointer (`data_end` -> `_split_init`), leaving block.typed undefined.
+  const dataEnd = min.unscale(ctrl, 8);
+  const blk = min._blk_get(raw.$b);
+  assert.equal(blk.typed, undefined);
+  assert.equal(blk.es, 1);
+  assert.equal(blk.split.es, 8);
+  assert.equal(blk.split.pad, 0);
+  assert.equal(blk.split.end, 64);
+  assert.equal(dataEnd.$o, 8);
+
+  // 3. Store bucket elements and update/read ctrl bytes via write_byte / read_byte / byte_slice_ref.
+  dataEnd.$b[0] = { k: "a", v: 1 };
+  dataEnd.$b[7] = { k: "z", v: 99 };
+  min.write_byte({ $b: raw.$b, $o: 64 }, 0x42);
+  assert.equal(min.read_byte({ $b: raw.$b, $o: 64 }), 0x42);
+  assert.equal(min.read_byte({ $b: raw.$b, $o: 95 }), 0xff);
+  const ctrlSlice = min.byte_slice_ref({ $b: raw.$b, $o: 64, $l: 32 });
+  assert.equal(min.read_byte({ $b: ctrlSlice.$b, $o: ctrlSlice.$o }), 0x42);
+  assert.equal(min.read_byte({ $b: ctrlSlice.$b, $o: ctrlSlice.$o + 31 }), 0xff);
+
+  // 4. `ptr_eq` and `addr` across split bucket pointer, scaled pointer, and raw byte pointer.
+  const bucket0 = { $b: dataEnd.$b, $o: 0 };
+  const bucket7 = { $b: dataEnd.$b, $o: 7 };
+  assert.equal(min.ptr_eq(dataEnd, ctrl), true);
+  assert.equal(min.ptr_eq(ctrl, dataEnd), true);
+  assert.equal(min.ptr_eq(bucket0, raw), true);
+  assert.equal(min.ptr_eq(bucket7, { $b: raw.$b, $o: 56 }), true);
+  assert.equal(min.ptr_eq(bucket7, ctrl), false);
+  const scaledBucket7 = min.scale(bucket7, 8);
+  assert.equal(min.ptr_eq(scaledBucket7, { $b: raw.$b, $o: 56 }), true);
+  assert.equal(min.addr(dataEnd, 8), min.addr(ctrl, 1));
+  assert.equal(min.addr(bucket0, 8), min.addr(raw, 1));
+  assert.equal(min.addr(bucket7, 8), min.addr({ $b: raw.$b, $o: 56 }, 1));
+
+  // 5. Resize-style copy into a second initialized raw block via `copy_nonoverlapping` (`_split_copy_pair`).
+  const raw2 = min.alloc(192, 8);
+  const ctrl2 = { $b: raw2.$b, $o: 128 };
+  min.write_bytes(ctrl2, 0xff, 64);
+  min.copy_nonoverlapping({ $b: raw2.$b, $o: 64 }, raw, 64);
+  min.copy_nonoverlapping(ctrl2, ctrl, 32);
+  const dataEnd2 = min.unscale(ctrl2, 8);
+  assert.equal(dataEnd2.$b[8].k, "a");
+  assert.equal(dataEnd2.$b[15].v, 99);
+  assert.equal(min.read_byte({ $b: raw2.$b, $o: 128 }), 0x42);
+
+  // 6. Dealloc + use-after-free check.
+  min.dealloc(raw, 96, 8);
+  min.dealloc(raw2, 192, 8);
+  assert.throws(() => min.read_byte(ctrl), /freed/);
+});
+
+test("Track 2.1: adversarial in-place retyped fresh-alloc cases (CE 1-8) remain sound under _bv_enable", () => {
+  // CE 1: fresh alloc -> unscale (non-scalar) -> byte_slice_ref on pre-retype raw ptr aborts cleanly.
+  const a1 = rt.alloc(32, 8);
+  const t1 = rt.unscale(a1, 8);
+  t1.$b[0] = { x: 1 };
+  assert.throws(() => rt.byte_slice_ref({ $b: a1.$b, $o: 0, $l: 8 }), /non-scalar/);
+  assert.equal(rt.byte_slice_ref({ $b: a1.$b, $o: 0, $l: 0 }).$l, 0);
+  rt.dealloc(a1, 32, 8);
+
+  // CE 2: fresh alloc -> unscale (non-scalar) -> non-zero write_bytes on raw ptr aborts cleanly.
+  const a2 = rt.alloc(32, 8);
+  rt.unscale(a2, 8);
+  assert.throws(() => rt.write_bytes(a2, 0xaa, 8), /non-scalar/);
+  rt.dealloc(a2, 32, 8);
+
+  // CE 3: fresh alloc -> unscale (non-scalar) -> copy_nonoverlapping between two retyped raw ptrs.
+  const a3 = rt.alloc(16, 8);
+  const b3 = rt.alloc(16, 8);
+  const ta3 = rt.unscale(a3, 8);
+  const tb3 = rt.unscale(b3, 8);
+  ta3.$b[0] = { id: 7 };
+  ta3.$b[1] = { id: 9 };
+  rt.copy_nonoverlapping(b3, a3, 16);
+  assert.equal(tb3.$b[0].id, 7);
+  assert.equal(tb3.$b[1].id, 9);
+  rt.dealloc(a3, 16, 8);
+  rt.dealloc(b3, 16, 8);
+
+  // CE 4 & CE 5: fresh alloc -> unscale -> ptr_eq / addr / thin on pre-retype raw ptr.
+  const a4 = rt.alloc(24, 8);
+  const t4 = rt.unscale(a4, 8);
+  assert.equal(rt.ptr_eq(a4, t4), true);
+  assert.equal(rt.ptr_eq({ $b: a4.$b, $o: 8 }, { $b: t4.$b, $o: 1 }), true);
+  assert.equal(rt.addr(a4, 1), rt.addr(t4, 8));
+  assert.equal(rt.addr({ $b: a4.$b, $o: 8 }, 1), rt.addr({ $b: t4.$b, $o: 1 }, 8));
+  const th4 = rt.thin({ $b: a4.$b, $o: 16 }, 8);
+  assert.equal(th4.$b, t4.$b);
+  assert.equal(th4.$o, 2);
+  rt.dealloc(a4, 24, 8);
+
+  // CE 6 & CE 7: fresh alloc and alloc_zeroed -> unscale_scalar(u32) -> live byte aliasing via byte_slice_ref / write_byte / read_byte.
+  for (const zeroed of [false, true]) {
+    const a6 = zeroed ? rt.alloc_zeroed(16, 4) : rt.alloc(16, 4);
+    const t6 = rt.unscale_scalar(a6, 4, () => 0, "u32");
+    if (zeroed) assert.equal(t6.$b[0], 0);
+    t6.$b[0] = 0x11223344;
+    const bs6 = rt.byte_slice_ref({ $b: a6.$b, $o: 0, $l: 4 });
+    assert.equal(rt.read_byte({ $b: bs6.$b, $o: 0 }), 0x44);
+    assert.equal(rt.read_byte({ $b: bs6.$b, $o: 3 }), 0x11);
+    rt.write_byte({ $b: a6.$b, $o: 0 }, 0x99);
+    assert.equal(t6.$b[0], 0x11223399);
+    rt.dealloc(a6, 16, 4);
+  }
+
+  // CE 8: fresh alloc -> unscale -> scale(typed, 8) -> ptr_eq / copy_nonoverlapping.
+  const a8 = rt.alloc(16, 8);
+  const t8 = rt.unscale(a8, 8);
+  t8.$b[1] = { tag: 55 };
+  const s8 = rt.scale(t8, 8);
+  assert.equal(rt.ptr_eq({ $b: s8.$b, $o: 8, $s: s8.$s }, { $b: t8.$b, $o: 1 }), true);
+  assert.equal(rt.ptr_eq({ $b: s8.$b, $o: 8, $s: s8.$s }, { $b: a8.$b, $o: 8 }), true);
+  rt.dealloc(a8, 16, 8);
+});

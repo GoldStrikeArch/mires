@@ -4870,24 +4870,30 @@ impl<'a> JsCx<'a> {
                 }
                 o_id
             };
-            let cond = and(
-                and(
-                    is_typed_array_of(&buf, ctor),
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::unary(UnOp::TypeOf, off.clone()),
-                        jsast::string("number"),
-                    ),
-                ),
-                and(
-                    jsast::binary(BinOp::Ge, off.clone(), jsast::num(0)),
-                    jsast::binary(
-                        BinOp::Le,
-                        offset_plus(&off, length),
-                        jsast::member(buf.clone(), "length"),
-                    ),
-                ),
+            let off_is_nonneg_num = matches!(off, Expr::Num(n) if n.is_finite() && n >= 0.0);
+            let len_check = jsast::binary(
+                BinOp::Le,
+                offset_plus(&off, length),
+                jsast::member(buf.clone(), "length"),
             );
+            let cond = if off_is_nonneg_num {
+                and(is_typed_array_of(&buf, ctor), len_check)
+            } else {
+                and(
+                    and(
+                        is_typed_array_of(&buf, ctor),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, off.clone()),
+                            jsast::string("number"),
+                        ),
+                    ),
+                    and(
+                        jsast::binary(BinOp::Ge, off.clone(), jsast::num(0)),
+                        len_check,
+                    ),
+                )
+            };
             let sub = jsast::method_call(
                 buf.clone(),
                 "subarray",

@@ -5,7 +5,9 @@ use crate::error::Error;
 use crate::ffi::{OsStr, OsString};
 use crate::fmt;
 use crate::io;
+use crate::iter::FusedIterator;
 use crate::path::{Path, PathBuf};
+use crate::str::Split;
 use crate::string::String;
 
 /// Constants describing the target platform.
@@ -86,6 +88,8 @@ impl DoubleEndedIterator for Args {
     }
 }
 
+impl FusedIterator for Args {}
+
 /// An iterator over the OS-string arguments of a process (empty on JS targets).
 #[derive(Debug)]
 pub struct ArgsOs {
@@ -120,6 +124,8 @@ impl DoubleEndedIterator for ArgsOs {
     }
 }
 
+impl FusedIterator for ArgsOs {}
+
 /// An iterator over a snapshot of the environment variables (empty on JS targets).
 #[derive(Debug)]
 pub struct Vars {
@@ -140,6 +146,8 @@ impl Iterator for Vars {
     }
 }
 
+impl FusedIterator for Vars {}
+
 /// An iterator over a snapshot of OS-string environment variables (empty on JS targets).
 #[derive(Debug)]
 pub struct VarsOs {
@@ -159,6 +167,8 @@ impl Iterator for VarsOs {
         (0, Some(0))
     }
 }
+
+impl FusedIterator for VarsOs {}
 
 /// Returns the arguments that this program was started with (empty on JS targets).
 #[must_use]
@@ -216,14 +226,16 @@ pub fn current_dir() -> io::Result<PathBuf> {
 
 /// Changes the current working directory (`Unsupported` on JS targets).
 pub fn set_current_dir<P: AsRef<Path>>(_path: P) -> io::Result<()> {
-    Err(io::Error::unsupported(
+    Err(io::const_error!(
+        io::ErrorKind::Unsupported,
         "set_current_dir is not supported on JavaScript targets",
     ))
 }
 
 /// Returns the full filesystem path of the current running executable (`Unsupported`).
 pub fn current_exe() -> io::Result<PathBuf> {
-    Err(io::Error::unsupported(
+    Err(io::const_error!(
+        io::ErrorKind::Unsupported,
         "current_exe is not supported on JavaScript targets",
     ))
 }
@@ -240,4 +252,75 @@ pub fn temp_dir() -> PathBuf {
 #[inline]
 pub fn home_dir() -> Option<PathBuf> {
     None
+}
+
+/// An iterator that splits an environment variable into paths (`:`-delimited).
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+#[derive(Clone)]
+pub struct SplitPaths<'a> {
+    inner: Split<'a, char>,
+}
+
+impl Iterator for SplitPaths<'_> {
+    type Item = PathBuf;
+
+    #[inline]
+    fn next(&mut self) -> Option<PathBuf> {
+        self.inner.next().map(PathBuf::from)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl FusedIterator for SplitPaths<'_> {}
+
+impl fmt::Debug for SplitPaths<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitPaths").finish_non_exhaustive()
+    }
+}
+
+/// Parses input according to POSIX `:` conventions for the `PATH` environment variable.
+pub fn split_paths<T: AsRef<OsStr> + ?Sized>(unparsed: &T) -> SplitPaths<'_> {
+    let s = unparsed.as_ref().to_str().unwrap_or("");
+    SplitPaths {
+        inner: s.split(':'),
+    }
+}
+
+/// The error type returned from [`join_paths`] when an input path contains `:`.
+#[derive(Debug)]
+pub struct JoinPathsError {
+    _private: (),
+}
+
+impl fmt::Display for JoinPathsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("path segment contains separator `:`")
+    }
+}
+
+impl Error for JoinPathsError {}
+
+/// Joins a collection of paths using the POSIX `:` `PATH` separator.
+pub fn join_paths<I, T>(paths: I) -> Result<OsString, JoinPathsError>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<OsStr>,
+{
+    let mut joined = OsString::new();
+    for (idx, path) in paths.into_iter().enumerate() {
+        let s = path.as_ref();
+        if s.as_encoded_bytes().contains(&b':') {
+            return Err(JoinPathsError { _private: () });
+        }
+        if idx > 0 {
+            joined.push(":");
+        }
+        joined.push(s);
+    }
+    Ok(joined)
 }

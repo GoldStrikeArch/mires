@@ -242,6 +242,39 @@ impl TypedHeapMode {
     }
 }
 
+/// Per-function MIR/JIR semantic flags for World-2 mixed-region / raw-memory auto-routing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct World2FuncFlags {
+    pub(super) has_ptr_mask_or_bitop: bool,
+    pub(super) has_over_aligned: bool,
+    pub(super) has_mixed_scalar_retype: bool,
+}
+
+impl World2FuncFlags {
+    #[inline]
+    pub(super) fn merge(&mut self, other: Self) {
+        self.has_ptr_mask_or_bitop |= other.has_ptr_mask_or_bitop;
+        self.has_over_aligned |= other.has_over_aligned;
+        self.has_mixed_scalar_retype |= other.has_mixed_scalar_retype;
+    }
+
+    #[inline]
+    pub(super) const fn is_all(self) -> bool {
+        self.has_ptr_mask_or_bitop && self.has_over_aligned && self.has_mixed_scalar_retype
+    }
+}
+
+/// Whole-program MIR/JIR semantic demand driving automatic [`World2Mode`] selection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct World2Demand {
+    pub(crate) default_allocator: bool,
+    pub(crate) raw_alloc_non_rc: bool,
+    pub(crate) has_int_to_ptr: bool,
+    pub(crate) has_ptr_mask_or_bitop: bool,
+    pub(crate) has_over_aligned: bool,
+    pub(crate) has_mixed_scalar_retype: bool,
+}
+
 /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum World2Mode {
@@ -255,11 +288,7 @@ pub enum World2Mode {
 }
 
 impl World2Mode {
-    pub(crate) fn compute(
-        default_allocator_opt: bool,
-        non_rc_raw_alloc: bool,
-        has_int_to_ptr: bool,
-    ) -> Self {
+    pub(crate) fn compute(demand: World2Demand) -> Self {
         if let Ok(val) = std::env::var("MIRES_WORLD2_RAW") {
             let trimmed = val.trim();
             if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
@@ -272,7 +301,12 @@ impl World2Mode {
                 return Self::Active { all_raw: false };
             }
         }
-        if default_allocator_opt && non_rc_raw_alloc && has_int_to_ptr {
+        if !demand.default_allocator {
+            return Self::Off;
+        }
+        let raw_alloc_hazard = demand.raw_alloc_non_rc
+            && (demand.has_int_to_ptr || demand.has_over_aligned || demand.has_mixed_scalar_retype);
+        if raw_alloc_hazard || demand.has_ptr_mask_or_bitop {
             Self::Active { all_raw: false }
         } else {
             Self::Off
@@ -832,7 +866,8 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
         .fold(AllocatorProvider::Unknown, |acc, item| {
             acc.merge(item.allocator_provider)
         });
-    let default_opt = opts.is_optimized() && allocator_provider == AllocatorProvider::Default;
+    let default_allocator = allocator_provider == AllocatorProvider::Default;
+    let default_opt = opts.is_optimized() && default_allocator;
     let mut typed_heap_enabled = default_opt;
     let mut skip_rc_alloc_slice = typed_heap_enabled;
     let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
@@ -952,12 +987,15 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                     (BTreeMap::new(), BTreeMap::new())
                 };
             let mut analysis = reach.finalize_plan(FinalizePlanInput {
-                default_opt,
+                default_allocator,
                 eff_non_rc_raw_alloc,
                 native_string_enabled: next_string,
                 native_vec_enabled: next_vec,
                 typed_heap_mode,
             });
+            if debug_enabled() {
+                eprintln!("[heap.w2] world2_mode={:?}", analysis.plan.world2_mode);
+            }
             analysis.plan.identity_free_array_params = identity_free_array_params;
             analysis.windowed_chunk_slice_params = windowed_chunk_slice_params;
             return analysis;
@@ -1114,6 +1152,7 @@ struct HeapReachState<'a, F> {
     has_fallback_byte_retype: bool,
     has_non_rc_fallback_raw_alloc: bool,
     has_int_to_ptr: bool,
+    world2_flags: World2FuncFlags,
     reachable_jir: BTreeSet<JsName>,
     reachable_non_rc_jir: BTreeSet<JsName>,
     addr_taken_items: BTreeSet<JsName>,
@@ -1140,6 +1179,7 @@ pub(super) struct ReachOutcome {
     pub(super) has_fallback_byte_retype: bool,
     pub(super) has_non_rc_fallback_raw_alloc: bool,
     has_int_to_ptr: bool,
+    world2_flags: World2FuncFlags,
     pub(super) reachable_jir: BTreeSet<JsName>,
     pub(super) reachable_non_rc_jir: BTreeSet<JsName>,
     pub(super) addr_taken_items: BTreeSet<JsName>,
@@ -1149,7 +1189,7 @@ pub(super) struct ReachOutcome {
 }
 
 struct FinalizePlanInput {
-    default_opt: bool,
+    default_allocator: bool,
     eff_non_rc_raw_alloc: bool,
     native_string_enabled: bool,
     native_vec_enabled: bool,
@@ -1159,7 +1199,7 @@ struct FinalizePlanInput {
 impl ReachOutcome {
     fn finalize_plan(self, input: FinalizePlanInput) -> HeapAnalysis {
         let FinalizePlanInput {
-            default_opt,
+            default_allocator,
             eff_non_rc_raw_alloc,
             native_string_enabled,
             native_vec_enabled,
@@ -1185,8 +1225,16 @@ impl ReachOutcome {
         let (all_non_adt_boxed, boxed_non_adt_keys) = boxes.boxed_non_adt_keys.into_parts();
         let (all_zst_fields_observed, observed_zst_fields) = boxes.observed_zst_fields.into_parts();
         let has_int_to_ptr = self.has_int_to_ptr || self.has_fallback_fn;
-        let world2_mode =
-            World2Mode::compute(default_opt, effective_raw_alloc.non_rc(), has_int_to_ptr);
+        // Use pre-isolation `self.raw_alloc_reach.non_rc()` so isolated raw arenas/ThinBoxes
+        // still register World-2 demand while Tier-A `Vec`/`Box` fast paths stay active.
+        let world2_mode = World2Mode::compute(World2Demand {
+            default_allocator,
+            raw_alloc_non_rc: self.raw_alloc_reach.non_rc(),
+            has_int_to_ptr,
+            has_ptr_mask_or_bitop: self.world2_flags.has_ptr_mask_or_bitop,
+            has_over_aligned: self.world2_flags.has_over_aligned,
+            has_mixed_scalar_retype: self.world2_flags.has_mixed_scalar_retype,
+        });
         debug_assert_eq!(self.typed_heap_enabled, typed_heap_mode.is_unregistered());
         HeapAnalysis {
             plan: HeapPlan {
@@ -1237,6 +1285,9 @@ impl<'a, F> HeapReachState<'a, F> {
         for ident in reach::native_body_idents(body) {
             if ident == "resolve_addr" {
                 self.has_int_to_ptr = true;
+            }
+            if ident == "ptr_mask" || ident == "ptr_bitop" {
+                self.world2_flags.has_ptr_mask_or_bitop = true;
             }
             if let Some((key, _)) = self.table.get_key_value(ident.as_str()) {
                 self.addr_taken_items.insert(key.clone());
@@ -1417,6 +1468,9 @@ impl<'a, F> HeapReachState<'a, F> {
             if item.js.contains("__rt.resolve_addr(") {
                 self.has_int_to_ptr = true;
             }
+            if item.js.contains("__rt.ptr_mask(") || item.js.contains("__rt.ptr_bitop(") {
+                self.world2_flags.has_ptr_mask_or_bitop = true;
+            }
             if item.js.contains("__rt.alloc(")
                 || item.js.contains("__rt.alloc_zeroed(")
                 || item.js.contains("__rt.realloc(")
@@ -1522,6 +1576,7 @@ impl<'a, F> HeapReachState<'a, F> {
             has_fallback_byte_retype: self.has_fallback_byte_retype,
             has_non_rc_fallback_raw_alloc: self.has_non_rc_fallback_raw_alloc,
             has_int_to_ptr: self.has_int_to_ptr,
+            world2_flags: self.world2_flags,
             reachable_jir: self.reachable_jir,
             reachable_non_rc_jir: self.reachable_non_rc_jir,
             addr_taken_items: self.addr_taken_items,
@@ -1562,6 +1617,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
         has_fallback_byte_retype: false,
         has_non_rc_fallback_raw_alloc: false,
         has_int_to_ptr: false,
+        world2_flags: World2FuncFlags::default(),
         reachable_jir: BTreeSet::new(),
         reachable_non_rc_jir: BTreeSet::new(),
         addr_taken_items: BTreeSet::new(),
@@ -1668,6 +1724,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             vec_internally_accessed: bool,
             hooks: ConversionHookFlags,
             has_int_to_ptr: bool,
+            world2_flags: World2FuncFlags,
             addr_taken_items: BTreeSet<JsName>,
             packed_arr_candidates: BTreeSet<TypeId>,
             packed_arr_disqualified: BTreeSet<TypeId>,
@@ -1713,6 +1770,13 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                 if !local.has_int_to_ptr && scan_func_for_int_to_ptr(func, &interns.types, interns)
                 {
                     local.has_int_to_ptr = true;
+                }
+                if !local.world2_flags.is_all() {
+                    local.world2_flags.merge(scan_func_for_world2_flags(
+                        func,
+                        &interns.types,
+                        interns,
+                    ));
                 }
                 if skip_native_string {
                     if debug_verbose() {
@@ -1771,6 +1835,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             state.native_str_capacity_reachable |= partial.hooks.native_str_capacity;
             state.rc_retype_reachable |= partial.hooks.rc_retype;
             state.has_int_to_ptr |= partial.has_int_to_ptr;
+            state.world2_flags.merge(partial.world2_flags);
             state.addr_taken_items.extend(partial.addr_taken_items);
             state
                 .packed_arr_candidates
@@ -2153,19 +2218,19 @@ fn build_val_defs(func: &Func) -> Vec<Option<&mires_jir_ssa::repr::Op>> {
     defs
 }
 
-fn is_small_const_addr<'a>(
+fn const_u64_of_value<'a>(
     func: &'a Func,
     table: &TypeTable,
     defs_cache: &mut Option<Vec<Option<&'a mires_jir_ssa::repr::Op>>>,
     mut v: mires_jir_ssa::repr::ValueId,
-) -> bool {
+) -> Option<u64> {
     let defs = defs_cache.get_or_insert_with(|| build_val_defs(func));
     for _ in 0..8 {
-        let Some(def) = defs.get(v.0 as usize).copied().flatten() else {
-            return false;
-        };
+        let def = defs.get(v.0 as usize).copied().flatten()?;
         match &def.kind {
-            OpKind::Const(ConstTree::Scalar { bits, .. }) => return *bits < 4096,
+            OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                return u64::try_from(*bits).ok();
+            }
             OpKind::Copy(src) | OpKind::Move(src) => v = *src,
             OpKind::Cast {
                 kind: CastKind::Subtype,
@@ -2183,10 +2248,272 @@ fn is_small_const_addr<'a>(
             {
                 v = *src;
             }
-            _ => return false,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_small_const_addr<'a>(
+    func: &'a Func,
+    table: &TypeTable,
+    defs_cache: &mut Option<Vec<Option<&'a mires_jir_ssa::repr::Op>>>,
+    v: mires_jir_ssa::repr::ValueId,
+) -> bool {
+    const_u64_of_value(func, table, defs_cache, v).is_some_and(|bits| bits < 4096)
+}
+
+fn ty_or_pointee_over_aligned(table: &TypeTable, ty: TypeId) -> bool {
+    if table
+        .get(ty)
+        .and_then(|d| d.layout.align())
+        .is_some_and(|a| a > 16)
+    {
+        return true;
+    }
+    if let Some(pt) = peel_ptr_pointee(table, ty) {
+        if table
+            .get(pt)
+            .and_then(|d| d.layout.align())
+            .is_some_and(|a| a > 16)
+        {
+            return true;
         }
     }
     false
+}
+
+/// Bit class (`0..=5`) for multi-byte scalar types (`u16/i16`, `u32/i32/char`, `u64/i64`,
+/// `u128/i128`, `f32`, `f64`). Sign-only pairs (`u32`/`i32`) share a class so ordinary signedness
+/// casts do not register as mixed-width/float reinterpretation.
+fn multi_byte_scalar_class(table: &TypeTable, ty: TypeId) -> Option<u8> {
+    match value::kind(table, table.peeled(ty)) {
+        Some(TypeKind::Integer {
+            width: IntWidth::W16,
+            ..
+        }) => Some(0),
+        Some(
+            TypeKind::Integer {
+                width: IntWidth::W32,
+                ..
+            }
+            | TypeKind::Char,
+        ) => Some(1),
+        Some(TypeKind::Integer {
+            width: IntWidth::W64,
+            ..
+        }) => Some(2),
+        Some(TypeKind::Integer {
+            width: IntWidth::W128,
+            ..
+        }) => Some(3),
+        Some(TypeKind::Float(FloatWidth::F32)) => Some(4),
+        Some(TypeKind::Float(FloatWidth::F64)) => Some(5),
+        _ => None,
+    }
+}
+
+fn scalar_ptr_pointee(table: &TypeTable, ty: TypeId, is_transmute: bool) -> Option<TypeId> {
+    let pt = value::pointee_of(table, ty)
+        .or_else(|| is_transmute.then(|| peel_ptr_pointee(table, ty)).flatten())?;
+    let peeled = table.peeled(pt);
+    Some(match value::kind(table, peeled) {
+        Some(TypeKind::Slice(elem)) => table.peeled(*elem),
+        _ => peeled,
+    })
+}
+
+fn classify_scalar_ptr_cast(
+    table: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    is_transmute: bool,
+    byte_to_scalar_mask: &mut u8,
+) -> bool {
+    let (Some(from_pt), Some(to_pt)) = (
+        scalar_ptr_pointee(table, from, is_transmute),
+        scalar_ptr_pointee(table, to, is_transmute),
+    ) else {
+        return false;
+    };
+    let Some(to_class) = multi_byte_scalar_class(table, to_pt) else {
+        return false;
+    };
+    if let Some(from_class) = multi_byte_scalar_class(table, from_pt) {
+        return from_class != to_class;
+    }
+    if value::size_of(table, from_pt) == Some(1) && !table.is_indirect(from_pt) {
+        *byte_to_scalar_mask |= 1u8 << to_class;
+        return byte_to_scalar_mask.count_ones() >= 2;
+    }
+    false
+}
+
+fn raw_alloc_align_arg_index(name: &str) -> Option<usize> {
+    if !is_raw_alloc_shim_name(name) {
+        return None;
+    }
+    if name.contains("__rust_realloc") || name.contains("__rust_dealloc") {
+        Some(2)
+    } else {
+        Some(1)
+    }
+}
+
+/// Scans reachable ops in `func` for general World-2 semantic demands (`ptr_mask`/atomic pointer
+/// bitops, `>16B` over-aligned types or raw allocations, and multi-width or int↔float scalar
+/// pointer reinterpretation).
+pub(super) fn scan_func_for_world2_flags(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> World2FuncFlags {
+    let mut flags = World2FuncFlags::default();
+    let mut defs_cache = None;
+    let mut byte_to_scalar_mask = 0u8;
+
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        if !flags.has_over_aligned {
+            for &param in &block.params {
+                if ty_or_pointee_over_aligned(table, func.values[param].ty) {
+                    flags.has_over_aligned = true;
+                    break;
+                }
+            }
+        }
+        for op in block.all_ops() {
+            if !flags.has_over_aligned
+                && op
+                    .result
+                    .is_some_and(|r| ty_or_pointee_over_aligned(table, func.values[r].ty))
+            {
+                flags.has_over_aligned = true;
+            }
+            match &op.kind {
+                OpKind::Intrinsic { name, types, .. } => {
+                    let Some(iname) = interns.str(*name) else {
+                        continue;
+                    };
+                    if !flags.has_ptr_mask_or_bitop {
+                        if iname == "ptr_mask" {
+                            flags.has_ptr_mask_or_bitop = true;
+                        } else if let Some(rest) = iname.strip_prefix("atomic_") {
+                            let stem = rest.split('_').next().unwrap_or(rest);
+                            if matches!(stem, "and" | "nand" | "or" | "xor" | "xadd" | "xsub")
+                                && types.first().is_some_and(|t| value::is_raw(table, *t))
+                            {
+                                flags.has_ptr_mask_or_bitop = true;
+                            }
+                        }
+                    }
+                    if !flags.has_mixed_scalar_retype
+                        && matches!(iname, "transmute" | "transmute_unchecked")
+                        && types.len() >= 2
+                        && classify_scalar_ptr_cast(
+                            table,
+                            types[0],
+                            types[1],
+                            true,
+                            &mut byte_to_scalar_mask,
+                        )
+                    {
+                        flags.has_mixed_scalar_retype = true;
+                    }
+                }
+                OpKind::Cast { kind, from, to, .. } => {
+                    if !flags.has_over_aligned
+                        && (ty_or_pointee_over_aligned(table, *from)
+                            || ty_or_pointee_over_aligned(table, *to))
+                    {
+                        flags.has_over_aligned = true;
+                    }
+                    if !flags.has_mixed_scalar_retype
+                        && matches!(
+                            kind,
+                            CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute
+                        )
+                        && classify_scalar_ptr_cast(
+                            table,
+                            *from,
+                            *to,
+                            *kind == CastKind::Transmute,
+                            &mut byte_to_scalar_mask,
+                        )
+                    {
+                        flags.has_mixed_scalar_retype = true;
+                    }
+                }
+                OpKind::Aggregate { ty, .. } => {
+                    if !flags.has_over_aligned && ty_or_pointee_over_aligned(table, *ty) {
+                        flags.has_over_aligned = true;
+                    }
+                }
+                OpKind::CellAlloc(cell)
+                | OpKind::CellLoad(cell)
+                | OpKind::CellStore { cell, .. } => {
+                    if !flags.has_over_aligned
+                        && func
+                            .cells
+                            .get(*cell)
+                            .is_some_and(|c| ty_or_pointee_over_aligned(table, c.ty))
+                    {
+                        flags.has_over_aligned = true;
+                    }
+                }
+                OpKind::BorrowView { root, .. }
+                | OpKind::RawView { root, .. }
+                | OpKind::Drop { root, .. } => {
+                    if !flags.has_over_aligned
+                        && func
+                            .root_ty(*root)
+                            .is_some_and(|root_ty| ty_or_pointee_over_aligned(table, root_ty))
+                    {
+                        flags.has_over_aligned = true;
+                    }
+                }
+                OpKind::Call { callee, args, .. } => match callee {
+                    RCallee::Runtime { member, .. } => {
+                        if matches!(interns.str(*member), Some("ptr_mask" | "ptr_bitop")) {
+                            flags.has_ptr_mask_or_bitop = true;
+                        }
+                    }
+                    RCallee::Direct { link_name, .. } if !flags.has_over_aligned => {
+                        if let Some(align_idx) =
+                            interns.str(*link_name).and_then(raw_alloc_align_arg_index)
+                        {
+                            if args.get(align_idx).is_some_and(|a| {
+                                const_u64_of_value(func, table, &mut defs_cache, *a)
+                                    .is_some_and(|align| align > 16)
+                            }) {
+                                flags.has_over_aligned = true;
+                            }
+                        }
+                    }
+                    RCallee::Foreign { symbol, .. } if !flags.has_over_aligned => {
+                        if let Some(align_idx) =
+                            interns.str(*symbol).and_then(raw_alloc_align_arg_index)
+                        {
+                            if args.get(align_idx).is_some_and(|a| {
+                                const_u64_of_value(func, table, &mut defs_cache, *a)
+                                    .is_some_and(|align| align > 16)
+                            }) {
+                                flags.has_over_aligned = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            if flags.is_all() {
+                return flags;
+            }
+        }
+    }
+    flags
 }
 
 /// Soundly detects whether any reachable operation in `func` can construct a pointer from an

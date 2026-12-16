@@ -8,15 +8,19 @@ use crate::ops::{Add, AddAssign, Sub, SubAssign};
 pub use core_crate::time::{Duration, TryFromFloatSecsError};
 
 struct MonotonicClock {
-    last: Cell<Duration>,
+    last_secs: Cell<i64>,
+    last_nanos: Cell<u32>,
 }
 
 // SAFETY: `mires` targets single-threaded JS execution (`singlethread = true`).
 unsafe impl Sync for MonotonicClock {}
 
 static LAST_INSTANT: MonotonicClock = MonotonicClock {
-    last: Cell::new(Duration::ZERO),
+    last_secs: Cell::new(0),
+    last_nanos: Cell::new(0),
 };
+
+const NANOS_PER_SEC: u32 = 1_000_000_000;
 
 #[inline]
 fn u128_nanos_to_duration(nanos: u128) -> Duration {
@@ -40,19 +44,35 @@ fn ms_to_duration(ms: f64) -> Duration {
 }
 
 /// A measurement of a monotonically nondecreasing clock, backed by JS `performance.now()`.
+///
+/// Stored as normalized signed `(secs, nanos)` (`0 <= nanos < 1_000_000_000`) so
+/// `Instant::now() - Duration::from_secs(1)` remains representable even immediately
+/// after process startup when `performance.now() < 1000ms`, while extreme `Duration`
+/// additions still overflow cleanly.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Instant(Duration);
+pub struct Instant {
+    secs: i64,
+    nanos: u32,
+}
 
 impl Instant {
     /// Returns an instant corresponding to "now", clamped monotonically so it never moves backwards.
     #[must_use]
     #[inline]
     pub fn now() -> Instant {
-        let now = ms_to_duration(crate::sys::now_ms());
-        let prev = LAST_INSTANT.last.get();
+        let dur = ms_to_duration(crate::sys::now_ms());
+        let now = Instant {
+            secs: i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+            nanos: dur.subsec_nanos(),
+        };
+        let prev = Instant {
+            secs: LAST_INSTANT.last_secs.get(),
+            nanos: LAST_INSTANT.last_nanos.get(),
+        };
         let clamped = if now < prev { prev } else { now };
-        LAST_INSTANT.last.set(clamped);
-        Instant(clamped)
+        LAST_INSTANT.last_secs.set(clamped.secs);
+        LAST_INSTANT.last_nanos.set(clamped.nanos);
+        clamped
     }
 
     /// Returns the amount of time elapsed from another instant to this one,
@@ -68,7 +88,22 @@ impl Instant {
     #[must_use]
     #[inline]
     pub fn checked_duration_since(&self, earlier: Instant) -> Option<Duration> {
-        self.0.checked_sub(earlier.0)
+        if *self < earlier {
+            return None;
+        }
+        let (secs_u128, nanos) = if self.nanos >= earlier.nanos {
+            (
+                i128::from(self.secs) - i128::from(earlier.secs),
+                self.nanos - earlier.nanos,
+            )
+        } else {
+            (
+                i128::from(self.secs) - i128::from(earlier.secs) - 1,
+                self.nanos + NANOS_PER_SEC - earlier.nanos,
+            )
+        };
+        let secs = u64::try_from(secs_u128).ok()?;
+        Some(Duration::new(secs, nanos))
     }
 
     /// Returns the amount of time elapsed from another instant to this one,
@@ -76,7 +111,8 @@ impl Instant {
     #[must_use]
     #[inline]
     pub fn saturating_duration_since(&self, earlier: Instant) -> Duration {
-        self.0.saturating_sub(earlier.0)
+        self.checked_duration_since(earlier)
+            .unwrap_or(Duration::ZERO)
     }
 
     /// Returns the amount of time elapsed since this instant was created.
@@ -90,14 +126,30 @@ impl Instant {
     #[must_use]
     #[inline]
     pub fn checked_add(&self, duration: Duration) -> Option<Instant> {
-        self.0.checked_add(duration).map(Instant)
+        let add_secs = i64::try_from(duration.as_secs()).ok()?;
+        let mut secs = self.secs.checked_add(add_secs)?;
+        let mut nanos = self.nanos + duration.subsec_nanos();
+        if nanos >= NANOS_PER_SEC {
+            nanos -= NANOS_PER_SEC;
+            secs = secs.checked_add(1)?;
+        }
+        Some(Instant { secs, nanos })
     }
 
     /// Returns `Some(t)` where `t` is the time `self - duration`, if representable.
     #[must_use]
     #[inline]
     pub fn checked_sub(&self, duration: Duration) -> Option<Instant> {
-        self.0.checked_sub(duration).map(Instant)
+        let sub_secs = i64::try_from(duration.as_secs()).ok()?;
+        let mut secs = self.secs.checked_sub(sub_secs)?;
+        let sub_nanos = duration.subsec_nanos();
+        let nanos = if self.nanos >= sub_nanos {
+            self.nanos - sub_nanos
+        } else {
+            secs = secs.checked_sub(1)?;
+            self.nanos + NANOS_PER_SEC - sub_nanos
+        };
+        Some(Instant { secs, nanos })
     }
 }
 

@@ -4183,11 +4183,7 @@ mod tests {
                if (!slot || slot.$b !== panicVec.buf || slot.$o !== i) throw new Error('ind panic boxes');\n\
              }}\n"
         );
-        let output = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("spawn node");
+        let output = test_node::run(test_node::Node::Stdin(&script)).expect("spawn node");
         assert!(
             output.status.success(),
             "node verification of monomorphized slice_sort failed:\nstdout:\n{}\nstderr:\n{}",

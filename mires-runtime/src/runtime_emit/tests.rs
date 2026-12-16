@@ -2558,6 +2558,7 @@ fn window_fresh_and_blocks_elisions_prune_dead_subsystems_and_run_soundly_in_nod
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
             elide_window_slots: true,
+            ..Default::default()
         },
     )
     .expect("emit copy without windows");
@@ -2577,6 +2578,7 @@ fn window_fresh_and_blocks_elisions_prune_dead_subsystems_and_run_soundly_in_nod
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
             elide_window_slots: true,
+            ..Default::default()
         },
     )
     .expect("emit copy with pod_window_slot");
@@ -2607,6 +2609,7 @@ fn window_fresh_and_blocks_elisions_prune_dead_subsystems_and_run_soundly_in_nod
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
             elide_window_slots: true,
+            ..Default::default()
         },
     )
     .expect("emit no-blocks closure");
@@ -2654,6 +2657,7 @@ fn window_fresh_and_blocks_elisions_prune_dead_subsystems_and_run_soundly_in_nod
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
             elide_window_slots: true,
+            ..Default::default()
         },
     )
     .expect("emit typed-only closure");
@@ -2716,6 +2720,413 @@ fn window_fresh_and_blocks_elisions_prune_dead_subsystems_and_run_soundly_in_nod
     assert!(
         out.status.success(),
         "node check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn bv_enable_modular_pruning_drops_unused_subsystems() {
+    let opts = RuntimeBundleOptions {
+        minify: true,
+        box_sym_mode: BoxSymMode::FastDirect,
+        elide_window_slots: true,
+        elide_signed_byte_views: false,
+        include_devtools_formatters: false,
+    };
+    let opts_no_sign = RuntimeBundleOptions {
+        elide_signed_byte_views: true,
+        ..opts
+    };
+
+    // 1. Minimal `_bv_enable` alongside raw-alloc + hashbrown-like helpers (no `addr`, no
+    //    `unscale_scalar`, no `scale_scalar`, no `pod_byte_view`, no `thin`, no `erase`, no
+    //    `realloc`, no `_extract_field_back`): must prune `addr` subsystem, `_scalar_view` /
+    //    `_dv_view`, `_byte_view`, `_pod_byte_view`, `_unwrap_view`, and (when
+    //    `elide_signed_byte_views: true`) `byte_sign` / `_sign_views` / `_sign_view_of`.
+    let base_members = [
+        "alloc",
+        "dealloc",
+        "unscale",
+        "write_bytes",
+        "copy_nonoverlapping",
+        "slice_from_parts",
+        "byte_slice_ref",
+        "read_byte",
+        "write_byte",
+        "read_array",
+        "scale",
+        "tail_ref",
+    ];
+    let without_bv = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&base_members),
+        RuntimeFormat::EsmModule,
+        opts,
+    )
+    .expect("emit without _bv_enable");
+    let mut with_bv_set = set(&base_members);
+    with_bv_set.insert("_bv_enable".to_owned());
+    let with_bv = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &with_bv_set,
+        RuntimeFormat::EsmModule,
+        opts,
+    )
+    .expect("emit with _bv_enable");
+    let with_bv_no_sign = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &with_bv_set,
+        RuntimeFormat::EsmModule,
+        opts_no_sign,
+    )
+    .expect("emit with _bv_enable + elide_signed_byte_views");
+
+    for dead in [
+        "addr",
+        "_addr_resolve",
+        "_addr_mint",
+        "_scalar_view",
+        "_dv_view",
+        "_arr_scalar_proxy",
+        "_byte_view",
+        "_byte_views",
+        "_byte_view_of",
+        "_pod_byte_view",
+        "_unwrap_view",
+    ] {
+        assert!(
+            !with_bv.names.iter().any(|n| n == dead),
+            "modular _bv_enable without scalar/addr/thin callers must prune `{dead}`: {:?}",
+            with_bv.names
+        );
+    }
+    for dead_sign in ["byte_sign", "_sign_views", "_sign_view_of"] {
+        assert!(
+            !with_bv_no_sign.names.iter().any(|n| n == dead_sign),
+            "elide_signed_byte_views must prune `{dead_sign}`: {:?}",
+            with_bv_no_sign.names
+        );
+    }
+    assert!(
+        !with_bv_no_sign.source.contains("_bv_has_"),
+        "all _bv_has_* knobs must fold away in minified output"
+    );
+
+    let delta = with_bv.source.len() as isize - without_bv.source.len() as isize;
+    let delta_no_sign = with_bv_no_sign.source.len() as isize - without_bv.source.len() as isize;
+    let extra_members: Vec<&String> = with_bv_no_sign
+        .names
+        .iter()
+        .filter(|n| !without_bv.names.contains(*n))
+        .collect();
+    eprintln!(
+        "[bv-size] no_bv={} B ({} members) | with_bv={} B ({:+} B) | no_sign={} B ({:+} B, extra={:?})",
+        without_bv.source.len(),
+        without_bv.names.len(),
+        with_bv.source.len(),
+        delta,
+        with_bv_no_sign.source.len(),
+        delta_no_sign,
+        extra_members,
+    );
+
+    // 2. Adding `ptr_eq` + `erase` + `realloc` + `thin` (realistic larger program with `_bv_enable`).
+    let mut larger = set(&base_members);
+    larger.extend(
+        ["ptr_eq", "erase", "realloc", "thin"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+    let larger_no_bv = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &larger,
+        RuntimeFormat::EsmModule,
+        opts,
+    )
+    .expect("emit larger without _bv_enable");
+    let mut larger_bv_set = larger.clone();
+    larger_bv_set.insert("_bv_enable".to_owned());
+    let larger_with_bv = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &larger_bv_set,
+        RuntimeFormat::EsmModule,
+        opts,
+    )
+    .expect("emit larger with _bv_enable");
+    let larger_no_sign = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &larger_bv_set,
+        RuntimeFormat::EsmModule,
+        opts_no_sign,
+    )
+    .expect("emit larger with _bv_enable + elide_signed_byte_views");
+    for dead_sign in ["byte_sign", "_sign_views", "_sign_view_of"] {
+        assert!(
+            !larger_no_sign.names.iter().any(|n| n == dead_sign),
+            "larger bundle with elide_signed_byte_views must prune `{dead_sign}`"
+        );
+    }
+    let extra_larger: Vec<&String> = larger_no_sign
+        .names
+        .iter()
+        .filter(|n| !larger_no_bv.names.contains(*n))
+        .collect();
+    eprintln!(
+        "[bv-size-larger] no_bv={} B ({} members) | with_bv={} B ({:+} B) | no_sign={} B ({:+} B, extra={:?})",
+        larger_no_bv.source.len(),
+        larger_no_bv.names.len(),
+        larger_with_bv.source.len(),
+        larger_with_bv.source.len() as isize - larger_no_bv.source.len() as isize,
+        larger_no_sign.source.len(),
+        larger_no_sign.source.len() as isize - larger_no_bv.source.len() as isize,
+        extra_larger,
+    );
+
+    // 3. `tail_ref` + `_bv_enable` without `_extract_field_back` / `box` / `addr` / `ptr_eq` must
+    //    prune `_boxes` (`_bv_enable` no longer forces `_boxes` via `TAIL_REF_BOXES_READERS`).
+    let tail_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["alloc", "dealloc", "tail_ref", "_bv_enable"]),
+        RuntimeFormat::EsmModule,
+        opts_no_sign,
+    )
+    .expect("emit tail_ref + _bv_enable");
+    assert!(
+        !tail_only.names.iter().any(|n| n == "_boxes"),
+        "tail_ref + _bv_enable without _extract_field_back must prune `_boxes`: {:?}",
+        tail_only.names
+    );
+
+    // 4. `realloc` + `_bv_enable` without `scale_scalar` / `unscale_scalar` / `pod_byte_view` /
+    //    `erase` must prune `_byte_view`.
+    let realloc_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["alloc", "realloc", "dealloc", "write_bytes", "_bv_enable"]),
+        RuntimeFormat::EsmModule,
+        opts_no_sign,
+    )
+    .expect("emit realloc + _bv_enable");
+    assert!(
+        !realloc_only.names.iter().any(|n| n == "_byte_view"),
+        "realloc + _bv_enable without scalar byte views must prune `_byte_view`: {:?}",
+        realloc_only.names
+    );
+
+    // 5. Explicit `byte_sign` in `direct` must STILL retain `byte_sign` even if
+    //    `elide_signed_byte_views: true`.
+    let mut explicit_sign = with_bv_set.clone();
+    explicit_sign.insert("byte_sign".to_owned());
+    let kept_sign = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &explicit_sign,
+        RuntimeFormat::EsmModule,
+        opts_no_sign,
+    )
+    .expect("emit explicit byte_sign");
+    assert!(
+        kept_sign.names.iter().any(|n| n == "byte_sign"),
+        "explicit byte_sign must never be elided"
+    );
+
+    // 6. Execute modular minified `_bv_enable` (both `elide_signed_byte_views: true` and `false`)
+    //    in Node to verify live runtime semantics across split blocks and in-place retyped blocks.
+    let dir = std::env::temp_dir().join(format!(
+        "mires_rt_bv_modular_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let shim_no_sign_path = dir.join("shim_no_sign.mjs");
+    let shim_sign_path = dir.join("shim_sign.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(&shim_no_sign_path, &larger_no_sign.source).expect("write shim_no_sign.mjs");
+    fs::write(&shim_sign_path, &larger_with_bv.source).expect("write shim_sign.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "import * as rt from 'file://{url_no_sign}';\n\
+             import * as rtSign from 'file://{url_sign}';\n\
+             rt._bv_enable;\n\
+             const raw = rt.alloc(96, 8);\n\
+             const ctrl = {{ $b: raw.$b, $o: 64 }};\n\
+             rt.write_bytes(ctrl, 0xff, 32);\n\
+             const dataEnd = rt.unscale(ctrl, 8);\n\
+             dataEnd.$b[7] = {{ k: 1 }};\n\
+             if (!rt.ptr_eq(dataEnd, ctrl)) throw new Error('split ptr_eq mismatch');\n\
+             const bsr = rt.byte_slice_ref({{ $b: raw.$b, $o: 64, $l: 32 }});\n\
+             if (rt.read_byte({{ $b: bsr.$b, $o: bsr.$o }}) !== 0xff) throw new Error('bsr read mismatch');\n\
+             rt.dealloc(raw, 96, 8);\n\
+             const raw2 = rt.alloc(32, 8);\n\
+             const typed = rt.unscale(raw2, 8);\n\
+             typed.$b[0] = {{ v: 7 }};\n\
+             if (!rt.ptr_eq(raw2, typed)) throw new Error('retyped ptr_eq mismatch');\n\
+             const back = rt.thin(raw2, 8);\n\
+             if (back.$b !== typed.$b || back.$o !== 0) throw new Error('retyped thin mismatch');\n\
+             let threw = false;\n\
+             try {{ rt.byte_slice_ref({{ $b: raw2.$b, $o: 0, $l: 8 }}); }} catch {{ threw = true; }}\n\
+             if (!threw) throw new Error('non-scalar retyped byte_slice_ref must abort');\n\
+             rt.dealloc(raw2, 32, 8);\n\
+             rtSign._bv_enable;\n\
+             const sraw = rtSign.alloc(8, 1);\n\
+             rtSign.write_bytes(sraw, 0xfe, 8);\n\
+             const i8s = rtSign.slice_from_parts(sraw, 8, -1);\n\
+             if (rtSign.read_byte({{ $b: i8s.$b, $o: i8s.$o }}, true) !== -2) throw new Error('i8 slice mismatch');\n\
+             rtSign.dealloc(sraw, 8, 1);\n",
+            url_no_sign = shim_no_sign_path.display(),
+            url_sign = shim_sign_path.display(),
+        ),
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node modular _bv_enable check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn devtools_formatters_emit_zero_bytes_by_default_and_register_when_enabled() {
+    assert!(!RuntimeBundleOptions::default().include_devtools_formatters);
+
+    // 1. `_install_devtools_formatters` is self-contained (zero transitive runtime dependencies).
+    let dev_only_closure = runtime_shim::helper_closure(&set(&[DEVTOOLS_FORMATTERS_MEMBER]));
+    assert_eq!(dev_only_closure, set(&[DEVTOOLS_FORMATTERS_MEMBER]));
+
+    // 2. Default (`include_devtools_formatters: false`) emits 0 bytes across every format.
+    let release_direct = set(&["alloc", "dealloc", "bstr_in", "slice_from_parts"]);
+    for format in [
+        RuntimeFormat::Script,
+        RuntimeFormat::EsmModule,
+        RuntimeFormat::InlinePrelude,
+    ] {
+        for minify in [false, true] {
+            let emitted = bundle::emit_minimal_shim_from_with_options(
+                runtime_shim::shim(),
+                &release_direct,
+                format,
+                RuntimeBundleOptions {
+                    minify,
+                    include_devtools_formatters: false,
+                    ..Default::default()
+                },
+            )
+            .expect("emit default minimal shim");
+            assert!(
+                !emitted
+                    .names
+                    .iter()
+                    .any(|n| n == DEVTOOLS_FORMATTERS_MEMBER),
+                "default options must never include {DEVTOOLS_FORMATTERS_MEMBER}: {:?}",
+                emitted.names
+            );
+            assert!(
+                !emitted.source.contains("devtoolsFormatters")
+                    && !emitted.source.contains("mires.devtools-formatter"),
+                "default options must emit 0 bytes of devtools formatters ({format:?}, minify={minify})"
+            );
+        }
+    }
+    let direct_release = emit_inline_direct_prelude_with_options(
+        &release_direct,
+        &BTreeSet::new(),
+        RuntimeBundleOptions {
+            minify: true,
+            include_devtools_formatters: false,
+            ..Default::default()
+        },
+    )
+    .expect("emit direct release prelude");
+    assert!(
+        !direct_release.source.contains("devtoolsFormatters")
+            && !direct_release.source.contains("mires.devtools-formatter"),
+        "direct release prelude must emit 0 bytes of devtools formatters"
+    );
+
+    // 3. `include_devtools_formatters: true` emits valid JS even for empty `direct`, across
+    //    Script, EsmModule, InlinePrelude, and InlineDirect, and registers `devtoolsFormatters`
+    //    idempotently in Node.
+    let dev_opts = RuntimeBundleOptions {
+        include_devtools_formatters: true,
+        ..Default::default()
+    };
+    let dev_inline_empty =
+        emit_minimal_shim_with_options(&BTreeSet::new(), RuntimeFormat::InlinePrelude, dev_opts)
+            .expect("emit dev inline prelude for empty direct");
+    assert!(
+        dev_inline_empty.contains("devtoolsFormatters"),
+        "dev inline prelude must include devtools formatters:\n{dev_inline_empty}"
+    );
+    let dev_esm =
+        emit_minimal_shim_with_options(&set(&["bstr_in"]), RuntimeFormat::EsmModule, dev_opts)
+            .expect("emit dev esm");
+    assert!(dev_esm.contains("devtoolsFormatters"));
+    let dev_direct_min = emit_inline_direct_prelude_with_options(
+        &set(&["bstr_in"]),
+        &BTreeSet::new(),
+        RuntimeBundleOptions {
+            minify: true,
+            include_devtools_formatters: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit minified dev direct prelude");
+    assert!(dev_direct_min.source.contains("devtoolsFormatters"));
+    assert_eq!(
+        dev_direct_min
+            .member_idents
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        set(&["bstr_in"])
+    );
+
+    let dir = temp_dir("devtools-formatters");
+    let inline_path = dir.join("dev_inline.mjs");
+    let esm_path = dir.join("dev_esm.mjs");
+    let direct_path = dir.join("dev_direct.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &inline_path,
+        format!("{dev_inline_empty}\nexport const rt = __rt;\n"),
+    )
+    .expect("write dev_inline.mjs");
+    fs::write(&esm_path, &dev_esm).expect("write dev_esm.mjs");
+    fs::write(&direct_path, &dev_direct_min.source).expect("write dev_direct.mjs");
+    fs::write(
+        &check_path,
+        "import './dev_inline.mjs';\n\
+         import * as esmRt from './dev_esm.mjs';\n\
+         import './dev_direct.mjs';\n\
+         if (!Array.isArray(globalThis.devtoolsFormatters) || globalThis.devtoolsFormatters.length !== 1) {\n\
+           throw new Error('expected exactly 1 idempotent formatter, got ' + JSON.stringify(globalThis.devtoolsFormatters?.length));\n\
+         }\n\
+         const fmt = globalThis.devtoolsFormatters[0];\n\
+         const h1 = JSON.stringify(fmt.header({ TAG: 'Some', _0: 42 }));\n\
+         if (!h1.includes('Some') || !h1.includes('42')) throw new Error('bad enum header: ' + h1);\n\
+         const h2 = fmt.header({ $b: new Uint8Array([104, 105]), $o: 0, $l: 2 });\n\
+         if (!Array.isArray(h2) || h2[2][2] !== '&[u8; 2]' || h2[4][2] !== '\"hi\"') throw new Error('bad utf8 slice header: ' + JSON.stringify(h2));\n\
+         if (fmt.header({ plain: 1 }) !== null) throw new Error('must not hijack plain objects');\n\
+         if (esmRt.bstr_in('ok') !== 'ok') throw new Error('esmRt bstr_in failed');\n",
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node devtools formatters runtime check failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );

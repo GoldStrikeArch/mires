@@ -4900,3 +4900,318 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
         );
     }
 }
+
+#[test]
+fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_collision() {
+    use mires_object::jir::types::FloatWidth;
+
+    let mut interns = Interns::new();
+    let s_0 = interns.intern_str("_0");
+    let s_0f = interns.intern_str("_0$f");
+    let s_f64 = interns.intern_str("F64");
+    let s_u64 = interns.intern_str("U64");
+    let s_i64 = interns.intern_str("I64");
+
+    let t_unit = TypeId(0);
+    let t_f64 = TypeId(1);
+    let t_u64 = TypeId(2);
+    let t_i64 = TypeId(3);
+    let t_parser_num = TypeId(10);
+    let t_pure_f64_pair = TypeId(11);
+    let t_exported_num = TypeId(12);
+    let t_colliding = TypeId(13);
+
+    interns.intern_type(unit_desc(t_unit));
+    interns.intern_type(TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_f64),
+    });
+    let mut u64_js = base_facts(t_u64);
+    u64_js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W64,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_u64,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: u64_js,
+    });
+    let mut i64_js = base_facts(t_i64);
+    i64_js.int = Some(IntFacts {
+        signed: true,
+        width: IntWidth::W64,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_i64,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W64,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: i64_js,
+    });
+
+    let mk_enum = |id: TypeId, hash: u64, variants: Vec<VariantDescriptor>| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js,
+        }
+    };
+
+    let f_desc = |k, ty| FieldDescriptor {
+        key: FieldKey::Name(k),
+        ty,
+        offset: 8,
+    };
+
+    // 1. Mixed F64(f64) | U64(u64) | I64(i64) on `_0`: F64 splits to `_0$f`, U64/I64 keep `_0`.
+    interns.intern_type(mk_enum(
+        t_parser_num,
+        901,
+        vec![
+            VariantDescriptor {
+                name: s_f64,
+                fields: vec![f_desc(s_0, t_f64)],
+                logical_discr: 0,
+            },
+            VariantDescriptor {
+                name: s_u64,
+                fields: vec![f_desc(s_0, t_u64)],
+                logical_discr: 1,
+            },
+            VariantDescriptor {
+                name: s_i64,
+                fields: vec![f_desc(s_0, t_i64)],
+                logical_discr: 2,
+            },
+        ],
+    ));
+
+    // 2. Pure float tuple enum A(f64) | B(f64) on `_0`: both rename `_0` -> `_0$f`.
+    interns.intern_type(mk_enum(
+        t_pure_f64_pair,
+        902,
+        vec![
+            VariantDescriptor {
+                name: s_f64,
+                fields: vec![f_desc(s_0, t_f64)],
+                logical_discr: 0,
+            },
+            VariantDescriptor {
+                name: s_u64,
+                fields: vec![f_desc(s_0, t_f64)],
+                logical_discr: 1,
+            },
+        ],
+    ));
+
+    // 3. Exported enum with F64(f64) | U64(u64): stays Tag with untouched `_0`.
+    interns.intern_type(mk_enum(
+        t_exported_num,
+        903,
+        vec![
+            VariantDescriptor {
+                name: s_f64,
+                fields: vec![f_desc(s_0, t_f64)],
+                logical_discr: 0,
+            },
+            VariantDescriptor {
+                name: s_u64,
+                fields: vec![f_desc(s_0, t_u64)],
+                logical_discr: 1,
+            },
+        ],
+    ));
+
+    // 4. Colliding `_0$f` already present on another variant: fails closed (keeps `_0`).
+    interns.intern_type(mk_enum(
+        t_colliding,
+        904,
+        vec![
+            VariantDescriptor {
+                name: s_f64,
+                fields: vec![f_desc(s_0, t_f64)],
+                logical_discr: 0,
+            },
+            VariantDescriptor {
+                name: s_u64,
+                fields: vec![f_desc(s_0, t_u64), f_desc(s_0f, t_i64)],
+                logical_discr: 1,
+            },
+        ],
+    ));
+
+    let shared = Arc::new(interns);
+    let fn_internal = JsName::new("internal_user".to_owned());
+    let fn_export = JsName::new("exported_user".to_owned());
+
+    let mk_fn_item = |name: JsName, hash: u64, linkage: Linkage, tys: &[TypeId], ret: TypeId| {
+        let mut locals = vec![crate::jir::semantic::Local {
+            ty: ret,
+            role: crate::jir::semantic::LocalRole::Return,
+        }];
+        for &ty in tys {
+            locals.push(crate::jir::semantic::Local {
+                ty,
+                role: crate::jir::semantic::LocalRole::Temporary,
+            });
+        }
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        };
+        let body = Body::Function(FnBody {
+            item: item_id,
+            locals: mires_object::index_vec::IndexVec::from(locals),
+            blocks: mires_object::index_vec::IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: ret,
+                abi: AbiSignature::default(),
+            },
+        });
+        let jir = LinkJir::from_decoded(
+            mires_object::jir::summary::ItemSummary::synthetic_available(
+                name.clone(),
+                Some(item_id),
+            ),
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            shared.clone(),
+        );
+        LinkItem {
+            js: String::new(),
+            name,
+            kind: ItemKind::Fn,
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage,
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir,
+        }
+    };
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        fn_internal.clone(),
+        mk_fn_item(
+            fn_internal.clone(),
+            910,
+            Linkage::internal(),
+            &[t_parser_num, t_pure_f64_pair, t_colliding],
+            t_unit,
+        ),
+    );
+    table.insert(
+        fn_export.clone(),
+        mk_fn_item(
+            fn_export.clone(),
+            911,
+            Linkage::exported(fn_export.clone()),
+            &[],
+            t_exported_num,
+        ),
+    );
+    let mut table_subset = table.clone();
+
+    let reachable = vec![fn_internal.clone(), fn_export];
+    let offered = reachable.clone();
+    let opts = Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..Opts::default()
+    };
+
+    let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+    // ThinLTO subset rewrite must produce identical rewritten keys.
+    super::apply::rewrite_subset_interns(&mut table_subset, &reachable, &plan);
+
+    let variant_field_keys = |tbl: &BTreeMap<JsName, LinkItem>, ty: TypeId| -> Vec<Vec<String>> {
+        let interns = tbl[&fn_internal].jir.interns().expect("interns");
+        let desc = interns.types.get(ty).expect("desc");
+        let TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } = &desc.kind
+        else {
+            panic!("not enum");
+        };
+        variants
+            .iter()
+            .map(|v| {
+                v.fields
+                    .iter()
+                    .map(|f| match f.key {
+                        FieldKey::Name(s) => interns.str(s).unwrap().to_owned(),
+                        _ => String::new(),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    for tbl in [&table, &table_subset] {
+        assert_eq!(
+            variant_field_keys(tbl, t_parser_num),
+            vec![vec!["_0$f"], vec!["_0"], vec!["_0"]],
+            "mixed float/non-float IntTag enum must split float variant to _0$f"
+        );
+        assert_eq!(
+            variant_field_keys(tbl, t_pure_f64_pair),
+            vec![vec!["_0$f"], vec!["_0$f"]],
+            "all-float _0 IntTag enum must isolate onto _0$f away from global _0 map"
+        );
+        assert_eq!(
+            variant_field_keys(tbl, t_exported_num),
+            vec![vec!["_0"], vec!["_0"]],
+            "exported enum must fail closed and keep original _0 key"
+        );
+        assert_eq!(
+            variant_field_keys(tbl, t_colliding),
+            vec![vec!["_0"], vec!["_0", "_0$f"]],
+            "enum with pre-existing _0$f key must fail closed on collision"
+        );
+    }
+}

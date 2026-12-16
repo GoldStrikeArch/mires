@@ -297,7 +297,13 @@ impl<'a> JsCx<'a> {
             return Ok(vec![jsast::expr_stmt(value)]);
         }
         if let Some(layout) = self.soa_layout(pointee) {
-            return self.soa_deref_write(layout, pointer.into_expr(), value);
+            let maybe_uninit = table.crosses_transparent_union(pointee);
+            return self.soa_deref_write_maybe_uninit(
+                layout,
+                pointer.into_expr(),
+                value,
+                maybe_uninit,
+            );
         }
         if !is_slot_pointee(table, pointee) {
             let ptr_expr = pointer.into_expr();
@@ -816,7 +822,13 @@ impl<'a> JsCx<'a> {
                             by_key.insert(k, val);
                         }
                         for k in keys {
-                            let rhs = by_key.remove(&k).unwrap_or_else(jsast::undefined);
+                            let rhs = by_key.remove(&k).unwrap_or_else(|| {
+                                if is_uniform_int_tag {
+                                    value::uniform_int_tag_pad_expr(table, self.interns, peeled, &k)
+                                } else {
+                                    jsast::undefined()
+                                }
+                            });
                             stmts.push(jsast::assign_stmt(
                                 jsast::AssignTarget::member(t.clone(), k),
                                 rhs,
@@ -928,9 +940,9 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if super::super::rvalue::typed_array_ctor(self.table, element).is_none() {
+        let Some((ta_ctor, _)) = super::super::rvalue::typed_array_ctor(self.table, element) else {
             return Err((target, value));
-        }
+        };
         // Strip redundant `.slice()` from `*dst = *src` on `&mut [T; N]` / `&[T; N]`:
         // `TypedArray.prototype.set` is memmove-safe and non-overlapping in safe Rust.
         let (stripped_slice, value) = if !self.byte_views.raw_byte_derefs() {
@@ -950,6 +962,71 @@ impl<'a> JsCx<'a> {
         };
         if !stripped_slice && !self.byte_views.elide_scale_scalar() {
             return Err((target, value));
+        }
+        // Overwriting with a freshly allocated zero-initialized numeric `TypedArray` (`new TA(N)`):
+        // fill `target` in place (`t.fill(0, 0, N)` / zero loop) instead of allocating a temporary
+        // `new TA(N)` on every overwrite just to copy zeros and discard it.
+        let is_zero_new_ta = matches!(
+            &value,
+            Expr::New(callee, args)
+                if matches!(callee.as_ref(), Expr::Ident(ctor) if ctor == ta_ctor)
+                    && matches!(
+                        ta_ctor,
+                        "Uint8Array"
+                            | "Int8Array"
+                            | "Uint16Array"
+                            | "Int16Array"
+                            | "Uint32Array"
+                            | "Int32Array"
+                            | "Float32Array"
+                            | "Float64Array"
+                    )
+                    && matches!(
+                        args.as_slice(),
+                        [jsast::ArgOrElem::Value(Expr::Num(n))]
+                            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && (*n as usize) == len
+                    )
+        );
+        if is_zero_new_ta {
+            let t = self.bind_temp_if_needed(target, &mut stmts);
+            let is_ta = jsast::call(
+                jsast::member(jsast::id("ArrayBuffer"), "isView"),
+                vec![t.clone()],
+            );
+            let fast = vec![jsast::expr_stmt(jsast::method_call(
+                t.clone(),
+                "fill",
+                vec![jsast::num(0), jsast::num(0), jsast::num(len as f64)],
+            ))];
+            let slow = if len <= 4 {
+                (0..len)
+                    .map(|i| {
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::index(t.clone(), jsast::num(i as f64)),
+                            jsast::num(0),
+                        )
+                    })
+                    .collect()
+            } else {
+                let (init_i, idx_name) = self.temp_var(jsast::num(0));
+                let idx = jsast::id(idx_name.clone());
+                vec![
+                    init_i,
+                    jsast::while_(
+                        jsast::binary(BinOp::Lt, idx.clone(), jsast::num(len as f64)),
+                        vec![
+                            jsast::assign_stmt(jsast::AssignTarget::index(t, idx), jsast::num(0)),
+                            jsast::expr_stmt(jsast::compound_assign(
+                                jsast::CompoundOp::Add,
+                                jsast::AssignTarget::ident(idx_name),
+                                jsast::num(1),
+                            )),
+                        ],
+                    ),
+                ]
+            };
+            stmts.push(jsast::if_else(is_ta, fast, slow));
+            return Ok(stmts);
         }
         let t = self.bind_temp_if_needed(target, &mut stmts);
         let v = self.bind_temp_if_needed(value, &mut stmts);

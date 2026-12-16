@@ -26,36 +26,35 @@ unsafe extern "C-unwind" {
 }
 
 fn unsupported<T>() -> io::Result<T> {
-    Err(io::Error::unsupported(
+    Err(io::const_error!(
+        io::ErrorKind::Unsupported,
         "filesystem operations are not supported on JavaScript targets",
     ))
 }
 
 fn error_from_code(code: i32) -> io::Error {
     match code {
-        -1 => {
-            io::Error::unsupported("filesystem operations are not supported on JavaScript targets")
-        }
-        -2 => io::Error::from_static_message(io::ErrorKind::NotFound, "entity not found"),
-        -3 => io::Error::from_static_message(io::ErrorKind::PermissionDenied, "permission denied"),
-        -4 => io::Error::from_static_message(io::ErrorKind::NotADirectory, "not a directory"),
-        -5 => io::Error::from_static_message(io::ErrorKind::IsADirectory, "is a directory"),
-        -6 => {
-            io::Error::from_static_message(io::ErrorKind::InvalidInput, "invalid input parameter")
-        }
-        -7 => io::Error::from_static_message(io::ErrorKind::AlreadyExists, "entity already exists"),
-        -8 => io::Error::from_static_message(
+        -1 => io::const_error!(
+            io::ErrorKind::Unsupported,
+            "filesystem operations are not supported on JavaScript targets",
+        ),
+        -2 => io::const_error!(io::ErrorKind::NotFound, "entity not found"),
+        -3 => io::const_error!(io::ErrorKind::PermissionDenied, "permission denied"),
+        -4 => io::const_error!(io::ErrorKind::NotADirectory, "not a directory"),
+        -5 => io::const_error!(io::ErrorKind::IsADirectory, "is a directory"),
+        -6 => io::const_error!(io::ErrorKind::InvalidInput, "invalid input parameter"),
+        -7 => io::const_error!(io::ErrorKind::AlreadyExists, "entity already exists"),
+        -8 => io::const_error!(
             io::ErrorKind::ReadOnlyFilesystem,
             "read-only filesystem or storage medium",
         ),
-        _ => io::Error::from_static_message(io::ErrorKind::Other, "filesystem error"),
+        _ => io::const_error!(io::ErrorKind::Other, "filesystem error"),
     }
 }
 
 fn path_as_str(path: &Path) -> io::Result<&str> {
-    path.to_str().ok_or_else(|| {
-        io::Error::from_static_message(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
-    })
+    path.to_str()
+        .ok_or_else(|| io::const_error!(io::ErrorKind::InvalidInput, "path is not valid UTF-8"))
 }
 
 fn rofs_call_bytes(op: u32, arg: &str) -> io::Result<Vec<u8>> {
@@ -82,13 +81,16 @@ fn rofs_call_bytes(op: u32, arg: &str) -> io::Result<Vec<u8>> {
 pub(crate) fn rofs_cwd() -> io::Result<PathBuf> {
     let bytes = rofs_call_bytes(OP_CWD, "").map_err(|err| {
         if err.kind() == io::ErrorKind::Unsupported {
-            io::Error::unsupported("current_dir is not supported on JavaScript targets")
+            io::const_error!(
+                io::ErrorKind::Unsupported,
+                "current_dir is not supported on JavaScript targets",
+            )
         } else {
             err
         }
     })?;
     let s = String::from_utf8(bytes).map_err(|_| {
-        io::Error::from_static_message(
+        io::const_error!(
             io::ErrorKind::InvalidData,
             "current directory is not valid UTF-8",
         )
@@ -142,7 +144,7 @@ fn seek_inner(inner: &FileInner, pos: SeekFrom) -> io::Result<u64> {
             *cur_guard = n;
             Ok(n)
         }
-        None => Err(io::Error::from_static_message(
+        None => Err(io::const_error!(
             io::ErrorKind::InvalidInput,
             "invalid seek to a negative or overflowing position",
         )),
@@ -454,7 +456,7 @@ pub struct Metadata {
 impl Metadata {
     fn decode(bytes: &[u8]) -> io::Result<Metadata> {
         if bytes.len() != 12 {
-            return Err(io::Error::from_static_message(
+            return Err(io::const_error!(
                 io::ErrorKind::InvalidData,
                 "invalid metadata payload from host filesystem",
             ));
@@ -605,7 +607,7 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
 pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
     let bytes = read(path)?;
     String::from_utf8(bytes).map_err(|_| {
-        io::Error::from_static_message(
+        io::const_error!(
             io::ErrorKind::InvalidData,
             "stream did not contain valid UTF-8",
         )
@@ -675,7 +677,7 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         if pos + 5 > bytes.len() {
-            return Err(io::Error::from_static_message(
+            return Err(io::const_error!(
                 io::ErrorKind::InvalidData,
                 "truncated directory entry from host filesystem",
             ));
@@ -689,13 +691,13 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
         ]) as usize;
         pos += 5;
         if pos + name_len > bytes.len() {
-            return Err(io::Error::from_static_message(
+            return Err(io::const_error!(
                 io::ErrorKind::InvalidData,
                 "truncated directory entry name from host filesystem",
             ));
         }
         let name = core_crate::str::from_utf8(&bytes[pos..pos + name_len]).map_err(|_| {
-            io::Error::from_static_message(
+            io::const_error!(
                 io::ErrorKind::InvalidData,
                 "directory entry name is not valid UTF-8",
             )
@@ -718,7 +720,7 @@ pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
     let s = path_as_str(path.as_ref())?;
     let bytes = rofs_call_bytes(OP_CANONICALIZE, s)?;
     let canon = String::from_utf8(bytes).map_err(|_| {
-        io::Error::from_static_message(
+        io::const_error!(
             io::ErrorKind::InvalidData,
             "canonical path is not valid UTF-8",
         )

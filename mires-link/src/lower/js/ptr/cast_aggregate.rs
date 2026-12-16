@@ -497,31 +497,15 @@ impl<'a> JsCx<'a> {
             }
         }
         if let Some(key) = self.zero_offset_field(to, from) {
-            if from_size == 1 && !table.is_indirect(from) && to_size > 1 {
-                let fallback = self.unscale_byte_ptr_to(
-                    from_pointee,
-                    to_pointee,
-                    to,
-                    to_size,
-                    jsast::id("$p"),
-                );
-                return Some(shim_call(
-                    ShimHelper::PodUnprojectOr,
-                    vec![
-                        value,
-                        self.field_key_expr(key),
-                        jsast::arrow(vec!["$p".to_owned()], fallback),
-                    ],
-                ));
-            }
-            return Some(shim_call(
-                ShimHelper::Unproject,
-                vec![
-                    value,
-                    self.field_key_expr(key),
-                    jsast::num(from_size as f64),
-                    jsast::num(to_size as f64),
-                ],
+            return Some(self.cast_zero_offset_field_ptr(
+                from_pointee,
+                to_pointee,
+                from,
+                to,
+                from_size,
+                to_size,
+                key,
+                value,
             ));
         }
         // Multi-level offset-0 layout-prefix cast (structs/tuples and nested arrays) for non-byte
@@ -674,6 +658,60 @@ impl<'a> JsCx<'a> {
             ));
         }
         None
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards raw and peeled pointee types, sizes, key, and value from cast_initialized_aggregate_ptr"
+    )]
+    fn cast_zero_offset_field_ptr(
+        &mut self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+        from: TypeId,
+        to: TypeId,
+        from_size: u64,
+        to_size: u64,
+        key: FieldKey,
+        value: Expr,
+    ) -> Expr {
+        let rev_fields = self.nonzero_offset_fields(to, Some(from));
+        let build_zero_off_cast = |cx: &mut Self, val: Expr| {
+            if from_size == 1 && !cx.table.is_indirect(from) && to_size > 1 {
+                let fallback =
+                    cx.unscale_byte_ptr_to(from_pointee, to_pointee, to, to_size, jsast::id("$p"));
+                shim_call(
+                    ShimHelper::PodUnprojectOr,
+                    vec![
+                        val,
+                        cx.field_key_expr(key),
+                        jsast::arrow(vec!["$p".to_owned()], fallback),
+                    ],
+                )
+            } else {
+                shim_call(
+                    ShimHelper::Unproject,
+                    vec![
+                        val,
+                        cx.field_key_expr(key),
+                        jsast::num(from_size as f64),
+                        jsast::num(to_size as f64),
+                    ],
+                )
+            }
+        };
+        if !rev_fields.is_empty() {
+            let inner = build_zero_off_cast(self, jsast::id("$p"));
+            let fallback_fn =
+                self.hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], inner));
+            let pairs = self.field_offset_pairs_expr(&rev_fields);
+            let pairs = self.hoist_ptr_const("$fp", pairs);
+            return shim_call(
+                ShimHelper::UnprojectFieldOr,
+                vec![value, pairs, fallback_fn],
+            );
+        }
+        build_zero_off_cast(self, value)
     }
 
     /// Whether `value` is the pointer input to a verified `LocalScalarByteCopy` cast (every

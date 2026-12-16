@@ -1752,14 +1752,43 @@ impl<'a> JsCx<'a> {
                 ),
             ),
         );
+        let bo_id = jsast::id("$bo");
+        let aligned_bo_stmts = || -> Vec<Stmt> {
+            // A `dyn Trait` unsized tail's actual byte offset inside its enclosing DST struct is
+            // `round_up(field_offset, align)` where `align` is vtable slot 2 (`$m[2]`).
+            let a_id = jsast::id("$a");
+            let align_expr = jsast::binary(
+                BinOp::Or,
+                jsast::binary(
+                    BinOp::And,
+                    m_id.clone(),
+                    jsast::index(m_id.clone(), jsast::num(2.0)),
+                ),
+                jsast::num(1.0),
+            );
+            let aligned = jsast::binary(
+                BinOp::UShr,
+                jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::num(field_offset as f64),
+                        jsast::binary(BinOp::Sub, a_id.clone(), jsast::num(1.0)),
+                    ),
+                    jsast::unary(jsast::UnOp::Neg, a_id),
+                ),
+                jsast::num(0.0),
+            );
+            vec![
+                jsast::const_("$a", align_expr),
+                jsast::const_("$bo", aligned),
+            ]
+        };
         let direct_slot = if field_offset > 0 {
             jsast::object_of(vec![
                 (ptr::BUF, r_id.clone()),
                 (ptr::OFF, jsast::string(key_name.clone())),
-                (
-                    ptr::PtrProp::ByteOff.as_str(),
-                    jsast::num(field_offset as f64),
-                ),
+                (ptr::PtrProp::ByteOff.as_str(), bo_id.clone()),
             ])
         } else {
             ptr::slot(r_id.clone(), jsast::string(key_name.clone()))
@@ -1775,13 +1804,11 @@ impl<'a> JsCx<'a> {
             );
             let mut stmts = vec![
                 jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
+                jsast::const_("$m", jsast::member(rp_id, META)),
                 jsast::const_("$r", rec),
                 jsast::if_(
                     jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
-                    vec![jsast::ret(ptr::fat_dyn(
-                        r_id.clone(),
-                        jsast::member(rp_id.clone(), META),
-                    ))],
+                    vec![jsast::ret(ptr::fat_dyn(r_id.clone(), m_id.clone()))],
                 ),
             ];
             if field_offset > 0 {
@@ -1798,6 +1825,7 @@ impl<'a> JsCx<'a> {
                         vec![r_id.clone(), s_id],
                     ))],
                 ));
+                stmts.extend(aligned_bo_stmts());
             }
             stmts.push(jsast::const_(
                 "$v",
@@ -1809,10 +1837,7 @@ impl<'a> JsCx<'a> {
                     (ptr::BUF, r_id),
                     (ptr::OFF, jsast::string(key_name)),
                     (ptr::FIELD_OWNED, jsast::num(1.0)),
-                    (
-                        ptr::PtrProp::ByteOff.as_str(),
-                        jsast::num(field_offset as f64),
-                    ),
+                    (ptr::PtrProp::ByteOff.as_str(), bo_id),
                 ]);
                 stmts.push(jsast::if_(
                     jsast::binary(
@@ -1827,27 +1852,47 @@ impl<'a> JsCx<'a> {
                     ))],
                 ));
             }
-            stmts.push(jsast::ret(ptr::fat_dyn(
-                data_ptr,
-                jsast::member(rp_id, META),
-            )));
+            stmts.push(jsast::ret(ptr::fat_dyn(data_ptr, m_id)));
             jsast::call(
                 jsast::arrow_block(vec!["$rp".to_owned()], stmts),
                 vec![raw_ptr],
             )
         } else {
+            let mut stmts = vec![jsast::if_(
+                jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
+                vec![jsast::ret(ptr::fat_dyn(r_id.clone(), m_id.clone()))],
+            )];
+            if field_offset > 0 {
+                stmts.extend(aligned_bo_stmts());
+            }
+            stmts.push(jsast::const_(
+                "$v",
+                jsast::member(r_id.clone(), key_name.clone()),
+            ));
+            if field_offset > 0 {
+                let boxes = jsast::member(jsast::id("__rt"), "_boxes");
+                let fslot = jsast::object_of(vec![
+                    (ptr::BUF, r_id),
+                    (ptr::OFF, jsast::string(key_name)),
+                    (ptr::FIELD_OWNED, jsast::num(1.0)),
+                    (ptr::PtrProp::ByteOff.as_str(), bo_id),
+                ]);
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::StrictNe, boxes.clone(), jsast::null()),
+                        jsast::unary(jsast::UnOp::Not, is_direct),
+                    ),
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        boxes,
+                        "set",
+                        vec![v_id, fslot],
+                    ))],
+                ));
+            }
+            stmts.push(jsast::ret(ptr::fat_dyn(data_ptr, m_id)));
             jsast::call(
-                jsast::arrow_block(
-                    vec!["$r".to_owned(), "$m".to_owned()],
-                    vec![
-                        jsast::if_(
-                            jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
-                            vec![jsast::ret(ptr::fat_dyn(r_id.clone(), m_id.clone()))],
-                        ),
-                        jsast::const_("$v", jsast::member(r_id, key_name)),
-                        jsast::ret(ptr::fat_dyn(data_ptr, m_id)),
-                    ],
-                ),
+                jsast::arrow_block(vec!["$r".to_owned(), "$m".to_owned()], stmts),
                 vec![record, tail],
             )
         };
@@ -2543,7 +2588,8 @@ impl<'a> JsCx<'a> {
                 else {
                     return Err(decline(OpClass::Place, "SoA layout missing on write"));
                 };
-                self.soa_write_agg(layout, agg, buf, off, value)
+                let maybe_uninit = self.table.crosses_transparent_union(ty);
+                self.soa_write_agg_maybe_uninit(layout, agg, buf, off, value, maybe_uninit)
             }
             JsPlace::SoaBool { buf, col, off } => Ok(vec![jsast::assign_stmt(
                 jsast::AssignTarget::index(jsast::member(buf, col), off),

@@ -1179,6 +1179,64 @@ pub fn uniform_int_tag_keys(
     Some(union_keys)
 }
 
+/// Whether every non-ZST field mapped to `key` across all variants of `peeled_ty` has peeled type
+/// `TypeKind::Float(_)` (and at least one such field exists), meaning the JS property only ever
+/// holds IEEE-754 numbers.
+pub fn is_pure_float_enum_key(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+    key: &str,
+) -> bool {
+    let Some(desc) = table.get(peeled_ty) else {
+        return false;
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    let mut found = false;
+    for variant in variants {
+        for field in &variant.fields {
+            if table.is_zst(field.ty) || matches!(field.key, FieldKey::Transparent) {
+                continue;
+            }
+            if key_name(interns, field.key).as_deref() != Some(key) {
+                continue;
+            }
+            let peeled_field = table.peeled(field.ty);
+            if !matches!(
+                table.get(peeled_field).map(|d| &d.kind),
+                Some(TypeKind::Float(_))
+            ) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+/// Padding literal for an absent payload key on a uniform `EnumRepr::IntTag { fieldless: false }`
+/// object: `-0` (`Expr::Num(-0.0)`) for float-only keys so V8 initializes the property directly as
+/// an unboxed `Double` field with zero Smi/HeapObject representation transitions, and `undefined`
+/// for all other keys.
+pub fn uniform_int_tag_pad_expr(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+    key: &str,
+) -> Expr {
+    if is_pure_float_enum_key(table, interns, peeled_ty, key) {
+        Expr::Num(-0.0)
+    } else {
+        jsast::undefined()
+    }
+}
+
 fn is_zst_enum_field_key(
     table: &TypeTable,
     interns: &Interns,
@@ -1283,7 +1341,9 @@ pub fn pad_uniform_int_tag_expr(
     let mut padded = Vec::with_capacity(1 + union_keys.len());
     padded.push(tag_entry);
     for uk in union_keys {
-        let val = by_key.remove(&uk).unwrap_or_else(jsast::undefined);
+        let val = by_key
+            .remove(&uk)
+            .unwrap_or_else(|| uniform_int_tag_pad_expr(table, interns, peeled_ty, &uk));
         padded.push((uk, val));
     }
     Expr::Object(padded)
@@ -2561,6 +2621,7 @@ fn uniform_shallow_clone_object(src: Expr, union_keys: &[String]) -> Expr {
 fn uniform_variant_clone_object(
     table: &TypeTable,
     interns: &Interns,
+    peeled_ty: TypeId,
     src: Expr,
     tag: Expr,
     variant: &VariantDescriptor,
@@ -2588,7 +2649,9 @@ fn uniform_variant_clone_object(
     let mut entries = Vec::with_capacity(1 + union_keys.len());
     entries.push((TAG.to_string(), tag));
     for uk in union_keys {
-        let val = by_key.remove(uk).unwrap_or_else(jsast::undefined);
+        let val = by_key
+            .remove(uk)
+            .unwrap_or_else(|| uniform_int_tag_pad_expr(table, interns, peeled_ty, uk));
         entries.push((uk.clone(), val));
     }
     jsast::object(entries)
@@ -2649,6 +2712,7 @@ fn build_large_enum_clone_lowering(
             uniform_variant_clone_object(
                 table,
                 interns,
+                peeled,
                 jsast::id(param),
                 tag.clone(),
                 variant,
@@ -2950,6 +3014,7 @@ fn clone_enum(
                 let rebuilt = uniform_variant_clone_object(
                     table,
                     interns,
+                    ty,
                     v.clone(),
                     tag.clone(),
                     variant,
@@ -3172,7 +3237,8 @@ pub(super) fn fresh_container_for_with_flat_plans(
                     let mut entries = Vec::with_capacity(1 + union_keys.len());
                     entries.push((TAG.to_string(), jsast::undefined()));
                     for key in union_keys {
-                        entries.push((key, jsast::undefined()));
+                        let pad = uniform_int_tag_pad_expr(table, interns, peeled, &key);
+                        entries.push((key, pad));
                     }
                     return Some(jsast::object(entries));
                 }
@@ -4353,6 +4419,75 @@ mod tests {
         assert_eq!(
             jsast::expr_to_string(&padded_b),
             "{ TAG: 1, _0: undefined }"
+        );
+
+        // Float-only uniform key `_0$f` pads absent variants with `-0` (V8 Double repr),
+        // while non-float sibling key `_0` still pads with `undefined`.
+        let f64_ty = TypeId(3);
+        interns.intern_type(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: f64_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let e_float = TypeId(15);
+        let d_float = mk_int_tag_enum(
+            &mut interns,
+            e_float,
+            15,
+            &[("F64", &[("_0$f", f64_ty)]), ("U64", &[("_0", u32_ty)])],
+        );
+        interns.intern_type(d_float);
+        assert!(is_pure_float_enum_key(
+            &interns.types,
+            &interns,
+            e_float,
+            "_0$f"
+        ));
+        assert!(!is_pure_float_enum_key(
+            &interns.types,
+            &interns,
+            e_float,
+            "_0"
+        ));
+        let padded_f = pad_uniform_int_tag_expr(
+            &interns.types,
+            &interns,
+            e_float,
+            jsast::object_of(vec![(TAG, jsast::num(0)), ("_0$f", jsast::id("x"))]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&padded_f),
+            "{ TAG: 0, _0$f: x, _0: undefined }"
+        );
+        let padded_u = pad_uniform_int_tag_expr(
+            &interns.types,
+            &interns,
+            e_float,
+            jsast::object_of(vec![(TAG, jsast::num(1)), ("_0", jsast::id("b"))]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&padded_u),
+            "{ TAG: 1, _0$f: -0, _0: b }"
+        );
+        let fresh_f = fresh_container_for(&interns.types, &interns, e_float, true)
+            .expect("fresh enum container");
+        assert_eq!(
+            jsast::expr_to_string(&fresh_f),
+            "{ TAG: undefined, _0$f: -0, _0: undefined }"
         );
 
         // 12-key enum is accepted; 13-key enum is rejected.

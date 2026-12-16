@@ -2853,11 +2853,7 @@ fn deduplicates_shared_location_filenames_into_single_fn_const() {
 }
 
 fn run_node_check(script: &str) {
-    let out = std::process::Command::new("node")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .expect("spawn node");
+    let out = test_node::run(test_node::Node::Stdin(script)).expect("spawn node");
     assert!(
         out.status.success(),
         "node check failed (status={:?}):\nstdout:\n{}\nstderr:\n{}\nscript:\n{}",
@@ -6306,5 +6302,325 @@ fn fuses_single_read_packed_temp_into_split_prop_and_fails_closed() {
     assert!(
         reassigned_js.contains("let d = ") && reassigned_js.contains("BigInt.asIntN(32, d)"),
         "later-reassigned let must not be dropped:\n{reassigned_js}"
+    );
+}
+
+#[test]
+fn folds_known_immutable_typed_array_guards_and_fails_closed() {
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{ConstTree, StaticBody};
+    use crate::jir::Body;
+
+    let rt_call = |method: &str, args: Vec<Expr>| -> Expr {
+        jsast::call(jsast::member(jsast::id("__rt"), method), args)
+    };
+    let make_raw_array_guard = |buf_ident: &str, ctor: &str, len: u64| -> Expr {
+        let b = || jsast::id(buf_ident);
+        let cond = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::call(jsast::member(jsast::id("ArrayBuffer"), "isView"), vec![b()]),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(b(), "constructor"),
+                        jsast::id(ctor),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    Expr::Unary(UnOp::TypeOf, Box::new(Expr::Num(0.0))),
+                    Expr::Str("number".to_owned()),
+                ),
+            ),
+            jsast::binary(
+                BinOp::Le,
+                Expr::Num(len as f64),
+                jsast::member(b(), "length"),
+            ),
+        );
+        let then_e = Expr::Cond(
+            Box::new(jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(b(), "length"),
+                Expr::Num(len as f64),
+            )),
+            Box::new(b()),
+            Box::new(jsast::call(
+                jsast::member(b(), "subarray"),
+                vec![Expr::Num(0.0), Expr::Num(len as f64)],
+            )),
+        );
+        let fb = rt_call(
+            "array_ref",
+            vec![
+                Expr::Object(vec![
+                    ("$b".to_owned(), b()),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$w".to_owned(), Expr::Num(len as f64)),
+                ]),
+                Expr::Num(len as f64),
+                Expr::Num(1.0),
+            ],
+        );
+        Expr::Cond(Box::new(cond), Box::new(then_e), Box::new(fb))
+    };
+
+    let hex_200 = "30".repeat(200);
+    let lut_decl = Stmt::Let(
+        "dec_lut".to_owned(),
+        Some(rt_call("hex_u8", vec![Expr::Str(hex_200)])),
+    );
+    let small_decl = Stmt::Const(
+        "small_lut".to_owned(),
+        jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::array(vec![
+                Expr::Num(1.0),
+                Expr::Num(2.0),
+                Expr::Num(3.0),
+                Expr::Num(4.0),
+            ])],
+        ),
+    );
+    let mut_static_decl = Stmt::Let(
+        "mut_lut".to_owned(),
+        Some(jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)])),
+    );
+    let exported_decl = Stmt::Const(
+        "exp_lut".to_owned(),
+        jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(16.0)]),
+    );
+
+    // 1. Positive: itoa-style local alias in loop + self-assign collapse + sub-slice fold.
+    let fn_pos = jsast::function(
+        "fn_pos",
+        vec!["out".into(), "x".into()],
+        vec![
+            Stmt::Let("c".into(), None),
+            Stmt::Let("r".into(), None),
+            Stmt::Let("m".into(), None),
+            Stmt::Let("n".into(), None),
+            Stmt::LoopForever(vec![
+                Stmt::ExprStmt(Expr::Assign(
+                    AssignTarget::Ident("c".into()),
+                    Box::new(jsast::id("dec_lut")),
+                )),
+                Stmt::ExprStmt(Expr::Assign(
+                    AssignTarget::Index(Box::new(jsast::id("out")), Box::new(Expr::Num(0.0))),
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Seq(vec![
+                            Expr::Assign(
+                                AssignTarget::Ident("r".into()),
+                                Box::new(make_raw_array_guard("c", "Uint8Array", 200)),
+                            ),
+                            Expr::Assign(AssignTarget::Ident("m".into()), Box::new(Expr::Num(0.0))),
+                            Expr::Assign(
+                                AssignTarget::Ident("n".into()),
+                                Box::new(Expr::Num(200.0)),
+                            ),
+                            jsast::id("r"),
+                        ])),
+                        Box::new(jsast::binary(BinOp::Add, jsast::id("m"), jsast::id("x"))),
+                    )),
+                )),
+                Stmt::ExprStmt(Expr::Assign(
+                    AssignTarget::Index(Box::new(jsast::id("out")), Box::new(Expr::Num(1.0))),
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Seq(vec![
+                            Expr::Assign(
+                                AssignTarget::Ident("c".into()),
+                                Box::new(make_raw_array_guard("c", "Uint8Array", 200)),
+                            ),
+                            jsast::id("c"),
+                        ])),
+                        Box::new(jsast::id("x")),
+                    )),
+                )),
+                Stmt::Return(Some(make_raw_array_guard("small_lut", "Uint8Array", 2))),
+            ]),
+        ],
+    );
+
+    // 2. Negative: static mut, exported, reassigned alias, loop-mutated alias, shadowed ArrayBuffer,
+    //    out-of-bounds length (201 > 200), and mismatched ctor (Int32Array vs Uint8Array).
+    let fn_neg_mut_exp = jsast::function(
+        "fn_neg_mut_exp",
+        vec![],
+        vec![Stmt::Return(Some(jsast::array(vec![
+            make_raw_array_guard("mut_lut", "Uint8Array", 16),
+            make_raw_array_guard("exp_lut", "Uint8Array", 16),
+        ])))],
+    );
+    let fn_neg_reassign = jsast::function(
+        "fn_neg_reassign",
+        vec!["p".into()],
+        vec![
+            Stmt::Let("c".into(), Some(jsast::id("dec_lut"))),
+            Stmt::ExprStmt(Expr::Assign(
+                AssignTarget::Ident("c".into()),
+                Box::new(jsast::id("p")),
+            )),
+            Stmt::Return(Some(make_raw_array_guard("c", "Uint8Array", 200))),
+        ],
+    );
+    let fn_neg_loop_mut = jsast::function(
+        "fn_neg_loop_mut",
+        vec!["p".into(), "flag".into()],
+        vec![
+            Stmt::Let("c".into(), Some(jsast::id("dec_lut"))),
+            Stmt::While(
+                jsast::id("flag"),
+                vec![
+                    Stmt::ExprStmt(make_raw_array_guard("c", "Uint8Array", 200)),
+                    Stmt::ExprStmt(Expr::Assign(
+                        AssignTarget::Ident("c".into()),
+                        Box::new(jsast::id("p")),
+                    )),
+                ],
+            ),
+        ],
+    );
+    let fn_neg_shadow = jsast::function(
+        "fn_neg_shadow",
+        vec!["ArrayBuffer".into()],
+        vec![Stmt::Return(Some(make_raw_array_guard(
+            "dec_lut",
+            "Uint8Array",
+            200,
+        )))],
+    );
+    let fn_neg_oob_and_ctor = jsast::function(
+        "fn_neg_oob_and_ctor",
+        vec![],
+        vec![Stmt::Return(Some(jsast::array(vec![
+            make_raw_array_guard("dec_lut", "Uint8Array", 201),
+            make_raw_array_guard("dec_lut", "Int32Array", 200),
+        ])))],
+    );
+
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    let mut add_item = |name: &str,
+                        kind: ItemKind,
+                        exported: bool,
+                        decl: Stmt,
+                        mut_static: bool| {
+        let js_name = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, kind, "");
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
+        if exported {
+            item.linkage = Linkage::exported(js_name.clone());
+        }
+        if mut_static {
+            item.jir = LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(js_name.clone(), None),
+                Body::Static(StaticBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 999,
+                        },
+                        instantiation: 1,
+                    },
+                    ty: TypeId(1),
+                    init: ConstTree::Unit,
+                    mutable: true,
+                }),
+                mires_object::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                std::sync::Arc::new(Interns::default()),
+            );
+        }
+        table.insert(js_name.clone(), item);
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    };
+
+    add_item("dec_lut", ItemKind::Static, false, lut_decl, false);
+    add_item("small_lut", ItemKind::Const, false, small_decl, false);
+    add_item("mut_lut", ItemKind::Static, false, mut_static_decl, true);
+    add_item("exp_lut", ItemKind::Const, true, exported_decl, false);
+    for (name, decl) in [
+        ("fn_pos", fn_pos),
+        ("fn_neg_mut_exp", fn_neg_mut_exp),
+        ("fn_neg_reassign", fn_neg_reassign),
+        ("fn_neg_loop_mut", fn_neg_loop_mut),
+        ("fn_neg_shadow", fn_neg_shadow),
+        ("fn_neg_oob_and_ctor", fn_neg_oob_and_ctor),
+    ] {
+        add_item(name, ItemKind::Fn, false, decl, false);
+    }
+
+    let exclusions = collect_program_exclusions(&table, &lowered, &live);
+    let mutated = BTreeSet::new();
+    super::tables::fold_known_typed_array_guards(
+        &table,
+        &mut lowered,
+        &defined,
+        &live,
+        &exclusions,
+        &mutated,
+    );
+
+    let js_of = |name: &str| {
+        let row = lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == name)
+            .and_then(|(_, r, _, _)| r.as_ref().ok())
+            .expect(name);
+        let rendered = jsast::stmt_to_string(&row.decl);
+        (rendered, row.refs.clone())
+    };
+
+    let (pos_js, pos_refs) = js_of("fn_pos");
+    assert!(
+        !pos_js.contains("ArrayBuffer.isView")
+            && !pos_js.contains("array_ref")
+            && !pos_js.contains("c = c")
+            && pos_js.contains("r = c")
+            && pos_js.contains("out[1] = c[x]")
+            && pos_js.contains("return small_lut.subarray(0, 2)"),
+        "immutable static LUT alias must eliminate ArrayBuffer.isView, array_ref, and c = c:\n{pos_js}"
+    );
+    assert!(
+        !pos_refs.iter().any(|n| n.as_str() == "__rt"),
+        "folding away last __rt.array_ref must refresh item refs: {pos_refs:?}"
+    );
+
+    let (mut_exp_js, _) = js_of("fn_neg_mut_exp");
+    assert_eq!(
+        mut_exp_js.matches("ArrayBuffer.isView").count(),
+        2,
+        "static mut and exported TypedArrays must fail closed:\n{mut_exp_js}"
+    );
+
+    let (reassign_js, _) = js_of("fn_neg_reassign");
+    assert!(
+        reassign_js.contains("ArrayBuffer.isView(c)"),
+        "reassigned local alias must fail closed:\n{reassign_js}"
+    );
+
+    let (loop_mut_js, _) = js_of("fn_neg_loop_mut");
+    assert!(
+        loop_mut_js.contains("ArrayBuffer.isView(c)"),
+        "loop-mutated local alias must fail closed:\n{loop_mut_js}"
+    );
+
+    let (shadow_js, _) = js_of("fn_neg_shadow");
+    assert!(
+        shadow_js.contains("ArrayBuffer.isView(dec_lut)"),
+        "shadowed ArrayBuffer param must fail closed:\n{shadow_js}"
+    );
+
+    let (oob_js, _) = js_of("fn_neg_oob_and_ctor");
+    assert!(
+        !oob_js.contains("ArrayBuffer.isView") && oob_js.matches("__rt.array_ref").count() == 2,
+        "out-of-bounds length and mismatched ctor must take fallback __rt.array_ref:\n{oob_js}"
     );
 }

@@ -787,6 +787,28 @@ impl<K, V, S> HashMap<K, V, S> {
             }
         }
     }
+
+    #[inline]
+    pub(crate) fn extract_if_raw(&mut self) -> ExtractIfRaw<'_, K, V> {
+        ExtractIfRaw {
+            slots: self.slots.as_mut_slice(),
+            len: &mut self.len,
+            tombstones: &mut self.tombstones,
+            index: 0,
+        }
+    }
+
+    /// Creates an iterator which uses a closure to determine if an element should be removed.
+    #[inline]
+    pub fn extract_if<F>(&mut self, pred: F) -> ExtractIf<'_, K, V, F>
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        ExtractIf {
+            raw: self.extract_if_raw(),
+            pred,
+        }
+    }
 }
 
 impl<K, V, S> HashMap<K, V, S>
@@ -1815,6 +1837,76 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Drain<'_, K, V> {
     }
 }
 
+pub(crate) struct ExtractIfRaw<'a, K, V> {
+    slots: &'a mut [Slot<K, V>],
+    len: &'a mut usize,
+    tombstones: &'a mut usize,
+    index: usize,
+}
+
+impl<K, V> ExtractIfRaw<'_, K, V> {
+    #[inline]
+    pub(crate) fn next<F>(&mut self, mut pred: F) -> Option<(K, V)>
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        while self.index < self.slots.len() {
+            let i = self.index;
+            self.index += 1;
+            let should_extract = match &mut self.slots[i] {
+                Slot::Occupied { key, value, .. } => pred(key, value),
+                Slot::Empty | Slot::Tombstone => false,
+            };
+            if should_extract {
+                let prev = mem::replace(&mut self.slots[i], Slot::Tombstone);
+                *self.len -= 1;
+                *self.tombstones += 1;
+                if let Slot::Occupied { key, value, .. } = prev {
+                    return Some((key, value));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        *self.len
+    }
+}
+
+/// A draining, filtering iterator over the entries of a [`HashMap`].
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct ExtractIf<'a, K, V, F> {
+    raw: ExtractIfRaw<'a, K, V>,
+    pred: F,
+}
+
+impl<K, V, F> Iterator for ExtractIf<'_, K, V, F>
+where
+    F: FnMut(&K, &mut V) -> bool,
+{
+    type Item = (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<(K, V)> {
+        self.raw.next(&mut self.pred)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.raw.remaining()))
+    }
+}
+
+impl<K, V, F> FusedIterator for ExtractIf<'_, K, V, F> where F: FnMut(&K, &mut V) -> bool {}
+
+impl<K, V, F> fmt::Debug for ExtractIf<'_, K, V, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractIf").finish_non_exhaustive()
+    }
+}
+
 impl<K: Clone, V: Clone, S: Clone> Clone for HashMap<K, V, S> {
     fn clone(&self) -> HashMap<K, V, S> {
         HashMap {
@@ -1826,7 +1918,7 @@ impl<K: Clone, V: Clone, S: Clone> Clone for HashMap<K, V, S> {
     }
 }
 
-impl<K, V, S: Default> Default for HashMap<K, V, S> {
+const impl<K, V, S: [const] Default> Default for HashMap<K, V, S> {
     #[inline]
     fn default() -> HashMap<K, V, S> {
         HashMap::with_hasher(S::default())

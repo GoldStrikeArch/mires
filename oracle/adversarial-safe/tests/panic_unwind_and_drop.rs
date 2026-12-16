@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(not(target_family = "wasm"), feature(panic_update_hook))]
+#![cfg_attr(
+    any(not(target_family = "wasm"), target_os = "wasi"),
+    feature(panic_update_hook)
+)]
 
 //! Panic, Unwind, Drop, Synchronization Poisoning, Panic Hooks, Leakpocalypse,
 //! and BufWriter Panic Safety Torture Suite.

@@ -248,6 +248,7 @@ for row in json.loads(opt_report_no_inline.read_text())["jir_lane"]["items"]:
         "cleanup_metadata_provider$guarded$",
         "core$iter$adapters$try_process$",
         "core$iter$adapters$impl_0_try_fold$",
+        "alloc$string$impl_4_from_utf16_units$",
     ]:
         if row["name"].startswith(prefix):
             rows_by_prefix.setdefault(prefix, []).append(row)
@@ -255,6 +256,7 @@ assert len(rows_by_prefix.get("cleanup_metadata_provider$guarded$", [])) == 2, r
 assert (
     rows_by_prefix.get("core$iter$adapters$try_process$")
     or rows_by_prefix.get("core$iter$adapters$impl_0_try_fold$")
+    or rows_by_prefix.get("alloc$string$impl_4_from_utf16_units$")
 ), rows_by_prefix
 for rows in rows_by_prefix.values():
     for row in rows:

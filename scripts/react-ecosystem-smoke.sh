@@ -321,9 +321,12 @@ fs.writeFileSync(
     },
   })
 );
-fs.writeFileSync(path.join(nm, "react", "index.mjs"), stubMod(["useState", "useMemo", "useRef", "useEffect", "useCallback", "useId"]));
+fs.writeFileSync(path.join(nm, "react", "index.mjs"), stubMod(["useState", "useMemo", "useRef", "useEffect", "useLayoutEffect", "useCallback", "useId"]));
 fs.writeFileSync(path.join(nm, "react", "jsx-runtime.mjs"), stubMod(["jsx", "jsxs", "Fragment"]));
-fs.writeFileSync(path.join(nm, "react", "compiler-runtime.mjs"), "export const c = (n) => new Array(n);\n");
+fs.writeFileSync(path.join(nm, "react", "compiler-runtime.mjs"), "const S = Symbol.for('react.memo_cache_sentinel');\nexport const c = (n) => new Array(n).fill(S);\n");
+fs.mkdirSync(path.join(nm, "react-dom"), { recursive: true });
+fs.writeFileSync(path.join(nm, "react-dom", "package.json"), JSON.stringify({ name: "react-dom", type: "module", exports: { ".": "./index.mjs" } }));
+fs.writeFileSync(path.join(nm, "react-dom", "index.mjs"), stubMod(["createPortal"]));
 fs.mkdirSync(path.join(nm, "lucide-react"), { recursive: true });
 fs.writeFileSync(path.join(nm, "lucide-react", "package.json"), JSON.stringify({ name: "lucide-react", type: "module", main: "index.mjs" }));
 fs.writeFileSync(path.join(nm, "lucide-react", "index.mjs"), stubMod(["Check", "Plus", "Sparkles", "X"]));

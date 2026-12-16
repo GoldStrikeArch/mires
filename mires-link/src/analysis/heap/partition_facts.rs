@@ -28,8 +28,9 @@ use mires_object::jir::types::{
 use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::{
-    analyze_func_for_partition, collect_unsize_vtable_keys, intrinsic_never_uses_fallback,
-    reachable_blocks, ByteViewHazard, ByteViewPlan,
+    analyze_func_for_partition_with_raw_alloc, collect_unsize_vtable_keys,
+    intrinsic_never_uses_fallback, reachable_blocks, solve_raw_alloc_initialized, ByteViewHazard,
+    ByteViewPlan, CallSiteHandling, RawAllocCallSite, RawAllocCarrier, RawAllocFnSummary,
 };
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
@@ -60,8 +61,9 @@ use super::isolation::{func_has_byte_retype_candidate, func_has_rc_retype};
 use super::{
     dead_inline_intrinsic_fallbacks, debug_enabled, debug_verbose, is_global_alloc_impl_item,
     is_raw_alloc_shim_name, is_rc_or_sync_item, item_std_op, non_adt_box_key,
-    scan_func_for_int_to_ptr, AddrFreeRefParams, HeapAnalysis, HeapPlan, NonAdtBoxKey,
-    NonAdtElemKey, RawAllocReach, TypedHeapMode, World2Mode, ZstKey,
+    scan_func_for_int_to_ptr, scan_func_for_world2_flags, AddrFreeRefParams, HeapAnalysis,
+    HeapPlan, NonAdtBoxKey, NonAdtElemKey, RawAllocReach, TypedHeapMode, World2Demand,
+    World2FuncFlags, World2Mode, ZstKey,
 };
 
 const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -209,7 +211,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 5;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 7;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -238,7 +240,11 @@ const FLAG_FB_BOXES: u32 = 1 << 22;
 const FLAG_FB_SATURATE_PACKED_ARR: u32 = 1 << 23;
 const FLAG_NATIVE_STR_CAPACITY: u32 = 1 << 24;
 const FLAG_HAS_RC_RETYPE: u32 = 1 << 25;
-const ALL_VALID_FLAGS: u32 = (1 << 26) - 1;
+const FLAG_BV_RAW_ALLOC_CANDIDATE: u32 = 1 << 26;
+const FLAG_HAS_PTR_MASK_OR_BITOP: u32 = 1 << 27;
+const FLAG_HAS_OVER_ALIGNED: u32 = 1 << 28;
+const FLAG_HAS_MIXED_SCALAR_RETYPE: u32 = 1 << 29;
+const ALL_VALID_FLAGS: u32 = (1 << 30) - 1;
 
 const DROP_SKIP_NSTR: u8 = 1 << 0;
 const DROP_SKIP_NVEC: u8 = 1 << 1;
@@ -441,6 +447,65 @@ impl CompactBoxScanAcc {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartRawAllocCallSite {
+    callee: u32,
+    if_direct_ptr: CallSiteHandling,
+    if_struct_fields: Vec<(DefinitionId, u32, CallSiteHandling)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartRawAllocSummary {
+    direct_return_carrier: Option<RawAllocCarrier>,
+    has_locally_initialized_alloc: bool,
+    call_sites: Vec<PartRawAllocCallSite>,
+    addr_taken_callees: Vec<u32>,
+}
+
+impl PartRawAllocSummary {
+    fn from_summary(summary: RawAllocFnSummary, str_pool: &mut StrPoolBuilder) -> Self {
+        Self {
+            direct_return_carrier: summary.direct_return_carrier,
+            has_locally_initialized_alloc: summary.has_locally_initialized_alloc,
+            call_sites: summary
+                .call_sites
+                .into_iter()
+                .map(|site| PartRawAllocCallSite {
+                    callee: str_pool.intern_name(&site.callee),
+                    if_direct_ptr: site.if_direct_ptr,
+                    if_struct_fields: site.if_struct_fields,
+                })
+                .collect(),
+            addr_taken_callees: summary
+                .addr_taken_callees
+                .into_iter()
+                .map(|n| str_pool.intern_name(&n))
+                .collect(),
+        }
+    }
+
+    fn to_summary(&self, str_pool: &[JsName]) -> RawAllocFnSummary {
+        RawAllocFnSummary {
+            direct_return_carrier: self.direct_return_carrier,
+            has_locally_initialized_alloc: self.has_locally_initialized_alloc,
+            call_sites: self
+                .call_sites
+                .iter()
+                .map(|site| RawAllocCallSite {
+                    callee: str_pool[site.callee as usize].clone(),
+                    if_direct_ptr: site.if_direct_ptr,
+                    if_struct_fields: site.if_struct_fields.clone(),
+                })
+                .collect(),
+            addr_taken_callees: self
+                .addr_taken_callees
+                .iter()
+                .map(|&idx| str_pool[idx as usize].clone())
+                .collect(),
+        }
+    }
+}
+
 /// Per-item summary captured from one partition without decoding sibling partitions.
 /// All symbol references are `u32` indices into the owning [`PartitionHeapFacts::str_pool`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -460,6 +525,7 @@ struct ItemHeapFact {
     field_ref_params: Vec<PartFieldRefParamSummary>,
     addr_free_ref_params: Vec<PartFieldRefParamSummary>,
     pending_field_slot_borrows: Vec<PartPendingFieldSlotBorrow>,
+    raw_alloc: Option<Box<PartRawAllocSummary>>,
 }
 
 impl ItemHeapFact {
@@ -539,6 +605,7 @@ impl ItemHeapFact {
         ByteViewHazard {
             raw_byte_derefs: self.has_flag(FLAG_BV_RAW_BYTE_DEREFS),
             scalar_byte_views: self.has_flag(FLAG_BV_SCALAR_BYTE_VIEWS),
+            raw_alloc_candidate: self.has_flag(FLAG_BV_RAW_ALLOC_CANDIDATE),
         }
     }
 }
@@ -613,6 +680,19 @@ type WireFieldRefParamSummary = (
     Option<Vec<WireFieldRefCallDep>>,
 );
 type WirePendingFieldSlotBorrow = (WireFieldSlotKey, WireBoxedSet, Vec<WireFieldRefCallDep>);
+type WireRawAllocCarrier = (u8, u32, u32);
+type WireCallSiteHandling = (u8, u32, u32);
+type WireRawAllocCallSite = (
+    u32,
+    WireCallSiteHandling,
+    Vec<(u32, u32, WireCallSiteHandling)>,
+);
+type WireRawAllocSummary = (
+    Option<WireRawAllocCarrier>,
+    bool,
+    Vec<WireRawAllocCallSite>,
+    Vec<u32>,
+);
 type WireCalleeEdge = (u32, u8, Option<StandardOperation>, u8);
 type WireItemCore = (
     u32,
@@ -632,6 +712,7 @@ type WireItemExtra = (
     Vec<WireFieldRefParamSummary>,
     Vec<WireFieldRefParamSummary>,
     Vec<WirePendingFieldSlotBorrow>,
+    Option<WireRawAllocSummary>,
 );
 type WireItemHeapFact = (WireItemCore, WireItemExtra);
 type WirePools = (Vec<JsName>, Vec<DefinitionId>, Vec<TypeId>);
@@ -1212,6 +1293,9 @@ impl PartitionHeapFacts {
                             )
                         })
                         .collect(),
+                    item.raw_alloc
+                        .as_deref()
+                        .map(|s| encode_raw_alloc_summary(s, &mut pools)),
                 );
                 (core, extra)
             })
@@ -1363,6 +1447,7 @@ fn decode_item_heap_fact(
         field_params_raw,
         addr_free_params_raw,
         pending_borrows_raw,
+        raw_alloc_raw,
     ) = extra;
 
     let unsize_vtable_queries = try_map_vec(vtable_queries_raw, |(ty_idx, def_idx)| {
@@ -1408,6 +1493,11 @@ fn decode_item_heap_fact(
             })
         })?;
 
+    let raw_alloc = match raw_alloc_raw {
+        Some(raw) => Some(Box::new(decode_raw_alloc_summary(raw, resolver)?)),
+        None => None,
+    };
+
     Some(ItemHeapFact {
         name,
         kind,
@@ -1424,6 +1514,128 @@ fn decode_item_heap_fact(
         field_ref_params,
         addr_free_ref_params,
         pending_field_slot_borrows,
+        raw_alloc,
+    })
+}
+
+fn encode_raw_alloc_carrier(
+    carrier: RawAllocCarrier,
+    pools: &mut WirePoolsBuilder,
+) -> WireRawAllocCarrier {
+    match carrier {
+        RawAllocCarrier::DirectPtr => (0, 0, 0),
+        RawAllocCarrier::StructField { adt_def, field_idx } => {
+            (1, pools.intern_def(adt_def), field_idx)
+        }
+    }
+}
+
+fn decode_raw_alloc_carrier(
+    raw: WireRawAllocCarrier,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<RawAllocCarrier> {
+    match raw {
+        (0, 0, 0) => Some(RawAllocCarrier::DirectPtr),
+        (1, def_idx, field_idx) => Some(RawAllocCarrier::StructField {
+            adt_def: resolver.def(def_idx)?,
+            field_idx,
+        }),
+        _ => None,
+    }
+}
+
+fn encode_call_site_handling(
+    h: CallSiteHandling,
+    pools: &mut WirePoolsBuilder,
+) -> WireCallSiteHandling {
+    match h {
+        CallSiteHandling::ByteInitialized => (0, 0, 0),
+        CallSiteHandling::Forwards(RawAllocCarrier::DirectPtr) => (1, 0, 0),
+        CallSiteHandling::Forwards(RawAllocCarrier::StructField { adt_def, field_idx }) => {
+            (2, pools.intern_def(adt_def), field_idx)
+        }
+        CallSiteHandling::EscapesUninitialized => (3, 0, 0),
+    }
+}
+
+fn decode_call_site_handling(
+    raw: WireCallSiteHandling,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<CallSiteHandling> {
+    match raw {
+        (0, 0, 0) => Some(CallSiteHandling::ByteInitialized),
+        (1, 0, 0) => Some(CallSiteHandling::Forwards(RawAllocCarrier::DirectPtr)),
+        (2, def_idx, field_idx) => Some(CallSiteHandling::Forwards(RawAllocCarrier::StructField {
+            adt_def: resolver.def(def_idx)?,
+            field_idx,
+        })),
+        (3, 0, 0) => Some(CallSiteHandling::EscapesUninitialized),
+        _ => None,
+    }
+}
+
+fn encode_raw_alloc_summary(
+    summary: &PartRawAllocSummary,
+    pools: &mut WirePoolsBuilder,
+) -> WireRawAllocSummary {
+    (
+        summary
+            .direct_return_carrier
+            .map(|c| encode_raw_alloc_carrier(c, pools)),
+        summary.has_locally_initialized_alloc,
+        summary
+            .call_sites
+            .iter()
+            .map(|site| {
+                (
+                    site.callee,
+                    encode_call_site_handling(site.if_direct_ptr, pools),
+                    site.if_struct_fields
+                        .iter()
+                        .map(|&(d, f, h)| {
+                            (pools.intern_def(d), f, encode_call_site_handling(h, pools))
+                        })
+                        .collect(),
+                )
+            })
+            .collect(),
+        summary.addr_taken_callees.clone(),
+    )
+}
+
+fn decode_raw_alloc_summary(
+    raw: WireRawAllocSummary,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<PartRawAllocSummary> {
+    let (direct_raw, has_local, sites_raw, addr_taken) = raw;
+    if !resolver.check_strs(&addr_taken) {
+        return None;
+    }
+    let direct_return_carrier = match direct_raw {
+        Some(c) => Some(decode_raw_alloc_carrier(c, resolver)?),
+        None => None,
+    };
+    let call_sites = try_map_vec(sites_raw, |(callee_idx, direct_h, fields_raw)| {
+        let callee = resolver.check_str(callee_idx)?;
+        let if_direct_ptr = decode_call_site_handling(direct_h, resolver)?;
+        let if_struct_fields = try_map_vec(fields_raw, |(def_idx, field_idx, h_raw)| {
+            Some((
+                resolver.def(def_idx)?,
+                field_idx,
+                decode_call_site_handling(h_raw, resolver)?,
+            ))
+        })?;
+        Some(PartRawAllocCallSite {
+            callee,
+            if_direct_ptr,
+            if_struct_fields,
+        })
+    })?;
+    Some(PartRawAllocSummary {
+        direct_return_carrier,
+        has_locally_initialized_alloc: has_local,
+        call_sites,
+        addr_taken_callees: addr_taken,
     })
 }
 
@@ -1765,6 +1977,9 @@ fn fallback_item_flags(item: &LinkItem) -> u32 {
     if item.js.contains("__rt.resolve_addr(") {
         flags |= FLAG_HAS_INT_TO_PTR;
     }
+    if item.js.contains("__rt.ptr_mask(") || item.js.contains("__rt.ptr_bitop(") {
+        flags |= FLAG_HAS_PTR_MASK_OR_BITOP;
+    }
     if item.js.contains("__rt.alloc(")
         || item.js.contains("__rt.alloc_zeroed(")
         || item.js.contains("__rt.realloc(")
@@ -1880,6 +2095,61 @@ fn intern_pending_field_slot_borrows(
                 .collect(),
         })
         .collect()
+}
+
+fn scan_bv_hazard_and_raw_alloc(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    std_crate_ids: &BTreeSet<u64>,
+    pod_flat: Option<&PodFlatPlan>,
+    str_pool: &mut StrPoolBuilder,
+) -> (u32, Option<Box<PartRawAllocSummary>>) {
+    let (bv_haz, raw_alloc_summary) = analyze_func_for_partition_with_raw_alloc(
+        item,
+        func,
+        interns,
+        table,
+        std_crate_ids,
+        pod_flat,
+    );
+    let mut bv_flags = 0u32;
+    if bv_haz.raw_byte_derefs {
+        bv_flags |= FLAG_BV_RAW_BYTE_DEREFS;
+    }
+    if bv_haz.scalar_byte_views {
+        bv_flags |= FLAG_BV_SCALAR_BYTE_VIEWS;
+    }
+    if bv_haz.raw_alloc_candidate {
+        bv_flags |= FLAG_BV_RAW_ALLOC_CANDIDATE;
+    }
+    let raw_alloc = (!raw_alloc_summary.is_empty()).then(|| {
+        Box::new(PartRawAllocSummary::from_summary(
+            raw_alloc_summary,
+            str_pool,
+        ))
+    });
+    (bv_flags, raw_alloc)
+}
+
+fn world2_func_flags_bits(
+    func: &Func,
+    ty_table: &mires_object::jir::types::TypeTable,
+    interns: &Interns,
+) -> u32 {
+    let w2 = scan_func_for_world2_flags(func, ty_table, interns);
+    let mut bits = 0u32;
+    if w2.has_ptr_mask_or_bitop {
+        bits |= FLAG_HAS_PTR_MASK_OR_BITOP;
+    }
+    if w2.has_over_aligned {
+        bits |= FLAG_HAS_OVER_ALIGNED;
+    }
+    if w2.has_mixed_scalar_retype {
+        bits |= FLAG_HAS_MIXED_SCALAR_RETYPE;
+    }
+    bits
 }
 
 /// Scans ONLY `partition_items` (never requiring sibling partitions' bodies or `Func`s to be
@@ -2002,14 +2272,16 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
             flags |= FLAG_IS_JIR_FUNC;
             let ty_table = &interns.types;
 
-            let bv_haz =
-                analyze_func_for_partition(item, func, interns, table, std_crate_ids, pod_flat);
-            if bv_haz.raw_byte_derefs {
-                flags |= FLAG_BV_RAW_BYTE_DEREFS;
-            }
-            if bv_haz.scalar_byte_views {
-                flags |= FLAG_BV_SCALAR_BYTE_VIEWS;
-            }
+            let (bv_flags, raw_alloc) = scan_bv_hazard_and_raw_alloc(
+                item,
+                func,
+                interns,
+                table,
+                std_crate_ids,
+                pod_flat,
+                &mut str_pool,
+            );
+            flags |= bv_flags;
 
             let ExtractedJirEdges {
                 bv_direct_refs,
@@ -2027,6 +2299,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
             if scan_func_for_int_to_ptr(func, ty_table, interns) {
                 flags |= FLAG_HAS_INT_TO_PTR;
             }
+            flags |= world2_func_flags_bits(func, ty_table, interns);
             if func_uses_string_internals(func, ty_table, interns) {
                 flags |= FLAG_USES_STRING_INTERNALS;
             }
@@ -2091,6 +2364,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 field_ref_params,
                 addr_free_ref_params,
                 pending_field_slot_borrows,
+                raw_alloc,
             });
         } else {
             flags |= fallback_item_flags(item);
@@ -2124,6 +2398,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 field_ref_params: Vec::new(),
                 addr_free_ref_params: Vec::new(),
                 pending_field_slot_borrows: Vec::new(),
+                raw_alloc: None,
             });
         }
     }
@@ -2169,6 +2444,7 @@ struct IndexedItem<'a> {
 
 struct NativeBodyResolved {
     has_resolve_addr: bool,
+    has_ptr_mask_or_bitop: bool,
     targets: Vec<u32>,
 }
 
@@ -2177,6 +2453,7 @@ struct DenseHeapIndex<'a> {
     seeds: Vec<u32>,
     vtables: FastMap<(TypeId, Option<DefinitionId>), u32>,
     part_str_maps: Vec<Vec<u32>>,
+    part_str_pools: Vec<&'a [JsName]>,
     native_bodies: FastMap<u32, NativeBodyResolved>,
 }
 
@@ -2267,10 +2544,14 @@ impl<'a> DenseHeapIndex<'a> {
             for (nb_name, body) in native_bodies {
                 if let Some(&item_idx) = name_to_item.get(nb_name.as_str()) {
                     let mut has_resolve_addr = false;
+                    let mut has_ptr_mask_or_bitop = false;
                     let mut targets = Vec::new();
                     for ident in reach::native_body_idents(body) {
                         if ident == "resolve_addr" {
                             has_resolve_addr = true;
+                        }
+                        if ident == "ptr_mask" || ident == "ptr_bitop" {
+                            has_ptr_mask_or_bitop = true;
                         }
                         if let Some(&target_idx) = name_to_item.get(ident.as_str()) {
                             targets.push(target_idx);
@@ -2280,6 +2561,7 @@ impl<'a> DenseHeapIndex<'a> {
                         item_idx,
                         NativeBodyResolved {
                             has_resolve_addr,
+                            has_ptr_mask_or_bitop,
                             targets,
                         },
                     );
@@ -2287,11 +2569,15 @@ impl<'a> DenseHeapIndex<'a> {
             }
         }
 
+        let part_str_pools: Vec<&'a [JsName]> =
+            facts.iter().map(|part| part.str_pool.as_slice()).collect();
+
         Self {
             items,
             seeds,
             vtables,
             part_str_maps,
+            part_str_pools,
             native_bodies: resolved_native,
         }
     }
@@ -2374,7 +2660,53 @@ fn solve_byte_views_from_index(index: &DenseHeapIndex<'_>) -> ByteViewPlan {
         }
     }
 
-    hazards.into_plan()
+    if !hazards.raw_alloc_candidate {
+        return hazards.into_plan();
+    }
+    if hazards.scalar_byte_views {
+        return ByteViewPlan::RawByteDerefs;
+    }
+
+    // Solve interprocedural raw-alloc byte initialization using the exact same worklist solver as
+    // whole-program `byte_views::analyze_reachable`.
+    let mut blocked: BTreeSet<JsName> = index
+        .seeds
+        .iter()
+        .map(|&s| index.items[s as usize].name.clone())
+        .collect();
+    let mut summaries: Vec<(&JsName, RawAllocFnSummary)> = Vec::new();
+    for (idx_usize, &is_vis) in visited.iter().enumerate() {
+        if !is_vis {
+            continue;
+        }
+        let idx = idx_usize as u32;
+        if has_native {
+            if let Some(nb) = index.native_bodies.get(&idx) {
+                for &target in &nb.targets {
+                    blocked.insert(index.items[target as usize].name.clone());
+                }
+                continue;
+            }
+        }
+        let item = &index.items[idx_usize];
+        let fact = item.fact;
+        let pool = index.part_str_pools[item.part_idx as usize];
+        if !fact.has_func_entry() || fact.is_bv_host_delegated() {
+            for &r_str in &fact.item_refs {
+                blocked.insert(pool[r_str as usize].clone());
+            }
+            continue;
+        }
+        if let Some(raw) = fact.raw_alloc.as_deref() {
+            summaries.push((item.name, raw.to_summary(pool)));
+        }
+    }
+
+    if solve_raw_alloc_initialized(summaries.iter().map(|(n, s)| (*n, s)), &blocked) {
+        ByteViewPlan::RawByteInitialized
+    } else {
+        ByteViewPlan::RawByteDerefs
+    }
 }
 
 struct DenseReachScratch {
@@ -2435,6 +2767,7 @@ struct DenseReachFlags {
     has_fallback_byte_retype: bool,
     has_fallback_boxes: bool,
     has_int_to_ptr: bool,
+    world2_flags: World2FuncFlags,
     any_byte_retype_candidate: bool,
 }
 
@@ -2478,6 +2811,15 @@ fn visit_fallback_item_dense(
         }
         if fact.has_flag(FLAG_HAS_INT_TO_PTR) {
             flags.has_int_to_ptr = true;
+        }
+        if fact.has_flag(FLAG_HAS_PTR_MASK_OR_BITOP) {
+            flags.world2_flags.has_ptr_mask_or_bitop = true;
+        }
+        if fact.has_flag(FLAG_HAS_OVER_ALIGNED) {
+            flags.world2_flags.has_over_aligned = true;
+        }
+        if fact.has_flag(FLAG_HAS_MIXED_SCALAR_RETYPE) {
+            flags.world2_flags.has_mixed_scalar_retype = true;
         }
         if fact.has_flag(FLAG_FB_BOXES) {
             flags.has_fallback_boxes = true;
@@ -2541,6 +2883,7 @@ fn run_partition_heap_reachability_dense(
         has_fallback_byte_retype: false,
         has_fallback_boxes: false,
         has_int_to_ptr: false,
+        world2_flags: World2FuncFlags::default(),
         any_byte_retype_candidate: false,
     };
 
@@ -2549,6 +2892,9 @@ fn run_partition_heap_reachability_dense(
             if let Some(nb) = index.native_bodies.get(&idx) {
                 if nb.has_resolve_addr {
                     flags.has_int_to_ptr = true;
+                }
+                if nb.has_ptr_mask_or_bitop {
+                    flags.world2_flags.has_ptr_mask_or_bitop = true;
                 }
                 for &target in &nb.targets {
                     enqueue_two_color(&mut scratch.color, &mut scratch.queue, target, from_non_rc);
@@ -2607,6 +2953,15 @@ fn run_partition_heap_reachability_dense(
                 }
                 if fact.has_flag(FLAG_HAS_INT_TO_PTR) {
                     flags.has_int_to_ptr = true;
+                }
+                if fact.has_flag(FLAG_HAS_PTR_MASK_OR_BITOP) {
+                    flags.world2_flags.has_ptr_mask_or_bitop = true;
+                }
+                if fact.has_flag(FLAG_HAS_OVER_ALIGNED) {
+                    flags.world2_flags.has_over_aligned = true;
+                }
+                if fact.has_flag(FLAG_HAS_MIXED_SCALAR_RETYPE) {
+                    flags.world2_flags.has_mixed_scalar_retype = true;
                 }
                 if policy.native_string && fact.has_flag(FLAG_USES_STRING_INTERNALS) {
                     if debug_verbose() {
@@ -3290,7 +3645,8 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
 
     let byte_views = crate::profile::time("heap_solve.bv", || solve_byte_views_from_index(&index));
 
-    let default_opt = opts.is_optimized() && allocator_provider == AllocatorProvider::Default;
+    let default_allocator = allocator_provider == AllocatorProvider::Default;
+    let default_opt = opts.is_optimized() && default_allocator;
     let mut typed_heap_enabled = default_opt;
     let mut skip_rc_alloc_slice = typed_heap_enabled;
     let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
@@ -3452,8 +3808,19 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                     BTreeSet::new()
                 };
                 let has_int_to_ptr = reach.has_int_to_ptr || reach.has_fallback_fn;
-                let world2_mode =
-                    World2Mode::compute(default_opt, effective_raw_alloc.non_rc(), has_int_to_ptr);
+                // Use pre-isolation `reach.raw_alloc_reach.non_rc()` matching monolithic
+                // `ReachOutcome::finalize_plan`.
+                let world2_mode = World2Mode::compute(World2Demand {
+                    default_allocator,
+                    raw_alloc_non_rc: reach.raw_alloc_reach.non_rc(),
+                    has_int_to_ptr,
+                    has_ptr_mask_or_bitop: reach.world2_flags.has_ptr_mask_or_bitop,
+                    has_over_aligned: reach.world2_flags.has_over_aligned,
+                    has_mixed_scalar_retype: reach.world2_flags.has_mixed_scalar_retype,
+                });
+                if debug_enabled() {
+                    eprintln!("[heap.part.w2] world2_mode={world2_mode:?}");
+                }
                 let analysis = HeapAnalysis {
                     plan: HeapPlan {
                         typed_heap_enabled: typed_heap_mode.is_unregistered(),
@@ -3643,6 +4010,7 @@ pub(crate) fn hash_partition_heap_slice(
         ByteViewPlan::ProxyFreeElideScalar => 0u8,
         ByteViewPlan::DirectInline => 1u8,
         ByteViewPlan::RawByteDerefs => 2u8,
+        ByteViewPlan::RawByteInitialized => 3u8,
     };
     let mode_tag = match heap.typed_heap_mode() {
         TypedHeapMode::Off => 0u8,
@@ -4405,6 +4773,26 @@ mod tests {
                 containers: CompactBoxedSet::from_boxed_set(&boxed_set),
                 deps: vec![dep],
             }],
+            raw_alloc: Some(Box::new(PartRawAllocSummary {
+                direct_return_carrier: Some(RawAllocCarrier::StructField {
+                    adt_def: def_a,
+                    field_idx: 2,
+                }),
+                has_locally_initialized_alloc: true,
+                call_sites: vec![PartRawAllocCallSite {
+                    callee: s_helper,
+                    if_direct_ptr: CallSiteHandling::ByteInitialized,
+                    if_struct_fields: vec![
+                        (
+                            def_b,
+                            0,
+                            CallSiteHandling::Forwards(RawAllocCarrier::DirectPtr),
+                        ),
+                        (def_c, 1, CallSiteHandling::EscapesUninitialized),
+                    ],
+                }],
+                addr_taken_callees: vec![s_vt_a],
+            })),
         };
         acc.dyn_unsized_zsts = TrackedSet::All;
         let item_all_zst = ItemHeapFact {
@@ -4423,6 +4811,7 @@ mod tests {
             field_ref_params: Vec::new(),
             addr_free_ref_params: Vec::new(),
             pending_field_slot_borrows: Vec::new(),
+            raw_alloc: None,
         };
 
         let facts = PartitionHeapFacts {
@@ -4486,6 +4875,7 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
                 ),
             )],
             Vec::new(),
@@ -4518,6 +4908,7 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
                 ),
             )],
             Vec::new(),
@@ -4550,6 +4941,7 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
                 ),
             )],
             Vec::new(),
@@ -4557,6 +4949,42 @@ mod tests {
         );
         let oob_pool_bytes = postcard::to_allocvec(&oob_pool_wire).unwrap();
         assert_eq!(PartitionHeapFacts::from_wire_bytes(&oob_pool_bytes), None);
+
+        let bad_raw_alloc_wire: WirePartitionHeapFacts = (
+            PARTITION_HEAP_FACTS_SCHEMA,
+            AllocatorProvider::Default,
+            false,
+            (vec![JsName::from("x")], Vec::new(), Vec::new()),
+            vec![(
+                (
+                    0,
+                    ItemKind::Fn,
+                    0,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some((Some((9, 0, 0)), false, Vec::new(), Vec::new())),
+                ),
+            )],
+            Vec::new(),
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        );
+        let bad_raw_alloc_bytes = postcard::to_allocvec(&bad_raw_alloc_wire).unwrap();
+        assert_eq!(
+            PartitionHeapFacts::from_wire_bytes(&bad_raw_alloc_bytes),
+            None
+        );
     }
 
     #[test]
@@ -6488,6 +6916,7 @@ mod tests {
                 field_ref_params: Vec::new(),
                 addr_free_ref_params: Vec::new(),
                 pending_field_slot_borrows: Vec::new(),
+                raw_alloc: None,
             }],
             vtables: Vec::new(),
             referenced_adt_defs: Vec::new(),
@@ -6527,5 +6956,397 @@ mod tests {
             h_base,
             "partition-referenced callee in addr_free_ref_params must invalidate partition cache key"
         );
+    }
+
+    #[test]
+    fn parity_raw_byte_initialized_cross_partition_wire_round_trip_and_fail_closed() {
+        let mut interns = Interns::new();
+        let s_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+        let s_write_bytes = interns.intern_str("write_bytes");
+        let s_alloc_wrap = interns.intern_str("app$alloc_wrap");
+        let s_table = interns.intern_str("Table");
+        let s_ctrl = interns.intern_str("ctrl");
+
+        let t_unit = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_usize = TypeId(3);
+        let t_u64 = TypeId(4);
+        let t_u8_mut = TypeId(5);
+        let t_u64_mut = TypeId(6);
+        let t_u8_slice = TypeId(7);
+        let t_u8_slice_mut = TypeId(8);
+        let t_table = TypeId(9);
+
+        let table_def = DefinitionId {
+            crate_id: 10,
+            local_hash: 90,
+        };
+        let wrap_def = DefinitionId {
+            crate_id: 10,
+            local_hash: 2,
+        };
+        let alloc_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 1,
+        };
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            8,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_ptr_desc(5, t_u8, true, true, PointerForm::Slot));
+        interns
+            .types
+            .insert(mk_ptr_desc(6, t_u64, true, true, PointerForm::Slot));
+        let mut d_slice = mk_desc(7, TypeKind::Slice(t_u8), 0, true);
+        d_slice.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
+        interns.types.insert(d_slice);
+        interns.types.insert(mk_ptr_desc(
+            8,
+            t_u8_slice,
+            true,
+            true,
+            PointerForm::FatSlice,
+        ));
+        interns.types.insert(mk_struct_desc(
+            9,
+            table_def,
+            s_table,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_ctrl),
+                ty: t_u8_mut,
+                offset: 0,
+            }],
+            4,
+            AdtMeta::default(),
+        ));
+        let interns = Arc::new(interns);
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: NO_ORIGIN,
+        };
+        let mk_op = |res: Option<u32>, kind: OpKind| Op {
+            result: res.map(ValueId),
+            kind,
+            origin: NO_ORIGIN,
+        };
+
+        // Partition 1: `app$alloc_wrap` allocates via `__rust_alloc` and returns `Table { ctrl }`.
+        let f_wrap = mk_func(
+            2,
+            vec![],
+            vec![],
+            t_table,
+            vec![
+                mk_op(
+                    Some(0),
+                    OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                        bits: 64,
+                        bytes: 4,
+                    }),
+                ),
+                mk_op(
+                    Some(1),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: alloc_def,
+                                instantiation: 0,
+                            },
+                            link_name: s_alloc,
+                        },
+                        args: vec![ValueId(0)],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Aggregate {
+                        ty: t_table,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(1)],
+                    },
+                ),
+            ],
+            vec![vdef(t_usize), vdef(t_u8_mut), vdef(t_table)],
+            RTerm::Return(Some(ValueId(2))),
+        );
+
+        // Partition 2: `app$entry` calls `app$alloc_wrap`, writes 16 ctrl bytes via `write_bytes`,
+        // then casts `ctrl` to `*mut u64`.
+        let f_entry_init = mk_func(
+            1,
+            vec![],
+            vec![],
+            t_u64_mut,
+            vec![
+                mk_op(
+                    Some(0),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: wrap_def,
+                                instantiation: 0,
+                            },
+                            link_name: s_alloc_wrap,
+                        },
+                        args: vec![],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                ),
+                mk_op(
+                    Some(1),
+                    OpKind::Field {
+                        base: ValueId(0),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                        bits: 0xff,
+                        bytes: 1,
+                    }),
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                        bits: 16,
+                        bytes: 4,
+                    }),
+                ),
+                mk_op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: s_write_bytes,
+                        types: Vec::new(),
+                        args: vec![ValueId(1), ValueId(2), ValueId(3)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(1),
+                        from: t_u8_mut,
+                        to: t_u64_mut,
+                    },
+                ),
+            ],
+            vec![
+                vdef(t_table),
+                vdef(t_u8_mut),
+                vdef(t_u8),
+                vdef(t_usize),
+                vdef(t_u64_mut),
+            ],
+            RTerm::Return(Some(ValueId(4))),
+        );
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::from("app$alloc_wrap"),
+            mk_fn_item(
+                "app$alloc_wrap",
+                "app",
+                "app::alloc_wrap",
+                false,
+                AllocatorProvider::Default,
+                Arc::clone(&interns),
+                BodySemantic::Ordinary,
+                &["_RNvCs1_7___rustc12___rust_alloc"],
+                10,
+                2,
+            ),
+        );
+        table.insert(
+            JsName::from("app$entry"),
+            mk_fn_item(
+                "app$entry",
+                "app",
+                "app::entry",
+                true,
+                AllocatorProvider::Default,
+                Arc::clone(&interns),
+                BodySemantic::Ordinary,
+                &["app$alloc_wrap"],
+                10,
+                1,
+            ),
+        );
+        table.insert(
+            JsName::from("_RNvCs1_7___rustc12___rust_alloc"),
+            mk_alloc_item(
+                "_RNvCs1_7___rustc12___rust_alloc",
+                AllocatorProvider::Default,
+            ),
+        );
+
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::from("app$alloc_wrap"), Ok(f_wrap));
+        funcs.insert(JsName::from("app$entry"), Ok(f_entry_init));
+
+        let partitions = vec![
+            vec![
+                JsName::from("app$alloc_wrap"),
+                JsName::from("_RNvCs1_7___rustc12___rust_alloc"),
+            ],
+            vec![JsName::from("app$entry")],
+        ];
+        let std_crate_ids = collect_std_crate_ids(&table);
+        let opts = speed_opts();
+        let native_bodies = BTreeMap::new();
+
+        // 1. Positive cross-partition parity (with full wire encode/decode round-trip!).
+        let part_facts =
+            scan_partitions_isolated(&table, &funcs, &partitions, &std_crate_ids, None);
+        let round_tripped: Vec<PartitionHeapFacts> = part_facts
+            .iter()
+            .map(|pf| {
+                let wire = pf.to_wire_bytes();
+                PartitionHeapFacts::from_wire_bytes(&wire).expect("wire round-trip")
+            })
+            .collect();
+        let fact_refs: Vec<&PartitionHeapFacts> = round_tripped.iter().collect();
+        let solved = solve_heap_and_byte_views_from_partition_facts(
+            &fact_refs,
+            &opts,
+            false,
+            false,
+            &native_bodies,
+            None,
+        );
+        let mono_bv = bv_analyze_reachable(&table, &funcs, &native_bodies, &opts.roots, None);
+        assert_eq!(mono_bv, ByteViewPlan::RawByteInitialized);
+        assert_eq!(
+            solved.byte_views, mono_bv,
+            "ThinLTO cross-partition RawByteInitialized must match whole-program 1:1"
+        );
+
+        // 2. Partition cache hash must distinguish `RawByteInitialized` from `RawByteDerefs`.
+        let mut h_init = Hasher128::new();
+        let mut h_full = Hasher128::new();
+        hash_partition_heap_slice(
+            &mut h_init,
+            &round_tripped[1],
+            &solved.analysis.plan,
+            ByteViewPlan::RawByteInitialized,
+            false,
+            false,
+        );
+        hash_partition_heap_slice(
+            &mut h_full,
+            &round_tripped[1],
+            &solved.analysis.plan,
+            ByteViewPlan::RawByteDerefs,
+            false,
+            false,
+        );
+        assert_ne!(
+            h_init.finish(),
+            h_full.finish(),
+            "Stage 2 slice hash must distinguish RawByteInitialized vs RawByteDerefs"
+        );
+
+        // 3. Negative cross-partition fail-closed parity: casting to `*mut u64` BEFORE writing bytes
+        //    must fail closed to `ByteViewPlan::RawByteDerefs` in BOTH whole-program and ThinLTO.
+        let f_entry_uninit = mk_func(
+            1,
+            vec![],
+            vec![],
+            t_u64_mut,
+            vec![
+                mk_op(
+                    Some(0),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: wrap_def,
+                                instantiation: 0,
+                            },
+                            link_name: s_alloc_wrap,
+                        },
+                        args: vec![],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                ),
+                mk_op(
+                    Some(1),
+                    OpKind::Field {
+                        base: ValueId(0),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(1),
+                        from: t_u8_mut,
+                        to: t_u64_mut,
+                    },
+                ),
+            ],
+            vec![vdef(t_table), vdef(t_u8_mut), vdef(t_u64_mut)],
+            RTerm::Return(Some(ValueId(2))),
+        );
+        funcs.insert(JsName::from("app$entry"), Ok(f_entry_uninit));
+        let part_facts_neg =
+            scan_partitions_isolated(&table, &funcs, &partitions, &std_crate_ids, None);
+        let rt_neg: Vec<PartitionHeapFacts> = part_facts_neg
+            .iter()
+            .map(|pf| PartitionHeapFacts::from_wire_bytes(&pf.to_wire_bytes()).expect("wire"))
+            .collect();
+        let ref_neg: Vec<&PartitionHeapFacts> = rt_neg.iter().collect();
+        let solved_neg = solve_heap_and_byte_views_from_partition_facts(
+            &ref_neg,
+            &opts,
+            false,
+            false,
+            &native_bodies,
+            None,
+        );
+        let mono_neg = bv_analyze_reachable(&table, &funcs, &native_bodies, &opts.roots, None);
+        assert_eq!(mono_neg, ByteViewPlan::RawByteDerefs);
+        assert_eq!(solved_neg.byte_views, ByteViewPlan::RawByteDerefs);
+        let _ = (t_unit, t_u8_slice_mut);
     }
 }

@@ -2200,11 +2200,7 @@ console.log("RAW_TO_FROM_JS_OK");
             if (b3 === b2 || b3.$v !== "v3" || b2.$v !== "v2") throw new Error("bad borrowed fallback");
         "#;
         let combined = format!("{RUNTIME}\n{script}");
-        let output = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&combined)
-            .output()
-            .expect("node executes");
+        let output = test_node::run(Node::Stdin(&combined)).expect("node executes");
         assert!(
             output.status.success(),
             "box_replace Node check failed: {}",

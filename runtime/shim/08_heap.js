@@ -79,6 +79,8 @@ globalThis.__rt._heap_block = (buf) => {
 // `[splitEnd .. raw.length)` already holds written byte metadata, preserving
 // fail-closed refusal on ordinary retypes (`guard_heap_retype`, `367`, `370`).
 globalThis.__rt._rg = 1;
+globalThis.__rt._pod_reinterp = { on: false };
+globalThis.__rt._set_pod_reinterp = (flag) => { globalThis.__rt._pod_reinterp.on = !!flag; };
 globalThis.__rt._region_of = null;
 globalThis.__rt._region_find_at = (block, byteOff) => {
   const regs = block.regions;
@@ -107,7 +109,7 @@ globalThis.__rt._region_dealloc = (block, active) => {
 // Multi-region mixed-width heap block allocator & lookup (supports `ThinBox`,
 // upward/downward bump arenas like `bumpalo`, `ThinVec`, `RawTable`, emptied
 // buffer reuse, and fully-initialized POD scalar reinterpretation).
-globalThis.__rt._region_get_or_create = (block, raw, byteOff, size, kind, cl, ind1, minBytes) => {
+globalThis.__rt._region_get_or_create = (block, raw, byteOff, size, kind, cl, ind1, minBytes, sv) => {
   if (
     block.fresh || block.zeroed || block.uninit || block.hdr !== undefined ||
     typeof byteOff !== "number" || byteOff < 0 || byteOff > block.bytes || size < 1
@@ -138,7 +140,7 @@ globalThis.__rt._region_get_or_create = (block, raw, byteOff, size, kind, cl, in
     }
     if (block.split !== undefined) {
       const sp = block.split;
-      splitReg = mkReg(sp.pad, sp.end, sp.pad, sp.es, sp.buf, sp.cl, undefined, false);
+      splitReg = mkReg(sp.pad, sp.end, sp.pad, sp.es, sp.buf, sp.cl, sp.es === 1 ? "u8" : undefined, false);
       let ins = regs.length;
       for (let k = 0; k < regs.length; k++) {
         if (regs[k].start >= splitReg.start) { ins = k; break; }
@@ -194,14 +196,15 @@ globalThis.__rt._region_get_or_create = (block, raw, byteOff, size, kind, cl, in
         continue;
       }
     }
-    // 2. Written overlap: allow POD scalar byte reinterpretation when backed by a
-    //    fixed-length ArrayBuffer (zero-copy TypedArray/DataView) or explicit World-2
-    //    POD mode, and ONLY when every overlapping byte is initialized.
+    // 2. Written overlap: allow POD scalar byte reinterpretation ONLY when every overlapping
+    //    element in the existing scalar region is initialized (`allDefined`), keeping partially
+    //    initialized retypes (such as `guard_heap_retype`) fail-closed.
     if (
       size > 1 && kind !== undefined && r.sk !== undefined &&
       byteOff >= r.start && reqEnd <= r.end &&
+      sv !== undefined &&
       globalThis.__rt._bv !== null && globalThis.__rt._bv.region_scalar !== undefined &&
-      (ArrayBuffer.isView(r.buf) || (globalThis.__rt._w2 !== null && globalThis.__rt._w2.pod_reinterpret))
+      (ArrayBuffer.isView(r.buf) || globalThis.__rt._pod_reinterp.on || (globalThis.__rt._w2 !== null && globalThis.__rt._w2.pod_reinterpret))
     ) {
       let allDefined = true;
       if (Array.isArray(r.buf)) {
@@ -211,7 +214,7 @@ globalThis.__rt._region_get_or_create = (block, raw, byteOff, size, kind, cl, in
           if (r.buf[k] === undefined) { allDefined = false; break; }
         }
       }
-      if (allDefined) return globalThis.__rt._bv.region_scalar(r, byteOff, size, kind);
+      if (allDefined) return globalThis.__rt._bv.region_scalar(r, byteOff, size, kind, sv);
     }
     return undefined;
   }
@@ -256,7 +259,7 @@ globalThis.__rt._region_byte = (block, off, len, create) => {
   if (!create) return undefined;
   const active = block.typed !== undefined ? block.typed : block.raw;
   if (active === undefined) return undefined;
-  const slot = globalThis.__rt._region_get_or_create(block, active, off, 1, undefined, undefined, false, len);
+  const slot = globalThis.__rt._region_get_or_create(block, active, off, 1, "u8", undefined, false, len);
   return slot !== undefined ? globalThis.__rt._region_find_at(block, off) : undefined;
 };
 
@@ -401,7 +404,7 @@ globalThis.__rt._split_copy_pair = (dst, src, count) => {
 // Sentinel collapsing to `null` whenever none of `alloc`, `alloc_zeroed`, or
 // `unscale_uninit` is reachable, pruning fresh/zeroed heap retype paths.
 globalThis.__rt._fresh_blks = 1;
-globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
+globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
   const raw = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
   const fromBv = raw !== p.$b;
   const isRaw = block.typed !== undefined && raw !== block.typed;
@@ -465,7 +468,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
       }
       if (globalThis.__rt._rg !== null && typeof p.$o === "number") {
         const byteOff = (fromBv || isRaw || p.$s !== undefined) ? p.$o : p.$o * block.es;
-        const regSlot = globalThis.__rt._region_get_or_create(block, raw, byteOff, size, kind, cl);
+        const regSlot = globalThis.__rt._region_get_or_create(block, raw, byteOff, size, kind, cl, undefined, undefined, sv);
         if (regSlot !== undefined) return regSlot;
       }
       throw __rt.abort_error(new Error("mires: this heap block already holds " + block.es + "-byte elements, so it cannot be read as " + size + "-byte ones"));
@@ -474,7 +477,15 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
   }
   if (globalThis.__rt._fresh_blks !== null) {
     const byte_off = isRaw || fromBv ? p.$o : p.$o * block.es;
-    if (byte_off % size !== 0) throw __rt.abort_error(new Error("mires: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
+    if (byte_off % size !== 0) {
+      if (!block.zeroed && byte_off > 0 && globalThis.__rt._rg !== null) {
+        block.fresh = false;
+        const regSlot = globalThis.__rt._region_get_or_create(block, raw, byte_off, size, kind, cl, undefined, undefined, sv);
+        if (regSlot !== undefined) return regSlot;
+        block.fresh = true;
+      }
+      throw __rt.abort_error(new Error("mires: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
+    }
     if (block.zeroed && mk == null) {
       throw __rt.abort_error(new Error("mires: a zeroed heap block cannot be read as " + size + "-byte elements, because this backend cannot spell a zero one"));
     }

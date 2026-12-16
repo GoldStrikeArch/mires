@@ -156,8 +156,12 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       }
     }
   }
+  let outerPs;
   while (typeof p === "object" && p !== null && p.$pr !== undefined) {
-    if (p.$ps !== undefined) size = p.$ps;
+    if (p.$ps !== undefined) {
+      size = p.$ps;
+      outerPs = p.$ps;
+    }
     p = p.$pr;
   }
   if (typeof p === "number") return mask !== undefined ? (p & mask) : (p >>> 0);
@@ -179,38 +183,21 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       }
     }
   }
-  let buf, off, fieldKey, inBytes, step, flatMul = 1, fDeref = false, fKey, fOff, parentSize = p.$ps;
-  if (globalThis.__rt._bv !== null) {
-    const u = globalThis.__rt._bv.addr_unwrap(p, size);
-    if (typeof u === "number") return mask !== undefined ? (u & mask) : (u >>> 0);
-    buf = u.buf;
-    off = u.off;
-    fieldKey = u.key;
-    inBytes = u.inBytes;
-    flatMul = u.flatMul || 1;
-    fDeref = !!u.f;
-    fKey = u.fk;
-    fOff = u.fOff;
-    if (u.ps !== undefined && (parentSize === undefined || u.ps > parentSize)) parentSize = u.ps;
-    step = u.es !== undefined
-      ? u.es
-      : u.evEs !== undefined
-      ? u.evEs
-      : (u.w !== undefined && u.w > 0 ? size / u.w : size);
-  } else {
-    globalThis.__rt._named(p, "addr");
-    buf = p.$b;
-    const hasBo = p.$bo !== undefined;
-    off = hasBo ? p.$bo : (typeof p.$o === "number" ? p.$o : 0);
-    const key = hasBo || typeof p.$o !== "number" ? p.$o : undefined;
-    fieldKey = key;
-    inBytes = hasBo || p.$s !== undefined;
-    fDeref = !hasBo && p.$f !== undefined && p.$s === undefined && p.$w === undefined;
-    fKey = p.$o;
-    let es = p.$s !== undefined ? p.$s : p.$es;
-    let w = p.$w;
-    let evEs;
-    while (typeof buf === "object" && buf !== null) {
+  globalThis.__rt._named(p, "addr");
+  let buf = p.$b;
+  const hasBo = p.$bo !== undefined;
+  let off = hasBo ? p.$bo : (typeof p.$o === "number" ? p.$o : 0);
+  let fieldKey = hasBo || typeof p.$o !== "number" ? p.$o : undefined;
+  let inBytes = hasBo || p.$s !== undefined;
+  let flatMul = 1;
+  let fDeref = !hasBo && p.$f !== undefined && p.$s === undefined && p.$w === undefined;
+  let fKey = p.$o;
+  let fOff;
+  let parentSize = p.$ps;
+  let es = p.$s !== undefined ? p.$s : (p.$es !== undefined ? p.$es : outerPs);
+  let w = p.$w;
+  let evEs;
+  while (typeof buf === "object" && buf !== null) {
       if (globalThis.__rt._chunk_view_of !== null) {
         const cv = globalThis.__rt._chunk_view_of.get(buf);
         if (cv !== undefined) {
@@ -279,7 +266,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           buf = ev.buf;
           continue;
         }
-        if (key === undefined && _has_boxed && globalThis.__rt._boxed.has(buf)) {
+        if (fieldKey === undefined && _has_boxed && globalThis.__rt._boxed.has(buf)) {
           const held = buf[0];
           const bev = held !== null && typeof held === "object"
             ? globalThis.__rt._element_view_of.get(held)
@@ -337,6 +324,16 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           continue;
         }
       }
+      if (globalThis.__rt._pod_unbyte_of !== null) {
+        const ub = globalThis.__rt._pod_unbyte_of.get(buf);
+        if (ub !== undefined) {
+          off = ub.off + (inBytes ? off : off * ub.size);
+          inBytes = true;
+          es = 1;
+          buf = ub.buf;
+          continue;
+        }
+      }
       if (globalThis.__rt._sign_view_of !== null) {
         const sv = globalThis.__rt._sign_view_of.get(buf);
         if (sv !== undefined) {
@@ -352,6 +349,36 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           if (es === undefined) es = 1;
           buf = scalar.buf;
           continue;
+        }
+      }
+      if (globalThis.__rt._bv !== null) {
+        const bv = globalThis.__rt._bv.get_bv(buf);
+        if (bv !== undefined) {
+          if (bv.pr !== undefined) {
+            const prRes = globalThis.__rt._addr_resolve(bv.pr, bv.ps, mask);
+            if (prRes !== null) {
+              const total = (prRes + off) >>> 0;
+              return mask !== undefined ? (total & mask) : total;
+            }
+            globalThis.__rt._addr_res.o += off;
+            return null;
+          }
+          if (bv.bo !== undefined) off += bv.bo;
+          if (bv.ps !== undefined && (parentSize === undefined || bv.ps > parentSize)) parentSize = bv.ps;
+          inBytes = true;
+          es = bv.size;
+          if (bv.key !== undefined) fieldKey = bv.key;
+          buf = bv.buf;
+          continue;
+        }
+        if (globalThis.__rt._bv.get_pref !== undefined) {
+          const pref = globalThis.__rt._bv.get_pref(buf);
+          if (pref !== undefined) {
+            inBytes = true;
+            es = pref.ps;
+            buf = pref.buf;
+            continue;
+          }
         }
       }
       if (globalThis.__rt._unscale_refuse_of !== null) {
@@ -395,12 +422,11 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       }
       break;
     }
-    step = es !== undefined
-      ? es
-      : evEs !== undefined
-      ? evEs
-      : (w !== undefined && w > 0 ? size / w : size);
-  }
+  const step = es !== undefined
+    ? es
+    : evEs !== undefined
+    ? evEs
+    : (w !== undefined && w > 0 ? size / w : size);
   if (typeof buf === "number") {
     const res = (buf + (inBytes ? off : off * step)) >>> 0;
     return mask !== undefined ? (res & mask) : res;

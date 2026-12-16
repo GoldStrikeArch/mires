@@ -39,6 +39,7 @@ pub(super) struct CastHits<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DirectAllocKind {
     Alloc,
+    AllocZeroed,
     Realloc,
 }
 
@@ -78,11 +79,17 @@ pub(super) fn analyze_func(
     std_crate_ids: &BTreeSet<u64>,
     debug: bool,
 ) -> ByteViewHazard {
-    analyze_func_with_pod_flat(item, func, interns, items, std_crate_ids, None, debug)
+    let (mut h, _) =
+        analyze_func_with_raw_alloc(item, func, interns, items, std_crate_ids, None, debug);
+    if h.raw_alloc_candidate {
+        h.raw_byte_derefs = true;
+    }
+    h
 }
 
-/// Computes the [`ByteViewHazard`] flags for a single function with optional [`PodFlatPlan`].
-pub(super) fn analyze_func_with_pod_flat(
+/// Computes the [`ByteViewHazard`] flags and partition-local [`super::raw_alloc::RawAllocFnSummary`]
+/// for a single function with optional [`PodFlatPlan`].
+pub(super) fn analyze_func_with_raw_alloc(
     item: &LinkItem,
     func: &Func,
     interns: &Interns,
@@ -90,7 +97,7 @@ pub(super) fn analyze_func_with_pod_flat(
     std_crate_ids: &BTreeSet<u64>,
     pod_flat: Option<&PodFlatPlan>,
     debug: bool,
-) -> ByteViewHazard {
+) -> (ByteViewHazard, super::raw_alloc::RawAllocFnSummary) {
     let ty_table = &interns.types;
     let in_stdlib_alloc = is_stdlib_alloc_wrapper(item, std_crate_ids);
     let reached = reachable_blocks(func, ty_table);
@@ -266,18 +273,31 @@ pub(super) fn analyze_func_with_pod_flat(
         debug,
     };
 
-    cx.check_escape_hazards(cast_hits, wide_rawvec_byte_ptrs, &mut hazards);
-    hazards
+    let direct_alloc_escape_flags =
+        cx.check_escape_hazards(&cast_hits, wide_rawvec_byte_ptrs, &mut hazards);
+    let raw_alloc_scan = super::raw_alloc::scan_func_raw_allocs(
+        &cx,
+        &cast_hits.direct_alloc_sites,
+        &direct_alloc_escape_flags,
+    );
+    if raw_alloc_scan.hard_escape {
+        hazards.raw_byte_derefs = true;
+    }
+    if raw_alloc_scan.has_candidate {
+        hazards.raw_alloc_candidate = true;
+    }
+    (hazards, raw_alloc_scan.summary)
 }
 
 impl<'a> ByteViewFuncCx<'a> {
     pub(super) fn check_escape_hazards(
         &self,
-        cast_hits: CastHits<'_>,
+        cast_hits: &CastHits<'_>,
         wide_rawvec_byte_ptrs: Vec<(ValueId, u64)>,
         hazards: &mut ByteViewHazard,
-    ) {
-        for (res, alloc_kind, args) in cast_hits.direct_alloc_sites {
+    ) -> Vec<bool> {
+        let mut direct_alloc_escape_flags = Vec::with_capacity(cast_hits.direct_alloc_sites.len());
+        for &(res, alloc_kind, args) in &cast_hits.direct_alloc_sites {
             if let Some(why) = self.direct_alloc_escapes(res, alloc_kind, args) {
                 if self.debug {
                     eprintln!(
@@ -286,11 +306,13 @@ impl<'a> ByteViewFuncCx<'a> {
                         self.item.debug_path
                     );
                 }
-                hazards.raw_byte_derefs = true;
+                direct_alloc_escape_flags.push(true);
+            } else {
+                direct_alloc_escape_flags.push(false);
             }
         }
 
-        for (src, res) in cast_hits.unscale_uninit_casts {
+        for &(src, res) in &cast_hits.unscale_uninit_casts {
             if !self.unscale_uninit_source_is_private(src, res) {
                 if self.debug {
                     eprintln!(
@@ -303,7 +325,7 @@ impl<'a> ByteViewFuncCx<'a> {
             }
         }
 
-        for (val, elem_size, eff_from) in cast_hits.non_scalar_scales {
+        for &(val, elem_size, eff_from) in &cast_hits.non_scalar_scales {
             if let Some(why) = self.scale_value_escapes(val, elem_size, eff_from, None) {
                 if self.debug {
                     eprintln!(
@@ -316,7 +338,7 @@ impl<'a> ByteViewFuncCx<'a> {
             }
         }
 
-        for (val, elem_size, eff_from, view) in cast_hits.scalar_scales {
+        for &(val, elem_size, eff_from, view) in &cast_hits.scalar_scales {
             if let Some(why) =
                 self.scale_value_escapes(val, elem_size, eff_from, view.int_or_char())
             {
@@ -349,6 +371,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 hazards.raw_byte_derefs = true;
             }
         }
+        direct_alloc_escape_flags
     }
 
     /// Checks whether an `unscale_uninit` cast's source pointer comes from a function-local cell
@@ -848,13 +871,16 @@ pub(super) fn direct_alloc_callee_kind(
 ) -> Option<DirectAllocKind> {
     match callee {
         RCallee::Runtime { member, .. } => match interns.str(*member).unwrap_or("") {
-            "alloc" | "alloc_zeroed" => Some(DirectAllocKind::Alloc),
+            "alloc" => Some(DirectAllocKind::Alloc),
+            "alloc_zeroed" => Some(DirectAllocKind::AllocZeroed),
             "realloc" => Some(DirectAllocKind::Realloc),
             _ => None,
         },
         RCallee::Foreign { symbol, .. } => {
             let sym = interns.str(*symbol).unwrap_or("");
-            if sym.contains("__rust_alloc") && !sym.contains("__rust_alloc_error_handler") {
+            if sym.contains("__rust_alloc_zeroed") {
+                Some(DirectAllocKind::AllocZeroed)
+            } else if sym.contains("__rust_alloc") && !sym.contains("__rust_alloc_error_handler") {
                 Some(DirectAllocKind::Alloc)
             } else if sym.contains("__rust_realloc") {
                 Some(DirectAllocKind::Realloc)
@@ -864,6 +890,9 @@ pub(super) fn direct_alloc_callee_kind(
         }
         RCallee::Direct { link_name, .. } => {
             let name = interns.str(*link_name).unwrap_or("");
+            if name.contains("__rust_alloc_zeroed") {
+                return Some(DirectAllocKind::AllocZeroed);
+            }
             if name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler") {
                 return Some(DirectAllocKind::Alloc);
             }
@@ -874,13 +903,24 @@ pub(super) fn direct_alloc_callee_kind(
                 let dp = target.debug_path.as_str();
                 if matches!(
                     dp,
-                    "alloc::alloc::alloc"
-                        | "alloc::alloc::alloc_zeroed"
-                        | "std::alloc::alloc"
-                        | "std::alloc::alloc_zeroed"
+                    "alloc::alloc::alloc_zeroed" | "std::alloc::alloc_zeroed"
                 ) || dp.starts_with("alloc::alloc::Global::alloc_impl")
                     || dp.starts_with("std::alloc::Global::alloc_impl")
                     || dp.starts_with("alloc::Global::alloc_impl")
+                    || dp.starts_with(
+                        "<alloc::alloc::Global as core::alloc::Allocator>::allocate_zeroed",
+                    )
+                    || dp.starts_with(
+                        "<std::alloc::Global as core::alloc::Allocator>::allocate_zeroed",
+                    )
+                    || dp.starts_with(
+                        "<std::alloc::Global as std::alloc::Allocator>::allocate_zeroed",
+                    )
+                    || dp.starts_with("<alloc::Global as core::alloc::Allocator>::allocate_zeroed")
+                {
+                    return Some(DirectAllocKind::AllocZeroed);
+                }
+                if matches!(dp, "alloc::alloc::alloc" | "std::alloc::alloc")
                     || dp.starts_with("<alloc::alloc::Global as core::alloc::Allocator>::allocate")
                     || dp.starts_with("<std::alloc::Global as core::alloc::Allocator>::allocate")
                     || dp.starts_with("<std::alloc::Global as std::alloc::Allocator>::allocate")

@@ -898,24 +898,24 @@ process.exit(0);
 EOF
 
 echo "==> Step 4: Verifying browser-dom-only feature compiles cleanly and eliminates VDOM fallbacks"
-node --input-type=module -e '
+node --input-type=module - "$crate_dir/Cargo.toml" <<'EOF'
 import fs from "node:fs";
-const p = process.argv[1];
+const p = process.argv[2];
 let s = fs.readFileSync(p, "utf8");
 s = s.replace(/mires-react = \{([^}]*)\}/, "mires-react = {$1, features = [\"browser-dom-only\"]}");
 fs.writeFileSync(p, s);
-' "$crate_dir/Cargo.toml"
+EOF
 "$cargo_mires" build \
 	--release \
 	--manifest-path "$crate_dir/Cargo.toml" \
 	--mires-root "$root" \
 	--target-dir "$target_dir" \
 	--out-dir "$out_browser_dir"
-node --input-type=module -e '
+node --input-type=module - "$out_dir/dom_island_hardening.mjs" "$out_browser_dir/dom_island_hardening.mjs" <<'EOF'
 import assert from "node:assert/strict";
 import fs from "node:fs";
-const defSize = fs.statSync(process.argv[1]).size;
-const brSize = fs.statSync(process.argv[2]).size;
+const defSize = fs.statSync(process.argv[2]).size;
+const brSize = fs.statSync(process.argv[3]).size;
 console.log(`Bundle size: default=${(defSize/1024).toFixed(2)} KB -> browser-dom-only=${(brSize/1024).toFixed(2)} KB`);
 assert.ok(brSize < defSize, `expected browser-dom-only (${brSize}) < default (${defSize})`);
-' "$out_dir/dom_island_hardening.mjs" "$out_browser_dir/dom_island_hardening.mjs"
+EOF

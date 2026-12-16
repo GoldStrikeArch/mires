@@ -615,6 +615,26 @@ function extractRustFnBody(src, fnName) {
   return src.slice(m.index);
 }
 
+function extractRustMacroBody(src, macroName) {
+  const re = new RegExp(`\\bmacro_rules!\\s+${macroName}\\b[^{]*\\{`);
+  const m = re.exec(src);
+  if (!m) return null;
+  let depth = 0;
+  let started = false;
+  for (let i = m.index + m[0].length - 1; i < src.length; i++) {
+    if (src[i] === "{") {
+      depth++;
+      started = true;
+    } else if (src[i] === "}") {
+      depth--;
+      if (started && depth === 0) {
+        return src.slice(m.index, i + 1);
+      }
+    }
+  }
+  return src.slice(m.index);
+}
+
 function testUsesUnwind(srcPath, testName) {
   if (!srcPath || !fs.existsSync(srcPath)) return false;
   const src = fs.readFileSync(srcPath, "utf8");
@@ -622,12 +642,18 @@ function testUsesUnwind(srcPath, testName) {
   const body = extractRustFnBody(src, leaf);
   if (!body) return false;
   if (/\b(?:catch_unwind|resume_unwind)\b/.test(body)) return true;
-  // Also check 1-hop helper functions defined in the same file called by this test.
+  // Also check 1-hop helper functions and local `macro_rules!` macros defined in the same file.
   for (const callMatch of body.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/g)) {
     const callee = callMatch[1];
     if (callee === leaf) continue;
     const calleeBody = extractRustFnBody(src, callee);
     if (calleeBody && /\b(?:catch_unwind|resume_unwind)\b/.test(calleeBody)) {
+      return true;
+    }
+  }
+  for (const macroMatch of body.matchAll(/\b([a-z_][a-z0-9_]*)\s*!/g)) {
+    const macroBody = extractRustMacroBody(src, macroMatch[1]);
+    if (macroBody && /\b(?:catch_unwind|resume_unwind)\b/.test(macroBody)) {
       return true;
     }
   }

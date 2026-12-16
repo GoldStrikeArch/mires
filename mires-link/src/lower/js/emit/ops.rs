@@ -864,6 +864,20 @@ impl<'a> JsCx<'a> {
     /// object (`lower/assembly.rs`). Under optimization, plain structs and uniform `IntTag` enums
     /// pre-populate canonical keys with `undefined` for monomorphic V8 Hidden Classes.
     pub(super) fn fresh_container(&self, cell: CellId) -> Res<Vec<Stmt>> {
+        if self.is_soa_boxed_cell(cell) {
+            if let Some(layout) = self.soa_layout(self.cell_ty(cell)?) {
+                let entries = layout
+                    .fields
+                    .iter()
+                    .map(|f| (f.col_name.clone(), jsast::array(vec![jsast::num(0.0)])))
+                    .collect();
+                return Ok(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident(self.cell_name(cell)?),
+                    jsast::object(entries),
+                )]);
+            }
+            return Ok(Vec::new());
+        }
         if let Some(info) = self
             .pair_arrays()
             .get(super::super::i64_pair::PairArrayRoot::Cell(cell))
@@ -933,11 +947,14 @@ impl<'a> JsCx<'a> {
                                 boxed,
                             ));
                         } else {
-                            let stmts = self.soa_write_elem(
+                            let maybe_uninit = self.table.crosses_transparent_union(cell_ty)
+                                || self.table.crosses_transparent_union(self.ty_of(*v)?);
+                            let stmts = self.soa_write_elem_maybe_uninit(
                                 layout,
                                 jsast::id(cell_name),
                                 jsast::num(0),
                                 value,
+                                maybe_uninit,
                             )?;
                             out.extend(stmts);
                         }

@@ -232,6 +232,10 @@ pub enum BoxSymMode {
     FastDirect,
 }
 
+/// Canonical private runtime helper that installs Chrome DevTools / Node Inspector custom
+/// formatters on `globalThis.devtoolsFormatters`.
+pub const DEVTOOLS_FORMATTERS_MEMBER: &str = "_install_devtools_formatters";
+
 /// Code-generation and specialization options for emitted runtime shims.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeBundleOptions {
@@ -243,6 +247,15 @@ pub struct RuntimeBundleOptions {
     /// `unwindow`) when whole-program analysis proves no `{ ..., $w: ... }` window slot can be
     /// constructed. Defaults to `false` (conservative).
     pub elide_window_slots: bool,
+    /// Elide `byte_sign` / `_sign_views` / `_sign_view_of` / `_bv.sign_slice` inside `_bv_enable`
+    /// when whole-program analysis proves no signed-byte view (`byte_sign`, `pod_byte_*`,
+    /// `slice_from_parts(..., -1)`, `byte_slice_ref(..., true)`, `thin(..., true)`, or
+    /// `scale_scalar(..., true)`) can be requested. Defaults to `false` (conservative).
+    pub elide_signed_byte_views: bool,
+    /// Include [`DEVTOOLS_FORMATTERS_MEMBER`] to install Mires custom formatters on
+    /// `globalThis.devtoolsFormatters` at runtime load. Defaults to `false` so release and
+    /// minimal shims emit 0 bytes of DevTools formatter code.
+    pub include_devtools_formatters: bool,
 }
 
 /// Options controlling manifest-driven runtime emission (`--emit-runtime`).
@@ -313,6 +326,8 @@ pub fn emit_inline_direct_prelude_with_box_sym(
             minify: true,
             box_sym_mode,
             elide_window_slots: false,
+            elide_signed_byte_views: false,
+            include_devtools_formatters: false,
         },
     )
 }
@@ -422,7 +437,6 @@ const TAIL_REF_BOXES_READERS: &[&str] = &[
     "dyn_from_raw",
     "erase_indirect",
     "erase_array",
-    "_bv_enable",
     "_extract_field_back",
     "unproject_field",
     "unproject_field_or",

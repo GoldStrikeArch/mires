@@ -9,7 +9,7 @@ use mires_runtime::rt_helper::ShimHelper;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::Body;
 use crate::jsast::{
-    self, walk_expr, walk_stmt, ArgOrElem, AssignTarget, Expr, Stmt, UnOp, Visit, VisitMut,
+    self, walk_expr, walk_stmt, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 use crate::opts::{EcmaTarget, Opts};
 
@@ -2987,4 +2987,816 @@ pub(super) fn pool_small_slice_consts(
         added_any: true,
         used_rt_helper,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5: Known Immutable TypedArray Guard Folding
+// ---------------------------------------------------------------------------
+
+fn known_ta_ctor_name(name: &str) -> Option<&'static str> {
+    match name {
+        "Uint8Array" => Some("Uint8Array"),
+        "Int8Array" => Some("Int8Array"),
+        "Uint16Array" => Some("Uint16Array"),
+        "Int16Array" => Some("Int16Array"),
+        "Uint32Array" => Some("Uint32Array"),
+        "Int32Array" => Some("Int32Array"),
+        "Float32Array" => Some("Float32Array"),
+        "Float64Array" => Some("Float64Array"),
+        "BigInt64Array" => Some("BigInt64Array"),
+        "BigUint64Array" => Some("BigUint64Array"),
+        "Uint8ClampedArray" => Some("Uint8ClampedArray"),
+        _ => None,
+    }
+}
+
+fn parse_exact_typed_array_init(
+    expr: &Expr,
+    defined: &BTreeSet<JsName>,
+) -> Option<(&'static str, usize)> {
+    match expr {
+        Expr::New(callee, args) => {
+            let Expr::Ident(ctor_id) = callee.as_ref() else {
+                return None;
+            };
+            let ctor = known_ta_ctor_name(ctor_id)?;
+            if defined.contains(ctor) {
+                return None;
+            }
+            match args.as_slice() {
+                [ArgOrElem::Value(Expr::Array(elems))]
+                    if elems.iter().all(|e| e.as_value().is_some()) =>
+                {
+                    Some((ctor, elems.len()))
+                }
+                [ArgOrElem::Value(Expr::Num(n))]
+                    if n.is_finite()
+                        && *n >= 0.0
+                        && n.fract() == 0.0
+                        && *n <= f64::from(u32::MAX) =>
+                {
+                    Some((ctor, *n as usize))
+                }
+                _ => None,
+            }
+        }
+        Expr::Call(callee, args) => {
+            if defined.contains("Uint8Array") {
+                return None;
+            }
+            let Expr::Member(obj, prop) = callee.as_ref() else {
+                return None;
+            };
+            if !matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt")
+                || prop != ShimHelper::HexU8.name()
+            {
+                return None;
+            }
+            let [ArgOrElem::Value(Expr::Str(hex))] = args.as_slice() else {
+                return None;
+            };
+            (hex.len() % 2 == 0).then_some(("Uint8Array", hex.len() / 2))
+        }
+        _ => None,
+    }
+}
+
+fn collect_written_and_closure_written_stmts(
+    stmts: &[Stmt],
+    written: &mut BTreeSet<String>,
+    closure_written: &mut BTreeSet<String>,
+) {
+    struct Scan<'a> {
+        written: &'a mut BTreeSet<String>,
+        closure_written: &'a mut BTreeSet<String>,
+        in_closure: bool,
+    }
+    impl Scan<'_> {
+        fn record(&mut self, name: &str) {
+            self.written.insert(name.to_owned());
+            if self.in_closure {
+                self.closure_written.insert(name.to_owned());
+            }
+        }
+    }
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => self.record(n),
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.record(n);
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => self.record(binding),
+                Stmt::FunctionDecl { name, params, body } => {
+                    self.record(name);
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    for p in params {
+                        self.record(p);
+                    }
+                    self.visit_stmts(body);
+                    self.in_closure = prev;
+                    return;
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Assign(AssignTarget::Ident(n), _)
+                | Expr::CompoundAssign(_, AssignTarget::Ident(n), _) => {
+                    self.record(n);
+                }
+                Expr::Arrow(params, body) => {
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    for p in params {
+                        self.record(p);
+                    }
+                    match body {
+                        jsast::ArrowBody::Expr(e) => self.visit_expr(e),
+                        jsast::ArrowBody::Block(b) => self.visit_stmts(b),
+                    }
+                    self.in_closure = prev;
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    Scan {
+        written,
+        closure_written,
+        in_closure: false,
+    }
+    .visit_stmts(stmts);
+}
+
+fn collect_written_idents_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    let mut dummy = BTreeSet::new();
+    let stmt = Stmt::ExprStmt(expr.clone());
+    collect_written_and_closure_written_stmts(std::slice::from_ref(&stmt), out, &mut dummy);
+}
+
+fn stmts_have_raw(stmts: &[Stmt]) -> bool {
+    struct RawScan {
+        found: bool,
+    }
+    impl Visit for RawScan {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            if matches!(expr, Expr::Raw(_)) {
+                self.found = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = RawScan { found: false };
+    scan.visit_stmts(stmts);
+    scan.found
+}
+
+fn is_known_bool_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(_) => true,
+        Expr::Unary(UnOp::Not, _) => true,
+        Expr::Binary(
+            BinOp::StrictEq
+            | BinOp::StrictNe
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::Instanceof,
+            _,
+            _,
+        ) => true,
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+            is_known_bool_expr(l) && is_known_bool_expr(r)
+        }
+        Expr::Call(callee, _) => matches!(
+            callee.as_ref(),
+            Expr::Member(obj, prop)
+                if (matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer") && prop == "isView")
+                    || (matches!(obj.as_ref(), Expr::Ident(b) if b == "Array") && prop == "isArray")
+        ),
+        _ => false,
+    }
+}
+
+fn intersect_ta_maps(
+    a: &BTreeMap<String, (&'static str, usize)>,
+    b: &BTreeMap<String, (&'static str, usize)>,
+) -> BTreeMap<String, (&'static str, usize)> {
+    let mut out = BTreeMap::new();
+    for (k, v) in a {
+        if b.get(k) == Some(v) {
+            out.insert(k.clone(), *v);
+        }
+    }
+    out
+}
+
+struct KnownTaGuardFolder<'a> {
+    known_tas: &'a BTreeMap<String, (&'static str, usize)>,
+    defined: &'a BTreeSet<JsName>,
+    bound: &'a BTreeSet<String>,
+    closure_written: &'a BTreeSet<String>,
+    local_ta: BTreeMap<String, (&'static str, usize)>,
+    changed: bool,
+}
+
+impl KnownTaGuardFolder<'_> {
+    fn lookup_ta(&self, id: &str) -> Option<(&'static str, usize)> {
+        if self.bound.contains(id) {
+            self.local_ta.get(id).copied()
+        } else {
+            self.known_tas.get(id).copied()
+        }
+    }
+
+    fn unshadowed_ta_ctor(&self, id: &str) -> Option<&'static str> {
+        let ctor = known_ta_ctor_name(id)?;
+        (!self.defined.contains(ctor) && !self.bound.contains(ctor)).then_some(ctor)
+    }
+
+    fn const_num_value(&self, expr: &Expr) -> Option<f64> {
+        match expr {
+            Expr::Num(n) if n.is_finite() => Some(*n),
+            Expr::Member(obj, prop) if prop == "length" => {
+                let Expr::Ident(id) = obj.as_ref() else {
+                    return None;
+                };
+                let (_, len) = self.lookup_ta(id)?;
+                // All JS TypedArray lengths fit losslessly in f64 (< 2^53).
+                (len < (1usize << 53)).then_some(len as f64)
+            }
+            _ => None,
+        }
+    }
+
+    fn update_local_binding(&mut self, dst: &str, rhs: &Expr) {
+        if self.bound.contains(dst) && !self.closure_written.contains(dst) {
+            if let Expr::Ident(src) = rhs {
+                if let Some(info) = self.lookup_ta(src) {
+                    self.local_ta.insert(dst.to_owned(), info);
+                    return;
+                }
+            }
+        }
+        self.local_ta.remove(dst);
+    }
+
+    fn fold_expr(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Arrow(..) => (),
+            Expr::Assign(AssignTarget::Ident(dst), rhs) => {
+                self.fold_expr(rhs);
+                let dst_name = dst.clone();
+                self.update_local_binding(&dst_name, rhs);
+            }
+            Expr::Assign(lhs, rhs) => {
+                self.fold_assign_target(lhs);
+                self.fold_expr(rhs);
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                self.fold_assign_target(lhs);
+                self.fold_expr(rhs);
+                if let AssignTarget::Ident(dst) = lhs {
+                    self.local_ta.remove(dst.as_str());
+                }
+            }
+            Expr::Seq(arms) => {
+                for arm in arms.iter_mut() {
+                    self.fold_expr(arm);
+                }
+                let last_idx = arms.len().saturating_sub(1);
+                let mut kept = Vec::with_capacity(arms.len());
+                for (idx, arm) in arms.drain(..).enumerate() {
+                    let is_noop_self_assign = matches!(
+                        &arm,
+                        Expr::Assign(AssignTarget::Ident(d), rhs)
+                            if matches!(rhs.as_ref(), Expr::Ident(s) if s == d)
+                                && self.local_ta.contains_key(d.as_str())
+                    );
+                    if is_noop_self_assign && idx < last_idx {
+                        self.changed = true;
+                        continue;
+                    }
+                    if is_noop_self_assign && idx == last_idx {
+                        if let Expr::Assign(AssignTarget::Ident(d), _) = arm {
+                            self.changed = true;
+                            kept.push(Expr::Ident(d));
+                            continue;
+                        }
+                    }
+                    kept.push(arm);
+                }
+                if kept.len() == 1 {
+                    *expr = kept.pop().expect("single seq arm");
+                    self.changed = true;
+                } else {
+                    *arms = kept;
+                }
+            }
+            Expr::Cond(cond, then_e, else_e) => {
+                self.fold_expr(cond);
+                if let Expr::Bool(b) = cond.as_ref() {
+                    let taken = if *b {
+                        std::mem::replace(then_e.as_mut(), Expr::Undefined)
+                    } else {
+                        std::mem::replace(else_e.as_mut(), Expr::Undefined)
+                    };
+                    *expr = taken;
+                    self.changed = true;
+                    self.fold_expr(expr);
+                    return;
+                }
+                let before = self.local_ta.clone();
+                self.fold_expr(then_e);
+                let then_ta = std::mem::replace(&mut self.local_ta, before);
+                self.fold_expr(else_e);
+                self.local_ta = intersect_ta_maps(&then_ta, &self.local_ta);
+            }
+            Expr::Binary(BinOp::And, lhs, rhs) => {
+                self.fold_expr(lhs);
+                match lhs.as_ref() {
+                    Expr::Bool(true) => {
+                        let taken = std::mem::replace(rhs.as_mut(), Expr::Undefined);
+                        *expr = taken;
+                        self.changed = true;
+                        self.fold_expr(expr);
+                        return;
+                    }
+                    Expr::Bool(false) => {
+                        *expr = Expr::Bool(false);
+                        self.changed = true;
+                        return;
+                    }
+                    _ => {}
+                }
+                let before = self.local_ta.clone();
+                self.fold_expr(rhs);
+                self.local_ta = intersect_ta_maps(&before, &self.local_ta);
+                if matches!(rhs.as_ref(), Expr::Bool(true)) && is_known_bool_expr(lhs) {
+                    let taken = std::mem::replace(lhs.as_mut(), Expr::Undefined);
+                    *expr = taken;
+                    self.changed = true;
+                }
+            }
+            Expr::Binary(BinOp::Or, lhs, rhs) => {
+                self.fold_expr(lhs);
+                match lhs.as_ref() {
+                    Expr::Bool(true) => {
+                        *expr = Expr::Bool(true);
+                        self.changed = true;
+                        return;
+                    }
+                    Expr::Bool(false) => {
+                        let taken = std::mem::replace(rhs.as_mut(), Expr::Undefined);
+                        *expr = taken;
+                        self.changed = true;
+                        self.fold_expr(expr);
+                        return;
+                    }
+                    _ => {}
+                }
+                let before = self.local_ta.clone();
+                self.fold_expr(rhs);
+                self.local_ta = intersect_ta_maps(&before, &self.local_ta);
+                if matches!(rhs.as_ref(), Expr::Bool(false)) && is_known_bool_expr(lhs) {
+                    let taken = std::mem::replace(lhs.as_mut(), Expr::Undefined);
+                    *expr = taken;
+                    self.changed = true;
+                }
+            }
+            Expr::Unary(op, inner) => {
+                self.fold_expr(inner);
+                if *op == UnOp::Not {
+                    if let Expr::Bool(b) = inner.as_ref() {
+                        *expr = Expr::Bool(!*b);
+                        self.changed = true;
+                    }
+                }
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                self.fold_expr(lhs);
+                self.fold_expr(rhs);
+                let op = *op;
+                if let Some(folded) = self.try_fold_binary(op, lhs, rhs) {
+                    *expr = folded;
+                    self.changed = true;
+                }
+            }
+            Expr::Call(callee, args) => {
+                self.fold_expr(callee);
+                for arg in args.iter_mut() {
+                    self.fold_expr(arg.expr_mut());
+                }
+                if let Expr::Member(obj, prop) = callee.as_ref() {
+                    if prop == "isView"
+                        && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                    {
+                        if let [ArgOrElem::Value(Expr::Ident(id))] = args.as_slice() {
+                            if self.lookup_ta(id).is_some() {
+                                *expr = Expr::Bool(true);
+                                self.changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::New(callee, args) => {
+                self.fold_expr(callee);
+                for arg in args.iter_mut() {
+                    self.fold_expr(arg.expr_mut());
+                }
+            }
+            Expr::Member(obj, _) => {
+                self.fold_expr(obj);
+            }
+            Expr::Index(obj, key) => {
+                self.fold_expr(obj);
+                self.fold_expr(key);
+            }
+            Expr::Array(elems) => {
+                for elem in elems.iter_mut() {
+                    self.fold_expr(elem.expr_mut());
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, val) in entries.iter_mut() {
+                    self.fold_expr(val);
+                }
+            }
+            Expr::Ident(_)
+            | Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::Raw(_) => (),
+        }
+    }
+
+    fn try_fold_binary(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<Expr> {
+        let is_eq = matches!(op, BinOp::StrictEq | BinOp::Eq);
+        let is_ne = matches!(op, BinOp::StrictNe | BinOp::Ne);
+        if is_eq || is_ne {
+            let ctor_pair = |a: &Expr, b: &Expr| -> Option<(&'static str, &'static str)> {
+                let Expr::Member(obj, prop) = a else {
+                    return None;
+                };
+                if prop != "constructor" {
+                    return None;
+                }
+                let Expr::Ident(id) = obj.as_ref() else {
+                    return None;
+                };
+                let (actual, _) = self.lookup_ta(id)?;
+                let Expr::Ident(ctor_id) = b else {
+                    return None;
+                };
+                let expected = self.unshadowed_ta_ctor(ctor_id)?;
+                Some((actual, expected))
+            };
+            if let Some((actual, expected)) = ctor_pair(lhs, rhs).or_else(|| ctor_pair(rhs, lhs)) {
+                let eq = actual == expected;
+                return Some(Expr::Bool(if is_eq { eq } else { !eq }));
+            }
+
+            let is_typeof_num = |a: &Expr, b: &Expr| -> bool {
+                matches!(
+                    a,
+                    Expr::Unary(UnOp::TypeOf, inner) if matches!(inner.as_ref(), Expr::Num(_))
+                ) && matches!(b, Expr::Str(s) if s == "number")
+            };
+            if is_typeof_num(lhs, rhs) || is_typeof_num(rhs, lhs) {
+                return Some(Expr::Bool(is_eq));
+            }
+        }
+
+        if matches!(
+            op,
+            BinOp::StrictEq
+                | BinOp::Eq
+                | BinOp::StrictNe
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+        ) {
+            let has_ta_len = matches!(lhs, Expr::Member(_, p) if p == "length")
+                || matches!(rhs, Expr::Member(_, p) if p == "length");
+            if has_ta_len {
+                if let (Some(a), Some(b)) = (self.const_num_value(lhs), self.const_num_value(rhs)) {
+                    let res = match op {
+                        BinOp::StrictEq | BinOp::Eq => a == b,
+                        BinOp::StrictNe | BinOp::Ne => a != b,
+                        BinOp::Lt => a < b,
+                        BinOp::Le => a <= b,
+                        BinOp::Gt => a > b,
+                        BinOp::Ge => a >= b,
+                        _ => unreachable!(),
+                    };
+                    return Some(Expr::Bool(res));
+                }
+            }
+        }
+        None
+    }
+
+    fn fold_assign_target(&mut self, target: &mut AssignTarget) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(obj, _) => self.fold_expr(obj),
+            AssignTarget::Index(obj, idx) => {
+                self.fold_expr(obj);
+                self.fold_expr(idx);
+            }
+        }
+    }
+
+    fn fold_stmts(&mut self, stmts: &mut Vec<Stmt>) {
+        let mut i = 0usize;
+        while i < stmts.len() {
+            let mut drop_stmt = false;
+            match &mut stmts[i] {
+                Stmt::FunctionDecl { .. }
+                | Stmt::Import { .. }
+                | Stmt::Comment(_)
+                | Stmt::Loc(_) => {}
+                Stmt::Let(dst, None) => {
+                    self.local_ta.remove(dst.as_str());
+                }
+                Stmt::Let(dst, Some(rhs)) | Stmt::Const(dst, rhs) => {
+                    self.fold_expr(rhs);
+                    let dst_name = dst.clone();
+                    self.update_local_binding(&dst_name, rhs);
+                }
+                Stmt::Lets(decls) => {
+                    for (dst, init) in decls.iter_mut() {
+                        if let Some(rhs) = init {
+                            self.fold_expr(rhs);
+                            let dst_name = dst.clone();
+                            self.update_local_binding(&dst_name, rhs);
+                        } else {
+                            self.local_ta.remove(dst.as_str());
+                        }
+                    }
+                }
+                Stmt::ExprStmt(e) => {
+                    self.fold_expr(e);
+                    if matches!(
+                        e,
+                        Expr::Assign(AssignTarget::Ident(d), rhs)
+                            if matches!(rhs.as_ref(), Expr::Ident(s) if s == d)
+                                && self.local_ta.contains_key(d.as_str())
+                    ) {
+                        drop_stmt = true;
+                        self.changed = true;
+                    }
+                }
+                Stmt::Return(Some(e)) | Stmt::Throw(e) => {
+                    self.fold_expr(e);
+                    self.local_ta.clear();
+                }
+                Stmt::Return(None) | Stmt::Break(_) | Stmt::Continue(_) => {
+                    self.local_ta.clear();
+                }
+                Stmt::Block(b) => self.fold_stmts(b),
+                Stmt::If(cond, tb, eb) => {
+                    let prev_changed = self.changed;
+                    self.fold_expr(cond);
+                    if self.changed != prev_changed {
+                        if let Expr::Bool(b) = cond {
+                            let taken = if *b {
+                                std::mem::take(tb)
+                            } else {
+                                eb.take().unwrap_or_default()
+                            };
+                            stmts[i] = Stmt::Block(taken);
+                            continue;
+                        }
+                    }
+                    let before = self.local_ta.clone();
+                    self.fold_stmts(tb);
+                    let then_ta = std::mem::replace(&mut self.local_ta, before.clone());
+                    if let Some(else_b) = eb {
+                        self.fold_stmts(else_b);
+                        self.local_ta = intersect_ta_maps(&then_ta, &self.local_ta);
+                    } else {
+                        self.local_ta = intersect_ta_maps(&then_ta, &before);
+                    }
+                }
+                Stmt::While(cond, body) => {
+                    let mut written = BTreeSet::new();
+                    let mut dummy = BTreeSet::new();
+                    collect_written_idents_expr(cond, &mut written);
+                    collect_written_and_closure_written_stmts(body, &mut written, &mut dummy);
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                    self.fold_expr(cond);
+                    self.fold_stmts(body);
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                }
+                Stmt::LoopForever(body) => {
+                    let mut written = BTreeSet::new();
+                    let mut dummy = BTreeSet::new();
+                    collect_written_and_closure_written_stmts(body, &mut written, &mut dummy);
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                    self.fold_stmts(body);
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                }
+                Stmt::Switch(disc, cases) => {
+                    self.fold_expr(disc);
+                    let mut written = BTreeSet::new();
+                    let mut dummy = BTreeSet::new();
+                    for case in cases.iter() {
+                        for t in case.tests() {
+                            collect_written_idents_expr(t, &mut written);
+                        }
+                        collect_written_and_closure_written_stmts(
+                            case.body(),
+                            &mut written,
+                            &mut dummy,
+                        );
+                    }
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                    let before = self.local_ta.clone();
+                    for case in cases.iter_mut() {
+                        self.local_ta = before.clone();
+                        for t in case.tests_mut() {
+                            self.fold_expr(t);
+                        }
+                        self.fold_stmts(case.body_mut());
+                    }
+                    self.local_ta = before;
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    let mut written = BTreeSet::new();
+                    let mut dummy = BTreeSet::new();
+                    collect_written_and_closure_written_stmts(body, &mut written, &mut dummy);
+                    let mut handler_written = BTreeSet::new();
+                    collect_written_and_closure_written_stmts(
+                        handler,
+                        &mut handler_written,
+                        &mut dummy,
+                    );
+                    let before = self.local_ta.clone();
+                    self.fold_stmts(body);
+                    self.local_ta = before;
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                    self.local_ta.remove(binding.as_str());
+                    self.fold_stmts(handler);
+                    for name in &handler_written {
+                        self.local_ta.remove(name);
+                    }
+                }
+                Stmt::Labeled(_, inner) => {
+                    let mut written = BTreeSet::new();
+                    let mut dummy = BTreeSet::new();
+                    collect_written_and_closure_written_stmts(
+                        std::slice::from_ref(inner.as_ref()),
+                        &mut written,
+                        &mut dummy,
+                    );
+                    let mut single = vec![std::mem::replace(
+                        inner.as_mut(),
+                        Stmt::Comment(String::new()),
+                    )];
+                    self.fold_stmts(&mut single);
+                    *inner.as_mut() = single.pop().unwrap_or_else(|| Stmt::Block(Vec::new()));
+                    // A labeled `break` inside `inner` can bypass trailing writes or exit early
+                    // with a different binding, so clear any local written inside `inner`.
+                    for name in &written {
+                        self.local_ta.remove(name);
+                    }
+                }
+            }
+            if drop_stmt {
+                stmts.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Pass 5: Eliminates redundant runtime `ArrayBuffer.isView(x) && x.constructor === <TA>` and
+/// exact-length checks over immutable, non-exported top-level `TypedArray` bindings (such as
+/// readonly static `Uint8Array` LUTs compacted via `__rt.hex_u8` or `new Uint8Array([...])`) and
+/// their flow-sensitive local aliases.
+pub(super) fn fold_known_typed_array_guards(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    defined: &BTreeSet<JsName>,
+    live: &BTreeSet<JsName>,
+    exclusions: &ProgramExclusions,
+    mutated_idents: &BTreeSet<String>,
+) {
+    if defined.contains("ArrayBuffer") {
+        return;
+    }
+
+    let mut known_tas: BTreeMap<String, (&'static str, usize)> = BTreeMap::new();
+    for row in lowered.iter() {
+        let entry = LoweredEntry::from_row(row);
+        let name = entry.name;
+        if !live.contains(name) {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        if table.get(name).is_some_and(|t| {
+            t.linkage.is_exported()
+                || matches!(t.kind, ItemKind::Fn | ItemKind::Import | ItemKind::Alloc)
+                || t.jir
+                    .body()
+                    .and_then(Body::as_static)
+                    .is_some_and(|s| s.mutable)
+        }) {
+            continue;
+        }
+        if exclusions.raw_tokens.contains(name.as_str()) || mutated_idents.contains(name.as_str()) {
+            continue;
+        }
+        let init = match &item.decl {
+            Stmt::Const(n, init) | Stmt::Let(n, Some(init)) if n == name.as_str() => init,
+            _ => continue,
+        };
+        if let Some(info) = parse_exact_typed_array_init(init, defined) {
+            known_tas.insert(name.as_str().to_owned(), info);
+        }
+    }
+    if known_tas.is_empty() {
+        return;
+    }
+
+    par_for_each_lowered_mut(lowered, |item_name, item| {
+        if !live.contains(item_name) {
+            return;
+        }
+        if !item.refs.iter().any(|r| known_tas.contains_key(r.as_str())) {
+            return;
+        }
+        let Stmt::FunctionDecl {
+            name: fn_name,
+            params,
+            body,
+        } = &mut item.decl
+        else {
+            return;
+        };
+        if stmts_have_raw(body) {
+            return;
+        }
+        let bound = collect_bound_idents(fn_name, params, body);
+        if bound.contains("ArrayBuffer") {
+            return;
+        }
+        let mut all_written = BTreeSet::new();
+        let mut closure_written = BTreeSet::new();
+        collect_written_and_closure_written_stmts(body, &mut all_written, &mut closure_written);
+        let mut folder = KnownTaGuardFolder {
+            known_tas: &known_tas,
+            defined,
+            bound: &bound,
+            closure_written: &closure_written,
+            local_ta: BTreeMap::new(),
+            changed: false,
+        };
+        folder.fold_stmts(body);
+        if folder.changed {
+            item.refs = super::super::compile::refs_of(&item.decl, item_name);
+        }
+    });
 }

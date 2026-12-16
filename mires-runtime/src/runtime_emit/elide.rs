@@ -219,9 +219,41 @@ impl ElisionPlan {
         }
 
         let has_w = !options.elide_window_slots || has("pod_window_slot");
+        let bv_has_slice =
+            has("slice_from_parts") || has("js_getrandom_bytes") || has("js_rofs_take");
+        let bv_has_thin = has("thin");
+        let bv_has_sk = has("scale_scalar")
+            || has("unscale_scalar")
+            || has("pod_byte_view")
+            || (has("erase") && (bv_has_slice || bv_has_thin));
         let mut bool_knobs = BTreeMap::new();
         bool_knobs.insert("_fast_sym", matches!(box_sym_mode, BoxSymMode::FastDirect));
         bool_knobs.insert("_has_w", has_w);
+        bool_knobs.insert("_bv_has_sk", bv_has_sk);
+        bool_knobs.insert("_bv_has_scale", has("scale"));
+        bool_knobs.insert("_bv_has_fb", bv_has_sk && has("_extract_field_back"));
+        bool_knobs.insert("_bv_has_slice", bv_has_slice);
+        bool_knobs.insert("_bv_has_bsr", has("byte_slice_ref"));
+        bool_knobs.insert("_bv_has_copy", has("_copy_slow"));
+        bool_knobs.insert("_bv_has_wb", has("write_bytes"));
+        bool_knobs.insert("_bv_has_bytes", has("_bytes"));
+        bool_knobs.insert(
+            "_bv_has_raw_buf",
+            has("read_array")
+                || has("array_ref")
+                || has("write_array")
+                || has("chunk_slice")
+                || has("write_bytes"),
+        );
+        let bv_has_sign = !options.elide_signed_byte_views
+            || has_direct("byte_sign")
+            || has("pod_byte_view")
+            || has("pod_unbyte_view")
+            || has("pod_byte_array_view")
+            || has("pod_byte_elem_view");
+        bool_knobs.insert("_bv_has_us", has("unscale_scalar"));
+        bool_knobs.insert("_bv_has_thin", bv_has_thin);
+        bool_knobs.insert("_bv_has_sign", bv_has_sign);
 
         Self {
             elide_rc,
@@ -253,6 +285,9 @@ impl ElisionPlan {
         }
         if name == "_has_w" && !self.has_w {
             return Some(ElidedMember::Bool(false));
+        }
+        if name.starts_with("_bv_has_") {
+            return self.bool_knobs.get(name).copied().map(ElidedMember::Bool);
         }
         if self.null_replacements.contains(name) {
             return Some(ElidedMember::Null);

@@ -3512,6 +3512,7 @@ impl<'a> JsCx<'a> {
         let mut eligible: Vec<CellId> = Vec::new();
         for (cell, name) in &self.plan.cell_names {
             if !self.cell_boxed(*cell)
+                || self.is_soa_boxed_cell(*cell)
                 || self
                     .pair_arrays()
                     .get(i64_pair::PairArrayRoot::Cell(*cell))

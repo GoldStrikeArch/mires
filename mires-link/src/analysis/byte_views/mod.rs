@@ -32,16 +32,35 @@ mod classify;
 mod effects;
 mod flow;
 mod origins;
+mod raw_alloc;
 mod reach;
 #[cfg(test)]
 mod tests;
 
-use classify::analyze_func_with_pod_flat;
+use classify::analyze_func_with_raw_alloc;
 pub(crate) use classify::find_local_scalar_byte_copies;
+pub(crate) use raw_alloc::{
+    solve_raw_alloc_initialized, CallSiteHandling, RawAllocCallSite, RawAllocCarrier,
+    RawAllocFnSummary,
+};
 pub(crate) use reach::{
     build_vtable_ref_map, collect_reachable_items, collect_std_crate_ids,
     collect_unsize_vtables_with, intrinsic_never_uses_fallback, reachable_blocks,
 };
+
+/// 3-state algebraic projection of [`ByteViewPlan`] for representation planners
+/// (`smi_u32_fields`, `split_i64_fields`, `fast_direct_bytes`) that care about raw-byte deref
+/// and split-block semantics regardless of whether `__rt._bv_enable` is emitted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ByteViewMode {
+    /// Neither raw byte dereferences nor escaping scalar byte views.
+    ProxyFreeElideScalar,
+    /// No raw byte dereferences, but scalar byte views are present.
+    #[default]
+    DirectInline,
+    /// Raw byte dereference / split-block helpers are active.
+    RawByteDerefs,
+}
 
 /// Exhaustive algebraic whole-program lowering policy for lazy byte views (`MIRES-008`).
 ///
@@ -56,13 +75,16 @@ pub enum ByteViewPlan {
     /// while `scale_scalar` casts retain typed byte-view proxies.
     #[default]
     DirectInline,
+    /// Only escaping fresh raw `alloc` sites exist, and every one is statically proven to execute
+    /// a guaranteed `block.fresh = false` byte-init barrier before any wide retype or escape (with
+    /// zero wide/scalar/sign/erased byte views): 1-byte derefs keep
+    /// `__rt.read_byte*`/`write_byte*`/`byte_slice_ref` split-block guards while `__rt._bv_enable`
+    /// is omitted.
+    RawByteInitialized,
     /// Raw byte dereferences or non-scalar byte views exist: emit
     /// `__rt.read_byte*`/`__rt.write_byte*` and retain `__rt._bv_enable`.
     RawByteDerefs,
 }
-
-/// Alias kept for callers that spell [`ByteViewPlan`] as `ByteViewMode`.
-pub type ByteViewMode = ByteViewPlan;
 
 impl ByteViewPlan {
     /// Neither raw byte dereferences nor escaping scalar byte views.
@@ -89,6 +111,18 @@ impl ByteViewPlan {
         Self::DirectInline
     }
 
+    /// Split-block / `write_byte` raw-alloc guards retained with `__rt._bv_enable` omitted.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "ergonomic constructor for ByteViewPlan::RawByteInitialized used by tests"
+        )
+    )]
+    pub const fn raw_byte_initialized() -> Self {
+        Self::RawByteInitialized
+    }
+
     /// Full raw byte dereference helpers and `__rt._bv_enable` retained.
     #[cfg_attr(
         not(test),
@@ -102,8 +136,14 @@ impl ByteViewPlan {
     }
 
     /// Returns `true` when 1-byte dereferences must route through `__rt.read_byte*`/`write_byte*`
-    /// and `__rt._bv_enable` must be retained.
+    /// and `__rt.byte_slice_ref` split-block guards must remain active.
     pub const fn raw_byte_derefs(self) -> bool {
+        matches!(self, Self::RawByteInitialized | Self::RawByteDerefs)
+    }
+
+    /// Returns `true` when the runtime must emit `__rt._bv_enable` for wide/in-place-retyped
+    /// byte-view Proxies (`false` for [`Self::RawByteInitialized`]).
+    pub const fn needs_bv_enable(self) -> bool {
         matches!(self, Self::RawByteDerefs)
     }
 
@@ -127,18 +167,23 @@ impl ByteViewPlan {
         matches!(self, Self::ProxyFreeElideScalar)
     }
 
-    /// Builds a [`ByteViewPlan`] from a [`ByteViewMode`] (identity).
-    #[expect(
-        dead_code,
-        reason = "identity compatibility helper for ByteViewMode callers"
-    )]
+    /// Builds a [`ByteViewPlan`] from a [`ByteViewMode`] (fail-closed for `RawByteDerefs`).
+    #[expect(dead_code, reason = "compatibility helper for ByteViewMode callers")]
     pub const fn from_mode(mode: ByteViewMode) -> Self {
-        mode
+        match mode {
+            ByteViewMode::ProxyFreeElideScalar => Self::ProxyFreeElideScalar,
+            ByteViewMode::DirectInline => Self::DirectInline,
+            ByteViewMode::RawByteDerefs => Self::RawByteDerefs,
+        }
     }
 
-    /// Projects this plan onto its exhaustive algebraic [`ByteViewMode`] (identity).
+    /// Projects this plan onto its 3-state [`ByteViewMode`].
     pub const fn mode(self) -> ByteViewMode {
-        self
+        match self {
+            Self::ProxyFreeElideScalar => ByteViewMode::ProxyFreeElideScalar,
+            Self::DirectInline => ByteViewMode::DirectInline,
+            Self::RawByteInitialized | Self::RawByteDerefs => ByteViewMode::RawByteDerefs,
+        }
     }
 }
 
@@ -227,12 +272,14 @@ impl ScalarOrigin {
 pub(crate) struct ByteViewHazard {
     pub(crate) raw_byte_derefs: bool,
     pub(crate) scalar_byte_views: bool,
+    pub(crate) raw_alloc_candidate: bool,
 }
 
 impl ByteViewHazard {
     pub(crate) fn merge(&mut self, other: Self) {
         self.raw_byte_derefs |= other.raw_byte_derefs;
         self.scalar_byte_views |= other.scalar_byte_views;
+        self.raw_alloc_candidate |= other.raw_alloc_candidate;
     }
 
     pub(super) fn record_cast(&mut self, kind: CastHazardKind) {
@@ -243,7 +290,7 @@ impl ByteViewHazard {
     }
 
     pub(crate) fn into_plan(self) -> ByteViewPlan {
-        if self.raw_byte_derefs {
+        if self.raw_byte_derefs || self.raw_alloc_candidate {
             ByteViewPlan::RawByteDerefs
         } else if self.scalar_byte_views {
             ByteViewPlan::DirectInline
@@ -253,17 +300,17 @@ impl ByteViewHazard {
     }
 }
 
-/// Computes the [`ByteViewHazard`] flags for a single function during per-partition scanning
-/// without requiring sibling partitions' bodies to be decoded.
-pub(crate) fn analyze_func_for_partition(
+/// Computes the [`ByteViewHazard`] flags and partition-local [`RawAllocFnSummary`] for a single
+/// function during per-partition scanning without requiring sibling partitions' bodies.
+pub(crate) fn analyze_func_for_partition_with_raw_alloc(
     item: &LinkItem,
     func: &Func,
     interns: &Interns,
     items: &BTreeMap<JsName, LinkItem>,
     std_crate_ids: &BTreeSet<u64>,
     pod_flat: Option<&PodFlatPlan>,
-) -> ByteViewHazard {
-    analyze_func_with_pod_flat(item, func, interns, items, std_crate_ids, pod_flat, false)
+) -> (ByteViewHazard, RawAllocFnSummary) {
+    analyze_func_with_raw_alloc(item, func, interns, items, std_crate_ids, pod_flat, false)
 }
 
 /// Collects every `(concrete, principal)` vtable query key reachable from a
@@ -321,6 +368,71 @@ pub(super) fn bv_debug_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("MIRES_BV_DEBUG").is_some())
 }
 
+fn collect_roots_and_non_jir_targets<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    extra_roots: &[String],
+    reachable_items: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
+    let mut blocked: BTreeSet<JsName> =
+        crate::analysis::reach::root_seeds(table, extra_roots, false)
+            .into_iter()
+            .collect();
+    for name in reachable_items {
+        if let Some(body) = native_bodies.get(name) {
+            for ident in crate::analysis::reach::native_body_idents(body) {
+                if let Some((key, _)) = table.get_key_value(ident.as_str()) {
+                    blocked.insert(key.clone());
+                }
+            }
+            continue;
+        }
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if !funcs.contains_key(name) || crate::analysis::reach::is_host_delegated_body(item, true) {
+            for r in &item.refs {
+                blocked.insert(r.clone());
+            }
+        }
+    }
+    blocked
+}
+
+fn finalize_byte_view_plan(
+    hazards: ByteViewHazard,
+    summaries: &[(&JsName, RawAllocFnSummary)],
+    roots_and_addr_taken: &BTreeSet<JsName>,
+    debug: bool,
+) -> ByteViewPlan {
+    if hazards.raw_byte_derefs {
+        return ByteViewPlan::RawByteDerefs;
+    }
+    if hazards.raw_alloc_candidate {
+        if hazards.scalar_byte_views {
+            if debug {
+                eprintln!(
+                    "[bv] raw_alloc_candidate combined with scalar_byte_views -> RawByteDerefs"
+                );
+            }
+            return ByteViewPlan::RawByteDerefs;
+        }
+        if solve_raw_alloc_initialized(summaries.iter().map(|(n, s)| (*n, s)), roots_and_addr_taken)
+        {
+            if debug {
+                eprintln!("[bv] raw_alloc_initialized: PROVEN (omitting _bv_enable)");
+            }
+            return ByteViewPlan::RawByteInitialized;
+        }
+        if debug {
+            eprintln!("[bv] raw_alloc_initialized: FAILED_CLOSED -> RawByteDerefs");
+        }
+        return ByteViewPlan::RawByteDerefs;
+    }
+    hazards.into_plan()
+}
+
 /// Computes the conservative whole-program [`ByteViewPlan`] over items reachable from program
 /// roots, treating selected [`PodFlatPlan`] structs/tuples as flat byte arrays.
 pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
@@ -337,13 +449,19 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
             table,
             funcs,
             native_bodies,
+            extra_roots,
             &reachable_items,
             &std_crate_ids,
             pod_flat,
         );
     }
 
-    let mut work: Vec<(&LinkItem, &Func, &mires_object::jir::interns::Interns)> = Vec::new();
+    let mut work: Vec<(
+        &JsName,
+        &LinkItem,
+        &Func,
+        &mires_object::jir::interns::Interns,
+    )> = Vec::new();
     for name in &reachable_items {
         if native_bodies.contains_key(name) {
             continue;
@@ -366,10 +484,11 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
         let Some(interns) = item.jir.interns() else {
             return ByteViewPlan::RawByteDerefs;
         };
-        work.push((item, func.borrow(), interns));
+        work.push((name, item, func.borrow(), interns));
     }
 
     let mut hazards = ByteViewHazard::default();
+    let mut summaries: Vec<(&JsName, RawAllocFnSummary)> = Vec::new();
     if work.len() > 32 && crate::par::num_threads() > 1 {
         let raw_found = AtomicBool::new(false);
         let n_chunks = (crate::par::num_threads() * 8).clamp(1, work.len());
@@ -381,11 +500,12 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
         let work_ref = &work;
         let partials = crate::par::map(&chunks, |range| {
             let mut local = ByteViewHazard::default();
-            for &(item, func, interns) in &work_ref[range.clone()] {
+            let mut local_summaries: Vec<(&JsName, RawAllocFnSummary)> = Vec::new();
+            for &(name, item, func, interns) in &work_ref[range.clone()] {
                 if raw_found.load(Ordering::Relaxed) {
                     break;
                 }
-                let fn_hazards = analyze_func_with_pod_flat(
+                let (fn_hazards, fn_summary) = analyze_func_with_raw_alloc(
                     item,
                     func,
                     interns,
@@ -399,18 +519,22 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
                     raw_found.store(true, Ordering::Relaxed);
                     break;
                 }
+                if !fn_summary.is_empty() {
+                    local_summaries.push((name, fn_summary));
+                }
             }
-            local
+            (local, local_summaries)
         });
-        for partial in partials {
+        for (partial, partial_summaries) in partials {
             hazards.merge(partial);
             if hazards.raw_byte_derefs {
                 return ByteViewPlan::RawByteDerefs;
             }
+            summaries.extend(partial_summaries);
         }
     } else {
-        for &(item, func, interns) in &work {
-            let fn_hazards = analyze_func_with_pod_flat(
+        for &(name, item, func, interns) in &work {
+            let (fn_hazards, fn_summary) = analyze_func_with_raw_alloc(
                 item,
                 func,
                 interns,
@@ -423,21 +547,36 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
             if hazards.raw_byte_derefs {
                 return ByteViewPlan::RawByteDerefs;
             }
+            if !fn_summary.is_empty() {
+                summaries.push((name, fn_summary));
+            }
         }
     }
 
-    hazards.into_plan()
+    if !hazards.raw_alloc_candidate {
+        return hazards.into_plan();
+    }
+    let blocked = collect_roots_and_non_jir_targets(
+        table,
+        funcs,
+        native_bodies,
+        extra_roots,
+        &reachable_items,
+    );
+    finalize_byte_view_plan(hazards, &summaries, &blocked, false)
 }
 
 fn analyze_reachable_debug<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
+    extra_roots: &[String],
     reachable_items: &BTreeSet<JsName>,
     std_crate_ids: &BTreeSet<u64>,
     pod_flat: Option<&PodFlatPlan>,
 ) -> ByteViewPlan {
     let mut hazards = ByteViewHazard::default();
+    let mut summaries: Vec<(&JsName, RawAllocFnSummary)> = Vec::new();
     for name in reachable_items {
         if native_bodies.contains_key(name) {
             continue;
@@ -469,7 +608,7 @@ fn analyze_reachable_debug<F: std::borrow::Borrow<Func>>(
             hazards.scalar_byte_views = true;
             continue;
         };
-        let fn_hazards = analyze_func_with_pod_flat(
+        let (fn_hazards, fn_summary) = analyze_func_with_raw_alloc(
             item,
             func.borrow(),
             interns,
@@ -479,6 +618,16 @@ fn analyze_reachable_debug<F: std::borrow::Borrow<Func>>(
             true,
         );
         hazards.merge(fn_hazards);
+        if !fn_summary.is_empty() {
+            summaries.push((name, fn_summary));
+        }
     }
-    hazards.into_plan()
+    let blocked = collect_roots_and_non_jir_targets(
+        table,
+        funcs,
+        native_bodies,
+        extra_roots,
+        reachable_items,
+    );
+    finalize_byte_view_plan(hazards, &summaries, &blocked, true)
 }

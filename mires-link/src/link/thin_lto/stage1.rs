@@ -3175,6 +3175,7 @@ fn hash_global_flags(hasher: &mut Hasher128, globals: &GlobalDecisions) {
         ByteViewPlan::ProxyFreeElideScalar => 0u8,
         ByteViewPlan::DirectInline => 1u8,
         ByteViewPlan::RawByteDerefs => 2u8,
+        ByteViewPlan::RawByteInitialized => 3u8,
     };
     let heap = &globals.heap;
     let typed_mode_tag = match heap.typed_heap_mode() {

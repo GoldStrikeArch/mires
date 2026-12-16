@@ -3318,3 +3318,1088 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "positive and fail-closed whole-program matrix for ByteViewPlan::RawByteInitialized"
+)]
+fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
+    use std::sync::Arc;
+
+    use mires_object::jir::interns::SigId;
+    use mires_object::jir::origin::{CallerLocation, OriginTable};
+    use mires_object::jir::semantic::{Body, BodySemantic, CallSemantic, DirectItemRef, FnBody};
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{AdtMeta, FieldDescriptor, FieldKey, PointerForm};
+    use mires_object::object::{ItemKind, Linkage};
+
+    // Pin `ByteViewPlan` <-> `ByteViewMode` algebraic invariants.
+    let init_plan = ByteViewPlan::raw_byte_initialized();
+    assert!(init_plan.raw_byte_derefs());
+    assert!(!init_plan.needs_bv_enable());
+    assert!(!init_plan.elide_scale_scalar());
+    assert!(!init_plan.proxy_free());
+    assert_eq!(init_plan.mode(), ByteViewMode::RawByteDerefs);
+    assert!(ByteViewPlan::RawByteDerefs.needs_bv_enable());
+    assert!(!ByteViewPlan::DirectInline.needs_bv_enable());
+    assert!(!ByteViewPlan::ProxyFreeElideScalar.needs_bv_enable());
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        // Positive (`ByteViewPlan::RawByteInitialized`):
+        DirectAllocStoreByteBeforeWideCast,
+        MultiHopSliceAndStructFieldWithConstWriteBytes,
+        WriteBytesBitOrNonZeroCount,
+        WriteBytesBoundedAddNonZeroCount,
+        CopyNonoverlappingConstNonZeroCount,
+        // Negative (MUST fail closed to `ByteViewPlan::RawByteDerefs`):
+        WideCastBeforeByteInit,
+        AllocZeroedEscape,
+        ReallocEscape,
+        WriteBytesZeroCount,
+        WriteBytesUnprovenWrappingAdd,
+        PartialPathByteInit,
+        LoopBackEdgeUninitializedAlloc,
+        RootForwarderEscape,
+        AddrTakenForwarderEscape,
+        RawByteInitCombinedWithScalarByteViews,
+    }
+
+    let run = |case: Case| -> ByteViewPlan {
+        let mut interns = Interns::new();
+        let s_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+        let s_alloc_zeroed = interns.intern_str("_RNvCs1_7___rustc19___rust_alloc_zeroed");
+        let s_realloc = interns.intern_str("_RNvCs1_7___rustc14___rust_realloc");
+        let s_write_bytes = interns.intern_str("write_bytes");
+        let s_copy_no = interns.intern_str("copy_nonoverlapping");
+        let s_alloc_wrap = interns.intern_str("app$alloc_wrap");
+        let s_table_new = interns.intern_str("app$table_new");
+        let s_entry = interns.intern_str("app$entry");
+        let s_helper_scalar = interns.intern_str("app$scalar_sign");
+        let s_table_ty = interns.intern_str("Table");
+        let s_ctrl_field = interns.intern_str("ctrl");
+        let s_mask_field = interns.intern_str("mask");
+        let s_empty = interns.intern_str("");
+
+        let t_unit = TypeId(0);
+        let t_bool = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_i8 = TypeId(3);
+        let t_usize = TypeId(4);
+        let t_u64 = TypeId(5);
+        let t_u8_mut = TypeId(6);
+        let t_i8_mut = TypeId(7);
+        let t_u64_mut = TypeId(8);
+        let t_u8_slice = TypeId(9);
+        let t_u8_slice_mut = TypeId(10);
+        let t_table = TypeId(11);
+        let t_fndef_wrap = TypeId(12);
+        let t_fnptr_wrap = TypeId(13);
+
+        let table_def = DefinitionId {
+            crate_id: 999,
+            local_hash: 500,
+        };
+        let alloc_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 1,
+        };
+        let wrap_def = DefinitionId {
+            crate_id: 999,
+            local_hash: 10,
+        };
+        let table_new_def = DefinitionId {
+            crate_id: 999,
+            local_hash: 11,
+        };
+        let scalar_def = DefinitionId {
+            crate_id: 999,
+            local_hash: 12,
+        };
+
+        let mut d_unit = make_desc(0, TypeKind::Tuple(Vec::new()), 0, None);
+        d_unit.layout = LayoutFacts::zst();
+        interns.types.insert(d_unit);
+        interns.types.insert(make_desc(1, TypeKind::Bool, 1, None));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+        interns.types.insert(make_desc(
+            3,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            },
+            1,
+            Some((true, 8)),
+        ));
+        interns.types.insert(make_desc(
+            4,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            Some((false, 32)),
+        ));
+        interns.types.insert(make_desc(
+            5,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            8,
+            Some((false, 64)),
+        ));
+        let mk_raw_ptr = |id: u128, pointee: TypeId, form: PointerForm| {
+            let mut d = make_desc(
+                id,
+                TypeKind::RawPointer {
+                    pointee,
+                    mutable: true,
+                },
+                4,
+                None,
+            );
+            d.js.pointer_form = Some(form);
+            d
+        };
+        interns.types.insert(mk_raw_ptr(6, t_u8, PointerForm::Slot));
+        interns.types.insert(mk_raw_ptr(7, t_i8, PointerForm::Slot));
+        interns
+            .types
+            .insert(mk_raw_ptr(8, t_u64, PointerForm::Slot));
+        let mut d_slice = make_desc(9, TypeKind::Slice(t_u8), 0, None);
+        d_slice.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        d_slice.js.is_indirect = true;
+        interns.types.insert(d_slice);
+        interns
+            .types
+            .insert(mk_raw_ptr(10, t_u8_slice, PointerForm::FatSlice));
+        let table_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_mask_field),
+                ty: t_usize,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_ctrl_field),
+                ty: t_u8_mut,
+                offset: 4,
+            },
+        ];
+        let mut d_table = make_desc(
+            11,
+            TypeKind::Adt {
+                def: table_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_table_ty,
+                    fields: table_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            None,
+        );
+        d_table.js.is_indirect = true;
+        d_table.js.fields = table_fields;
+        interns.types.insert(d_table);
+        let mut d_fndef = make_desc(
+            12,
+            TypeKind::FnDef {
+                def: wrap_def,
+                sig: SigId(0),
+                instance: Some(DirectItemRef {
+                    item: ItemId {
+                        definition: wrap_def,
+                        instantiation: 0,
+                    },
+                    link_name: s_alloc_wrap,
+                }),
+            },
+            0,
+            None,
+        );
+        d_fndef.layout = LayoutFacts::zst();
+        interns.types.insert(d_fndef);
+        interns
+            .types
+            .insert(make_desc(13, TypeKind::FnPtr { sig: SigId(0) }, 4, None));
+
+        let interns = Arc::new(interns);
+        let mk_item = |name: &str, root: bool, local_hash: u64, refs: &[&str]| -> LinkItem {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 999,
+                    local_hash,
+                },
+                instantiation: 0,
+            };
+            let linkage = if root {
+                Linkage::rooted(JsName::from(name))
+            } else {
+                Linkage::internal()
+            };
+            let body = Body::Function(FnBody {
+                item: item_id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: t_unit,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
+                .with_kind(ItemKind::Fn)
+                .with_linkage(linkage.clone());
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: refs.iter().map(|s| JsName::from(*s)).collect(),
+                zombies: Vec::new(),
+                linkage,
+                debug_path: format!("app::{name}"),
+                crate_name: "app".to_owned(),
+                synthesized: None,
+                map: mires_object::object::ItemMap::default(),
+                dts: None,
+                optimization: mires_object::item::OptimizationInfo::default(),
+                allocator_provider: mires_object::item::AllocatorProvider::default(),
+                jir: mires_object::item::LinkJir::from_decoded(
+                    summary,
+                    body,
+                    OriginTable::empty(s_empty),
+                    Arc::clone(&interns),
+                ),
+            }
+        };
+
+        let call_direct = |def: DefinitionId, link_name| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: def,
+                    instantiation: 0,
+                },
+                link_name,
+            },
+            args: Vec::new(),
+            semantic: CallSemantic::Ordinary,
+            track_caller: CallerLocation::None,
+        };
+        let call_alloc = |link_name, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: alloc_def,
+                    instantiation: 0,
+                },
+                link_name,
+            },
+            args,
+            semantic: CallSemantic::Ordinary,
+            track_caller: CallerLocation::None,
+        };
+        let intr_op = |name, args: Vec<ValueId>| OpKind::Intrinsic {
+            name,
+            types: Vec::new(),
+            args,
+            fallback: None,
+            track_caller: CallerLocation::None,
+        };
+
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        let native_bodies = BTreeMap::new();
+
+        // Reusable multi-hop forwarders:
+        // `alloc_wrap`: calls `__rust_alloc`, wraps via `SliceView` into `*mut [u8]`, returns it.
+        let f_alloc_wrap = make_func(
+            vec![t_usize, t_u8_mut, t_u8_slice_mut],
+            vec![RBlock {
+                params: vec![],
+                plain_ops: vec![
+                    op(
+                        Some(0),
+                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    ),
+                    op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                    op(
+                        Some(2),
+                        OpKind::SliceView {
+                            ptr: ValueId(1),
+                            len: ValueId(0),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }],
+        );
+        // `table_new`: calls `alloc_wrap`, casts `*mut [u8] -> *mut u8`, packs into `Table { mask, ctrl }`.
+        let f_table_new = make_func(
+            vec![t_u8_slice_mut, t_u8_mut, t_usize, t_table],
+            vec![RBlock {
+                params: vec![],
+                plain_ops: vec![
+                    op(Some(0), call_direct(wrap_def, s_alloc_wrap)),
+                    op(
+                        Some(1),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_u8_slice_mut,
+                            to: t_u8_mut,
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Aggregate {
+                            ty: t_table,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(2), ValueId(1)],
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(3))),
+            }],
+        );
+
+        let entry_func = match case {
+            Case::DirectAllocStoreByteBeforeWideCast => make_func(
+                vec![t_usize, t_u8_mut, t_u8, t_u64_mut],
+                vec![RBlock {
+                    params: vec![],
+                    plain_ops: vec![
+                        op(
+                            Some(0),
+                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        ),
+                        op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                        op(
+                            Some(2),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0xff,
+                                bytes: 1,
+                            }),
+                        ),
+                        op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(1),
+                                v: ValueId(2),
+                            },
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(3))),
+                }],
+            ),
+            Case::MultiHopSliceAndStructFieldWithConstWriteBytes => {
+                table.insert(
+                    JsName::from("app$alloc_wrap"),
+                    mk_item("app$alloc_wrap", false, 10, &[]),
+                );
+                funcs.insert(JsName::from("app$alloc_wrap"), Ok(f_alloc_wrap));
+                table.insert(
+                    JsName::from("app$table_new"),
+                    mk_item("app$table_new", false, 11, &["app$alloc_wrap"]),
+                );
+                funcs.insert(JsName::from("app$table_new"), Ok(f_table_new));
+                make_func(
+                    vec![t_table, t_u8_mut, t_u8, t_usize, t_u64_mut],
+                    vec![RBlock {
+                        params: vec![],
+                        plain_ops: vec![
+                            op(Some(0), call_direct(table_new_def, s_table_new)),
+                            op(
+                                Some(1),
+                                OpKind::Field {
+                                    base: ValueId(0),
+                                    variant: None,
+                                    field: 1,
+                                },
+                            ),
+                            op(
+                                Some(2),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 0xff,
+                                    bytes: 1,
+                                }),
+                            ),
+                            op(
+                                Some(3),
+                                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                            ),
+                            op(
+                                None,
+                                intr_op(s_write_bytes, vec![ValueId(1), ValueId(2), ValueId(3)]),
+                            ),
+                            op(
+                                Some(4),
+                                OpKind::Cast {
+                                    kind: CastKind::PtrToPtr,
+                                    v: ValueId(1),
+                                    from: t_u8_mut,
+                                    to: t_u64_mut,
+                                },
+                            ),
+                        ],
+                        term: RTerm::Return(Some(ValueId(4))),
+                    }],
+                )
+            }
+            Case::WriteBytesBitOrNonZeroCount => make_func(
+                vec![t_usize, t_u8_mut, t_u8, t_usize, t_usize, t_u64_mut],
+                vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                        op(
+                            Some(2),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0xff,
+                                bytes: 1,
+                            }),
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        ),
+                        op(
+                            Some(4),
+                            OpKind::Binary {
+                                op: BinaryOp::BitOr,
+                                l: ValueId(0),
+                                r: ValueId(3),
+                                ty: t_usize,
+                            },
+                        ),
+                        op(
+                            None,
+                            intr_op(s_write_bytes, vec![ValueId(1), ValueId(2), ValueId(4)]),
+                        ),
+                        op(
+                            Some(5),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(5))),
+                }],
+            ),
+            Case::WriteBytesBoundedAddNonZeroCount => make_func(
+                vec![
+                    t_usize, t_u8_mut, t_u8, t_usize, t_usize, t_usize, t_usize, t_u64_mut,
+                ],
+                vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                        op(
+                            Some(2),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0xff,
+                                bytes: 1,
+                            }),
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0xff,
+                                bytes: 4,
+                            }),
+                        ),
+                        op(
+                            Some(4),
+                            OpKind::Binary {
+                                op: BinaryOp::BitAnd,
+                                l: ValueId(0),
+                                r: ValueId(3),
+                                ty: t_usize,
+                            },
+                        ),
+                        op(
+                            Some(5),
+                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                        ),
+                        op(
+                            Some(6),
+                            OpKind::Binary {
+                                op: BinaryOp::Add,
+                                l: ValueId(4),
+                                r: ValueId(5),
+                                ty: t_usize,
+                            },
+                        ),
+                        op(
+                            None,
+                            intr_op(s_write_bytes, vec![ValueId(1), ValueId(2), ValueId(6)]),
+                        ),
+                        op(
+                            Some(7),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(7))),
+                }],
+            ),
+            Case::CopyNonoverlappingConstNonZeroCount => make_func(
+                vec![t_u8_mut, t_usize, t_u8_mut, t_usize, t_u64_mut],
+                vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        op(
+                            Some(1),
+                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        ),
+                        op(Some(2), call_alloc(s_alloc, vec![ValueId(1)])),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        ),
+                        op(
+                            None,
+                            intr_op(s_copy_no, vec![ValueId(0), ValueId(2), ValueId(3)]),
+                        ),
+                        op(
+                            Some(4),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(2),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(4))),
+                }],
+            ),
+            Case::WideCastBeforeByteInit => make_func(
+                vec![t_usize, t_u8_mut, t_u64_mut, t_u8],
+                vec![RBlock {
+                    params: vec![],
+                    plain_ops: vec![
+                        op(
+                            Some(0),
+                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        ),
+                        op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                        ),
+                        op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(1),
+                                v: ValueId(3),
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(2))),
+                }],
+            ),
+            Case::AllocZeroedEscape => make_func(
+                vec![t_usize, t_u8_mut, t_u8, t_u64_mut],
+                vec![RBlock {
+                    params: vec![],
+                    plain_ops: vec![
+                        op(
+                            Some(0),
+                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        ),
+                        op(Some(1), call_alloc(s_alloc_zeroed, vec![ValueId(0)])),
+                        op(
+                            Some(2),
+                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                        ),
+                        op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(1),
+                                v: ValueId(2),
+                            },
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(3))),
+                }],
+            ),
+            Case::ReallocEscape => make_func(
+                vec![t_u8_mut, t_usize, t_u8_mut, t_u8],
+                vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        op(
+                            Some(1),
+                            OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        ),
+                        op(
+                            Some(2),
+                            call_alloc(s_realloc, vec![ValueId(0), ValueId(1), ValueId(1)]),
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                        ),
+                        op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(2),
+                                v: ValueId(3),
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(2))),
+                }],
+            ),
+            Case::WriteBytesZeroCount => make_func(
+                vec![t_usize, t_u8_mut, t_u8, t_usize, t_u64_mut],
+                vec![RBlock {
+                    params: vec![],
+                    plain_ops: vec![
+                        op(
+                            Some(0),
+                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        ),
+                        op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                        op(
+                            Some(2),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0xff,
+                                bytes: 1,
+                            }),
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        ),
+                        op(
+                            None,
+                            intr_op(s_write_bytes, vec![ValueId(1), ValueId(2), ValueId(3)]),
+                        ),
+                        op(
+                            Some(4),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(4))),
+                }],
+            ),
+            Case::WriteBytesUnprovenWrappingAdd => make_func(
+                vec![t_usize, t_u8_mut, t_u8, t_usize, t_usize, t_u64_mut],
+                vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                        op(
+                            Some(2),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0xff,
+                                bytes: 1,
+                            }),
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                        ),
+                        op(
+                            Some(4),
+                            OpKind::Binary {
+                                op: BinaryOp::Add,
+                                l: ValueId(0),
+                                r: ValueId(3),
+                                ty: t_usize,
+                            },
+                        ),
+                        op(
+                            None,
+                            intr_op(s_write_bytes, vec![ValueId(1), ValueId(2), ValueId(4)]),
+                        ),
+                        op(
+                            Some(5),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(5))),
+                }],
+            ),
+            Case::PartialPathByteInit => make_func(
+                vec![t_bool, t_usize, t_u8_mut, t_u8, t_u64_mut],
+                vec![
+                    RBlock {
+                        params: vec![ValueId(0)],
+                        plain_ops: vec![
+                            op(
+                                Some(1),
+                                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            ),
+                            op(Some(2), call_alloc(s_alloc, vec![ValueId(1)])),
+                        ],
+                        term: RTerm::Switch {
+                            scrut: ValueId(0),
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase {
+                                value: 1,
+                                target: BlockTarget {
+                                    block: RBlockId(1),
+                                    args: Vec::new(),
+                                },
+                            }],
+                            default: BlockTarget {
+                                block: RBlockId(2),
+                                args: Vec::new(),
+                            },
+                        },
+                    },
+                    RBlock {
+                        params: vec![],
+                        plain_ops: vec![
+                            op(
+                                Some(3),
+                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                            ),
+                            op(
+                                None,
+                                OpKind::StoreThrough {
+                                    ptr: ValueId(2),
+                                    v: ValueId(3),
+                                },
+                            ),
+                        ],
+                        term: RTerm::Goto(BlockTarget {
+                            block: RBlockId(2),
+                            args: Vec::new(),
+                        }),
+                    },
+                    RBlock {
+                        params: vec![],
+                        plain_ops: vec![op(
+                            Some(4),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(2),
+                                from: t_u8_mut,
+                                to: t_u64_mut,
+                            },
+                        )],
+                        term: RTerm::Return(Some(ValueId(4))),
+                    },
+                ],
+            ),
+            Case::LoopBackEdgeUninitializedAlloc => make_func(
+                vec![t_bool, t_u8_mut, t_usize, t_u8_mut, t_u8, t_u64_mut],
+                vec![
+                    RBlock {
+                        params: vec![ValueId(0), ValueId(1)],
+                        plain_ops: vec![],
+                        term: RTerm::Goto(BlockTarget {
+                            block: RBlockId(1),
+                            args: vec![ValueId(1)],
+                        }),
+                    },
+                    RBlock {
+                        params: vec![ValueId(1)],
+                        plain_ops: vec![
+                            op(
+                                Some(2),
+                                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            ),
+                            op(Some(3), call_alloc(s_alloc, vec![ValueId(2)])),
+                        ],
+                        term: RTerm::Switch {
+                            scrut: ValueId(0),
+                            scrut_ty: t_bool,
+                            cases: vec![SwitchCase {
+                                value: 1,
+                                target: BlockTarget {
+                                    block: RBlockId(2),
+                                    args: Vec::new(),
+                                },
+                            }],
+                            default: BlockTarget {
+                                block: RBlockId(1),
+                                args: vec![ValueId(3)],
+                            },
+                        },
+                    },
+                    RBlock {
+                        params: vec![],
+                        plain_ops: vec![
+                            op(
+                                Some(4),
+                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                            ),
+                            op(
+                                None,
+                                OpKind::StoreThrough {
+                                    ptr: ValueId(3),
+                                    v: ValueId(4),
+                                },
+                            ),
+                            op(
+                                Some(5),
+                                OpKind::Cast {
+                                    kind: CastKind::PtrToPtr,
+                                    v: ValueId(1),
+                                    from: t_u8_mut,
+                                    to: t_u64_mut,
+                                },
+                            ),
+                        ],
+                        term: RTerm::Return(Some(ValueId(5))),
+                    },
+                ],
+            ),
+            Case::RootForwarderEscape => {
+                // `alloc_wrap` is ALSO exported as a root -> external callers could retype without init!
+                table.insert(
+                    JsName::from("app$alloc_wrap"),
+                    mk_item("app$alloc_wrap", true, 10, &[]),
+                );
+                funcs.insert(JsName::from("app$alloc_wrap"), Ok(f_alloc_wrap));
+                make_func(
+                    vec![t_u8_slice_mut, t_u8_mut, t_u8],
+                    vec![RBlock {
+                        params: vec![],
+                        plain_ops: vec![
+                            op(Some(0), call_direct(wrap_def, s_alloc_wrap)),
+                            op(
+                                Some(1),
+                                OpKind::Cast {
+                                    kind: CastKind::PtrToPtr,
+                                    v: ValueId(0),
+                                    from: t_u8_slice_mut,
+                                    to: t_u8_mut,
+                                },
+                            ),
+                            op(
+                                Some(2),
+                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                            ),
+                            op(
+                                None,
+                                OpKind::StoreThrough {
+                                    ptr: ValueId(1),
+                                    v: ValueId(2),
+                                },
+                            ),
+                        ],
+                        term: RTerm::Return(Some(ValueId(1))),
+                    }],
+                )
+            }
+            Case::AddrTakenForwarderEscape => {
+                // `entry` takes fn-ptr address of `alloc_wrap` -> must fail closed!
+                table.insert(
+                    JsName::from("app$alloc_wrap"),
+                    mk_item("app$alloc_wrap", false, 10, &[]),
+                );
+                funcs.insert(JsName::from("app$alloc_wrap"), Ok(f_alloc_wrap));
+                make_func(
+                    vec![t_u8_slice_mut, t_u8_mut, t_u8, t_fndef_wrap, t_fnptr_wrap],
+                    vec![RBlock {
+                        params: vec![ValueId(3)],
+                        plain_ops: vec![
+                            op(Some(0), call_direct(wrap_def, s_alloc_wrap)),
+                            op(
+                                Some(1),
+                                OpKind::Cast {
+                                    kind: CastKind::PtrToPtr,
+                                    v: ValueId(0),
+                                    from: t_u8_slice_mut,
+                                    to: t_u8_mut,
+                                },
+                            ),
+                            op(
+                                Some(2),
+                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                            ),
+                            op(
+                                None,
+                                OpKind::StoreThrough {
+                                    ptr: ValueId(1),
+                                    v: ValueId(2),
+                                },
+                            ),
+                            op(
+                                Some(4),
+                                OpKind::Cast {
+                                    kind: CastKind::PointerCoercion,
+                                    v: ValueId(3),
+                                    from: t_fndef_wrap,
+                                    to: t_fnptr_wrap,
+                                },
+                            ),
+                        ],
+                        term: RTerm::Return(Some(ValueId(4))),
+                    }],
+                )
+            }
+            Case::RawByteInitCombinedWithScalarByteViews => {
+                let f_scalar = make_func(
+                    vec![t_u8_mut, t_i8_mut],
+                    vec![RBlock {
+                        params: vec![ValueId(0)],
+                        plain_ops: vec![op(
+                            Some(1),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(0),
+                                from: t_u8_mut,
+                                to: t_i8_mut,
+                            },
+                        )],
+                        term: RTerm::Return(Some(ValueId(1))),
+                    }],
+                );
+                table.insert(
+                    JsName::from("app$scalar_sign"),
+                    mk_item("app$scalar_sign", false, 12, &[]),
+                );
+                funcs.insert(JsName::from("app$scalar_sign"), Ok(f_scalar));
+                make_func(
+                    vec![t_usize, t_u8_mut, t_u8, t_i8_mut],
+                    vec![RBlock {
+                        params: vec![],
+                        plain_ops: vec![
+                            op(
+                                Some(0),
+                                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            ),
+                            op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
+                            op(
+                                Some(2),
+                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                            ),
+                            op(
+                                None,
+                                OpKind::StoreThrough {
+                                    ptr: ValueId(1),
+                                    v: ValueId(2),
+                                },
+                            ),
+                            op(
+                                Some(3),
+                                OpKind::Call {
+                                    callee: RCallee::Direct {
+                                        item: ItemId {
+                                            definition: scalar_def,
+                                            instantiation: 0,
+                                        },
+                                        link_name: s_helper_scalar,
+                                    },
+                                    args: vec![ValueId(1)],
+                                    semantic: CallSemantic::Ordinary,
+                                    track_caller: CallerLocation::None,
+                                },
+                            ),
+                        ],
+                        term: RTerm::Return(Some(ValueId(3))),
+                    }],
+                )
+            }
+        };
+
+        let entry_refs: Vec<&str> = table.keys().map(JsName::as_str).collect();
+        let entry_item = mk_item("app$entry", true, 1, &entry_refs);
+        table.insert(JsName::from("app$entry"), entry_item);
+        funcs.insert(JsName::from("app$entry"), Ok(entry_func));
+
+        let _ = s_entry;
+        analyze_reachable(&table, &funcs, &native_bodies, &[], None)
+    };
+
+    for pos in [
+        Case::DirectAllocStoreByteBeforeWideCast,
+        Case::MultiHopSliceAndStructFieldWithConstWriteBytes,
+        Case::WriteBytesBitOrNonZeroCount,
+        Case::WriteBytesBoundedAddNonZeroCount,
+        Case::CopyNonoverlappingConstNonZeroCount,
+    ] {
+        let plan = run(pos);
+        assert_eq!(
+            plan,
+            ByteViewPlan::RawByteInitialized,
+            "byte-initialized raw-alloc case {pos:?} must select RawByteInitialized, got {plan:?}"
+        );
+    }
+
+    for neg in [
+        Case::WideCastBeforeByteInit,
+        Case::AllocZeroedEscape,
+        Case::ReallocEscape,
+        Case::WriteBytesZeroCount,
+        Case::WriteBytesUnprovenWrappingAdd,
+        Case::PartialPathByteInit,
+        Case::LoopBackEdgeUninitializedAlloc,
+        Case::RootForwarderEscape,
+        Case::AddrTakenForwarderEscape,
+        Case::RawByteInitCombinedWithScalarByteViews,
+    ] {
+        let plan = run(neg);
+        assert_eq!(
+            plan,
+            ByteViewPlan::RawByteDerefs,
+            "fail-closed raw-alloc case {neg:?} MUST select RawByteDerefs, got {plan:?}"
+        );
+    }
+}

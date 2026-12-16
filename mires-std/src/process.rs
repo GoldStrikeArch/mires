@@ -186,7 +186,8 @@ impl fmt::Debug for ChildStdin {
 
 impl io::Write for ChildStdin {
     fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
@@ -199,7 +200,8 @@ impl io::Write for ChildStdin {
 
 impl io::Write for &ChildStdin {
     fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
@@ -237,7 +239,8 @@ impl fmt::Debug for ChildStdout {
 
 impl io::Read for ChildStdout {
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
@@ -270,7 +273,8 @@ impl fmt::Debug for ChildStderr {
 
 impl io::Read for ChildStderr {
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
@@ -304,7 +308,8 @@ pub struct Child {
 
 impl Child {
     pub fn kill(&mut self) -> io::Result<()> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
@@ -315,19 +320,22 @@ impl Child {
     }
 
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
 
     pub fn wait_with_output(self) -> io::Result<Output> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
@@ -399,19 +407,22 @@ impl Command {
     }
 
     pub fn spawn(&mut self) -> io::Result<Child> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
 
     pub fn output(&mut self) -> io::Result<Output> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }
 
     pub fn status(&mut self) -> io::Result<ExitStatus> {
-        Err(io::Error::unsupported(
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
             "process spawning is not supported on JavaScript targets",
         ))
     }

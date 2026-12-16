@@ -442,9 +442,13 @@ impl LaneRun {
         self.added_items
     }
 
-    /// Whether the program may alias wide allocations through byte pointers/views.
+    /// Whether the program requires `__rt._bv_enable` wide/in-place-retyped byte-view proxies.
+    ///
+    /// Returns `false` for [`crate::analysis::byte_views::ByteViewPlan::RawByteInitialized`],
+    /// where 1-byte dereferences still keep split-block/`write_byte` guards while `_bv_enable` is
+    /// omitted.
     pub(crate) fn wide_byte_views(&self) -> bool {
-        self.byte_views.raw_byte_derefs()
+        self.byte_views.needs_bv_enable()
     }
 
     /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
