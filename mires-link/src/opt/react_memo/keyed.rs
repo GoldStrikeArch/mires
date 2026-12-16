@@ -23,7 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
-use mires_object::jir::semantic::{BinaryOp, CallSemantic, ConstTree, DropGlue, TypeId};
+use mires_object::jir::semantic::{
+    BinaryOp, CallSemantic, ConstTree, DropGlue, HostPayload, TypeId,
+};
 use mires_object::jir::types::{AdtKind, TypeKind};
 
 use crate::analysis::heap::HeapPlan;
@@ -51,9 +53,9 @@ use super::common::{
 use super::eq_synth::{
     emit_arr_lit, emit_branch_bool, emit_is_undefined, emit_js_array_strict_eq,
     emit_keyed_stack_cell, emit_map_get, emit_map_new, emit_map_set, emit_raw_from_js,
-    emit_raw_to_js, emit_read_typed, emit_sentinel_val, emit_slot_get, emit_slot_set,
-    emit_strict_eq, emit_structural_eq, emit_undefined, ensure_synth_interns,
-    is_direct_strict_eq_slot_ty, push_empty_block, SynthIds,
+    emit_raw_to_js, emit_read_typed, emit_slot_get, emit_slot_set, emit_strict_eq,
+    emit_structural_eq, emit_undefined, ensure_synth_interns, is_direct_strict_eq_slot_ty,
+    make_sentinel_ops, push_empty_block, SynthIds,
 };
 use super::read_only::is_effectively_noop_drop;
 
@@ -4320,6 +4322,46 @@ fn apply_list_owners_to_component(
     }
     let cache_arr = alloc.cache_arr;
 
+    // Reuse an existing dominating `Symbol.for("react.memo_cache_sentinel")` (e.g. hoisted by
+    // `scopes.rs`) when available; otherwise hoist one right after `c(new_total)` in `alloc.block`
+    // so every keyed-list owner and inline-loop retention check in this function shares one value.
+    let min_alloc_callee_oi = owners
+        .iter()
+        .filter_map(|o| match o {
+            ListOwnerSite::CalleeCall {
+                block,
+                op_idx,
+                is_invoke,
+            } if *block == alloc.block => {
+                let adj = if *is_invoke || *op_idx >= alloc.op_idx {
+                    *op_idx + 1
+                } else {
+                    *op_idx
+                };
+                Some(adj)
+            }
+            _ => None,
+        })
+        .min()
+        .unwrap_or(usize::MAX);
+    let (sentinel, alloc_shift) = if let Some(existing) =
+        find_dominating_sentinel(candidate, interns, ids, &alloc, min_alloc_callee_oi, owners)
+    {
+        (existing, 1usize)
+    } else {
+        if alloc.op_idx + 2 > min_alloc_callee_oi {
+            return None;
+        }
+        let (s, [k_op, call_op]) = make_sentinel_ops(candidate, ids, alloc_origin);
+        candidate.blocks[alloc.block]
+            .plain_ops
+            .insert(alloc.op_idx + 2, k_op);
+        candidate.blocks[alloc.block]
+            .plain_ops
+            .insert(alloc.op_idx + 3, call_op);
+        (s, 3usize)
+    };
+
     struct PlannedInlineLoop {
         header: RBlockId,
         loop_blocks: BTreeSet<RBlockId>,
@@ -4342,7 +4384,7 @@ fn apply_list_owners_to_component(
                 is_invoke,
             } => {
                 let adj_oi = if *block == alloc.block && (*is_invoke || *op_idx >= alloc.op_idx) {
-                    *op_idx + 1
+                    *op_idx + alloc_shift
                 } else {
                     *op_idx
                 };
@@ -4405,7 +4447,7 @@ fn apply_list_owners_to_component(
             candidate.blocks[bi].plain_ops = before_ops;
 
             let (kc_cell, saved_frame, next_map, call_bb) =
-                emit_push_keyed_frame(candidate, ids, bi, cache_arr, map_slot, origin);
+                emit_push_keyed_frame(candidate, ids, bi, cache_arr, sentinel, map_slot, origin);
 
             let after_bb = push_empty_block(candidate);
             match call_op {
@@ -4484,8 +4526,9 @@ fn apply_list_owners_to_component(
             });
         }
 
-        let (kc_cell, saved_frame, next_map, pre_end_bb) =
-            emit_push_keyed_frame(candidate, ids, pre_bb, cache_arr, map_slot, origin);
+        let (kc_cell, saved_frame, next_map, pre_end_bb) = emit_push_keyed_frame(
+            candidate, ids, pre_bb, cache_arr, sentinel, map_slot, origin,
+        );
         candidate.blocks[pre_end_bb].term = RTerm::Goto(BlockTarget {
             block: header,
             args: pre_params,
@@ -4582,13 +4625,81 @@ fn apply_list_owners_to_component(
             let oslot = out_slot.unwrap();
             let exit_bb = *normal_exit_blocks.iter().next().unwrap();
             emit_inline_loop_accum_retention(
-                candidate, interns, heap, ids, exit_bb, cache_arr, oslot, accum_val, accum_ty,
-                accum_kind, origin,
+                candidate, interns, heap, ids, exit_bb, cache_arr, sentinel, oslot, accum_val,
+                accum_ty, accum_kind, origin,
             )?;
         }
     }
 
     Some(())
+}
+
+/// Searches reachable blocks dominating `alloc.block` (and every keyed-list owner) for an unmoved
+/// `Symbol.for("react.memo_cache_sentinel")` value already computed before the first list owner.
+fn find_dominating_sentinel(
+    func: &Func,
+    interns: &Interns,
+    ids: &SynthIds,
+    alloc: &CacheAllocLoc,
+    min_alloc_callee_oi: usize,
+    owners: &[ListOwnerSite],
+) -> Option<ValueId> {
+    let doms = Dominators::of(func);
+    let du = build_defs_and_uses(func);
+    let mut moved_vals: BTreeSet<ValueId> = BTreeSet::new();
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for op in blk.all_ops() {
+            if let OpKind::Move(src) = op.kind {
+                moved_vals.insert(src);
+            }
+        }
+    }
+    let dominates_all_owners = |bi: RBlockId| -> bool {
+        owners.iter().all(|o| match o {
+            ListOwnerSite::CalleeCall { block, .. } => doms.dominates(bi, *block),
+            ListOwnerSite::InlineLoop { header, .. } => {
+                bi != *header && doms.dominates(bi, *header)
+            }
+        })
+    };
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) || !doms.dominates(bi, alloc.block) || !dominates_all_owners(bi) {
+            continue;
+        }
+        let max_oi = if bi == alloc.block {
+            min_alloc_callee_oi.min(blk.plain_ops.len())
+        } else {
+            blk.plain_ops.len()
+        };
+        for op in &blk.plain_ops[..max_oi] {
+            let Some(res) = op.result else {
+                continue;
+            };
+            if moved_vals.contains(&res)
+                || !is_host_handle_like(&interns.types, func.values[res].ty)
+            {
+                continue;
+            }
+            if let OpKind::Call {
+                args,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes_id)),
+                ..
+            } = &op.kind
+            {
+                if *bytes_id == ids.symbol_for_bytes
+                    && args.len() == 1
+                    && static_str_of(func, interns, &du.defs, args[0]).as_deref()
+                        == Some("react.memo_cache_sentinel")
+                {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Emits `$kc[0] = [prev_map, new Map()]` (handling `sentinel` -> `undefined`) in `bb` and
@@ -4598,12 +4709,12 @@ fn emit_push_keyed_frame(
     ids: &SynthIds,
     bb: RBlockId,
     cache_arr: ValueId,
+    sentinel: ValueId,
     map_slot: u32,
     origin: OriginId,
 ) -> (ValueId, ValueId, ValueId, RBlockId) {
     let kc_cell = emit_keyed_stack_cell(func, bb, ids, origin);
     let saved_frame = emit_slot_get(func, bb, ids, kc_cell, 0, origin);
-    let sentinel = emit_sentinel_val(func, bb, ids, origin);
     let prev_raw = emit_slot_get(func, bb, ids, cache_arr, map_slot, origin);
     let is_sent = emit_strict_eq(func, bb, ids, prev_raw, sentinel, origin);
     let u_val = emit_undefined(func, bb, ids, origin);
@@ -4650,6 +4761,7 @@ fn emit_inline_loop_accum_retention(
     ids: &SynthIds,
     exit_bb: RBlockId,
     cache_arr: ValueId,
+    sentinel: ValueId,
     out_slot: u32,
     accum_val: ValueId,
     accum_ty: TypeId,
@@ -4659,7 +4771,6 @@ fn emit_inline_loop_accum_retention(
     let old_ops = std::mem::take(&mut func.blocks[exit_bb].plain_ops);
     let old_term = std::mem::replace(&mut func.blocks[exit_bb].term, RTerm::Unreachable);
 
-    let sentinel = emit_sentinel_val(func, exit_bb, ids, origin);
     let prev_raw = emit_slot_get(func, exit_bb, ids, cache_arr, out_slot, origin);
     let is_sent = emit_strict_eq(func, exit_bb, ids, prev_raw, sentinel, origin);
 

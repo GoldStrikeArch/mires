@@ -9904,6 +9904,7 @@ globalThis.__rt.bstr_bytes = (s) => {
     if (globalThis.__rt._bsub_prop === null) {
       _bsub_clear = globalThis.__rt._bstr_sub_reset;
       globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+      globalThis.__rt._bsub_of = _bstr_sub_propagate;
     }
     return record;
   }
@@ -9930,6 +9931,7 @@ globalThis.__rt.bstr_bytes = (s) => {
   if (globalThis.__rt._bsub_prop === null) {
     _bsub_clear = globalThis.__rt._bstr_sub_reset;
     globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+    globalThis.__rt._bsub_of = _bstr_sub_propagate;
   }
   return record;
 };
@@ -9948,6 +9950,7 @@ function _bstr_bytes_long(s, n) {
     if (globalThis.__rt._bsub_prop === null) {
       _bsub_clear = globalThis.__rt._bstr_sub_reset;
       globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+      globalThis.__rt._bsub_of = _bstr_sub_propagate;
     }
     return record;
   }
@@ -9972,6 +9975,7 @@ function _bstr_bytes_long(s, n) {
   if (globalThis.__rt._bsub_prop === null) {
     _bsub_clear = globalThis.__rt._bstr_sub_reset;
     globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+    globalThis.__rt._bsub_of = _bstr_sub_propagate;
   }
   return record;
 }
@@ -9983,32 +9987,38 @@ const _bstr_buf_from =
       }
     : null;
 
-function _bstr_sub_propagate(s, start, sub) {
-  let parent;
-  const sn = s.length;
-  if (sn <= 64) {
-    if (sn === 0 || !_bshort_dirty) return;
-    const h = (sn ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(sn >> 1) * 17) ^ (s.charCodeAt(sn - 1) * 7)) & 255;
-    if (_bshort_k[h] !== s) return;
-    parent = _bshort_v[h];
-  } else {
-    if (_bsub_k0 !== "") {
-      if (s === _bsub_k0) parent = _bsub_v0;
-      else if (s === _bsub_k1) parent = _bsub_v1;
-      else if (s === _bsub_k2) parent = _bsub_v2;
-      else if (s === _bsub_k3) parent = _bsub_v3;
-      else if (s === _bsub_k4) parent = _bsub_v4;
+function _bstr_sub_propagate(s, start, sub, buf) {
+  let parent_b = buf;
+  let parent_o = 0;
+  if (parent_b === undefined) {
+    let parent;
+    const sn = s.length;
+    if (sn <= 64) {
+      if (sn === 0 || !_bshort_dirty) return;
+      const h = (sn ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(sn >> 1) * 17) ^ (s.charCodeAt(sn - 1) * 7)) & 255;
+      if (_bshort_k[h] !== s) return;
+      parent = _bshort_v[h];
+    } else {
+      if (_bsub_k0 !== "") {
+        if (s === _bsub_k0) parent = _bsub_v0;
+        else if (s === _bsub_k1) parent = _bsub_v1;
+        else if (s === _bsub_k2) parent = _bsub_v2;
+        else if (s === _bsub_k3) parent = _bsub_v3;
+        else if (s === _bsub_k4) parent = _bsub_v4;
+      }
+      if (parent === undefined) {
+        const map = globalThis.__rt._bstr_memo.map;
+        if (map.size === 0) return;
+        parent = map.get(s);
+      }
     }
-    if (parent === undefined) {
-      const map = globalThis.__rt._bstr_memo.map;
-      if (map.size === 0) return;
-      parent = map.get(s);
-    }
+    if (parent === undefined) return;
+    parent_b = parent.$b;
+    parent_o = parent.$o;
   }
-  if (parent === undefined) return;
   if (!globalThis.__rt._bstr_memo.armed && _bsub_arm !== undefined) _bsub_arm();
   if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
-  const slot = { $b: parent.$b, $o: parent.$o + start, $l: sub.length };
+  const slot = { $b: parent_b, $o: parent_o + start, $l: sub.length };
   if (sub.length <= 64) {
     _bshort_put(sub, slot);
   } else {
@@ -10135,14 +10145,7 @@ globalThis.__rt.bstr_of = (() => {
       if (src !== undefined && off >= 0 && len >= 0 && off + len <= src.length) {
         if (off === 0 && len === src.length) return src;
         const sub = src.slice(off, off + len);
-        if (!globalThis.__rt._bstr_memo.armed && _bsub_arm !== undefined) _bsub_arm();
-        if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
-        const slot = { $b: buf, $o: off, $l: len };
-        if (len <= 64) {
-          _bshort_put(sub, slot);
-        } else {
-          _bsub_put(sub, slot, true);
-        }
+        if (globalThis.__rt._bsub_of !== null) globalThis.__rt._bsub_of(src, off, sub, buf);
         return sub;
       }
     }
@@ -10156,9 +10159,10 @@ globalThis.__rt.bstr_boundary = (text, index) =>
   Number.isInteger(index) && index >= 0 && index <= text.length &&
   (index === text.length || (text.charCodeAt(index) & 0xc0) !== 0x80);
 
-// Set lazily by `bstr_bytes` so `bstr_get*`/`bstr_slice` do not pull `_bstr_memo`
+// Set lazily by `bstr_bytes` so `bstr_get*`/`bstr_slice`/`bstr_of` do not pull `_bstr_memo`
 // or `_bstr_sub_propagate` when a bundle never calls `bstr_bytes`.
 globalThis.__rt._bsub_prop = null;
+globalThis.__rt._bsub_of = null;
 
 // bstr_slice(s, start, end): unchecked byte-string slice used when char-boundary
 // checks are statically proven or omitted; propagates parent byte views only for

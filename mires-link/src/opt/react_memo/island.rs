@@ -23,12 +23,12 @@ use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, MemberRoot, Re
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::{
-    CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId, StandardOperation,
-    TypeId,
+    Body, BodySemantic, CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId,
+    StandardOperation, TypeId,
 };
-use mires_object::jir::types::{RepresentationCandidate, TypeTable};
+use mires_object::jir::types::{RepresentationCandidate, TypeKind, TypeTable};
 
-use crate::item::{JsName, LinkItem};
+use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{BytesId, Interns, StrId};
 use crate::jir::origin::{CallerLocation, OriginId};
@@ -56,6 +56,15 @@ use super::eq_synth::{
 
 const DISPATCH_MARKER_PROP: &str = "__mires_dom_island_dispatch_v1";
 const BROWSER_ONLY_MARKER_PROP: &str = "__mires_dom_browser_only_v1";
+const PLUGINS_MARKER_STR: &str = "__mires_dom_plugins_v1";
+const PLUGIN_ARRAY_LEN: usize = 9;
+const PLUGIN_SLOT_CTX: usize = 2;
+const PLUGIN_SLOT_PORTAL: usize = 3;
+const PLUGIN_SLOT_EXTRA_HOOKS: usize = 4;
+const PLUGIN_SLOT_CHILD: usize = 5;
+const PLUGIN_SLOT_SVG: usize = 6;
+const PLUGIN_SLOT_STYLE: usize = 7;
+const PLUGIN_SLOT_BOOL_ATTR: usize = 8;
 const DOM_CHILD_PROP: &str = "__mires_dom";
 const ACTIVE_CTRL_PROP: &str = "a";
 const MAX_HOST_EL_COUNT: u32 = 1024;
@@ -77,6 +86,55 @@ enum DirectBodyCall {
     Fallback,
 }
 
+#[derive(Clone, Debug)]
+struct IslandPluginSite {
+    fn_name: JsName,
+    block: RBlockId,
+    op_idx: usize,
+    is_invoke: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct IslandPluginNeeds {
+    ctx: bool,
+    portal: bool,
+    extra_hooks: bool,
+    child: bool,
+    svg: bool,
+    style: bool,
+    bool_attr: bool,
+}
+
+impl IslandPluginNeeds {
+    const fn all() -> Self {
+        Self {
+            ctx: true,
+            portal: true,
+            extra_hooks: true,
+            child: true,
+            svg: true,
+            style: true,
+            bool_attr: true,
+        }
+    }
+
+    const fn merge(&mut self, other: Self) {
+        self.ctx |= other.ctx;
+        self.portal |= other.portal;
+        self.extra_hooks |= other.extra_hooks;
+        self.child |= other.child;
+        self.svg |= other.svg;
+        self.style |= other.style;
+        self.bool_attr |= other.bool_attr;
+    }
+
+    const fn fail_closed_dynamic_props(&mut self) {
+        self.extra_hooks = true;
+        self.style = true;
+        self.bool_attr = true;
+    }
+}
+
 struct IslandRuntime {
     dispatch_fn: JsName,
     run_pure_item: ItemId,
@@ -86,6 +144,7 @@ struct IslandRuntime {
     rt_item: ItemId,
     rt_name: JsName,
     register_component_raw: Option<JsName>,
+    plugins_site: Option<IslandPluginSite>,
     runtime_fns: BTreeSet<JsName>,
     browser_dom_only: bool,
 }
@@ -156,6 +215,7 @@ struct IslandFacts {
 
 struct LocalFuncScan {
     base: IslandFacts,
+    local_plugins: IslandPluginNeeds,
     local_host_el_count: u32,
     elements: Vec<ElementSite>,
     direct_callees: Vec<JsName>,
@@ -203,6 +263,8 @@ pub(super) fn run(
     let mut dom_child_indices =
         classify_dom_children(&reg_sites, &root_modes, &reachable_by_root, &island_facts);
 
+    let active_live = compute_post_inline_live(table, funcs, live, items, facts);
+
     let mut touched = BTreeSet::new();
 
     // 1. Rewrite hooks in functions reachable from PureDom / HybridDom roots BEFORE rewriting
@@ -220,7 +282,7 @@ pub(super) fn run(
         compute_direct_hook_fns(
             table,
             funcs,
-            live,
+            &active_live,
             items,
             facts,
             &runtime,
@@ -288,7 +350,7 @@ pub(super) fn run(
             let surviving_direct = compute_direct_hook_fns(
                 table,
                 funcs,
-                live,
+                &active_live,
                 items,
                 facts,
                 &runtime,
@@ -352,6 +414,25 @@ pub(super) fn run(
         &runtime,
     ));
 
+    // 4. Slice unneeded optional Direct-DOM runtime plugins from `dom_island_plugins`.
+    if let Some(ref plugins_site) = runtime.plugins_site {
+        if let Some(needs) = compute_island_plugin_needs(
+            funcs,
+            &active_live,
+            &root_sites,
+            &root_modes,
+            &island_facts,
+            &local_scans,
+            &reg_sites,
+            &dom_child_indices,
+            &runtime.runtime_fns,
+        ) {
+            if slice_dom_island_plugins(table, funcs, plugins_site, needs) {
+                touched.insert(plugins_site.fn_name.clone());
+            }
+        }
+    }
+
     touched
 }
 
@@ -401,6 +482,7 @@ fn discover_island_runtime(
         roots.push(reg.clone());
     }
     let runtime_fns = collect_runtime_fns(table, funcs, items, facts, &roots);
+    let plugins_site = discover_plugins_site(table, funcs, &runtime_fns);
 
     Some(IslandRuntime {
         dispatch_fn,
@@ -411,9 +493,65 @@ fn discover_island_runtime(
         rt_item,
         rt_name,
         register_component_raw,
+        plugins_site,
         runtime_fns,
         browser_dom_only,
     })
+}
+
+fn discover_plugins_site(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    runtime_fns: &BTreeSet<JsName>,
+) -> Option<IslandPluginSite> {
+    for name in runtime_fns {
+        let (Some(Ok(func)), Some(interns)) = (
+            funcs.get(name),
+            table.get(name).and_then(|it| it.jir.interns()),
+        ) else {
+            continue;
+        };
+        let du = build_defs_and_uses(func);
+        for (bi, blk) in func.blocks.iter_enumerated() {
+            for (oi, op) in blk.plain_ops.iter().enumerate() {
+                if is_plugins_arrlit_op(op, func, interns, &du.defs) {
+                    return Some(IslandPluginSite {
+                        fn_name: name.clone(),
+                        block: bi,
+                        op_idx: oi,
+                        is_invoke: false,
+                    });
+                }
+            }
+            if let Some(inv) = blk.invoke_op() {
+                if is_plugins_arrlit_op(inv.as_op(), func, interns, &du.defs) {
+                    return Some(IslandPluginSite {
+                        fn_name: name.clone(),
+                        block: bi,
+                        op_idx: blk.plain_ops.len(),
+                        is_invoke: true,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_plugins_arrlit_op(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+) -> bool {
+    if call_host_intrinsic(op, interns) != Some(HostIntrinsic::ArrLit) {
+        return false;
+    }
+    let OpKind::Call { args, .. } = &op.kind else {
+        return false;
+    };
+    args.len() == PLUGIN_ARRAY_LEN
+        && static_str_peeled(func, interns, defs, args[0]).as_deref() == Some(PLUGINS_MARKER_STR)
 }
 
 fn match_dispatch_fn(
@@ -1630,6 +1768,7 @@ fn scan_local_func(
     let doms = Dominators::of(func);
 
     let mut base = IslandFacts::default();
+    let mut local_plugins = IslandPluginNeeds::default();
     let mut elements = Vec::new();
     let mut direct_callees = Vec::new();
     let mut box_or_memo_closures = Vec::new();
@@ -1645,8 +1784,15 @@ fn scan_local_func(
         for (oi, op) in blk.all_ops().enumerate() {
             if let Some(method) = supported_hook_method(op, interns) {
                 base.calls_supported_hook = true;
-                if method == "ux" {
-                    base.reads_context = true;
+                match method {
+                    "ux" => {
+                        base.reads_context = true;
+                        local_plugins.ctx = true;
+                    }
+                    "ur" | "uf" | "um" | "ue" | "ul" | "ui" => {
+                        local_plugins.extra_hooks = true;
+                    }
+                    _ => {}
                 }
                 if method == "um" {
                     if let OpKind::Call { args, .. } = &op.kind {
@@ -1667,6 +1813,7 @@ fn scan_local_func(
 
             if is_create_context_call(op, interns) {
                 base.provides_context = true;
+                local_plugins.ctx = true;
             }
             if is_error_or_suspense_op(op, interns) {
                 base.calls_error_or_suspense = true;
@@ -1727,7 +1874,8 @@ fn scan_local_func(
                 if !is_null_or_undef_val(func, interns, &du.defs, rel.key) {
                     base.has_keyed_list = true;
                 }
-                let kind = if is_element_clone_objlit(func, interns, &du.defs, rel) {
+                let is_clone = is_element_clone_objlit(func, interns, &du.defs, rel);
+                let kind = if is_clone {
                     ElementTypeKind::Fragment
                 } else {
                     classify_element_type(
@@ -1746,6 +1894,23 @@ fn scan_local_func(
                         0,
                     )
                 };
+                if !is_clone {
+                    let ref_val = react_element_objlit_ref(op, func, interns, &du.defs);
+                    inspect_element_plugins(
+                        func,
+                        interns,
+                        &du,
+                        table,
+                        funcs,
+                        items,
+                        element_ctors,
+                        kind,
+                        rel.tag_or_comp,
+                        Some(rel.props),
+                        ref_val,
+                        &mut local_plugins,
+                    );
+                }
                 record_element_kind(&mut base, &mut internal_comp_sites, kind);
                 elements.push(ElementSite {
                     block: bi,
@@ -1782,12 +1947,27 @@ fn scan_local_func(
                             &mut visited,
                             0,
                         );
+                        let props_opt = args.get(1).copied();
+                        inspect_element_plugins(
+                            func,
+                            interns,
+                            &du,
+                            table,
+                            funcs,
+                            items,
+                            element_ctors,
+                            kind,
+                            el_type,
+                            props_opt,
+                            None,
+                            &mut local_plugins,
+                        );
                         record_element_kind(&mut base, &mut internal_comp_sites, kind);
                         elements.push(ElementSite {
                             block: bi,
                             op_idx: oi,
                             result: op.result,
-                            props: args.get(1).copied(),
+                            props: props_opt,
                             kind,
                             is_create_element: jsx_kind.is_create_element,
                             inline_child_count: if jsx_kind.is_create_element {
@@ -1830,12 +2010,27 @@ fn scan_local_func(
                             &mut visited,
                             0,
                         );
+                        let props_opt = ctor.props_param.and_then(|pi| args.get(pi).copied());
+                        inspect_element_plugins(
+                            func,
+                            interns,
+                            &du,
+                            table,
+                            funcs,
+                            items,
+                            element_ctors,
+                            kind,
+                            el_type,
+                            props_opt,
+                            None,
+                            &mut local_plugins,
+                        );
                         record_element_kind(&mut base, &mut internal_comp_sites, kind);
                         elements.push(ElementSite {
                             block: bi,
                             op_idx: oi,
                             result: op.result,
-                            props: ctor.props_param.and_then(|pi| args.get(pi).copied()),
+                            props: props_opt,
                             kind,
                             is_create_element: false,
                             inline_child_count: 0,
@@ -1873,6 +2068,9 @@ fn scan_local_func(
                                     }
                                 }
                             }
+                        } else {
+                            // Unbounded indirect call: fail closed on optional runtime plugins.
+                            local_plugins = IslandPluginNeeds::all();
                         }
                     }
                     _ => {}
@@ -1888,6 +2086,7 @@ fn scan_local_func(
     let local_host_el_count = base.host_el_count;
     LocalFuncScan {
         base,
+        local_plugins,
         local_host_el_count,
         elements,
         direct_callees,
@@ -1895,6 +2094,731 @@ fn scan_local_func(
         internal_comp_sites,
         indirect_callees,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fail-closed per-element inspection of tag, ref, and props for optional runtime plugin slicing"
+)]
+fn inspect_element_plugins(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    items: &ItemIndex,
+    element_ctors: &BTreeMap<JsName, ElementCtorSummary>,
+    kind: ElementTypeKind,
+    tag_or_comp: ValueId,
+    props_opt: Option<ValueId>,
+    ref_val: Option<ValueId>,
+    needs: &mut IslandPluginNeeds,
+) {
+    match kind {
+        ElementTypeKind::HostTag => {
+            if host_tag_may_be_svg(func, interns, &du.defs, tag_or_comp) {
+                needs.svg = true;
+            }
+            if ref_val.is_some_and(|rv| !is_null_or_undef_val(func, interns, &du.defs, rv)) {
+                needs.extra_hooks = true;
+            }
+            inspect_host_element_props(
+                func,
+                interns,
+                du,
+                table,
+                funcs,
+                element_ctors,
+                props_opt,
+                needs,
+            );
+        }
+        ElementTypeKind::Provider => {
+            needs.ctx = true;
+        }
+        ElementTypeKind::ForeignComp => {
+            if !is_module_import_component(
+                func,
+                interns,
+                &du.defs,
+                tag_or_comp,
+                table,
+                funcs,
+                items,
+                0,
+            ) {
+                // Unknown/dynamic element type: fail closed on Context, SVG, and host props.
+                needs.ctx = true;
+                needs.svg = true;
+                if ref_val.is_some_and(|rv| !is_null_or_undef_val(func, interns, &du.defs, rv)) {
+                    needs.extra_hooks = true;
+                }
+                inspect_host_element_props(
+                    func,
+                    interns,
+                    du,
+                    table,
+                    funcs,
+                    element_ctors,
+                    props_opt,
+                    needs,
+                );
+            }
+        }
+        ElementTypeKind::ErrorOrSuspense => {
+            *needs = IslandPluginNeeds::all();
+        }
+        ElementTypeKind::Fragment | ElementTypeKind::InternalComp(_) => {}
+    }
+}
+
+fn react_element_objlit_ref(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+) -> Option<ValueId> {
+    let OpKind::Call { args, .. } = &op.kind else {
+        return None;
+    };
+    if args.len() != 10 {
+        return None;
+    }
+    for pair in args.as_chunks::<2>().0 {
+        if static_str_peeled(func, interns, defs, pair[0]).as_deref() == Some("ref") {
+            return Some(pair[1]);
+        }
+    }
+    None
+}
+
+fn host_tag_may_be_svg(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    val: ValueId,
+) -> bool {
+    let mut stack = vec![val];
+    let mut seen = BTreeSet::new();
+    while let Some(v) = stack.pop() {
+        let p = peel_value(func, interns, defs, v);
+        if !seen.insert(p) {
+            continue;
+        }
+        if seen.len() > 16 {
+            return true;
+        }
+        if let Some(tag) = static_str_peeled(func, interns, defs, p) {
+            if is_svg_tag(&tag) {
+                return true;
+            }
+            continue;
+        }
+        if defs[p].is_none() {
+            if let Some(incoming) = block_param_incoming_args(func, p) {
+                if !incoming.is_empty() {
+                    stack.extend(incoming);
+                    continue;
+                }
+            }
+        }
+        // Dynamic/unknown host tag string: fail closed.
+        return true;
+    }
+    false
+}
+
+fn is_svg_tag(tag: &str) -> bool {
+    const SVG_TAGS: &[&str] = &[
+        "svg",
+        "animate",
+        "animatemotion",
+        "animatetransform",
+        "circle",
+        "clippath",
+        "defs",
+        "desc",
+        "ellipse",
+        "feblend",
+        "fecolormatrix",
+        "fecomponenttransfer",
+        "fecomposite",
+        "feconvolvematrix",
+        "fediffuselighting",
+        "fedisplacementmap",
+        "fedistantlight",
+        "fedropshadow",
+        "feflood",
+        "fefunca",
+        "fefuncb",
+        "fefuncg",
+        "fefuncr",
+        "fegaussianblur",
+        "feimage",
+        "femerge",
+        "femergenode",
+        "femorphology",
+        "feoffset",
+        "fepointlight",
+        "fespecularlighting",
+        "fespotlight",
+        "fetile",
+        "feturbulence",
+        "filter",
+        "foreignobject",
+        "g",
+        "image",
+        "line",
+        "lineargradient",
+        "marker",
+        "mask",
+        "metadata",
+        "mpath",
+        "path",
+        "pattern",
+        "polygon",
+        "polyline",
+        "radialgradient",
+        "rect",
+        "set",
+        "stop",
+        "switch",
+        "symbol",
+        "text",
+        "textpath",
+        "tspan",
+        "use",
+        "view",
+    ];
+    SVG_TAGS.iter().any(|s| tag.eq_ignore_ascii_case(s))
+}
+
+fn is_bool_html_attr(key: &str) -> bool {
+    const BOOL_ATTRS: &[&str] = &[
+        "disabled",
+        "checked",
+        "selected",
+        "readonly",
+        "required",
+        "multiple",
+        "hidden",
+        "open",
+        "autofocus",
+        "muted",
+        "loop",
+        "controls",
+        "autoplay",
+        "novalidate",
+        "reversed",
+        "inert",
+        "default",
+        "defer",
+        "async",
+        "ismap",
+        "allowfullscreen",
+        "playsinline",
+        "formnovalidate",
+        "itemscope",
+        "nomodule",
+        "disablepictureinpicture",
+        "disableremoteplayback",
+    ];
+    BOOL_ATTRS.iter().any(|a| key.eq_ignore_ascii_case(a))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks whether a ForeignComp element type traces to a static module-imported extern component"
+)]
+fn is_module_import_component(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    val: ValueId,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    items: &ItemIndex,
+    depth: u8,
+) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    let peeled = peel_value(func, interns, defs, val);
+    let Some((bi, oi)) = defs[peeled] else {
+        return false;
+    };
+    let Some(op) = func.blocks[bi].op(oi) else {
+        return false;
+    };
+    if let Some(desc) = decode_extern_desc(op, interns) {
+        return matches!(
+            desc.op,
+            JsOp::Get {
+                root: MemberRoot::Module(_),
+                ..
+            }
+        );
+    }
+    if matches!(
+        call_host_intrinsic(op, interns),
+        Some(HostIntrinsic::Once | HostIntrinsic::Init)
+    ) {
+        if let OpKind::Call { args, .. } = &op.kind {
+            if let Some(&clos) = args.first() {
+                if let Some(init_fn) = resolve_closure_fn_name(func.values[clos].ty, interns, items)
+                {
+                    if let (Some(Ok(of)), Some(oi_int)) = (
+                        funcs.get(&init_fn),
+                        table.get(&init_fn).and_then(|it| it.jir.interns()),
+                    ) {
+                        if let Some(ret_v) = unique_return_value(of) {
+                            let odu = build_defs_and_uses(of);
+                            return is_module_import_component(
+                                of,
+                                oi_int,
+                                &odu.defs,
+                                ret_v,
+                                table,
+                                funcs,
+                                items,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if let OpKind::Call {
+        callee: RCallee::Direct { link_name, .. },
+        args,
+        semantic: CallSemantic::Ordinary,
+        ..
+    } = &op.kind
+    {
+        if args.is_empty() {
+            if let Some(cname) = interns.str(*link_name) {
+                let helper = JsName::new(cname.to_owned());
+                if let (Some(Ok(hf)), Some(hi)) = (
+                    funcs.get(&helper),
+                    table.get(&helper).and_then(|it| it.jir.interns()),
+                ) {
+                    if let Some(ret_v) = unique_return_value(hf) {
+                        let hdu = build_defs_and_uses(hf);
+                        return is_module_import_component(
+                            hf,
+                            hi,
+                            &hdu.defs,
+                            ret_v,
+                            table,
+                            funcs,
+                            items,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn record_host_prop_key(key: &str, needs: &mut IslandPluginNeeds) {
+    if key == "ref" {
+        needs.extra_hooks = true;
+    } else if key == "style" {
+        needs.style = true;
+    } else if is_bool_html_attr(key) {
+        needs.bool_attr = true;
+    }
+}
+
+/// Returns `true` iff `link_name` is a pure single-parameter identity wrapper (`fn(x) { return x }`)
+/// such as an uninlined `JsObject::into_value` / newtype conversion helper.
+fn is_identity_wrapper_fn(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    link_name: &str,
+) -> bool {
+    let Some(Ok(callee)) = funcs.get(link_name) else {
+        return false;
+    };
+    let Some(c_interns) = table.get(link_name).and_then(|it| it.jir.interns()) else {
+        return false;
+    };
+    let params = &callee.blocks[RBlockId(0)].params;
+    if params.len() != 1 {
+        return false;
+    }
+    let p0 = params[0];
+    let c_du = build_defs_and_uses(callee);
+
+    let mut stack = vec![RBlockId(0)];
+    let mut seen = BTreeSet::from([RBlockId(0)]);
+    let mut saw_return = false;
+
+    while let Some(bi) = stack.pop() {
+        if seen.len() > 16 {
+            return false;
+        }
+        let blk = &callee.blocks[bi];
+        for op in blk.all_ops() {
+            match &op.kind {
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Cast { .. }
+                | OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Field { variant: None, .. }
+                | OpKind::Drop { .. } => {}
+                OpKind::Call { args, .. }
+                    if args.len() == 1
+                        && matches!(
+                            call_host_intrinsic(op, c_interns),
+                            Some(HostIntrinsic::Erase | HostIntrinsic::Read)
+                        ) => {}
+                _ => return false,
+            }
+        }
+        match &blk.term {
+            RTerm::Goto(t) => {
+                if seen.insert(t.block) {
+                    stack.push(t.block);
+                }
+            }
+            RTerm::Return(Some(rv)) => {
+                if peel_value(callee, c_interns, &c_du.defs, *rv) != p0 {
+                    return false;
+                }
+                saw_return = true;
+            }
+            RTerm::Unreachable => {}
+            _ => return false,
+        }
+    }
+    saw_return
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fail-closed host props traversal across ObjLit, memo slots, and identity wrappers"
+)]
+fn inspect_host_element_props(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    element_ctors: &BTreeMap<JsName, ElementCtorSummary>,
+    props_opt: Option<ValueId>,
+    needs: &mut IslandPluginNeeds,
+) {
+    let Some(props_root) = props_opt else {
+        return;
+    };
+    let mut stack = vec![props_root];
+    let mut seen = BTreeSet::new();
+
+    while let Some(v) = stack.pop() {
+        let p = peel_value(func, interns, &du.defs, v);
+        if !seen.insert(p) {
+            continue;
+        }
+        if seen.len() > 16 {
+            needs.fail_closed_dynamic_props();
+            return;
+        }
+        let Some((bi, oi)) = du.defs[p] else {
+            if let Some(incoming) = block_param_incoming_args(func, p) {
+                if !incoming.is_empty() {
+                    stack.extend(incoming);
+                    continue;
+                }
+            }
+            needs.fail_closed_dynamic_props();
+            return;
+        };
+        let Some(op) = func.blocks[bi].op(oi) else {
+            needs.fail_closed_dynamic_props();
+            return;
+        };
+        match call_host_intrinsic(op, interns) {
+            Some(HostIntrinsic::Null | HostIntrinsic::Undefined) => continue,
+            Some(HostIntrinsic::SlotGet) => {
+                let OpKind::Call { args, .. } = &op.kind else {
+                    needs.fail_closed_dynamic_props();
+                    return;
+                };
+                if args.len() == 2 && is_memo_cache_arr_val(func, interns, &du.defs, args[0]) {
+                    if let Some(slot_idx) = const_u32_val(func, &interns.types, &du.defs, args[1]) {
+                        let cache_base = peel_value(func, interns, &du.defs, args[0]);
+                        let mut stored = Vec::new();
+                        for blk in &func.blocks {
+                            for sop in blk.all_ops() {
+                                if call_host_intrinsic(sop, interns) == Some(HostIntrinsic::SlotSet)
+                                {
+                                    if let OpKind::Call { args: sa, .. } = &sop.kind {
+                                        if sa.len() == 3
+                                            && peel_value(func, interns, &du.defs, sa[0])
+                                                == cache_base
+                                            && const_u32_val(func, &interns.types, &du.defs, sa[1])
+                                                == Some(slot_idx)
+                                        {
+                                            stored.push(sa[2]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !stored.is_empty() {
+                            stack.extend(stored);
+                            continue;
+                        }
+                    }
+                }
+                needs.fail_closed_dynamic_props();
+                return;
+            }
+            Some(HostIntrinsic::ObjLit) => {
+                let OpKind::Call { args, .. } = &op.kind else {
+                    needs.fail_closed_dynamic_props();
+                    return;
+                };
+                if args.len() % 2 != 0 {
+                    needs.fail_closed_dynamic_props();
+                    return;
+                }
+                for pair in args.as_chunks::<2>().0 {
+                    let Some(key) = static_str_peeled(func, interns, &du.defs, pair[0]) else {
+                        needs.fail_closed_dynamic_props();
+                        return;
+                    };
+                    record_host_prop_key(&key, needs);
+                }
+                if !audit_host_props_objlit_uses(
+                    func,
+                    interns,
+                    du,
+                    table,
+                    funcs,
+                    element_ctors,
+                    p,
+                    needs,
+                ) {
+                    needs.fail_closed_dynamic_props();
+                    return;
+                }
+            }
+            _ => {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } = &op.kind
+                {
+                    if args.len() == 1
+                        && interns
+                            .str(*link_name)
+                            .is_some_and(|cname| is_identity_wrapper_fn(table, funcs, cname))
+                    {
+                        stack.push(args[0]);
+                        continue;
+                    }
+                }
+                needs.fail_closed_dynamic_props();
+                return;
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fail-closed audit of ObjLit props uses including pure identity wrappers"
+)]
+fn audit_host_props_objlit_uses(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    element_ctors: &BTreeMap<JsName, ElementCtorSummary>,
+    obj_val: ValueId,
+    needs: &mut IslandPluginNeeds,
+) -> bool {
+    let mut stack = vec![obj_val];
+    let mut seen = BTreeSet::from([obj_val]);
+
+    while let Some(v) = stack.pop() {
+        if du.term_uses[v] {
+            let mut ok = true;
+            for blk in &func.blocks {
+                match &blk.term {
+                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == v => {
+                        ok = false;
+                    }
+                    RTerm::Switch { scrut, .. } if *scrut == v => {
+                        ok = false;
+                    }
+                    term => {
+                        term.for_each_target(|t| {
+                            for (pos, &arg) in t.args.iter().enumerate() {
+                                if arg == v {
+                                    if let Some(&p) = func.blocks[t.block].params.get(pos) {
+                                        if seen.insert(p) {
+                                            stack.push(p);
+                                        }
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            if !ok {
+                return false;
+            }
+        }
+
+        for &(bi, oi) in &du.uses[v] {
+            let Some(op) = func.blocks[bi].op(oi) else {
+                return false;
+            };
+            if is_host_element_props_consumer(op, func, interns, &du.defs, element_ctors, v) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Copy(_) | OpKind::Move(_) | OpKind::Cast { .. } => {
+                    if let Some(r) = op.result {
+                        if seen.insert(r) {
+                            stack.push(r);
+                        }
+                    }
+                }
+                OpKind::Aggregate { fields, .. } => {
+                    let Some(r) = op.result else {
+                        return false;
+                    };
+                    let single = single_non_zst_field(&interns.types, func.values[r].ty)
+                        .and_then(|(f, _)| fields.get(f as usize))
+                        .is_some_and(|&fv| fv == v);
+                    if !single {
+                        return false;
+                    }
+                    if seen.insert(r) {
+                        stack.push(r);
+                    }
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if *base == v
+                    && single_non_zst_field(&interns.types, func.values[*base].ty)
+                        .is_some_and(|(f, _)| f == *field) =>
+                {
+                    if let Some(r) = op.result {
+                        if seen.insert(r) {
+                            stack.push(r);
+                        }
+                    }
+                }
+                OpKind::Drop { .. } => {}
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if let Some(intr) = call_host_intrinsic(op, interns) {
+                        match intr {
+                            HostIntrinsic::Erase | HostIntrinsic::Read if args.len() == 1 => {
+                                if let Some(r) = op.result {
+                                    if seen.insert(r) {
+                                        stack.push(r);
+                                    }
+                                }
+                            }
+                            HostIntrinsic::PropSet
+                                if args.len() == 3 && args[0] == v && args[2] != v =>
+                            {
+                                let Some(key) = static_str_peeled(func, interns, &du.defs, args[1])
+                                else {
+                                    return false;
+                                };
+                                record_host_prop_key(&key, needs);
+                            }
+                            HostIntrinsic::PropGet if args.len() == 2 && args[0] == v => {}
+                            HostIntrinsic::SlotSet
+                                if args.len() == 3
+                                    && args[2] == v
+                                    && is_memo_cache_arr_val(func, interns, &du.defs, args[0]) => {}
+                            HostIntrinsic::StrictEq
+                            | HostIntrinsic::IsUndefined
+                            | HostIntrinsic::IsNull => {}
+                            _ => return false,
+                        }
+                    } else if is_object_is_call(op, interns) {
+                        continue;
+                    } else if matches!(semantic, CallSemantic::Ordinary)
+                        && args.len() == 1
+                        && args[0] == v
+                        && matches!(
+                            callee,
+                            RCallee::Direct { link_name, .. }
+                                if interns
+                                    .str(*link_name)
+                                    .is_some_and(|cname| is_identity_wrapper_fn(table, funcs, cname))
+                        )
+                    {
+                        if let Some(r) = op.result {
+                            if seen.insert(r) {
+                                stack.push(r);
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn is_host_element_props_consumer(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    element_ctors: &BTreeMap<JsName, ElementCtorSummary>,
+    props_val: ValueId,
+) -> bool {
+    if let Some(rel) = match_react_element_objlit(op, func, interns, defs) {
+        return rel.props == props_val;
+    }
+    if match_jsx_call(op, interns).is_some() {
+        if let OpKind::Call { args, .. } = &op.kind {
+            return args.get(1) == Some(&props_val) && args.first() != Some(&props_val);
+        }
+    }
+    if let OpKind::Call {
+        callee: RCallee::Direct { link_name, .. },
+        args,
+        semantic: CallSemantic::Ordinary,
+        ..
+    } = &op.kind
+    {
+        if let Some(ctor) = interns.str(*link_name).and_then(|s| element_ctors.get(s)) {
+            return ctor.props_param.and_then(|pi| args.get(pi)) == Some(&props_val);
+        }
+    }
+    false
 }
 
 fn record_element_kind(
@@ -3324,6 +4248,207 @@ enum ValConsumer {
     SyncHookInitArg0,
 }
 
+fn compute_post_inline_live(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    facts: &ProgramReactFacts,
+) -> BTreeSet<JsName> {
+    let mut active = BTreeSet::new();
+    let mut work = Vec::new();
+    for name in live {
+        let is_seed = match table.get(name) {
+            None => true,
+            Some(item) => {
+                item.linkage.is_root()
+                    || item.linkage.is_exported()
+                    || item.dts.is_some()
+                    || item.kind != ItemKind::Fn
+                    || !matches!(funcs.get(name), Some(Ok(_)))
+                    || matches!(
+                        item.jir.body().and_then(Body::semantic),
+                        Some(
+                            BodySemantic::JsExport
+                                | BodySemantic::JsExportOut
+                                | BodySemantic::PanicImpl
+                        )
+                    )
+            }
+        };
+        if is_seed && active.insert(name.clone()) {
+            work.push(name.clone());
+        }
+    }
+
+    if active.is_empty() {
+        return live.clone();
+    }
+
+    while let Some(cur) = work.pop() {
+        let mut push_ref = |target: &str| {
+            let js_name = JsName::new(target.to_owned());
+            if live.contains(&js_name) && active.insert(js_name.clone()) {
+                work.push(js_name);
+            }
+        };
+
+        let (Some(Ok(func)), Some(interns)) = (
+            funcs.get(&cur),
+            table.get(&cur).and_then(|it| it.jir.interns()),
+        ) else {
+            if let Some(item) = table.get(&cur) {
+                for r in &item.refs {
+                    push_ref(r.as_str());
+                }
+            }
+            continue;
+        };
+
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                match &op.kind {
+                    OpKind::Const(tree) => {
+                        for_each_const_global_ref(tree, interns, &mut push_ref);
+                    }
+                    OpKind::Cast { from, to, .. } => {
+                        collect_type_fn_refs(*from, interns, items, &mut push_ref);
+                        collect_type_fn_refs(*to, interns, items, &mut push_ref);
+                    }
+                    OpKind::Intrinsic {
+                        fallback, types, ..
+                    } => {
+                        if let Some(fb) = fallback {
+                            if let Some(cname) = interns.str(fb.link_name) {
+                                push_ref(cname);
+                            }
+                        }
+                        for &ty in types {
+                            collect_type_fn_refs(ty, interns, items, &mut push_ref);
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } => {
+                        if let Some(cname) = interns.str(target.link_name) {
+                            push_ref(cname);
+                        }
+                    }
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        if let CallSemantic::Host(payload) = semantic {
+                            // `CallSemantic::Host` is lowered directly at the call site; its Rust
+                            // `RCallee::Direct` stub body is never invoked at runtime, whereas its
+                            // recorded `helpers` and closure/fn-def arguments are.
+                            for (_, helper) in payload.helpers() {
+                                if let Some(cname) = interns.str(helper.link_name) {
+                                    push_ref(cname);
+                                }
+                                if let Some(entry) = items.get(&helper.item) {
+                                    push_ref(&entry.name);
+                                }
+                            }
+                            for &arg in args {
+                                collect_type_fn_refs(
+                                    func.values[arg].ty,
+                                    interns,
+                                    items,
+                                    &mut push_ref,
+                                );
+                            }
+                        } else {
+                            match callee {
+                                RCallee::Direct { link_name, .. } => {
+                                    if let Some(cname) = interns.str(*link_name) {
+                                        push_ref(cname);
+                                    }
+                                }
+                                RCallee::Indirect { signature, .. } => {
+                                    if let Some(targets) =
+                                        facts.graph.fn_pointer_targets.get(signature)
+                                    {
+                                        for item_id in targets {
+                                            if let Some(names) = facts.graph.by_item.get(item_id) {
+                                                for n in names {
+                                                    push_ref(n.as_str());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                RCallee::Virtual { .. }
+                                | RCallee::Foreign { .. }
+                                | RCallee::Runtime { .. }
+                                | RCallee::Nop => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    active
+}
+
+fn collect_type_fn_refs(ty: TypeId, interns: &Interns, items: &ItemIndex, mut f: impl FnMut(&str)) {
+    let mut cur = interns.types.peeled(ty);
+    for _ in 0..4 {
+        let Some(desc) = interns.types.get(cur) else {
+            break;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } => {
+                cur = interns.types.peeled(*pointee);
+            }
+            TypeKind::Closure {
+                def,
+                fn_pointer_shim,
+                ..
+            } => {
+                let item = ItemId {
+                    definition: *def,
+                    instantiation: cur.0,
+                };
+                if let Some(entry) = items.get(&item) {
+                    f(&entry.name);
+                }
+                if let Some(shim) = fn_pointer_shim {
+                    if let Some(cname) = interns.str(shim.link_name) {
+                        f(cname);
+                    }
+                    if let Some(entry) = items.get(&shim.item) {
+                        f(&entry.name);
+                    }
+                }
+                break;
+            }
+            TypeKind::FnDef { def, instance, .. } => {
+                let item = instance.map(|d| d.item).unwrap_or(ItemId {
+                    definition: *def,
+                    instantiation: cur.0,
+                });
+                if let Some(entry) = items.get(&item) {
+                    f(&entry.name);
+                }
+                if let Some(inst) = instance {
+                    if let Some(cname) = interns.str(inst.link_name) {
+                        f(cname);
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "whole-program fail-closed greatest-fixpoint identifying hook callers provably inside active islands"
@@ -3331,7 +4456,7 @@ enum ValConsumer {
 fn compute_direct_hook_fns(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
+    active_live: &BTreeSet<JsName>,
     items: &ItemIndex,
     facts: &ProgramReactFacts,
     runtime: &IslandRuntime,
@@ -3344,8 +4469,14 @@ fn compute_direct_hook_fns(
         return BTreeSet::new();
     }
 
+    let active_root_sites: Vec<RootCallSite> = root_sites
+        .iter()
+        .filter(|s| active_live.contains(&s.caller))
+        .cloned()
+        .collect();
+
     let mut non_func_refs: BTreeSet<JsName> = BTreeSet::new();
-    for name in live {
+    for name in active_live {
         if !matches!(funcs.get(name), Some(Ok(_))) {
             if let Some(item) = table.get(name) {
                 for r in &item.refs {
@@ -3369,16 +4500,16 @@ fn compute_direct_hook_fns(
     let trusted_cb_ops = collect_trusted_dispatch_callbacks(
         table,
         funcs,
-        live,
+        active_live,
         items,
-        root_sites,
+        &active_root_sites,
         root_modes,
         &non_func_refs,
         &fn_ptr_targets,
     );
 
     let mut trusted_entry_fns: BTreeSet<JsName> = BTreeSet::new();
-    for site in root_sites {
+    for site in &active_root_sites {
         if matches!(
             root_modes.get(&site.body_name),
             Some(IslandMode::PureDom | IslandMode::HybridDom)
@@ -3386,15 +4517,17 @@ fn compute_direct_hook_fns(
             trusted_entry_fns.insert(site.cb_fn_name.clone());
         }
     }
-    // Seed with all eligible live functions (including intermediate wrappers such as `cb_fn_name`
-    // that call into `hook_targets` without calling hooks directly), then intersect with
-    // `hook_targets` after the greatest fixpoint converges.
-    let mut direct: BTreeSet<JsName> = live
+    // Seed with all eligible active post-inline functions (including intermediate wrappers such as
+    // `cb_fn_name` that call into `hook_targets` without calling hooks directly), then intersect
+    // with `hook_targets` after the greatest fixpoint converges.
+    let mut direct: BTreeSet<JsName> = active_live
         .iter()
         .filter(|f| {
             !runtime.runtime_fns.contains(*f)
                 && matches!(funcs.get(*f), Some(Ok(_)))
-                && table.get(*f).is_some_and(|it| !it.linkage.is_exported())
+                && table
+                    .get(*f)
+                    .is_some_and(|it| it.linkage.is_internal() && it.dts.is_none())
                 && !fn_ptr_targets.contains(*f)
                 && !non_func_refs.contains(*f)
         })
@@ -3403,7 +4536,7 @@ fn compute_direct_hook_fns(
     for site in reg_sites {
         direct.remove(&site.comp_body);
     }
-    for site in root_sites {
+    for site in &active_root_sites {
         if root_modes.get(&site.body_name) == Some(&IslandMode::VdomOnly) {
             direct.remove(&site.body_name);
             direct.remove(&site.cb_fn_name);
@@ -3414,41 +4547,8 @@ fn compute_direct_hook_fns(
         return direct;
     }
 
-    let mut trusted_cb_edges: BTreeSet<(JsName, JsName)> = BTreeSet::new();
-    for (caller, bi, oi) in &trusted_cb_ops {
-        if let (Some(Ok(func)), Some(interns)) = (
-            funcs.get(caller),
-            table.get(caller).and_then(|it| it.jir.interns()),
-        ) {
-            if let Some(Op {
-                kind: OpKind::Call { args, .. },
-                ..
-            }) = func.blocks[*bi].op(*oi)
-            {
-                for &arg in args {
-                    if let Some(cfn) = resolve_closure_fn_name(func.values[arg].ty, interns, items)
-                    {
-                        trusted_cb_edges.insert((caller.clone(), cfn));
-                    }
-                }
-            }
-        }
-    }
-
     let mut sync_callers: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
-    for caller in live {
-        if let Some(callees) = facts.graph.callees.get(caller) {
-            for callee in callees {
-                if direct.contains(callee)
-                    && !trusted_cb_edges.contains(&(caller.clone(), callee.clone()))
-                {
-                    sync_callers
-                        .entry(callee.clone())
-                        .or_default()
-                        .insert(caller.clone());
-                }
-            }
-        }
+    for caller in active_live {
         let (Some(Ok(func)), Some(interns)) = (
             funcs.get(caller),
             table.get(caller).and_then(|it| it.jir.interns()),
@@ -3472,56 +4572,84 @@ fn compute_direct_hook_fns(
                             direct.remove(cname);
                         }
                     }
-                    OpKind::Call { callee, args, .. } => {
-                        if let RCallee::Direct { link_name, .. } = callee {
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        if let CallSemantic::Host(payload) = semantic {
+                            for (_, helper) in payload.helpers() {
+                                if let Some(cname) = interns.str(helper.link_name) {
+                                    direct.remove(cname);
+                                }
+                                if let Some(entry) = items.get(&helper.item) {
+                                    direct.remove(entry.name.as_str());
+                                }
+                            }
+                            if let Some(intr) = call_host_intrinsic(op, interns) {
+                                let is_trusted_cb =
+                                    trusted_cb_ops.contains(&(caller.clone(), bi, oi));
+                                for &arg in args {
+                                    let Some(cfn) = resolve_closure_fn_name(
+                                        func.values[arg].ty,
+                                        interns,
+                                        items,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if !direct.contains(&cfn) {
+                                        continue;
+                                    }
+                                    if is_trusted_cb {
+                                        continue;
+                                    }
+                                    if matches!(
+                                        intr,
+                                        HostIntrinsic::BoxRef
+                                            | HostIntrinsic::BoxMut
+                                            | HostIntrinsic::Try
+                                    ) {
+                                        sync_callers.entry(cfn).or_default().insert(caller.clone());
+                                    } else if intr == HostIntrinsic::Callback0 {
+                                        let du =
+                                            du_opt.get_or_insert_with(|| build_defs_and_uses(func));
+                                        if op.result.is_some_and(|rv| {
+                                            val_only_flows_to_consumer(
+                                                func,
+                                                interns,
+                                                du,
+                                                rv,
+                                                ValConsumer::SyncHookInitArg0,
+                                            )
+                                        }) {
+                                            sync_callers
+                                                .entry(cfn)
+                                                .or_default()
+                                                .insert(caller.clone());
+                                        } else {
+                                            direct.remove(&cfn);
+                                        }
+                                    } else {
+                                        direct.remove(&cfn);
+                                    }
+                                }
+                            } else {
+                                for &arg in args {
+                                    if let Some(cfn) =
+                                        resolve_closure_fn_name(func.values[arg].ty, interns, items)
+                                    {
+                                        direct.remove(&cfn);
+                                    }
+                                }
+                            }
+                        } else if let RCallee::Direct { link_name, .. } = callee {
                             if let Some(cname) = interns.str(*link_name) {
                                 if direct.contains(cname) {
                                     sync_callers
                                         .entry(JsName::new(cname.to_owned()))
                                         .or_default()
                                         .insert(caller.clone());
-                                }
-                            }
-                        }
-                        if let Some(intr) = call_host_intrinsic(op, interns) {
-                            let is_trusted_cb = trusted_cb_ops.contains(&(caller.clone(), bi, oi));
-                            for &arg in args {
-                                let Some(cfn) =
-                                    resolve_closure_fn_name(func.values[arg].ty, interns, items)
-                                else {
-                                    continue;
-                                };
-                                if !direct.contains(&cfn) {
-                                    continue;
-                                }
-                                if is_trusted_cb {
-                                    continue;
-                                }
-                                if matches!(
-                                    intr,
-                                    HostIntrinsic::BoxRef
-                                        | HostIntrinsic::BoxMut
-                                        | HostIntrinsic::Try
-                                ) {
-                                    sync_callers.entry(cfn).or_default().insert(caller.clone());
-                                } else if intr == HostIntrinsic::Callback0 {
-                                    let du =
-                                        du_opt.get_or_insert_with(|| build_defs_and_uses(func));
-                                    if op.result.is_some_and(|rv| {
-                                        val_only_flows_to_consumer(
-                                            func,
-                                            interns,
-                                            du,
-                                            rv,
-                                            ValConsumer::SyncHookInitArg0,
-                                        )
-                                    }) {
-                                        sync_callers.entry(cfn).or_default().insert(caller.clone());
-                                    } else {
-                                        direct.remove(&cfn);
-                                    }
-                                } else {
-                                    direct.remove(&cfn);
                                 }
                             }
                         }
@@ -3567,7 +4695,7 @@ fn compute_direct_hook_fns(
 fn collect_trusted_dispatch_callbacks(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
+    active_live: &BTreeSet<JsName>,
     items: &ItemIndex,
     root_sites: &[RootCallSite],
     root_modes: &BTreeMap<JsName, IslandMode>,
@@ -3605,14 +4733,16 @@ fn collect_trusted_dispatch_callbacks(
     let mut helper_disqualified: BTreeSet<JsName> = BTreeSet::new();
     if !watched_helpers.is_empty() {
         for h in &watched_helpers {
-            if table.get(h).is_none_or(|it| it.linkage.is_exported())
+            if table
+                .get(h)
+                .is_none_or(|it| !it.linkage.is_internal() || it.dts.is_some())
                 || non_func_refs.contains(h)
                 || fn_ptr_targets.contains(h)
             {
                 helper_disqualified.insert(h.clone());
             }
         }
-        for caller in live {
+        for caller in active_live {
             let (Some(Ok(func)), Some(interns)) = (
                 funcs.get(caller),
                 table.get(caller).and_then(|it| it.jir.interns()),
@@ -3639,18 +4769,13 @@ fn collect_trusted_dispatch_callbacks(
                                 }
                             }
                         }
-                        OpKind::Call { callee, args, .. } => {
-                            if let RCallee::Direct { link_name, .. } = callee {
-                                if let Some(cname) = interns.str(*link_name) {
-                                    if watched_helpers.contains(cname) {
-                                        helper_refs
-                                            .entry(JsName::new(cname.to_owned()))
-                                            .or_default()
-                                            .push((caller.clone(), bi, oi));
-                                    }
-                                }
-                            }
-                            if call_host_intrinsic(op, interns).is_some() {
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } => {
+                            if matches!(semantic, CallSemantic::Host(_)) {
                                 for &arg in args {
                                     if let Some(cfn) =
                                         resolve_closure_fn_name(func.values[arg].ty, interns, items)
@@ -3662,6 +4787,15 @@ fn collect_trusted_dispatch_callbacks(
                                                 oi,
                                             ));
                                         }
+                                    }
+                                }
+                            } else if let RCallee::Direct { link_name, .. } = callee {
+                                if let Some(cname) = interns.str(*link_name) {
+                                    if watched_helpers.contains(cname) {
+                                        helper_refs
+                                            .entry(JsName::new(cname.to_owned()))
+                                            .or_default()
+                                            .push((caller.clone(), bi, oi));
                                     }
                                 }
                             }
@@ -3986,13 +5120,59 @@ fn for_each_const_fn_ref<'a>(
                     f(name);
                 }
             }
-            ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
+            ConstTree::Aggregate(items)
+            | ConstTree::Slice(items)
+            | ConstTree::ConstSlot {
+                elements: items, ..
+            } => {
                 stack.extend(items.iter());
             }
             ConstTree::Variant { fields, .. } => {
                 stack.extend(fields.iter());
             }
             ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+                stack.push(inner.as_ref());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn for_each_const_global_ref<'a>(
+    root: &'a ConstTree,
+    interns: &'a Interns,
+    mut f: impl FnMut(&'a str),
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            ConstTree::Global { target, .. } => {
+                if let Some(name) = target.link_name().and_then(|s| interns.str(s)) {
+                    f(name);
+                }
+            }
+            ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
+                if let Some(name) = interns.str(target.link_name) {
+                    f(name);
+                }
+            }
+            ConstTree::Dyn { data, vtable, .. } => {
+                if let Some(name) = interns.str(*vtable) {
+                    f(name);
+                }
+                stack.push(data.as_ref());
+            }
+            ConstTree::Aggregate(items)
+            | ConstTree::Slice(items)
+            | ConstTree::ConstSlot {
+                elements: items, ..
+            } => {
+                stack.extend(items.iter());
+            }
+            ConstTree::Variant { fields, .. } => {
+                stack.extend(fields.iter());
+            }
+            ConstTree::Reference(inner) => {
                 stack.push(inner.as_ref());
             }
             _ => {}
@@ -4759,6 +5939,382 @@ fn add_item_ref(item: &mut LinkItem, target: &JsName) {
 }
 
 // =================================================================================================
+// Phase 4B: Linker-Driven Direct-DOM Runtime Plugin Slicing
+// =================================================================================================
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "aggregates fail-closed whole-program Direct-DOM plugin requirements across active island subgraphs"
+)]
+fn compute_island_plugin_needs(
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    active_live: &BTreeSet<JsName>,
+    root_sites: &[RootCallSite],
+    root_modes: &BTreeMap<JsName, IslandMode>,
+    island_facts: &BTreeMap<JsName, IslandFacts>,
+    local_scans: &BTreeMap<JsName, LocalFuncScan>,
+    reg_sites: &[RegisteredComponentSite],
+    dom_child_indices: &BTreeSet<usize>,
+    runtime_fns: &BTreeSet<JsName>,
+) -> Option<IslandPluginNeeds> {
+    let mut needs = IslandPluginNeeds::default();
+    let mut seen = BTreeSet::new();
+    let mut work = Vec::new();
+    let mut has_active_island = false;
+
+    for site in root_sites {
+        if !active_live.contains(&site.caller) {
+            continue;
+        }
+        let Some(&mode) = root_modes.get(&site.body_name) else {
+            continue;
+        };
+        if !matches!(mode, IslandMode::PureDom | IslandMode::HybridDom) {
+            continue;
+        }
+        has_active_island = true;
+        if mode == IslandMode::HybridDom {
+            needs.portal = true;
+        }
+        if island_facts
+            .get(&site.body_name)
+            .is_none_or(|f| f.reads_context || f.provides_context)
+        {
+            needs.ctx = true;
+        }
+        for seed in [&site.body_name, &site.cb_fn_name] {
+            if !runtime_fns.contains(seed) && seen.insert(seed.clone()) {
+                work.push(seed.clone());
+            }
+        }
+    }
+
+    if !has_active_island {
+        return None;
+    }
+
+    let mut reached_dom_child = false;
+    while let Some(cur) = work.pop() {
+        if matches!(funcs.get(&cur), Some(Err(_))) {
+            return Some(IslandPluginNeeds::all());
+        }
+        if let Some(f) = island_facts.get(&cur) {
+            if f.reads_context || f.provides_context {
+                needs.ctx = true;
+            }
+        }
+        let Some(scan) = local_scans.get(&cur) else {
+            continue;
+        };
+        needs.merge(scan.local_plugins);
+        for c in scan
+            .direct_callees
+            .iter()
+            .chain(scan.box_or_memo_closures.iter())
+            .chain(scan.indirect_callees.iter())
+        {
+            if !runtime_fns.contains(c) && seen.insert(c.clone()) {
+                work.push(c.clone());
+            }
+        }
+        for &site_idx in &scan.internal_comp_sites {
+            if dom_child_indices.contains(&site_idx) {
+                reached_dom_child = true;
+                let comp_body = &reg_sites[site_idx].comp_body;
+                if !runtime_fns.contains(comp_body) && seen.insert(comp_body.clone()) {
+                    work.push(comp_body.clone());
+                }
+            }
+        }
+    }
+
+    if reached_dom_child || !dom_child_indices.is_empty() {
+        needs.child = true;
+    }
+
+    Some(needs)
+}
+
+fn slice_dom_island_plugins(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    plugin_site: &IslandPluginSite,
+    needs: IslandPluginNeeds,
+) -> bool {
+    let desired_pruned: Vec<usize> = [
+        (PLUGIN_SLOT_CTX, !needs.ctx),
+        (PLUGIN_SLOT_PORTAL, !needs.portal),
+        (PLUGIN_SLOT_EXTRA_HOOKS, !needs.extra_hooks),
+        (PLUGIN_SLOT_CHILD, !needs.child),
+        (PLUGIN_SLOT_SVG, !needs.svg),
+        (PLUGIN_SLOT_STYLE, !needs.style),
+        (PLUGIN_SLOT_BOOL_ATTR, !needs.bool_attr),
+    ]
+    .into_iter()
+    .filter_map(|(slot, prune)| prune.then_some(slot))
+    .collect();
+
+    if desired_pruned.is_empty() {
+        return false;
+    }
+
+    let Some(orig_interns) = table
+        .get(&plugin_site.fn_name)
+        .and_then(|it| it.jir.interns())
+    else {
+        return false;
+    };
+    let mut next_interns = orig_interns.clone();
+    let ids = ensure_synth_interns(&mut next_interns);
+    let s_null = next_interns.intern_str(HostIntrinsic::Null.section_name());
+
+    let Some(Ok(func_mut)) = funcs.get_mut(&plugin_site.fn_name) else {
+        return false;
+    };
+
+    let mut removed_callees: BTreeSet<JsName> = BTreeSet::new();
+    let outcome = try_rewrite_func(
+        func_mut,
+        &next_interns.types,
+        |candidate| {
+            let du = build_defs_and_uses(candidate);
+            let (origin, slots_to_rewrite) = {
+                let arr_op = candidate.blocks[plugin_site.block].op(plugin_site.op_idx)?;
+                if call_host_intrinsic(arr_op, &next_interns) != Some(HostIntrinsic::ArrLit) {
+                    return None;
+                }
+                let OpKind::Call { args, .. } = &arr_op.kind else {
+                    return None;
+                };
+                if args.len() != PLUGIN_ARRAY_LEN {
+                    return None;
+                }
+                let mut slots = Vec::new();
+                for &slot in &desired_pruned {
+                    let arg = args[slot];
+                    let already_null = du.defs[peel_value(candidate, &next_interns, &du.defs, arg)]
+                        .and_then(|(bi, oi)| candidate.blocks[bi].op(oi))
+                        .is_some_and(|op| {
+                            call_host_intrinsic(op, &next_interns) == Some(HostIntrinsic::Null)
+                        });
+                    if !already_null {
+                        slots.push((
+                            slot,
+                            arg,
+                            candidate.values[arg].ty,
+                            candidate.values[arg].carrier,
+                        ));
+                    }
+                }
+                (arr_op.origin, slots)
+            };
+
+            if slots_to_rewrite.is_empty() {
+                return None;
+            }
+
+            // Allocate one `HostIntrinsic::Null` value per unique `(ty, carrier)` among pruned
+            // slots and insert them directly before the `ArrLit`.
+            let mut null_by_ty: BTreeMap<(TypeId, Carrier), ValueId> = BTreeMap::new();
+            let mut inserted_ops = Vec::new();
+            for &(_, _, ty, carrier) in &slots_to_rewrite {
+                null_by_ty.entry((ty, carrier)).or_insert_with(|| {
+                    let nv = candidate.push_value(ty, carrier, origin);
+                    let salt = 210 + inserted_ops.len() as u64;
+                    inserted_ops.push(host_marker_op(
+                        Some(nv),
+                        origin,
+                        s_null,
+                        ids.base.s_memo_synth,
+                        Vec::new(),
+                        salt,
+                    ));
+                    nv
+                });
+            }
+
+            let inserted_len = inserted_ops.len();
+            let insert_at = if plugin_site.is_invoke {
+                candidate.blocks[plugin_site.block].plain_ops.len()
+            } else {
+                plugin_site.op_idx
+            };
+            candidate.blocks[plugin_site.block]
+                .plain_ops
+                .splice(insert_at..insert_at, inserted_ops);
+
+            let mut old_args = Vec::with_capacity(slots_to_rewrite.len());
+            if plugin_site.is_invoke {
+                let old_term = std::mem::replace(
+                    &mut candidate.blocks[plugin_site.block].term,
+                    RTerm::Unreachable,
+                );
+                let RTerm::Invoke {
+                    op: inv,
+                    normal,
+                    unwind,
+                } = old_term
+                else {
+                    candidate.blocks[plugin_site.block].term = old_term;
+                    return None;
+                };
+                let mut op = inv.into_op();
+                let OpKind::Call { args, .. } = &mut op.kind else {
+                    return None;
+                };
+                for &(slot, old_arg, ty, carrier) in &slots_to_rewrite {
+                    args[slot] = null_by_ty[&(ty, carrier)];
+                    old_args.push(old_arg);
+                }
+                candidate.blocks[plugin_site.block].term = RTerm::Invoke {
+                    op: Box::new(
+                        InvokeOp::try_from_op(op)
+                            .expect("invariant: rewritten plugins ArrLit is throwing"),
+                    ),
+                    normal,
+                    unwind,
+                };
+            } else {
+                let arr_op = &mut candidate.blocks[plugin_site.block].plain_ops
+                    [plugin_site.op_idx + inserted_len];
+                let OpKind::Call { args, .. } = &mut arr_op.kind else {
+                    return None;
+                };
+                for &(slot, old_arg, ty, carrier) in &slots_to_rewrite {
+                    args[slot] = null_by_ty[&(ty, carrier)];
+                    old_args.push(old_arg);
+                }
+            }
+
+            sweep_dead_plugin_factory_ops(candidate, &next_interns, old_args, &mut removed_callees);
+
+            crate::opt::dce::cleanup::compact_values(candidate);
+            Some(())
+        },
+        |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
+    );
+
+    let TxOutcome::Committed { func: updated, .. } = outcome else {
+        return false;
+    };
+
+    let mut remaining_callees: BTreeSet<JsName> = BTreeSet::new();
+    for blk in &updated.blocks {
+        for op in blk.all_ops() {
+            match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } => {
+                    if let Some(cname) = next_interns.str(*link_name) {
+                        remaining_callees.insert(JsName::new(cname.to_owned()));
+                    }
+                }
+                OpKind::Const(tree) => {
+                    for_each_const_global_ref(tree, &next_interns, |target| {
+                        remaining_callees.insert(JsName::new(target.to_owned()));
+                    });
+                }
+                OpKind::Drop {
+                    glue: DropGlue::Direct(target),
+                    ..
+                } => {
+                    if let Some(cname) = next_interns.str(target.link_name) {
+                        remaining_callees.insert(JsName::new(cname.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(item) = table.get_mut(&plugin_site.fn_name) {
+        item.jir.use_interns(next_interns);
+        for dead in &removed_callees {
+            if !remaining_callees.contains(dead) {
+                item.refs.remove(dead);
+                if let Some(summary) = item.jir.summary_mut() {
+                    summary.deps.retain(|d| d != dead);
+                }
+            }
+        }
+    }
+    *func_mut = updated;
+    true
+}
+
+fn sweep_dead_plugin_factory_ops(
+    candidate: &mut Func,
+    interns: &Interns,
+    mut work: Vec<ValueId>,
+    removed_callees: &mut BTreeSet<JsName>,
+) {
+    let mut du_cur = build_defs_and_uses(candidate);
+    while let Some(v) = work.pop() {
+        if !du_cur.uses[v].is_empty() || du_cur.term_uses[v] {
+            continue;
+        }
+        let Some((bi, oi)) = du_cur.defs[v] else {
+            continue;
+        };
+        let Some(def_op) = candidate.blocks[bi].op(oi) else {
+            continue;
+        };
+        let (removable, direct_callee) = match &def_op.kind {
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Cast { .. }
+            | OpKind::Aggregate { .. }
+            | OpKind::Field { .. } => (true, None),
+            OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                args,
+                semantic: CallSemantic::Ordinary,
+                ..
+            } if args.is_empty() => (
+                true,
+                interns.str(*link_name).map(|s| JsName::new(s.to_owned())),
+            ),
+            OpKind::Call {
+                args,
+                semantic: CallSemantic::Host(HostPayload::Block(_)),
+                ..
+            } if args.is_empty() => (true, None),
+            OpKind::Call { args, .. }
+                if matches!(
+                    call_host_intrinsic(def_op, interns),
+                    Some(HostIntrinsic::Erase | HostIntrinsic::Read)
+                ) && args.len() == 1 =>
+            {
+                (true, None)
+            }
+            _ => (false, None),
+        };
+        if !removable {
+            continue;
+        }
+        if let Some(callee_name) = direct_callee {
+            removed_callees.insert(callee_name);
+        }
+        let mut operands = Vec::new();
+        def_op.kind.for_each_use(|u| operands.push(u));
+        if oi < candidate.blocks[bi].plain_ops.len() {
+            candidate.blocks[bi].plain_ops.remove(oi);
+        } else {
+            let old_term = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable);
+            if let RTerm::Invoke { normal, .. } = old_term {
+                candidate.blocks[bi].term = RTerm::Goto(normal);
+            } else {
+                candidate.blocks[bi].term = old_term;
+                continue;
+            }
+        }
+        work.extend(operands);
+        du_cur = build_defs_and_uses(candidate);
+    }
+}
+
+// =================================================================================================
 // Shared Predicates & Peeling Helpers
 // =================================================================================================
 
@@ -5139,9 +6695,11 @@ mod browser_only_tests {
         next_hash: u64,
         next_ty: u128,
         s_objlit: StrId,
+        s_arrlit: StrId,
         s_propget: StrId,
         s_null: StrId,
         s_erase: StrId,
+        s_read: StrId,
         s_once: StrId,
         s_callback1: StrId,
         s_typeof: StrId,
@@ -5155,15 +6713,18 @@ mod browser_only_tests {
         run_hybrid_id: ItemId,
         rt_id: ItemId,
         reg_raw_id: ItemId,
+        plugins_id: ItemId,
     }
 
     impl MiniFixture {
         fn new(browser_dom_only: bool) -> Self {
             let mut interns = build_base_interns();
             let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+            let s_arrlit = interns.intern_str(HostIntrinsic::ArrLit.section_name());
             let s_propget = interns.intern_str(HostIntrinsic::PropGet.section_name());
             let s_null = interns.intern_str(HostIntrinsic::Null.section_name());
             let s_erase = interns.intern_str(HostIntrinsic::Erase.section_name());
+            let s_read = interns.intern_str(HostIntrinsic::Read.section_name());
             let s_once = interns.intern_str(HostIntrinsic::Once.section_name());
             let s_callback1 = interns.intern_str(HostIntrinsic::Callback1.section_name());
             let s_typeof = interns.intern_str("$$typeof");
@@ -5181,9 +6742,11 @@ mod browser_only_tests {
                 next_hash: 6000,
                 next_ty: 600,
                 s_objlit,
+                s_arrlit,
                 s_propget,
                 s_null,
                 s_erase,
+                s_read,
                 s_once,
                 s_callback1,
                 s_typeof,
@@ -5197,6 +6760,7 @@ mod browser_only_tests {
                 run_hybrid_id: mk_id(9103),
                 rt_id: mk_id(9104),
                 reg_raw_id: mk_id(9105),
+                plugins_id: mk_id(9106),
             };
             fx.install_runtime(browser_dom_only);
             fx
@@ -5859,6 +7423,181 @@ mod browser_only_tests {
             once_ty
         }
 
+        fn extern_get_module_bytes(&mut self, module: &str, name: &str) -> BytesId {
+            let encoded = Descriptor {
+                op: JsOp::Get {
+                    root: MemberRoot::Module(ModuleSpecifier::new(module).unwrap()),
+                    return_kind: ReturnKind::Plain,
+                },
+                name: name.to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn extern_global_call_bytes(&mut self, name: &str) -> BytesId {
+            let encoded = Descriptor {
+                op: JsOp::Call {
+                    root: BindingRoot::Global,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                name: name.to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn emit_host_el_custom(
+            &mut self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            tag_val: ValueId,
+            props: ValueId,
+            ref_val: Option<ValueId>,
+        ) -> ValueId {
+            let null_v = self.emit_marker(b, bb, self.s_null, vec![], JS_VAL, 804);
+            let k_typeof = b.op(bb, OpKind::Const(ConstTree::Str(self.s_typeof)), REF_STR, O);
+            let k_type = b.op(bb, OpKind::Const(ConstTree::Str(self.s_type)), REF_STR, O);
+            let k_key = b.op(bb, OpKind::Const(ConstTree::Str(self.s_key)), REF_STR, O);
+            let k_ref = b.op(bb, OpKind::Const(ConstTree::Str(self.s_ref)), REF_STR, O);
+            let k_props = b.op(bb, OpKind::Const(ConstTree::Str(self.s_props)), REF_STR, O);
+            self.emit_marker(
+                b,
+                bb,
+                self.s_objlit,
+                vec![
+                    k_typeof,
+                    null_v,
+                    k_type,
+                    tag_val,
+                    k_key,
+                    null_v,
+                    k_ref,
+                    ref_val.unwrap_or(null_v),
+                    k_props,
+                    props,
+                ],
+                JS_VAL,
+                805,
+            )
+        }
+
+        fn install_plugins(&mut self, use_invoke: bool) {
+            const FACTORY_NAMES: [&str; 8] = [
+                "plug_ssr",
+                "plug_ctx",
+                "plug_portal",
+                "plug_extra",
+                "plug_child",
+                "plug_svg",
+                "plug_style",
+                "plug_bool",
+            ];
+            let mut factory_ids = Vec::with_capacity(FACTORY_NAMES.len());
+            let mut factory_strs = Vec::with_capacity(FACTORY_NAMES.len());
+            for (idx, fname) in FACTORY_NAMES.iter().enumerate() {
+                let fid = self.alloc_id();
+                let s_fn = self.interns.intern_str(fname);
+                let mut b = FuncBuilder::new(
+                    fid,
+                    Signature {
+                        abi: AbiSignature::default(),
+                        arguments: vec![],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let obj =
+                    self.emit_marker(&mut b, e, self.s_objlit, vec![], JS_VAL, 860 + idx as u64);
+                b.terminate(e, RTerm::Return(Some(obj)));
+                let f = b.finish();
+                self.add_fn(fname, fid, f, &[], false);
+                factory_ids.push(fid);
+                factory_strs.push(s_fn);
+            }
+
+            let s_marker = self.interns.intern_str(PLUGINS_MARKER_STR);
+            {
+                let mut b = FuncBuilder::new(
+                    self.plugins_id,
+                    Signature {
+                        abi: AbiSignature::default(),
+                        arguments: vec![],
+                        result: JS_VAL,
+                    },
+                );
+                let mut cur_bb = FuncBuilder::ENTRY;
+                let m_str = b.op(cur_bb, OpKind::Const(ConstTree::Str(s_marker)), REF_STR, O);
+                let m_erased =
+                    self.emit_marker(&mut b, cur_bb, self.s_erase, vec![m_str], JS_VAL, 870);
+                let mut arr_args = vec![m_erased];
+                for (fid, s_fn) in factory_ids.into_iter().zip(factory_strs) {
+                    if use_invoke {
+                        let norm = b.block();
+                        let unw = b.block();
+                        let v = b.invoke_op(
+                            cur_bb,
+                            ThrowingOpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: fid,
+                                    link_name: s_fn,
+                                },
+                                args: vec![],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                            JS_VAL,
+                            O,
+                            BlockTarget {
+                                block: norm,
+                                args: vec![],
+                            },
+                            BlockTarget {
+                                block: unw,
+                                args: vec![],
+                            },
+                        );
+                        b.terminate(unw, RTerm::Throw(None));
+                        arr_args.push(v);
+                        cur_bb = norm;
+                    } else {
+                        let v = self.emit_direct(&mut b, cur_bb, fid, s_fn, vec![]);
+                        arr_args.push(v);
+                    }
+                }
+                let arr = self.emit_marker(&mut b, cur_bb, self.s_arrlit, arr_args, JS_VAL, 871);
+                b.terminate(cur_bb, RTerm::Return(Some(arr)));
+                let f = b.finish();
+                self.add_fn("rt_plugins", self.plugins_id, f, &FACTORY_NAMES, false);
+            }
+
+            // Re-wire `rt_singleton` so `collect_runtime_fns` reaches `rt_plugins`.
+            let s_plugins = self.interns.intern_str("rt_plugins");
+            let mut b = FuncBuilder::new(
+                self.rt_id,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: vec![],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _pl = self.emit_direct(&mut b, e, self.plugins_id, s_plugins, vec![]);
+            let obj = self.emit_marker(&mut b, e, self.s_objlit, vec![], JS_VAL, 810);
+            b.terminate(e, RTerm::Return(Some(obj)));
+            let f = b.finish();
+            self.add_fn("rt_singleton", self.rt_id, f, &["rt_plugins"], false);
+        }
+
         fn sync_all_interns(&mut self) {
             for item in self.table.values_mut() {
                 item.jir.use_interns(self.interns.clone());
@@ -6149,5 +7888,978 @@ mod browser_only_tests {
                 count_hook_shapes(&fx.table, &fx.funcs, "use_memo_shared", "um");
             assert_eq!((orig_um, rt_um, guard_um), (1, 1, 1));
         }
+    }
+
+    fn inspect_plugin_slots(
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    ) -> ([bool; PLUGIN_ARRAY_LEN], BTreeSet<JsName>, BTreeSet<JsName>) {
+        let pname = JsName::from("rt_plugins");
+        let func = funcs[&pname].as_ref().unwrap();
+        let interns = table[&pname].jir.interns().unwrap();
+        let du = build_defs_and_uses(func);
+        let mut null_slots = [false; PLUGIN_ARRAY_LEN];
+        let mut found = false;
+        let mut called_factories = BTreeSet::new();
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } = &op.kind
+                {
+                    if let Some(cname) = interns.str(*link_name) {
+                        called_factories.insert(JsName::from(cname));
+                    }
+                }
+                if is_plugins_arrlit_op(op, func, interns, &du.defs) {
+                    let OpKind::Call { args, .. } = &op.kind else {
+                        unreachable!();
+                    };
+                    for (slot, &arg) in args.iter().enumerate() {
+                        let p = peel_value(func, interns, &du.defs, arg);
+                        null_slots[slot] = du.defs[p]
+                            .and_then(|(bi, oi)| func.blocks[bi].op(oi))
+                            .is_some_and(|def_op| {
+                                call_host_intrinsic(def_op, interns) == Some(HostIntrinsic::Null)
+                            });
+                    }
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "rt_plugins must retain its marker ArrLit");
+        let item = &table[&pname];
+        let summary_deps: BTreeSet<JsName> =
+            item.jir.summary().unwrap().deps.iter().cloned().collect();
+        assert_eq!(
+            item.refs, summary_deps,
+            "rt_plugins item.refs and summary.deps must stay synchronized"
+        );
+        (null_slots, item.refs.clone(), called_factories)
+    }
+
+    fn js_sig(arguments: Vec<TypeId>) -> Signature {
+        Signature {
+            abi: AbiSignature {
+                parameters: u16::try_from(arguments.len()).unwrap(),
+                ..AbiSignature::default()
+            },
+            arguments,
+            result: JS_VAL,
+        }
+    }
+
+    #[test]
+    fn browser_dom_only_elides_rt_a_guards_on_real_exported_component_shape() {
+        for browser_only in [true, false] {
+            let mut fx = MiniFixture::new(browser_only);
+            let b_c = fx.extern_call_bytes("react/compiler-runtime", "c");
+            let b_us = fx.extern_call_bytes("react", "useState");
+            let s_c = fx.interns.intern_str("c");
+            let s_us = fx.interns.intern_str("useState");
+            let s_body = fx.interns.intern_str("island_body_Counter");
+            let s_dispatch = fx.interns.intern_str("rt_dispatch");
+
+            // 1. Real hook body `island_body_Counter` calling `c(2)` + `useState`.
+            let body_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(body_id, js_sig(vec![JS_VAL]));
+                let e = FuncBuilder::ENTRY;
+                let raw = b.param(JS_VAL, O);
+                let two = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let _cache = MiniFixture::emit_extern(&mut b, e, b_c, s_c, vec![two], 840);
+                let _st = MiniFixture::emit_extern(&mut b, e, b_us, s_us, vec![raw], 841);
+                let btn = fx.emit_host_el(&mut b, e, "button", None);
+                let div = fx.emit_host_el(&mut b, e, "div", Some(btn));
+                b.terminate(e, RTerm::Return(Some(div)));
+                let f = b.finish();
+                fx.add_fn("island_body_Counter", body_id, f, &[], false);
+            }
+
+            // 2. Live forwarding closure (`into_js_callback$closure_0`) calling `island_body_Counter`.
+            let fwd_seed = fx.alloc_id();
+            let fwd_ty = fx.alloc_closure_ty(fwd_seed);
+            let fwd_id =
+                fx.register_closure_item("into_js_callback__cb", fwd_ty, fwd_seed.definition);
+            {
+                let mut b = FuncBuilder::new(fwd_id, js_sig(vec![fwd_ty, JS_VAL]));
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(fwd_ty, O);
+                let raw = b.param(JS_VAL, O);
+                let res = fx.emit_direct(&mut b, e, body_id, s_body, vec![raw]);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                fx.add_fn(
+                    "into_js_callback__cb",
+                    fwd_id,
+                    f,
+                    &["island_body_Counter"],
+                    false,
+                );
+            }
+
+            // 3. Dead post-inline leftover `closure_0_closure_0` with zero callers calling `island_body_Counter`.
+            let dead_user_clos_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(dead_user_clos_id, js_sig(vec![JS_VAL]));
+                let e = FuncBuilder::ENTRY;
+                let raw = b.param(JS_VAL, O);
+                let res = fx.emit_direct(&mut b, e, body_id, s_body, vec![raw]);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                fx.add_fn(
+                    "dead_user_closure",
+                    dead_user_clos_id,
+                    f,
+                    &["island_body_Counter"],
+                    false,
+                );
+            }
+
+            // 4. Dead post-inline leftover `into_js_callback` holding an untrusted `Callback1(fwd)`.
+            let dead_into_cb_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(dead_into_cb_id, js_sig(vec![]));
+                let e = FuncBuilder::ENTRY;
+                let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), fwd_ty, O);
+                let js_fn = fx.emit_marker(&mut b, e, fx.s_callback1, vec![clos_v], JS_VAL, 842);
+                b.terminate(e, RTerm::Return(Some(js_fn)));
+                let f = b.finish();
+                fx.add_fn(
+                    "dead_into_js_callback",
+                    dead_into_cb_id,
+                    f,
+                    &["into_js_callback__cb"],
+                    false,
+                );
+            }
+
+            // 4b. Unexecuted Rust `CallSemantic::Host` marker stub (`host_callback1_stub`) whose
+            //     dead Rust body directly calls `island_body_Counter` and `into_js_callback__cb`.
+            let stub_id = fx.alloc_id();
+            let s_stub = fx.interns.intern_str("host_callback1_stub");
+            let s_fwd = fx.interns.intern_str("into_js_callback__cb");
+            {
+                let mut b = FuncBuilder::new(stub_id, js_sig(vec![fwd_ty]));
+                let e = FuncBuilder::ENTRY;
+                let env = b.param(fwd_ty, O);
+                let nv = fx.emit_marker(&mut b, e, fx.s_null, vec![], JS_VAL, 841);
+                let _c1 = fx.emit_direct(&mut b, e, fwd_id, s_fwd, vec![env, nv]);
+                let c2 = fx.emit_direct(&mut b, e, body_id, s_body, vec![nv]);
+                b.terminate(e, RTerm::Return(Some(c2)));
+                let f = b.finish();
+                fx.add_fn(
+                    "host_callback1_stub",
+                    stub_id,
+                    f,
+                    &["into_js_callback__cb", "island_body_Counter"],
+                    false,
+                );
+            }
+
+            // 5. `Counter__once` emitting `Callback1(fwd)` (pointing at `host_callback1_stub` as
+            //    its unexecuted `RCallee::Direct` stub) wrapped by `HostIntrinsic::Read`.
+            let once_seed = fx.alloc_id();
+            let once_ty = fx.alloc_closure_ty(once_seed);
+            let once_id = fx.register_closure_item("Counter__once", once_ty, once_seed.definition);
+            {
+                let mut b = FuncBuilder::new(once_id, js_sig(vec![once_ty]));
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(once_ty, O);
+                let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), fwd_ty, O);
+                let cb = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: stub_id,
+                            link_name: s_stub,
+                        },
+                        args: vec![clos_v],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Marker {
+                            section: fx.s_callback1,
+                            def: stub_id.definition,
+                            helpers: Vec::new(),
+                        }),
+                    },
+                    JS_VAL,
+                    O,
+                );
+                let read = fx.emit_marker(&mut b, e, fx.s_read, vec![cb], JS_VAL, 844);
+                b.terminate(e, RTerm::Return(Some(read)));
+                let f = b.finish();
+                fx.add_fn(
+                    "Counter__once",
+                    once_id,
+                    f,
+                    &["host_callback1_stub", "into_js_callback__cb"],
+                    false,
+                );
+            }
+
+            // 6. Both exported `Counter` AND dead post-inline internal `___mires_export_Counter`
+            //    call `Once(Counter__once)` -> `rt_dispatch(raw_props, body_fn, 0)`.
+            for (name, exported) in [("Counter", true), ("___mires_export_Counter", false)] {
+                let fid = fx.alloc_id();
+                let mut b = FuncBuilder::new(fid, js_sig(vec![JS_VAL]));
+                let e = FuncBuilder::ENTRY;
+                let raw = b.param(JS_VAL, O);
+                let once_v = b.op(e, OpKind::Const(ConstTree::Unit), once_ty, O);
+                let body_fn = fx.emit_marker(&mut b, e, fx.s_once, vec![once_v], JS_VAL, 845);
+                let mode0 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let res = fx.emit_direct(
+                    &mut b,
+                    e,
+                    fx.dispatch_id,
+                    s_dispatch,
+                    vec![raw, body_fn, mode0],
+                );
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                fx.add_fn(name, fid, f, &["rt_dispatch", "Counter__once"], exported);
+            }
+
+            fx.sync_all_interns();
+            let facts = analyze_program(&fx.table, &fx.funcs, &fx.live, &fx.items);
+            let touched = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items, &facts);
+            assert!(touched.contains(&JsName::from("island_body_Counter")));
+
+            let (orig_c, rt_c, guard_c) =
+                count_hook_shapes(&fx.table, &fx.funcs, "island_body_Counter", "c");
+            let (orig_us, rt_us, guard_us) =
+                count_hook_shapes(&fx.table, &fx.funcs, "island_body_Counter", "us");
+            if browser_only {
+                assert_eq!(
+                    (orig_c, rt_c, guard_c),
+                    (0, 1, 0),
+                    "real exported component under browser-dom-only must emit direct rt.c without guard"
+                );
+                assert_eq!(
+                    (orig_us, rt_us, guard_us),
+                    (0, 1, 0),
+                    "real exported component under browser-dom-only must emit direct rt.us without guard"
+                );
+            } else {
+                // `count_hook_shapes` counts all React hooks and all `Truthy` guards in the body
+                // (`c(2)` + `useState` = 2 hooks, 2 guards; 1 `rt.c` and 1 `rt.us`).
+                assert_eq!((orig_c, rt_c, guard_c), (2, 1, 2));
+                assert_eq!((orig_us, rt_us, guard_us), (2, 1, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_dom_only_retains_rt_a_guard_when_exported_callback_leaks() {
+        let mut fx = MiniFixture::new(true);
+        let b_us = fx.extern_call_bytes("react", "useState");
+        let s_us = fx.interns.intern_str("useState");
+        let s_body = fx.interns.intern_str("leaked_body");
+        let s_dispatch = fx.interns.intern_str("rt_dispatch");
+
+        let body_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                body_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw = b.param(JS_VAL, O);
+            let _st = MiniFixture::emit_extern(&mut b, e, b_us, s_us, vec![raw], 846);
+            let el = fx.emit_host_el(&mut b, e, "div", None);
+            b.terminate(e, RTerm::Return(Some(el)));
+            let f = b.finish();
+            fx.add_fn("leaked_body", body_id, f, &[], false);
+        }
+
+        let cb_seed = fx.alloc_id();
+        let cb_ty = fx.alloc_closure_ty(cb_seed);
+        let cb_id = fx.register_closure_item("leaked__cb", cb_ty, cb_seed.definition);
+        {
+            let mut b = FuncBuilder::new(
+                cb_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![cb_ty, JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(cb_ty, O);
+            let raw = b.param(JS_VAL, O);
+            let res = fx.emit_direct(&mut b, e, body_id, s_body, vec![raw]);
+            b.terminate(e, RTerm::Return(Some(res)));
+            let f = b.finish();
+            fx.add_fn("leaked__cb", cb_id, f, &["leaked_body"], false);
+        }
+
+        let once_seed = fx.alloc_id();
+        let once_ty = fx.alloc_closure_ty(once_seed);
+        let once_id = fx.register_closure_item("leaked__once", once_ty, once_seed.definition);
+        {
+            let mut b = FuncBuilder::new(
+                once_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![once_ty],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _env = b.param(once_ty, O);
+            let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), cb_ty, O);
+            let cb = fx.emit_marker(&mut b, e, fx.s_callback1, vec![clos_v], JS_VAL, 847);
+            b.terminate(e, RTerm::Return(Some(cb)));
+            let f = b.finish();
+            fx.add_fn("leaked__once", once_id, f, &["leaked__cb"], false);
+        }
+
+        // Exported root dispatching normally.
+        let root_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                root_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw = b.param(JS_VAL, O);
+            let once_v = b.op(e, OpKind::Const(ConstTree::Unit), once_ty, O);
+            let body_fn = fx.emit_marker(&mut b, e, fx.s_once, vec![once_v], JS_VAL, 848);
+            let mode0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let res = fx.emit_direct(
+                &mut b,
+                e,
+                fx.dispatch_id,
+                s_dispatch,
+                vec![raw, body_fn, mode0],
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            let f = b.finish();
+            fx.add_fn(
+                "SafeRoot",
+                root_id,
+                f,
+                &["rt_dispatch", "leaked__once"],
+                true,
+            );
+        }
+
+        // Live exported escaper returning `Once(leaked__once)` directly!
+        let esc_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                esc_id,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: vec![],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let once_v = b.op(e, OpKind::Const(ConstTree::Unit), once_ty, O);
+            let leaked_fn = fx.emit_marker(&mut b, e, fx.s_once, vec![once_v], JS_VAL, 849);
+            b.terminate(e, RTerm::Return(Some(leaked_fn)));
+            let f = b.finish();
+            fx.add_fn("EscapeCallback", esc_id, f, &["leaked__once"], true);
+        }
+
+        fx.sync_all_interns();
+        let facts = analyze_program(&fx.table, &fx.funcs, &fx.live, &fx.items);
+        let _ = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items, &facts);
+        let (orig_us, rt_us, guard_us) =
+            count_hook_shapes(&fx.table, &fx.funcs, "leaked_body", "us");
+        assert_eq!(
+            (orig_us, rt_us, guard_us),
+            (1, 1, 1),
+            "leaked callback in live exported function must fail closed and retain rt.a guard"
+        );
+    }
+
+    #[test]
+    fn dom_island_plugins_prunes_unused_plugins_for_pure_html_use_state() {
+        for use_invoke in [false, true] {
+            let mut fx = MiniFixture::new(true);
+            fx.install_plugins(use_invoke);
+            let b_c = fx.extern_call_bytes("react/compiler-runtime", "c");
+            let b_us = fx.extern_call_bytes("react", "useState");
+            let s_c = fx.interns.intern_str("c");
+            let s_us = fx.interns.intern_str("useState");
+            let s_div = fx.interns.intern_str("div");
+            let s_button = fx.interns.intern_str("button");
+            let s_class = fx.interns.intern_str("className");
+            let s_onclick = fx.interns.intern_str("onClick");
+
+            let body_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(
+                    body_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw = b.param(JS_VAL, O);
+                let two = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let _cache = MiniFixture::emit_extern(&mut b, e, b_c, s_c, vec![two], 850);
+                let _st = MiniFixture::emit_extern(&mut b, e, b_us, s_us, vec![raw], 851);
+
+                let btn_tag = b.op(e, OpKind::Const(ConstTree::Str(s_button)), REF_STR, O);
+                let btn_tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![btn_tag], JS_VAL, 852);
+                let k_click = b.op(e, OpKind::Const(ConstTree::Str(s_onclick)), REF_STR, O);
+                let btn_props =
+                    fx.emit_marker(&mut b, e, fx.s_objlit, vec![k_click, raw], JS_VAL, 853);
+                let btn = fx.emit_host_el_custom(&mut b, e, btn_tag_e, btn_props, None);
+
+                let div_tag = b.op(e, OpKind::Const(ConstTree::Str(s_div)), REF_STR, O);
+                let div_tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![div_tag], JS_VAL, 854);
+                let k_cls = b.op(e, OpKind::Const(ConstTree::Str(s_class)), REF_STR, O);
+                let k_ch = b.op(e, OpKind::Const(ConstTree::Str(fx.s_children)), REF_STR, O);
+                let div_props = fx.emit_marker(
+                    &mut b,
+                    e,
+                    fx.s_objlit,
+                    vec![k_cls, raw, k_ch, btn],
+                    JS_VAL,
+                    855,
+                );
+                let div = fx.emit_host_el_custom(&mut b, e, div_tag_e, div_props, None);
+                b.terminate(e, RTerm::Return(Some(div)));
+                let f = b.finish();
+                fx.add_fn("pure_counter_body", body_id, f, &[], false);
+            }
+            fx.add_exported_root("PureCounter", "pure_counter_body", body_id);
+
+            fx.sync_all_interns();
+            let facts = analyze_program(&fx.table, &fx.funcs, &fx.live, &fx.items);
+            let touched = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items, &facts);
+            assert!(
+                touched.contains(&JsName::from("rt_plugins")),
+                "rt_plugins must be rewritten (use_invoke={use_invoke}); touched={touched:?}"
+            );
+
+            let (null_slots, refs, called) = inspect_plugin_slots(&fx.table, &fx.funcs);
+            assert_eq!(
+                null_slots,
+                [false, false, true, true, true, true, true, true, true],
+                "all 7 optional slots (2..=8) must be Null while marker & SSR slot remain (use_invoke={use_invoke})"
+            );
+            let expected_live: BTreeSet<JsName> = [JsName::from("plug_ssr")].into_iter().collect();
+            assert_eq!(
+                refs, expected_live,
+                "dead plugin factory refs must be removed from item.refs (use_invoke={use_invoke})"
+            );
+            assert_eq!(
+                called, expected_live,
+                "dead plugin factory calls must be swept from rt_plugins (use_invoke={use_invoke})"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PluginRetentionCase {
+        DynamicPropsParam,
+        SpreadObjectAssign,
+        SvgTag,
+        DynamicHostTag,
+        StyleProp,
+        BoolDisabled,
+        BoolReadOnly,
+        RefInProps,
+        RefInElementObjLit,
+        ExtraHook(&'static str),
+        HybridDomPortal,
+        UnknownDynamicElement,
+        UseContextWithProvider,
+        CreateContextProvider,
+        DomChild,
+        IdentityPropsWrapper,
+        MutatingPropsWrapper,
+    }
+
+    #[test]
+    fn dom_island_plugins_retains_required_plugins_fail_closed() {
+        use PluginRetentionCase as Case;
+        let cases: &[(Case, [bool; 7], &str)] = &[
+            // [ctx, portal, extra_hooks, child, svg, style, bool_attr] -> true means RETAINED (not null)
+            (
+                Case::DynamicPropsParam,
+                [false, false, true, false, false, true, true],
+                "dynamic props param fails closed on extra_hooks/style/bool_attr",
+            ),
+            (
+                Case::SpreadObjectAssign,
+                [false, false, true, false, false, true, true],
+                "Object.assign spread props fails closed on extra_hooks/style/bool_attr",
+            ),
+            (
+                Case::SvgTag,
+                [false, false, false, false, true, false, false],
+                "<svg> retains svg plugin",
+            ),
+            (
+                Case::DynamicHostTag,
+                [false, false, false, false, true, false, false],
+                "dynamic &str tag fails closed on svg plugin",
+            ),
+            (
+                Case::StyleProp,
+                [false, false, false, false, false, true, false],
+                "style prop retains patch_style_fn",
+            ),
+            (
+                Case::BoolDisabled,
+                [false, false, false, false, false, false, true],
+                "disabled prop retains patch_bool_attr_fn",
+            ),
+            (
+                Case::BoolReadOnly,
+                [false, false, false, false, false, false, true],
+                "readOnly camelCase prop retains patch_bool_attr_fn",
+            ),
+            (
+                Case::RefInProps,
+                [false, false, true, false, false, false, false],
+                "ref prop retains extra_hooks plugin",
+            ),
+            (
+                Case::RefInElementObjLit,
+                [false, false, true, false, false, false, false],
+                "non-null element ObjLit ref retains extra_hooks plugin",
+            ),
+            (
+                Case::ExtraHook("useEffect"),
+                [false, false, true, false, false, false, false],
+                "useEffect retains extra_hooks plugin even under browser-dom-only direct rewrite",
+            ),
+            (
+                Case::ExtraHook("useLayoutEffect"),
+                [false, false, true, false, false, false, false],
+                "useLayoutEffect retains extra_hooks plugin",
+            ),
+            (
+                Case::ExtraHook("useReducer"),
+                [false, false, true, false, false, false, false],
+                "useReducer retains extra_hooks plugin",
+            ),
+            (
+                Case::ExtraHook("useRef"),
+                [false, false, true, false, false, false, false],
+                "useRef retains extra_hooks plugin",
+            ),
+            (
+                Case::ExtraHook("useMemo"),
+                [false, false, true, false, false, false, false],
+                "useMemo retains extra_hooks plugin",
+            ),
+            (
+                Case::ExtraHook("useId"),
+                [false, false, true, false, false, false, false],
+                "useId retains extra_hooks plugin",
+            ),
+            (
+                Case::HybridDomPortal,
+                [false, true, false, false, false, false, false],
+                "HybridDom root with module-imported foreign comp retains portal plugin",
+            ),
+            (
+                Case::UnknownDynamicElement,
+                [true, true, false, false, true, false, false],
+                "HybridDom root with unknown dynamic component type fails closed on ctx/portal/svg",
+            ),
+            (
+                Case::UseContextWithProvider,
+                [true, false, false, false, false, false, false],
+                "PureDom root with createContext + useContext retains ctx plugin",
+            ),
+            (
+                Case::CreateContextProvider,
+                [true, false, false, false, false, false, false],
+                "createContext retains ctx plugin",
+            ),
+            (
+                Case::DomChild,
+                [false, false, false, true, false, false, false],
+                "registered DomChild retains child plugin",
+            ),
+            (
+                Case::IdentityPropsWrapper,
+                [false; 7],
+                "pure 1-arg identity wrapper around ObjLit props prunes all optional plugins",
+            ),
+            (
+                Case::MutatingPropsWrapper,
+                [false, false, true, false, false, true, true],
+                "non-identity props wrapper fails closed on extra_hooks/style/bool_attr",
+            ),
+        ];
+
+        for &(case, expected_retained, label) in cases {
+            run_plugin_retention_case(case, expected_retained, label);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-driven fixture builder covering all 22 fail-closed optional plugin retention cases"
+    )]
+    fn run_plugin_retention_case(
+        case: PluginRetentionCase,
+        expected_retained: [bool; 7],
+        label: &str,
+    ) {
+        use PluginRetentionCase as Case;
+        let mut fx = MiniFixture::new(true);
+        fx.install_plugins(false);
+        let s_div = fx.interns.intern_str("div");
+        let body_id = fx.alloc_id();
+
+        let mut extra_refs: Vec<&str> = Vec::new();
+        let child_once_ty = if matches!(case, Case::DomChild) {
+            let child_id = fx.alloc_id();
+            let mut cb = FuncBuilder::new(
+                child_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let ce = FuncBuilder::ENTRY;
+            let _raw = cb.param(JS_VAL, O);
+            let el = fx.emit_host_el(&mut cb, ce, "span", None);
+            cb.terminate(ce, RTerm::Return(Some(el)));
+            let cf = cb.finish();
+            fx.add_fn("sub_child_body", child_id, cf, &[], false);
+            extra_refs.push("sub_child_body__once");
+            Some(fx.add_registered_child("sub_child_body", child_id))
+        } else {
+            None
+        };
+
+        let props_wrapper_id = match case {
+            Case::IdentityPropsWrapper => {
+                let wid = fx.alloc_id();
+                let mut wb = FuncBuilder::new(
+                    wid,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let we = FuncBuilder::ENTRY;
+                let wp = wb.param(JS_VAL, O);
+                let wcopy = wb.op(we, OpKind::Copy(wp), JS_VAL, O);
+                wb.terminate(we, RTerm::Return(Some(wcopy)));
+                fx.add_fn("props_id_wrap", wid, wb.finish(), &[], false);
+                extra_refs.push("props_id_wrap");
+                Some((wid, fx.interns.intern_str("props_id_wrap")))
+            }
+            Case::MutatingPropsWrapper => {
+                let wid = fx.alloc_id();
+                let mut wb = FuncBuilder::new(
+                    wid,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let we = FuncBuilder::ENTRY;
+                let wp = wb.param(JS_VAL, O);
+                let s_propset = fx.interns.intern_str(HostIntrinsic::PropSet.section_name());
+                let k = wb.op(we, OpKind::Const(ConstTree::Str(s_div)), REF_STR, O);
+                let _ = fx.emit_marker(&mut wb, we, s_propset, vec![wp, k, wp], UNIT, 895);
+                wb.terminate(we, RTerm::Return(Some(wp)));
+                fx.add_fn("props_mut_wrap", wid, wb.finish(), &[], false);
+                extra_refs.push("props_mut_wrap");
+                Some((wid, fx.interns.intern_str("props_mut_wrap")))
+            }
+            _ => None,
+        };
+
+        let b_extra_hook = match case {
+            Case::ExtraHook(h) => {
+                Some((fx.extern_call_bytes("react", h), fx.interns.intern_str(h)))
+            }
+            Case::UseContextWithProvider => Some((
+                fx.extern_call_bytes("react", "useContext"),
+                fx.interns.intern_str("useContext"),
+            )),
+            Case::CreateContextProvider => Some((
+                fx.extern_call_bytes("react", "createContext"),
+                fx.interns.intern_str("createContext"),
+            )),
+            _ => None,
+        };
+        let b_create_ctx_pair = matches!(case, Case::UseContextWithProvider).then(|| {
+            (
+                fx.extern_call_bytes("react", "createContext"),
+                fx.interns.intern_str("createContext"),
+            )
+        });
+        let b_assign = matches!(case, Case::SpreadObjectAssign).then(|| {
+            (
+                fx.extern_global_call_bytes("Object.assign"),
+                fx.interns.intern_str("assign"),
+            )
+        });
+        let b_foreign = matches!(case, Case::HybridDomPortal).then(|| {
+            (
+                fx.extern_get_module_bytes("ext-pkg", "ForeignWidget"),
+                fx.interns.intern_str("ForeignWidget"),
+            )
+        });
+        let s_custom_prop = match case {
+            Case::StyleProp => Some(fx.interns.intern_str("style")),
+            Case::BoolDisabled => Some(fx.interns.intern_str("disabled")),
+            Case::BoolReadOnly => Some(fx.interns.intern_str("readOnly")),
+            Case::RefInProps => Some(fx.interns.intern_str("ref")),
+            _ => None,
+        };
+        let s_svg = fx.interns.intern_str("svg");
+        let b_dyn_tag = matches!(case, Case::DynamicHostTag).then(|| {
+            (
+                fx.extern_global_call_bytes("getTag"),
+                fx.interns.intern_str("getTag"),
+            )
+        });
+
+        {
+            let mut b = FuncBuilder::new(
+                body_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw = b.param(JS_VAL, O);
+
+            if let Some((bytes, s_hook)) = b_extra_hook {
+                let _ = MiniFixture::emit_extern(&mut b, e, bytes, s_hook, vec![raw], 880);
+            }
+            if let Some((bytes, s_cc)) = b_create_ctx_pair {
+                let _ = MiniFixture::emit_extern(&mut b, e, bytes, s_cc, vec![raw], 879);
+            }
+
+            let root_el = match case {
+                Case::DynamicPropsParam => {
+                    let tag = b.op(e, OpKind::Const(ConstTree::Str(s_div)), REF_STR, O);
+                    let tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![tag], JS_VAL, 881);
+                    fx.emit_host_el_custom(&mut b, e, tag_e, raw, None)
+                }
+                Case::SpreadObjectAssign => {
+                    let (bytes, s_asg) = b_assign.unwrap();
+                    let tag = b.op(e, OpKind::Const(ConstTree::Str(s_div)), REF_STR, O);
+                    let tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![tag], JS_VAL, 882);
+                    let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 883);
+                    let _ =
+                        MiniFixture::emit_extern(&mut b, e, bytes, s_asg, vec![props, raw], 884);
+                    fx.emit_host_el_custom(&mut b, e, tag_e, props, None)
+                }
+                Case::SvgTag => {
+                    let tag = b.op(e, OpKind::Const(ConstTree::Str(s_svg)), REF_STR, O);
+                    let tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![tag], JS_VAL, 885);
+                    let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 886);
+                    fx.emit_host_el_custom(&mut b, e, tag_e, props, None)
+                }
+                Case::DynamicHostTag => {
+                    let (bytes, s_gt) = b_dyn_tag.unwrap();
+                    let dyn_tag = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: synthetic_def(887),
+                                    instantiation: 0,
+                                },
+                                link_name: s_gt,
+                            },
+                            args: vec![raw],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                        },
+                        REF_STR,
+                        O,
+                    );
+                    let tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![dyn_tag], JS_VAL, 887);
+                    let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 888);
+                    fx.emit_host_el_custom(&mut b, e, tag_e, props, None)
+                }
+                Case::StyleProp | Case::BoolDisabled | Case::BoolReadOnly | Case::RefInProps => {
+                    let tag = b.op(e, OpKind::Const(ConstTree::Str(s_div)), REF_STR, O);
+                    let tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![tag], JS_VAL, 889);
+                    let k = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Str(s_custom_prop.unwrap())),
+                        REF_STR,
+                        O,
+                    );
+                    let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![k, raw], JS_VAL, 890);
+                    fx.emit_host_el_custom(&mut b, e, tag_e, props, None)
+                }
+                Case::RefInElementObjLit => {
+                    let tag = b.op(e, OpKind::Const(ConstTree::Str(s_div)), REF_STR, O);
+                    let tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![tag], JS_VAL, 891);
+                    let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 892);
+                    fx.emit_host_el_custom(&mut b, e, tag_e, props, Some(raw))
+                }
+                Case::HybridDomPortal => {
+                    let (bytes, s_fg) = b_foreign.unwrap();
+                    let fg_comp = MiniFixture::emit_extern(&mut b, e, bytes, s_fg, vec![], 893);
+                    let fg_el = fx.emit_comp_el(&mut b, e, fg_comp);
+                    let h1 = fx.emit_host_el(&mut b, e, "section", Some(fg_el));
+                    let h2 = fx.emit_host_el(&mut b, e, "main", Some(h1));
+                    fx.emit_host_el(&mut b, e, "div", Some(h2))
+                }
+                Case::UnknownDynamicElement => {
+                    let fg_el = fx.emit_comp_el(&mut b, e, raw);
+                    let h1 = fx.emit_host_el(&mut b, e, "section", Some(fg_el));
+                    let h2 = fx.emit_host_el(&mut b, e, "main", Some(h1));
+                    fx.emit_host_el(&mut b, e, "div", Some(h2))
+                }
+                Case::DomChild => {
+                    let once_v = b.op(e, OpKind::Const(ConstTree::Unit), child_once_ty.unwrap(), O);
+                    let child_comp =
+                        fx.emit_marker(&mut b, e, fx.s_once, vec![once_v], JS_VAL, 894);
+                    let child_el = fx.emit_comp_el(&mut b, e, child_comp);
+                    fx.emit_host_el(&mut b, e, "div", Some(child_el))
+                }
+                Case::IdentityPropsWrapper | Case::MutatingPropsWrapper => {
+                    let (wid, s_wrap) = props_wrapper_id.unwrap();
+                    let tag = b.op(e, OpKind::Const(ConstTree::Str(s_div)), REF_STR, O);
+                    let tag_e = fx.emit_marker(&mut b, e, fx.s_erase, vec![tag], JS_VAL, 896);
+                    let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 897);
+                    let wrapped = b.op(
+                        e,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: wid,
+                                link_name: s_wrap,
+                            },
+                            args: vec![props],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        JS_VAL,
+                        O,
+                    );
+                    fx.emit_host_el_custom(&mut b, e, tag_e, wrapped, None)
+                }
+                Case::ExtraHook(_) | Case::UseContextWithProvider | Case::CreateContextProvider => {
+                    fx.emit_host_el(&mut b, e, "div", None)
+                }
+            };
+            b.terminate(e, RTerm::Return(Some(root_el)));
+            let f = b.finish();
+            fx.add_fn("case_body", body_id, f, &extra_refs, false);
+        }
+        fx.add_exported_root("CaseRoot", "case_body", body_id);
+
+        fx.sync_all_interns();
+        let facts = analyze_program(&fx.table, &fx.funcs, &fx.live, &fx.items);
+        let _ = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items, &facts);
+        let (null_slots, refs, called) = inspect_plugin_slots(&fx.table, &fx.funcs);
+
+        assert!(!null_slots[0], "{label}: marker slot 0 must stay");
+        assert!(!null_slots[1], "{label}: SSR slot 1 must stay");
+        let actual_retained: [bool; 7] = [
+            !null_slots[PLUGIN_SLOT_CTX],
+            !null_slots[PLUGIN_SLOT_PORTAL],
+            !null_slots[PLUGIN_SLOT_EXTRA_HOOKS],
+            !null_slots[PLUGIN_SLOT_CHILD],
+            !null_slots[PLUGIN_SLOT_SVG],
+            !null_slots[PLUGIN_SLOT_STYLE],
+            !null_slots[PLUGIN_SLOT_BOOL_ATTR],
+        ];
+        assert_eq!(
+                actual_retained, expected_retained,
+                "{label}: plugin retention mismatch [ctx, portal, extra_hooks, child, svg, style, bool_attr]"
+            );
+
+        let opt_names = [
+            "plug_ctx",
+            "plug_portal",
+            "plug_extra",
+            "plug_child",
+            "plug_svg",
+            "plug_style",
+            "plug_bool",
+        ];
+        let mut expected_factories: BTreeSet<JsName> =
+            [JsName::from("plug_ssr")].into_iter().collect();
+        for (name, &keep) in opt_names.iter().zip(&expected_retained) {
+            if keep {
+                expected_factories.insert(JsName::from(*name));
+            }
+        }
+        assert_eq!(
+            refs, expected_factories,
+            "{label}: rt_plugins refs mismatch"
+        );
+        assert_eq!(
+            called, expected_factories,
+            "{label}: rt_plugins called factories mismatch"
+        );
     }
 }

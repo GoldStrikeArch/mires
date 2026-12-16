@@ -49,9 +49,9 @@ use super::common::{
 };
 use super::eq_synth::{
     emit_boxref_fields_check_from_slot, emit_branch_bool, emit_dep_check_from_slot,
-    emit_raw_from_js, emit_raw_to_js, emit_read_typed, emit_sentinel_val, emit_slot_get,
-    emit_slot_set, emit_strict_eq, emit_structural_eq, ensure_synth_interns, push_empty_block,
-    SynthIds,
+    emit_raw_from_js, emit_raw_to_js, emit_read_typed, emit_ref_eq_dep_check_from_slot,
+    emit_sentinel_val, emit_slot_get, emit_slot_set, emit_strict_eq, emit_structural_eq,
+    ensure_synth_interns, push_empty_block, SynthIds,
 };
 use super::read_only::{is_effectively_noop_drop, is_read_only_gc_result};
 
@@ -62,6 +62,9 @@ const MAX_TOTAL_SLOTS: usize = 4096;
 enum ScopeDep {
     /// Direct SSA value dependency (compared via `emit_dep_check_from_slot`).
     Value(ValueId),
+    /// SSA value directly produced by a dominating `retain_if_equal` scope post-dominated by this
+    /// consumer on every normal return path (compared via O(1) `StrictEq`).
+    RetainedValue(ValueId),
     /// Load of a single-write stack cell dominating the scope.
     CellLoad(CellId),
     /// Field-precise `HostBox<Struct>` dependency for a `BoxRef` closure reading a strict subset
@@ -832,6 +835,7 @@ fn plan_function_scopes(
     let mut claimed: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
     let mut all_scopes: Vec<Option<PlannedScope>> = Vec::new();
     let mut scope_output_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut retained_scope_outputs: BTreeMap<ValueId, (RBlockId, usize)> = BTreeMap::new();
     let mut scope_dep_map: BTreeMap<ValueId, Vec<ScopeDep>> = BTreeMap::new();
     let mut out_val_to_scope_idx: BTreeMap<ValueId, usize> = BTreeMap::new();
 
@@ -981,6 +985,9 @@ fn plan_function_scopes(
 
             let scope_idx = all_scopes.len();
             scope_output_vals.insert(out_val);
+            if retain_if_equal {
+                retained_scope_outputs.insert(out_val, (bi, oi));
+            }
             scope_dep_map.insert(out_val, deps.clone());
             out_val_to_scope_idx.insert(out_val, scope_idx);
             all_scopes.push(Some(PlannedScope {
@@ -997,7 +1004,105 @@ fn plan_function_scopes(
         }
     }
 
-    all_scopes.into_iter().flatten().collect()
+    let mut planned: Vec<PlannedScope> = all_scopes.into_iter().flatten().collect();
+    if !retained_scope_outputs.is_empty() {
+        for scope in &mut planned {
+            let c_bb = scope.anchor_block;
+            let c_oi = scope.anchor_oi;
+            for dep in &mut scope.deps {
+                if let ScopeDep::Value(v) = *dep {
+                    if !matches!(
+                        eq_class_of(interns, heap, func.values[v].ty),
+                        EqClass::NativeVec(_) | EqClass::Structural | EqClass::NativeString
+                    ) {
+                        continue;
+                    }
+                    if let Some((p_bb, p_oi)) = resolve_retained_producer(
+                        func,
+                        &an.du,
+                        &val_mut_locs,
+                        &cell_mut_locs,
+                        &retained_scope_outputs,
+                        v,
+                    ) {
+                        let strictly_precedes =
+                            an.doms.dominates(p_bb, c_bb) && (p_bb != c_bb || p_oi < c_oi);
+                        if strictly_precedes && post_dominates_returns(func, p_bb, c_bb) {
+                            *dep = ScopeDep::RetainedValue(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    planned
+}
+
+/// Resolves `val` back to a `retain_if_equal` scope output through immutable copies/casts/field
+/// projections, failing closed if any value along the chain is mutated or stored in a mutated cell.
+fn resolve_retained_producer(
+    func: &Func,
+    du: &super::common::DefsAndUses,
+    val_mut_locs: &IndexVec<ValueId, Vec<(RBlockId, usize)>>,
+    cell_mut_locs: &IndexVec<CellId, Vec<(RBlockId, usize)>>,
+    retained_scope_outputs: &BTreeMap<ValueId, (RBlockId, usize)>,
+    start: ValueId,
+) -> Option<(RBlockId, usize)> {
+    let mut cur = start;
+    for _ in 0..8 {
+        if !val_mut_locs[cur].is_empty() {
+            return None;
+        }
+        let stored_in_mut_cell = du.uses[cur].iter().any(|&(ubi, uoi)| {
+            matches!(
+                func.blocks[ubi].op(uoi).map(|op| &op.kind),
+                Some(OpKind::CellStore { cell, v }) if *v == cur && !cell_mut_locs[*cell].is_empty()
+            )
+        });
+        if stored_in_mut_cell {
+            return None;
+        }
+        if let Some(&loc) = retained_scope_outputs.get(&cur) {
+            return Some(loc);
+        }
+        let (bi, oi) = du.defs[cur]?;
+        let op = func.blocks[bi].op(oi)?;
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) | OpKind::Cast { v: src, .. } => cur = *src,
+            OpKind::Field {
+                base,
+                variant: None,
+                ..
+            } => cur = *base,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `true` iff every CFG path from `producer_bb` to any `RTerm::Return` passes through
+/// `consumer_bb` (iterative barrier walk so conditional branches / early returns fail closed).
+fn post_dominates_returns(func: &Func, producer_bb: RBlockId, consumer_bb: RBlockId) -> bool {
+    if producer_bb == consumer_bb {
+        return true;
+    }
+    let mut visited = vec![false; func.blocks.len()];
+    visited[consumer_bb.0 as usize] = true;
+    visited[producer_bb.0 as usize] = true;
+    let mut stack = vec![producer_bb];
+    while let Some(bi) = stack.pop() {
+        if matches!(func.blocks[bi].term, RTerm::Return(_)) {
+            return false;
+        }
+        func.blocks[bi].term.for_each_target(|t| {
+            let idx = t.block.0 as usize;
+            if !visited[idx] {
+                visited[idx] = true;
+                stack.push(t.block);
+            }
+        });
+    }
+    true
 }
 
 #[expect(
@@ -2007,7 +2112,9 @@ fn collect_scope_slice_and_deps(
     // dominate `(bi, anchor_oi)`.
     for dep in &dep_set {
         let v = match dep {
-            ScopeDep::Value(v) | ScopeDep::BoxRefFields { box_handle: v, .. } => *v,
+            ScopeDep::Value(v)
+            | ScopeDep::RetainedValue(v)
+            | ScopeDep::BoxRefFields { box_handle: v, .. } => *v,
             ScopeDep::CellLoad(_) => continue,
         };
         if let Some((dbi, doi)) = an.du.defs[v] {
@@ -2299,6 +2406,7 @@ fn apply_planned_scopes(
             || s.retain_if_equal
             || s.deps.iter().any(|d| match d {
                 ScopeDep::BoxRefFields { .. } => true,
+                ScopeDep::RetainedValue(_) => false,
                 ScopeDep::Value(v) => {
                     !super::eq_synth::is_direct_strict_eq_slot_ty(types, candidate.values[*v].ty)
                 }
@@ -2615,7 +2723,11 @@ fn apply_planned_scopes(
 }
 
 enum ResolvedDep {
-    Val(ValueId, TypeId),
+    Val {
+        val: ValueId,
+        ty: TypeId,
+        ref_eq_only: bool,
+    },
     BoxFields(ValueId, TypeId, Vec<SmallFieldPath>),
 }
 
@@ -2642,7 +2754,19 @@ fn materialize_deps_and_checks(
         match dep {
             ScopeDep::Value(v) => {
                 let ty = func.values[*v].ty;
-                resolved_deps.push(ResolvedDep::Val(*v, ty));
+                resolved_deps.push(ResolvedDep::Val {
+                    val: *v,
+                    ty,
+                    ref_eq_only: false,
+                });
+            }
+            ScopeDep::RetainedValue(v) => {
+                let ty = func.values[*v].ty;
+                resolved_deps.push(ResolvedDep::Val {
+                    val: *v,
+                    ty,
+                    ref_eq_only: true,
+                });
             }
             ScopeDep::CellLoad(cell) => {
                 let ty = func.cells[*cell].ty;
@@ -2652,7 +2776,11 @@ fn materialize_deps_and_checks(
                     origin,
                     kind: OpKind::CellLoad(*cell),
                 });
-                resolved_deps.push(ResolvedDep::Val(loaded, ty));
+                resolved_deps.push(ResolvedDep::Val {
+                    val: loaded,
+                    ty,
+                    ref_eq_only: false,
+                });
             }
             ScopeDep::BoxRefFields {
                 box_handle,
@@ -2684,17 +2812,44 @@ fn materialize_deps_and_checks(
             } else {
                 hit_bb
             };
-            let sentinel =
-                sentinel_opt.unwrap_or_else(|| emit_sentinel_val(func, chk_bb, ids, origin));
             let ok = match rdep {
-                ResolvedDep::Val(dv, dty) => emit_dep_check_from_slot(
-                    func, interns, heap, ids, chk_bb, cache_arr, dep_slot, sentinel, *dv, *dty,
-                    next_ok, miss_bb, origin,
+                ResolvedDep::Val {
+                    val,
+                    ref_eq_only: true,
+                    ..
+                } => {
+                    emit_ref_eq_dep_check_from_slot(
+                        func, ids, chk_bb, cache_arr, dep_slot, *val, next_ok, miss_bb, origin,
+                    );
+                    true
+                }
+                ResolvedDep::Val {
+                    val,
+                    ty,
+                    ref_eq_only: false,
+                } => emit_dep_check_from_slot(
+                    func,
+                    interns,
+                    heap,
+                    ids,
+                    chk_bb,
+                    cache_arr,
+                    dep_slot,
+                    sentinel_opt,
+                    *val,
+                    *ty,
+                    next_ok,
+                    miss_bb,
+                    origin,
                 ),
-                ResolvedDep::BoxFields(bh, sty, fields) => emit_boxref_fields_check_from_slot(
-                    func, interns, heap, ids, chk_bb, cache_arr, dep_slot, sentinel, *bh, *sty,
-                    fields, next_ok, miss_bb, origin,
-                ),
+                ResolvedDep::BoxFields(bh, sty, fields) => {
+                    let sentinel = sentinel_opt
+                        .unwrap_or_else(|| emit_sentinel_val(func, chk_bb, ids, origin));
+                    emit_boxref_fields_check_from_slot(
+                        func, interns, heap, ids, chk_bb, cache_arr, dep_slot, sentinel, *bh, *sty,
+                        fields, next_ok, miss_bb, origin,
+                    )
+                }
             };
             if !ok {
                 return None;
@@ -2903,7 +3058,9 @@ fn emit_scope_cfg(
     let mut saved_deps: Vec<ValueId> = Vec::with_capacity(resolved_deps.len());
     for rdep in &resolved_deps {
         let stored_dep = match rdep {
-            ResolvedDep::Val(dv, dty) => {
+            ResolvedDep::Val {
+                val: dv, ty: dty, ..
+            } => {
                 if super::eq_synth::is_direct_strict_eq_slot_ty(&interns.types, *dty) {
                     let copied = func.push_value(*dty, Carrier::Baseline, origin);
                     func.blocks[miss_bb].plain_ops.push(Op {

@@ -327,24 +327,48 @@ pub(super) fn emit_extern_call(
     res
 }
 
+pub(super) fn make_sentinel_ops(
+    func: &mut Func,
+    ids: &SynthIds,
+    origin: OriginId,
+) -> (ValueId, [Op; 2]) {
+    let k = func.push_value(ids.str_ref_ty, Carrier::Baseline, origin);
+    let s = func.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
+    let ops = [
+        Op {
+            result: Some(k),
+            origin,
+            kind: OpKind::Const(ConstTree::Str(ids.s_sentinel_str)),
+        },
+        Op {
+            result: Some(s),
+            origin,
+            kind: OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(101),
+                        instantiation: 0,
+                    },
+                    link_name: ids.base.s_memo_synth,
+                },
+                args: vec![k],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(ids.symbol_for_bytes)),
+            },
+        },
+    ];
+    (s, ops)
+}
+
 pub(super) fn emit_sentinel_val(
     func: &mut Func,
     bb: RBlockId,
     ids: &SynthIds,
     origin: OriginId,
 ) -> ValueId {
-    let k = emit_const_str(func, bb, ids, ids.s_sentinel_str, origin);
-    emit_extern_call(
-        func,
-        bb,
-        Some(ids.base.js_val_ty),
-        ids.symbol_for_bytes,
-        ids.base.s_memo_synth,
-        vec![k],
-        101,
-        origin,
-    )
-    .expect("sentinel call produces JsValue")
+    let (s, ops) = make_sentinel_ops(func, ids, origin);
+    func.blocks[bb].plain_ops.extend(ops);
+    s
 }
 
 pub(super) fn emit_slot_get(
@@ -767,10 +791,6 @@ pub(super) fn is_direct_strict_eq_slot_ty(types: &TypeTable, ty: TypeId) -> bool
     clippy::too_many_arguments,
     reason = "recursive JIR-R structural equality builder threads CFG targets and type context"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive structural equality synthesis across scalars, floats, strings, vecs, structs, arrays, and enums"
-)]
 pub(super) fn emit_structural_eq(
     func: &mut Func,
     interns: &Interns,
@@ -783,6 +803,33 @@ pub(super) fn emit_structural_eq(
     on_eq: RBlockId,
     on_ne: RBlockId,
     origin: OriginId,
+) -> bool {
+    emit_structural_eq_impl(
+        func, interns, heap, ids, cur_bb, ty, lhs, rhs, on_eq, on_ne, origin, false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive JIR-R structural equality builder threads CFG targets, type context, and outer ref-eq flag"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive structural equality synthesis across scalars, floats, strings, vecs, structs, arrays, and enums"
+)]
+fn emit_structural_eq_impl(
+    func: &mut Func,
+    interns: &Interns,
+    heap: &HeapPlan,
+    ids: &SynthIds,
+    cur_bb: RBlockId,
+    ty: TypeId,
+    lhs: ValueId,
+    rhs: ValueId,
+    on_eq: RBlockId,
+    on_ne: RBlockId,
+    origin: OriginId,
+    skip_outer_ref_eq: bool,
 ) -> bool {
     let types = &interns.types;
     match eq_class_of(interns, heap, ty) {
@@ -840,9 +887,14 @@ pub(super) fn emit_structural_eq(
         EqClass::NativeVec(elem_ty) => {
             let l_js = emit_raw_to_js(func, cur_bb, ids, lhs, origin);
             let r_js = emit_raw_to_js(func, cur_bb, ids, rhs, origin);
-            let same_ref = emit_strict_eq(func, cur_bb, ids, l_js, r_js, origin);
-            let check_len_bb = push_empty_block(func);
-            emit_branch_bool(func, cur_bb, ids, same_ref, on_eq, check_len_bb);
+            let check_len_bb = if skip_outer_ref_eq {
+                cur_bb
+            } else {
+                let same_ref = emit_strict_eq(func, cur_bb, ids, l_js, r_js, origin);
+                let next = push_empty_block(func);
+                emit_branch_bool(func, cur_bb, ids, same_ref, on_eq, next);
+                next
+            };
 
             let len_l_raw = emit_prop_get_str(func, check_len_bb, ids, l_js, ids.s_len, origin);
             let len_r_raw = emit_prop_get_str(func, check_len_bb, ids, r_js, ids.s_len, origin);
@@ -949,8 +1001,19 @@ pub(super) fn emit_structural_eq(
                         field: tf.field,
                     },
                 });
-                return emit_structural_eq(
-                    func, interns, heap, ids, cur_bb, tf.ty, lf, rf, on_eq, on_ne, origin,
+                return emit_structural_eq_impl(
+                    func,
+                    interns,
+                    heap,
+                    ids,
+                    cur_bb,
+                    tf.ty,
+                    lf,
+                    rf,
+                    on_eq,
+                    on_ne,
+                    origin,
+                    skip_outer_ref_eq,
                 );
             }
             match &desc.kind {
@@ -1204,6 +1267,29 @@ fn emit_field_list_eq(
     true
 }
 
+/// Emits an O(1) reference-identity dependency check (`cache_arr[slot] === RawToJs(dep_val)`) for
+/// a value directly produced by a post-dominated `retain_if_equal` scope in the same function.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "O(1) retained-output dependency check threads cache array, slot, value, and CFG targets"
+)]
+pub(super) fn emit_ref_eq_dep_check_from_slot(
+    func: &mut Func,
+    ids: &SynthIds,
+    cur_bb: RBlockId,
+    cache_arr: ValueId,
+    slot: u32,
+    dep_val: ValueId,
+    on_hit: RBlockId,
+    on_miss: RBlockId,
+    origin: OriginId,
+) {
+    let prev_raw = emit_slot_get(func, cur_bb, ids, cache_arr, slot, origin);
+    let cur_raw = emit_raw_to_js(func, cur_bb, ids, dep_val, origin);
+    let eq = emit_strict_eq(func, cur_bb, ids, prev_raw, cur_raw, origin);
+    emit_branch_bool(func, cur_bb, ids, eq, on_hit, on_miss);
+}
+
 /// Emits a dependency check comparing `cache_arr[slot]` against `dep_val: dep_ty` (with sentinel
 /// handling and structural equality fallback when applicable).
 #[expect(
@@ -1218,7 +1304,7 @@ pub(super) fn emit_dep_check_from_slot(
     cur_bb: RBlockId,
     cache_arr: ValueId,
     slot: u32,
-    sentinel: ValueId,
+    sentinel_opt: Option<ValueId>,
     dep_val: ValueId,
     dep_ty: TypeId,
     on_hit: RBlockId,
@@ -1243,12 +1329,14 @@ pub(super) fn emit_dep_check_from_slot(
     }
 
     // Check `prev_raw === sentinel` first so we never dereference/unpack the sentinel symbol.
+    let sentinel = sentinel_opt.unwrap_or_else(|| emit_sentinel_val(func, cur_bb, ids, origin));
     let is_sent = emit_strict_eq(func, cur_bb, ids, prev_raw, sentinel, origin);
     let non_sent_bb = push_empty_block(func);
     emit_branch_bool(func, cur_bb, ids, is_sent, on_miss, non_sent_bb);
 
     // Fast-path O(1) reference identity hit for non-float aggregates/strings/vecs (`prev === cur`).
-    let cmp_bb = if !matches!(eq_cls, EqClass::FloatEq) {
+    let did_ref_eq = !matches!(eq_cls, EqClass::FloatEq);
+    let cmp_bb = if did_ref_eq {
         let cur_raw = emit_raw_to_js(func, non_sent_bb, ids, dep_val, origin);
         let ref_eq = emit_strict_eq(func, non_sent_bb, ids, prev_raw, cur_raw, origin);
         let slow_bb = push_empty_block(func);
@@ -1259,8 +1347,9 @@ pub(super) fn emit_dep_check_from_slot(
     };
 
     let prev_val = emit_raw_from_js(func, cmp_bb, ids, prev_raw, dep_ty, origin);
-    emit_structural_eq(
+    emit_structural_eq_impl(
         func, interns, heap, ids, cmp_bb, dep_ty, prev_val, dep_val, on_hit, on_miss, origin,
+        did_ref_eq,
     )
 }
 

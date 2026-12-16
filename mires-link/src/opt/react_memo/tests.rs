@@ -18004,3 +18004,1297 @@ fn conditional_hook_wrapper_blocks_unconditional_custom_hook_memo() {
         .unwrap();
     assert!(func_has_memo_cache(client_after, client_ins));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies retained_scope_outputs O(1) dep check (unconditional vs conditional branch) and duplicate StrictEq elimination on NativeVec"
+)]
+fn scopes_retained_output_uses_o1_ref_eq_unconditionally_and_skips_duplicate_strict_eq() {
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let o = O;
+    let vec_u32_ty = TypeId(2201);
+    let pair_vec_ty = TypeId(2202);
+    let s_vec = interns.intern_str("Vec");
+    let s_c = interns.intern_str("react_c");
+    let s_make_vec = interns.intern_str("make_vec");
+    let s_make_pair = interns.intern_str("make_pair");
+    let s_consume_vec = interns.intern_str("consume_vec");
+    let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+
+    interns.intern_type(TypeDescriptor {
+        id: vec_u32_ty,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 2201,
+            },
+            args: vec![U32],
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: crate::jir::types::AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: U32,
+                offset: 0,
+            }],
+            ..plain_js(vec_u32_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: pair_vec_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![vec_u32_ty, vec_u32_ty]),
+        layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: vec_u32_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: vec_u32_ty,
+                    offset: 12,
+                },
+            ],
+            ..plain_js(pair_vec_ty)
+        },
+    });
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut item_map: BTreeMap<ItemId, ItemEntry> = BTreeMap::new();
+
+    let mut add_fn = |name: &str,
+                      def: DefinitionId,
+                      args: Vec<TypeId>,
+                      ret: TypeId,
+                      func: Func,
+                      deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        let id = ItemId {
+            definition: def,
+            instantiation: 0,
+        };
+        table.insert(jn.clone(), mk_item(name, id, &interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .unwrap_or_else(|e| panic!("test fn {name} invalid: {e:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+        item_map.insert(
+            id,
+            ItemEntry {
+                name: name.to_owned(),
+                params: Some(args.len()),
+                result: Some(ret),
+                arguments: args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+    };
+
+    let d_make = DefinitionId {
+        crate_id: 2,
+        local_hash: 1,
+    };
+    let d_consume = DefinitionId {
+        crate_id: 2,
+        local_hash: 2,
+    };
+    let d_uncond = DefinitionId {
+        crate_id: 2,
+        local_hash: 3,
+    };
+    let d_cond = DefinitionId {
+        crate_id: 2,
+        local_hash: 4,
+    };
+    let d_make_pair = DefinitionId {
+        crate_id: 2,
+        local_hash: 5,
+    };
+    let d_tuple_field = DefinitionId {
+        crate_id: 2,
+        local_hash: 6,
+    };
+
+    // 1. Nontrivial render-pure `make_vec(x: u32) -> Vec<u32>`.
+    {
+        let id = ItemId {
+            definition: d_make,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], vec_u32_ty));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, o);
+        let loop_bb = b.block();
+        let exit_bb = b.block();
+        let lp = b.block_param(loop_bb, U32, o);
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: loop_bb,
+                args: vec![x],
+            }),
+        );
+        b.terminate(
+            loop_bb,
+            RTerm::Switch {
+                scrut: lp,
+                scrut_ty: U32,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::bare(exit_bb),
+                }],
+                default: BlockTarget {
+                    block: loop_bb,
+                    args: vec![lp],
+                },
+            },
+        );
+        let v = b.op(
+            exit_bb,
+            OpKind::Aggregate {
+                ty: vec_u32_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![lp],
+            },
+            vec_u32_ty,
+            o,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(v)));
+        add_fn("make_vec", d_make, vec![U32], vec_u32_ty, b.finish(), &[]);
+    }
+
+    // 2. Nontrivial render-pure read-only `consume_vec(v: Vec<u32>) -> u32`.
+    {
+        let id = ItemId {
+            definition: d_consume,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![vec_u32_ty], U32));
+        let e = FuncBuilder::ENTRY;
+        let v = b.param(vec_u32_ty, o);
+        let f0 = b.op(
+            e,
+            OpKind::Field {
+                base: v,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            o,
+        );
+        let loop_bb = b.block();
+        let exit_bb = b.block();
+        let lp = b.block_param(loop_bb, U32, o);
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: loop_bb,
+                args: vec![f0],
+            }),
+        );
+        b.terminate(
+            loop_bb,
+            RTerm::Switch {
+                scrut: lp,
+                scrut_ty: U32,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::bare(exit_bb),
+                }],
+                default: BlockTarget {
+                    block: loop_bb,
+                    args: vec![lp],
+                },
+            },
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(lp)));
+        add_fn(
+            "consume_vec",
+            d_consume,
+            vec![vec_u32_ty],
+            U32,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // 3. Positive (`UncondComp`): `S1 = make_vec(x)` (`retain_if_equal`) and `S2 = consume_vec(S1)`
+    //    are both unconditional (S2 post-dominates S1) -> S2 checks S1 in O(1) `StrictEq` only!
+    {
+        let id = ItemId {
+            definition: d_uncond,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], U32));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, o);
+        let z = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let _c = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(901),
+                    link_name: s_c,
+                },
+                args: vec![z],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+            },
+            JS_VAL,
+            o,
+        );
+        let v = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_make,
+                        instantiation: 0,
+                    },
+                    link_name: s_make_vec,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            vec_u32_ty,
+            o,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_consume,
+                        instantiation: 0,
+                    },
+                    link_name: s_consume_vec,
+                },
+                args: vec![v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn(
+            "UncondComp",
+            d_uncond,
+            vec![U32],
+            U32,
+            b.finish(),
+            &["make_vec", "consume_vec"],
+        );
+    }
+
+    // 4. Negative (`CondComp`): `S1 = make_vec(x)` is unconditional, while `S2 = consume_vec(S1)`
+    //    is inside `if flag { ... } else { return 0 }` (does NOT post-dominate S1) -> S2 MUST keep
+    //    structural equality AND must NOT emit a duplicate `StrictEq` inside `NativeVec` eq!
+    {
+        let id = ItemId {
+            definition: d_cond,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32, BOOL], U32));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, o);
+        let flag = b.param(BOOL, o);
+        let z = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let _c = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(902),
+                    link_name: s_c,
+                },
+                args: vec![z],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+            },
+            JS_VAL,
+            o,
+        );
+        let v = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_make,
+                        instantiation: 0,
+                    },
+                    link_name: s_make_vec,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            vec_u32_ty,
+            o,
+        );
+        let then_bb = b.block();
+        let else_bb = b.block();
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(then_bb),
+                }],
+                default: BlockTarget::bare(else_bb),
+            },
+        );
+        let out = b.op(
+            then_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_consume,
+                        instantiation: 0,
+                    },
+                    link_name: s_consume_vec,
+                },
+                args: vec![v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            o,
+        );
+        b.terminate(then_bb, RTerm::Return(Some(out)));
+        let zero = b.op(
+            else_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        b.terminate(else_bb, RTerm::Return(Some(zero)));
+        add_fn(
+            "CondComp",
+            d_cond,
+            vec![U32, BOOL],
+            U32,
+            b.finish(),
+            &["make_vec", "consume_vec"],
+        );
+    }
+
+    // 5. Nontrivial render-pure `make_pair(x: u32) -> (Vec<u32>, Vec<u32>)`.
+    {
+        let id = ItemId {
+            definition: d_make_pair,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], pair_vec_ty));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, o);
+        let loop_bb = b.block();
+        let exit_bb = b.block();
+        let lp = b.block_param(loop_bb, U32, o);
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: loop_bb,
+                args: vec![x],
+            }),
+        );
+        b.terminate(
+            loop_bb,
+            RTerm::Switch {
+                scrut: lp,
+                scrut_ty: U32,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::bare(exit_bb),
+                }],
+                default: BlockTarget {
+                    block: loop_bb,
+                    args: vec![lp],
+                },
+            },
+        );
+        let v0 = b.op(
+            exit_bb,
+            OpKind::Aggregate {
+                ty: vec_u32_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![lp],
+            },
+            vec_u32_ty,
+            o,
+        );
+        let v1 = b.op(
+            exit_bb,
+            OpKind::Aggregate {
+                ty: vec_u32_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![lp],
+            },
+            vec_u32_ty,
+            o,
+        );
+        let pair = b.op(
+            exit_bb,
+            OpKind::Aggregate {
+                ty: pair_vec_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![v0, v1],
+            },
+            pair_vec_ty,
+            o,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(pair)));
+        add_fn(
+            "make_pair",
+            d_make_pair,
+            vec![U32],
+            pair_vec_ty,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // 6. Positive (`TupleFieldComp`): `S1 = make_pair(x)` (`retain_if_equal`) and
+    //    `S2 = consume_vec(S1.0)` -> `S1.0` inherits O(1) `RetainedValue` `StrictEq`!
+    {
+        let id = ItemId {
+            definition: d_tuple_field,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], U32));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, o);
+        let z = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let _c0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 1,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_c,
+                },
+                args: vec![z],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+            },
+            JS_VAL,
+            o,
+        );
+        let pair = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_make_pair,
+                        instantiation: 0,
+                    },
+                    link_name: s_make_pair,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            pair_vec_ty,
+            o,
+        );
+        let f0 = b.op(
+            e,
+            OpKind::Field {
+                base: pair,
+                variant: None,
+                field: 0,
+            },
+            vec_u32_ty,
+            o,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_consume,
+                        instantiation: 0,
+                    },
+                    link_name: s_consume_vec,
+                },
+                args: vec![f0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn(
+            "TupleFieldComp",
+            d_tuple_field,
+            vec![U32],
+            U32,
+            b.finish(),
+            &["make_pair", "consume_vec"],
+        );
+    }
+
+    let heap = HeapPlan {
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let facts = super::analysis::analyze_program(&table, &funcs, &live, &item_map);
+    let touched = super::scopes::memoize_c0_components(
+        &mut table, &mut funcs, &live, &item_map, &heap, &facts,
+    );
+    assert!(touched.contains(&JsName::from("UncondComp")));
+    assert!(touched.contains(&JsName::from("CondComp")));
+
+    let count_propget = |func: &Func, ins: &Interns, prop: &str| -> usize {
+        let du = build_defs_and_uses(func);
+        func.blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| {
+                call_host_intrinsic(op, ins) == Some(HostIntrinsic::PropGet)
+                    && matches!(&op.kind, OpKind::Call { args, .. }
+                    if args.get(1).is_some_and(|&k| {
+                        super::callbacks::static_str_of(func, ins, &du.defs, k).as_deref()
+                            == Some(prop)
+                    }))
+            })
+            .count()
+    };
+    let count_strict_eq = |func: &Func, ins: &Interns| -> usize {
+        func.blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| call_host_intrinsic(op, ins) == Some(HostIntrinsic::StrictEq))
+            .count()
+    };
+
+    // UncondComp: only S1's `retain_if_equal` reads `.buf` (2 `PropGet("buf")`: l_js and r_js);
+    // S2 checks S1 in O(1) `StrictEq` with zero structural loop!
+    let uncond_fn = funcs[&JsName::from("UncondComp")].as_ref().unwrap();
+    let uncond_ins = table[&JsName::from("UncondComp")].jir.interns().unwrap();
+    assert_eq!(
+        count_propget(uncond_fn, uncond_ins, "buf"),
+        2,
+        "UncondComp consumer must check retained Vec output in O(1) StrictEq (only producer's retain_if_equal reads .buf)"
+    );
+    // StrictEq count in UncondComp: 1 (S1 dep x) + 1 (S1 retain sentinel) + 1 (S1 retain same_ref)
+    // + 1 (S2 O(1) retained-output ref_eq) = 4!
+    assert_eq!(
+        count_strict_eq(uncond_fn, uncond_ins),
+        4,
+        "UncondComp must emit exactly 4 StrictEq ops (no sentinel check or structural loop on S2)"
+    );
+
+    // CondComp: S2 does NOT post-dominate S1 -> S2 keeps full `NativeVec` structural equality
+    // (4 `PropGet("buf")`: 2 in S1's `retain_if_equal` + 2 in S2's dep check).
+    let cond_fn = funcs[&JsName::from("CondComp")].as_ref().unwrap();
+    let cond_ins = table[&JsName::from("CondComp")].jir.interns().unwrap();
+    assert_eq!(
+        count_propget(cond_fn, cond_ins, "buf"),
+        4,
+        "CondComp conditional consumer must fail closed to full NativeVec structural equality"
+    );
+    // StrictEq count in CondComp: 1 (S1 dep x) + 1 (S1 retain sentinel) + 1 (S1 retain same_ref)
+    // + 1 (S2 dep sentinel) + 1 (S2 dep outer ref_eq) = 5 (NOT 6 — duplicate inner NativeVec
+    // StrictEq is eliminated!).
+    assert_eq!(
+        count_strict_eq(cond_fn, cond_ins),
+        5,
+        "CondComp NativeVec dep check must eliminate duplicate inner StrictEq (5 total, not 6)"
+    );
+
+    // TupleFieldComp: S1's `retain_if_equal` reads `.buf` on both tuple fields (4 `PropGet("buf")`),
+    // while S2 checks `pair.0` in O(1) `StrictEq` with zero extra `.buf` structural loops!
+    assert!(touched.contains(&JsName::from("TupleFieldComp")));
+    let tuple_fn = funcs[&JsName::from("TupleFieldComp")].as_ref().unwrap();
+    let tuple_ins = table[&JsName::from("TupleFieldComp")]
+        .jir
+        .interns()
+        .unwrap();
+    assert_eq!(
+        count_propget(tuple_fn, tuple_ins, "buf"),
+        4,
+        "TupleFieldComp consumer must check projected retained tuple field in O(1) StrictEq"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies keyed.rs reuses a single dominating Symbol.for(sentinel) with and without scopes.rs"
+)]
+fn keyed_lists_reuse_single_sentinel_with_and_without_scopes() {
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let o = O;
+    let str_unsized_ty = TypeId(2301);
+    let ref_str = TypeId(2302);
+    interns.intern_type(TypeDescriptor {
+        id: str_unsized_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: plain_js(str_unsized_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_unsized_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(ref_str),
+    });
+
+    let s_c = interns.intern_str("react_c");
+    let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+    let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+    let s_arrlit = interns.intern_str(HostIntrinsic::ArrLit.section_name());
+    let s_null = interns.intern_str(HostIntrinsic::Null.section_name());
+    let s_k_typeof = interns.intern_str("$$typeof");
+    let s_k_type = interns.intern_str("type");
+    let s_k_key = interns.intern_str("key");
+    let s_k_ref = interns.intern_str("ref");
+    let s_k_props = interns.intern_str("props");
+    let s_k_children = interns.intern_str("children");
+    let s_li = interns.intern_str("li");
+    let s_div = interns.intern_str("div");
+    let s_sym = interns.intern_str("sym");
+    let s_render_list = interns.intern_str("render_list");
+    let s_render_row = interns.intern_str("render_row");
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let mk_marker = |sec: StrId, hash: u64| {
+        CallSemantic::Host(HostPayload::Marker {
+            section: sec,
+            def: synthetic_def(hash),
+            helpers: vec![],
+        })
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut item_map: BTreeMap<ItemId, ItemEntry> = BTreeMap::new();
+
+    let mut add_fn = |name: &str,
+                      def: DefinitionId,
+                      args: Vec<TypeId>,
+                      ret: TypeId,
+                      func: Func,
+                      deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        let id = ItemId {
+            definition: def,
+            instantiation: 0,
+        };
+        table.insert(jn.clone(), mk_item(name, id, &interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .unwrap_or_else(|e| panic!("test fn {name} invalid: {e:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+        item_map.insert(
+            id,
+            ItemEntry {
+                name: name.to_owned(),
+                params: Some(args.len()),
+                result: Some(ret),
+                arguments: args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+    };
+
+    let d_row = DefinitionId {
+        crate_id: 3,
+        local_hash: 1,
+    };
+    let d_list = DefinitionId {
+        crate_id: 3,
+        local_hash: 2,
+    };
+    let d_with_scopes = DefinitionId {
+        crate_id: 3,
+        local_hash: 3,
+    };
+    let d_no_scopes = DefinitionId {
+        crate_id: 3,
+        local_hash: 4,
+    };
+
+    // 1. Keyed row helper `render_row(id: u32) -> Element`.
+    {
+        let id = ItemId {
+            definition: d_row,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], JS_VAL));
+        let e = FuncBuilder::ENTRY;
+        let row_id = b.param(U32, o);
+        let k_typeof = b.op(e, OpKind::Const(ConstTree::Str(s_k_typeof)), ref_str, o);
+        let v_sym = b.op(e, OpKind::Const(ConstTree::Str(s_sym)), ref_str, o);
+        let k_type = b.op(e, OpKind::Const(ConstTree::Str(s_k_type)), ref_str, o);
+        let v_li = b.op(e, OpKind::Const(ConstTree::Str(s_li)), ref_str, o);
+        let k_key = b.op(e, OpKind::Const(ConstTree::Str(s_k_key)), ref_str, o);
+        let k_ref = b.op(e, OpKind::Const(ConstTree::Str(s_k_ref)), ref_str, o);
+        let v_null = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(910),
+                    link_name: s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_null, 910),
+            },
+            JS_VAL,
+            o,
+        );
+        let k_props = b.op(e, OpKind::Const(ConstTree::Str(s_k_props)), ref_str, o);
+        let k_ch = b.op(e, OpKind::Const(ConstTree::Str(s_k_children)), ref_str, o);
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(911),
+                    link_name: s_objlit,
+                },
+                args: vec![k_ch, row_id],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 911),
+            },
+            JS_VAL,
+            o,
+        );
+        let el = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(912),
+                    link_name: s_objlit,
+                },
+                args: vec![
+                    k_typeof, v_sym, k_type, v_li, k_key, row_id, k_ref, v_null, k_props, props,
+                ],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 912),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("render_row", d_row, vec![U32], JS_VAL, b.finish(), &[]);
+    }
+
+    // 2. Pure list builder `render_list(n: u32) -> JsValue` looping and calling `render_row`.
+    {
+        let id = ItemId {
+            definition: d_list,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], JS_VAL));
+        let e = FuncBuilder::ENTRY;
+        let n = b.param(U32, o);
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            o,
+        );
+        let loop_bb = b.block();
+        let body_bb = b.block();
+        let exit_bb = b.block();
+        let idx = b.block_param(loop_bb, U32, o);
+        let last = b.block_param(loop_bb, JS_VAL, o);
+        let init_null = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(913),
+                    link_name: s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_null, 913),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: loop_bb,
+                args: vec![zero, init_null],
+            }),
+        );
+        let done = b.op(
+            loop_bb,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: idx,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            o,
+        );
+        b.terminate(
+            loop_bb,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(exit_bb),
+                }],
+                default: BlockTarget::bare(body_bb),
+            },
+        );
+        let row = b.op(
+            body_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_row,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_row,
+                },
+                args: vec![idx],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            o,
+        );
+        let next = b.op(
+            body_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            o,
+        );
+        b.terminate(
+            body_bb,
+            RTerm::Goto(BlockTarget {
+                block: loop_bb,
+                args: vec![next, row],
+            }),
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(last)));
+        add_fn(
+            "render_list",
+            d_list,
+            vec![U32],
+            JS_VAL,
+            b.finish(),
+            &["render_row"],
+        );
+    }
+
+    // 3. `CompWithScopes`: has a 0-dep JSX scope (causing `scopes.rs` to hoist `sentinel`) PLUS
+    //    two `render_list` keyed-list owners -> `keyed.rs` MUST reuse `scopes.rs`'s sentinel!
+    {
+        let id = ItemId {
+            definition: d_with_scopes,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32, U32], JS_VAL));
+        let e = FuncBuilder::ENTRY;
+        let a = b.param(U32, o);
+        let b_n = b.param(U32, o);
+        let z = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let _c = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(914),
+                    link_name: s_c,
+                },
+                args: vec![z],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+            },
+            JS_VAL,
+            o,
+        );
+        // 0-dep static JSX scope so `scopes.rs` hoists `Symbol.for("react.memo_cache_sentinel")`.
+        let k_typeof = b.op(e, OpKind::Const(ConstTree::Str(s_k_typeof)), ref_str, o);
+        let v_sym = b.op(e, OpKind::Const(ConstTree::Str(s_sym)), ref_str, o);
+        let k_type = b.op(e, OpKind::Const(ConstTree::Str(s_k_type)), ref_str, o);
+        let v_div = b.op(e, OpKind::Const(ConstTree::Str(s_div)), ref_str, o);
+        let k_key = b.op(e, OpKind::Const(ConstTree::Str(s_k_key)), ref_str, o);
+        let k_ref = b.op(e, OpKind::Const(ConstTree::Str(s_k_ref)), ref_str, o);
+        let v_null = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(915),
+                    link_name: s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_null, 915),
+            },
+            JS_VAL,
+            o,
+        );
+        let k_props = b.op(e, OpKind::Const(ConstTree::Str(s_k_props)), ref_str, o);
+        let static_props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(916),
+                    link_name: s_objlit,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 916),
+            },
+            JS_VAL,
+            o,
+        );
+        let header_el = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(917),
+                    link_name: s_objlit,
+                },
+                args: vec![
+                    k_typeof,
+                    v_sym,
+                    k_type,
+                    v_div,
+                    k_key,
+                    v_null,
+                    k_ref,
+                    v_null,
+                    k_props,
+                    static_props,
+                ],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_objlit, 917),
+            },
+            JS_VAL,
+            o,
+        );
+        let list1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_list,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_list,
+                },
+                args: vec![a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            o,
+        );
+        let list2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_list,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_list,
+                },
+                args: vec![b_n],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            o,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(918),
+                    link_name: s_arrlit,
+                },
+                args: vec![header_el, list1, list2],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_arrlit, 918),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn(
+            "CompWithScopes",
+            d_with_scopes,
+            vec![U32, U32],
+            JS_VAL,
+            b.finish(),
+            &["render_list"],
+        );
+    }
+
+    // 4. `CompNoScopes`: 0 non-list scopes (so `scopes.rs` hoists NO sentinel) PLUS two
+    //    `render_list` keyed-list owners -> `keyed.rs` MUST hoist ONE sentinel and share it!
+    {
+        let id = ItemId {
+            definition: d_no_scopes,
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32, U32], JS_VAL));
+        let e = FuncBuilder::ENTRY;
+        let a = b.param(U32, o);
+        let b_n = b.param(U32, o);
+        let z = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            o,
+        );
+        let _c = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(919),
+                    link_name: s_c,
+                },
+                args: vec![z],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+            },
+            JS_VAL,
+            o,
+        );
+        let list1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_list,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_list,
+                },
+                args: vec![a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            o,
+        );
+        let list2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_list,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_list,
+                },
+                args: vec![b_n],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            o,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(920),
+                    link_name: s_arrlit,
+                },
+                args: vec![list1, list2],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_arrlit, 920),
+            },
+            JS_VAL,
+            o,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn(
+            "CompNoScopes",
+            d_no_scopes,
+            vec![U32, U32],
+            JS_VAL,
+            b.finish(),
+            &["render_list"],
+        );
+    }
+
+    let heap = HeapPlan::default();
+    let touched = run(&mut table, &mut funcs, &live, &item_map, &heap);
+    assert!(touched.contains(&JsName::from("render_row")));
+    assert!(touched.contains(&JsName::from("CompWithScopes")));
+    assert!(touched.contains(&JsName::from("CompNoScopes")));
+
+    let count_symbol_for_sentinel = |func: &Func, ins: &Interns| -> usize {
+        let du = build_defs_and_uses(func);
+        func.blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        args,
+                        semantic: CallSemantic::Host(HostPayload::Extern(_)),
+                        ..
+                    } if args.len() == 1
+                        && super::callbacks::static_str_of(func, ins, &du.defs, args[0]).as_deref()
+                            == Some("react.memo_cache_sentinel")
+                )
+            })
+            .count()
+    };
+    let count_map_new = |func: &Func, ins: &Interns| -> usize {
+        func.blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| {
+                super::common::decode_extern_desc(op, ins)
+                    .is_some_and(|d| d.name == "Map" && matches!(d.op, JsOp::New { .. }))
+            })
+            .count()
+    };
+
+    for comp_name in ["CompWithScopes", "CompNoScopes"] {
+        let f = funcs[&JsName::from(comp_name)].as_ref().unwrap();
+        let ins = table[&JsName::from(comp_name)].jir.interns().unwrap();
+        assert_eq!(
+            count_map_new(f, ins),
+            2,
+            "{comp_name} must wrap both keyed-list owners with new Map()"
+        );
+        assert_eq!(
+            count_symbol_for_sentinel(f, ins),
+            1,
+            "{comp_name} must emit exactly one Symbol.for(\"react.memo_cache_sentinel\") reused across all scopes and keyed-list owners"
+        );
+    }
+}

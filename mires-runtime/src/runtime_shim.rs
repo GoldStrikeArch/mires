@@ -988,7 +988,15 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         );
         assert_no_leaks(
             "bstr_of",
-            &["_encoder", "_decoder", "bstr_in", "bstr_out", "bstr_bytes"],
+            &[
+                "_encoder",
+                "_decoder",
+                "_bstr_memo",
+                "_bstr_sub_reset",
+                "bstr_in",
+                "bstr_out",
+                "bstr_bytes",
+            ],
         );
         assert!(
             !helper_program(&BTreeSet::from(["bstr_of".to_owned()])).contains("_bstr_buf_from"),

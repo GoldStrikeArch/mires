@@ -590,6 +590,12 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
         replace_with_null: false,
     },
     ElidableTable {
+        table_member: "_bsub_of",
+        kept_by: &["bstr_bytes"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: false,
+    },
+    ElidableTable {
         table_member: "_str_memo_tag",
         kept_by: &["detach_str_memo"],
         rule: TableKeepRule::AnyPresent,
