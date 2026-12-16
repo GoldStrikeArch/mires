@@ -315,7 +315,7 @@ impl<'a> JsCx<'a> {
                         }
                     }
                 }
-                self.borrow_view(root, path, *mutable)
+                self.borrow_view_for(Some(result), root, path, *mutable)
             }
             OpKind::RawView {
                 root,

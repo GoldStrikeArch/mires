@@ -1356,6 +1356,7 @@ fn run_thin_lto_misses(
         || eff_heap.heap.boxed_non_adt_keys != plan.heap.boxed_non_adt_keys
         || eff_heap.heap.packed_arr_vec_types != plan.heap.packed_arr_vec_types
         || eff_heap.heap.smi_u32_fields != plan.heap.smi_u32_fields
+        || eff_heap.heap.addr_free_ref_params != plan.heap.addr_free_ref_params
         || eff_heap.plain_box_only != plan.plain_box_only
         || eff_heap.has_int_to_ptr != plan.has_int_to_ptr
         || erased_cast_changed;

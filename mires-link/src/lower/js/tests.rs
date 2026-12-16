@@ -9947,6 +9947,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };
@@ -10248,6 +10249,7 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };
@@ -11519,6 +11521,7 @@ fn inline_read_array_window_folds_from_le_bytes_when_clean() {
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };
@@ -11816,6 +11819,7 @@ fn direct_plain_store_under_raw_alloc_respects_box_tracking_and_proto_guard() {
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };
@@ -12130,6 +12134,7 @@ fn deref_through_double_mut_ref_overwrites_pointee_in_place() {
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };

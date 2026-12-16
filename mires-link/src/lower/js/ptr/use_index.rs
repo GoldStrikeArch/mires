@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
@@ -218,6 +218,13 @@ pub(super) enum PtrUseSiteWithLoc<'a> {
 /// `all_chunk_slices_stay_windowed`, and `all_array_refs_identity_free`.
 pub(in super::super) struct PtrUseIndex {
     uses: IndexVec<ValueId, Vec<StoredUseSite>>,
+    /// For every non-address-taken, non-dropped local cell, all `CellLoad` results reading it;
+    /// `None` if the cell is ever borrowed/raw-viewed or dropped with non-trivial glue.
+    pub(super) cell_safe_loads: Vec<Option<Vec<ValueId>>>,
+    /// For every cell whose only `BorrowView`/`RawView` accesses begin with `Proj::Deref` (reading
+    /// through the stored reference without taking the cell's own address) and that has no
+    /// non-trivial `Drop`, all `CellLoad` results and single-`Deref` cell views.
+    pub(super) cell_safe_direct_reads: Vec<Option<Vec<ValueId>>>,
     ptr_casts: BTreeMap<(TypeId, TypeId), Vec<OpLoc>>,
     transmute_ptr_casts: BTreeSet<(TypeId, TypeId)>,
     pub(super) slice_ctors: BTreeMap<TypeId, Vec<ValueId>>,
@@ -243,6 +250,10 @@ impl PtrUseIndex {
             .collect();
         let mut uses: IndexVec<ValueId, Vec<StoredUseSite>> =
             IndexVec::from_fn(func.values.len(), |_| Vec::new());
+        let mut cell_safe_loads: Vec<Option<Vec<ValueId>>> =
+            vec![Some(Vec::new()); func.cells.len()];
+        let mut cell_safe_direct_reads: Vec<Option<Vec<ValueId>>> =
+            vec![Some(Vec::new()); func.cells.len()];
         let mut ptr_casts: BTreeMap<(TypeId, TypeId), Vec<OpLoc>> = BTreeMap::new();
         let mut transmute_ptr_casts: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
         let mut slice_ctors: BTreeMap<TypeId, Vec<ValueId>> = BTreeMap::new();
@@ -258,6 +269,57 @@ impl PtrUseIndex {
                 op.kind.for_each_use(|used| {
                     uses[used].push(StoredUseSite::Op(loc));
                 });
+                match &op.kind {
+                    OpKind::CellLoad(c) => {
+                        if let Some(r) = op.result {
+                            if let Some(Some(loads)) = cell_safe_loads.get_mut(c.0 as usize) {
+                                loads.push(r);
+                            }
+                            if let Some(Some(reads)) = cell_safe_direct_reads.get_mut(c.0 as usize)
+                            {
+                                reads.push(r);
+                            }
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    } => {
+                        if let Some(slot) = cell_safe_loads.get_mut(c.0 as usize) {
+                            *slot = None;
+                        }
+                        if path.first() == Some(&Proj::Deref) {
+                            if !path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
+                                if let (Some(Some(reads)), Some(r)) =
+                                    (cell_safe_direct_reads.get_mut(c.0 as usize), op.result)
+                                {
+                                    reads.push(r);
+                                }
+                            }
+                        } else if let Some(slot) = cell_safe_direct_reads.get_mut(c.0 as usize) {
+                            *slot = None;
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue,
+                        ..
+                    } if !matches!(glue, DropGlue::None) => {
+                        if let Some(slot) = cell_safe_loads.get_mut(c.0 as usize) {
+                            *slot = None;
+                        }
+                        if let Some(slot) = cell_safe_direct_reads.get_mut(c.0 as usize) {
+                            *slot = None;
+                        }
+                    }
+                    _ => {}
+                }
                 let Some(res) = op.result else { continue };
                 match &op.kind {
                     OpKind::Cast {
@@ -372,6 +434,8 @@ impl PtrUseIndex {
 
         Self {
             uses,
+            cell_safe_loads,
+            cell_safe_direct_reads,
             ptr_casts,
             transmute_ptr_casts,
             slice_ctors,
@@ -393,6 +457,20 @@ impl PtrUseIndex {
         func.blocks[loc.block]
             .op(loc.op_idx as usize)
             .expect("indexed op loc")
+    }
+
+    #[inline]
+    pub(super) fn safe_cell_loads(&self, cell: CellId) -> Option<&[ValueId]> {
+        self.cell_safe_loads
+            .get(cell.0 as usize)
+            .and_then(|o| o.as_deref())
+    }
+
+    #[inline]
+    pub(super) fn safe_cell_direct_reads(&self, cell: CellId) -> Option<&[ValueId]> {
+        self.cell_safe_direct_reads
+            .get(cell.0 as usize)
+            .and_then(|o| o.as_deref())
     }
 
     pub(super) fn uses_of<'a>(

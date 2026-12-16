@@ -24,6 +24,7 @@
 //!    - Every indirect type NOT in this set lowers writes through direct stores (zero
 //!      `_blk_get`, zero `_boxes` WeakMap lookup/insert).
 
+pub(crate) mod addr_free;
 pub(crate) mod array_identity;
 mod boxes;
 mod containers;
@@ -62,6 +63,7 @@ use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 use crate::plan::pod_flat::PodFlatPlan;
 
+pub use addr_free::AddrFreeRefParams;
 pub use boxes::direct_ref_copy_one_casts_with_pod_flat;
 pub use containers::{
     drop_targets_native_string, drop_targets_noop_native_vec, filter_smi_u32_fields_post_ssa,
@@ -298,6 +300,9 @@ pub struct HeapPlan {
     /// chunk views passed into pure leaf helpers (e.g. `#[inline(never)]` SIMD/ASCII kernels)
     /// can use zero-Proxy `TypedArray.prototype.subarray` instead of `__rt.array_ref`.
     pub identity_free_array_params: BTreeMap<JsName, u64>,
+    /// Inter-procedural reference/pointer parameters proven never to observe pointer address,
+    /// identity, ordering, arithmetic offset, or parent `_boxes` metadata.
+    pub addr_free_ref_params: AddrFreeRefParams,
     /// ZST field types (`ZstKey`) that both cross a `&Z -> *const Z` / `&raw` boundary and have
     /// their pointer address/provenance observed, requiring `place.rs::step_field` to preserve
     /// their enclosing container's byte-offset address via `__rt.box` + `__rt.scale`.
@@ -328,6 +333,10 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     packed_arr_vec_types: BTreeSet::new(),
     fat_str: false,
     identity_free_array_params: BTreeMap::new(),
+    addr_free_ref_params: AddrFreeRefParams {
+        no_addr_no_ret: BTreeMap::new(),
+        no_addr_may_ret: BTreeMap::new(),
+    },
     observed_zst_fields: BTreeSet::new(),
     all_zst_fields_observed: true,
 };
@@ -1040,6 +1049,7 @@ struct HeapReachState<'a, F> {
     addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
+    addr_free_ref_params: AddrFreeRefParams,
     scanned_funcs: BTreeSet<JsName>,
 }
 
@@ -1065,6 +1075,7 @@ pub(super) struct ReachOutcome {
     pub(super) addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
+    addr_free_ref_params: AddrFreeRefParams,
 }
 
 impl ReachOutcome {
@@ -1118,6 +1129,7 @@ impl ReachOutcome {
                 packed_arr_vec_types,
                 fat_str: self.fat_str,
                 identity_free_array_params: BTreeMap::new(),
+                addr_free_ref_params: self.addr_free_ref_params,
                 observed_zst_fields,
                 all_zst_fields_observed,
             },
@@ -1417,6 +1429,7 @@ impl<'a, F> HeapReachState<'a, F> {
             addr_taken_items: self.addr_taken_items,
             packed_arr_candidates: self.packed_arr_candidates,
             packed_arr_disqualified: self.packed_arr_disqualified,
+            addr_free_ref_params: self.addr_free_ref_params,
         }
     }
 }
@@ -1456,6 +1469,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
         addr_taken_items: BTreeSet::new(),
         packed_arr_candidates: BTreeSet::new(),
         packed_arr_disqualified: TrackedSet::default(),
+        addr_free_ref_params: AddrFreeRefParams::default(),
         scanned_funcs: BTreeSet::new(),
     };
 
@@ -1562,6 +1576,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             embedded_arr_vec_cache: EmbeddedArrVecCache,
         }
         let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
+        state.addr_free_ref_params = addr_free::compute_addr_free_ref_params(&jir_items);
         let skip_native_string = state.op_policy.native_string;
         let skip_native_vec = state.op_policy.native_vec;
         let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));

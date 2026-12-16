@@ -269,6 +269,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         packed_arr_vec_types: BTreeSet::from([vec_obj]),
         fat_str: false,
         identity_free_array_params: std::collections::BTreeMap::new(),
+        addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };

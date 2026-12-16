@@ -1,0 +1,2012 @@
+//! Whole-program inter-procedural address-free reference/pointer parameter analysis.
+//!
+//! Proves which function parameters (and `StandardOperation` call arguments) never observe their
+//! pointer address, identity, ordering, alignment, pointer-arithmetic offset, or enclosing
+//! `_boxes` parent-slot metadata—allowing `lower/js/place.rs` to elide `__rt._track_field` /
+//! `__rt._track_elem` and field-address metadata on hot borrows while preserving exact linear
+//! sub-object/element addresses everywhere addresses are actually observed.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RCallee, Root, ValueId};
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::{
+    BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, StandardOperation, UnaryOp,
+};
+use mires_object::jir::types::{AdtKind, IntWidth, TypeId, TypeKind, TypeTable, TypeWalk};
+use mires_object::object::ItemKind;
+
+use crate::analysis::reach::InterceptedOpPolicy;
+use crate::item::{JsName, LinkItem};
+use crate::lower::js::value;
+
+use super::boxes::{
+    canonicalize_field_ref_deps, solve_safe_field_ref_params_from_summaries, FieldRefCallDep,
+    FieldRefParamSummary, FieldRefUse, FnRefUses,
+};
+pub(crate) use super::boxes::{path_uses_value, target_is_dynamic};
+
+/// Single-argument address-observation classification for direct calls and [`StandardOperation`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StdOpArgAddrMode {
+    /// Argument is never address-observed, never escapes, and never flows into the return value.
+    NoAddrNoRet,
+    /// Argument is never address-observed or escaped, though it (or an inline projection /
+    /// by-value aggregate carrying it) may flow into the return value.
+    NoAddrMayRet,
+    /// Fail closed: argument may observe address/identity, perform pointer arithmetic, or escape.
+    MayObserveOrEscape,
+}
+
+/// Whole-program inter-procedural summary of reference/pointer parameters (`0..64`) proven never
+/// to observe their pointer address, identity, ordering, arithmetic offset, or parent `_boxes`
+/// metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddrFreeRefParams {
+    /// Bitmask of parameters proven address-free AND never flowing into the return value.
+    pub no_addr_no_ret: BTreeMap<JsName, u64>,
+    /// Bitmask of parameters proven address-free internally, though they may flow into the return.
+    pub no_addr_may_ret: BTreeMap<JsName, u64>,
+}
+
+impl AddrFreeRefParams {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.no_addr_no_ret.is_empty() && self.no_addr_may_ret.is_empty()
+    }
+
+    /// Queries the address-observation mode for `callee` at pre-ABI parameter index `arg_idx`.
+    #[inline]
+    pub(crate) fn lookup(&self, callee: &str, arg_idx: usize) -> StdOpArgAddrMode {
+        if arg_idx >= 64 {
+            return StdOpArgAddrMode::MayObserveOrEscape;
+        }
+        let bit = 1u64 << arg_idx;
+        if (self.no_addr_no_ret.get(callee).copied().unwrap_or(0) & bit) != 0 {
+            StdOpArgAddrMode::NoAddrNoRet
+        } else if (self.no_addr_may_ret.get(callee).copied().unwrap_or(0) & bit) != 0 {
+            StdOpArgAddrMode::NoAddrMayRet
+        } else {
+            StdOpArgAddrMode::MayObserveOrEscape
+        }
+    }
+}
+
+/// Whether `op` can be intercepted at call sites under any `InterceptedOpPolicy` configuration.
+pub(crate) const fn is_ever_intercepted_std_op(op: StandardOperation) -> bool {
+    const ALL_INTERCEPTED: InterceptedOpPolicy = InterceptedOpPolicy {
+        typed_heap: true,
+        rc_alloc_slice: true,
+        native_string: true,
+        native_vec: true,
+        fat_str: false,
+        skip_fast_str_hooks: true,
+    };
+    ALL_INTERCEPTED.is_intercepted_call_site(op)
+}
+
+/// Exhaustive single-source address-observation table for [`StandardOperation`] arguments.
+///
+/// Only operations whose lowered JS/runtime implementation is guaranteed never to read `_boxes`
+/// or `$bo`/`$ps`/`$f`/`$es` on `arg_idx` (and never to store `arg_idx` into escaping memory)
+/// return `NoAddrNoRet` / `NoAddrMayRet`. Every other operation fails closed.
+pub(crate) const fn std_op_addr_free_arg_mode(
+    op: StandardOperation,
+    arg_idx: usize,
+) -> StdOpArgAddrMode {
+    use StandardOperation as S;
+    use StdOpArgAddrMode as M;
+    match op {
+        // Receiver-only Vec / NativeVec operations: arg 0 is `&Vec` / `&mut Vec` (the header
+        // struct, whose buffer/slice/ptr returns point into the separate heap allocation, never
+        // into the `Vec` header itself). Element/slice arguments (`arg_idx >= 1`) may carry
+        // references that escape into the Vec, so they fail closed.
+        S::NativeVecCapacity
+        | S::NativeVecAsPtr
+        | S::NativeVecAsMutPtr
+        | S::NativeVecAsSlice
+        | S::NativeVecAsMutSlice
+        | S::NativeVecReserve
+        | S::NativeVecReserveExact
+        | S::NativeVecTryReserve
+        | S::NativeVecTryReserveExact
+        | S::NativeVecShrinkTo
+        | S::NativeVecTryShrinkTo
+        | S::NativeVecGrowOne
+        | S::NativeVecPush
+        | S::NativeVecPushMut
+        | S::NativeVecPop
+        | S::NativeVecIntoBoxedSlice
+        | S::VecAsSlice
+        | S::VecResize
+        | S::VecLen
+        | S::VecCapacity
+        | S::VecPush
+        | S::VecPushMut
+        | S::VecClear
+        | S::VecReserve
+        | S::VecReserveExact
+        | S::VecAsMutSlice
+        | S::VecPop
+        | S::VecIsEmpty
+        | S::VecRemove
+        | S::VecIndex
+        | S::VecIndexMut
+        | S::VecDrop
+        | S::VecShrinkToFit
+        | S::VecTruncate
+        | S::VecSwapRemove
+        | S::VecExtendFromSlice
+        | S::VecClone
+        | S::VecRangeIndex
+        | S::VecRangeIndexMut
+        | S::VecIter
+        | S::VecIterMut
+        | S::VecReplace
+        | S::SliceSwap => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Swaps two `Vec` headers in place without observing either header's address.
+        S::VecMemSwap => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Receiver-only String / NativeString operations (arg 0 is `&String`/`&mut String`).
+        S::NativeStrAsStr
+        | S::NativeStrLen
+        | S::NativeStrCapacity
+        | S::NativeStrClear
+        | S::NativeStrTruncate
+        | S::NativeStrReserve
+        | S::NativeStrShrinkTo
+        | S::NativeStrPush
+        | S::NativeStrToAsciiLowercase
+        | S::NativeStrToAsciiUppercase
+        | S::NativeStrRepeat
+        | S::NativeStrExtendWithin
+        | S::NativeStrFromStr
+        | S::StringAsStr
+        | S::StringLen
+        | S::StringCapacity
+        | S::StringPush
+        | S::StringClear
+        | S::StringDrop
+        | S::StringFmtWriteChar
+        | S::F64FromStr
+        | S::F32FromStr
+        | S::F64SpecToString
+        | S::IntToString
+        | S::BoolToString
+        | S::CharToString => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // String/str mutations copying bytes from a `&str` source without retaining its pointer.
+        S::NativeStrPushStr | S::NativeStrCloneFrom | S::StringPushStr | S::StringFmtWriteStr => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        S::NativeStrReplaceSlice => {
+            if arg_idx == 0 || arg_idx == 3 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Read-only str/byte-slice inspections and allocations copying bytes out.
+        S::StrToLowercase
+        | S::StrToUppercase
+        | S::StrLen
+        | S::StrIsCharBoundary
+        | S::StrStartsWith
+        | S::StrEndsWith
+        | S::StrFind
+        | S::StrRFind
+        | S::StrContains
+        | S::StrEq
+        | S::StrCmp
+        | S::StrPartialCmp
+        | S::StrIsAscii
+        | S::SliceIsAscii
+        | S::StrByteAt
+        | S::BstrEq
+        | S::BstrCmp
+        | S::BstrStartsWith
+        | S::BstrEndsWith
+        | S::BstrContains
+        | S::BstrFindChar
+        | S::BstrRfindChar
+        | S::BstrFindStr
+        | S::BstrRfindStr => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Subslice str ops: may return a subslice carrying arg 0's provenance under `fat_str`.
+        S::StrTrim
+        | S::StrTrimStart
+        | S::StrTrimEnd
+        | S::StrIndex
+        | S::StrGet
+        | S::StrSliceUnchecked => {
+            if arg_idx == 0 {
+                M::NoAddrMayRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        S::StrStripPrefix | S::StrStripSuffix => match arg_idx {
+            0 => M::NoAddrMayRet,
+            1 => M::NoAddrNoRet,
+            _ => M::MayObserveOrEscape,
+        },
+
+        // Native BTreeMap and iterator receivers: arg 0 is `&self`/`&mut self` (header struct;
+        // returned `&K`/`&V` point into heap map nodes, never into the map/iterator header).
+        // Key/value arguments fail closed so custom `Ord` impls or stored refs stay tracked.
+        S::BTreeMapLen
+        | S::BTreeMapIsEmpty
+        | S::BTreeMapClear
+        | S::BTreeMapContainsKey
+        | S::BTreeMapGet
+        | S::BTreeMapGetMut
+        | S::BTreeMapInsert
+        | S::BTreeMapRemove
+        | S::BTreeMapDrop
+        | S::BTreeMapIter
+        | S::BTreeMapKeys
+        | S::BTreeMapValues
+        | S::BTreeMapIntoIter
+        | S::BTreeMapClone
+        | S::BTreeMapIterNext
+        | S::BTreeMapIterNextBack
+        | S::BTreeMapIterSizeHint
+        | S::BTreeMapIterLen
+        | S::BTreeMapIterClone
+        | S::BTreeMapKeysNext
+        | S::BTreeMapKeysNextBack
+        | S::BTreeMapKeysSizeHint
+        | S::BTreeMapKeysLen
+        | S::BTreeMapKeysClone
+        | S::BTreeMapValuesNext
+        | S::BTreeMapValuesNextBack
+        | S::BTreeMapValuesSizeHint
+        | S::BTreeMapValuesLen
+        | S::BTreeMapValuesClone
+        | S::BTreeMapIntoIterNext
+        | S::BTreeMapIntoIterNextBack
+        | S::BTreeMapIntoIterSizeHint
+        | S::BTreeMapIntoIterLen
+        | S::BTreeMapIntoIterDrop => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Everything else fails closed (allocators, raw-parts conversions, formatters, sorts,
+        // `SliceToVec`, `BoxDrop`, `TypeId`, constructors with no ref args).
+        S::TypedAlloc
+        | S::TypedRealloc
+        | S::TypedDealloc
+        | S::BoxNew
+        | S::TypedDeallocRaw
+        | S::RcAllocSlice
+        | S::ArcAllocSlice
+        | S::NativeVecNew
+        | S::NativeVecWithCapacity
+        | S::NativeVecFromElemZeroed
+        | S::NativeVecFromArray
+        | S::NativeVecFromRawParts
+        | S::NativeStrNew
+        | S::NativeStrWithCapacity
+        | S::NativeStrFromVec
+        | S::NativeStrIntoBytes
+        | S::VecNew
+        | S::VecWithCapacity
+        | S::VecFromElem
+        | S::VecFromBoxArray
+        | S::SliceToVec
+        | S::StringNew
+        | S::StringWithCapacity
+        | S::BTreeMapNew
+        | S::BTreeMapIterDefault
+        | S::BTreeMapKeysDefault
+        | S::BTreeMapValuesDefault
+        | S::BTreeMapIntoIterDefault
+        | S::FormatArgsNew
+        | S::FormatArgumentNewDisplay
+        | S::FormatArgumentNewLowerHex
+        | S::FormatArgumentNewUpperHex
+        | S::FormatArgsToString
+        | S::StringFmtWriteFmt
+        | S::SliceSort
+        | S::SliceSortCmp
+        | S::BoxDrop
+        | S::TypeIdEq
+        | S::TypeIdPartialEq
+        | S::TypeIdPartialNe => M::MayObserveOrEscape,
+    }
+}
+
+/// Whether `ty` (after peeling transparent wrappers) is a reference or raw pointer.
+#[inline]
+pub(crate) fn is_ref_or_raw_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+    )
+}
+
+/// Whether a by-value `ty` may transitively contain a reference, raw pointer, function pointer,
+/// or opaque type (failing closed on missing descriptors or opaque ADTs).
+pub(crate) fn ty_may_contain_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    let mut found = false;
+    table.visit_types(ty, TypeWalk::ByValue, &mut |cur| {
+        if found {
+            return;
+        }
+        match table.get(cur).map(|d| &d.kind) {
+            Some(
+                TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Str
+                | TypeKind::Never
+                | TypeKind::FnDef { .. },
+            ) => {}
+            Some(
+                TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+                | TypeKind::Slice(_)
+                | TypeKind::Pattern(_)
+                | TypeKind::Closure { .. }
+                | TypeKind::Coroutine(_)
+                | TypeKind::CoroutineClosure { .. },
+            ) => {}
+            Some(TypeKind::Adt { kind, .. }) => {
+                if matches!(kind, mires_object::jir::types::AdtKind::Opaque) {
+                    found = true;
+                }
+            }
+            Some(
+                TypeKind::Reference { .. }
+                | TypeKind::RawPointer { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Opaque
+                | TypeKind::Foreign(_),
+            )
+            | None => {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+/// Whether `from -> to` is an array-reference/pointer to slice-reference/pointer unsizing
+/// coercion preserving rawness and element type `T`.
+pub(crate) fn is_array_to_slice_coercion(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    let (Some(fp), Some(tp)) = (
+        value::pointee_of(table, table.peeled(from)),
+        value::pointee_of(table, table.peeled(to)),
+    ) else {
+        return false;
+    };
+    matches!(
+        (
+            value::kind(table, table.peeled(fp)),
+            value::kind(table, table.peeled(tp)),
+        ),
+        (
+            Some(TypeKind::Array { element: fe, .. }),
+            Some(TypeKind::Slice(te)),
+        ) if same_repr_pointee(table, *fe, *te)
+    )
+}
+
+/// Unwraps a single-non-ZST-field union wrapper (e.g. `core::mem::MaybeUninit<T>`), returning
+/// the peeled type of that unique payload field.
+fn single_payload_union_field(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    let TypeKind::Adt {
+        kind: AdtKind::Union { fields, .. },
+        ..
+    } = value::kind(table, peeled)?
+    else {
+        return None;
+    };
+    let mut payload: Option<TypeId> = None;
+    for f in fields {
+        if table.is_zst(f.ty) {
+            continue;
+        }
+        if payload.is_some() {
+            return None;
+        }
+        payload = Some(table.peeled(f.ty));
+    }
+    payload
+}
+
+/// Whether `a` and `b` are representationally identical pointees for address-free pointer casts:
+/// same peeled type, `str <-> [u8]`, single-payload union wrapper (`MaybeUninit<T> <-> T`), or
+/// slices/same-length arrays of such pointees.
+fn same_repr_pointee(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
+    let ap = table.peeled(a);
+    let bp = table.peeled(b);
+    if ap == bp {
+        return true;
+    }
+    if single_payload_union_field(table, ap) == Some(bp)
+        || single_payload_union_field(table, bp) == Some(ap)
+    {
+        return true;
+    }
+    match (value::kind(table, ap), value::kind(table, bp)) {
+        (Some(TypeKind::Str), Some(TypeKind::Slice(e)))
+        | (Some(TypeKind::Slice(e)), Some(TypeKind::Str)) => matches!(
+            value::kind(table, table.peeled(*e)),
+            Some(TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            })
+        ),
+        (Some(TypeKind::Slice(ea)), Some(TypeKind::Slice(eb))) => {
+            same_repr_pointee(table, *ea, *eb)
+        }
+        (
+            Some(TypeKind::Array {
+                element: ea,
+                length: la,
+            }),
+            Some(TypeKind::Array {
+                element: eb,
+                length: lb,
+            }),
+        ) if la == lb => same_repr_pointee(table, *ea, *eb),
+        _ => false,
+    }
+}
+
+/// Whether a pointer/ref `PtrToPtr` or `Transmute` cast `from -> to` preserves rawness and
+/// storage without ever reading `_boxes`, `$bo`, or `$ps` (same-repr pointees, `str <-> [u8]`,
+/// `MaybeUninit<T> <-> T`, transparent `NonNull<T>` casts, and raw-only `*[T; N] -> *T`,
+/// `*[T] -> *T`, `*str -> *u8` decays).
+pub(crate) fn is_addr_free_same_raw_ptr_cast(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    let from_p = table.peeled(from);
+    let to_p = table.peeled(to);
+    if !is_ref_or_raw_ptr(table, from_p)
+        || !is_ref_or_raw_ptr(table, to_p)
+        || target_is_dynamic(table, to_p)
+        || value::is_raw(table, from_p) != value::is_raw(table, to_p)
+    {
+        return false;
+    }
+    let (Some(fp), Some(tp)) = (
+        value::pointee_of(table, from_p),
+        value::pointee_of(table, to_p),
+    ) else {
+        return false;
+    };
+    if same_repr_pointee(table, fp, tp) {
+        return true;
+    }
+    if value::is_raw(table, from_p) {
+        match value::kind(table, table.peeled(fp)) {
+            Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                return same_repr_pointee(table, *element, tp);
+            }
+            Some(TypeKind::Str) => {
+                return matches!(
+                    value::kind(table, table.peeled(tp)),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W8,
+                    })
+                );
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Classifies an `OpKind::Aggregate { ty, .. }` construction containing a tracked value.
+/// Returns `None` for fat-pointer constructors (`RawPointer` / `Reference`) and other opaque kinds.
+#[inline]
+pub(crate) fn aggregate_track_state(
+    table: &TypeTable,
+    ty: TypeId,
+    input_state: AddrTrackState,
+) -> Option<AddrTrackState> {
+    match table.get(ty).map(|d| &d.kind) {
+        Some(TypeKind::Adt { .. }) => {
+            if input_state == AddrTrackState::DirectRef && is_ref_or_raw_ptr(table, ty) {
+                Some(AddrTrackState::DirectRef)
+            } else {
+                Some(AddrTrackState::WrappedInAgg)
+            }
+        }
+        Some(TypeKind::Tuple(_) | TypeKind::Closure { .. }) => Some(AddrTrackState::WrappedInAgg),
+        _ => None,
+    }
+}
+
+/// Whether `name(args)` is `select_unpredictable(cond, a, b)` selecting `cur` as a branch value.
+#[inline]
+pub(crate) fn is_select_unpredictable_branch(
+    interns: &Interns,
+    name: mires_object::jir::interns::StrId,
+    args: &[ValueId],
+    cur: ValueId,
+) -> bool {
+    interns.str(name) == Some("select_unpredictable")
+        && args.len() == 3
+        && args[0] != cur
+        && (args[1] == cur || args[2] == cur)
+}
+
+/// Whether `op` is a safe single-element/metadata intrinsic that never reads `_boxes` or `$bo`
+/// on `cur` and never escapes `cur`.
+pub(crate) fn is_addr_free_intrinsic(
+    interns: &Interns,
+    name: mires_object::jir::interns::StrId,
+    args: &[ValueId],
+    cur: ValueId,
+) -> bool {
+    match interns.str(name) {
+        Some("typed_swap_nonoverlapping") => args.len() >= 2 && !args[2..].contains(&cur),
+        Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load") => {
+            args.len() == 1 && args[0] == cur
+        }
+        Some("write_via_move" | "volatile_store" | "unaligned_volatile_store") => {
+            args.len() == 2 && args[0] == cur && args[1] != cur
+        }
+        Some(
+            "forget" | "needs_drop" | "discriminant_value" | "size_of_val" | "align_of_val"
+            | "raw_eq",
+        ) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddrTrackState {
+    /// Value is directly a reference/pointer into the tracked place (or an inline sub-place).
+    DirectRef,
+    /// Value is a by-value aggregate (`Option<&T>`, `Result<&T, E>`, tuple) carrying a tracked ref.
+    WrappedInAgg,
+}
+
+impl AddrTrackState {
+    #[inline]
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::DirectRef => 1,
+            Self::WrappedInAgg => 2,
+        }
+    }
+}
+
+const MAX_SPECULATIVE_CALL_DEPTH: u8 = 4;
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "exhaustive two-state SSA worklist transfer function over OpKind variants"
+)]
+fn collect_addr_free_ref_deps(
+    uses: &FnRefUses<'_>,
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+    seed_state: AddrTrackState,
+    allow_return: bool,
+    depth: u8,
+    deps: &mut BTreeSet<FieldRefCallDep>,
+) -> bool {
+    let mut seen: Vec<u8> = vec![0; func.values.len()];
+    let mut seen_cells_direct: BTreeSet<CellId> = BTreeSet::new();
+    let mut seen_cells_wrapped: BTreeSet<CellId> = BTreeSet::new();
+    let mut queue: Vec<(ValueId, AddrTrackState)> = vec![(seed, seed_state)];
+
+    while let Some((v, state)) = queue.pop() {
+        let Some(slot) = seen.get_mut(v.0 as usize) else {
+            return false;
+        };
+        let mask = state.bit();
+        if (*slot & mask) != 0 {
+            continue;
+        }
+        *slot |= mask;
+
+        let Some(v_uses) = uses.val_uses.get(v.0 as usize) else {
+            return false;
+        };
+        for &use_site in v_uses {
+            match use_site {
+                FieldRefUse::EdgeArg(param) => queue.push((param, state)),
+                FieldRefUse::Return => {
+                    if !allow_return {
+                        return false;
+                    }
+                }
+                FieldRefUse::Escape => return false,
+                FieldRefUse::Op(op) => match state {
+                    AddrTrackState::WrappedInAgg => match &op.kind {
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == v => {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::WrappedInAgg));
+                            }
+                        }
+                        OpKind::Discriminant(base) if *base == v => {}
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::CellStore { cell, v: val } if *val == v => {
+                            let Some(Some(loads)) = uses.cell_safe_loads.get(cell.0 as usize)
+                            else {
+                                return false;
+                            };
+                            if seen_cells_wrapped.insert(*cell) {
+                                queue.extend(
+                                    loads.iter().map(|&l| (l, AddrTrackState::WrappedInAgg)),
+                                );
+                            }
+                        }
+                        OpKind::Aggregate { ty, .. } => {
+                            let Some(next) =
+                                aggregate_track_state(table, *ty, AddrTrackState::WrappedInAgg)
+                            else {
+                                return false;
+                            };
+                            if let Some(r) = op.result {
+                                queue.push((r, next));
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if is_select_unpredictable_branch(interns, *name, args, v) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::WrappedInAgg));
+                            }
+                        }
+                        OpKind::Field { base, .. } if *base == v => {
+                            if let Some(r) = op.result {
+                                let Some(r_ty) = func.ty(r) else {
+                                    return false;
+                                };
+                                if is_ref_or_raw_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::DirectRef));
+                                } else if ty_may_contain_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::WrappedInAgg));
+                                }
+                            }
+                        }
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } => {
+                            if !handle_call_dep(
+                                uses,
+                                func,
+                                table,
+                                interns,
+                                op.result,
+                                callee,
+                                args,
+                                semantic,
+                                v,
+                                AddrTrackState::WrappedInAgg,
+                                allow_return,
+                                depth,
+                                deps,
+                                &mut queue,
+                            ) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
+                    AddrTrackState::DirectRef => match &op.kind {
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == v => {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Deref(ptr) if *ptr == v => {}
+                        OpKind::StoreThrough { ptr, v: val } if *ptr == v && *val != v => {}
+                        OpKind::Discriminant(base) | OpKind::SetDiscriminant { base, .. }
+                            if *base == v => {}
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v: u,
+                            ..
+                        } if *u == v => {}
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Drop {
+                            root: Root::Value(rv),
+                            path,
+                            glue: DropGlue::Direct(drop_ref),
+                        } if *rv == v
+                            && path.first() == Some(&Proj::Deref)
+                            && !path_uses_value(path, v) =>
+                        {
+                            if path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
+                                // Drops an inner loaded pointer target (separate allocation).
+                            } else if let Some(callee_str) = interns.str(drop_ref.link_name) {
+                                deps.insert(FieldRefCallDep {
+                                    callee: JsName::new(callee_str.to_owned()),
+                                    arg_idx: 0,
+                                    needs_no_ret: false,
+                                });
+                            } else {
+                                return false;
+                            }
+                        }
+                        OpKind::CellStore { cell, v: val } if *val == v => {
+                            let Some(Some(reads)) =
+                                uses.cell_safe_direct_reads.get(cell.0 as usize)
+                            else {
+                                return false;
+                            };
+                            if seen_cells_direct.insert(*cell) {
+                                queue.extend(reads.iter().map(|&l| (l, AddrTrackState::DirectRef)));
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if *rv == v
+                            && path.first() == Some(&Proj::Deref)
+                            && !path_uses_value(path, v) =>
+                        {
+                            if path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
+                                // Dereferences an inner loaded pointer (separate allocation).
+                            } else if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Field { base, .. }
+                            if *base == v
+                                && matches!(
+                                    func.ty(v).and_then(|t| table.get(t)).map(|d| &d.kind),
+                                    Some(TypeKind::Adt { .. })
+                                ) =>
+                        {
+                            if let Some(r) = op.result {
+                                let Some(r_ty) = func.ty(r) else {
+                                    return false;
+                                };
+                                if is_ref_or_raw_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::DirectRef));
+                                } else if ty_may_contain_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::WrappedInAgg));
+                                }
+                            }
+                        }
+                        OpKind::Aggregate { ty, .. } => {
+                            let Some(next) =
+                                aggregate_track_state(table, *ty, AddrTrackState::DirectRef)
+                            else {
+                                return false;
+                            };
+                            if let Some(r) = op.result {
+                                queue.push((r, next));
+                            }
+                        }
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l,
+                            r: rhs,
+                            ..
+                        } if *l == v
+                            && *rhs != v
+                            && func.ty(v).is_some_and(|ty| value::is_raw(table, ty)) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::SliceView { ptr, len }
+                            if *ptr == v
+                                && *len != v
+                                && func.ty(v).is_some_and(|ty| value::is_raw(table, ty)) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: u,
+                            ..
+                        } if *u == v => {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: u,
+                            from,
+                            to,
+                        } if *u == v
+                            && !target_is_dynamic(table, *to)
+                            && value::is_raw(table, *from) == value::is_raw(table, *to)
+                            && (is_addr_free_same_raw_ptr_cast(table, *from, *to)
+                                || is_array_to_slice_coercion(table, *from, *to)) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::Transmute,
+                            v: u,
+                            from,
+                            to,
+                        } if *u == v && is_addr_free_same_raw_ptr_cast(table, *from, *to) => {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if is_select_unpredictable_branch(interns, *name, args, v) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if is_addr_free_intrinsic(interns, *name, args, v) => {}
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } => {
+                            if !handle_call_dep(
+                                uses,
+                                func,
+                                table,
+                                interns,
+                                op.result,
+                                callee,
+                                args,
+                                semantic,
+                                v,
+                                AddrTrackState::DirectRef,
+                                allow_return,
+                                depth,
+                                deps,
+                                &mut queue,
+                            ) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
+                },
+            }
+        }
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal worklist helper threading per-function use tables, call operands, and dependency accumulator"
+)]
+fn handle_call_dep(
+    uses: &FnRefUses<'_>,
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    result: Option<ValueId>,
+    callee: &RCallee,
+    args: &[ValueId],
+    semantic: &CallSemantic,
+    v: ValueId,
+    input_state: AddrTrackState,
+    allow_return: bool,
+    depth: u8,
+    deps: &mut BTreeSet<FieldRefCallDep>,
+    queue: &mut Vec<(ValueId, AddrTrackState)>,
+) -> bool {
+    if matches!(callee, RCallee::Indirect { function, .. } if *function == v) {
+        return false;
+    }
+    let mut std_may_ret = false;
+    let mut direct_arg_indices: Vec<u8> = Vec::new();
+    let mut matched_arg = false;
+    for (arg_idx, &arg) in args.iter().enumerate() {
+        if arg != v {
+            continue;
+        }
+        matched_arg = true;
+        match semantic {
+            CallSemantic::Standard(std_op) => {
+                // `std_op_addr_free_arg_mode` rules are verified for direct reference/pointer
+                // arguments only; by-value aggregates (`WrappedInAgg`) fail closed on intercepted
+                // standard operations and otherwise fall through to the callee's JIR summary.
+                let mode = if input_state == AddrTrackState::DirectRef {
+                    std_op_addr_free_arg_mode(*std_op, arg_idx)
+                } else {
+                    StdOpArgAddrMode::MayObserveOrEscape
+                };
+                match mode {
+                    StdOpArgAddrMode::NoAddrNoRet => {}
+                    StdOpArgAddrMode::NoAddrMayRet => {
+                        std_may_ret = true;
+                    }
+                    StdOpArgAddrMode::MayObserveOrEscape => {
+                        if is_ever_intercepted_std_op(*std_op) || arg_idx >= 64 {
+                            return false;
+                        }
+                        direct_arg_indices.push(arg_idx as u8);
+                    }
+                }
+            }
+            CallSemantic::Ordinary => {
+                if arg_idx >= 64 {
+                    return false;
+                }
+                direct_arg_indices.push(arg_idx as u8);
+            }
+            CallSemantic::GlobalAllocator | CallSemantic::RawParts | CallSemantic::Host(_) => {
+                return false;
+            }
+        }
+    }
+    if !matched_arg {
+        return false;
+    }
+
+    let result_state = match result {
+        None => None,
+        Some(r) => {
+            let Some(r_ty) = func.ty(r) else {
+                return false;
+            };
+            if is_ref_or_raw_ptr(table, r_ty) {
+                Some((r, AddrTrackState::DirectRef))
+            } else if ty_may_contain_ptr(table, r_ty) {
+                Some((r, AddrTrackState::WrappedInAgg))
+            } else {
+                None
+            }
+        }
+    };
+
+    if std_may_ret {
+        if let Some((r, st)) = result_state {
+            queue.push((r, st));
+        }
+    }
+
+    if direct_arg_indices.is_empty() {
+        return true;
+    }
+
+    let RCallee::Direct { link_name, .. } = callee else {
+        return false;
+    };
+    let Some(callee_str) = interns.str(*link_name) else {
+        return false;
+    };
+
+    let needs_no_ret = match result_state {
+        None => false,
+        Some((r, st)) => {
+            if depth < MAX_SPECULATIVE_CALL_DEPTH {
+                let mut sub_deps = BTreeSet::new();
+                if collect_addr_free_ref_deps(
+                    uses,
+                    func,
+                    table,
+                    interns,
+                    r,
+                    st,
+                    allow_return,
+                    depth + 1,
+                    &mut sub_deps,
+                ) {
+                    deps.extend(sub_deps);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        }
+    };
+
+    for arg_idx in direct_arg_indices {
+        deps.insert(FieldRefCallDep {
+            callee: JsName::new(callee_str.to_owned()),
+            arg_idx,
+            needs_no_ret,
+        });
+    }
+    true
+}
+
+fn extract_addr_free_ref_deps(
+    uses: &FnRefUses<'_>,
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+    seed_state: AddrTrackState,
+    allow_return: bool,
+) -> Option<Vec<FieldRefCallDep>> {
+    let mut deps = BTreeSet::new();
+    collect_addr_free_ref_deps(
+        uses,
+        func,
+        table,
+        interns,
+        seed,
+        seed_state,
+        allow_return,
+        0,
+        &mut deps,
+    )
+    .then(|| canonicalize_field_ref_deps(deps))
+}
+
+/// Extracts partition-serializable address-free parameter summaries for a single JIR function.
+pub(super) fn extract_func_addr_free_ref_param_summaries(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+) -> Vec<FieldRefParamSummary> {
+    if item.kind != ItemKind::Fn {
+        return Vec::new();
+    }
+    if matches!(
+        item.jir.body().and_then(|b| b.semantic()),
+        Some(BodySemantic::Standard(op)) if is_ever_intercepted_std_op(op)
+    ) {
+        return Vec::new();
+    }
+    let table = &interns.types;
+    let mut candidate_params: Vec<(usize, AddrTrackState)> = Vec::new();
+    for (i, &param) in func.params().iter().take(64).enumerate() {
+        let Some(ty) = func.ty(param) else {
+            continue;
+        };
+        if is_ref_or_raw_ptr(table, ty) {
+            candidate_params.push((i, AddrTrackState::DirectRef));
+        } else if ty_may_contain_ptr(table, ty) {
+            candidate_params.push((i, AddrTrackState::WrappedInAgg));
+        }
+    }
+    if candidate_params.is_empty() {
+        return Vec::new();
+    }
+    let uses = FnRefUses::build(func);
+    let mut out = Vec::new();
+    for (i, seed_state) in candidate_params {
+        let param = func.params()[i];
+        let Some(deps_may_ret) =
+            extract_addr_free_ref_deps(&uses, func, table, interns, param, seed_state, true)
+        else {
+            continue;
+        };
+        let deps_no_ret =
+            extract_addr_free_ref_deps(&uses, func, table, interns, param, seed_state, false);
+        out.push(FieldRefParamSummary {
+            param_idx: i as u8,
+            deps_may_ret,
+            deps_no_ret,
+        });
+    }
+    out
+}
+
+/// Solves the whole-program monotone greatest fixpoint over extracted per-function summaries.
+pub(super) fn solve_addr_free_ref_params_from_summaries<'a>(
+    items: impl IntoIterator<Item = (&'a JsName, &'a [FieldRefParamSummary])>,
+) -> AddrFreeRefParams {
+    let solved = solve_safe_field_ref_params_from_summaries(items);
+    AddrFreeRefParams {
+        no_addr_no_ret: solved.no_raw_no_ret,
+        no_addr_may_ret: solved.no_raw_may_ret,
+    }
+}
+
+/// Computes the whole-program [`AddrFreeRefParams`] over reachable JIR items in parallel, using
+/// the exact same summary extractor and greatest-fixpoint solver as ThinLTO `partition_facts`.
+pub(super) fn compute_addr_free_ref_params(
+    jir_items: &[(&JsName, &LinkItem, &Func, &Interns)],
+) -> AddrFreeRefParams {
+    if jir_items.is_empty() {
+        return AddrFreeRefParams::default();
+    }
+    let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len());
+    let chunk_size = jir_items.len().div_ceil(n_chunks);
+    let chunks: Vec<std::ops::Range<usize>> = (0..jir_items.len())
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(jir_items.len()))
+        .collect();
+    let partials: Vec<Vec<(&JsName, Vec<FieldRefParamSummary>)>> = crate::par::map(&chunks, |r| {
+        let mut local = Vec::new();
+        for &(name, item, func, interns) in &jir_items[r.clone()] {
+            let params = extract_func_addr_free_ref_param_summaries(item, func, interns);
+            if !params.is_empty() {
+                local.push((name, params));
+            }
+        }
+        local
+    });
+    let extracted: Vec<(&JsName, Vec<FieldRefParamSummary>)> =
+        partials.into_iter().flatten().collect();
+    solve_addr_free_ref_params_from_summaries(
+        extracted.iter().map(|(name, ps)| (*name, ps.as_slice())),
+    )
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "unit test builds synthetic multi-function JIR fixture covering positive and adversarial cases"
+)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use mires_jir_ssa::repr::{
+        Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RCallee, RTerm, Root, ValueDef,
+        ValueId,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::AllocatorProvider;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, CastKind, DefinitionId, FnBody,
+        ItemId, Signature, StandardOperation,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        PointerForm, TypeDescriptor, TypeId, TypeKind,
+    };
+    use mires_object::object::{ItemKind, Linkage};
+
+    use super::*;
+    use crate::item::LinkJir;
+
+    const O: OriginId = OriginId(0);
+
+    fn vdef(ty: TypeId) -> ValueDef {
+        ValueDef {
+            ty,
+            origin: O,
+            carrier: Carrier::Baseline,
+        }
+    }
+
+    fn mk_item(name: &str, interns: Arc<Interns>, local_hash: u64) -> LinkItem {
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash,
+            },
+            instantiation: 0,
+        };
+        let body = Body::Function(FnBody {
+            item: item_id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: TypeId(1),
+                abi: AbiSignature::default(),
+            },
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id));
+        let jir = LinkJir::from_decoded(
+            summary,
+            body,
+            OriginTable::empty(mires_object::jir::interns::StrId(0)),
+            interns,
+        );
+        LinkItem {
+            name: JsName::from(name),
+            kind: ItemKind::Fn,
+            crate_name: "app".to_owned(),
+            debug_path: format!("app::{name}"),
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            synthesized: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir,
+        }
+    }
+
+    fn mk_fn(
+        local_hash: u64,
+        args: Vec<TypeId>,
+        result: TypeId,
+        cells: Vec<CellDef>,
+        values: Vec<ValueDef>,
+        ops: Vec<Op>,
+        term: RTerm,
+    ) -> Func {
+        let params: Vec<ValueId> = (0..args.len()).map(|i| ValueId(i as u32)).collect();
+        Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: args,
+                result,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::from(cells),
+            values: IndexVec::from(values),
+            blocks: IndexVec::from(vec![RBlock {
+                params,
+                plain_ops: ops,
+                term,
+            }]),
+        }
+    }
+
+    #[test]
+    fn addr_free_ref_params_soundness_and_precision_matrix() {
+        let mut interns = Interns::default();
+        let s_inner = interns.intern_str("Inner");
+        let s_wrap = interns.intern_str("Wrap");
+        let s_x = interns.intern_str("x");
+        let s_r = interns.intern_str("r");
+        let s_fn_pure = interns.intern_str("pure_read");
+        let s_fn_addr = interns.intern_str("obs_addr");
+        let s_fn_rec_ok = interns.intern_str("rec_ok");
+        let s_fn_rec_bad = interns.intern_str("rec_bad");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_usize = TypeId(3);
+        let t_u8 = TypeId(4);
+        let t_inner = TypeId(10);
+        let t_ref_inner = TypeId(11);
+        let t_raw_inner = TypeId(12);
+        let t_raw_u8 = TypeId(13);
+        let t_arr_u32 = TypeId(14);
+        let t_raw_arr_u32 = TypeId(15);
+        let t_raw_u32 = TypeId(16);
+        let t_wrap_ref = TypeId(17);
+        let t_ref_ref_inner = TypeId(18);
+
+        let desc = |id, kind: TypeKind, size: u64, align: u64, indirect, peeled, ptr_form| {
+            let int = match &kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts {
+                    signed: *signed,
+                    width: *width,
+                }),
+                _ => None,
+            };
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(align.max(1)).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect: indirect,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: ptr_form,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+
+        interns.types.insert(desc(
+            t_unit,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            1,
+            false,
+            t_unit,
+            None,
+        ));
+        interns.types.insert(desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            4,
+            false,
+            t_u32,
+            None,
+        ));
+        interns.types.insert(desc(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            4,
+            false,
+            t_usize,
+            None,
+        ));
+        interns.types.insert(desc(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            1,
+            false,
+            t_u8,
+            None,
+        ));
+        interns.types.insert(desc(
+            t_inner,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_inner,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_x),
+                        ty: t_u32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            4,
+            true,
+            t_inner,
+            None,
+        ));
+        interns.types.insert(desc(
+            t_ref_inner,
+            TypeKind::Reference {
+                pointee: t_inner,
+                mutable: false,
+            },
+            4,
+            4,
+            false,
+            t_ref_inner,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            t_raw_inner,
+            TypeKind::RawPointer {
+                pointee: t_inner,
+                mutable: false,
+            },
+            4,
+            4,
+            false,
+            t_raw_inner,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            t_raw_u8,
+            TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: false,
+            },
+            4,
+            4,
+            false,
+            t_raw_u8,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            t_arr_u32,
+            TypeKind::Array {
+                element: t_u32,
+                length: 4,
+            },
+            16,
+            4,
+            true,
+            t_arr_u32,
+            None,
+        ));
+        interns.types.insert(desc(
+            t_raw_arr_u32,
+            TypeKind::RawPointer {
+                pointee: t_arr_u32,
+                mutable: false,
+            },
+            4,
+            4,
+            false,
+            t_raw_arr_u32,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            t_raw_u32,
+            TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: false,
+            },
+            4,
+            4,
+            false,
+            t_raw_u32,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            t_wrap_ref,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_r),
+                            ty: t_ref_inner,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            4,
+            true,
+            t_wrap_ref,
+            None,
+        ));
+        interns.types.insert(desc(
+            t_ref_ref_inner,
+            TypeKind::Reference {
+                pointee: t_ref_inner,
+                mutable: true,
+            },
+            4,
+            4,
+            false,
+            t_ref_ref_inner,
+            Some(PointerForm::Slot),
+        ));
+
+        let shared = Arc::new(interns);
+        let direct_callee = |local_hash, link_name| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash,
+                },
+                instantiation: 0,
+            },
+            link_name,
+        };
+
+        // 1. pure_read(p: &Inner) -> u32: Deref only => NoAddrNoRet
+        let f_pure = mk_fn(
+            1,
+            vec![t_ref_inner],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_ref_inner), vdef(t_inner)],
+            vec![Op::value(ValueId(1), O, OpKind::Deref(ValueId(0)))],
+            RTerm::Return(None),
+        );
+        // 2. ret_ref(p: &Inner) -> &Inner: returns p => NoAddrMayRet (NOT NoAddrNoRet)
+        let f_ret = mk_fn(
+            2,
+            vec![t_ref_inner],
+            t_ref_inner,
+            Vec::new(),
+            vec![vdef(t_ref_inner)],
+            Vec::new(),
+            RTerm::Return(Some(ValueId(0))),
+        );
+        // 3. obs_addr(p: &Inner) -> usize: PtrToInt => MayObserveOrEscape
+        let f_addr = mk_fn(
+            3,
+            vec![t_ref_inner],
+            t_usize,
+            Vec::new(),
+            vec![vdef(t_ref_inner), vdef(t_usize)],
+            vec![Op::value(
+                ValueId(1),
+                O,
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(0),
+                    from: t_ref_inner,
+                    to: t_usize,
+                },
+            )],
+            RTerm::Return(Some(ValueId(1))),
+        );
+        // 4. ref_to_raw_fail(p: &Inner): Cast(&Inner -> *const Inner) => MayObserveOrEscape
+        let f_ref_to_raw = mk_fn(
+            4,
+            vec![t_ref_inner],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_ref_inner), vdef(t_raw_inner), vdef(t_inner)],
+            vec![
+                Op::value(
+                    ValueId(1),
+                    O,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(0),
+                        from: t_ref_inner,
+                        to: t_raw_inner,
+                    },
+                ),
+                Op::value(ValueId(2), O, OpKind::Deref(ValueId(1))),
+            ],
+            RTerm::Return(None),
+        );
+        // 5. store_escape(dst: &mut &Inner, src: &Inner): *dst = src => dst is NoAddrNoRet, src fails
+        let f_store_escape = mk_fn(
+            5,
+            vec![t_ref_ref_inner, t_ref_inner],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_ref_ref_inner), vdef(t_ref_inner)],
+            vec![Op::effect(
+                O,
+                OpKind::StoreThrough {
+                    ptr: ValueId(0),
+                    v: ValueId(1),
+                },
+            )],
+            RTerm::Return(None),
+        );
+        // 6. cell_deref_ok(p: &Inner): CellStore + BorrowView(Cell(0), [Deref]) + Deref => NoAddrNoRet
+        let f_cell_deref_ok = mk_fn(
+            6,
+            vec![t_ref_inner],
+            t_unit,
+            vec![CellDef {
+                ty: t_ref_inner,
+                origin: O,
+                boxed: false,
+            }],
+            vec![vdef(t_ref_inner), vdef(t_ref_inner), vdef(t_inner)],
+            vec![
+                Op::effect(O, OpKind::CellAlloc(CellId(0))),
+                Op::effect(
+                    O,
+                    OpKind::CellStore {
+                        cell: CellId(0),
+                        v: ValueId(0),
+                    },
+                ),
+                Op::value(
+                    ValueId(1),
+                    O,
+                    OpKind::BorrowView {
+                        root: Root::Cell(CellId(0)),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                ),
+                Op::value(ValueId(2), O, OpKind::Deref(ValueId(1))),
+            ],
+            RTerm::Return(None),
+        );
+        // 7. cell_addr_taken(p: &Inner): CellStore + BorrowView(Cell(0), []) => MayObserveOrEscape
+        let f_cell_addr_taken = mk_fn(
+            7,
+            vec![t_ref_inner],
+            t_unit,
+            vec![CellDef {
+                ty: t_ref_inner,
+                origin: O,
+                boxed: false,
+            }],
+            vec![vdef(t_ref_inner), vdef(t_ref_ref_inner)],
+            vec![
+                Op::effect(O, OpKind::CellAlloc(CellId(0))),
+                Op::effect(
+                    O,
+                    OpKind::CellStore {
+                        cell: CellId(0),
+                        v: ValueId(0),
+                    },
+                ),
+                Op::value(
+                    ValueId(1),
+                    O,
+                    OpKind::BorrowView {
+                        root: Root::Cell(CellId(0)),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                ),
+            ],
+            RTerm::Return(None),
+        );
+        // 8. wrap_ok(w: Wrap) -> WrappedInAgg field 0 passed to pure_read => NoAddrNoRet
+        let f_wrap_ok = mk_fn(
+            8,
+            vec![t_wrap_ref],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_wrap_ref), vdef(t_ref_inner)],
+            vec![
+                Op::value(
+                    ValueId(1),
+                    O,
+                    OpKind::Field {
+                        base: ValueId(0),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                Op::effect(
+                    O,
+                    OpKind::Call {
+                        callee: direct_callee(1, s_fn_pure),
+                        args: vec![ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            RTerm::Return(None),
+        );
+        // 9. wrap_bad(w: Wrap) -> WrappedInAgg field 0 passed to obs_addr => MayObserveOrEscape
+        let f_wrap_bad = mk_fn(
+            9,
+            vec![t_wrap_ref],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_wrap_ref), vdef(t_ref_inner), vdef(t_usize)],
+            vec![
+                Op::value(
+                    ValueId(1),
+                    O,
+                    OpKind::Field {
+                        base: ValueId(0),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                Op::value(
+                    ValueId(2),
+                    O,
+                    OpKind::Call {
+                        callee: direct_callee(3, s_fn_addr),
+                        args: vec![ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            RTerm::Return(None),
+        );
+        // 10. raw_arr_offset_ok(p: *const [u32; 4], idx: usize): PtrToPtr(*[u32;4]->*u32) + Offset + Deref => NoAddrNoRet
+        let f_raw_arr_ok = mk_fn(
+            10,
+            vec![t_raw_arr_u32, t_usize],
+            t_unit,
+            Vec::new(),
+            vec![
+                vdef(t_raw_arr_u32),
+                vdef(t_usize),
+                vdef(t_raw_u32),
+                vdef(t_raw_u32),
+                vdef(t_u32),
+            ],
+            vec![
+                Op::value(
+                    ValueId(2),
+                    O,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_raw_arr_u32,
+                        to: t_raw_u32,
+                    },
+                ),
+                Op::value(
+                    ValueId(3),
+                    O,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: ValueId(2),
+                        r: ValueId(1),
+                        ty: t_raw_u32,
+                    },
+                ),
+                Op::value(ValueId(4), O, OpKind::Deref(ValueId(3))),
+            ],
+            RTerm::Return(None),
+        );
+        // 11. raw_cross_type_fail(p: *const Inner): PtrToPtr(*const Inner -> *const u8) => MayObserveOrEscape
+        let f_raw_cross_fail = mk_fn(
+            11,
+            vec![t_raw_inner],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_raw_inner), vdef(t_raw_u8), vdef(t_u8)],
+            vec![
+                Op::value(
+                    ValueId(1),
+                    O,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_raw_inner,
+                        to: t_raw_u8,
+                    },
+                ),
+                Op::value(ValueId(2), O, OpKind::Deref(ValueId(1))),
+            ],
+            RTerm::Return(None),
+        );
+        // 12 & 13. Self-recursive pure vs self-recursive addr-observing
+        let f_rec_ok = mk_fn(
+            12,
+            vec![t_ref_inner],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_ref_inner)],
+            vec![Op::effect(
+                O,
+                OpKind::Call {
+                    callee: direct_callee(12, s_fn_rec_ok),
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            )],
+            RTerm::Return(None),
+        );
+        let f_rec_bad = mk_fn(
+            13,
+            vec![t_ref_inner],
+            t_unit,
+            Vec::new(),
+            vec![vdef(t_ref_inner), vdef(t_usize)],
+            vec![
+                Op::effect(
+                    O,
+                    OpKind::Call {
+                        callee: direct_callee(13, s_fn_rec_bad),
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+                Op::value(
+                    ValueId(1),
+                    O,
+                    OpKind::Call {
+                        callee: direct_callee(3, s_fn_addr),
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            RTerm::Return(None),
+        );
+
+        let entries: Vec<(JsName, LinkItem, Func)> = vec![
+            (
+                JsName::from("pure_read"),
+                mk_item("pure_read", shared.clone(), 1),
+                f_pure,
+            ),
+            (
+                JsName::from("ret_ref"),
+                mk_item("ret_ref", shared.clone(), 2),
+                f_ret,
+            ),
+            (
+                JsName::from("obs_addr"),
+                mk_item("obs_addr", shared.clone(), 3),
+                f_addr,
+            ),
+            (
+                JsName::from("ref_to_raw_fail"),
+                mk_item("ref_to_raw_fail", shared.clone(), 4),
+                f_ref_to_raw,
+            ),
+            (
+                JsName::from("store_escape"),
+                mk_item("store_escape", shared.clone(), 5),
+                f_store_escape,
+            ),
+            (
+                JsName::from("cell_deref_ok"),
+                mk_item("cell_deref_ok", shared.clone(), 6),
+                f_cell_deref_ok,
+            ),
+            (
+                JsName::from("cell_addr_taken"),
+                mk_item("cell_addr_taken", shared.clone(), 7),
+                f_cell_addr_taken,
+            ),
+            (
+                JsName::from("wrap_ok"),
+                mk_item("wrap_ok", shared.clone(), 8),
+                f_wrap_ok,
+            ),
+            (
+                JsName::from("wrap_bad"),
+                mk_item("wrap_bad", shared.clone(), 9),
+                f_wrap_bad,
+            ),
+            (
+                JsName::from("raw_arr_ok"),
+                mk_item("raw_arr_ok", shared.clone(), 10),
+                f_raw_arr_ok,
+            ),
+            (
+                JsName::from("raw_cross_fail"),
+                mk_item("raw_cross_fail", shared.clone(), 11),
+                f_raw_cross_fail,
+            ),
+            (
+                JsName::from("rec_ok"),
+                mk_item("rec_ok", shared.clone(), 12),
+                f_rec_ok,
+            ),
+            (
+                JsName::from("rec_bad"),
+                mk_item("rec_bad", shared.clone(), 13),
+                f_rec_bad,
+            ),
+        ];
+        let refs: Vec<(&JsName, &LinkItem, &Func, &Interns)> = entries
+            .iter()
+            .map(|(n, it, f)| (n, it, f, shared.as_ref()))
+            .collect();
+        let solved = compute_addr_free_ref_params(&refs);
+
+        assert_eq!(solved.lookup("pure_read", 0), StdOpArgAddrMode::NoAddrNoRet);
+        assert_eq!(solved.lookup("ret_ref", 0), StdOpArgAddrMode::NoAddrMayRet);
+        assert_eq!(
+            solved.lookup("obs_addr", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(
+            solved.lookup("ref_to_raw_fail", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(
+            solved.lookup("store_escape", 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("store_escape", 1),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(
+            solved.lookup("cell_deref_ok", 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("cell_addr_taken", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(solved.lookup("wrap_ok", 0), StdOpArgAddrMode::NoAddrNoRet);
+        assert_eq!(
+            solved.lookup("wrap_bad", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(
+            solved.lookup("raw_arr_ok", 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("raw_cross_fail", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(solved.lookup("rec_ok", 0), StdOpArgAddrMode::NoAddrNoRet);
+        assert_eq!(
+            solved.lookup("rec_bad", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(
+            solved.lookup("unknown_fn", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+
+        // Spot-check single-source StandardOperation table boundaries.
+        assert_eq!(
+            std_op_addr_free_arg_mode(StandardOperation::VecLen, 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            std_op_addr_free_arg_mode(StandardOperation::VecPush, 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            std_op_addr_free_arg_mode(StandardOperation::VecPush, 1),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(
+            std_op_addr_free_arg_mode(StandardOperation::StrTrim, 0),
+            StdOpArgAddrMode::NoAddrMayRet
+        );
+        assert_eq!(
+            std_op_addr_free_arg_mode(StandardOperation::TypedAlloc, 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+    }
+}

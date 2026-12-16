@@ -2329,6 +2329,19 @@ impl<'a> JsCx<'a> {
 
     /// `&place` / `&mut place` (`place.rs::codegen_ref`).
     pub fn borrow_view(&mut self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
+        self.borrow_view_for(None, root, path, mutable)
+    }
+
+    /// Like [`Self::borrow_view`], carrying the defining SSA [`ValueId`] when available so
+    /// address-observation analysis inspects only this borrow's uses rather than unioning all
+    /// identical-path borrows in the function.
+    pub(in crate::lower::js) fn borrow_view_for(
+        &mut self,
+        result: Option<ValueId>,
+        root: &Root,
+        path: &[Proj],
+        mutable: bool,
+    ) -> Res<Expr> {
         if !mutable {
             if let Root::Cell(cell) = root {
                 if path.is_empty() && self.is_unboxed_map_key_cell(*cell) {
@@ -2340,7 +2353,10 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        let track_addr = self.borrow_view_may_observe_addr(root, path, mutable);
+        let track_addr = match result {
+            Some(r) => !path.is_empty() && self.view_may_observe_addr(&[r]),
+            None => self.borrow_view_may_observe_addr(root, path, mutable),
+        };
         let walk = self.walk_place_with(root, path, track_addr)?;
         if value::is_str(self.table, walk.ty) {
             return Ok(match (walk.meta, mutable) {
@@ -4153,6 +4169,378 @@ mod tests {
         assert!(
             elem_js.contains("__rt._track_elem(") && elem_js.contains(", 1, 24)"),
             "addr-observing indirect array borrow must emit _track_elem: {elem_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds JIR struct/borrow fixture for AddrFreeRefParams lowering"
+    )]
+    fn borrow_view_for_respects_addr_free_ref_params_and_tracks_may_ret_ptr_to_int() {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{RBlock, RCallee, RTerm, ValueDef};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, CastKind, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            PointerForm, TypeDescriptor, TypeKind,
+        };
+
+        let mut interns = Interns::default();
+        let s_inner = interns.intern_str("Inner");
+        let s_outer = interns.intern_str("Outer");
+        let s_a = interns.intern_str("a");
+        let s_pad = interns.intern_str("pad");
+        let s_inner_f = interns.intern_str("inner");
+        let s_no_ret = interns.intern_str("safe_no_ret");
+        let s_may_ret = interns.intern_str("safe_may_ret");
+        let s_unknown = interns.intern_str("unknown_callee");
+
+        const T_UNIT: TypeId = TypeId(1);
+        const T_U32: TypeId = TypeId(2);
+        const T_USIZE: TypeId = TypeId(3);
+        const T_INNER: TypeId = TypeId(4);
+        const T_OUTER: TypeId = TypeId(5);
+        const T_REF_INNER: TypeId = TypeId(6);
+        const T_REF_OUTER: TypeId = TypeId(7);
+
+        let desc = |id, kind: TypeKind, size: u64, align: u64, indirect, ptr_form| {
+            let int = match &kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts {
+                    signed: *signed,
+                    width: *width,
+                }),
+                _ => None,
+            };
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(align.max(1)).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect: indirect,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: ptr_form,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+        interns
+            .types
+            .insert(desc(T_UNIT, TypeKind::Tuple(Vec::new()), 0, 1, false, None));
+        interns.types.insert(desc(
+            T_U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            4,
+            false,
+            None,
+        ));
+        interns.types.insert(desc(
+            T_USIZE,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            4,
+            false,
+            None,
+        ));
+        let inner_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_a),
+            ty: T_U32,
+            offset: 0,
+        }];
+        let mut inner_desc = desc(
+            T_INNER,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 801,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_inner,
+                    fields: inner_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            4,
+            true,
+            None,
+        );
+        inner_desc.js.fields = inner_fields;
+        interns.types.insert(inner_desc);
+        let outer_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_pad),
+                ty: T_U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_inner_f),
+                ty: T_INNER,
+                offset: 8,
+            },
+        ];
+        let mut outer_desc = desc(
+            T_OUTER,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 802,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_outer,
+                    fields: outer_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            4,
+            true,
+            None,
+        );
+        outer_desc.js.fields = outer_fields;
+        interns.types.insert(outer_desc);
+        interns.types.insert(desc(
+            T_REF_INNER,
+            TypeKind::Reference {
+                pointee: T_INNER,
+                mutable: false,
+            },
+            4,
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            T_REF_OUTER,
+            TypeKind::Reference {
+                pointee: T_OUTER,
+                mutable: false,
+            },
+            4,
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+
+        let vdef = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: mires_jir_ssa::repr::Carrier::Baseline,
+        };
+        let path_inner = vec![
+            Proj::Deref,
+            Proj::Field {
+                field: 1,
+                ty: T_INNER,
+            },
+        ];
+        let direct = |h, link_name| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: h,
+                },
+                instantiation: 0,
+            },
+            link_name,
+        };
+
+        // v1 = &(*outer).inner -> safe_no_ret(v1)                       => elide _track_field
+        // v2 = &(*outer).inner -> safe_may_ret(v2) -> v3 -> Deref(v3)   => elide _track_field
+        // v5 = &(*outer).inner -> safe_may_ret(v5) -> v6 -> PtrToInt    => MUST emit _track_field
+        // v8 = &(*outer).inner -> unknown_callee(v8)                    => MUST emit _track_field
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 800,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_REF_OUTER],
+                result: T_USIZE,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(T_REF_OUTER), // v0
+                vdef(T_REF_INNER), // v1
+                vdef(T_REF_INNER), // v2
+                vdef(T_REF_INNER), // v3
+                vdef(T_INNER),     // v4
+                vdef(T_REF_INNER), // v5
+                vdef(T_REF_INNER), // v6
+                vdef(T_USIZE),     // v7
+                vdef(T_REF_INNER), // v8
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_inner.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::effect(
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: direct(810, s_no_ret),
+                            args: vec![ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_inner.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: direct(811, s_may_ret),
+                            args: vec![ValueId(2)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    Op::value(ValueId(4), OriginId(0), OpKind::Deref(ValueId(3))),
+                    Op::value(
+                        ValueId(5),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_inner.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(6),
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: direct(811, s_may_ret),
+                            args: vec![ValueId(5)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(7),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(6),
+                            from: T_REF_INNER,
+                            to: T_USIZE,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(8),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_inner.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::effect(
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: direct(812, s_unknown),
+                            args: vec![ValueId(8)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(7))),
+            }]),
+        };
+
+        let mut heap = crate::analysis::heap::HeapPlan::default();
+        heap.addr_free_ref_params
+            .no_addr_no_ret
+            .insert(JsName::from("safe_no_ret"), 1);
+        heap.addr_free_ref_params
+            .no_addr_may_ret
+            .insert(JsName::from("safe_may_ret"), 1);
+
+        let opts = crate::opts::Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("addr_free_borrow_test"), None);
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                heap: Some(&heap),
+                ..ProgramPlans::default()
+            },
+        );
+
+        let render = |cx: &mut super::super::JsCx<'_>, v| {
+            jsast::expr_to_string(
+                &cx.borrow_view_for(Some(v), &Root::Value(ValueId(0)), &path_inner, false)
+                    .expect("borrow_view_for"),
+            )
+        };
+
+        let js_no_ret = render(&mut cx, ValueId(1));
+        assert!(
+            !js_no_ret.contains("__rt._track_field("),
+            "NoAddrNoRet callee must elide _track_field: {js_no_ret}"
+        );
+        let js_may_ret_ok = render(&mut cx, ValueId(2));
+        assert!(
+            !js_may_ret_ok.contains("__rt._track_field("),
+            "NoAddrMayRet callee with local-deref-only return must elide _track_field: {js_may_ret_ok}"
+        );
+        let js_may_ret_obs = render(&mut cx, ValueId(5));
+        assert!(
+            js_may_ret_obs.contains("__rt._track_field("),
+            "NoAddrMayRet callee whose return feeds PtrToInt must keep _track_field: {js_may_ret_obs}"
+        );
+        let js_unknown = render(&mut cx, ValueId(8));
+        assert!(
+            js_unknown.contains("__rt._track_field("),
+            "unverified callee must fail closed and emit _track_field: {js_unknown}"
         );
     }
 }

@@ -40,6 +40,9 @@ use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 use crate::plan::pod_flat::PodFlatPlan;
 
+use super::addr_free::{
+    extract_func_addr_free_ref_param_summaries, solve_addr_free_ref_params_from_summaries,
+};
 use super::boxes::{
     apply_pending_field_slot_borrows, extract_func_field_ref_param_summaries,
     scan_func_for_boxes_partition, solve_safe_field_ref_params_from_summaries, zst_key_of,
@@ -57,8 +60,8 @@ use super::isolation::{func_has_byte_retype_candidate, func_has_rc_retype};
 use super::{
     dead_inline_intrinsic_fallbacks, debug_enabled, is_global_alloc_impl_item,
     is_raw_alloc_shim_name, is_rc_or_sync_item, item_std_op, non_adt_box_key,
-    scan_func_for_int_to_ptr, HeapAnalysis, HeapPlan, NonAdtBoxKey, NonAdtElemKey, RawAllocReach,
-    TypedHeapMode, ZstKey,
+    scan_func_for_int_to_ptr, AddrFreeRefParams, HeapAnalysis, HeapPlan, NonAdtBoxKey,
+    NonAdtElemKey, RawAllocReach, TypedHeapMode, ZstKey,
 };
 
 const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -206,7 +209,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 3;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 4;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -455,6 +458,7 @@ struct ItemHeapFact {
     packed_arr_disqualified: Vec<TypeId>,
     box_acc: Option<Box<CompactBoxScanAcc>>,
     field_ref_params: Vec<PartFieldRefParamSummary>,
+    addr_free_ref_params: Vec<PartFieldRefParamSummary>,
     pending_field_slot_borrows: Vec<PartPendingFieldSlotBorrow>,
 }
 
@@ -625,6 +629,7 @@ type WireItemExtra = (
     Vec<u32>,
     Vec<u32>,
     Option<WireBoxScanAcc>,
+    Vec<WireFieldRefParamSummary>,
     Vec<WireFieldRefParamSummary>,
     Vec<WirePendingFieldSlotBorrow>,
 );
@@ -1113,6 +1118,45 @@ fn decode_field_ref_dep(
     })
 }
 
+fn encode_param_summaries(params: &[PartFieldRefParamSummary]) -> Vec<WireFieldRefParamSummary> {
+    params
+        .iter()
+        .map(|p| {
+            (
+                p.param_idx,
+                p.deps_may_ret
+                    .iter()
+                    .map(|&d| encode_field_ref_dep(d))
+                    .collect(),
+                p.deps_no_ret
+                    .as_ref()
+                    .map(|deps| deps.iter().map(|&d| encode_field_ref_dep(d)).collect()),
+            )
+        })
+        .collect()
+}
+
+fn decode_param_summaries(
+    raw: Vec<WireFieldRefParamSummary>,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<Vec<PartFieldRefParamSummary>> {
+    try_map_vec(raw, |(param_idx, may_raw, no_raw)| {
+        if param_idx >= 64 {
+            return None;
+        }
+        let deps_may_ret = try_map_vec(may_raw, |d| decode_field_ref_dep(d, resolver))?;
+        let deps_no_ret = match no_raw {
+            Some(v) => Some(try_map_vec(v, |d| decode_field_ref_dep(d, resolver))?),
+            None => None,
+        };
+        Some(PartFieldRefParamSummary {
+            param_idx,
+            deps_may_ret,
+            deps_no_ret,
+        })
+    })
+}
+
 impl PartitionHeapFacts {
     /// Serializes these partition heap/byte-view facts into a compact, deterministic postcard byte
     /// vector.
@@ -1156,21 +1200,8 @@ impl PartitionHeapFacts {
                     item.box_acc
                         .as_deref()
                         .map(|acc| encode_box_acc(acc, &mut pools)),
-                    item.field_ref_params
-                        .iter()
-                        .map(|p| {
-                            (
-                                p.param_idx,
-                                p.deps_may_ret
-                                    .iter()
-                                    .map(|&d| encode_field_ref_dep(d))
-                                    .collect(),
-                                p.deps_no_ret.as_ref().map(|deps| {
-                                    deps.iter().map(|&d| encode_field_ref_dep(d)).collect()
-                                }),
-                            )
-                        })
-                        .collect(),
+                    encode_param_summaries(&item.field_ref_params),
+                    encode_param_summaries(&item.addr_free_ref_params),
                     item.pending_field_slot_borrows
                         .iter()
                         .map(|b| {
@@ -1330,6 +1361,7 @@ fn decode_item_heap_fact(
         packed_disq_raw,
         box_acc_raw,
         field_params_raw,
+        addr_free_params_raw,
         pending_borrows_raw,
     ) = extra;
 
@@ -1362,21 +1394,8 @@ fn decode_item_heap_fact(
         Some(raw) => Some(Box::new(decode_box_acc(raw, resolver)?)),
         None => None,
     };
-    let field_ref_params = try_map_vec(field_params_raw, |(param_idx, may_raw, no_raw)| {
-        if param_idx >= 64 {
-            return None;
-        }
-        let deps_may_ret = try_map_vec(may_raw, |d| decode_field_ref_dep(d, resolver))?;
-        let deps_no_ret = match no_raw {
-            Some(v) => Some(try_map_vec(v, |d| decode_field_ref_dep(d, resolver))?),
-            None => None,
-        };
-        Some(PartFieldRefParamSummary {
-            param_idx,
-            deps_may_ret,
-            deps_no_ret,
-        })
-    })?;
+    let field_ref_params = decode_param_summaries(field_params_raw, resolver)?;
+    let addr_free_ref_params = decode_param_summaries(addr_free_params_raw, resolver)?;
     let pending_field_slot_borrows =
         try_map_vec(pending_borrows_raw, |(key_raw, cont_raw, deps_raw)| {
             let key = decode_field_slot_key(key_raw, resolver)?;
@@ -1403,6 +1422,7 @@ fn decode_item_heap_fact(
         packed_arr_disqualified,
         box_acc,
         field_ref_params,
+        addr_free_ref_params,
         pending_field_slot_borrows,
     })
 }
@@ -2044,6 +2064,10 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 extract_func_field_ref_param_summaries(item, func, interns),
                 &mut str_pool,
             );
+            let addr_free_ref_params = intern_field_ref_params(
+                extract_func_addr_free_ref_param_summaries(item, func, interns),
+                &mut str_pool,
+            );
             let pending_field_slot_borrows =
                 intern_pending_field_slot_borrows(pending_borrows, &mut str_pool);
 
@@ -2061,6 +2085,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 packed_arr_disqualified: packed_disq.into_iter().collect(),
                 box_acc: (!acc.is_empty()).then(|| Box::new(CompactBoxScanAcc::from_box_acc(&acc))),
                 field_ref_params,
+                addr_free_ref_params,
                 pending_field_slot_borrows,
             });
         } else {
@@ -2093,6 +2118,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 packed_arr_disqualified: packed_disq.into_iter().collect(),
                 box_acc: None,
                 field_ref_params: Vec::new(),
+                addr_free_ref_params: Vec::new(),
                 pending_field_slot_borrows: Vec::new(),
             });
         }
@@ -2897,9 +2923,10 @@ fn dep_satisfied_dense(
     (mask & bit) != 0
 }
 
-fn solve_safe_field_ref_params_dense(
+fn solve_param_summaries_dense(
     index: &DenseHeapIndex<'_>,
     reachable_jir_list: &[u32],
+    params_of: impl Fn(&ItemHeapFact) -> &[PartFieldRefParamSummary],
 ) -> (Vec<u64>, Vec<u64>) {
     let n = index.items.len();
     let mut no_raw_no_ret: Vec<u64> = vec![0; n];
@@ -2907,7 +2934,7 @@ fn solve_safe_field_ref_params_dense(
     let mut active_fns: Vec<u32> = Vec::new();
 
     for &idx in reachable_jir_list {
-        let params = &index.items[idx as usize].fact.field_ref_params;
+        let params = params_of(index.items[idx as usize].fact);
         if params.is_empty() {
             continue;
         }
@@ -2946,7 +2973,7 @@ fn solve_safe_field_ref_params_dense(
             let str_map = &index.part_str_maps[item.part_idx as usize];
             let mut next_may = cur_may;
             let mut next_no = cur_no;
-            for p in &item.fact.field_ref_params {
+            for p in params_of(item.fact) {
                 if p.param_idx >= 64 {
                     continue;
                 }
@@ -2981,6 +3008,83 @@ fn solve_safe_field_ref_params_dense(
     }
 
     (no_raw_no_ret, no_raw_may_ret)
+}
+
+fn solve_safe_field_ref_params_dense(
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+) -> (Vec<u64>, Vec<u64>) {
+    solve_param_summaries_dense(index, reachable_jir_list, |f| &f.field_ref_params)
+}
+
+fn solve_addr_free_ref_params_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+) -> AddrFreeRefParams {
+    if reachable_jir_list.is_empty() {
+        return AddrFreeRefParams::default();
+    }
+    let (no_addr_no_ret_vec, no_addr_may_ret_vec) =
+        solve_param_summaries_dense(index, reachable_jir_list, |f| &f.addr_free_ref_params);
+    let mut no_addr_no_ret = BTreeMap::new();
+    let mut no_addr_may_ret = BTreeMap::new();
+    for &idx in reachable_jir_list {
+        let no_mask = no_addr_no_ret_vec[idx as usize];
+        let may_mask = no_addr_may_ret_vec[idx as usize];
+        if no_mask != 0 || may_mask != 0 {
+            let name = index.items[idx as usize].name;
+            if no_mask != 0 {
+                no_addr_no_ret.insert(name.clone(), no_mask);
+            }
+            if may_mask != 0 {
+                no_addr_may_ret.insert(name.clone(), may_mask);
+            }
+        }
+    }
+    let result = AddrFreeRefParams {
+        no_addr_no_ret,
+        no_addr_may_ret,
+    };
+
+    if cfg!(debug_assertions) && reachable_jir_list.len() <= 16 {
+        let mut owned_summaries: Vec<(&JsName, Vec<FieldRefParamSummary>)> = Vec::new();
+        for &idx in reachable_jir_list {
+            let item = &index.items[idx as usize];
+            if item.fact.addr_free_ref_params.is_empty() {
+                continue;
+            }
+            let pool = &facts[item.part_idx as usize].str_pool;
+            let to_dep = |d: PartFieldRefCallDep| FieldRefCallDep {
+                callee: pool[d.callee as usize].clone(),
+                arg_idx: d.arg_idx,
+                needs_no_ret: d.needs_no_ret,
+            };
+            let params = item
+                .fact
+                .addr_free_ref_params
+                .iter()
+                .map(|p| FieldRefParamSummary {
+                    param_idx: p.param_idx,
+                    deps_may_ret: p.deps_may_ret.iter().copied().map(to_dep).collect(),
+                    deps_no_ret: p
+                        .deps_no_ret
+                        .as_ref()
+                        .map(|ds| ds.iter().copied().map(to_dep).collect()),
+                })
+                .collect();
+            owned_summaries.push((item.name, params));
+        }
+        let ref_result = solve_addr_free_ref_params_from_summaries(
+            owned_summaries.iter().map(|(n, ps)| (*n, ps.as_slice())),
+        );
+        debug_assert_eq!(
+            result, ref_result,
+            "invariant: dense AddrFreeRefParams solve must match reference addr_free.rs solver"
+        );
+    }
+
+    result
 }
 
 fn aggregate_box_acc_dense(
@@ -3320,6 +3424,8 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                 } else {
                     BTreeSet::new()
                 };
+                let addr_free_ref_params =
+                    solve_addr_free_ref_params_dense(facts, &index, &scratch.reachable_jir_list);
                 let (all_adts_boxed, boxed_defs) = boxes.boxed_defs.into_parts();
                 let (all_non_adt_boxed, boxed_non_adt_keys) = boxes.boxed_non_adt_keys.into_parts();
                 let (all_zst_fields_observed, observed_zst_fields) =
@@ -3358,6 +3464,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                         packed_arr_vec_types,
                         fat_str,
                         identity_free_array_params: BTreeMap::new(),
+                        addr_free_ref_params,
                         observed_zst_fields,
                         all_zst_fields_observed,
                     },
@@ -3506,6 +3613,7 @@ pub(crate) fn hash_partition_heap_slice(
         packed_arr_vec_types,
         fat_str,
         identity_free_array_params,
+        addr_free_ref_params,
         observed_zst_fields,
         all_zst_fields_observed,
     } = heap;
@@ -3669,19 +3777,28 @@ pub(crate) fn hash_partition_heap_slice(
         }
     }
 
+    // Sections 8 & 9 share the partition-relevant symbol mask over `facts.str_pool`.
+    let rel_symbols = (!identity_free_array_params.is_empty() || !addr_free_ref_params.is_empty())
+        .then(|| {
+            let mut seen: Vec<bool> = vec![false; facts.str_pool.len()];
+            for item in &facts.items {
+                seen[item.name as usize] = true;
+                for edge in &item.jir_callees {
+                    seen[edge.callee as usize] = true;
+                }
+                for &r in &item.item_refs {
+                    seen[r as usize] = true;
+                }
+            }
+            seen
+        });
+
     // Section 8: Partition-referenced `identity_free_array_params`.
     hasher.write(&[8]);
     if !identity_free_array_params.is_empty() {
-        let mut seen: Vec<bool> = vec![false; facts.str_pool.len()];
-        for item in &facts.items {
-            seen[item.name as usize] = true;
-            for edge in &item.jir_callees {
-                seen[edge.callee as usize] = true;
-            }
-            for &r in &item.item_refs {
-                seen[r as usize] = true;
-            }
-        }
+        let seen = rel_symbols
+            .as_ref()
+            .expect("invariant: rel_symbols populated when map is non-empty");
         let mut matched: Vec<(&JsName, u64)> = Vec::new();
         for (idx, &is_rel) in seen.iter().enumerate() {
             if is_rel {
@@ -3698,6 +3815,42 @@ pub(crate) fn hash_partition_heap_slice(
             hasher.write(&(bytes.len() as u32).to_le_bytes());
             hasher.write(bytes);
             hasher.write(&mask.to_le_bytes());
+        }
+    }
+
+    // Section 9: Partition-referenced `addr_free_ref_params`.
+    hasher.write(&[9]);
+    if !addr_free_ref_params.is_empty() {
+        let seen = rel_symbols
+            .as_ref()
+            .expect("invariant: rel_symbols populated when map is non-empty");
+        let mut matched: Vec<(&JsName, u64, u64)> = Vec::new();
+        for (idx, &is_rel) in seen.iter().enumerate() {
+            if is_rel {
+                let name = &facts.str_pool[idx];
+                let no_ret = addr_free_ref_params
+                    .no_addr_no_ret
+                    .get(name)
+                    .copied()
+                    .unwrap_or(0);
+                let may_ret = addr_free_ref_params
+                    .no_addr_may_ret
+                    .get(name)
+                    .copied()
+                    .unwrap_or(0);
+                if no_ret != 0 || may_ret != 0 {
+                    matched.push((name, no_ret, may_ret));
+                }
+            }
+        }
+        matched.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (name, no_ret, may_ret) in matched {
+            let bytes = name.as_str().as_bytes();
+            hasher.write(&[1]);
+            hasher.write(&(bytes.len() as u32).to_le_bytes());
+            hasher.write(bytes);
+            hasher.write(&no_ret.to_le_bytes());
+            hasher.write(&may_ret.to_le_bytes());
         }
     }
 }
@@ -4208,6 +4361,11 @@ mod tests {
                 deps_may_ret: vec![dep],
                 deps_no_ret: Some(vec![dep]),
             }],
+            addr_free_ref_params: vec![PartFieldRefParamSummary {
+                param_idx: 1,
+                deps_may_ret: vec![dep],
+                deps_no_ret: None,
+            }],
             pending_field_slot_borrows: vec![PartPendingFieldSlotBorrow {
                 key: FieldSlotKey::Int(IntWidth::W32, false),
                 containers: CompactBoxedSet::from_boxed_set(&boxed_set),
@@ -4229,6 +4387,7 @@ mod tests {
             packed_arr_disqualified: Vec::new(),
             box_acc: Some(Box::new(CompactBoxScanAcc::from_box_acc(&acc))),
             field_ref_params: Vec::new(),
+            addr_free_ref_params: Vec::new(),
             pending_field_slot_borrows: Vec::new(),
         };
 
@@ -4292,6 +4451,7 @@ mod tests {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 ),
             )],
             Vec::new(),
@@ -4323,6 +4483,7 @@ mod tests {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 ),
             )],
             Vec::new(),
@@ -4352,6 +4513,7 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                 ),
@@ -6261,6 +6423,75 @@ mod tests {
         assert!(
             !id_free.contains_key("calls_unknown"),
             "unknown cross-partition callee must conservatively disqualify array param: {id_free:?}"
+        );
+    }
+
+    #[test]
+    fn addr_free_ref_params_slice_hash_tracks_relevant_and_ignores_unrelated() {
+        let mut pool = StrPoolBuilder::default();
+        let s_entry = pool.intern_str("app$entry");
+        let s_callee = pool.intern_str("app$callee");
+        let facts = PartitionHeapFacts {
+            allocator_provider: AllocatorProvider::Default,
+            has_native_type_candidate: false,
+            str_pool: pool.strs,
+            items: vec![ItemHeapFact {
+                name: s_entry,
+                kind: ItemKind::Fn,
+                flags: FLAG_IS_ROOT | FLAG_HAS_FUNC_ENTRY | FLAG_IS_JIR_FUNC,
+                std_op: None,
+                item_refs: vec![s_callee],
+                dead_intrinsic_fallbacks: Vec::new(),
+                bv_direct_refs: Vec::new(),
+                unsize_vtable_queries: Vec::new(),
+                jir_callees: vec![HeapCalleeEdge {
+                    callee: s_callee,
+                    guard: HeapCalleeGuard::Always,
+                }],
+                packed_arr_candidates: Vec::new(),
+                packed_arr_disqualified: Vec::new(),
+                box_acc: None,
+                field_ref_params: Vec::new(),
+                addr_free_ref_params: Vec::new(),
+                pending_field_slot_borrows: Vec::new(),
+            }],
+            vtables: Vec::new(),
+            referenced_adt_defs: Vec::new(),
+            referenced_adt_types: Vec::new(),
+            referenced_non_adt_keys: Vec::new(),
+            referenced_zst_keys: Vec::new(),
+            referenced_arr_vec_types: Vec::new(),
+        };
+
+        let hash_of = |heap: &HeapPlan| {
+            let mut h = Hasher128::new();
+            hash_partition_heap_slice(&mut h, &facts, heap, ByteViewPlan::default(), false, false);
+            h.finish()
+        };
+
+        let base = HeapPlan::default();
+        let h_base = hash_of(&base);
+
+        let mut unrelated = base.clone();
+        unrelated
+            .addr_free_ref_params
+            .no_addr_no_ret
+            .insert(JsName::from("other_crate$unrelated"), 0b11);
+        assert_eq!(
+            hash_of(&unrelated),
+            h_base,
+            "unrelated callee in addr_free_ref_params must not invalidate partition cache key"
+        );
+
+        let mut relevant = base;
+        relevant
+            .addr_free_ref_params
+            .no_addr_no_ret
+            .insert(JsName::from("app$callee"), 0b1);
+        assert_ne!(
+            hash_of(&relevant),
+            h_base,
+            "partition-referenced callee in addr_free_ref_params must invalidate partition cache key"
         );
     }
 }

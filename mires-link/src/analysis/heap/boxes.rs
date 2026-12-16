@@ -320,7 +320,7 @@ fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
     None
 }
 
-pub(super) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
+pub(crate) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
     let Some(pointee) = peel_unsize_pointee(table, ty) else {
         return false;
     };
@@ -973,8 +973,8 @@ fn record_field_slot_containers(
 ///   it may be returned directly (so callers must continue tracing the call result).
 #[derive(Default)]
 pub(super) struct SafeFieldRefParams {
-    no_raw_no_ret: BTreeMap<JsName, u64>,
-    no_raw_may_ret: BTreeMap<JsName, u64>,
+    pub(super) no_raw_no_ret: BTreeMap<JsName, u64>,
+    pub(super) no_raw_may_ret: BTreeMap<JsName, u64>,
 }
 
 impl SafeFieldRefParams {
@@ -1020,24 +1020,30 @@ pub(super) struct PendingFieldSlotBorrow {
 }
 
 #[derive(Clone, Copy)]
-enum FieldRefUse<'a> {
+pub(super) enum FieldRefUse<'a> {
     Op(&'a Op),
     EdgeArg(ValueId),
     Return,
     Escape,
 }
 
-struct FnRefUses<'a> {
-    val_uses: Vec<Vec<FieldRefUse<'a>>>,
+pub(super) struct FnRefUses<'a> {
+    pub(super) val_uses: Vec<Vec<FieldRefUse<'a>>>,
     /// `Some(loads)` for cells that are never address-taken (`BorrowView`/`RawView`) and have no
     /// non-None `Drop`; `None` for any address-taken or dropping cell (fail-closed).
-    cell_safe_loads: Vec<Option<Vec<ValueId>>>,
+    pub(super) cell_safe_loads: Vec<Option<Vec<ValueId>>>,
+    /// `Some(reads)` for cells whose only `BorrowView`/`RawView` accesses begin with `Proj::Deref`
+    /// (reading through the stored reference without taking the cell's own address) and that have
+    /// no non-None `Drop`; collects `CellLoad` results and single-`Deref` cell views.
+    pub(super) cell_safe_direct_reads: Vec<Option<Vec<ValueId>>>,
 }
 
 impl<'a> FnRefUses<'a> {
-    fn build(func: &'a Func) -> Self {
+    pub(super) fn build(func: &'a Func) -> Self {
         let mut val_uses: Vec<Vec<FieldRefUse<'a>>> = vec![Vec::new(); func.values.len()];
         let mut cell_safe_loads: Vec<Option<Vec<ValueId>>> =
+            vec![Some(Vec::new()); func.cells.len()];
+        let mut cell_safe_direct_reads: Vec<Option<Vec<ValueId>>> =
             vec![Some(Vec::new()); func.cells.len()];
         let push_edge =
             |val_uses: &mut [Vec<FieldRefUse<'a>>], target_id: RBlockId, args: &[ValueId]| {
@@ -1057,21 +1063,37 @@ impl<'a> FnRefUses<'a> {
                 });
                 match &op.kind {
                     OpKind::CellLoad(c) => {
-                        if let Some(loads) = cell_safe_loads[c.0 as usize].as_mut() {
-                            if let Some(r) = op.result {
+                        if let Some(r) = op.result {
+                            if let Some(loads) = cell_safe_loads[c.0 as usize].as_mut() {
                                 loads.push(r);
+                            }
+                            if let Some(reads) = cell_safe_direct_reads[c.0 as usize].as_mut() {
+                                reads.push(r);
                             }
                         }
                     }
                     OpKind::BorrowView {
                         root: Root::Cell(c),
+                        path,
                         ..
                     }
                     | OpKind::RawView {
                         root: Root::Cell(c),
+                        path,
                         ..
                     } => {
                         cell_safe_loads[c.0 as usize] = None;
+                        if path.first() == Some(&Proj::Deref) {
+                            if !path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
+                                if let (Some(reads), Some(r)) =
+                                    (cell_safe_direct_reads[c.0 as usize].as_mut(), op.result)
+                                {
+                                    reads.push(r);
+                                }
+                            }
+                        } else {
+                            cell_safe_direct_reads[c.0 as usize] = None;
+                        }
                     }
                     OpKind::Drop {
                         root: Root::Cell(c),
@@ -1079,6 +1101,7 @@ impl<'a> FnRefUses<'a> {
                         ..
                     } if !matches!(glue, DropGlue::None) => {
                         cell_safe_loads[c.0 as usize] = None;
+                        cell_safe_direct_reads[c.0 as usize] = None;
                     }
                     _ => {}
                 }
@@ -1114,6 +1137,7 @@ impl<'a> FnRefUses<'a> {
         Self {
             val_uses,
             cell_safe_loads,
+            cell_safe_direct_reads,
         }
     }
 }
@@ -1125,7 +1149,7 @@ fn is_direct_field_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-fn path_uses_value(path: &[Proj], v: ValueId) -> bool {
+pub(crate) fn path_uses_value(path: &[Proj], v: ValueId) -> bool {
     path.iter()
         .any(|p| matches!(p, Proj::Index(idx) if *idx == v))
 }
@@ -1434,7 +1458,7 @@ fn field_ref_stays_safe(
     )
 }
 
-fn canonicalize_field_ref_deps(deps: BTreeSet<FieldRefCallDep>) -> Vec<FieldRefCallDep> {
+pub(super) fn canonicalize_field_ref_deps(deps: BTreeSet<FieldRefCallDep>) -> Vec<FieldRefCallDep> {
     let mut out: Vec<FieldRefCallDep> = Vec::with_capacity(deps.len());
     for dep in deps {
         if !dep.needs_no_ret

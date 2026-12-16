@@ -513,6 +513,7 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };
@@ -694,6 +695,7 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
+        addr_free_ref_params: AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
     };

@@ -6585,3 +6585,102 @@ fn slice_sort_and_nested_readonly_closure_flatten_and_eliminate_cell_boxing() {
         "caller `desc_cell` must completely unbox with zero `[{{$b, $o}}]` allocation"
     );
 }
+
+#[test]
+fn pre_abi_param_index_maps_unsplit_and_by_value_lanes_and_fails_closed_on_by_ref() {
+    use super::shapes::{
+        ByteStrParam, ClosureNode, FlatParam, FlatParamKind, FlatSig, ParamAccess, ScalarRefAccess,
+    };
+
+    let t = TypeId(1);
+    let sig = FlatSig {
+        params: vec![
+            // orig 0: by-value Aggregate (2 lanes -> post 0, 1) => Some(0)
+            Some(FlatParam {
+                ty: t,
+                kind: FlatParamKind::Aggregate {
+                    field_tys: vec![t, t],
+                    passed: vec![0, 1],
+                    access: ParamAccess::ByValue,
+                },
+            }),
+            // orig 1: unflattened None (1 lane -> post 2) => Some(1)
+            None,
+            // orig 2: by-ref Aggregate (2 lanes -> post 3, 4) => None (fail closed!)
+            Some(FlatParam {
+                ty: t,
+                kind: FlatParamKind::Aggregate {
+                    field_tys: vec![t, t],
+                    passed: vec![0, 1],
+                    access: ParamAccess::MutRef { written_mask: 1 },
+                },
+            }),
+            // orig 3: Slice (1 JIR lane -> post 5) => Some(3)
+            Some(FlatParam::slice(t, vec![t, t, t])),
+            // orig 4: pure by-value ClosureFlat (2 lanes -> post 6, 7) => Some(4)
+            Some(FlatParam {
+                ty: t,
+                kind: FlatParamKind::ClosureFlat {
+                    node: ClosureNode::Closure {
+                        ty: t,
+                        by_ref: None,
+                        upvars: vec![ClosureNode::Value { ty: t }, ClosureNode::Value { ty: t }],
+                    },
+                    lanes: vec![t, t],
+                },
+            }),
+            // orig 5: ClosureFlat containing ScalarRef (1 lane -> post 8) => None (fail closed!)
+            Some(FlatParam {
+                ty: t,
+                kind: FlatParamKind::ClosureFlat {
+                    node: ClosureNode::Closure {
+                        ty: t,
+                        by_ref: None,
+                        upvars: vec![ClosureNode::ScalarRef {
+                            ref_ty: t,
+                            pointee_ty: t,
+                        }],
+                    },
+                    lanes: vec![t],
+                },
+            }),
+            // orig 6: ScalarRef (1 lane -> post 9) => None
+            Some(FlatParam {
+                ty: t,
+                kind: FlatParamKind::ScalarRef {
+                    access: ScalarRefAccess::Shared,
+                },
+            }),
+            // orig 7: ByteStr (1 JIR lane -> post 10) => Some(7)
+            Some(FlatParam {
+                ty: t,
+                kind: FlatParamKind::ByteStr {
+                    mode: ByteStrParam::Full,
+                    usize_ty: t,
+                },
+            }),
+            // orig 8: I64Pair (1 JIR lane -> post 11) => None
+            Some(FlatParam {
+                ty: t,
+                kind: FlatParamKind::I64Pair,
+            }),
+        ],
+        result: None,
+        spill: 0,
+        returns_out_field: false,
+    };
+
+    assert_eq!(sig.pre_abi_param_index(0), Some(0));
+    assert_eq!(sig.pre_abi_param_index(1), Some(0));
+    assert_eq!(sig.pre_abi_param_index(2), Some(1));
+    assert_eq!(sig.pre_abi_param_index(3), None);
+    assert_eq!(sig.pre_abi_param_index(4), None);
+    assert_eq!(sig.pre_abi_param_index(5), Some(3));
+    assert_eq!(sig.pre_abi_param_index(6), Some(4));
+    assert_eq!(sig.pre_abi_param_index(7), Some(4));
+    assert_eq!(sig.pre_abi_param_index(8), None);
+    assert_eq!(sig.pre_abi_param_index(9), None);
+    assert_eq!(sig.pre_abi_param_index(10), Some(7));
+    assert_eq!(sig.pre_abi_param_index(11), None);
+    assert_eq!(sig.pre_abi_param_index(12), None);
+}

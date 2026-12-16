@@ -1173,6 +1173,69 @@ impl FlatSig {
         false
     }
 
+    /// Maps a post-ABI JIR parameter index back to its original pre-ABI parameter index iff
+    /// `AddrFreeRefParams` for that pre-ABI parameter soundly covers this post-ABI JIR argument:
+    /// - `None` (unflattened): exact 1:1 parameter.
+    /// - `Slice` / `ByteStr` / `Tagged` / `Recursive`: single unsplit JIR argument representing
+    ///   the exact same pre-ABI value.
+    /// - By-value `Aggregate` (`ParamAccess::ByValue`) or pure by-value `ClosureFlat` (containing
+    ///   no `ScalarRef` or `by_ref: Some(_)` nested closures): every expanded JIR lane is a
+    ///   field/upvar of the pre-ABI by-value aggregate, which `AddrFreeRefParams` verified across
+    ///   all pointer-bearing fields in `WrappedInAgg` mode.
+    ///
+    /// Fails closed (`None`) for by-ref flattened params (`Aggregate` ref, `ClosureFlat` with any
+    /// by-ref dereference, `ScalarRef`, `MutEnum`), `I64Pair`, and out-of-range indices.
+    pub fn pre_abi_param_index(&self, post_idx: usize) -> Option<usize> {
+        fn closure_node_pure_by_value(root: &ClosureNode) -> bool {
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                match node {
+                    ClosureNode::Zst { .. } | ClosureNode::Value { .. } => {}
+                    ClosureNode::ScalarRef { .. } => return false,
+                    ClosureNode::Closure {
+                        by_ref: Some(_), ..
+                    } => return false,
+                    ClosureNode::Closure {
+                        by_ref: None,
+                        upvars,
+                        ..
+                    } => {
+                        stack.extend(upvars.iter());
+                    }
+                }
+            }
+            true
+        }
+
+        let mut cursor = 0usize;
+        for (orig_idx, param) in self.params.iter().enumerate() {
+            let arity = param.as_ref().map_or(1, FlatParam::jir_param_arity);
+            if post_idx < cursor + arity {
+                let allowed = match param {
+                    None => true,
+                    Some(FlatParam { kind, .. }) => match kind {
+                        FlatParamKind::Slice { .. }
+                        | FlatParamKind::ByteStr { .. }
+                        | FlatParamKind::Tagged(_)
+                        | FlatParamKind::Recursive(_)
+                        | FlatParamKind::Aggregate {
+                            access: ParamAccess::ByValue,
+                            ..
+                        } => true,
+                        FlatParamKind::ClosureFlat { node, .. } => closure_node_pure_by_value(node),
+                        FlatParamKind::Aggregate { .. }
+                        | FlatParamKind::ScalarRef { .. }
+                        | FlatParamKind::MutEnum { .. }
+                        | FlatParamKind::I64Pair => false,
+                    },
+                };
+                return allowed.then_some(orig_idx);
+            }
+            cursor += arity;
+        }
+        None
+    }
+
     /// Positions of 3-lane `(buf, off, len)` slice values after aggregate parameters have already
     /// expanded in JIR-R. Phase C uses these positions to expand only canonical 3-lane slices;
     /// zero-offset 2-lane slices (`is_off_zero_slice`) expand through
