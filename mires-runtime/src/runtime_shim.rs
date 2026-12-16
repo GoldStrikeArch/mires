@@ -1496,6 +1496,7 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         let opts = RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
+            ..Default::default()
         };
         let set = |names: &[&str]| -> BTreeSet<String> {
             names.iter().map(|s| (*s).to_owned()).collect()
@@ -1660,6 +1661,7 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         let opts = RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
+            ..Default::default()
         };
         let set = |names: &[&str]| -> BTreeSet<String> {
             names.iter().map(|s| (*s).to_owned()).collect()

@@ -25,6 +25,27 @@ pub(crate) fn slice_pointee_elem(table: &TypeTable, ty: TypeId) -> Option<TypeId
     }
 }
 
+/// Extracts `(ptr, len)` from a slice-view constructor: either `OpKind::SliceView` or
+/// `OpKind::Intrinsic { name: "aggregate_raw_ptr", args: [ptr, len] }` returning a slice pointer.
+pub(crate) fn slice_view_parts(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    op: &OpKind,
+    res_ty: TypeId,
+) -> Option<(ValueId, ValueId)> {
+    match op {
+        OpKind::SliceView { ptr, len } => Some((*ptr, *len)),
+        OpKind::Intrinsic { name, args, .. }
+            if args.len() == 2
+                && interns.is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr"))
+                && slice_pointee_elem(table, res_ty).is_some() =>
+        {
+            Some((args[0], args[1]))
+        }
+        _ => None,
+    }
+}
+
 /// Configuration for [`propagate_slice_views`].
 pub(crate) struct SliceViewPropagation<'a> {
     /// Restrict propagated values and parameters to `Carrier::Baseline`.
@@ -33,6 +54,8 @@ pub(crate) struct SliceViewPropagation<'a> {
     pub allow_raw_reborrow: bool,
     /// Optional [`DefUse`] index enabling propagation through `Field(Aggregate)` projections.
     pub def_use: Option<&'a DefUse>,
+    /// Optional intern table enabling `OpKind::Intrinsic("aggregate_raw_ptr")` slice recognition.
+    pub interns: Option<&'a Interns>,
 }
 
 /// Runs a 4-round RPO monotone fixpoint propagating slice-view metadata across `SliceView`
@@ -100,43 +123,48 @@ pub(crate) fn propagate_slice_views<T: Copy + Eq>(
                 {
                     continue;
                 }
-                let info = match &op.kind {
-                    OpKind::SliceView { ptr, len } => on_slice_view(res, *ptr, *len, &views),
-                    OpKind::Copy(x) | OpKind::Move(x) => views.get(x).copied(),
-                    OpKind::BorrowView {
-                        root: Root::Value(x),
-                        path,
-                        mutable: false,
-                    } if path.as_slice() == [Proj::Deref]
-                        && slice_pointee_elem(table, func.values[res].ty).is_some() =>
-                    {
-                        views.get(x).copied()
-                    }
-                    OpKind::RawView {
-                        root: Root::Value(x),
-                        path,
-                        mutable: false,
-                    } if opts.allow_raw_reborrow
-                        && path.as_slice() == [Proj::Deref]
-                        && slice_pointee_elem(table, func.values[res].ty).is_some() =>
-                    {
-                        views.get(x).copied()
-                    }
-                    OpKind::Field {
-                        base,
-                        variant,
-                        field,
-                    } => opts.def_use.and_then(|du| match du.def_kind(func, *base) {
-                        Some(OpKind::Aggregate {
-                            variant: agg_v,
-                            fields,
-                            ..
-                        }) if variant.unwrap_or(0) == *agg_v => fields
-                            .get(*field as usize)
-                            .and_then(|fv| views.get(fv).copied()),
+                let info = if let Some((ptr, len)) =
+                    slice_view_parts(table, opts.interns, &op.kind, func.values[res].ty)
+                {
+                    on_slice_view(res, ptr, len, &views)
+                } else {
+                    match &op.kind {
+                        OpKind::Copy(x) | OpKind::Move(x) => views.get(x).copied(),
+                        OpKind::BorrowView {
+                            root: Root::Value(x),
+                            path,
+                            mutable: false,
+                        } if path.as_slice() == [Proj::Deref]
+                            && slice_pointee_elem(table, func.values[res].ty).is_some() =>
+                        {
+                            views.get(x).copied()
+                        }
+                        OpKind::RawView {
+                            root: Root::Value(x),
+                            path,
+                            mutable: false,
+                        } if opts.allow_raw_reborrow
+                            && path.as_slice() == [Proj::Deref]
+                            && slice_pointee_elem(table, func.values[res].ty).is_some() =>
+                        {
+                            views.get(x).copied()
+                        }
+                        OpKind::Field {
+                            base,
+                            variant,
+                            field,
+                        } => opts.def_use.and_then(|du| match du.def_kind(func, *base) {
+                            Some(OpKind::Aggregate {
+                                variant: agg_v,
+                                fields,
+                                ..
+                            }) if variant.unwrap_or(0) == *agg_v => fields
+                                .get(*field as usize)
+                                .and_then(|fv| views.get(fv).copied()),
+                            _ => None,
+                        }),
                         _ => None,
-                    }),
-                    _ => None,
+                    }
                 };
                 if let Some(info) = info {
                     views.insert(res, info);
@@ -177,8 +205,11 @@ pub(crate) fn run_with_dynamic_witness(
     emit_dynamic_witness: bool,
 ) -> u32 {
     if !func.blocks.iter().any(|b| {
-        b.all_ops()
-            .any(|op| matches!(op.kind, OpKind::SliceView { .. }))
+        b.all_ops().any(|op| {
+            op.result.is_some_and(|res| {
+                slice_view_parts(table, interns, &op.kind, func.values[res].ty).is_some()
+            })
+        })
     }) {
         return 0;
     }
@@ -192,6 +223,7 @@ pub(crate) fn run_with_dynamic_witness(
             baseline_only: false,
             allow_raw_reborrow: false,
             def_use: None,
+            interns,
         },
         |res, ptr, len, _| {
             (slice_view_ptr_matches_element(table, func.values[ptr].ty, func.values[res].ty)
@@ -872,5 +904,236 @@ mod tests {
         ));
         // End-to-end: `run` must refuse to forward the byte-reinterpreted slice view.
         assert_eq!(run(&mut func, &t), 0);
+    }
+
+    #[test]
+    fn aggregate_raw_ptr_forwards_matching_slice_and_refuses_non_byte_cast() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::types::IntWidth;
+        let mut interns = Interns::new();
+        let agg = interns.intern_str("aggregate_raw_ptr");
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let mut t = TypeTable::new();
+        let js = |peeled: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        const RAW_U8: TypeId = TypeId(20);
+        const RAW_U32: TypeId = TypeId(21);
+        const RAW_SLICE: TypeId = TypeId(22);
+        const REF_SLICE: TypeId = TypeId(23);
+        const REF_U8: TypeId = TypeId(24);
+        t.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                ..js(U8)
+            },
+        });
+        t.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..js(U32)
+            },
+        });
+        t.insert(TypeDescriptor {
+            id: SLICE,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::default(),
+            js: js(SLICE),
+        });
+        for (id, pointee, form, raw) in [
+            (RAW_U8, U8, PointerForm::Slot, true),
+            (RAW_U32, U32, PointerForm::Slot, true),
+            (RAW_SLICE, SLICE, PointerForm::FatSlice, true),
+            (REF_SLICE, SLICE, PointerForm::FatSlice, false),
+            (REF_U8, U8, PointerForm::Slot, false),
+        ] {
+            let mut facts = js(id);
+            facts.pointer_form = Some(form);
+            t.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: if raw {
+                    TypeKind::RawPointer {
+                        pointee,
+                        mutable: false,
+                    }
+                } else {
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    }
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: facts,
+            });
+        }
+
+        // Positive: `aggregate_raw_ptr(*const u8, len)` -> `&*raw` -> `&s[idx]` forwards.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![RAW_U8, U32, U32],
+                result: U8,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let ptr = b.param(RAW_U8, O);
+        let len = b.param(U32, O);
+        let idx = b.param(U32, O);
+        let raw_view = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: agg,
+                args: vec![ptr, len],
+                types: vec![RAW_SLICE],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            RAW_SLICE,
+            O,
+        );
+        let slice_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(raw_view),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_SLICE,
+            O,
+        );
+        let elem_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(slice_ref),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let read = b.op(entry, OpKind::Deref(elem_ref), U8, O);
+        b.terminate(entry, RTerm::Return(Some(read)));
+        let mut pos = b.finish();
+        assert_eq!(
+            run_with_dynamic_witness(&mut pos, &t, Some(&interns), false),
+            1
+        );
+        pos.verify(&t)
+            .expect("forwarded aggregate_raw_ptr verifies");
+
+        // Negative: `*const u32 as *const u8` into `aggregate_raw_ptr` MUST NOT forward.
+        let mut bn = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 11,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![RAW_U32, U32, U32],
+                result: U8,
+            },
+        );
+        let en = FuncBuilder::ENTRY;
+        let ptr32 = bn.param(RAW_U32, O);
+        let len2 = bn.param(U32, O);
+        let idx2 = bn.param(U32, O);
+        let cast = bn.op(
+            en,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: ptr32,
+                from: RAW_U32,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let raw_view2 = bn.op(
+            en,
+            OpKind::Intrinsic {
+                name: agg,
+                args: vec![cast, len2],
+                types: vec![RAW_SLICE],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            RAW_SLICE,
+            O,
+        );
+        let slice_ref2 = bn.op(
+            en,
+            OpKind::BorrowView {
+                root: Root::Value(raw_view2),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_SLICE,
+            O,
+        );
+        let elem_ref2 = bn.op(
+            en,
+            OpKind::BorrowView {
+                root: Root::Value(slice_ref2),
+                path: vec![Proj::Deref, Proj::Index(idx2)],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let read2 = bn.op(en, OpKind::Deref(elem_ref2), U8, O);
+        bn.terminate(en, RTerm::Return(Some(read2)));
+        let mut neg = bn.finish();
+        assert_eq!(
+            run_with_dynamic_witness(&mut neg, &t, Some(&interns), false),
+            0
+        );
     }
 }

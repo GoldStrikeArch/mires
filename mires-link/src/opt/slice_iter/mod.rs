@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::jir::interns::Interns;
 use crate::jir::repr::{
     BlockTarget, Carrier, Func, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId, RCallee, RTerm,
     Root, SwitchCase, ValueId,
@@ -202,6 +203,7 @@ struct LoopMatch {
 struct MatchCx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
+    interns: Option<&'a Interns>,
     def_use: &'a DefUse,
     defs: &'a IndexVec<ValueId, Option<Site>>,
     single_edge: &'a IndexVec<ValueId, Option<ValueId>>,
@@ -265,6 +267,15 @@ struct LocalityCheck<'a> {
 
 /// Rewrites every scalarized raw-pointer slice loop in `func` to an integer cursor loop.
 pub fn run(func: &mut Func, table: &TypeTable) -> Vec<SliceIteratorLoop> {
+    run_with_interns(func, table, None)
+}
+
+/// Interns-aware entry point recognizing `OpKind::Intrinsic("aggregate_raw_ptr")` slice views.
+pub fn run_with_interns(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> Vec<SliceIteratorLoop> {
     let def_use = DefUse::of(func);
     let defs = definitions(&def_use);
     let cfg = Cfg::of(func);
@@ -272,6 +283,7 @@ pub fn run(func: &mut Func, table: &TypeTable) -> Vec<SliceIteratorLoop> {
     let cx = MatchCx {
         func,
         table,
+        interns,
         def_use: &def_use,
         defs: &defs,
         single_edge: &single_edge,
@@ -589,7 +601,17 @@ impl<'a> MatchCx<'a> {
                 path,
                 mutable,
             }) if path.as_slice() == [Proj::Deref] => (*source, *mutable),
-            Some(OpKind::SliceView { .. }) => {
+            Some(op_kind)
+                if self.value_ty(raw).is_some_and(|raw_ty| {
+                    super::slice_forward::slice_view_parts(
+                        self.table,
+                        self.interns,
+                        op_kind,
+                        raw_ty,
+                    )
+                    .is_some()
+                }) =>
+            {
                 let (_, m) = sized_non_zst_slice_element(self.table, self.value_ty(raw)?)?;
                 (raw, m)
             }
@@ -2040,6 +2062,18 @@ impl<'a> MatchCx<'a> {
             | OpKind::SliceView { .. }
             | OpKind::Deref(_)
             | OpKind::Cast { .. } => op.result.is_some_and(|value| tainted.contains(&value)),
+            OpKind::Intrinsic { .. } => op.result.is_some_and(|value| {
+                tainted.contains(&value)
+                    && self.value_ty(value).is_some_and(|ty| {
+                        super::slice_forward::slice_view_parts(
+                            self.table,
+                            self.interns,
+                            &op.kind,
+                            ty,
+                        )
+                        .is_some()
+                    })
+            }),
             OpKind::SetField { base, .. } => op.result.is_none() && tainted.contains(base),
             OpKind::StoreThrough { ptr, .. } => {
                 op.result.is_none() && tainted.contains(ptr) && self.mutable_borrow(*ptr)
@@ -2098,12 +2132,36 @@ impl<'a> MatchCx<'a> {
             return true;
         }
         if let Some(op) = self.definition(source_root) {
-            match &op.kind {
-                OpKind::SliceView { len: found, .. }
-                    if self.copy_root(*found) == Some(len_root) =>
+            let mut peeled_source = source_root;
+            if let OpKind::BorrowView {
+                root: Root::Value(inner),
+                path,
+                ..
+            } = &op.kind
+            {
+                if path.as_slice() == [Proj::Deref] {
+                    if let Some(inner_root) = self.copy_root(*inner) {
+                        peeled_source = inner_root;
+                    }
+                }
+            }
+            if let Some(peeled_op) = self.definition(peeled_source) {
+                if self
+                    .value_ty(peeled_source)
+                    .and_then(|ty| {
+                        super::slice_forward::slice_view_parts(
+                            self.table,
+                            self.interns,
+                            &peeled_op.kind,
+                            ty,
+                        )
+                    })
+                    .is_some_and(|(_, found)| self.copy_root(found) == Some(len_root))
                 {
                     return true;
                 }
+            }
+            match &op.kind {
                 OpKind::Call {
                     callee: RCallee::Runtime { sysroot: true, .. },
                     semantic: CallSemantic::RawParts,

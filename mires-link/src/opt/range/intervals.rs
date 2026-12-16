@@ -1,11 +1,13 @@
 //! Unsigned interval fixpoint, transfer functions, comparison folding, and downward-bound proofs.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::heap::{global_vec_elem_ty, is_vec_len_field};
+use crate::jir::interns::Interns;
 use crate::jir::repr::{BlockTarget, Func, OpKind, RBlockId, SwitchCase, ValueId};
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, StandardOperation, TypeId, UnaryOp,
@@ -1129,6 +1131,7 @@ impl Analysis {
         &self,
         func: &Func,
         table: &TypeTable,
+        interns: Option<&Interns>,
         signed: Option<&SignedAnalysis>,
         block: RBlockId,
         op_index: usize,
@@ -1155,23 +1158,45 @@ impl Analysis {
         }
 
         let (active_facts, active_ne) = self.active_facts_at(block, op_index, deleted);
-        let l_iv = self.interval_under_in(l, block, &active_facts, &active_ne)?;
-        let r_iv = self.interval_under_in(r, block, &active_facts, &active_ne)?;
+        let orig_l_iv = self.interval_under_in(l, block, &active_facts, &active_ne)?;
+        let orig_r_iv = self.interval_under_in(r, block, &active_facts, &active_ne)?;
+        let l_iv = self.refine_sub_interval_under(
+            func,
+            table,
+            interns,
+            block,
+            l,
+            bits,
+            orig_l_iv,
+            &active_facts,
+            &active_ne,
+        );
+        let r_iv = self.refine_sub_interval_under(
+            func,
+            table,
+            interns,
+            block,
+            r,
+            bits,
+            orig_r_iv,
+            &active_facts,
+            &active_ne,
+        );
 
         // 1. Direct interval comparison (all pairs `(x, y) in Iv(l) x Iv(r)` agree).
         if let Some(result) =
             eval_interval_cmp(cmp_op, (l_iv.lo(), l_iv.hi()), (r_iv.lo(), r_iv.hi()))
         {
-            let witness = if l_iv.lo() == l_iv.hi() && r_iv.lo() == r_iv.hi() {
+            let witness = if orig_l_iv.lo() == orig_l_iv.hi() && orig_r_iv.lo() == orig_r_iv.hi() {
                 IntBytes::from_bits(bits).map(|bytes| Witness::ConstFold {
                     op: cmp_op,
                     ty,
                     l: ScalarBits {
-                        bits: l_iv.lo(),
+                        bits: orig_l_iv.lo(),
                         bytes,
                     },
                     r: ScalarBits {
-                        bits: r_iv.lo(),
+                        bits: orig_r_iv.lo(),
                         bytes,
                     },
                     result,
@@ -1236,7 +1261,131 @@ impl Analysis {
             return Some((res, None));
         }
 
+        // 5. Dominating relational fact implication (`x < y` => `x <= y`, `x != y`, `x + 1 <= y`).
+        let lc = self.canon(l);
+        let rc = self.canon(r);
+        if lc != rc {
+            if let Some(res) = self.relational_fact_cmp(&active_facts, cmp_op, bits, lc, 0, rc, 0) {
+                return Some((res, None));
+            }
+        }
+        if l_base != r_base && ((l_base, l_off) != (lc, 0) || (r_base, r_off) != (rc, 0)) {
+            if let Some(res) =
+                self.relational_fact_cmp(&active_facts, cmp_op, bits, l_base, l_off, r_base, r_off)
+            {
+                return Some((res, None));
+            }
+        }
+
         None
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "refines unsigned subtraction intervals under active relational guards in Phase 2"
+    )]
+    fn refine_sub_interval_under(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        block: RBlockId,
+        v: ValueId,
+        bits: u32,
+        orig: Iv,
+        active_facts: &[usize],
+        active_ne: &[usize],
+    ) -> Iv {
+        let vc = self.canon(v);
+        let Some((a, b)) = (match self.def_kind(func, vc) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            }) if table.int_info(*ty) == Some((false, bits)) => Some((*l, *r)),
+            Some(OpKind::Intrinsic { name, args, .. })
+                if args.len() == 2
+                    && interns.is_some_and(|i| {
+                        matches!(i.str(*name), Some("unchecked_sub" | "wrapping_sub"))
+                    }) =>
+            {
+                Some((args[0], args[1]))
+            }
+            _ => None,
+        }) else {
+            return orig;
+        };
+        if self.widths[a] != Some(bits) || self.widths[b] != Some(bits) {
+            return orig;
+        }
+        let Some(a_iv) = self.interval_under_in(a, block, active_facts, active_ne) else {
+            return orig;
+        };
+        let Some(b_iv) = self.interval_under_in(b, block, active_facts, active_ne) else {
+            return orig;
+        };
+        if a_iv.hi() < b_iv.lo() {
+            return orig;
+        }
+        let ac = self.canon(a);
+        let bc = self.canon(b);
+        let (mut lt_ba, mut le_ba) = (false, false);
+        for &fi in active_facts {
+            let fact = &self.facts[fi];
+            let (Bound::Value(vx), Bound::Value(vy)) = (fact.x, fact.y) else {
+                continue;
+            };
+            if self.widths[vx] != Some(bits) || self.widths[vy] != Some(bits) {
+                continue;
+            }
+            if self.canon(vx) == bc && self.canon(vy) == ac {
+                match fact.rel {
+                    Rel::Lt => lt_ba = true,
+                    Rel::Le => le_ba = true,
+                }
+            }
+        }
+        if !lt_ba && !le_ba {
+            return orig;
+        }
+        let hi = a_iv.hi() - b_iv.lo();
+        let lo = if lt_ba && hi >= 1 { 1 } else { 0 };
+        Iv::try_new(orig.lo().max(lo), orig.hi().min(hi)).unwrap_or(orig)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates peeled affine pair against active dominating relational facts"
+    )]
+    fn relational_fact_cmp(
+        &self,
+        active_facts: &[usize],
+        cmp_op: CmpOp,
+        bits: u32,
+        a: ValueId,
+        a_off: i128,
+        b: ValueId,
+        b_off: i128,
+    ) -> Option<bool> {
+        let mut rels = PairRelations::default();
+        for &fi in active_facts {
+            let fact = &self.facts[fi];
+            let (Bound::Value(vx), Bound::Value(vy)) = (fact.x, fact.y) else {
+                continue;
+            };
+            if self.widths[vx] != Some(bits) || self.widths[vy] != Some(bits) {
+                continue;
+            }
+            let cx = self.canon(vx);
+            let cy = self.canon(vy);
+            if cx == a && cy == b {
+                rels.ab.record(fact.rel);
+            } else if cx == b && cy == a {
+                rels.ba.record(fact.rel);
+            }
+        }
+        eval_relational_delta(cmp_op, a_off, b_off, rels)
     }
 
     /// Checks whether `lhs` is a non-wrapping `rhs + delta` or non-underflowing `rhs - delta`
@@ -1312,6 +1461,7 @@ impl Analysis {
         &self,
         func: &Func,
         table: &TypeTable,
+        interns: Option<&Interns>,
         signed: Option<&SignedAnalysis>,
         block: RBlockId,
         deleted: &BTreeSet<OpSite>,
@@ -1356,7 +1506,18 @@ impl Analysis {
                 return None;
             }
             let (term_facts, term_ne_facts) = self.active_facts_at(block, usize::MAX, deleted);
-            let iv = self.interval_under_in(scrut, block, &term_facts, &term_ne_facts)?;
+            let orig_iv = self.interval_under_in(scrut, block, &term_facts, &term_ne_facts)?;
+            let iv = self.refine_sub_interval_under(
+                func,
+                table,
+                interns,
+                block,
+                scrut,
+                bits,
+                orig_iv,
+                &term_facts,
+                &term_ne_facts,
+            );
             let (taken, sample_bits) =
                 unique_unsigned_switch_target(iv, bits, raw_bytes, cases, default)?;
             let witness = make_witness(sample_bits, &taken);
@@ -1554,4 +1715,89 @@ impl Analysis {
             }
         }
     }
+}
+
+/// Strongest known order bound (`None` < `Le` < `Lt`) in one direction.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) enum RelBound {
+    #[default]
+    None,
+    Le,
+    Lt,
+}
+
+impl RelBound {
+    pub(super) fn record(&mut self, rel: Rel) {
+        match rel {
+            Rel::Lt => *self = Self::Lt,
+            Rel::Le if *self == Self::None => *self = Self::Le,
+            Rel::Le => {}
+        }
+    }
+}
+
+/// Strongest known dominating order relations in both directions between two values `(a, b)`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PairRelations {
+    pub(super) ab: RelBound,
+    pub(super) ba: RelBound,
+}
+
+/// Decides `(a + a_off) cmp_op (b + b_off)` over non-wrapping integers from active relational
+/// facts between `a` and `b`. Returns `None` on contradictory (unreachable) fact sets.
+pub(super) fn eval_relational_delta(
+    cmp_op: CmpOp,
+    a_off: i128,
+    b_off: i128,
+    rels: PairRelations,
+) -> Option<bool> {
+    if rels.ab == RelBound::None && rels.ba == RelBound::None {
+        return None;
+    }
+    if matches!(
+        (rels.ab, rels.ba),
+        (RelBound::Lt, RelBound::Lt | RelBound::Le) | (RelBound::Le, RelBound::Lt)
+    ) {
+        return None;
+    }
+    let diff = a_off.checked_sub(b_off)?;
+    let upper = match rels.ab {
+        RelBound::Lt => diff.checked_sub(1),
+        RelBound::Le => Some(diff),
+        RelBound::None => None,
+    };
+    let lower = match rels.ba {
+        RelBound::Lt => diff.checked_add(1),
+        RelBound::Le => Some(diff),
+        RelBound::None => None,
+    };
+    if let (Some(lo), Some(hi)) = (lower, upper) {
+        if lo > hi {
+            return None;
+        }
+    }
+    if upper.is_some_and(|u| u < 0) {
+        return Some(eval_cmp_ord(cmp_op, Ordering::Less));
+    }
+    if lower.is_some_and(|lo| lo > 0) {
+        return Some(eval_cmp_ord(cmp_op, Ordering::Greater));
+    }
+    if lower == Some(0) && upper == Some(0) {
+        return Some(eval_cmp_ord(cmp_op, Ordering::Equal));
+    }
+    if upper.is_some_and(|u| u <= 0) {
+        return match cmp_op {
+            CmpOp::Le => Some(true),
+            CmpOp::Gt => Some(false),
+            _ => None,
+        };
+    }
+    if lower.is_some_and(|lo| lo >= 0) {
+        return match cmp_op {
+            CmpOp::Ge => Some(true),
+            CmpOp::Lt => Some(false),
+            _ => None,
+        };
+    }
+    None
 }

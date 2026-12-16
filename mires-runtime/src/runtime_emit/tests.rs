@@ -93,6 +93,10 @@ fn esm_module_mode_applies_lexical_transform_and_elisions() {
         "{out}"
     );
     assert!(
+        out.contains("function $rt__heap_block() { return undefined; }"),
+        "{out}"
+    );
+    assert!(
         out.contains(
             "function $rt_tail_slice(record, key, len) { return { $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }; }"
         ),
@@ -100,18 +104,24 @@ fn esm_module_mode_applies_lexical_transform_and_elisions() {
     );
     // `_put`'s `_boxes.set` branch was stripped.
     assert!(!out.contains("$rt__boxes.set("), "{out}");
-    // Repeated `new Error("mires: ...)` sites factored into `$rt_err`.
-    assert!(
-        out.contains("function $rt_err(m) { return new Error(\"mires: \" + m); }"),
-        "{out}"
-    );
-    assert!(out.contains("$rt_err("), "{out}");
     assert!(out.contains("export {\n"), "{out}");
     assert!(out.contains("  $rt_tail_slice as tail_slice,\n"), "{out}");
     assert!(
         out.contains("  $rt_slice_from_parts as slice_from_parts,\n"),
         "{out}"
     );
+
+    // Repeated `new Error("mires: ...)` sites (>=2) are factored into `$rt_err`.
+    let with_errs = emit_minimal_shim(
+        &set(&["slice_from_parts", "unproject"]),
+        RuntimeFormat::EsmModule,
+    )
+    .expect("emit esm with repeated errors");
+    assert!(
+        with_errs.contains("function $rt_err(m) { return new Error(\"mires: \" + m); }"),
+        "{with_errs}"
+    );
+    assert!(with_errs.contains("$rt_err("), "{with_errs}");
 
     // Empty ESM module emits `export {};`.
     let empty = emit_minimal_shim(&BTreeSet::new(), RuntimeFormat::EsmModule).expect("empty esm");
@@ -976,7 +986,7 @@ fn render_shim_emits_function_var_const_without_let_rt_bindings() {
     assert!(out.contains("var $rt__addrNext = 4096;"), "{out}");
     assert!(out.contains("var $rt__live_addrs = null;"), "{out}");
     assert!(out.contains("var $rt__bsub_prop = null;"), "{out}");
-    assert!(out.contains("const $rt__boxes = (() => {"), "{out}");
+    assert!(out.contains("const $rt__boxes = {"), "{out}");
     assert!(out.contains("const $rt__typed_array ="), "{out}");
     assert!(out.contains("function $rt_bstr_bytes_const(s) {"), "{out}");
     assert!(
@@ -1934,6 +1944,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit unmin NonEnumerable");
@@ -1947,6 +1958,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::FastDirect,
+            ..Default::default()
         },
     )
     .expect("emit unmin FastDirect");
@@ -1960,6 +1972,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::FastDirect,
+            ..Default::default()
         },
     )
     .expect("emit script FastDirect");
@@ -1975,6 +1988,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit min NonEnumerable");
@@ -1996,6 +2010,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
+            ..Default::default()
         },
     )
     .expect("emit min FastDirect");
@@ -2017,6 +2032,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit min NonEnumerable with thin");
@@ -2027,6 +2043,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::FastDirect,
+            ..Default::default()
         },
     )
     .expect("emit min FastDirect with thin");
@@ -2130,6 +2147,7 @@ fn wave_1a_fast_wrappers_slice_read_byte_and_bstr_slice_in_node() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit minified slice_from_parts");
@@ -2154,6 +2172,7 @@ fn wave_1a_fast_wrappers_slice_read_byte_and_bstr_slice_in_node() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit bstr_slice only");
@@ -2169,6 +2188,7 @@ fn wave_1a_fast_wrappers_slice_read_byte_and_bstr_slice_in_node() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit bstr_slice with bstr_bytes");
@@ -2181,6 +2201,7 @@ fn wave_1a_fast_wrappers_slice_read_byte_and_bstr_slice_in_node() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit read_byte without heap");
@@ -2253,6 +2274,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit no_std nv_with_cap_u8");
@@ -2268,6 +2290,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit no_std script nv_with_cap_u8");
@@ -2287,6 +2310,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit std nv_with_cap_u8 + js_catch_unwind");
@@ -2305,6 +2329,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit t_realloc_arr");
@@ -2323,6 +2348,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit _track_elem + _track_field + t_box_new_tracked without reader");
@@ -2338,6 +2364,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit minified _track_elem + _track_field + t_box_new_tracked without reader");
@@ -2354,6 +2381,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit _track_elem + addr");
@@ -2369,6 +2397,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit t_box_new_tracked + dyn_from_raw");
@@ -2388,6 +2417,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit sync_boxes alone");
@@ -2403,6 +2433,7 @@ fn unwind_panic_addr_on_grow_and_track_boxes_elide_and_retain_soundly() {
         RuntimeBundleOptions {
             minify: false,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit sync_boxes + erase_indirect");
@@ -2424,6 +2455,7 @@ fn nv_alias_of_and_addr_on_transfer_elide_and_preserve_identity_in_node() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit ptr_eq + addr without nv_from_raw");
@@ -2441,6 +2473,7 @@ fn nv_alias_of_and_addr_on_transfer_elide_and_preserve_identity_in_node() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit nv_from_raw_ta without addr");
@@ -2467,6 +2500,7 @@ fn nv_alias_of_and_addr_on_transfer_elide_and_preserve_identity_in_node() {
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode: BoxSymMode::NonEnumerable,
+            ..Default::default()
         },
     )
     .expect("emit nv_from_raw_ta + ptr_eq + addr + offset_from");
@@ -2493,6 +2527,183 @@ fn nv_alias_of_and_addr_on_transfer_elide_and_preserve_identity_in_node() {
              if (__rt.addr(p2, 4) !== pre) throw new Error('pre-mint src addr changed');\n\
              if (!__rt.ptr_eq(pre, q2)) throw new Error('ptr_eq(pre, q2) failed');\n\
              if (__rt.ptr_eq(p1, q2)) throw new Error('distinct allocs matched');\n",
+            url = format!("file://{}", shim_path.display()),
+        ),
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn window_fresh_and_blocks_elisions_prune_dead_subsystems_and_run_soundly_in_node() {
+    let dir = temp_dir("elide_subsystems");
+
+    // 1. `elide_window_slots: true` prunes `_has_w`, `_copy_window`, `read_array`, `write_array`
+    //    when no window slots exist, while `pod_window_slot` keeps them fail-closed.
+    let copy_no_win = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["copy", "copy_nonoverlapping", "write_bytes", "unwindow"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_window_slots: true,
+        },
+    )
+    .expect("emit copy without windows");
+    for dead in ["_has_w", "_copy_window", "read_array", "write_array"] {
+        assert!(
+            !copy_no_win.names.iter().any(|n| n == dead),
+            "elide_window_slots=true must prune `{dead}`: {:?}",
+            copy_no_win.names
+        );
+    }
+
+    let copy_with_win = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["copy", "pod_window_slot"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_window_slots: true,
+        },
+    )
+    .expect("emit copy with pod_window_slot");
+    assert!(
+        copy_with_win.names.iter().any(|n| n == "_copy_window"),
+        "pod_window_slot must fail-closed keep `_copy_window`: {:?}",
+        copy_with_win.names
+    );
+
+    // 2. Without `_blocks` writers (`serde_json`-like closure), `unscale`/`unscale_scalar`/
+    //    `t_realloc_ta_checked`/`t_dealloc_maybe`/`read_byte` prune `_retype`, `_split_init`,
+    //    `_uninit_blocks`, `_rg`, `_region_of`, `realloc`, and `dealloc`.
+    let no_blocks = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&[
+            "unscale",
+            "unscale_scalar",
+            "retype",
+            "t_realloc_ta_checked",
+            "t_realloc_arr_checked",
+            "t_dealloc_maybe",
+            "read_byte",
+            "write_byte",
+            "thin",
+        ]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_window_slots: true,
+        },
+    )
+    .expect("emit no-blocks closure");
+    for dead in [
+        "_retype",
+        "_split_init",
+        "_split_of",
+        "_uninit_blocks",
+        "_fresh_blks",
+        "_rg",
+        "_region_of",
+        "_region_get_or_create",
+        "realloc",
+        "dealloc",
+    ] {
+        assert!(
+            !no_blocks.names.iter().any(|n| n == dead),
+            "blocks-free closure must prune `{dead}`: {:?}",
+            no_blocks.names
+        );
+    }
+
+    // 3. Typed-block-only closure (`t_box_new_blk_tracked`, `t_alloc_ta_blk`, `unscale`, `retype`,
+    //    `thin`, `ptr_eq`, `_track_field`, `_track_elem` without `alloc`/`alloc_zeroed`/`unscale_uninit`)
+    //    prunes `_fresh_blks`, `_uninit_blocks`, `_pod_ta_ctor`, `_retyped`, and `_offset0_of`,
+    //    while remaining 100% sound in Node for bare-object `thin`, `ptr_eq`, `_track_field`, and
+    //    frozen objects.
+    let typed_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&[
+            "t_box_new_blk_tracked",
+            "t_alloc_ta_blk",
+            "t_dealloc_maybe",
+            "unscale",
+            "retype",
+            "thin",
+            "ptr_eq",
+            "_track_field",
+            "_track_elem",
+            "copy",
+            "copy_nonoverlapping",
+        ]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_window_slots: true,
+        },
+    )
+    .expect("emit typed-only closure");
+    for dead in [
+        "_fresh_blks",
+        "_uninit_blocks",
+        "_pod_ta_ctor",
+        "_retyped",
+        "_offset0_of",
+        "_copy_window",
+        "read_array",
+        "write_array",
+    ] {
+        assert!(
+            !typed_only.names.iter().any(|n| n == dead),
+            "typed-only closure without alloc/alloc_zeroed must prune `{dead}`: {:?}",
+            typed_only.names
+        );
+    }
+    assert!(
+        !typed_only.source.contains("enumerable:false"),
+        "FastDirect typed-only closure must prune _boxes Object.defineProperty descriptor:\n{}",
+        typed_only.source
+    );
+
+    let shim_path = dir.join("typed_only.mjs");
+    fs::write(&shim_path, &typed_only.source).expect("write typed_only.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "import * as __rt from {url:?};\n\
+             const shared = {{ v: {{ _0: 1 }}, len: 4 }};\n\
+             const slot = __rt.t_box_new_blk_tracked(shared, 20);\n\
+             if (__rt.thin(shared, 20) !== slot) throw new Error('thin(shared, 20) mismatch');\n\
+             if (__rt.thin(shared, 1) !== slot) throw new Error('thin(shared, 1) mismatch');\n\
+             if (!__rt.ptr_eq(slot, shared)) throw new Error('ptr_eq(slot, shared) failed');\n\
+             if (__rt._track_field(shared, 'v', 0, 20) !== shared.v) throw new Error('track_field failed');\n\
+             const frz = Object.freeze({{ k: 7 }});\n\
+             const fslot = __rt.thin(frz, 8);\n\
+             if (fslot.$b[fslot.$o] !== frz || __rt.thin(frz, 8) !== fslot) throw new Error('frozen thin failed');\n\
+             const b1 = __rt.t_alloc_ta_blk(8, 0);\n\
+             const b2 = __rt.t_alloc_ta_blk(8, 0);\n\
+             b1.$b[0] = 42; b1.$b[1] = 99;\n\
+             __rt.copy_nonoverlapping(b2, b1, 2);\n\
+             __rt.copy({{ $b: b2.$b, $o: 1 }}, b2, 2);\n\
+             if (b2.$b[1] !== 42 || b2.$b[2] !== 99) throw new Error('copy mismatch');\n\
+             __rt.t_dealloc_maybe(slot);\n\
+             __rt.t_dealloc_maybe(b1);\n\
+             __rt.t_dealloc_maybe(b2);\n",
             url = format!("file://{}", shim_path.display()),
         ),
     )

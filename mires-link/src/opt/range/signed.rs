@@ -11,6 +11,7 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, mask_bits, sign_extend};
 use super::super::witness::{CmpOp, IntBytes, ScalarBits, Witness};
+use super::intervals::{eval_relational_delta, PairRelations};
 use super::iv::{eval_cmp_ord, eval_interval_cmp, signed_bounds, SIv};
 use super::{is_bool_ty, Analysis, OpSite, Rel, Site};
 
@@ -1071,7 +1072,65 @@ impl SignedAnalysis {
         if l_base == r_base {
             return Some((eval_cmp_ord(cmp_op, l_off.cmp(&r_off)), None));
         }
+        let lc = unsigned.canon(l);
+        let rc = unsigned.canon(r);
+        if lc != rc {
+            if let Some(res) =
+                self.relational_fact_cmp(unsigned, &active_facts, cmp_op, bits, lc, 0, rc, 0)
+            {
+                return Some((res, None));
+            }
+        }
+        if l_base != r_base && ((l_base, l_off) != (lc, 0) || (r_base, r_off) != (rc, 0)) {
+            if let Some(res) = self.relational_fact_cmp(
+                unsigned,
+                &active_facts,
+                cmp_op,
+                bits,
+                l_base,
+                l_off,
+                r_base,
+                r_off,
+            ) {
+                return Some((res, None));
+            }
+        }
         None
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates signed peeled affine pair against active dominating relational facts"
+    )]
+    fn relational_fact_cmp(
+        &self,
+        unsigned: &Analysis,
+        active_facts: &[usize],
+        cmp_op: CmpOp,
+        bits: u32,
+        a: ValueId,
+        a_off: i128,
+        b: ValueId,
+        b_off: i128,
+    ) -> Option<bool> {
+        let mut rels = PairRelations::default();
+        for &fi in active_facts {
+            let fact = &self.facts[fi];
+            let (SBound::Value(vx), SBound::Value(vy)) = (fact.x, fact.y) else {
+                continue;
+            };
+            if self.widths[vx] != Some(bits) || self.widths[vy] != Some(bits) {
+                continue;
+            }
+            let cx = unsigned.canon(vx);
+            let cy = unsigned.canon(vy);
+            if cx == a && cy == b {
+                rels.ab.record(fact.rel);
+            } else if cx == b && cy == a {
+                rels.ba.record(fact.rel);
+            }
+        }
+        eval_relational_delta(cmp_op, a_off, b_off, rels)
     }
 }
 

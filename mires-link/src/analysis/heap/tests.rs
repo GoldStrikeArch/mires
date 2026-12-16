@@ -9110,3 +9110,763 @@ fn world2_mode_activates_when_raw_alloc_reachable_and_respects_pod_only() {
     assert!(!World2Mode::Active { all_raw: false }.is_all_raw());
     assert!(World2Mode::Active { all_raw: true }.is_all_raw());
 }
+
+#[test]
+fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fail_closed() {
+    use mires_object::jir::semantic::CastKind;
+    use mires_object::jir::types::TransparentField;
+
+    let mut interns = Interns::new();
+    let s_vec = interns.intern_str("vec");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_name = interns.intern_str("name");
+    let s_items = interns.intern_str("items");
+    let s_val = interns.intern_str("value");
+    let s_mu = interns.intern_str("MaybeUninit");
+    let s_node = interns.intern_str("Node");
+    let s_transmute_unchecked = interns.intern_str("transmute_unchecked");
+
+    let unit_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let vec_u8_ty = TypeId(4);
+    let str_ty = TypeId(5);
+    let vec_u32_ty = TypeId(6);
+    let node_ty = TypeId(7);
+    let mu_node_ty = TypeId(8);
+    let arr2_node_ty = TypeId(9);
+    let arr2_mu_node_ty = TypeId(10);
+    let arr1_mu_node_ty = TypeId(11);
+    let mu_str_ty = TypeId(12);
+    let arr2_str_ty = TypeId(13);
+    let arr2_mu_str_ty = TypeId(14);
+    let nested_arr_str_ty = TypeId(15);
+    let nested_arr_mu_str_ty = TypeId(16);
+    let mu_vec_u32_ty = TypeId(17);
+    let arr0_vec_u32_ty = TypeId(18);
+    let arr0_mu_vec_u32_ty = TypeId(19);
+    let arr12_u8_ty = TypeId(20);
+    let arr3_u32_ty = TypeId(21);
+    let arr2_vec_u8_ty = TypeId(22);
+    let arr1_str_ty = TypeId(23);
+    let arr1_vec_u8_ty = TypeId(24);
+    let arr3_str_ty = TypeId(25);
+    let arr0_str_ty = TypeId(26);
+
+    interns
+        .types
+        .insert(make_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(make_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    interns.types.insert(make_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+
+    let mk_vec = |id: u128, elem: TypeId| {
+        let mut d = make_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 20,
+                },
+                args: vec![elem],
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: u32_ty,
+                            offset: 8,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        d
+    };
+    interns.types.insert(mk_vec(4, u8_ty));
+    interns.types.insert(mk_vec(6, u32_ty));
+
+    let mut d_str = make_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 21,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_vec),
+                    ty: vec_u8_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    );
+    d_str.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    interns.types.insert(d_str);
+
+    interns.types.insert(make_desc(
+        7,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 7,
+                local_hash: 70,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_node,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_name),
+                        ty: str_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_items),
+                        ty: vec_u32_ty,
+                        offset: 12,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
+        },
+        24,
+        true,
+    ));
+
+    let mk_mu = |id: u128, inner: TypeId, size: u64, hash: u64| {
+        let mut d = make_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: vec![inner],
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: inner,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            size,
+            false,
+        );
+        d.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: inner,
+        });
+        d.js.peeled = inner;
+        d.js.crosses_transparent_union = true;
+        d
+    };
+    interns.types.insert(mk_mu(8, node_ty, 24, 80));
+    interns.types.insert(mk_mu(12, str_ty, 12, 81));
+    interns.types.insert(mk_mu(17, vec_u32_ty, 12, 82));
+
+    let mk_arr = |id: u128, element: TypeId, length: u64, elem_size: u64| {
+        make_desc(
+            id,
+            TypeKind::Array { element, length },
+            elem_size * length,
+            length > 0,
+        )
+    };
+    interns.types.insert(mk_arr(9, node_ty, 2, 24));
+    interns.types.insert(mk_arr(10, mu_node_ty, 2, 24));
+    interns.types.insert(mk_arr(11, mu_node_ty, 1, 24));
+    interns.types.insert(mk_arr(13, str_ty, 2, 12));
+    interns.types.insert(mk_arr(14, mu_str_ty, 2, 12));
+    interns.types.insert(mk_arr(15, arr2_str_ty, 3, 24));
+    interns.types.insert(mk_arr(16, arr2_mu_str_ty, 3, 24));
+    interns.types.insert(mk_arr(18, vec_u32_ty, 0, 12));
+    interns.types.insert(mk_arr(19, mu_vec_u32_ty, 0, 12));
+    interns.types.insert(mk_arr(20, u8_ty, 12, 1));
+    interns.types.insert(mk_arr(21, u32_ty, 3, 4));
+    interns.types.insert(mk_arr(22, vec_u8_ty, 2, 12));
+    interns.types.insert(mk_arr(23, str_ty, 1, 12));
+    interns.types.insert(mk_arr(24, vec_u8_ty, 1, 12));
+    interns.types.insert(mk_arr(25, str_ty, 3, 12));
+    interns.types.insert(mk_arr(26, str_ty, 0, 12));
+
+    let speed_opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::Opts::default()
+    };
+
+    let run_case = |op: Op, from_ty: TypeId, to_ty: TypeId| {
+        let mut func = empty_func(
+            1,
+            vec![op],
+            vec![
+                ValueDef {
+                    ty: from_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: to_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ],
+        );
+        *func.params_mut() = vec![ValueId(0)];
+        func.sig.arguments = vec![from_ty];
+        func.sig.result = unit_ty;
+
+        let entry_name = JsName::new("entry".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(
+            entry_name.clone(),
+            make_item(
+                "entry",
+                "app::entry",
+                ItemKind::Fn,
+                true,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            ),
+        );
+        let mut funcs = BTreeMap::new();
+        funcs.insert(entry_name.clone(), Ok(func));
+
+        let whole = analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &speed_opts,
+            ByteViewPlan::proxy_free_elide_scalar(),
+        );
+        let facts = partition_facts::scan_partition_heap_facts(
+            &table,
+            &funcs,
+            &[entry_name],
+            &BTreeSet::new(),
+            None,
+        );
+        let solved = partition_facts::solve_heap_and_byte_views_from_partition_facts(
+            &[&facts],
+            &speed_opts,
+            false,
+            false,
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            solved.analysis.plan.native_string_enabled, whole.native_string_enabled,
+            "partition_facts native_string must agree with whole-program analysis"
+        );
+        assert_eq!(
+            solved.analysis.plan.native_vec_enabled, whole.native_vec_enabled,
+            "partition_facts native_vec must agree with whole-program analysis"
+        );
+        (whole.native_string_enabled, whole.native_vec_enabled)
+    };
+
+    let cast_op = |from: TypeId, to: TypeId| Op {
+        result: Some(ValueId(1)),
+        origin: OriginId(0),
+        kind: OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: ValueId(0),
+            from,
+            to,
+        },
+    };
+
+    // Positive opaque transmutes: preserve both native String and native Vec.
+    for (label, op, from, to) in [
+        (
+            "[MaybeUninit<Node>; 2] -> [Node; 2]",
+            cast_op(arr2_mu_node_ty, arr2_node_ty),
+            arr2_mu_node_ty,
+            arr2_node_ty,
+        ),
+        (
+            "Node -> [MaybeUninit<Node>; 1]",
+            cast_op(node_ty, arr1_mu_node_ty),
+            node_ty,
+            arr1_mu_node_ty,
+        ),
+        (
+            "[MaybeUninit<Node>; 1] -> Node",
+            cast_op(arr1_mu_node_ty, node_ty),
+            arr1_mu_node_ty,
+            node_ty,
+        ),
+        (
+            "[[MaybeUninit<String>; 2]; 3] -> [[String; 2]; 3]",
+            cast_op(nested_arr_mu_str_ty, nested_arr_str_ty),
+            nested_arr_mu_str_ty,
+            nested_arr_str_ty,
+        ),
+        (
+            "[MaybeUninit<Vec<u32>>; 0] -> [Vec<u32>; 0]",
+            cast_op(arr0_mu_vec_u32_ty, arr0_vec_u32_ty),
+            arr0_mu_vec_u32_ty,
+            arr0_vec_u32_ty,
+        ),
+        (
+            "intrinsic transmute_unchecked [MaybeUninit<String>; 2] -> [String; 2]",
+            Op {
+                result: Some(ValueId(1)),
+                origin: OriginId(0),
+                kind: OpKind::Intrinsic {
+                    name: s_transmute_unchecked,
+                    args: vec![ValueId(0)],
+                    types: vec![arr2_mu_str_ty, arr2_str_ty],
+                    track_caller: CallerLocation::None,
+                    fallback: None,
+                },
+            },
+            arr2_mu_str_ty,
+            arr2_str_ty,
+        ),
+    ] {
+        let (nstr, nvec) = run_case(op, from, to);
+        assert!(
+            nstr && nvec,
+            "{label} must preserve native_string and native_vec (got nstr={nstr}, nvec={nvec})"
+        );
+    }
+
+    // Adversarial fail-closed transmutes: must disable affected container representation(s).
+    for (label, from, to, expect_nstr, expect_nvec) in [
+        ("String -> Vec<u8>", str_ty, vec_u8_ty, false, false),
+        ("String -> [u8; 12]", str_ty, arr12_u8_ty, false, false),
+        ("[u8; 12] -> String", arr12_u8_ty, str_ty, false, false),
+        ("Vec<u32> -> [u32; 3]", vec_u32_ty, arr3_u32_ty, true, false),
+        (
+            "[MaybeUninit<String>; 2] -> [Vec<u8>; 2]",
+            arr2_mu_str_ty,
+            arr2_vec_u8_ty,
+            false,
+            false,
+        ),
+        (
+            "[String; 1] -> Vec<u8>",
+            arr1_str_ty,
+            vec_u8_ty,
+            false,
+            false,
+        ),
+        (
+            "String -> [Vec<u8>; 1]",
+            str_ty,
+            arr1_vec_u8_ty,
+            false,
+            false,
+        ),
+        (
+            "[MaybeUninit<String>; 2] -> [String; 3]",
+            arr2_mu_str_ty,
+            arr3_str_ty,
+            false,
+            false,
+        ),
+        ("() -> [String; 0]", unit_ty, arr0_str_ty, false, false),
+    ] {
+        let (nstr, nvec) = run_case(cast_op(from, to), from, to);
+        assert_eq!(
+            (nstr, nvec),
+            (expect_nstr, expect_nvec),
+            "adversarial transmute `{label}` mismatch"
+        );
+    }
+}
+
+#[test]
+fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed() {
+    use mires_object::jir::semantic::GlobalReference;
+
+    let mut interns = Interns::new();
+    let s_len = interns.intern_str("len");
+    let s_node = interns.intern_str("Node");
+    let s_children = interns.intern_str("children");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_payload = interns.intern_str("_0");
+    let s_union = interns.intern_str("U");
+    let hook_sym = interns.intern_str("alloc$vec$mires_vec_hook$h1");
+
+    let unit_ty = TypeId(1);
+    let usize_ty = TypeId(2);
+    let node_clean_ty = TypeId(10);
+    let vec_clean_ty = TypeId(11);
+    let opt_node_clean_ty = TypeId(12);
+    let slice_node_clean_ty = TypeId(13);
+    let ref_slice_clean_ty = TypeId(14);
+
+    let node_some_ty = TypeId(20);
+    let vec_some_ty = TypeId(21);
+    let opt_node_some_ty = TypeId(22);
+
+    let node_global_ty = TypeId(30);
+    let vec_global_ty = TypeId(31);
+    let ref_node_global_ty = TypeId(32);
+
+    let node_union_ty = TypeId(40);
+    let vec_union_ty = TypeId(41);
+    let union_ty = TypeId(42);
+
+    interns
+        .types
+        .insert(make_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(make_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+
+    let mk_node_and_vec = |interns: &mut Interns, node_id: u128, vec_id: u128, hash: u64| {
+        interns.types.insert(make_desc(
+            node_id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_children),
+                        ty: TypeId(vec_id),
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        ));
+        let mut v = make_desc(
+            vec_id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100,
+                },
+                args: vec![TypeId(node_id)],
+                kind: AdtKind::Struct {
+                    name: s_len,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: usize_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        v.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        v.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(v);
+    };
+
+    mk_node_and_vec(&mut interns, 10, 11, 1);
+    mk_node_and_vec(&mut interns, 20, 21, 2);
+    mk_node_and_vec(&mut interns, 30, 31, 3);
+    mk_node_and_vec(&mut interns, 40, 41, 4);
+
+    let mk_opt = |id: u128, inner: TypeId, hash: u64| {
+        let mut d = make_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: vec![inner],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_payload),
+                                ty: inner,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        d.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        d
+    };
+    interns.types.insert(mk_opt(12, node_clean_ty, 10));
+    interns.types.insert(mk_opt(22, node_some_ty, 11));
+
+    interns
+        .types
+        .insert(make_desc(13, TypeKind::Slice(node_clean_ty), 0, true));
+    let mut d_ref_slice = make_desc(
+        14,
+        TypeKind::Reference {
+            pointee: slice_node_clean_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    d_ref_slice.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.types.insert(d_ref_slice);
+
+    let mut d_ref_global = make_desc(
+        32,
+        TypeKind::Reference {
+            pointee: node_global_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    );
+    d_ref_global.js.pointer_form = Some(PointerForm::Thin);
+    interns.types.insert(d_ref_global);
+
+    interns.types.insert(make_desc(
+        42,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 7,
+                local_hash: 40,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Union {
+                name: s_union,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_payload),
+                    ty: node_union_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    ));
+
+    let call_new = |res: ValueId| Op {
+        result: Some(res),
+        origin: OriginId(0),
+        kind: OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 50,
+                    },
+                    instantiation: 1,
+                },
+                link_name: hook_sym,
+            },
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+        },
+    };
+
+    let values = vec![
+        ValueDef {
+            ty: vec_clean_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: opt_node_clean_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: ref_slice_clean_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: vec_some_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: opt_node_some_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: vec_global_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: ref_node_global_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: vec_union_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+        ValueDef {
+            ty: union_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        },
+    ];
+    let ops = vec![
+        // Clean: `Option::None` + empty `&[]` must NOT disqualify `vec_clean_ty`.
+        call_new(ValueId(0)),
+        Op {
+            result: Some(ValueId(1)),
+            origin: OriginId(0),
+            kind: OpKind::Const(ConstTree::Variant {
+                variant: 0,
+                fields: Vec::new(),
+            }),
+        },
+        Op {
+            result: Some(ValueId(2)),
+            origin: OriginId(0),
+            kind: OpKind::Const(ConstTree::Slice(Vec::new())),
+        },
+        // Populated `Some(Node { children: Vec::new() })`: MUST disqualify `vec_some_ty`.
+        call_new(ValueId(3)),
+        Op {
+            result: Some(ValueId(4)),
+            origin: OriginId(0),
+            kind: OpKind::Const(ConstTree::Variant {
+                variant: 1,
+                fields: vec![ConstTree::Aggregate(vec![ConstTree::Aggregate(Vec::new())])],
+            }),
+        },
+        // Global reference const: fails closed and disqualifies `vec_global_ty`.
+        call_new(ValueId(5)),
+        Op {
+            result: Some(ValueId(6)),
+            origin: OriginId(0),
+            kind: OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Type(node_global_ty),
+                offset: 0,
+            }),
+        },
+        // Non-transparent Union aggregate const: fails closed and disqualifies `vec_union_ty`.
+        call_new(ValueId(7)),
+        Op {
+            result: Some(ValueId(8)),
+            origin: OriginId(0),
+            kind: OpKind::Const(ConstTree::Aggregate(vec![ConstTree::Unit])),
+        },
+    ];
+
+    let mut func = empty_func(1, ops, values);
+    func.sig.result = unit_ty;
+    let entry_name = JsName::new("entry".to_owned());
+    let mut table = BTreeMap::new();
+    table.insert(
+        entry_name.clone(),
+        make_item(
+            "entry",
+            "app::entry",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::Ordinary,
+        ),
+    );
+    let mut funcs = BTreeMap::new();
+    funcs.insert(entry_name.clone(), Ok(func));
+
+    let speed_opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::Opts::default()
+    };
+    let whole = analyze_reachable(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &speed_opts,
+        ByteViewPlan::proxy_free_elide_scalar(),
+    );
+    let facts = partition_facts::scan_partition_heap_facts(
+        &table,
+        &funcs,
+        &[entry_name],
+        &BTreeSet::new(),
+        None,
+    );
+    let solved = partition_facts::solve_heap_and_byte_views_from_partition_facts(
+        &[&facts],
+        &speed_opts,
+        false,
+        false,
+        &BTreeMap::new(),
+        None,
+    );
+    assert_eq!(
+        solved.analysis.plan.packed_arr_vec_types, whole.packed_arr_vec_types,
+        "partition_facts packed_arr_vec_types must match whole-program analysis"
+    );
+    assert!(whole.is_packed_arr_vec(&interns.types, vec_clean_ty));
+    assert!(!whole.is_packed_arr_vec(&interns.types, vec_some_ty));
+    assert!(!whole.is_packed_arr_vec(&interns.types, vec_global_ty));
+    assert!(!whole.is_packed_arr_vec(&interns.types, vec_union_ty));
+}

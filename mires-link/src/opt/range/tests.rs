@@ -4092,3 +4092,481 @@ fn mutated_const_aggregate_array_never_folds_element_comparison() {
     );
     super::super::witness::check_all(&w2, &unmutated, &tbl).expect("witness checks");
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests unsigned/signed relational facts and direct subtraction switches inline"
+)]
+fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
+    let mut interns = Interns::new();
+    let agg_raw_ptr = interns.intern_str("aggregate_raw_ptr");
+    let unchecked_sub = interns.intern_str("unchecked_sub");
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(40);
+    const I32: TypeId = TypeId(41);
+    const RAW_U8: TypeId = TypeId(42);
+    const RAW_SLICE: TypeId = TypeId(43);
+    let sized = LayoutFacts::unknown(true);
+    let mk_js = |int: Option<IntFacts>, peeled: TypeId, pf: Option<PointerForm>| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: pf,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: mk_js(None, BOOL, None),
+    });
+    tbl.insert(TypeDescriptor {
+        id: I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: sized,
+        js: mk_js(
+            Some(IntFacts {
+                signed: true,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            I32,
+            None,
+        ),
+    });
+    tbl.insert(TypeDescriptor {
+        id: RAW_U8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: U8,
+            mutable: false,
+        },
+        layout: sized,
+        js: mk_js(None, RAW_U8, Some(PointerForm::Slot)),
+    });
+    tbl.insert(TypeDescriptor {
+        id: RAW_SLICE,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: SLICE,
+            mutable: false,
+        },
+        layout: sized,
+        js: mk_js(None, RAW_SLICE, Some(PointerForm::FatSlice)),
+    });
+
+    // 1. Positive unsigned: under `i < len`, both `i <= len` (`split_at`) and
+    //    `PtrMetadata(&*aggregate_raw_ptr(ptr, unchecked_sub(len, i))) >= 1` (`split_first`)
+    //    and `Switch(rem, 0 => empty, default => nonempty)` fold cleanly.
+    let build_unsigned = |guard_op: BinaryOp| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_SLICE, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let guard = b.op(
+            entry,
+            OpKind::Binary {
+                op: guard_op,
+                l: idx,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let in_bb = b.block();
+        let exit_bb = b.block();
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit_bb)],
+                default: BlockTarget::bare(in_bb),
+            },
+        );
+        let le_check = b.op(
+            in_bb,
+            OpKind::Binary {
+                op: BinaryOp::Le,
+                l: idx,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let split_bb = b.block();
+        let panic_bb = b.block();
+        b.terminate(
+            in_bb,
+            RTerm::Switch {
+                scrut: le_check,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, panic_bb)],
+                default: BlockTarget::bare(split_bb),
+            },
+        );
+        let raw_ptr = b.op(
+            split_bb,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: slice,
+                from: REF_SLICE,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let rem = b.op(
+            split_bb,
+            OpKind::Intrinsic {
+                name: unchecked_sub,
+                args: vec![len, idx],
+                types: vec![U32],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let rest_raw = b.op(
+            split_bb,
+            OpKind::Intrinsic {
+                name: agg_raw_ptr,
+                args: vec![raw_ptr, rem],
+                types: vec![RAW_SLICE],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            RAW_SLICE,
+            NO_ORIGIN,
+        );
+        let rest_ref = b.op(
+            split_bb,
+            OpKind::BorrowView {
+                root: Root::Value(rest_raw),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_SLICE,
+            NO_ORIGIN,
+        );
+        let rest_len = b.op(
+            split_bb,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: rest_ref,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let one = b.op(
+            split_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let has_first = b.op(
+            split_bb,
+            OpKind::Binary {
+                op: BinaryOp::Ge,
+                l: rest_len,
+                r: one,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let ok_bb = b.block();
+        b.terminate(
+            split_bb,
+            RTerm::Switch {
+                scrut: has_first,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, panic_bb)],
+                default: BlockTarget::bare(ok_bb),
+            },
+        );
+        let nonempty_bb = b.block();
+        b.terminate(
+            ok_bb,
+            RTerm::Switch {
+                scrut: rest_len,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, panic_bb)],
+                default: BlockTarget::bare(nonempty_bb),
+            },
+        );
+        b.terminate(nonempty_bb, RTerm::Return(Some(rest_len)));
+        b.terminate(panic_bb, RTerm::Unreachable);
+        let zero = b.op(
+            exit_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(zero)));
+        (finished(b), in_bb, split_bb, ok_bb, nonempty_bb)
+    };
+
+    let (mut func_lt, in_bb, split_bb, ok_bb, nonempty_bb) = build_unsigned(BinaryOp::Lt);
+    let mut w_lt = Vec::new();
+    let s_lt =
+        run_with_interns_facts_and_effects(&mut func_lt, &tbl, &interns, None, None, &mut w_lt);
+    assert_eq!(
+        s_lt.comparisons_folded, 3,
+        "expected i<=len, rem>=1, and Switch(rem,0) to fold (plus both bool switches)"
+    );
+    assert!(matches!(func_lt.blocks[in_bb].term, RTerm::Goto(ref t) if t.block == split_bb));
+    assert!(matches!(func_lt.blocks[split_bb].term, RTerm::Goto(ref t) if t.block == ok_bb));
+    assert!(matches!(func_lt.blocks[ok_bb].term, RTerm::Goto(ref t) if t.block == nonempty_bb));
+    func_lt.verify(&tbl).expect("folded unsigned func verifies");
+    super::super::witness::check_all(&w_lt, &func_lt, &tbl).expect("witness checks");
+
+    // 2. Negative: under `i <= len`, `i <= len` folds, but `rem = len - i` can be `0`, so
+    //    `rest_len >= 1` MUST NOT fold (and `ok_le` is inside `rest_len >= 1` so its `Switch`
+    //    folds legitimately from the `>= 1` edge!).
+    let (mut func_le, in_le, split_le, ok_le, nonempty_le) = build_unsigned(BinaryOp::Le);
+    let mut w_le = Vec::new();
+    let _s_le =
+        run_with_interns_facts_and_effects(&mut func_le, &tbl, &interns, None, None, &mut w_le);
+    assert!(matches!(func_le.blocks[in_le].term, RTerm::Goto(ref t) if t.block == split_le));
+    assert!(
+        matches!(func_le.blocks[split_le].term, RTerm::Switch { .. }),
+        "rem >= 1 must NOT fold when only i <= len holds"
+    );
+    assert!(matches!(func_le.blocks[ok_le].term, RTerm::Goto(ref t) if t.block == nonempty_le));
+    super::super::witness::check_all(&w_le, &func_le, &tbl).expect("negative witness checks");
+
+    // 2b. Direct `Switch(rem, 0)` without a dominating `rem >= 1` guard: folds under `i < len`,
+    //     MUST NOT fold under `i <= len`.
+    let build_direct_switch = |guard_op: BinaryOp| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 903,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_SLICE, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let guard = b.op(
+            entry,
+            OpKind::Binary {
+                op: guard_op,
+                l: idx,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let in_bb = b.block();
+        let exit_bb = b.block();
+        let nonempty_bb = b.block();
+        let panic_bb = b.block();
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit_bb)],
+                default: BlockTarget::bare(in_bb),
+            },
+        );
+        let rem = b.op(
+            in_bb,
+            OpKind::Intrinsic {
+                name: unchecked_sub,
+                args: vec![len, idx],
+                types: vec![U32],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            in_bb,
+            RTerm::Switch {
+                scrut: rem,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, panic_bb)],
+                default: BlockTarget::bare(nonempty_bb),
+            },
+        );
+        b.terminate(nonempty_bb, RTerm::Return(Some(rem)));
+        b.terminate(panic_bb, RTerm::Unreachable);
+        let zero = b.op(
+            exit_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(zero)));
+        (finished(b), in_bb, nonempty_bb)
+    };
+    let (mut sw_lt, sw_in_lt, sw_nonempty_lt) = build_direct_switch(BinaryOp::Lt);
+    let mut w_sw_lt = Vec::new();
+    let s_sw_lt =
+        run_with_interns_facts_and_effects(&mut sw_lt, &tbl, &interns, None, None, &mut w_sw_lt);
+    assert_eq!(s_sw_lt.comparisons_folded, 1);
+    assert!(matches!(sw_lt.blocks[sw_in_lt].term, RTerm::Goto(ref t) if t.block == sw_nonempty_lt));
+    super::super::witness::check_all(&w_sw_lt, &sw_lt, &tbl).expect("direct switch lt witness");
+
+    let (mut sw_le, sw_in_le, _) = build_direct_switch(BinaryOp::Le);
+    let mut w_sw_le = Vec::new();
+    let s_sw_le =
+        run_with_interns_facts_and_effects(&mut sw_le, &tbl, &interns, None, None, &mut w_sw_le);
+    assert_eq!(s_sw_le.comparisons_folded, 0);
+    assert!(
+        matches!(sw_le.blocks[sw_in_le].term, RTerm::Switch { .. }),
+        "direct Switch(rem, 0) must NOT fold when only i <= len holds"
+    );
+
+    // 3. Signed relational implication: under `a < b` (i32), `a <= b` folds to `true`, while
+    //    under `a <= b`, `a < b` must NOT fold.
+    let build_signed = |guard_op: BinaryOp, inner_op: BinaryOp| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 902,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, I32],
+                result: BOOL,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let a = b.param(I32, NO_ORIGIN);
+        let rhs = b.param(I32, NO_ORIGIN);
+        let guard = b.op(
+            entry,
+            OpKind::Binary {
+                op: guard_op,
+                l: a,
+                r: rhs,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let in_bb = b.block();
+        let exit_bb = b.block();
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit_bb)],
+                default: BlockTarget::bare(in_bb),
+            },
+        );
+        let inner = b.op(
+            in_bb,
+            OpKind::Binary {
+                op: inner_op,
+                l: a,
+                r: rhs,
+                ty: I32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(in_bb, RTerm::Return(Some(inner)));
+        let f = b.op(
+            exit_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(f)));
+        finished(b)
+    };
+    let mut s_pos = build_signed(BinaryOp::Lt, BinaryOp::Le);
+    let mut ws = Vec::new();
+    let stats_pos = run(&mut s_pos, &tbl, &mut ws);
+    assert_eq!(stats_pos.comparisons_folded, 1);
+    super::super::witness::check_all(&ws, &s_pos, &tbl).expect("signed positive witness");
+
+    let mut s_neg = build_signed(BinaryOp::Le, BinaryOp::Lt);
+    let mut wn = Vec::new();
+    let stats_neg = run(&mut s_neg, &tbl, &mut wn);
+    assert_eq!(
+        stats_neg.comparisons_folded, 0,
+        "a <= b must not imply a < b"
+    );
+}

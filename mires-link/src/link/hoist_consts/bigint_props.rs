@@ -1283,11 +1283,236 @@ fn collect_all_idents_in_stmts(params: &[String], body: &[Stmt]) -> BTreeSet<Str
     c.0
 }
 
+/// Facts about function-local bindings declared once in `body` (never a parameter, never
+/// shadowed, never captured/referenced inside a nested function/arrow, and read exactly once
+/// across the entire function body) when the body contains no verbatim `Expr::Raw` nodes.
+#[derive(Default)]
+struct SingleReadLocals {
+    /// Bindings (`let`/`const` anywhere at function scope, depth 0 of nested fns) read once.
+    read_once: BTreeSet<String>,
+    /// Subset of `read_once` with zero `Assign`/`CompoundAssign` writes (safe to drop `let`/`const`).
+    read_once_no_assign: BTreeSet<String>,
+}
+
+fn collect_single_read_locals(params: &[String], body: &[Stmt]) -> SingleReadLocals {
+    let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+
+    struct Scanner<'a> {
+        param_set: &'a BTreeSet<&'a str>,
+        nested_depth: usize,
+        has_raw: bool,
+        fn_decls: BTreeSet<String>,
+        decl_counts: BTreeMap<String, usize>,
+        read_counts: BTreeMap<String, usize>,
+        assign_counts: BTreeMap<String, usize>,
+        captured: BTreeSet<String>,
+    }
+
+    impl Scanner<'_> {
+        fn note_decl(&mut self, name: &str, is_var_decl: bool) {
+            *self.decl_counts.entry(name.to_owned()).or_insert(0) += 1;
+            if is_var_decl && self.nested_depth == 0 && !self.param_set.contains(name) {
+                self.fn_decls.insert(name.to_owned());
+            }
+        }
+        fn note_read(&mut self, name: &str) {
+            *self.read_counts.entry(name.to_owned()).or_insert(0) += 1;
+            if self.nested_depth > 0 {
+                self.captured.insert(name.to_owned());
+            }
+        }
+    }
+
+    impl Visit for Scanner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.has_raw {
+                return;
+            }
+            match stmt {
+                Stmt::Let(n, init) => {
+                    self.note_decl(n, true);
+                    if let Some(e) = init {
+                        self.visit_expr(e);
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        self.note_decl(n, true);
+                        if let Some(e) = init {
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+                Stmt::Const(n, init) => {
+                    self.note_decl(n, true);
+                    self.visit_expr(init);
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    self.note_decl(binding, false);
+                    self.visit_stmts(body);
+                    self.visit_stmts(handler);
+                }
+                Stmt::FunctionDecl {
+                    name,
+                    params: fn_params,
+                    body,
+                    ..
+                } => {
+                    self.note_decl(name, false);
+                    for p in fn_params {
+                        self.note_decl(p, false);
+                    }
+                    self.nested_depth += 1;
+                    self.visit_stmts(body);
+                    self.nested_depth -= 1;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(n) = target {
+                *self.assign_counts.entry(n.clone()).or_insert(0) += 1;
+                if self.nested_depth > 0 {
+                    self.captured.insert(n.clone());
+                }
+            }
+            walk_assign_target(self, target);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.has_raw {
+                return;
+            }
+            match expr {
+                Expr::Ident(n) => self.note_read(n),
+                Expr::CompoundAssign(_, target, rhs) => {
+                    if let AssignTarget::Ident(n) = target {
+                        self.note_read(n);
+                    }
+                    self.visit_assign_target(target);
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(arrow_params, arrow_body) => {
+                    for p in arrow_params {
+                        self.note_decl(p, false);
+                    }
+                    self.nested_depth += 1;
+                    match arrow_body {
+                        ArrowBody::Expr(e) => self.visit_expr(e),
+                        ArrowBody::Block(stmts) => self.visit_stmts(stmts),
+                    }
+                    self.nested_depth -= 1;
+                }
+                Expr::Raw(_) => {
+                    self.has_raw = true;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        param_set: &param_set,
+        nested_depth: 0,
+        has_raw: false,
+        fn_decls: BTreeSet::new(),
+        decl_counts: BTreeMap::new(),
+        read_counts: BTreeMap::new(),
+        assign_counts: BTreeMap::new(),
+        captured: BTreeSet::new(),
+    };
+    scanner.visit_stmts(body);
+    if scanner.has_raw {
+        return SingleReadLocals::default();
+    }
+    let mut out = SingleReadLocals::default();
+    for n in scanner.fn_decls {
+        if scanner.decl_counts.get(&n) == Some(&1)
+            && scanner.read_counts.get(&n) == Some(&1)
+            && !scanner.captured.contains(&n)
+        {
+            if scanner.assign_counts.get(&n).copied().unwrap_or(0) == 0 {
+                out.read_once_no_assign.insert(n.clone());
+            }
+            out.read_once.insert(n);
+        }
+    }
+    out
+}
+
+/// Strictly pure local arithmetic/BigInt-pack expression with zero property reads, index reads,
+/// assignments, or general calls so limb writes to `lhs_obj.prop$l*` cannot alias or reorder any
+/// load or observable effect.
+fn expr_is_pure_local_pack(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_) => true,
+        Expr::Unary(_, inner) => expr_is_pure_local_pack(inner),
+        Expr::Binary(_, l, r) => expr_is_pure_local_pack(l) && expr_is_pure_local_pack(r),
+        Expr::Cond(c, t, e) => {
+            expr_is_pure_local_pack(c) && expr_is_pure_local_pack(t) && expr_is_pure_local_pack(e)
+        }
+        Expr::Call(callee, args) => {
+            let is_bigint_ctor = matches!(&**callee, Expr::Ident(n) if n == "BigInt")
+                || matches!(
+                    &**callee,
+                    Expr::Member(obj, prop)
+                        if matches!(&**obj, Expr::Ident(n) if n == "BigInt")
+                            && matches!(prop.as_str(), "asUintN" | "asIntN")
+                );
+            is_bigint_ctor
+                && args.iter().all(|a| match a {
+                    jsast::ArgOrElem::Value(e) => expr_is_pure_local_pack(e),
+                    jsast::ArgOrElem::Spread(_) => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn pack_limbs_to_i32_exprs(spec: SplitSpec, limbs: PackLimbs<'_>) -> Vec<Expr> {
+    match (spec.quad, limbs) {
+        (false, PackLimbs::OneUnsigned(a)) => {
+            vec![to_clean_i32_expr(a.clone()), jsast::num(0.0)]
+        }
+        (true, PackLimbs::OneUnsigned(a)) => vec![
+            to_clean_i32_expr(a.clone()),
+            jsast::num(0.0),
+            jsast::num(0.0),
+            jsast::num(0.0),
+        ],
+        (false, PackLimbs::Two { l0, l1, .. }) => {
+            vec![to_clean_i32_expr(l0.clone()), to_clean_i32_expr(l1.clone())]
+        }
+        (true, PackLimbs::Two { l0, l1, .. }) => vec![
+            to_clean_i32_expr(l0.clone()),
+            to_clean_i32_expr(l1.clone()),
+            jsast::num(0.0),
+            jsast::num(0.0),
+        ],
+        (true, PackLimbs::Four(ls)) => ls
+            .into_iter()
+            .map(|e| to_clean_i32_expr(e.clone()))
+            .collect(),
+        (false, PackLimbs::Four(_)) => unreachable!("64-bit prop cannot have 4-limb pack"),
+    }
+}
+
 struct BigIntPropRewriter<'a> {
     split_props: &'a BTreeMap<String, SplitSpec>,
     allow_bigint: bool,
     temp_props: BTreeMap<String, String>,
     used_idents: BTreeSet<String>,
+    single_read_locals: SingleReadLocals,
     added_temps: Vec<String>,
     next_temp_id: usize,
     changed: bool,
@@ -1316,12 +1541,17 @@ impl BigIntPropRewriter<'_> {
             &mut self.used_idents,
             collect_all_idents_in_stmts(params, body),
         );
+        let prev_single = std::mem::replace(
+            &mut self.single_read_locals,
+            collect_single_read_locals(params, body),
+        );
         let prev_added = std::mem::take(&mut self.added_temps);
         let prev_id = std::mem::replace(&mut self.next_temp_id, 0);
         self.visit_block_mut(body);
         let new_temps = std::mem::replace(&mut self.added_temps, prev_added);
         self.temp_props = prev_temps;
         self.used_idents = prev_idents;
+        self.single_read_locals = prev_single;
         self.next_temp_id = prev_id;
         if !new_temps.is_empty() {
             let decls: Vec<(String, Option<Expr>)> =
@@ -1360,31 +1590,7 @@ impl BigIntPropRewriter<'_> {
             });
         }
         if let Some(limbs) = extract_pack_bigint_limbs(&expr) {
-            let mut out: Vec<Expr> = match (spec.quad, limbs) {
-                (false, PackLimbs::OneUnsigned(a)) => {
-                    vec![to_clean_i32_expr(a.clone()), jsast::num(0.0)]
-                }
-                (true, PackLimbs::OneUnsigned(a)) => vec![
-                    to_clean_i32_expr(a.clone()),
-                    jsast::num(0.0),
-                    jsast::num(0.0),
-                    jsast::num(0.0),
-                ],
-                (false, PackLimbs::Two { l0, l1, .. }) => {
-                    vec![to_clean_i32_expr(l0.clone()), to_clean_i32_expr(l1.clone())]
-                }
-                (true, PackLimbs::Two { l0, l1, .. }) => vec![
-                    to_clean_i32_expr(l0.clone()),
-                    to_clean_i32_expr(l1.clone()),
-                    jsast::num(0.0),
-                    jsast::num(0.0),
-                ],
-                (true, PackLimbs::Four(ls)) => ls
-                    .into_iter()
-                    .map(|e| to_clean_i32_expr(e.clone()))
-                    .collect(),
-                (false, PackLimbs::Four(_)) => unreachable!("64-bit prop cannot have 4-limb pack"),
-            };
+            let mut out = pack_limbs_to_i32_exprs(spec, limbs);
             self.with_temp_props(BTreeMap::new(), |this| {
                 for limb in &mut out {
                     this.visit_expr_mut(limb);
@@ -1643,12 +1849,23 @@ impl BigIntPropRewriter<'_> {
                     } else {
                         let mut eval_rhs = rhs_val;
                         self.visit_expr_mut(&mut eval_rhs);
-                        let tmp = self.alloc_temp();
-                        out.push(Stmt::ExprStmt(jsast::assign(
-                            AssignTarget::ident(tmp.clone()),
-                            eval_rhs,
-                        )));
-                        self.unpack_temp_to_limbs(&tmp, spec)
+                        if expr_is_pure_local_pack(&eval_rhs)
+                            && extract_pack_bigint_limbs(&eval_rhs).is_some_and(|limbs| {
+                                spec.quad || !matches!(limbs, PackLimbs::Four(_))
+                            })
+                        {
+                            pack_limbs_to_i32_exprs(
+                                spec,
+                                extract_pack_bigint_limbs(&eval_rhs).expect("checked above"),
+                            )
+                        } else {
+                            let tmp = self.alloc_temp();
+                            out.push(Stmt::ExprStmt(jsast::assign(
+                                AssignTarget::ident(tmp.clone()),
+                                eval_rhs,
+                            )));
+                            self.unpack_temp_to_limbs(&tmp, spec)
+                        }
                     };
                     for (suf, limb) in spec.suffixes().iter().zip(limbs) {
                         out.push(Stmt::ExprStmt(jsast::assign(
@@ -1667,12 +1884,84 @@ impl BigIntPropRewriter<'_> {
 
 impl VisitMut for BigIntPropRewriter<'_> {
     fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
-        let mut out = Vec::with_capacity(stmts.len());
-        for stmt in std::mem::take(stmts) {
+        let mut src: Vec<Option<Stmt>> = std::mem::take(stmts).into_iter().map(Some).collect();
+        let mut out = Vec::with_capacity(src.len());
+        let mut i = 0;
+        while i < src.len() {
+            let Some(stmt) = src[i].take() else {
+                i += 1;
+                continue;
+            };
+            let mut next_idx = i + 1;
+            while next_idx < src.len()
+                && matches!(
+                    src[next_idx].as_ref(),
+                    Some(Stmt::Loc(_) | Stmt::Comment(_))
+                )
+            {
+                next_idx += 1;
+            }
+            let packed_binding: Option<(&str, &Expr, bool)> = match &stmt {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(v), pack_rhs)) => {
+                    Some((v.as_str(), pack_rhs.as_ref(), false))
+                }
+                Stmt::Let(v, Some(pack_rhs)) | Stmt::Const(v, pack_rhs) => {
+                    Some((v.as_str(), pack_rhs, true))
+                }
+                _ => None,
+            };
+            let can_fuse_packed_temp = next_idx < src.len()
+                && packed_binding.is_some_and(|(v, pack_rhs, is_decl)| {
+                    let allowed_binding = if is_decl {
+                        self.single_read_locals.read_once_no_assign.contains(v)
+                    } else {
+                        self.single_read_locals.read_once.contains(v)
+                    };
+                    allowed_binding
+                        && !self.temp_props.contains_key(v)
+                        && matches!(
+                            src[next_idx].as_ref(),
+                            Some(Stmt::ExprStmt(Expr::Assign(
+                                AssignTarget::Member(lhs_obj, prop),
+                                rhs_val,
+                            ))) if matches!(&**rhs_val, Expr::Ident(v2) if v2 == v)
+                                && is_pure_obj(lhs_obj)
+                                && !ast_util::expr_mentions_ident(lhs_obj, v)
+                                && expr_is_pure_local_pack(pack_rhs)
+                                && self.split_props.get(prop).is_some_and(|spec| {
+                                    extract_pack_bigint_limbs(pack_rhs).is_some_and(|limbs| {
+                                        spec.quad || !matches!(limbs, PackLimbs::Four(_))
+                                    })
+                                })
+                        )
+                });
+            if can_fuse_packed_temp {
+                let pack_rhs = match stmt {
+                    Stmt::ExprStmt(Expr::Assign(_, pack_rhs)) => pack_rhs,
+                    Stmt::Let(_, Some(pack_rhs)) | Stmt::Const(_, pack_rhs) => Box::new(pack_rhs),
+                    _ => unreachable!(),
+                };
+                for marker in src[(i + 1)..next_idx].iter_mut() {
+                    if let Some(m) = marker.take() {
+                        out.push(m);
+                    }
+                }
+                let Some(Stmt::ExprStmt(Expr::Assign(lhs_target, _))) = src[next_idx].take() else {
+                    unreachable!()
+                };
+                let fused = Stmt::ExprStmt(Expr::Assign(lhs_target, pack_rhs));
+                if let Some(mut kept) = self.try_expand_stmt(fused, &mut out) {
+                    self.visit_stmt_mut(&mut kept);
+                    out.push(kept);
+                }
+                i = next_idx + 1;
+                continue;
+            }
             if let Some(mut kept) = self.try_expand_stmt(stmt, &mut out) {
                 self.visit_stmt_mut(&mut kept);
                 out.push(kept);
             }
+            i += 1;
         }
         *stmts = out;
     }
@@ -1886,6 +2175,7 @@ pub(super) fn split_bigint_props(
             allow_bigint,
             temp_props: BTreeMap::new(),
             used_idents: BTreeSet::new(),
+            single_read_locals: SingleReadLocals::default(),
             added_temps: Vec::new(),
             next_temp_id: 0,
             changed: false,

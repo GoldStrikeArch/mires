@@ -239,6 +239,10 @@ pub struct RuntimeBundleOptions {
     pub minify: bool,
     /// Symbol property definition mode for `_boxes` and `_offset0_of`.
     pub box_sym_mode: BoxSymMode,
+    /// Elide `$w` array-window dispatch (`_copy_window`, `$w` branches in `copy`/`write_bytes`/
+    /// `unwindow`) when whole-program analysis proves no `{ ..., $w: ... }` window slot can be
+    /// constructed. Defaults to `false` (conservative).
+    pub elide_window_slots: bool,
 }
 
 /// Options controlling manifest-driven runtime emission (`--emit-runtime`).
@@ -276,6 +280,24 @@ pub fn emit_minimal_shim_with_options(
 }
 
 /// Emits a minified inline prelude with direct lexical runtime bindings (omitting
+/// `const __rt = { ... };`) with explicit [`RuntimeBundleOptions`], returning the mapping from
+/// each direct helper name to its final collision-free identifier avoiding every name in
+/// `forbidden_idents`.
+pub fn emit_inline_direct_prelude_with_options(
+    direct: &BTreeSet<String>,
+    forbidden_idents: &BTreeSet<String>,
+    options: RuntimeBundleOptions,
+) -> Result<DirectInlinePrelude, String> {
+    bundle::emit_inline_direct_prelude_from_with_options(
+        runtime_shim::shim(),
+        direct,
+        forbidden_idents,
+        options,
+    )
+    .map_err(|err| err.to_string())
+}
+
+/// Emits a minified inline prelude with direct lexical runtime bindings (omitting
 /// `const __rt = { ... };`) with an explicit [`BoxSymMode`] toggle for `_boxes` and `_offset0_of`,
 /// returning the mapping from each direct helper name to its final collision-free identifier
 /// avoiding every name in `forbidden_idents`.
@@ -284,13 +306,15 @@ pub fn emit_inline_direct_prelude_with_box_sym(
     forbidden_idents: &BTreeSet<String>,
     box_sym_mode: BoxSymMode,
 ) -> Result<DirectInlinePrelude, String> {
-    bundle::emit_inline_direct_prelude_from_with_box_sym(
-        runtime_shim::shim(),
+    emit_inline_direct_prelude_with_options(
         direct,
         forbidden_idents,
-        box_sym_mode,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode,
+            elide_window_slots: false,
+        },
     )
-    .map_err(|err| err.to_string())
 }
 
 /// Result of standalone runtime shim extraction (`--emit-runtime` with `--full` or `--members`).
@@ -582,6 +606,18 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
         kept_by: &["_unscale_refuse_view"],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_uninit_blocks",
+        kept_by: &["unscale_uninit"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_fresh_blks",
+        kept_by: &["alloc", "alloc_zeroed", "unscale_uninit"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: true,
     },
     ElidableTable {
         table_member: "_split_of",

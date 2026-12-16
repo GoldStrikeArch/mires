@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use crate::jir::decline::Decline;
-use mires_jir_ssa::repr::{Func, OpKind, Proj, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RCallee, Root, ValueId};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue};
 use mires_object::jir::types::{
@@ -354,6 +354,56 @@ fn ty_contains_by_value(
     found
 }
 
+/// Whether `from -> to` is lowered opaquely by `lower/js/unsize.rs::try_transmute` without
+/// inspecting or forging any private fields of `String` or `Vec<T, Global>`:
+/// - peeled equality (`MaybeUninit<T>` / `ManuallyDrop<T>` / transparent wrappers),
+/// - same-length arrays of recursively opaque-transmutable elements (`[MaybeUninit<T>; N] <-> [T; N]`),
+/// - 1-element array wrap/unwrap (`T <-> [MaybeUninit<T>; 1]`, e.g. `[x].into_iter()`).
+fn transmute_is_container_opaque(
+    table: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let f = table.peeled(from);
+    let t = table.peeled(to);
+    if f == t {
+        return true;
+    }
+    let f_kind = table.get(f).map(|d| &d.kind);
+    let t_kind = table.get(t).map(|d| &d.kind);
+    match (f_kind, t_kind) {
+        (
+            Some(TypeKind::Array {
+                element: fe,
+                length: fl,
+            }),
+            Some(TypeKind::Array {
+                element: te,
+                length: tl,
+            }),
+        ) if fl == tl => transmute_is_container_opaque(table, *fe, *te, depth + 1),
+        (
+            _,
+            Some(TypeKind::Array {
+                element: te,
+                length: 1,
+            }),
+        ) if !table.is_zst(from) && !table.is_zst(to) && f == table.peeled(*te) => true,
+        (
+            Some(TypeKind::Array {
+                element: fe,
+                length: 1,
+            }),
+            _,
+        ) if !table.is_zst(from) && !table.is_zst(to) && table.peeled(*fe) == t => true,
+        _ => false,
+    }
+}
+
 /// Whether transmuting `from -> to` could observe or forge the private layout of a container type
 /// matching `pred`.
 fn transmute_exposes_layout(
@@ -362,11 +412,11 @@ fn transmute_exposes_layout(
     to: TypeId,
     pred: fn(&TypeTable, TypeId) -> bool,
 ) -> bool {
-    let f = table.peeled(from);
-    let t = table.peeled(to);
-    if f == t {
+    if transmute_is_container_opaque(table, from, to, 0) {
         return false;
     }
+    let f = table.peeled(from);
+    let t = table.peeled(to);
     if ty_contains_by_value(table, f, pred) || ty_contains_by_value(table, t, pred) {
         return true;
     }
@@ -455,14 +505,14 @@ fn const_has_nonempty_container(
     }
 }
 
-fn func_uses_container_internals(
-    func: &Func,
+fn find_container_internals_use<'a>(
+    func: &'a Func,
     table: &TypeTable,
     interns: &Interns,
     is_direct: fn(&TypeTable, TypeId) -> bool,
     is_peeled: fn(&TypeTable, TypeId) -> bool,
     is_forbidden_field: impl Fn(TypeId, u32) -> bool,
-) -> bool {
+) -> Option<&'a Op> {
     for b_id in reachable_blocks(func, table) {
         let Some(block) = func.blocks.get(b_id) else {
             continue;
@@ -474,7 +524,7 @@ fn func_uses_container_internals(
                         .ty(*base)
                         .is_some_and(|ty| is_forbidden_field(ty, *field))
                     {
-                        return true;
+                        return Some(op);
                     }
                 }
                 OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
@@ -487,12 +537,12 @@ fn func_uses_container_internals(
                     )
                     .1
                     {
-                        return true;
+                        return Some(op);
                     }
                 }
                 OpKind::Aggregate { ty, .. } => {
                     if is_direct(table, *ty) {
-                        return true;
+                        return Some(op);
                     }
                 }
                 OpKind::Cast {
@@ -502,7 +552,7 @@ fn func_uses_container_internals(
                     ..
                 } => {
                     if transmute_exposes_layout(table, *from, *to, is_peeled) {
-                        return true;
+                        return Some(op);
                     }
                 }
                 OpKind::Intrinsic { name, types, .. } => {
@@ -512,23 +562,20 @@ fn func_uses_container_internals(
                     ) {
                         if let [from, to] = types.as_slice() {
                             if transmute_exposes_layout(table, *from, *to, is_peeled) {
-                                return true;
+                                return Some(op);
                             }
-                        } else {
-                            for &t in types {
-                                if ty_contains_by_value(table, t, is_peeled) {
-                                    return true;
-                                }
-                            }
+                        } else if types
+                            .iter()
+                            .any(|&t| ty_contains_by_value(table, t, is_peeled))
+                        {
+                            return Some(op);
                         }
                     }
                 }
                 OpKind::Const(tree) => {
-                    if let Some(res) = op.result {
-                        if let Some(ty) = func.ty(res) {
-                            if const_has_nonempty_container(table, tree, ty, is_peeled) {
-                                return true;
-                            }
+                    if let Some(ty) = op.result.and_then(|res| func.ty(res)) {
+                        if const_has_nonempty_container(table, tree, ty, is_peeled) {
+                            return Some(op);
                         }
                     }
                 }
@@ -536,7 +583,58 @@ fn func_uses_container_internals(
             }
         }
     }
-    false
+    None
+}
+
+fn format_container_internal_op(
+    op: &Op,
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> String {
+    let ty_name = |ty: TypeId| -> String {
+        table
+            .get(ty)
+            .and_then(|d| d.name)
+            .and_then(|s| interns.str(s))
+            .map_or_else(|| format!("{ty:?}"), ToOwned::to_owned)
+    };
+    match &op.kind {
+        OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
+            format!(
+                "Field/SetField field={field} base_ty={}",
+                func.ty(*base).map_or_else(|| "?".to_owned(), ty_name)
+            )
+        }
+        OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+            format!(
+                "BorrowView/RawView root={root:?} root_ty={} path={path:?}",
+                func.root_ty(*root).map_or_else(|| "?".to_owned(), ty_name)
+            )
+        }
+        OpKind::Aggregate { ty, .. } => format!("Aggregate ty={}", ty_name(*ty)),
+        OpKind::Cast { from, to, .. } => {
+            format!("Cast::Transmute {} -> {}", ty_name(*from), ty_name(*to))
+        }
+        OpKind::Intrinsic { types, .. } => {
+            if let [from, to] = types.as_slice() {
+                format!(
+                    "Intrinsic::transmute {} -> {}",
+                    ty_name(*from),
+                    ty_name(*to)
+                )
+            } else {
+                format!("Intrinsic::transmute types={types:?}")
+            }
+        }
+        OpKind::Const(tree) => format!(
+            "Const ty={} tree={tree:?}",
+            op.result
+                .and_then(|res| func.ty(res))
+                .map_or_else(|| "?".to_owned(), ty_name)
+        ),
+        _ => format!("{:?}", op.kind),
+    }
 }
 
 /// Whether `OpKind::Drop { root, path, .. }` drops a native `String` directly or drops its
@@ -562,7 +660,7 @@ pub(super) fn func_uses_string_internals(
     table: &TypeTable,
     interns: &Interns,
 ) -> bool {
-    func_uses_container_internals(
+    find_container_internals_use(
         func,
         table,
         interns,
@@ -570,6 +668,41 @@ pub(super) fn func_uses_string_internals(
         is_string_ty,
         |cur, _| is_direct_string_ty(table, cur),
     )
+    .is_some()
+}
+
+pub(super) fn describe_string_internals_use(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> Option<String> {
+    find_container_internals_use(
+        func,
+        table,
+        interns,
+        is_direct_string_ty,
+        is_string_ty,
+        |cur, _| is_direct_string_ty(table, cur),
+    )
+    .map(|op| format_container_internal_op(op, func, table, interns))
+}
+
+pub(super) fn describe_vec_internals_use(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> Option<String> {
+    find_container_internals_use(
+        func,
+        table,
+        interns,
+        is_direct_global_vec_ty,
+        is_global_vec_ty,
+        |cur, field| {
+            is_direct_global_vec_ty(table, cur) && !is_vec_len_field(table, interns, cur, field)
+        },
+    )
+    .map(|op| format_container_internal_op(op, func, table, interns))
 }
 
 /// If `item` is `DropGlue(Vec<T, Global>)` under `heap.native_vec_enabled`, returns `Some(T)` so
@@ -1014,7 +1147,7 @@ pub fn drop_targets_noop_native_vec(
 }
 
 pub(super) fn func_uses_vec_internals(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
-    func_uses_container_internals(
+    find_container_internals_use(
         func,
         table,
         interns,
@@ -1024,6 +1157,7 @@ pub(super) fn func_uses_vec_internals(func: &Func, table: &TypeTable, interns: &
             is_direct_global_vec_ty(table, cur) && !is_vec_len_field(table, interns, cur, field)
         },
     )
+    .is_some()
 }
 
 pub(super) fn arr_global_vec_ty(
@@ -1166,6 +1300,136 @@ fn record_place_arr_vec_field_crossings(
     });
 }
 
+/// Walks the actual `ConstTree` value of an `OpKind::Const` to disqualify only `Vec<T, Global>`
+/// types that could actually be materialized inside that constant (failing closed to
+/// [`collect_embedded_arr_vecs_cached`] on opaque/global/static/mismatched nodes).
+///
+/// Avoiding a blanket `TypeWalk::ThroughPointers` on `ConstTree::Variant { fields: [] }` (e.g.
+/// `Option::None` or fieldless enum variants) and empty `&[]` slices prevents recursive AST enums
+/// from transitively disqualifying every `Vec` in the program from dense `PACKED_ELEMENTS` storage.
+fn collect_const_arr_vecs(
+    table: &TypeTable,
+    interns: &Interns,
+    tree: &ConstTree,
+    ty: TypeId,
+    cache: &mut EmbeddedArrVecCache,
+    out: &mut BTreeSet<TypeId>,
+    depth: usize,
+) {
+    if depth >= 32 {
+        collect_embedded_arr_vecs_cached(table, interns, ty, cache, out);
+        return;
+    }
+    if let Some(vec_ty) = arr_global_vec_ty(table, interns, ty) {
+        out.insert(vec_ty);
+        return;
+    }
+    let peeled = table.peeled(ty);
+    match tree {
+        ConstTree::Unit
+        | ConstTree::Scalar { .. }
+        | ConstTree::Str(_)
+        | ConstTree::Address(_)
+        | ConstTree::SliceAddress { .. } => {}
+        ConstTree::Aggregate(fields) => match table.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct { fields: af, .. },
+                ..
+            }) if fields.len() == af.len() => {
+                for (f, fd) in fields.iter().zip(af) {
+                    collect_const_arr_vecs(table, interns, f, fd.ty, cache, out, depth + 1);
+                }
+            }
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) if variants
+                .first()
+                .is_some_and(|v| v.fields.len() == fields.len()) =>
+            {
+                for (f, fd) in fields.iter().zip(&variants[0].fields) {
+                    collect_const_arr_vecs(table, interns, f, fd.ty, cache, out, depth + 1);
+                }
+            }
+            Some(TypeKind::Tuple(elems)) if fields.len() == elems.len() => {
+                for (f, &et) in fields.iter().zip(elems) {
+                    collect_const_arr_vecs(table, interns, f, et, cache, out, depth + 1);
+                }
+            }
+            Some(TypeKind::Array { element, .. }) => {
+                for f in fields {
+                    collect_const_arr_vecs(table, interns, f, *element, cache, out, depth + 1);
+                }
+            }
+            _ => collect_embedded_arr_vecs_cached(table, interns, ty, cache, out),
+        },
+        ConstTree::Variant { variant, fields } => match table.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) if variants
+                .get(*variant as usize)
+                .is_some_and(|v| v.fields.len() == fields.len()) =>
+            {
+                for (f, fd) in fields.iter().zip(&variants[*variant as usize].fields) {
+                    collect_const_arr_vecs(table, interns, f, fd.ty, cache, out, depth + 1);
+                }
+            }
+            _ => collect_embedded_arr_vecs_cached(table, interns, ty, cache, out),
+        },
+        ConstTree::Reference(inner) => match table.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                collect_const_arr_vecs(table, interns, inner, *pointee, cache, out, depth + 1);
+            }
+            _ => collect_embedded_arr_vecs_cached(table, interns, ty, cache, out),
+        },
+        ConstTree::Slice(elems) => {
+            if elems.is_empty() {
+                return;
+            }
+            let elem_ty = match table.get(peeled).map(|d| &d.kind) {
+                Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) => match table.get(table.peeled(*pointee)).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(el) | TypeKind::Array { element: el, .. }) => Some(*el),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(el) = elem_ty {
+                for f in elems {
+                    collect_const_arr_vecs(table, interns, f, el, cache, out, depth + 1);
+                }
+            } else {
+                collect_embedded_arr_vecs_cached(table, interns, ty, cache, out);
+            }
+        }
+        ConstTree::ConstSlot { elements, .. } => {
+            if elements.is_empty() {
+                return;
+            }
+            match table.get(peeled).map(|d| &d.kind) {
+                Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) => {
+                    for f in elements {
+                        collect_const_arr_vecs(table, interns, f, *pointee, cache, out, depth + 1);
+                    }
+                }
+                _ => collect_embedded_arr_vecs_cached(table, interns, ty, cache, out),
+            }
+        }
+        ConstTree::Dyn { concrete, .. } => {
+            collect_embedded_arr_vecs_cached(table, interns, *concrete, cache, out);
+        }
+        ConstTree::Global { .. }
+        | ConstTree::StaticField { .. }
+        | ConstTree::StaticSlice { .. } => {
+            collect_embedded_arr_vecs_cached(table, interns, ty, cache, out);
+        }
+    }
+}
+
 pub(super) fn scan_func_for_packed_arr_vecs_cached(
     func: &Func,
     table: &TypeTable,
@@ -1262,15 +1526,17 @@ pub(super) fn scan_func_for_packed_arr_vecs_cached(
                         disqualified,
                     );
                 }
-                OpKind::Const(_) => {
+                OpKind::Const(tree) => {
                     if let Some(res) = op.result {
                         if let Some(ty) = func.ty(res) {
-                            collect_embedded_arr_vecs_cached(
+                            collect_const_arr_vecs(
                                 table,
                                 interns,
+                                tree,
                                 ty,
                                 cache,
                                 disqualified,
+                                0,
                             );
                         }
                     }

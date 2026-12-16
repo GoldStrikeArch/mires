@@ -97,6 +97,11 @@ pub(super) fn debug_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("MIRES_HEAP_DEBUG").is_some())
 }
 
+pub(super) fn debug_verbose() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("MIRES_HEAP_DEBUG").is_ok_and(|v| v == "2"))
+}
+
 /// Shallow, lifetime-independent structural key for elements of non-ADT indirect aggregates
 /// (tuples) tracked in `_boxes`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1435,6 +1440,13 @@ impl<'a, F> HeapReachState<'a, F> {
                     || item.name.as_str().contains("alloc$string$")
                     || item.js.contains(".vec"))
             {
+                if debug_verbose() {
+                    eprintln!(
+                        "[heap.str_int.fb] name={} path={}",
+                        item.name.as_str(),
+                        item.debug_path
+                    );
+                }
                 self.string_internally_accessed = true;
             }
             if self.op_policy.native_vec {
@@ -1444,6 +1456,13 @@ impl<'a, F> HeapReachState<'a, F> {
                         || item.name.as_str().contains("alloc$vec$")
                         || item.js.contains(".buf")
                     {
+                        if debug_verbose() {
+                            eprintln!(
+                                "[heap.vec_int.fb] name={} path={}",
+                                item.name.as_str(),
+                                item.debug_path
+                            );
+                        }
                         self.vec_internally_accessed = true;
                     }
                 } else if item.kind == ItemKind::Static {
@@ -1695,14 +1714,40 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                 {
                     local.has_int_to_ptr = true;
                 }
-                if skip_native_string && func_uses_string_internals(func, &interns.types, interns) {
-                    local.string_internally_accessed = true;
+                if skip_native_string {
+                    if debug_verbose() {
+                        if let Some(reason) =
+                            containers::describe_string_internals_use(func, &interns.types, interns)
+                        {
+                            eprintln!(
+                                "[heap.str_int.jir] name={} path={} reason={reason}",
+                                item.name.as_str(),
+                                item.debug_path
+                            );
+                            local.string_internally_accessed = true;
+                        }
+                    } else if func_uses_string_internals(func, &interns.types, interns) {
+                        local.string_internally_accessed = true;
+                    }
                 }
                 if skip_native_vec {
-                    if !is_global_vec_drop_glue(Some(item))
-                        && func_uses_vec_internals(func, &interns.types, interns)
-                    {
-                        local.vec_internally_accessed = true;
+                    if !is_global_vec_drop_glue(Some(item)) {
+                        if debug_verbose() {
+                            if let Some(reason) = containers::describe_vec_internals_use(
+                                func,
+                                &interns.types,
+                                interns,
+                            ) {
+                                eprintln!(
+                                    "[heap.vec_int.jir] name={} path={} reason={reason}",
+                                    item.name.as_str(),
+                                    item.debug_path
+                                );
+                                local.vec_internally_accessed = true;
+                            }
+                        } else if func_uses_vec_internals(func, &interns.types, interns) {
+                            local.vec_internally_accessed = true;
+                        }
                     }
                     scan_func_for_packed_arr_vecs_cached(
                         func,

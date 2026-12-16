@@ -1675,6 +1675,7 @@ fn write_runtime_module(
                     RuntimeBundleOptions {
                         minify: true,
                         box_sym_mode: BoxSymMode::NonEnumerable,
+                        ..Default::default()
                     },
                 );
                 let mut hasher = Hasher128::new();

@@ -821,6 +821,19 @@ fn op_may_trap_or_diverge(
             CallSemantic::GlobalAllocator => true,
         },
         OpKind::Drop { glue, .. } => !matches!(glue, DropGlue::None),
+        OpKind::Intrinsic { .. }
+            if op.result.is_some_and(|res| {
+                super::slice_forward::slice_view_parts(
+                    table,
+                    interns,
+                    &op.kind,
+                    func.values[res].ty,
+                )
+                .is_some()
+            }) =>
+        {
+            false
+        }
         OpKind::Repeat { .. }
         | OpKind::Deref(_)
         | OpKind::StoreThrough { .. }
@@ -1034,6 +1047,18 @@ fn can_hoist_op(
         }
 
         OpKind::SliceView { .. } => {
+            res_def.carrier == Carrier::Baseline
+                && is_cse_result_ty(table, res_def)
+                && !matches!(
+                    peeled_desc(table, res_def.ty).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: true, .. })
+                )
+        }
+
+        OpKind::Intrinsic { .. }
+            if super::slice_forward::slice_view_parts(table, interns, &op.kind, res_def.ty)
+                .is_some() =>
+        {
             res_def.carrier == Carrier::Baseline
                 && is_cse_result_ty(table, res_def)
                 && !matches!(

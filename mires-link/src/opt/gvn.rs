@@ -173,6 +173,12 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                         return true;
                     }
                 }
+                OpKind::Intrinsic { args, .. } if args.len() == 2 && op.result.is_some() => {
+                    has_slice_view = true;
+                    if has_ptr_metadata {
+                        return true;
+                    }
+                }
                 OpKind::Copy(src) if op.result.is_some() && !entry_params.contains(src) => {
                     return true;
                 }
@@ -2136,17 +2142,48 @@ impl GvnState<'_> {
         op_ty: TypeId,
     ) {
         if un == UnaryOp::PtrMetadata {
-            let vk = self.key_val(func, v);
-            if let Some(OpKind::SliceView { len, .. }) = self.def_kind(func, vk) {
-                let len_def = func.values[*len];
-                if !self.is_excluded(*len)
-                    && len_def.ty == res_def.ty
-                    && len_def.carrier == res_def.carrier
+            let mut cur = self.key_val(func, v);
+            for _ in 0..4 {
+                if super::slice_forward::slice_pointee_elem(self.table, func.values[cur].ty)
+                    .is_none()
                 {
-                    let target = self.resolve_subst(*len);
-                    if target != res {
-                        self.subst.insert(res, target);
-                        return;
+                    break;
+                }
+                match self.def_kind(func, cur) {
+                    Some(
+                        OpKind::BorrowView {
+                            root: Root::Value(inner),
+                            path,
+                            mutable: false,
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(inner),
+                            path,
+                            mutable: false,
+                        },
+                    ) if path.as_slice() == [Proj::Deref] => {
+                        cur = self.key_val(func, *inner);
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(def) = self.def_kind(func, cur) {
+                if let Some((_, len)) = super::slice_forward::slice_view_parts(
+                    self.table,
+                    self.interns,
+                    def,
+                    func.values[cur].ty,
+                ) {
+                    let len_def = func.values[len];
+                    if !self.is_excluded(len)
+                        && len_def.ty == res_def.ty
+                        && len_def.carrier == res_def.carrier
+                    {
+                        let target = self.resolve_subst(len);
+                        if target != res {
+                            self.subst.insert(res, target);
+                            return;
+                        }
                     }
                 }
             }
@@ -2774,6 +2811,7 @@ fn is_readonly_intrinsic(name: &str) -> bool {
             | "ptr_offset_from"
             | "ptr_offset_from_unsigned"
             | "ptr_metadata"
+            | "ptr_mask"
             | "aggregate_raw_ptr"
             | "size_of"
             | "min_align_of"

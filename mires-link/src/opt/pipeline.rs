@@ -736,6 +736,15 @@ fn run<T: PipelineTarget>(
             stats,
             &mut any_changed,
         )?;
+    } else if runs_pea && stats.range_changed() {
+        target = run_post_range_slice_forward(
+            target,
+            cx,
+            runs_dce,
+            &dce_options,
+            stats,
+            &mut any_changed,
+        )?;
     }
     if runs_dce {
         target = run_memo_slots(target, cx, &dce_options, stats, &mut any_changed)?;
@@ -746,7 +755,7 @@ fn run<T: PipelineTarget>(
     if runs_pea && cx.mode.sinks_pure_ops() {
         let (next, sunk) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
             let sunk = crate::profile::time("opt.sink_pure", || {
-                super::partial_escape::sink_pure_ops(func, table)
+                super::partial_escape::sink_pure_ops_with_interns(func, table, Some(interns))
             });
             if sunk {
                 PassResult::Changed(true)
@@ -761,6 +770,39 @@ fn run<T: PipelineTarget>(
         }
     }
     Ok((target, any_changed))
+}
+
+/// Runs lightweight post-`range` slice-view forwarding on cell-free functions where branch folding
+/// newly exposed `split_at` / `split_first` forwarding opportunities before `sink_pure_ops`.
+fn run_post_range_slice_forward<T: PipelineTarget>(
+    mut target: T,
+    cx: &PipelineCx<'_>,
+    runs_dce: bool,
+    dce_options: &dce::Options<'_>,
+    stats: &mut OptStats,
+    any_changed: &mut bool,
+) -> Result<T, Decline> {
+    let (next, forwarded) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
+        let changed = crate::profile::time("opt.pea.post_range_slice", || {
+            super::partial_escape::forward_slice_views_post_range(func, cx.table, Some(cx.interns))
+        });
+        if changed {
+            PassResult::Changed(true)
+        } else {
+            PassResult::Unchanged(false)
+        }
+    })?;
+    target = next;
+    if forwarded {
+        stats.pea.aux_changed = true;
+        stats.sroa_changed = true;
+        if runs_dce {
+            let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+            target = next;
+            stats.ast_dce_changed |= dce_changed;
+        }
+    }
+    Ok(target)
 }
 
 /// Forwards indexed slice borrows and runs follow-up DCE when any borrow was rewritten.
@@ -913,7 +955,8 @@ fn run_slice_iter<T: PipelineTarget>(
 ) -> Result<(T, bool), Decline> {
     target.run_step(cx, JirPass::SliceIter, any_changed, |func| {
         let mut slice_epoch = WitnessedPass::new(func);
-        let lowered = super::slice_iter::run(slice_epoch.func_mut(), cx.table);
+        let lowered =
+            super::slice_iter::run_with_interns(slice_epoch.func_mut(), cx.table, Some(cx.interns));
         if lowered.is_empty() {
             return PassResult::Unchanged(false);
         }
@@ -1609,5 +1652,541 @@ mod tests {
         assert_eq!(stats.pea.objects, 1);
         assert_eq!(stats.pea.escaped, 1);
         assert_eq!(stats.pea.scalarized, 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end split_at/split_first loop fixture builds full JIR CFG inline"
+    )]
+    fn pipeline_folds_split_at_split_first_guards_and_sinks_aggregate_raw_ptr_out_of_hot_loop() {
+        use crate::jir::interns::Interns;
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::{
+            BlockTarget, FuncBuilder, OpKind, PreAbi, Proj, RCallee, RTerm, Root, SwitchCase,
+        };
+        use crate::jir::semantic::{
+            AbiSignature, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId,
+            Signature, TypeId, UnaryOp,
+        };
+        use crate::jir::types::{
+            IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+        };
+        use crate::jir::OriginId;
+
+        const UNIT: TypeId = TypeId(0);
+        const BOOL: TypeId = TypeId(1);
+        const U8: TypeId = TypeId(2);
+        const USIZE: TypeId = TypeId(3);
+        const SLICE_U8: TypeId = TypeId(4);
+        const RAW_U8: TypeId = TypeId(5);
+        const RAW_SLICE_U8: TypeId = TypeId(6);
+        const REF_SLICE_U8: TypeId = TypeId(7);
+        const REF_U8: TypeId = TypeId(8);
+        const O: OriginId = OriginId(0);
+
+        let mut interns = Interns::new();
+        let s_agg = interns.intern_str("aggregate_raw_ptr");
+        let s_off = interns.intern_str("offset");
+        let s_sub = interns.intern_str("unchecked_sub");
+        let s_emit = interns.intern_str("emit_escaped");
+
+        let mk_js = |int: Option<IntFacts>, peeled: TypeId, pf: Option<PointerForm>| JsFacts {
+            int,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: pf,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: mk_js(None, UNIT, None),
+        });
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: mk_js(None, BOOL, None),
+        });
+        table.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: mk_js(
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                U8,
+                None,
+            ),
+        });
+        table.insert(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: mk_js(
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                USIZE,
+                None,
+            ),
+        });
+        table.insert(TypeDescriptor {
+            id: SLICE_U8,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::default(),
+            js: mk_js(None, SLICE_U8, None),
+        });
+        table.insert(TypeDescriptor {
+            id: RAW_U8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: mk_js(None, RAW_U8, Some(PointerForm::Slot)),
+        });
+        table.insert(TypeDescriptor {
+            id: RAW_SLICE_U8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: mk_js(None, RAW_SLICE_U8, Some(PointerForm::FatSlice)),
+        });
+        table.insert(TypeDescriptor {
+            id: REF_SLICE_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: mk_js(None, REF_SLICE_U8, Some(PointerForm::FatSlice)),
+        });
+        table.insert(TypeDescriptor {
+            id: REF_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: mk_js(None, REF_U8, Some(PointerForm::Slot)),
+        });
+        interns.types = table.clone();
+
+        // Loop mirroring `while i < bytes.len() { let (pfx, rest) = bytes.split_at(i);
+        // let (&b, tail) = rest.split_first().unwrap(); if b != 34 { i += 1; continue; }
+        // emit_escaped(pfx, b); bytes = tail; i = 0; }` using rustc's `aggregate_raw_ptr`.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 55,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![REF_SLICE_U8],
+                result: USIZE,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let init_bytes = b.param(REF_SLICE_U8, O);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let header = b.block();
+        let bytes = b.block_param(header, REF_SLICE_U8, O);
+        let idx = b.block_param(header, USIZE, O);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget {
+                block: header,
+                args: vec![init_bytes, zero],
+            }),
+        );
+
+        let len = b.op(
+            header,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: bytes,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            O,
+        );
+        let lt = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        let body = b.block();
+        let exit = b.block();
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: lt,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        // `split_at` guard: `idx <= len`
+        let le = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Le,
+                l: idx,
+                r: len,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        let split_bb = b.block();
+        let panic_bb = b.block();
+        b.terminate(
+            body,
+            RTerm::Switch {
+                scrut: le,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, panic_bb)],
+                default: BlockTarget::bare(split_bb),
+            },
+        );
+
+        let base_ptr = b.op(
+            split_bb,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bytes,
+                from: REF_SLICE_U8,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let pfx_raw = b.op(
+            split_bb,
+            OpKind::Intrinsic {
+                name: s_agg,
+                args: vec![base_ptr, idx],
+                types: vec![RAW_SLICE_U8],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            RAW_SLICE_U8,
+            O,
+        );
+        let pfx_ref = b.op(
+            split_bb,
+            OpKind::BorrowView {
+                root: Root::Value(pfx_raw),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_SLICE_U8,
+            O,
+        );
+        let off_ptr = b.op(
+            split_bb,
+            OpKind::Intrinsic {
+                name: s_off,
+                args: vec![base_ptr, idx],
+                types: vec![RAW_U8],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            RAW_U8,
+            O,
+        );
+        let rem = b.op(
+            split_bb,
+            OpKind::Intrinsic {
+                name: s_sub,
+                args: vec![len, idx],
+                types: vec![USIZE],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            USIZE,
+            O,
+        );
+        let rest_raw = b.op(
+            split_bb,
+            OpKind::Intrinsic {
+                name: s_agg,
+                args: vec![off_ptr, rem],
+                types: vec![RAW_SLICE_U8],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            RAW_SLICE_U8,
+            O,
+        );
+        let rest_ref = b.op(
+            split_bb,
+            OpKind::BorrowView {
+                root: Root::Value(rest_raw),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_SLICE_U8,
+            O,
+        );
+
+        // `split_first` guard: `rest.len() >= 1`
+        let rest_len = b.op(
+            split_bb,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: rest_ref,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            O,
+        );
+        let one = b.op(
+            split_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        let has_first = b.op(
+            split_bb,
+            OpKind::Binary {
+                op: BinaryOp::Ge,
+                l: rest_len,
+                r: one,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        let first_bb = b.block();
+        b.terminate(
+            split_bb,
+            RTerm::Switch {
+                scrut: has_first,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, panic_bb)],
+                default: BlockTarget::bare(first_bb),
+            },
+        );
+
+        let byte_ref = b.op(
+            first_bb,
+            OpKind::BorrowView {
+                root: Root::Value(rest_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let byte = b.op(first_bb, OpKind::Deref(byte_ref), U8, O);
+        let tail = b.op(
+            first_bb,
+            OpKind::BorrowView {
+                root: Root::Value(rest_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Subslice {
+                        from: 1,
+                        to: 0,
+                        from_end: true,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_SLICE_U8,
+            O,
+        );
+        let quote = b.op(
+            first_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 34, bytes: 1 }),
+            U8,
+            O,
+        );
+        let is_quote = b.op(
+            first_bb,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: byte,
+                r: quote,
+                ty: U8,
+            },
+            BOOL,
+            O,
+        );
+        let hot_next = b.block();
+        let cold_esc = b.block();
+        b.terminate(
+            first_bb,
+            RTerm::Switch {
+                scrut: is_quote,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, hot_next)],
+                default: BlockTarget::bare(cold_esc),
+            },
+        );
+
+        let next_idx = b.op(
+            hot_next,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            O,
+        );
+        b.terminate(
+            hot_next,
+            RTerm::Goto(BlockTarget {
+                block: header,
+                args: vec![bytes, next_idx],
+            }),
+        );
+
+        let _ = b.op(
+            cold_esc,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 56,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_emit,
+                },
+                args: vec![pfx_ref, byte],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        let zero2 = b.op(
+            cold_esc,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            O,
+        );
+        b.terminate(
+            cold_esc,
+            RTerm::Goto(BlockTarget {
+                block: header,
+                args: vec![tail, zero2],
+            }),
+        );
+
+        b.terminate(panic_bb, RTerm::Unreachable);
+        b.terminate(exit, RTerm::Return(Some(len)));
+
+        let func = b
+            .finish()
+            .into_verified::<PreAbi>(&table)
+            .expect("fixture verifies");
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::Opts::default()
+        };
+        let mut stats = OptStats::default();
+        let out = optimize_verified_with_facts_and_effects(
+            func, &table, &interns, &opts, None, None, &mut stats,
+        )
+        .expect("pipeline ok");
+        let out = out.into_inner();
+        out.verify(&table).expect("post-pipeline verifies");
+
+        // Both panic guards (`i <= len` and `rest.len() >= 1`) must be gone (zero `Unreachable`).
+        assert!(
+            !out.blocks
+                .iter()
+                .any(|blk| matches!(blk.term, RTerm::Unreachable)),
+            "both split_at and split_first panic guards should be folded away"
+        );
+        // Every `aggregate_raw_ptr` must live ONLY in the cold escape block (alongside `emit_escaped`),
+        // never in the hot loop body that executes on non-escaped bytes!
+        let mut agg_blocks = Vec::new();
+        for (bb, blk) in out.blocks.iter_enumerated() {
+            let has_agg = blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Intrinsic { name, .. } if name == s_agg
+                )
+            });
+            if has_agg {
+                let has_cold_call = blk
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Call { .. }));
+                assert!(
+                    has_cold_call,
+                    "aggregate_raw_ptr in {bb:?} was not sunk into the cold escape block"
+                );
+                agg_blocks.push(bb);
+            }
+        }
+        assert_eq!(
+            agg_blocks.len(),
+            1,
+            "both aggregate_raw_ptr ops must be sunk into the single cold escape block"
+        );
     }
 }

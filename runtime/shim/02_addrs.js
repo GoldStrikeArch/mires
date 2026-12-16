@@ -117,8 +117,8 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
     if (typeof buf === "object" && buf !== null && (!_has_views || buf[globalThis.__rt._view_sym] === undefined)) {
       const off = p.$o;
       let step, byteOff;
-      const blk = globalThis.__rt._blk_get(buf);
-      if (blk !== undefined && blk.typed !== undefined && buf !== blk.typed && blk.hdr === undefined) {
+      const blk = globalThis.__rt._blocks !== null ? globalThis.__rt._blk_get(buf) : undefined;
+      if (globalThis.__rt._blocks !== null && blk !== undefined && blk.typed !== undefined && buf !== blk.typed && blk.hdr === undefined) {
         buf = blk.typed;
         step = blk.es;
         byteOff = off;
@@ -384,12 +384,14 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           continue;
         }
       }
-      const blk = globalThis.__rt._blk_get(buf);
-      if (blk !== undefined && blk.typed !== undefined && buf !== blk.typed && blk.hdr === undefined) {
-        inBytes = true;
-        es = blk.es;
-        buf = blk.typed;
-        continue;
+      if (globalThis.__rt._blocks !== null) {
+        const blk = globalThis.__rt._blk_get(buf);
+        if (blk !== undefined && blk.typed !== undefined && buf !== blk.typed && blk.hdr === undefined) {
+          inBytes = true;
+          es = blk.es;
+          buf = blk.typed;
+          continue;
+        }
       }
       break;
     }
@@ -463,6 +465,7 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
 // alignment masks `mask` in {1, 3, 7, 15} (align <= 16), without minting a
 // synthetic address or touching `_addrs`/`_live_addrs`/`FinalizationRegistry`.
 globalThis.__rt.ptr_align_mask = (p, size, mask) => {
+  if (typeof p === "number") return p & mask;
   if (
     typeof p === "object" && p !== null &&
     p.$pr === undefined && p.$f === undefined &&
@@ -489,6 +492,7 @@ globalThis.__rt.ptr_align_mask = (p, size, mask) => {
 };
 
 globalThis.__rt.addr = (p, size) => {
+  if (typeof p === "number") return p >>> 0;
   let key, byteOff, mintEs;
   if (
     typeof p === "object" && p !== null &&

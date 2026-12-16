@@ -3,11 +3,12 @@
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
-use crate::jir::interns::Interns;
+use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
     Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{CallSemantic, ConstTree, DropGlue, HostPayload, TypeId};
+use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -45,6 +46,181 @@ fn is_pure_host_marker(payload: &HostPayload, interns: &Interns) -> bool {
                     | HostIntrinsic::Erase
             )
         })
+}
+
+fn is_thin_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::FnPtr { .. }) => true,
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => table
+            .get(table.peeled(*pointee))
+            .is_some_and(|d| d.layout.is_sized() || matches!(d.kind, TypeKind::Foreign(_))),
+        _ => false,
+    }
+}
+
+fn is_immut_str_or_u8_slice_ref(table: &TypeTable, ty: TypeId) -> Option<bool> {
+    let Some(TypeKind::Reference {
+        pointee,
+        mutable: false,
+    }) = table.get(table.peeled(ty)).map(|d| &d.kind)
+    else {
+        return None;
+    };
+    match table.get(table.peeled(*pointee)).map(|d| &d.kind) {
+        Some(TypeKind::Str) => Some(true),
+        Some(TypeKind::Slice(elem)) if table.int_info(*elem) == Some((false, 8)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Strictly non-zombie, side-effect-free `transmute` / `transmute_unchecked` type pairs that
+/// [`crate::lower::js`] always lowers cleanly without diagnostics or mutation.
+fn is_deletable_pure_transmute(table: &TypeTable, from_ty: TypeId, to_ty: TypeId) -> bool {
+    if table.crosses_transparent_union(from_ty) || table.crosses_transparent_union(to_ty) {
+        return false;
+    }
+    let from_p = table.peeled(from_ty);
+    let to_p = table.peeled(to_ty);
+    if from_p == to_p {
+        return true;
+    }
+    if let (Some(a_is_str), Some(b_is_str)) = (
+        is_immut_str_or_u8_slice_ref(table, from_ty),
+        is_immut_str_or_u8_slice_ref(table, to_ty),
+    ) {
+        if a_is_str != b_is_str {
+            return true;
+        }
+    }
+    if is_thin_ptr_ty(table, from_ty) && matches!(table.int_info(to_p), Some((_, 32))) {
+        return true;
+    }
+    let from_int = table.int_info(from_p).map(|(_, bits)| bits);
+    let to_int = table.int_info(to_p).map(|(_, bits)| bits);
+    if let (Some(a), Some(b)) = (from_int, to_int) {
+        return a == b;
+    }
+    let from_kind = table.get(from_p).map(|d| &d.kind);
+    let to_kind = table.get(to_p).map(|d| &d.kind);
+    match (from_kind, to_kind) {
+        (Some(TypeKind::Float(w)), _) => to_int == Some(w.bits()),
+        (_, Some(TypeKind::Float(w))) => from_int == Some(w.bits()),
+        (Some(TypeKind::Bool), _) => to_int == Some(8),
+        (_, Some(TypeKind::Bool)) => from_int == Some(8),
+        (Some(TypeKind::Char), _) => to_int == Some(32),
+        (_, Some(TypeKind::Char)) => from_int == Some(32),
+        _ => false,
+    }
+}
+
+/// Strictly pure, non-throwing, non-zombie compiler intrinsics safe to sweep when their result is
+/// unused. Never includes `black_box`, `assume`, `abort`, `exact_div`, `unchecked_div`/`rem`,
+/// memory loads/stores, atomics, volatiles, or unknown intrinsics.
+fn is_deletable_pure_intrinsic(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    name: StrId,
+    args: &[ValueId],
+    result: ValueId,
+) -> bool {
+    let Some(iname) = interns.str(name) else {
+        return false;
+    };
+    let Some(res_ty) = func.values.get(result).map(|d| d.ty) else {
+        return false;
+    };
+    let arg_ty = |idx: usize| {
+        args.get(idx)
+            .and_then(|v| func.values.get(*v))
+            .map(|d| d.ty)
+    };
+    let is_bool = |ty: TypeId| {
+        matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        )
+    };
+    let is_float = |ty: TypeId| {
+        matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Float(_))
+        )
+    };
+    match iname {
+        "aggregate_raw_ptr" => {
+            args.len() == 2
+                && table.pointee(res_ty).is_some_and(|pointee| {
+                    matches!(
+                        table.get(table.peeled(pointee)).map(|d| &d.kind),
+                        Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. })
+                    )
+                })
+        }
+        "ptr_metadata" => {
+            args.len() == 1
+                && arg_ty(0)
+                    .and_then(|ty| table.pointee(ty))
+                    .is_some_and(|pointee| {
+                        matches!(
+                            table.get(table.peeled(pointee)).map(|d| &d.kind),
+                            Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. } | TypeKind::Str)
+                        ) || table.get(pointee).is_some_and(|d| d.layout.is_sized())
+                            || table.unsized_tail(pointee).is_some()
+                    })
+        }
+        "offset" | "arith_offset" | "ptr_mask" => {
+            args.len() == 2 && arg_ty(0).and_then(|ty| table.pointee(ty)).is_some()
+        }
+        "transmute" | "transmute_unchecked" => {
+            args.len() == 1
+                && arg_ty(0)
+                    .is_some_and(|from_ty| is_deletable_pure_transmute(table, from_ty, res_ty))
+        }
+        "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" | "bswap" | "bitreverse" => {
+            args.len() == 1
+                && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
+                && table.int_info(res_ty).is_some()
+        }
+        "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add" | "unchecked_sub"
+        | "unchecked_mul" | "unchecked_shl" | "unchecked_shr" | "saturating_add"
+        | "saturating_sub" | "integer_min" | "integer_max" | "rotate_left" | "rotate_right" => {
+            args.len() == 2
+                && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
+                && table.int_info(res_ty).is_some()
+        }
+        "disjoint_bitor" => {
+            args.len() == 2
+                && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some() || is_bool(ty))
+        }
+        "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+            args.len() == 2 && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
+        }
+        "likely" | "unlikely" => args.len() == 1,
+        "fabsf32"
+        | "fabsf64"
+        | "sqrtf32"
+        | "sqrtf64"
+        | "floorf32"
+        | "floorf64"
+        | "ceilf32"
+        | "ceilf64"
+        | "truncf32"
+        | "truncf64"
+        | "roundf32"
+        | "roundf64"
+        | "round_ties_even_f32"
+        | "round_ties_even_f64" => {
+            args.len() == 1 && arg_ty(0).is_some_and(is_float) && is_float(res_ty)
+        }
+        "copysignf32" | "copysignf64" | "minimumf32" | "minimumf64" | "maximumf32"
+        | "maximumf64" => args.len() == 2 && arg_ty(0).is_some_and(is_float) && is_float(res_ty),
+        "fmaf32" | "fmaf64" | "fmuladdf32" | "fmuladdf64" => {
+            args.len() == 3 && arg_ty(0).is_some_and(is_float) && is_float(res_ty)
+        }
+        _ => false,
+    }
 }
 
 fn is_deletable_value_op(
@@ -85,6 +261,9 @@ fn is_deletable_value_op(
                 .is_some()
         }),
         OpKind::Call { .. } => false,
+        OpKind::Intrinsic { name, args, .. } => interns.is_some_and(|interns| {
+            is_deletable_pure_intrinsic(func, table, interns, *name, args, result)
+        }),
         kind => op_purity(kind) != Purity::Effect,
     }
 }

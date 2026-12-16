@@ -5847,3 +5847,464 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
     );
     run_node_check(&script);
 }
+
+#[test]
+fn fuses_single_read_packed_temp_into_split_prop_and_fails_closed() {
+    use crate::item::LinkJir;
+    use crate::jir::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        TypeDescriptor,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let u128_ty = TypeId(1);
+    let st_ty = TypeId(2);
+    let align16 = NonZeroU64::new(16).expect("non-zero");
+    let zero_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    interns.intern_type(TypeDescriptor {
+        id: u128_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            width: IntWidth::W128,
+            signed: false,
+        },
+        layout: LayoutFacts::sized(16, align16),
+        js: zero_js(
+            u128_ty,
+            Some(IntFacts {
+                width: IntWidth::W128,
+                signed: false,
+            }),
+        ),
+    });
+    let sponge_key = interns.intern_str("sponge");
+    let st_name = interns.intern_str("Hasher");
+    interns.intern_type(TypeDescriptor {
+        id: st_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: st_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(sponge_key),
+                    ty: u128_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(16, align16),
+        js: zero_js(st_ty, None),
+    });
+    let shared_interns = std::sync::Arc::new(interns);
+
+    let pack_expr = |l0: Expr, l1: Expr, l2: Expr, l3: Expr| -> Expr {
+        let mk_limb = |e: Expr, sh: u32| -> Expr {
+            let bi = jsast::call(
+                jsast::id("BigInt"),
+                vec![jsast::binary(BinOp::UShr, e, jsast::num(0.0))],
+            );
+            if sh == 0 {
+                bi
+            } else {
+                jsast::binary(BinOp::Shl, bi, Expr::BigInt(sh.to_string()))
+            }
+        };
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(BinOp::BitOr, mk_limb(l3, 96), mk_limb(l2, 64)),
+                mk_limb(l1, 32),
+            ),
+            mk_limb(l0, 0),
+        )
+    };
+
+    // Positive: single-read local `d` assigned pure 4-limb BigInt pack, followed (across a
+    // comment/Loc marker) by `a.sponge = d` -> must fuse directly into `a.sponge$l0..l3`.
+    let pos_fn = jsast::function(
+        "write_pos",
+        vec![
+            "a".to_owned(),
+            "x0".to_owned(),
+            "x1".to_owned(),
+            "x2".to_owned(),
+            "x3".to_owned(),
+        ],
+        vec![
+            Stmt::Lets(vec![("d".to_owned(), None)]),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("d"),
+                pack_expr(
+                    jsast::binary(BinOp::BitOr, jsast::id("x0"), jsast::num(1.0)),
+                    jsast::id("x1"),
+                    jsast::id("x2"),
+                    jsast::id("x3"),
+                ),
+            )),
+            Stmt::Comment("marker".to_owned()),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::member(jsast::id("a"), "sponge"),
+                jsast::id("d"),
+            )),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::BitXor,
+                jsast::call(
+                    jsast::id("Number"),
+                    vec![jsast::call(
+                        jsast::member(jsast::id("BigInt"), "asIntN"),
+                        vec![Expr::Num(32.0), jsast::member(jsast::id("a"), "sponge")],
+                    )],
+                ),
+                jsast::call(
+                    jsast::id("Number"),
+                    vec![jsast::call(
+                        jsast::member(jsast::id("BigInt"), "asIntN"),
+                        vec![
+                            Expr::Num(32.0),
+                            jsast::binary(
+                                BinOp::Shr,
+                                jsast::member(jsast::id("a"), "sponge"),
+                                Expr::BigInt("32".to_owned()),
+                            ),
+                        ],
+                    )],
+                ),
+            ))),
+        ],
+    );
+
+    // Negative 1: `d` is read twice (`a.sponge = d; return d;`) -> must NOT drop `d = pack(...)`.
+    let neg_multi = jsast::function(
+        "write_multi",
+        vec![
+            "a".to_owned(),
+            "x0".to_owned(),
+            "x1".to_owned(),
+            "x2".to_owned(),
+            "x3".to_owned(),
+        ],
+        vec![
+            Stmt::Lets(vec![("d".to_owned(), None)]),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("d"),
+                pack_expr(
+                    jsast::id("x0"),
+                    jsast::id("x1"),
+                    jsast::id("x2"),
+                    jsast::id("x3"),
+                ),
+            )),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::member(jsast::id("a"), "sponge"),
+                jsast::id("d"),
+            )),
+            Stmt::ExprStmt(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::call(
+                    jsast::member(jsast::id("BigInt"), "asIntN"),
+                    vec![Expr::Num(32.0), jsast::member(jsast::id("a"), "sponge")],
+                )],
+            )),
+            Stmt::Return(Some(jsast::id("d"))),
+        ],
+    );
+
+    // Negative 2: undeclared/outer binding `g` -> must NOT drop `g = pack(...)`.
+    let neg_outer = jsast::function(
+        "write_outer",
+        vec![
+            "a".to_owned(),
+            "x0".to_owned(),
+            "x1".to_owned(),
+            "x2".to_owned(),
+            "x3".to_owned(),
+        ],
+        vec![
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("g"),
+                pack_expr(
+                    jsast::id("x0"),
+                    jsast::id("x1"),
+                    jsast::id("x2"),
+                    jsast::id("x3"),
+                ),
+            )),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::member(jsast::id("a"), "sponge"),
+                jsast::id("g"),
+            )),
+            Stmt::Return(Some(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::call(
+                    jsast::member(jsast::id("BigInt"), "asIntN"),
+                    vec![Expr::Num(32.0), jsast::member(jsast::id("a"), "sponge")],
+                )],
+            ))),
+        ],
+    );
+
+    // Negative 3: pack expression reads a member (`a.other`) -> fails closed.
+    let neg_mem = jsast::function(
+        "write_mem",
+        vec![
+            "a".to_owned(),
+            "x1".to_owned(),
+            "x2".to_owned(),
+            "x3".to_owned(),
+        ],
+        vec![
+            Stmt::Lets(vec![("d".to_owned(), None)]),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("d"),
+                pack_expr(
+                    jsast::member(jsast::id("a"), "other"),
+                    jsast::id("x1"),
+                    jsast::id("x2"),
+                    jsast::id("x3"),
+                ),
+            )),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::member(jsast::id("a"), "sponge"),
+                jsast::id("d"),
+            )),
+            Stmt::Return(Some(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::call(
+                    jsast::member(jsast::id("BigInt"), "asIntN"),
+                    vec![Expr::Num(32.0), jsast::member(jsast::id("a"), "sponge")],
+                )],
+            ))),
+        ],
+    );
+
+    // Positive 2: block-scoped `let d = pack(...); a.sponge = d;` inside an `else` branch
+    // (exact `FoldHasher::write_num` pre-coalescing shape).
+    let pos_else_let = jsast::function(
+        "write_else_let",
+        vec![
+            "a".to_owned(),
+            "flag".to_owned(),
+            "x0".to_owned(),
+            "x1".to_owned(),
+            "x2".to_owned(),
+            "x3".to_owned(),
+        ],
+        vec![
+            Stmt::If(
+                jsast::id("flag"),
+                vec![Stmt::Return(Some(jsast::num(0.0)))],
+                Some(vec![
+                    Stmt::Let(
+                        "t".to_owned(),
+                        Some(pack_expr(
+                            jsast::id("x0"),
+                            jsast::id("x1"),
+                            jsast::id("x2"),
+                            jsast::id("x3"),
+                        )),
+                    ),
+                    Stmt::ExprStmt(jsast::assign(
+                        AssignTarget::member(jsast::id("a"), "sponge"),
+                        jsast::id("t"),
+                    )),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::call(
+                    jsast::member(jsast::id("BigInt"), "asIntN"),
+                    vec![Expr::Num(32.0), jsast::member(jsast::id("a"), "sponge")],
+                )],
+            ))),
+        ],
+    );
+
+    // Negative 4: `let d = pack(...); a.sponge = d; d = 0n;` has a later assignment to `d` ->
+    // dropping `let d` would cause a ReferenceError, so it must fail closed.
+    let neg_reassigned_let = jsast::function(
+        "write_reassigned_let",
+        vec![
+            "a".to_owned(),
+            "x0".to_owned(),
+            "x1".to_owned(),
+            "x2".to_owned(),
+            "x3".to_owned(),
+        ],
+        vec![
+            Stmt::Let(
+                "d".to_owned(),
+                Some(pack_expr(
+                    jsast::id("x0"),
+                    jsast::id("x1"),
+                    jsast::id("x2"),
+                    jsast::id("x3"),
+                )),
+            ),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::member(jsast::id("a"), "sponge"),
+                jsast::id("d"),
+            )),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("d"),
+                Expr::BigInt("0".to_owned()),
+            )),
+            Stmt::Return(Some(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::call(
+                    jsast::member(jsast::id("BigInt"), "asIntN"),
+                    vec![Expr::Num(32.0), jsast::member(jsast::id("a"), "sponge")],
+                )],
+            ))),
+        ],
+    );
+
+    // Positive 3: `tmp = a.sponge; a.sponge = pack(unpack(tmp, 0) | x0, ..., unpack(tmp, 96) | x3)`
+    // (exact `FoldHasher::write_num` post-rewrite pack shape where unpack calls become local
+    // `tmp$l0..l3` idents after `visit_expr_mut`).
+    let unpack_tmp = |shift: u32| -> Expr {
+        let arg = if shift == 0 {
+            jsast::id("s")
+        } else {
+            jsast::binary(BinOp::Shr, jsast::id("s"), Expr::BigInt(shift.to_string()))
+        };
+        jsast::call(
+            jsast::id("Number"),
+            vec![jsast::call(
+                jsast::member(jsast::id("BigInt"), "asIntN"),
+                vec![Expr::Num(32.0), arg],
+            )],
+        )
+    };
+    let pos_post_rewrite = jsast::function(
+        "write_post_rewrite",
+        vec![
+            "a".to_owned(),
+            "x0".to_owned(),
+            "x1".to_owned(),
+            "x2".to_owned(),
+            "x3".to_owned(),
+        ],
+        vec![
+            Stmt::Lets(vec![("s".to_owned(), None)]),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::ident("s"),
+                jsast::member(jsast::id("a"), "sponge"),
+            )),
+            Stmt::ExprStmt(jsast::assign(
+                AssignTarget::member(jsast::id("a"), "sponge"),
+                pack_expr(
+                    jsast::binary(BinOp::BitOr, unpack_tmp(0), jsast::id("x0")),
+                    jsast::binary(BinOp::BitOr, unpack_tmp(32), jsast::id("x1")),
+                    jsast::binary(BinOp::BitOr, unpack_tmp(64), jsast::id("x2")),
+                    jsast::binary(BinOp::BitOr, unpack_tmp(96), jsast::id("x3")),
+                ),
+            )),
+        ],
+    );
+
+    let mut table = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+    for (name, decl) in [
+        ("write_pos", pos_fn),
+        ("write_else_let", pos_else_let),
+        ("write_post_rewrite", pos_post_rewrite),
+        ("write_multi", neg_multi),
+        ("write_outer", neg_outer),
+        ("write_mem", neg_mem),
+        ("write_reassigned_let", neg_reassigned_let),
+    ] {
+        let jname = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, ItemKind::Fn, "");
+        item.jir = LinkJir::from_summary_with_interns(
+            ItemSummary::synthetic_available(jname.clone(), None),
+            shared_interns.clone(),
+        );
+        table.insert(jname.clone(), item);
+        live.insert(jname);
+        lowered.push(make_lowered_row(name, decl));
+    }
+    let exclusions = collect_program_exclusions(&table, &lowered, &live);
+    let opts = Opts {
+        profile: Some(mires_object::opts::Profile::ReleaseSpeed),
+        ecma_target: EcmaTarget::Es2020,
+        ..Opts::default()
+    };
+    super::bigint_props::split_bigint_props(&table, &live, &mut lowered, &exclusions, &opts);
+
+    let js_of = |name: &str| {
+        jsast::stmt_to_string(
+            &lowered
+                .iter()
+                .find(|(n, _, _, _)| n.as_str() == name)
+                .and_then(|(_, r, _, _)| r.as_ref().ok())
+                .expect(name)
+                .decl,
+        )
+    };
+    let pos_js = js_of("write_pos");
+    assert!(
+        pos_js.contains("a.sponge$l0 = x0 | 1 | 0;")
+            && pos_js.contains("a.sponge$l3 = x3 | 0;")
+            && !pos_js.contains("BigInt.asIntN")
+            && !pos_js.contains("d = "),
+        "single-read packed temp must fuse directly into split limbs:\n{pos_js}"
+    );
+    let multi_js = js_of("write_multi");
+    assert!(
+        multi_js.contains("d = ") && multi_js.contains("BigInt.asIntN(32, d)"),
+        "multi-read temp must NOT drop pack assignment:\n{multi_js}"
+    );
+    let outer_js = js_of("write_outer");
+    assert!(
+        outer_js.contains("g = ") && outer_js.contains("BigInt.asIntN(32, g)"),
+        "outer/undeclared binding must NOT drop pack assignment:\n{outer_js}"
+    );
+    let mem_js = js_of("write_mem");
+    assert!(
+        mem_js.contains("d = ") && mem_js.contains("BigInt.asIntN(32, d)"),
+        "member-reading pack expression must fail closed:\n{mem_js}"
+    );
+    let else_let_js = js_of("write_else_let");
+    assert!(
+        else_let_js.contains("a.sponge$l0 = x0 | 0;")
+            && else_let_js.contains("a.sponge$l3 = x3 | 0;")
+            && !else_let_js.contains("BigInt.asIntN")
+            && !else_let_js.contains("let t"),
+        "block-scoped single-read let pack in else branch must fuse directly:\n{else_let_js}"
+    );
+    let post_rewrite_js = js_of("write_post_rewrite");
+    assert!(
+        post_rewrite_js.contains("a.sponge$l0 = s$l0 | x0 | 0;")
+            && post_rewrite_js.contains("a.sponge$l3 = s$l3 | x3 | 0;")
+            && !post_rewrite_js.contains("BigInt(")
+            && !post_rewrite_js.contains("$bp"),
+        "post-rewrite packed limbs over split temp must emit direct limb writes with zero BigInt:\n{post_rewrite_js}"
+    );
+    let reassigned_js = js_of("write_reassigned_let");
+    assert!(
+        reassigned_js.contains("let d = ") && reassigned_js.contains("BigInt.asIntN(32, d)"),
+        "later-reassigned let must not be dropped:\n{reassigned_js}"
+    );
+}

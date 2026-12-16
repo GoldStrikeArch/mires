@@ -288,18 +288,17 @@ function _ev_store_elem(buf, at, val) {
   const prev = buf[at];
   buf[at] = val;
   if (val !== null && typeof val === "object" && globalThis.__rt._boxes !== null) {
-    const boxes = globalThis.__rt._boxes;
-    const existing = boxes.get(val);
+    const existing = globalThis.__rt._boxes.get(val);
     if (existing !== undefined && existing.$b === buf) {
-      boxes.set(val, existing.$es !== undefined ? { $b: buf, $o: at, $es: existing.$es } : { $b: buf, $o: at });
+      globalThis.__rt._boxes.set(val, existing.$es !== undefined ? { $b: buf, $o: at, $es: existing.$es } : { $b: buf, $o: at });
     } else if (existing === undefined) {
-      const prevBox = prev !== null && typeof prev === "object" ? boxes.get(prev) : undefined;
+      const prevBox = prev !== null && typeof prev === "object" ? globalThis.__rt._boxes.get(prev) : undefined;
       if (prevBox !== undefined && prevBox.$b === buf) {
-        boxes.set(val, prevBox.$es !== undefined ? { $b: buf, $o: at, $es: prevBox.$es } : { $b: buf, $o: at });
+        globalThis.__rt._boxes.set(val, prevBox.$es !== undefined ? { $b: buf, $o: at, $es: prevBox.$es } : { $b: buf, $o: at });
       } else {
         const blk = globalThis.__rt._blk_get(buf);
         if (blk !== undefined && blk.cl !== undefined) {
-          boxes.set(val, blk.es > 1 ? { $b: buf, $o: at, $es: blk.es } : { $b: buf, $o: at });
+          globalThis.__rt._boxes.set(val, blk.es > 1 ? { $b: buf, $o: at, $es: blk.es } : { $b: buf, $o: at });
         }
       }
     }
@@ -631,7 +630,9 @@ globalThis.__rt.note_prefix = (obj, chain) => {
     if (store === null) {
       const _sym = Symbol("mires.offset0");
       const _has = Object.prototype.hasOwnProperty;
-      const _desc = { value: undefined, writable: true, configurable: true };
+      const _desc = globalThis.__rt._fast_sym
+        ? null
+        : { value: undefined, writable: true, configurable: true };
       let _fb = null;
       store = {
         get: (k) => {
@@ -651,8 +652,7 @@ globalThis.__rt.note_prefix = (obj, chain) => {
               if (_fb !== null) _fb.delete(k);
               return;
             } catch (_) {}
-          }
-          if (!globalThis.__rt._fast_sym) {
+          } else {
             const cur = k[_sym];
             if (cur !== undefined && _has.call(k, _sym)) {
               if (cur === v && (_fb === null || !_fb.has(k))) return;
@@ -1459,7 +1459,7 @@ globalThis.__rt._prep_copy = (p, otherSc, otherCl, count) => {
         }
         return { p: { $b: typed, $o: p.$o, $s: otherSc }, cl: otherCl, ns: true };
       }
-    } else if (otherSc !== undefined) {
+    } else if (otherSc !== undefined && globalThis.__rt._uninit_blocks !== null) {
       const ub = globalThis.__rt._uninit_blocks.get(p.$b);
       if (ub !== undefined && ub.typed !== undefined && p.$b !== ub.typed && ub.es === otherSc && ub.sk === undefined) {
         return { p: { $b: ub.typed, $o: p.$o, $s: ub.es }, cl: ub.cl, ns: true };
@@ -1478,47 +1478,49 @@ globalThis.__rt._bv_read = (buf, off, sc, signed) => {
       "mires: cannot view " + sc + "-byte non-scalar elements as a byte slice",
     ));
   }
-  const block = buf !== null && buf !== undefined ? globalThis.__rt._heap_block(buf) : undefined;
-  if (block !== undefined && block.hdr === undefined) {
-    const storage = block.typed !== undefined
-      ? (buf !== block.typed ? block.typed : undefined)
-      : (block.es > 1 ? buf : undefined);
-    if (storage !== undefined) {
-      if (block.es === 1 && (storage instanceof Uint8Array || storage instanceof Int8Array || (Array.isArray(storage) && Array.isArray(buf) && block.cl === undefined))) {
-        const b = storage[off];
-        if (b === undefined) return undefined;
-        return signed ? (b << 24) >> 24 : (b & 255);
-      }
-      if (block.typed !== undefined && buf !== block.typed) {
-        const tail = globalThis.__rt._split_tail_byte(block, off, 1, false);
-        if (tail !== undefined) {
-          const b = tail.buf[off - tail.pad];
+  if (globalThis.__rt._blocks !== null && buf !== null && buf !== undefined) {
+    const block = globalThis.__rt._heap_block(buf);
+    if (block !== undefined && block.hdr === undefined) {
+      const storage = block.typed !== undefined
+        ? (buf !== block.typed ? block.typed : undefined)
+        : (block.es > 1 ? buf : undefined);
+      if (storage !== undefined) {
+        if (block.es === 1 && (storage instanceof Uint8Array || storage instanceof Int8Array || (Array.isArray(storage) && Array.isArray(buf) && block.cl === undefined))) {
+          const b = storage[off];
           if (b === undefined) return undefined;
           return signed ? (b << 24) >> 24 : (b & 255);
         }
-        if (globalThis.__rt._region_of !== null) {
-          const rb = globalThis.__rt._region_byte(block, off, 1, false);
-          if (rb !== undefined) {
-            const b = rb.buf[off - rb.byteBase];
+        if (block.typed !== undefined && buf !== block.typed) {
+          const tail = globalThis.__rt._split_tail_byte(block, off, 1, false);
+          if (tail !== undefined) {
+            const b = tail.buf[off - tail.pad];
             if (b === undefined) return undefined;
             return signed ? (b << 24) >> 24 : (b & 255);
           }
+          if (globalThis.__rt._region_of !== null) {
+            const rb = globalThis.__rt._region_byte(block, off, 1, false);
+            if (rb !== undefined) {
+              const b = rb.buf[off - rb.byteBase];
+              if (b === undefined) return undefined;
+              return signed ? (b << 24) >> 24 : (b & 255);
+            }
+          }
         }
+        if (block.sk === undefined) {
+          throw __rt.abort_error(new Error(
+            "mires: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
+          ));
+        }
+        const cap = storage.length * block.es;
+        if (off < 0 || off >= cap) {
+          throw __rt.abort_error(new Error(
+            "mires: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
+          ));
+        }
+        const parts = globalThis.__rt._scalar_parts(block.sk);
+        const elem = Math.floor(off / block.es);
+        return globalThis.__rt._byte_load(storage, elem, off - elem * block.es, parts, signed);
       }
-      if (block.sk === undefined) {
-        throw __rt.abort_error(new Error(
-          "mires: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
-        ));
-      }
-      const cap = storage.length * block.es;
-      if (off < 0 || off >= cap) {
-        throw __rt.abort_error(new Error(
-          "mires: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
-        ));
-      }
-      const parts = globalThis.__rt._scalar_parts(block.sk);
-      const elem = Math.floor(off / block.es);
-      return globalThis.__rt._byte_load(storage, elem, off - elem * block.es, parts, signed);
     }
   }
   return buf[off];
@@ -1530,48 +1532,50 @@ globalThis.__rt._bv_write = (buf, off, sc, value) => {
       "mires: cannot view " + sc + "-byte non-scalar elements as a byte slice",
     ));
   }
-  const block = buf !== null && buf !== undefined ? globalThis.__rt._heap_block(buf) : undefined;
-  if (block !== undefined && block.hdr === undefined) {
-    const storage = block.typed !== undefined
-      ? (buf !== block.typed ? block.typed : undefined)
-      : (block.es > 1 ? buf : undefined);
-    if (storage !== undefined) {
-      if (block.es === 1 && (storage instanceof Uint8Array || storage instanceof Int8Array || (Array.isArray(storage) && Array.isArray(buf) && block.cl === undefined))) {
-        storage[off] = value;
-        return;
-      }
-      if (block.typed !== undefined && buf !== block.typed) {
-        const tail = globalThis.__rt._split_tail_byte(block, off, 1, true);
-        if (tail !== undefined) {
-          tail.buf[off - tail.pad] = value;
+  if (globalThis.__rt._blocks !== null && buf !== null && buf !== undefined) {
+    const block = globalThis.__rt._heap_block(buf);
+    if (block !== undefined && block.hdr === undefined) {
+      const storage = block.typed !== undefined
+        ? (buf !== block.typed ? block.typed : undefined)
+        : (block.es > 1 ? buf : undefined);
+      if (storage !== undefined) {
+        if (block.es === 1 && (storage instanceof Uint8Array || storage instanceof Int8Array || (Array.isArray(storage) && Array.isArray(buf) && block.cl === undefined))) {
+          storage[off] = value;
           return;
         }
-        if (globalThis.__rt._rg !== null) {
-          const rb = globalThis.__rt._region_byte(block, off, 1, true);
-          if (rb !== undefined) {
-            rb.buf[off - rb.byteBase] = value;
+        if (block.typed !== undefined && buf !== block.typed) {
+          const tail = globalThis.__rt._split_tail_byte(block, off, 1, true);
+          if (tail !== undefined) {
+            tail.buf[off - tail.pad] = value;
             return;
           }
+          if (globalThis.__rt._rg !== null) {
+            const rb = globalThis.__rt._region_byte(block, off, 1, true);
+            if (rb !== undefined) {
+              rb.buf[off - rb.byteBase] = value;
+              return;
+            }
+          }
         }
+        if (block.sk === undefined) {
+          throw __rt.abort_error(new Error(
+            "mires: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
+          ));
+        }
+        const cap = storage.length * block.es;
+        if (off < 0 || off >= cap) {
+          throw __rt.abort_error(new Error(
+            "mires: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
+          ));
+        }
+        const parts = globalThis.__rt._scalar_parts(block.sk);
+        const elem = Math.floor(off / block.es);
+        globalThis.__rt._byte_store(storage, elem, off - elem * block.es, parts, value);
+        return;
       }
-      if (block.sk === undefined) {
-        throw __rt.abort_error(new Error(
-          "mires: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
-        ));
-      }
-      const cap = storage.length * block.es;
-      if (off < 0 || off >= cap) {
-        throw __rt.abort_error(new Error(
-          "mires: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
-        ));
-      }
-      const parts = globalThis.__rt._scalar_parts(block.sk);
-      const elem = Math.floor(off / block.es);
-      globalThis.__rt._byte_store(storage, elem, off - elem * block.es, parts, value);
-      return;
     }
+    if (block !== undefined && block.es === 1 && block.fresh) block.fresh = false;
   }
-  if (block !== undefined && block.es === 1 && block.fresh) block.fresh = false;
   globalThis.__rt._set_prop(buf, off, value);
 };
 

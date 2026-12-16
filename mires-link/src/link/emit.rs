@@ -405,6 +405,7 @@ pub(super) fn print_units_with_box_sym_mode(
                 dcx,
                 opts,
                 box_sym_mode,
+                units.len() == 1 && unit.exports.is_empty(),
                 unit_members,
                 &mut prepared,
                 &mut tails,
@@ -901,6 +902,7 @@ fn prepare_inline_runtime(
     dcx: &Sink,
     opts: &Opts,
     box_sym_mode: BoxSymMode,
+    whole_program: bool,
     members: BTreeSet<String>,
     prepared: &mut PreparedItems<'_>,
     tails: &mut InlineRuntimeTails<'_>,
@@ -931,14 +933,23 @@ fn prepare_inline_runtime(
         return None;
     }
 
+    let extra_tails = [
+        tails.wide_bv_js.as_str(),
+        tails.classes_js.as_str(),
+        tails.exports_js,
+        tails.test_main_js.unwrap_or(""),
+    ];
+    let elide_window_slots = whole_program && {
+        let refs = prepared.as_refs();
+        !unit_may_construct_window_slots(&refs, &extra_tails, &direct)
+    };
     let minify_runtime = opts.minify != crate::opts::MinifyMode::Off;
+    let bundle_options = RuntimeBundleOptions {
+        minify: minify_runtime,
+        box_sym_mode,
+        elide_window_slots,
+    };
     if minify_runtime {
-        let extra_tails = [
-            tails.wide_bv_js.as_str(),
-            tails.classes_js.as_str(),
-            tails.exports_js,
-            tails.test_main_js.unwrap_or(""),
-        ];
         let direct_lookup: HashSet<&str> = direct.iter().map(String::as_str).collect();
         let program_idents = {
             let refs = prepared.as_refs();
@@ -949,10 +960,10 @@ fn prepare_inline_runtime(
             (!has_bare).then(|| collect_program_idents(&refs, &extra_tails))
         };
         if let Some(program_idents) = program_idents {
-            return match crate::runtime_emit::emit_inline_direct_prelude_with_box_sym(
+            return match crate::runtime_emit::emit_inline_direct_prelude_with_options(
                 &direct,
                 &program_idents,
-                box_sym_mode,
+                bundle_options,
             ) {
                 Ok(prelude) if !prelude.source.is_empty() => {
                     let member_idents: HashMap<&str, &str> = prelude
@@ -979,10 +990,7 @@ fn prepare_inline_runtime(
     match crate::runtime_emit::emit_minimal_shim_with_options(
         &direct,
         RuntimeFormat::InlinePrelude,
-        RuntimeBundleOptions {
-            minify: minify_runtime,
-            box_sym_mode,
-        },
+        bundle_options,
     ) {
         Ok(prelude) if !prelude.is_empty() => Some(prelude),
         Ok(_) => None,
@@ -991,6 +999,93 @@ fn prepare_inline_runtime(
             None
         }
     }
+}
+
+fn source_may_construct_window_slot(source: &str) -> bool {
+    if !source.contains("$w") {
+        return false;
+    }
+    let mut delims: Vec<u8> = Vec::new();
+    let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
+    let mut prev1: Option<crate::jslex::Token> = None;
+    let mut curr = iter.next();
+    let mut next1 = iter.next();
+    while let Some(tok) = curr {
+        let text = tok.text(source);
+        match tok.kind {
+            TokenKind::String
+            | TokenKind::TemplateNoSub
+            | TokenKind::TemplateHead
+            | TokenKind::TemplateMiddle
+            | TokenKind::TemplateTail => {
+                if text.contains("$w") {
+                    return true;
+                }
+            }
+            TokenKind::Punct => match text {
+                "{" => delims.push(b'{'),
+                "(" => delims.push(b'('),
+                "[" => delims.push(b'['),
+                "}" | ")" | "]" => {
+                    delims.pop();
+                }
+                _ => {}
+            },
+            TokenKind::Ident if text == "$w" => {
+                let prev_text = prev1.map(|p| p.text(source));
+                let next_text = next1.map(|n| n.text(source));
+                let is_member_write = matches!(prev_text, Some("." | "?."))
+                    && next_text.is_some_and(is_mutation_punct);
+                let is_obj_key = matches!(prev_text, Some("{" | ","))
+                    && (next_text == Some(":")
+                        || (delims.last() == Some(&b'{') && matches!(next_text, Some("," | "}"))));
+                if is_member_write || is_obj_key {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        prev1 = Some(tok);
+        curr = next1;
+        next1 = iter.next();
+    }
+    false
+}
+
+fn unit_may_construct_window_slots(
+    items: &[&LinkItem],
+    extra_slices: &[&str],
+    direct: &BTreeSet<String>,
+) -> bool {
+    if direct.contains("pod_window_slot") {
+        return true;
+    }
+    if extra_slices
+        .iter()
+        .any(|slice| source_may_construct_window_slot(slice))
+    {
+        return true;
+    }
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 64 {
+        return items
+            .iter()
+            .any(|item| source_may_construct_window_slot(&item.js));
+    }
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let found = AtomicBool::new(false);
+    crate::par::map(&chunks, |chunk| {
+        for &item in *chunk {
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            if source_may_construct_window_slot(&item.js) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    found.load(Ordering::Relaxed)
 }
 
 fn items_have_bare_rt_ref(items: &[&LinkItem], direct: &HashSet<&str>) -> bool {

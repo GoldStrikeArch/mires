@@ -31,81 +31,86 @@
 // aggregate can be boxed). Specialized by `mires-runtime` under `BoxSymMode::FastDirect`.
 globalThis.__rt._fast_sym = false;
 
-globalThis.__rt._boxes = (() => {
+globalThis.__rt._boxes = {
+  get: (k) => {
+    if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
+    if (_box_fb !== null) {
+      const fv = _box_fb.get(k);
+      if (fv !== undefined) return fv;
+    }
+    const v = k[_box_sym];
+    return v !== undefined && v.$b !== undefined && v.$b[v.$o] === k ? v : undefined;
+  },
+  peek: (k) => {
+    if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
+    if (_box_fb !== null) {
+      const fv = _box_fb.get(k);
+      if (fv !== undefined) return fv;
+    }
+    return k[_box_sym];
+  },
+  has: (k) => {
+    if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+    if (_box_fb !== null && _box_fb.has(k)) return true;
+    const v = k[_box_sym];
+    return v !== undefined && v.$b !== undefined && v.$b[v.$o] === k;
+  },
+  set(k, v) {
+    if (k !== null && (typeof k === "object" || typeof k === "function")) _box_set_obj(k, v);
+    return this;
+  },
+  delete: (k) => {
+    "use strict";
+    if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+    const removed = _box_fb !== null && _box_fb.delete(k);
+    if (k[_box_sym] !== undefined && _box_has.call(k, _box_sym)) {
+      try {
+        k[_box_sym] = undefined;
+        return true;
+      } catch (_) {}
+    }
+    return removed;
+  },
+};
+const _box_sym = Symbol("mires.box");
+const _box_has = Object.prototype.hasOwnProperty;
+const _box_desc = globalThis.__rt._fast_sym
+  ? null
+  : { value: undefined, writable: true, configurable: true };
+let _box_fb = null;
+function _box_get_fb(k) {
+  const fv = _box_fb.get(k);
+  return fv !== undefined ? fv : k[_box_sym];
+}
+function _box_set_obj(k, v) {
   "use strict";
-  const _sym = Symbol("mires.box");
-  const _has = Object.prototype.hasOwnProperty;
-  const _desc = { value: undefined, writable: true, configurable: true };
-  let _fb = null;
-  return {
-    get: (k) => {
-      if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
-      if (_fb !== null) {
-        const fv = _fb.get(k);
-        if (fv !== undefined) return fv;
+  if (globalThis.__rt._fast_sym) {
+    try {
+      k[_box_sym] = v;
+      if (_box_fb !== null) _box_fb.delete(k);
+      return;
+    } catch (_) {}
+  } else {
+    if (k[_box_sym] !== undefined && _box_has.call(k, _box_sym)) {
+      try {
+        k[_box_sym] = v;
+        if (_box_fb !== null) _box_fb.delete(k);
+        return;
+      } catch (_) {}
+    } else {
+      try {
+        _box_desc.value = v;
+        Object.defineProperty(k, _box_sym, _box_desc);
+        _box_desc.value = undefined;
+        return;
+      } catch (_) {
+        _box_desc.value = undefined;
       }
-      const v = k[_sym];
-      if (v !== undefined && v.$b !== undefined && v.$b[v.$o] === k) return v;
-      return undefined;
-    },
-    peek: (k) => {
-      if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
-      if (_fb !== null) {
-        const fv = _fb.get(k);
-        if (fv !== undefined) return fv;
-      }
-      return k[_sym];
-    },
-    has: (k) => {
-      if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
-      if (_fb !== null && _fb.has(k)) return true;
-      const v = k[_sym];
-      return v !== undefined && v.$b !== undefined && v.$b[v.$o] === k;
-    },
-    set(k, v) {
-      if (k === null || (typeof k !== "object" && typeof k !== "function")) return this;
-      if (globalThis.__rt._fast_sym) {
-        try {
-          k[_sym] = v;
-          if (_fb !== null) _fb.delete(k);
-          return this;
-        } catch (_) {}
-      }
-      if (!globalThis.__rt._fast_sym) {
-        if (k[_sym] !== undefined && _has.call(k, _sym)) {
-          try {
-            k[_sym] = v;
-            if (_fb !== null) _fb.delete(k);
-            return this;
-          } catch (_) {}
-        } else {
-          try {
-            _desc.value = v;
-            Object.defineProperty(k, _sym, _desc);
-            _desc.value = undefined;
-            return this;
-          } catch (_) {
-            _desc.value = undefined;
-          }
-        }
-      }
-      if (_fb === null) _fb = new WeakMap();
-      _fb.set(k, v);
-      return this;
-    },
-    delete: (k) => {
-      if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
-      let removed = _fb !== null && _fb.delete(k);
-      if (k[_sym] !== undefined && _has.call(k, _sym)) {
-        try {
-          k[_sym] = undefined;
-          return true;
-        } catch (_) {}
-      }
-      return removed;
-    },
-  };
-})();
+    }
+  }
+  if (_box_fb === null) _box_fb = new WeakMap();
+  _box_fb.set(k, v);
+}
 // The buffers this made, so that `_put` can tell the one place that stands for a
 // local from an element of a real buffer. See `_put`. Every `slot.$b` is a fresh
 // extensible 1-element JS array created in `box`, so a direct Symbol tag needs no WeakSet.
@@ -118,15 +123,22 @@ globalThis.__rt._boxed = (() => {
 })();
 let _has_boxed = false;
 globalThis.__rt.box = (value) => {
-  let slot = globalThis.__rt._boxes.get(value);
-  if (slot === undefined || slot.$b[slot.$o] !== value) {
+  if (value !== null && (typeof value === "object" || typeof value === "function")) {
+    let slot = _box_fb === null ? value[_box_sym] : _box_get_fb(value);
+    if (slot !== undefined && slot.$b !== undefined && slot.$b[slot.$o] === value) {
+      return slot;
+    }
     const arr = [value];
     globalThis.__rt._boxed.add(arr);
     slot = { $b: arr, $o: 0 };
-    globalThis.__rt._boxes.set(value, slot);
+    _box_set_obj(value, slot);
     _has_boxed = true;
+    return slot;
   }
-  return slot;
+  const arr = [value];
+  globalThis.__rt._boxed.add(arr);
+  _has_boxed = true;
+  return { $b: arr, $o: 0 };
 };
 
 globalThis.__rt._track_elem = (buf, idx, es) => {
@@ -136,37 +148,44 @@ globalThis.__rt._track_elem = (buf, idx, es) => {
     globalThis.__rt._boxes !== null &&
     !(_has_boxed && globalThis.__rt._boxed.has(buf))
   ) {
-    const cur = globalThis.__rt._boxes.get(v);
-    if (cur === undefined || cur.$b[cur.$o] !== v) {
-      globalThis.__rt._boxes.set(v, es > 1 ? { $b: buf, $o: idx, $es: es } : { $b: buf, $o: idx });
-    } else if (cur.$b === buf && cur.$o === idx && cur.$es === undefined && cur.$s === undefined && es > 1) {
-      globalThis.__rt._boxes.set(v, { $b: buf, $o: idx, $es: es });
+    const cur = _box_fb === null ? v[_box_sym] : _box_get_fb(v);
+    if (cur !== undefined) {
+      if (cur.$b === buf && cur.$o === idx) {
+        if (cur.$es !== undefined || cur.$s !== undefined || !(es > 1)) return v;
+        _box_set_obj(v, { $b: buf, $o: idx, $es: es });
+        return v;
+      }
+      if (cur.$b !== undefined && cur.$b[cur.$o] === v) return v;
     }
+    _box_set_obj(v, es > 1 ? { $b: buf, $o: idx, $es: es } : { $b: buf, $o: idx });
   }
   return v;
 };
 
 globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
-  const v = typeof key === "string" && !Object.prototype.hasOwnProperty.call(obj, key) ? undefined : obj[key];
+  const v = typeof key === "string" && !_box_has.call(obj, key) ? undefined : obj[key];
   if (obj !== null && typeof obj === "object" && globalThis.__rt._boxes !== null) {
     if (parent !== undefined && parent !== null && typeof parent === "object" && parent.$b !== undefined) {
-      const pcur = globalThis.__rt._boxes.get(obj);
-      if (pcur === undefined || pcur.$b[pcur.$o] !== obj) {
-        globalThis.__rt._boxes.set(obj, parent);
+      const pcur = _box_fb === null ? obj[_box_sym] : _box_get_fb(obj);
+      if (pcur === undefined || pcur.$b === undefined || pcur.$b[pcur.$o] !== obj) {
+        _box_set_obj(obj, parent);
       }
     }
     if (v !== null && typeof v === "object") {
-      const cur = globalThis.__rt._boxes.get(v);
-      if (
-        cur === undefined ||
-        cur.$b[cur.$o] !== v ||
-        (cur.$b === obj && cur.$o === key && cur.$bo === undefined)
-      ) {
-        const slot = ps !== undefined && ps > 16
-          ? { $b: obj, $o: key, $f: 1, $bo: bo, $ps: ps }
-          : { $b: obj, $o: key, $f: 1, $bo: bo };
-        globalThis.__rt._boxes.set(v, slot);
+      const cur = _box_fb === null ? v[_box_sym] : _box_get_fb(v);
+      if (cur !== undefined) {
+        if (cur.$b === obj && cur.$o === key) {
+          if (cur.$bo !== undefined) return v;
+        } else if (cur.$b !== undefined && cur.$b[cur.$o] === v) {
+          return v;
+        }
       }
+      _box_set_obj(
+        v,
+        ps !== undefined && ps > 16
+          ? { $b: obj, $o: key, $f: 1, $bo: bo, $ps: ps }
+          : { $b: obj, $o: key, $f: 1, $bo: bo },
+      );
     }
   }
   return v;

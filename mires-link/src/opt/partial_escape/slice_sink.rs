@@ -12,14 +12,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::graph::natural_loops;
-use crate::jir::interns::Interns;
+use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, TypeId, UnaryOp};
 use crate::jir::types::{IntWidth, TypeKind, TypeTable};
 
 use super::super::cfg::{mask, sign_extend, Cfg, DefUse};
 use super::super::slice_forward::{
-    propagate_slice_views, slice_pointee_elem, SliceViewPropagation,
+    propagate_slice_views, slice_pointee_elem, slice_view_parts, SliceViewPropagation,
 };
 use super::{peeled_desc, substitute_dense, FastBuildHasher, FastMap, PeaPresence};
 
@@ -975,6 +975,7 @@ fn collect_slice_views(
             baseline_only: true,
             allow_raw_reborrow: true,
             def_use: Some(du),
+            interns,
         },
         |res, ptr, len, views| {
             let elem_ty = slice_pointee_elem(table, func.values[res].ty)?;
@@ -989,29 +990,39 @@ fn collect_slice_views(
     )
 }
 
-/// Returns `true` if `len_val` is `Sub`/`SubUnchecked(PtrMetadata(src_slice), Const(k))`.
+/// Returns `true` if `len_val` is `Sub`/`SubUnchecked`/`unchecked_sub`/`wrapping_sub` of
+/// `(PtrMetadata(src_slice), Const(k))`.
 fn matches_len_minus_const(
     func: &Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
     du: &DefUse,
     len_val: ValueId,
     src_slice: ValueId,
     k: u64,
 ) -> bool {
     let len_val = peel_trivial_alias(func, du, len_val);
-    let Some(OpKind::Binary {
-        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-        l,
-        r,
-        ..
-    }) = du.def_kind(func, len_val)
-    else {
-        return false;
+    let (l, r) = match du.def_kind(func, len_val) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+            l,
+            r,
+            ..
+        }) => (*l, *r),
+        Some(OpKind::Intrinsic { name, args, .. })
+            if args.len() == 2
+                && interns.is_some_and(|i| {
+                    matches!(i.str(*name), Some("unchecked_sub" | "wrapping_sub"))
+                }) =>
+        {
+            (args[0], args[1])
+        }
+        _ => return false,
     };
-    if const_u64_of(func, table, du, *r) != Some(k) {
+    if const_u64_of(func, table, du, r) != Some(k) {
         return false;
     }
-    let lhs = peel_trivial_alias(func, du, *l);
+    let lhs = peel_trivial_alias(func, du, l);
     let Some(OpKind::Unary {
         op: UnaryOp::PtrMetadata,
         v,
@@ -2583,7 +2594,7 @@ pub(super) fn forward_slice_views_with_interns(
     } else {
         SliceForwardPhase::PrePea
     };
-    let presence = PeaPresence::scan(func, table);
+    let presence = PeaPresence::scan(func, table, interns);
     forward_slice_views_with_presence(func, table, interns, cfg, phase, presence, false)
 }
 
@@ -2646,6 +2657,15 @@ pub(super) fn forward_slice_views_with_presence(
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::SliceView { .. } => has_slice_view = true,
+                    OpKind::Intrinsic { .. }
+                        if !has_slice_view
+                            && op.result.is_some_and(|res| {
+                                slice_view_parts(table, interns, &op.kind, func.values[res].ty)
+                                    .is_some()
+                            }) =>
+                    {
+                        has_slice_view = true;
+                    }
                     OpKind::Deref(_) if !has_byte_array_deref => {
                         if let Some(res) = op.result {
                             if let Some(TypeKind::Array { element, length }) = table
@@ -2804,9 +2824,11 @@ pub(super) fn forward_slice_views_with_presence(
                         path,
                         mutable: false,
                     } if path.as_slice() == [Proj::Deref] => {
-                        let Some(OpKind::SliceView { .. }) = du.def_kind(func, *v) else {
+                        if !du.def_kind(func, *v).is_some_and(|k| {
+                            slice_view_parts(table, interns, k, func.values[*v].ty).is_some()
+                        }) {
                             continue;
-                        };
+                        }
                         let Some(info) = views.get(v) else {
                             continue;
                         };
@@ -2829,7 +2851,15 @@ pub(super) fn forward_slice_views_with_presence(
                         ) {
                             continue;
                         }
-                        if !matches_len_minus_const(func, table, du, info.len, orig.src_slice, k) {
+                        if !matches_len_minus_const(
+                            func,
+                            table,
+                            interns,
+                            du,
+                            info.len,
+                            orig.src_slice,
+                            k,
+                        ) {
                             continue;
                         }
                         if du
@@ -3297,7 +3327,56 @@ fn collect_sink_facts(func: &Func, table: &TypeTable) -> SinkFacts {
     }
 }
 
-fn is_sinkable_pure_op(func: &Func, table: &TypeTable, facts: &SinkFacts, op: &Op) -> bool {
+fn is_sinkable_pure_intrinsic(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    name: StrId,
+    args: &[ValueId],
+    res_ty: TypeId,
+) -> bool {
+    let Some(iname) = interns.and_then(|i| i.str(name)) else {
+        return false;
+    };
+    let arg_ty = |idx: usize| {
+        args.get(idx)
+            .and_then(|v| func.values.get(*v))
+            .map(|d| d.ty)
+    };
+    match iname {
+        "aggregate_raw_ptr" => args.len() == 2 && slice_pointee_elem(table, res_ty).is_some(),
+        "offset" | "arith_offset" | "ptr_mask" => {
+            args.len() == 2 && arg_ty(0).and_then(|ty| table.pointee(ty)).is_some()
+        }
+        "ptr_metadata" => {
+            args.len() == 1
+                && arg_ty(0)
+                    .and_then(|ty| table.pointee(ty))
+                    .is_some_and(|pointee| {
+                        matches!(
+                            peeled_desc(table, pointee).map(|d| &d.kind),
+                            Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. } | TypeKind::Str)
+                        ) || table.get(pointee).is_some_and(|d| d.layout.is_sized())
+                            || table.unsized_tail(pointee).is_some()
+                    })
+        }
+        "wrapping_sub" | "unchecked_sub" => {
+            args.len() == 2
+                && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
+                && table.int_info(res_ty).is_some()
+        }
+        "likely" | "unlikely" => args.len() == 1,
+        _ => false,
+    }
+}
+
+fn is_sinkable_pure_op(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    facts: &SinkFacts,
+    op: &Op,
+) -> bool {
     let Some(res) = op.result else {
         return false;
     };
@@ -3309,6 +3388,9 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, facts: &SinkFacts, op: &O
     }
     match &op.kind {
         OpKind::SliceView { .. } => true,
+        OpKind::Intrinsic { name, args, .. } => {
+            is_sinkable_pure_intrinsic(func, table, interns, *name, args, res_def.ty)
+        }
         OpKind::Aggregate { .. }
         | OpKind::Cast {
             kind: CastKind::Transmute,
@@ -3399,7 +3481,11 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, facts: &SinkFacts, op: &O
 /// block. The first op sunk by [`sink_pure_ops`] must satisfy this (any use inside `def_bb` pins
 /// `lca == def_bb`), so returning `None` avoids building [`Cfg`] and `natural_loops` completely.
 /// When `Some(is_sinkable)` is returned, `sink_pure_ops_checked` reuses the precomputed mask.
-fn find_cross_block_sinkable(func: &Func, table: &TypeTable) -> Option<Vec<bool>> {
+fn find_cross_block_sinkable(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> Option<Vec<bool>> {
     if func.blocks.len() <= 1 {
         return None;
     }
@@ -3417,7 +3503,7 @@ fn find_cross_block_sinkable(func: &Func, table: &TypeTable) -> Option<Vec<bool>
     let mut any_sinkable = false;
     for (bb, block) in func.blocks.iter_enumerated() {
         for op in &block.plain_ops {
-            if is_sinkable_pure_op(func, table, &facts, op) {
+            if is_sinkable_pure_op(func, table, interns, &facts, op) {
                 if let Some(val) = op.result {
                     if let Some(slot) = sinkable_def_bb.get_mut(val.0 as usize) {
                         *slot = bb.0;
@@ -3462,8 +3548,18 @@ fn find_cross_block_sinkable(func: &Func, table: &TypeTable) -> Option<Vec<bool>
 
 /// Standalone entry point for [`sink_pure_ops`], fast-exiting before building [`Cfg`] when no
 /// sinkable pure op can move across blocks.
+#[cfg(test)]
 pub(super) fn sink_pure_ops_standalone(func: &mut Func, table: &TypeTable) -> bool {
-    let Some(is_sinkable) = find_cross_block_sinkable(func, table) else {
+    sink_pure_ops_standalone_with_interns(func, table, None)
+}
+
+/// Interns-aware standalone entry point for [`sink_pure_ops`].
+pub(super) fn sink_pure_ops_standalone_with_interns(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> bool {
+    let Some(is_sinkable) = find_cross_block_sinkable(func, table, interns) else {
         return false;
     };
     let cfg = Cfg::of(func);
@@ -3472,8 +3568,13 @@ pub(super) fn sink_pure_ops_standalone(func: &mut Func, table: &TypeTable) -> bo
 
 /// Sinks pure, memory-independent ops down the dominator tree to the LCA of their use blocks,
 /// clamped outside any natural loop that does not contain the original defining block.
-pub(super) fn sink_pure_ops(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool {
-    let Some(is_sinkable) = find_cross_block_sinkable(func, table) else {
+pub(super) fn sink_pure_ops(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    cfg: &Cfg,
+) -> bool {
+    let Some(is_sinkable) = find_cross_block_sinkable(func, table, interns) else {
         return false;
     };
     sink_pure_ops_checked(func, cfg, &is_sinkable)
@@ -4744,5 +4845,246 @@ mod tests {
             &mut du_cache2,
         ));
         func2.verify(&interns.types).expect("case2 post verify");
+    }
+
+    #[test]
+    fn forward_and_sink_aggregate_raw_ptr_slice_views() {
+        use super::{forward_slice_views_with_interns, sink_pure_ops_standalone_with_interns};
+        let mut interns = mk_world();
+        let s_agg = interns.intern_str("aggregate_raw_ptr");
+        let s_off = interns.intern_str("offset");
+        let s_sub = interns.intern_str("unchecked_sub");
+        let s_read = interns.intern_str("read_via_copy");
+        let cold_fn = interns.intern_str("cold_use");
+
+        const RAW_SLICE_U8: TypeId = TypeId(210);
+        const REF_U8: TypeId = TypeId(211);
+        interns.intern_type(TypeDescriptor {
+            id: RAW_SLICE_U8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                pointer_form: Some(PointerForm::FatSlice),
+                ..js_facts(RAW_SLICE_U8)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                pointer_form: Some(PointerForm::Slot),
+                ..js_facts(REF_U8)
+            },
+        });
+
+        let sig = Signature {
+            arguments: vec![REF_SLICE_U8, USIZE, BOOL],
+            result: U8,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(120), sig);
+        let entry = FuncBuilder::ENTRY;
+        let bytes = b.param(REF_SLICE_U8, O);
+        let idx = b.param(USIZE, O);
+        let take_cold = b.param(BOOL, O);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: crate::jir::semantic::UnaryOp::PtrMetadata,
+                v: bytes,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            O,
+        );
+        let base_ptr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bytes,
+                from: REF_SLICE_U8,
+                to: PTR_CONST_U8,
+            },
+            PTR_CONST_U8,
+            O,
+        );
+        let off_ptr = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: s_off,
+                args: vec![base_ptr, idx],
+                types: vec![PTR_CONST_U8],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            PTR_CONST_U8,
+            O,
+        );
+        let rem = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: s_sub,
+                args: vec![len, idx],
+                types: vec![USIZE],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            USIZE,
+            O,
+        );
+        let rest_raw = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: s_agg,
+                args: vec![off_ptr, rem],
+                types: vec![RAW_SLICE_U8],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            RAW_SLICE_U8,
+            O,
+        );
+        let rest_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(rest_raw),
+                path: vec![crate::jir::repr::Proj::Deref],
+                mutable: false,
+            },
+            REF_SLICE_U8,
+            O,
+        );
+        let rest_meta = b.op(
+            entry,
+            OpKind::Unary {
+                op: crate::jir::semantic::UnaryOp::PtrMetadata,
+                v: rest_ref,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            O,
+        );
+        let elem_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(rest_ref),
+                path: vec![
+                    crate::jir::repr::Proj::Deref,
+                    crate::jir::repr::Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let byte = b.op(entry, OpKind::Deref(elem_ref), U8, O);
+        let pinned_read = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: s_read,
+                args: vec![base_ptr],
+                types: vec![U8],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            U8,
+            O,
+        );
+        let cold_bb = b.block();
+        let hot_bb = b.block();
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: take_cold,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, hot_bb)],
+                default: BlockTarget::bare(cold_bb),
+            },
+        );
+        let _ = b.op(
+            cold_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(121),
+                    link_name: cold_fn,
+                },
+                args: vec![rest_ref, rest_meta, pinned_read],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(cold_bb, RTerm::Return(Some(byte)));
+        b.terminate(hot_bb, RTerm::Return(Some(byte)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre verify");
+        let cfg = Cfg::of(&func);
+        assert!(forward_slice_views_with_interns(
+            &mut func,
+            &interns.types,
+            Some(&interns),
+            &cfg,
+            false,
+        ));
+        // Rewrite 1 forwarded `rest_meta` -> `Copy(rem)`, Rewrite 2 forwarded `elem_ref` -> `bytes[idx]`.
+        assert!(func.blocks[entry].plain_ops.iter().any(
+            |op| op.result == Some(rest_meta) && matches!(op.kind, OpKind::Copy(v) if v == rem)
+        ));
+        assert!(func.blocks[entry].plain_ops.iter().any(|op| {
+            op.result == Some(elem_ref)
+                && matches!(
+                    &op.kind,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if *r == bytes && path.as_slice() == [crate::jir::repr::Proj::Deref, crate::jir::repr::Proj::Index(idx)]
+                )
+        }));
+        assert!(sink_pure_ops_standalone_with_interns(
+            &mut func,
+            &interns.types,
+            Some(&interns),
+        ));
+        func.verify(&interns.types).expect("post verify");
+        // `rest_raw` (`aggregate_raw_ptr`), `off_ptr` (`offset`), and `rem` (`unchecked_sub`)
+        // all sank into `cold_bb`, while `read_via_copy` (`pinned_read`) remained in `entry`!
+        assert!(func.blocks[cold_bb]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(rest_raw)));
+        assert!(func.blocks[cold_bb]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(off_ptr)));
+        assert!(func.blocks[cold_bb]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(rem)));
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(pinned_read)),
+            "impure read_via_copy intrinsic must never sink across branches"
+        );
     }
 }

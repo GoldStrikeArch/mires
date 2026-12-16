@@ -58,7 +58,7 @@ use super::containers::{
 };
 use super::isolation::{func_has_byte_retype_candidate, func_has_rc_retype};
 use super::{
-    dead_inline_intrinsic_fallbacks, debug_enabled, is_global_alloc_impl_item,
+    dead_inline_intrinsic_fallbacks, debug_enabled, debug_verbose, is_global_alloc_impl_item,
     is_raw_alloc_shim_name, is_rc_or_sync_item, item_std_op, non_adt_box_key,
     scan_func_for_int_to_ptr, AddrFreeRefParams, HeapAnalysis, HeapPlan, NonAdtBoxKey,
     NonAdtElemKey, RawAllocReach, TypedHeapMode, World2Mode, ZstKey,
@@ -2609,9 +2609,15 @@ fn run_partition_heap_reachability_dense(
                     flags.has_int_to_ptr = true;
                 }
                 if policy.native_string && fact.has_flag(FLAG_USES_STRING_INTERNALS) {
+                    if debug_verbose() {
+                        eprintln!("[heap.part.str_int] name={}", item.name.as_str());
+                    }
                     flags.string_internally_accessed = true;
                 }
                 if policy.native_vec && fact.has_flag(FLAG_USES_VEC_INTERNALS) {
+                    if debug_verbose() {
+                        eprintln!("[heap.part.vec_int] name={}", item.name.as_str());
+                    }
                     flags.vec_internally_accessed = true;
                 }
             }

@@ -399,7 +399,7 @@ impl PeaPresence {
             || (self.has(Self::FIELD) && self.has(Self::AGGREGATE))
     }
 
-    pub(super) fn scan(func: &Func, table: &TypeTable) -> Self {
+    pub(super) fn scan(func: &Func, table: &TypeTable, interns: Option<&Interns>) -> Self {
         let mut bits = 0u16;
         let mut has_non_entry_param = false;
         let mut last_pea_ty: Option<(TypeId, bool)> = None;
@@ -495,6 +495,20 @@ impl PeaPresence {
                         }
                     }
                     OpKind::SliceView { .. } => {
+                        bits |= Self::SLICE_VIEW;
+                    }
+                    OpKind::Intrinsic { .. }
+                        if (bits & Self::SLICE_VIEW) == 0
+                            && op.result.is_some_and(|res| {
+                                super::slice_forward::slice_view_parts(
+                                    table,
+                                    interns,
+                                    &op.kind,
+                                    func.values[res].ty,
+                                )
+                                .is_some()
+                            }) =>
+                    {
                         bits |= Self::SLICE_VIEW;
                     }
                     OpKind::Deref(_) if (bits & Self::BYTE_ARRAY_DEREF) == 0 => {
@@ -648,8 +662,47 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
 }
 
 /// Standalone dominator-tree pure-op sinking pass (invoked once at the end of full pipelines).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "default-interns sink_pure_ops wrapper used by tests and ssa_fuzz"
+    )
+)]
 pub(crate) fn sink_pure_ops(func: &mut Func, table: &TypeTable) -> bool {
-    slice_sink::sink_pure_ops_standalone(func, table)
+    sink_pure_ops_with_interns(func, table, None)
+}
+
+/// Interns-aware standalone dominator-tree pure-op sinking pass.
+pub(crate) fn sink_pure_ops_with_interns(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> bool {
+    slice_sink::sink_pure_ops_standalone_with_interns(func, table, interns)
+}
+
+/// Lightweight post-`range` slice-view forwarding for cell-free functions where branch folding
+/// newly exposes `split_at` / `split_first` forwarding opportunities before `sink_pure_ops`.
+pub(crate) fn forward_slice_views_post_range(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> bool {
+    let presence = PeaPresence::scan(func, table, interns);
+    if !presence.has(PeaPresence::SLICE_VIEW) {
+        return false;
+    }
+    let cfg = Cfg::of(func);
+    slice_sink::forward_slice_views_with_presence(
+        func,
+        table,
+        interns,
+        &cfg,
+        slice_sink::SliceForwardPhase::PrePea,
+        presence,
+        false,
+    )
 }
 
 /// Interns- and mode-aware entry point for partial escape analysis.
@@ -659,7 +712,7 @@ pub(crate) fn run_with_options(
     interns: Option<&Interns>,
     sink_pure: SinkPureMode,
 ) -> PeaStats {
-    let presence = PeaPresence::scan(func, table);
+    let presence = PeaPresence::scan(func, table, interns);
     let only_agg_field = !presence.needs_pre_slice_views()
         && !presence.needs_copy_elide()
         && !presence.needs_analysis();
@@ -669,7 +722,9 @@ pub(crate) fn run_with_options(
         return match sink_pure {
             SinkPureMode::Disabled => PeaStats::default(),
             SinkPureMode::Enabled => PeaStats {
-                aux_changed: slice_sink::sink_pure_ops_standalone(func, table),
+                aux_changed: slice_sink::sink_pure_ops_standalone_with_interns(
+                    func, table, interns,
+                ),
                 ..PeaStats::default()
             },
         };
@@ -804,7 +859,7 @@ pub(crate) fn run_with_options(
     // `Aggregate`).
     if !pre_slice_clean || (has_field && has_aggregate) {
         let post_presence = if !pre_slice_clean {
-            PeaPresence::scan(func, table)
+            PeaPresence::scan(func, table, interns)
         } else {
             presence
         };
@@ -821,7 +876,7 @@ pub(crate) fn run_with_options(
         }
     }
     if sink_pure == SinkPureMode::Enabled {
-        aux_changed |= slice_sink::sink_pure_ops(func, table, final_cfg);
+        aux_changed |= slice_sink::sink_pure_ops(func, table, interns, final_cfg);
     }
     stats.aux_changed = aux_changed;
     debug_assert_eq!(stats.scalarized + stats.escaped, stats.objects);

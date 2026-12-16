@@ -468,6 +468,7 @@ fn run_impl(
                     if let Some((value, maybe_witness)) = analysis.interval_comparison(
                         func,
                         table,
+                        interns,
                         signed.as_ref(),
                         block_id,
                         index,
@@ -514,6 +515,7 @@ fn run_impl(
                 if let Some((taken, witness, from_folded_bool)) = analysis.try_fold_switch(
                     func,
                     table,
+                    interns,
                     signed.as_ref(),
                     block_id,
                     &deleted,

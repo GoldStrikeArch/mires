@@ -3715,3 +3715,119 @@ test("exotic-block fast-path gating: lazy _region_of/_opaque_bytes stay null unt
   assert.throws(() => r2.slice_from_parts(refused, 1), /not a byte view/);
   assert.equal(r2.sfp(plain, 3).$b, plain.$b);
 });
+
+test("thin bare-object fast path, _offset0_of prefix chains, _boxes FastDirect/NonEnumerable, frozen objects, and polluted prototype", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  for (const fastSym of [false, true]) {
+    for (const enableBv of [false, true]) {
+      const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+      vm.runInContext(shimSource, ctx);
+      const r = ctx.__rt;
+      r._fast_sym = fastSym;
+      if (!enableBv) r._bv = null;
+
+      // 1) Bare heap-boxed aggregate (`t_box_new_blk_tracked`, `bytes::Shared` pattern):
+      //    `thin(shared, 20)` and `thin(shared, 1)` return the exact tracked slot directly.
+      const shared = { vec: [1, 2, 3], cap: 3, ref_cnt: { v: { _0: 1 } } };
+      const blkSlot = r.t_box_new_blk_tracked(shared, 20);
+      assert.equal(r.thin(shared, 20), blkSlot, `fastSym=${fastSym} bv=${enableBv}: thin(shared, 20)`);
+      assert.equal(r.thin(shared, 1), blkSlot, `fastSym=${fastSym} bv=${enableBv}: thin(shared, 1)`);
+
+      // 2) Bare untracked aggregate: `thin` boxes once and returns the stable slot.
+      const bare = { a: 10, b: 20 };
+      const boxed1 = r.thin(bare, 12);
+      assert.equal(boxed1.$b[boxed1.$o], bare);
+      assert.equal(r.thin(bare, 12), boxed1);
+
+      // 3) Bare aggregate tracked as a parent struct field (`_track_field`):
+      //    `thin(child, 12)` returns the field slot; `thin(child, 1)` MUST wrap in `_field_view`.
+      const child = { inner: 77 };
+      const parent = { head: 1, child };
+      assert.equal(r._track_field(parent, "child", 8, 24), child);
+      const childThin12 = r.thin(child, 12);
+      assert.equal(childThin12.$b, parent);
+      assert.equal(childThin12.$o, "child");
+      assert.equal(childThin12.$f, 1);
+      const childThin1 = r.thin(child, 1);
+      assert.equal(childThin1.$o, 0);
+      assert.notEqual(childThin1.$b, parent);
+      assert.equal(childThin1.$b[0], child);
+
+      // 4) Provenance-less poisoned slot `{ $b: undefined, $o: NaN }` stays unboxed.
+      const poisoned = { $b: undefined, $o: NaN };
+      assert.equal(r.thin(poisoned, 4), poisoned);
+
+      // 5) `_offset0_of` (`Bytes::from_owner` erased-pointer prefix chain) must NEVER be bypassed.
+      const owned = { ref_cnt: { v: { _0: 2 } }, owner: "payload" };
+      r.note_prefix(owned, [16, "ref_cnt", 4]);
+      const prefixSlot = r.thin(owned, 4);
+      assert.equal(prefixSlot.$b, owned);
+      assert.equal(prefixSlot.$o, "ref_cnt");
+      assert.equal(prefixSlot.$ps, 16);
+      assert.equal(prefixSlot.$pr.$b[prefixSlot.$pr.$o], owned);
+      // Same or larger size still boxes `owned` itself.
+      const fullOwned = r.thin(owned, 16);
+      assert.equal(fullOwned.$b[fullOwned.$o], owned);
+
+      // 6) Frozen / sealed / non-extensible objects fall back cleanly to WeakMap `_box_fb`.
+      const frozen = Object.freeze({ tag: 42 });
+      const sealed = Object.seal({ tag: 43 });
+      const fSlot = r.thin(frozen, 8);
+      assert.equal(fSlot.$b[fSlot.$o], frozen);
+      assert.equal(r.thin(frozen, 8), fSlot);
+      assert.equal(r._boxes.has(frozen), true);
+      assert.equal(r._boxes.get(frozen), fSlot);
+      assert.equal(r._boxes.peek(frozen), fSlot);
+      const sArr = [sealed];
+      assert.equal(r._track_elem(sArr, 0, 8), sealed);
+      assert.equal(r._boxes.get(sealed).$b, sArr);
+      assert.equal(r._boxes.get(sealed).$es, 8);
+      const fParent = { f: frozen };
+      assert.equal(r._track_field(fParent, "f", 4, 16), frozen);
+      assert.equal(r._boxes.delete(frozen), true);
+      assert.equal(r._boxes.has(frozen), false);
+
+      // 7) Prototype inheritance must not alias `_boxes` slot from a boxed prototype.
+      const protoObj = { k: 1 };
+      const protoSlot = r.box(protoObj);
+      const derived = Object.create(protoObj);
+      assert.equal(r._boxes.get(protoObj), protoSlot);
+      assert.equal(r._boxes.get(derived), undefined);
+      assert.equal(r._boxes.has(derived), false);
+
+      // 8) NonEnumerable mode keeps symbol property non-enumerable for deepStrictEqual / spread.
+      if (!fastSym) {
+        const plainObj = { x: 1, y: 2 };
+        r.box(plainObj);
+        assert.deepStrictEqual({ ...plainObj }, { x: 1, y: 2 });
+        const syms = Object.getOwnPropertySymbols(plainObj);
+        for (const s of syms) {
+          assert.equal(Object.getOwnPropertyDescriptor(plainObj, s).enumerable, false);
+        }
+      }
+    }
+  }
+
+  // 9) Polluted `Object.prototype` must never leak through `_track_field` or `_boxes`.
+  const pCtx = vm.createContext({ TextEncoder, TextDecoder, console });
+  vm.runInContext(shimSource, pCtx);
+  pCtx.__rt._fast_sym = true;
+  vm.runInContext(`
+    Object.prototype.ghostField = { leaked: true };
+    Object.prototype.data = { polluted: true };
+  `, pCtx);
+  const pObj = vm.runInContext(`({ real: { v: 9 } })`, pCtx);
+  assert.equal(pCtx.__rt._track_field(pObj, "ghostField", 0, 16), undefined);
+  assert.equal(pCtx.__rt._track_field(pObj, "data", 0, 16), undefined);
+  const real = pCtx.__rt._track_field(pObj, "real", 0, 16);
+  assert.equal(real.v, 9);
+  assert.equal(pCtx.__rt._boxes.get(real).$b, pObj);
+  assert.equal(pCtx.__rt._boxes.get(real).$o, "real");
+  // Repeat hit on `_track_field` and `_track_elem` preserves exact slot and updates `$es` / `$bo`.
+  assert.equal(pCtx.__rt._track_field(pObj, "real", 0, 16), real);
+  const pArr = vm.runInContext(`[{ n: 1 }, { n: 2 }]`, pCtx);
+  assert.equal(pCtx.__rt._track_elem(pArr, 1, 1).n, 2);
+  assert.equal(pCtx.__rt._boxes.get(pArr[1]).$es, undefined);
+  assert.equal(pCtx.__rt._track_elem(pArr, 1, 16).n, 2);
+  assert.equal(pCtx.__rt._boxes.get(pArr[1]).$es, 16);
+});

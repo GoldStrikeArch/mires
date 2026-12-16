@@ -5927,3 +5927,418 @@ fn fold_imm_byte_slice_str_roundtrips_rewrites_shared_and_rejects_mutable_or_raw
         );
     }
 }
+
+#[test]
+fn sweeps_dead_pure_intrinsics_and_preserves_impure_or_zombie_intrinsics() {
+    let mut interns = Interns::new();
+    let s_transmute = interns.intern_str("transmute");
+    let s_agg_raw = interns.intern_str("aggregate_raw_ptr");
+    let s_offset = interns.intern_str("offset");
+    let s_unchecked_sub = interns.intern_str("unchecked_sub");
+    let s_ptr_mask = interns.intern_str("ptr_mask");
+    let s_ptr_metadata = interns.intern_str("ptr_metadata");
+    let s_black_box = interns.intern_str("black_box");
+    let s_assume = interns.intern_str("assume");
+    let s_exact_div = interns.intern_str("exact_div");
+    let s_read_via_copy = interns.intern_str("read_via_copy");
+
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(10);
+    const U8: TypeId = TypeId(11);
+    const USIZE: TypeId = TypeId(12);
+    const SLICE_U8: TypeId = TypeId(13);
+    const STR_TY: TypeId = TypeId(14);
+    const RAW_U8: TypeId = TypeId(15);
+    const RAW_SLICE_U8: TypeId = TypeId(16);
+    const REF_SLICE_U8: TypeId = TypeId(17);
+    const REF_STR: TypeId = TypeId(18);
+    const NONNULL_U8: TypeId = TypeId(19);
+    let sized = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
+    let mk_js = |int: Option<IntFacts>, peeled: TypeId| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: mk_js(None, BOOL),
+    });
+    tbl.insert(TypeDescriptor {
+        id: U8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: mk_js(
+            Some(IntFacts {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W8,
+            }),
+            U8,
+        ),
+    });
+    tbl.insert(TypeDescriptor {
+        id: USIZE,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: sized,
+        js: mk_js(
+            Some(IntFacts {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+        ),
+    });
+    tbl.insert(TypeDescriptor {
+        id: SLICE_U8,
+        name: None,
+        kind: TypeKind::Slice(U8),
+        layout: LayoutFacts::default(),
+        js: mk_js(None, SLICE_U8),
+    });
+    tbl.insert(TypeDescriptor {
+        id: STR_TY,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::default(),
+        js: mk_js(None, STR_TY),
+    });
+    tbl.insert(TypeDescriptor {
+        id: RAW_U8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: U8,
+            mutable: false,
+        },
+        layout: sized,
+        js: mk_js(None, RAW_U8),
+    });
+    tbl.insert(TypeDescriptor {
+        id: RAW_SLICE_U8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: SLICE_U8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(None, RAW_SLICE_U8),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_SLICE_U8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE_U8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(None, REF_SLICE_U8),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_STR,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: STR_TY,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(None, REF_STR),
+    });
+    // Transparent wrapper like `core::ptr::NonNull<u8>` whose `peeled` is `*const u8`.
+    tbl.insert(TypeDescriptor {
+        id: NONNULL_U8,
+        name: None,
+        kind: TypeKind::Tuple(vec![RAW_U8]),
+        layout: sized,
+        js: mk_js(None, RAW_U8),
+    });
+
+    // 1. Positive: dead `Arguments::as_statically_known_str` pattern + pure pointer/int intrinsics
+    //    are swept completely, collapsing the dead branch.
+    let mk_item = |local_hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 0,
+            local_hash,
+        },
+        instantiation: 0,
+    };
+    let mut b = FuncBuilder::new(
+        mk_item(77),
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![NONNULL_U8, USIZE],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let args_ptr = b.param(NONNULL_U8, NO_ORIGIN);
+    let n = b.param(USIZE, NO_ORIGIN);
+    let bits = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: s_transmute,
+            args: vec![args_ptr],
+            types: vec![NONNULL_U8, USIZE],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let one = b.op(
+        entry,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        USIZE,
+        NO_ORIGIN,
+    );
+    let masked_ptr = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: s_ptr_mask,
+            args: vec![args_ptr, one],
+            types: vec![NONNULL_U8],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        NONNULL_U8,
+        NO_ORIGIN,
+    );
+    let off_ptr = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: s_offset,
+            args: vec![masked_ptr, one],
+            types: vec![NONNULL_U8],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        NONNULL_U8,
+        NO_ORIGIN,
+    );
+    let rem = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: s_unchecked_sub,
+            args: vec![n, one],
+            types: vec![USIZE],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let raw_slice = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: s_agg_raw,
+            args: vec![off_ptr, rem],
+            types: vec![RAW_SLICE_U8],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        RAW_SLICE_U8,
+        NO_ORIGIN,
+    );
+    let _dead_meta = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: s_ptr_metadata,
+            args: vec![raw_slice],
+            types: vec![RAW_SLICE_U8],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let slice_ref = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(raw_slice),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_SLICE_U8,
+        NO_ORIGIN,
+    );
+    let _dead_str = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: s_transmute,
+            args: vec![slice_ref],
+            types: vec![REF_SLICE_U8, REF_STR],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        REF_STR,
+        NO_ORIGIN,
+    );
+    let _dead_bit = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: bits,
+            r: one,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    b.terminate(entry, RTerm::Return(Some(n)));
+    let mut pos = b.finish();
+    pos.verify(&tbl).expect("pos verifies");
+    let mut w = Vec::new();
+    assert!(run_with_interns(
+        &mut pos,
+        &tbl,
+        &interns,
+        &Options::default(),
+        &mut w,
+    ));
+    pos.verify(&tbl).expect("pos post-dce verifies");
+    assert!(
+        !pos.blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| matches!(op.kind, OpKind::Intrinsic { .. })),
+        "all dead pure intrinsics should be swept"
+    );
+
+    // 2. Negative: impure, trapping, or non-guaranteed-non-zombie intrinsics MUST stay.
+    let mut bn = FuncBuilder::new(
+        mk_item(78),
+        Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![RAW_U8, RAW_SLICE_U8, USIZE],
+            result: USIZE,
+        },
+    );
+    let en = FuncBuilder::ENTRY;
+    let ptr_u8 = bn.param(RAW_U8, NO_ORIGIN);
+    let wide_ptr = bn.param(RAW_SLICE_U8, NO_ORIGIN);
+    let x = bn.param(USIZE, NO_ORIGIN);
+    let c2 = bn.op(
+        en,
+        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+        USIZE,
+        NO_ORIGIN,
+    );
+    let cond = bn.op(
+        en,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        BOOL,
+        NO_ORIGIN,
+    );
+    let _bb = bn.op(
+        en,
+        OpKind::Intrinsic {
+            name: s_black_box,
+            args: vec![x],
+            types: vec![USIZE],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let _as = bn.op(
+        en,
+        OpKind::Intrinsic {
+            name: s_assume,
+            args: vec![cond],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let _ed = bn.op(
+        en,
+        OpKind::Intrinsic {
+            name: s_exact_div,
+            args: vec![x, c2],
+            types: vec![USIZE],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let _rd = bn.op(
+        en,
+        OpKind::Intrinsic {
+            name: s_read_via_copy,
+            args: vec![ptr_u8],
+            types: vec![U8],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        U8,
+        NO_ORIGIN,
+    );
+    let _bad_agg = bn.op(
+        en,
+        OpKind::Intrinsic {
+            name: s_agg_raw,
+            args: vec![ptr_u8, x],
+            types: vec![USIZE],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let _bad_tx = bn.op(
+        en,
+        OpKind::Intrinsic {
+            name: s_transmute,
+            args: vec![wide_ptr],
+            types: vec![RAW_SLICE_U8, USIZE],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    bn.terminate(en, RTerm::Return(Some(x)));
+    let mut neg = bn.finish();
+    neg.verify(&tbl).expect("neg verifies");
+    let mut wn = Vec::new();
+    assert!(
+        !run_with_interns(&mut neg, &tbl, &interns, &Options::default(), &mut wn),
+        "impure/trapping/zombie intrinsics must NOT be swept"
+    );
+    let remaining = neg.blocks[en]
+        .plain_ops
+        .iter()
+        .filter(|op| matches!(op.kind, OpKind::Intrinsic { .. }))
+        .count();
+    assert_eq!(remaining, 6);
+}
