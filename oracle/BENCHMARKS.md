@@ -7,7 +7,7 @@ This document records the reproducible real-world crate and full-stack ecosystem
 ## Environment & Methodology
 
 - **Host**: `darwin/arm64` (`Apple M5`, 10 cores)
-- **Rust toolchain**: `rustc 1.99.0-nightly (dc3f85158 2026-07-26)`
+- **Rust toolchain**: `rustc 1.102.0-nightly (a27f10be2 2026-12-13)`
 - **JS engines**:
   - **Node (V8)**: `v26.8.1`
   - **Bun (JavaScriptCore)**: `1.4.5`
@@ -47,101 +47,101 @@ This document records the reproducible real-world crate and full-stack ecosystem
 | `sqlparser` | `0.64.0` | Large recursive AST/enum SQL parser (`PostgreSqlDialect` + `GenericDialect`: recursive CTEs, joins, window frames, DDL, DML) + canonical formatter + re-parse AST equality | 10 |
 | `chacha20poly1305` | `0.10.1` | `ChaCha20Poly1305` & `XChaCha20Poly1305` ARX + 130-bit Poly1305 MAC (`PodFlat` `Uint8Array` carriers, proxy-free windowed chunk slices, pure-`Int32` `i128_limbs` + 2-op `mul_pair`, detached tags, AAD & tamper rejection) | 5 |
 | `ffi-core` | workspace | `#[js_export]` JS ↔ Rust FFI throughput: zero-closure boundary loops, nested structs, recursive `Box<ExprTree>` & `TreeNode`, unboxed `HashMap`/`HashSet`/`BTreeSet`, `JsFn` callbacks | 25 |
-| `eco-fullstack` | workspace | End-to-end full-stack ecosystem app: `mires-react` (`#[component]`, `rsx!`, `HostBox` `use_state`/`use_memo`/`use_ref`, SSR + client mount/updates) + `mires-web` DOM/Storage + unedited `mires-bindgen` `.d.ts` bindings | 100 |
+| `eco-fullstack` | workspace | End-to-end full-stack ecosystem app: `mires-react` (`#[component]`, `rsx!`, SSA memoization + Direct-DOM island runtime, `HostBox` `use_state`/`use_memo`/`use_ref`, SSR + client mount/updates) + `mires-web` DOM/Storage + unedited `mires-bindgen` `.d.ts` bindings | 100 |
 
 ---
 
 ## 1. Bundle Sizes (`release-size` & `release-speed`, Raw / Gzip-9 / Brotli-11)
 
-All **15 workloads × 2 profiles (30 builds)** compiled cleanly with `MIRES_WITNESS_CHECK=1` and `--assert-zero-witness-failures` (**27,851 checked witnesses, 0 failures**).
+All **15 workloads × 2 profiles (30 builds)** compiled cleanly with `MIRES_WITNESS_CHECK=1` and `--assert-zero-witness-failures` (**17,130 checked witnesses, 0 failures**).
 
 | Workload | `fat_str` | `release-size` (raw / gz / br) | `release-speed` (raw / gz / br) | `size` vs `speed` (br) | LLVM `wasm32` (raw / gz / br) | `size` / `wasm32` (br) | `speed` / `wasm32` (br) |
 | :--- | :---: | :---: | :---: | ---: | :---: | ---: | ---: |
-| `serde_json` | `false` | 245.1 KB / 67.9 KB / **56.4 KB** | 257.2 KB / 73.4 KB / **59.9 KB** | -6.0% | 157.2 KB / 61.0 KB / **51.2 KB** | 1.10× | 1.17× |
-| `pulldown-cmark` | `false` | 459.2 KB / 112.3 KB / **90.2 KB** | 544.1 KB / 135.3 KB / **104.2 KB** | -13.5% | 294.2 KB / 107.6 KB / **87.1 KB** | 1.04× | 1.20× |
-| `regex` | `false` | 1213.5 KB / 299.2 KB / **212.8 KB** | 1569.3 KB / 371.6 KB / **255.4 KB** | -16.7% | 1156.2 KB / 362.8 KB / **243.1 KB** | **0.88×** | 1.05× |
-| `toml` | `true` (region) | 489.0 KB / 109.8 KB / **85.1 KB** | 694.1 KB / 145.4 KB / **107.5 KB** | -20.8% | 359.7 KB / 117.3 KB / **96.5 KB** | **0.88×** | 1.11× |
-| `yaml-rust2` | `false` | 324.2 KB / 82.1 KB / **67.2 KB** | 372.9 KB / 95.0 KB / **75.9 KB** | -11.5% | 233.8 KB / 86.0 KB / **71.4 KB** | **0.94×** | 1.06× |
-| `encoding_rs` | `false` | 507.3 KB / 182.7 KB / **131.0 KB** | 531.4 KB / 190.0 KB / **135.7 KB** | -3.5% | 243.8 KB / 154.7 KB / **120.2 KB** | 1.09× | 1.13× |
-| `bytes` | `false` | 101.0 KB / 27.2 KB / **23.7 KB** | 119.7 KB / 31.4 KB / **26.5 KB** | -10.8% | 36.3 KB / 13.6 KB / **11.5 KB** | 2.05× | 2.30× |
-| `flate2` | `false` | 165.2 KB / 46.8 KB / **39.9 KB** | 193.1 KB / 53.9 KB / **45.0 KB** | -11.3% | 102.6 KB / 39.5 KB / **33.6 KB** | 1.19× | 1.34× |
-| `url` | `false` | 454.4 KB / 106.1 KB / **83.0 KB** | 509.5 KB / 119.5 KB / **92.5 KB** | -10.2% | 272.5 KB / 99.4 KB / **77.7 KB** | 1.07× | 1.19× |
-| `sha2` | `false` | 132.2 KB / 33.7 KB / **25.9 KB** | 148.8 KB / 44.5 KB / **32.7 KB** | -20.6% | 54.3 KB / 18.9 KB / **14.5 KB** | 1.79× | 2.26× |
-| `rustfft` | `false` | 721.8 KB / 141.2 KB / **91.1 KB** | 584.5 KB / 155.2 KB / **94.2 KB** | -3.3% | 278.1 KB / 93.6 KB / **69.9 KB** | 1.30× | 1.35× |
-| `sqlparser` | `false` | 3367.5 KB / 526.8 KB / **372.3 KB** | 3917.7 KB / 644.9 KB / **438.5 KB** | -15.1% | 3262.5 KB / 829.6 KB / **546.5 KB** | **0.68×** | **0.80×** |
-| `chacha20poly1305` | `false` | 69.9 KB / 21.2 KB / **18.4 KB** | 84.0 KB / 24.2 KB / **20.4 KB** | -9.8% | 46.8 KB / 17.5 KB / **14.5 KB** | 1.27× | 1.41× |
-| `ffi-core` | `false` | 258.8 KB / 60.6 KB / **49.4 KB** | 285.4 KB / 67.8 KB / **54.4 KB** | -9.2% | n/a (JS FFI) | — | — |
-| `eco-fullstack` | `false` | 71.5 KB / 21.3 KB / **18.8 KB** | 76.3 KB / 21.7 KB / **19.2 KB** | -1.6% | n/a (JS FFI) | — | — |
+| `serde_json` | `false` | 231.7 KB / 66.4 KB / **55.4 KB** | 249.9 KB / 72.4 KB / **59.3 KB** | -6.4% | 159.7 KB / 61.8 KB / **51.7 KB** | 1.07× | 1.15× |
+| `pulldown-cmark` | `false` | 454.4 KB / 112.9 KB / **90.5 KB** | 543.6 KB / 135.7 KB / **105.1 KB** | -13.9% | 293.6 KB / 107.4 KB / **86.9 KB** | 1.04× | 1.21× |
+| `regex` | `false` | 1247.2 KB / 309.1 KB / **221.3 KB** | 1626.3 KB / 382.8 KB / **264.1 KB** | -16.2% | 1150.6 KB / 361.5 KB / **243.1 KB** | **0.91×** | 1.09× |
+| `toml` | `true` (region) | 515.3 KB / 116.9 KB / **91.3 KB** | 725.3 KB / 152.8 KB / **113.3 KB** | -19.4% | 361.3 KB / 116.7 KB / **96.5 KB** | **0.95×** | 1.17× |
+| `yaml-rust2` | `false` | 352.4 KB / 90.1 KB / **73.8 KB** | 399.5 KB / 103.2 KB / **82.4 KB** | -10.4% | 231.3 KB / 85.6 KB / **70.9 KB** | 1.04× | 1.16× |
+| `encoding_rs` | `false` | 513.2 KB / 184.6 KB / **126.5 KB** | 538.3 KB / 192.1 KB / **138.3 KB** | -8.5% | 244.7 KB / 155.1 KB / **120.4 KB** | 1.05× | 1.15× |
+| `bytes` | `false` | 107.1 KB / 29.7 KB / **26.1 KB** | 121.3 KB / 32.8 KB / **27.8 KB** | -6.0% | 37.2 KB / 13.8 KB / **11.7 KB** | 2.23× | 2.37× |
+| `flate2` | `false` | 167.9 KB / 48.3 KB / **41.0 KB** | 192.0 KB / 53.8 KB / **45.2 KB** | -9.2% | 107.0 KB / 40.8 KB / **34.6 KB** | 1.19× | 1.31× |
+| `url` | `false` | 471.1 KB / 109.8 KB / **87.2 KB** | 527.4 KB / 123.4 KB / **96.3 KB** | -9.4% | 272.7 KB / 99.9 KB / **78.2 KB** | 1.11× | 1.23× |
+| `sha2` | `false` | 121.1 KB / 30.3 KB / **22.7 KB** | 134.3 KB / 40.8 KB / **29.4 KB** | -22.7% | 56.2 KB / 20.6 KB / **15.8 KB** | 1.44× | 1.86× |
+| `rustfft` | `false` | 539.3 KB / 118.7 KB / **79.3 KB** | 625.3 KB / 164.6 KB / **99.3 KB** | -20.2% | 281.1 KB / 94.5 KB / **70.7 KB** | 1.12× | 1.40× |
+| `sqlparser` | `false` | 2924.1 KB / 465.2 KB / **323.7 KB** | 3499.5 KB / 588.7 KB / **394.3 KB** | -17.9% | 3256.0 KB / 832.9 KB / **546.9 KB** | **0.59×** | **0.72×** |
+| `chacha20poly1305` | `false` | 57.9 KB / 17.2 KB / **14.9 KB** | 69.7 KB / 20.2 KB / **17.0 KB** | -12.7% | 48.5 KB / 17.7 KB / **14.8 KB** | 1.01× | 1.15× |
+| `ffi-core` | `false` | 278.6 KB / 64.9 KB / **53.1 KB** | 312.7 KB / 73.5 KB / **58.7 KB** | -9.4% | n/a (JS FFI) | — | — |
+| `eco-fullstack` | `false` | 93.6 KB / 28.7 KB / **24.5 KB** | 101.0 KB / 29.5 KB / **25.1 KB** | -2.4% | n/a (JS FFI) | — | — |
 
-> **Bundle-size summary**: Over the wire (Brotli-11), `release-size` lands at **1.13× geomean** of raw LLVM `wasm32` across all 13 wasm-comparable crates (**1.16×** across the 10 original crates; `release-speed` sits at **1.28×** / **1.32×**). **Four real-world crates are smaller than raw LLVM `wasm32`** in `release-size` — `sqlparser` (**0.68×**, and **0.80×** even in `release-speed`), `regex` (**0.88×**), `toml` (**0.88×**), and `yaml-rust2` (**0.94×**) — while `pulldown-cmark` (`1.04×`), `url` (`1.07×`), `encoding_rs` (`1.09×`), and `serde_json` (`1.10×`) sit within 10%. `chacha20poly1305` compresses to **18.4 KB br** (`release-size`) / **20.4 KB br** (`release-speed`), and the full-stack `mires-react` + `mires-web` + `mires-bindgen` bundle (`eco-fullstack`) ships in **18.8–19.2 KB Brotli-11** with zero WebAssembly glue or linear memory copy bridge.
+> **Bundle-size summary**: Over the wire (Brotli-11), `release-size` lands at **1.09× geomean** of raw LLVM `wasm32` across all 13 wasm-comparable crates (**1.16×** across the 10 original crates; `release-speed` sits at **1.26×** / **1.33×**). **Three real-world crates are smaller than raw LLVM `wasm32`** in `release-size` — `sqlparser` (**0.59×**, and **0.72×** even in `release-speed`), `regex` (**0.91×**), and `toml` (**0.95×**) — while `chacha20poly1305` (`1.01×`, **14.9 KB br**), `pulldown-cmark` (`1.04×`), `yaml-rust2` (`1.04×`), `encoding_rs` (`1.05×`), and `serde_json` (`1.07×`) sit within 7%. The full-stack `mires-react` (with SSA memoization and Direct-DOM island runtime) + `mires-web` + `mires-bindgen` bundle (`eco-fullstack`) ships in **24.5–25.1 KB Brotli-11** with zero WebAssembly glue or linear memory copy bridge.
 
 ---
 
 ## 2. Execution Time — Median (p95) per Iteration (`release-speed`)
 
-Parity status: **PASS (15/15 workloads × 2 profiles, 100% bit-exact checksum match across Native, LLVM `wasm32`, Node, Bun, and Deno; 27,851/27,851 optimizer witnesses passed with 0 failures)**.
-- **10 original wasm-comparable crates geomean (`release-speed` / `wasm32`)**: **4.56× Node / 4.22× Deno / 5.89× Bun** (excluding `sha2`: **4.44× Node / 3.98× Deno / 5.57× Bun**).
-- **All 13 wasm-comparable crates geomean**: **5.14× Node / 4.86× Deno / 6.69× Bun** (excluding `chacha20poly1305`: **4.84× Node / 4.54× Deno / 6.47× Bun**).
+Parity status: **PASS (15/15 workloads × 2 profiles, 100% bit-exact checksum match across Native, LLVM `wasm32`, Node, Bun, and Deno; 17,130/17,130 optimizer witnesses passed with 0 failures)**.
+- **10 original wasm-comparable crates geomean (`release-speed` / `wasm32`)**: **5.38× Node / 4.91× Deno / 6.59× Bun** (excluding `sha2`: **5.41× Node / 4.79× Deno / 6.39× Bun**).
+- **All 13 wasm-comparable crates geomean**: **5.49× Node / 5.08× Deno / 6.96× Bun** (excluding `chacha20poly1305`: **5.18× Node / 4.72× Deno / 6.71× Bun**).
 
 | Workload | Native `rustc -O` | LLVM `wasm32` (Node) | Mires `speed` (Node) | Mires `speed` (Bun) | Mires `speed` (Deno) | `speed` / `wasm32` (Node / Deno) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `serde_json` | 0.017 ms (0.022 ms) | 0.016 ms (0.020 ms) | 0.066 ms (0.083 ms) | 0.063 ms (0.120 ms) | **0.060 ms** (0.070 ms) | 4.1× / **3.7×** |
-| `pulldown-cmark` | 0.014 ms (0.016 ms) | 0.042 ms (0.047 ms) | 0.131 ms (0.149 ms) | 0.185 ms (0.254 ms) | **0.115 ms** (0.137 ms) | **3.1×** / **2.8×** |
-| `regex` | 0.023 ms (0.024 ms) | 0.046 ms (0.095 ms) | 0.187 ms (0.212 ms) | 0.273 ms (0.309 ms) | **0.170 ms** (0.198 ms) | 4.1× / **3.7×** |
-| `toml` (region `fat_str`) | 0.013 ms (0.013 ms) | 0.042 ms (0.095 ms) | 0.158 ms (0.263 ms) | 0.308 ms (0.387 ms) | **0.155 ms** (0.238 ms) | **3.7×** / **3.7×** |
-| `yaml-rust2` | 0.038 ms (0.041 ms) | 0.052 ms (0.179 ms) | 0.385 ms (0.427 ms) | 0.464 ms (0.714 ms) | **0.329 ms** (0.379 ms) | 7.4× / 6.3× |
-| `encoding_rs` | 0.037 ms (0.039 ms) | 0.096 ms (0.173 ms) | 0.312 ms (0.346 ms) | 0.346 ms (0.363 ms) | **0.283 ms** (0.317 ms) | **3.3×** / **2.9×** |
-| `bytes` | 2.92 µs (2.93 µs) | 3.63 µs (6.39 µs) | 0.031 ms (0.035 ms) | 0.022 ms (0.048 ms) | **0.022 ms** (0.026 ms) | 8.5× / 6.2× |
-| `flate2` | 0.060 ms (0.065 ms) | 0.079 ms (0.084 ms) | 0.368 ms (0.441 ms) | 0.503 ms (0.888 ms) | **0.328 ms** (0.391 ms) | 4.7× / 4.1× |
-| `url` | 0.015 ms (0.017 ms) | 0.032 ms (0.054 ms) | **0.115 ms** (0.142 ms) | 0.177 ms (0.252 ms) | 0.123 ms (0.183 ms) | **3.6×** / **3.9×** |
-| `sha2` | 0.042 ms (0.043 ms) | 0.105 ms (0.107 ms) | **0.614 ms** (0.910 ms) | 1.03 ms (3.49 ms) | 0.746 ms (1.09 ms) | 5.9× / 7.1× |
-| `rustfft` | 0.097 ms (0.122 ms) | 0.178 ms (0.199 ms) | 0.981 ms (1.28 ms) | 1.57 ms (2.35 ms) | **0.890 ms** (1.38 ms) | 5.5× / 5.0× |
-| `sqlparser` | 0.253 ms (0.271 ms) | 0.351 ms (0.600 ms) | **2.70 ms** (3.16 ms) | 4.27 ms (5.47 ms) | 2.99 ms (3.22 ms) | 7.7× / 8.5× |
-| `chacha20poly1305` | 0.081 ms (0.092 ms) | 0.094 ms (0.100 ms) | 0.980 ms (1.08 ms) | **0.939 ms** (1.86 ms) | 1.04 ms (1.10 ms) | 10.4× / 11.0×¹ |
-| `ffi-core` | 2.90 µs (3.00 µs) | n/a (JS FFI) | 0.025 ms (0.034 ms) | **0.023 ms** (0.072 ms) | 0.024 ms (0.031 ms) | n/a |
-| `eco-fullstack` | n/a (JS host) | n/a (JS FFI) | **0.162 ms** (0.188 ms) | 0.221 ms (0.243 ms) | 0.192 ms (0.247 ms) | n/a |
+| `serde_json` | 0.010 ms (0.011 ms) | 0.017 ms (0.018 ms) | 0.078 ms (0.088 ms) | 0.071 ms (0.099 ms) | **0.069 ms** (0.087 ms) | 4.7× / 4.1× |
+| `pulldown-cmark` | 0.013 ms (0.013 ms) | 0.022 ms (0.054 ms) | **0.143 ms** (0.205 ms) | 0.214 ms (0.282 ms) | 0.143 ms (0.221 ms) | 6.5× / 6.6× |
+| `regex` | 0.022 ms (0.022 ms) | 0.041 ms (0.073 ms) | 0.222 ms (0.266 ms) | 0.266 ms (0.351 ms) | **0.201 ms** (0.233 ms) | 5.4× / 4.9× |
+| `toml` (region `fat_str`) | 0.013 ms (0.013 ms) | 0.042 ms (0.070 ms) | 0.190 ms (0.347 ms) | 0.294 ms (0.385 ms) | **0.186 ms** (0.249 ms) | 4.5× / 4.4× |
+| `yaml-rust2` | 0.036 ms (0.039 ms) | 0.051 ms (0.093 ms) | 0.372 ms (0.489 ms) | 0.505 ms (0.778 ms) | **0.345 ms** (0.420 ms) | 7.3× / 6.8× |
+| `encoding_rs` | 0.036 ms (0.037 ms) | 0.096 ms (0.182 ms) | 0.323 ms (0.357 ms) | 0.370 ms (0.388 ms) | **0.292 ms** (0.319 ms) | **3.4×** / **3.0×** |
+| `bytes` | 2.97 µs (3.07 µs) | 3.47 µs (5.02 µs) | 0.033 ms (0.037 ms) | **0.022 ms** (0.051 ms) | 0.024 ms (0.027 ms) | 9.4× / 6.9× |
+| `flate2` | 0.059 ms (0.067 ms) | 0.078 ms (0.099 ms) | 0.419 ms (0.451 ms) | 0.498 ms (0.629 ms) | **0.323 ms** (0.438 ms) | 5.4× / 4.1× |
+| `url` | 0.014 ms (0.014 ms) | 0.031 ms (0.052 ms) | 0.130 ms (0.206 ms) | 0.181 ms (0.221 ms) | **0.116 ms** (0.149 ms) | 4.2× / **3.7×** |
+| `sha2` | 0.042 ms (0.044 ms) | 0.119 ms (0.127 ms) | **0.619 ms** (0.895 ms) | 1.04 ms (2.79 ms) | 0.736 ms (1.13 ms) | 5.2× / 6.2× |
+| `rustfft` | 0.098 ms (0.108 ms) | 0.180 ms (0.202 ms) | 0.716 ms (1.01 ms) | 1.09 ms (1.77 ms) | **0.595 ms** (0.845 ms) | **4.0×** / **3.3×** |
+| `sqlparser` | 0.252 ms (0.290 ms) | 0.320 ms (0.660 ms) | 1.47 ms (1.68 ms) | 2.83 ms (3.63 ms) | **1.46 ms** (1.57 ms) | 4.6× / 4.6× |
+| `chacha20poly1305` | 0.081 ms (0.085 ms) | 0.090 ms (0.100 ms) | 0.995 ms (1.25 ms) | **0.979 ms** (2.84 ms) | 1.11 ms (1.19 ms) | 11.0× / 12.3×¹ |
+| `ffi-core` | 2.84 µs (2.85 µs) | n/a (JS FFI) | 0.032 ms (0.041 ms) | **0.027 ms** (0.067 ms) | 0.034 ms (0.039 ms) | n/a |
+| `eco-fullstack` | n/a (JS host) | n/a (JS FFI) | **0.199 ms** (0.219 ms) | 0.242 ms (0.272 ms) | 0.225 ms (0.273 ms) | n/a |
 
-¹ `chacha20poly1305` combines `PodFlat` homogeneous-byte POD flattening, guarded proxy-free windowed pointer/slice lowering (`{ $b, $o, $w }` / `.subarray` / `.set`), GVN `StoreThrough` forwarding + typed SSA LICM across the ChaCha20 ARX block kernel, and pure-`Int32` 4-limb `u128`/`i128` + exact 2-op IEEE-754/`Math.imul` `u64` widening multiply (`0.980 ms Node / 0.939 ms Bun / 1.04 ms Deno`, `10.0×–11.0×` of `wasm32`, 0 inner-loop `BigInt` allocations).
+¹ `chacha20poly1305` combines `PodFlat` homogeneous-byte POD flattening, guarded proxy-free windowed pointer/slice lowering (`{ $b, $o, $w }` / `.subarray` / `.set`), GVN `StoreThrough` forwarding + typed SSA LICM across the ChaCha20 ARX block kernel, and pure-`Int32` 4-limb `u128`/`i128` + exact 2-op IEEE-754/`Math.imul` `u64` widening multiply (`0.995 ms Node / 0.979 ms Bun / 1.11 ms Deno`, `10.9×–12.3×` of `wasm32`, 0 inner-loop `BigInt` allocations).
 
 ### `release-size` Timing, `mires-link` Link Time, Peak RSS, and Witness Counts
 
 | Workload | `release-size` Median (Node / Bun / Deno) | `release-speed` Median (Node / Bun / Deno) | `mires-link` Time (`size` / `speed`) | Peak RSS (`size` / `speed`) | Witnesses Passed (`size` / `speed`, 0 fail) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `serde_json` | 0.085 / 0.086 / 0.077 ms | **0.066** / **0.063** / **0.060** ms | 0.50s / 0.40s | 175 MB / 172 MB | 460 / 501 |
-| `pulldown-cmark` | **0.113** / 0.206 / **0.115** ms | 0.131 / **0.185** / 0.115 ms | 0.77s / 0.94s | 273 MB / 290 MB | 856 / 851 |
-| `regex` | 0.284 / **0.259** / 0.211 ms | **0.187** / 0.273 / **0.170** ms | 1.90s / 2.08s | 726 MB / 761 MB | 2,663 / 3,087 |
-| `toml` | 0.186 / 0.362 / 0.158 ms | **0.158** / **0.308** / **0.155** ms | 1.22s / 1.33s | 382 MB / 382 MB | 1,062 / 1,142 |
-| `yaml-rust2` | 0.393 / 0.503 / 0.357 ms | **0.385** / **0.464** / **0.329** ms | 0.55s / 0.59s | 207 MB / 213 MB | 588 / 565 |
-| `encoding_rs` | 0.740 / 0.688 / 0.744 ms | **0.312** / **0.346** / **0.283** ms | 0.37s / 0.40s | 147 MB / 159 MB | 161 / 199 |
-| `bytes` | 0.036 / 0.025 / 0.024 ms | **0.031** / **0.022** / **0.022** ms | 0.12s / 0.15s | 161 MB / 163 MB | 115 / 121 |
-| `flate2` | 0.863 / 0.614 / 0.816 ms | **0.368** / **0.503** / **0.328** ms | 0.33s / 0.33s | 147 MB / 149 MB | 574 / 537 |
-| `url` | **0.102** / 0.185 / **0.115** ms | 0.115 / **0.177** / 0.123 ms | 0.77s / 0.84s | 584 MB / 523 MB | 384 / 582 |
-| `sha2` | 1.30 / 1.24 / 1.36 ms | **0.614** / **1.03** / **0.746** ms | 0.14s / 0.19s | 118 MB / 125 MB | 53 / 77 |
-| `rustfft` | 1.39 / 2.01 / 1.29 ms | **0.981** / **1.57** / **0.890** ms | 0.75s / 0.92s | 324 MB / 350 MB | 447 / 539 |
-| `sqlparser` | 2.72 / 4.60 / 3.25 ms | **2.70** / **4.27** / **2.99** ms | 4.28s / 6.12s | 1,390 MB / 1,621 MB | 5,871 / 3,611 |
-| `chacha20poly1305` | 1.26 / 1.09 / 1.54 ms | **0.980** / **0.939** / **1.04** ms | 0.16s / 0.17s | 170 MB / 170 MB | 133 / 189 |
-| `ffi-core` | **0.024** / 0.033 / 0.027 ms | 0.025 / **0.023** / **0.024** ms | 0.48s / 0.51s | 206 MB / 217 MB | 1,093 / 1,072 |
-| `eco-fullstack` | 0.163 / **0.214** / 0.197 ms | **0.162** / 0.221 / **0.192** ms | 0.25s / 0.23s | 134 MB / 130 MB | 156 / 162 |
+| `serde_json` | 0.096 / 0.091 / 0.079 ms | **0.078** / **0.071** / **0.069** ms | 0.51s / 0.42s | 178 MB / 169 MB | 383 / 455 |
+| `pulldown-cmark` | 0.156 / 0.298 / 0.149 ms | **0.143** / **0.214** / **0.143** ms | 0.82s / 0.99s | 270 MB / 292 MB | 558 / 606 |
+| `regex` | 0.393 / 0.343 / 0.272 ms | **0.222** / **0.266** / **0.201** ms | 2.34s / 2.73s | 719 MB / 751 MB | 1,388 / 1,877 |
+| `toml` | 0.201 / 0.431 / 0.197 ms | **0.190** / **0.294** / **0.186** ms | 1.42s / 1.51s | 378 MB / 371 MB | 761 / 952 |
+| `yaml-rust2` | 0.512 / 0.748 / 0.460 ms | **0.372** / **0.505** / **0.345** ms | 0.66s / 0.72s | 209 MB / 215 MB | 412 / 364 |
+| `encoding_rs` | 0.816 / 0.771 / 0.839 ms | **0.323** / **0.370** / **0.292** ms | 0.39s / 0.46s | 150 MB / 161 MB | 118 / 149 |
+| `bytes` | 0.039 / 0.028 / 0.025 ms | **0.033** / **0.022** / **0.024** ms | 0.13s / 0.16s | 152 MB / 153 MB | 77 / 83 |
+| `flate2` | 0.915 / 0.940 / 0.836 ms | **0.419** / **0.498** / **0.323** ms | 0.47s / 0.40s | 153 MB / 155 MB | 474 / 428 |
+| `url` | **0.127** / 0.217 / 0.121 ms | 0.130 / **0.181** / **0.116** ms | 0.93s / 0.97s | 547 MB / 504 MB | 254 / 436 |
+| `sha2` | 1.22 / 1.29 / 1.43 ms | **0.619** / **1.04** / **0.736** ms | 0.15s / 0.20s | 117 MB / 118 MB | 49 / 73 |
+| `rustfft` | 1.33 / 1.69 / 1.11 ms | **0.716** / **1.09** / **0.595** ms | 0.89s / 1.05s | 312 MB / 363 MB | 437 / 574 |
+| `sqlparser` | 1.48 / 3.22 / 1.58 ms | **1.47** / **2.83** / **1.46** ms | 7.80s / 9.94s | 1,344 MB / 1,671 MB | 2,530 / 1,714 |
+| `chacha20poly1305` | 1.41 / 1.19 / 1.65 ms | **0.995** / **0.979** / **1.11** ms | 0.16s / 0.18s | 158 MB / 162 MB | 74 / 112 |
+| `ffi-core` | 0.034 / **0.026** / 0.037 ms | **0.032** / 0.027 / **0.034** ms | 0.58s / 0.66s | 210 MB / 224 MB | 774 / 815 |
+| `eco-fullstack` | **0.197** / **0.238** / **0.220** ms | 0.199 / 0.242 / 0.225 ms | 0.31s / 0.32s | 146 MB / 150 MB | 96 / 107 |
 
 ### Throughput Summary (`ops/sec` on Mires `release-speed`)
 
 | Workload | Native | LLVM `wasm32` (Node) | Mires `speed` (Node) | Mires `speed` (Bun) | Mires `speed` (Deno) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `serde_json` | 58,748 | 61,295 | 15,059 | 15,993 | **16,692** |
-| `pulldown-cmark` | 70,922 | 23,910 | 7,650 | 5,402 | **8,678** |
-| `regex` | 43,812 | 21,900 | 5,360 | 3,666 | **5,883** |
-| `toml` | 76,030 | 23,667 | 6,311 | 3,252 | **6,446** |
-| `yaml-rust2` | 26,218 | 19,140 | 2,600 | 2,155 | **3,037** |
-| `encoding_rs` | 26,958 | 10,419 | 3,204 | 2,894 | **3,535** |
-| `bytes` | 342,246 | 275,624 | 32,282 | 44,510 | **44,780** |
-| `flate2` | 16,626 | 12,640 | 2,715 | 1,986 | **3,050** |
-| `url` | 67,484 | 31,427 | **8,688** | 5,640 | 8,141 |
-| `sha2` | 23,881 | 9,542 | **1,630** | 976 | 1,340 |
-| `rustfft` | 10,267 | 5,606 | 1,019 | 638 | **1,123** |
-| `sqlparser` | 3,949 | 2,846 | **370** | 234 | 335 |
-| `chacha20poly1305` | 12,355 | 10,638 | 1,020 | **1,065** | 965 |
-| `ffi-core` | 344,628 | n/a | 39,675 | **42,860** | 41,116 |
-| `eco-fullstack` | n/a | n/a | **6,173** | 4,532 | 5,208 |
+| `serde_json` | 98,695 | 60,302 | 12,782 | 14,009 | **14,548** |
+| `pulldown-cmark` | 78,514 | 45,858 | **7,006** | 4,672 | 6,973 |
+| `regex` | 45,564 | 24,291 | 4,505 | 3,757 | **4,976** |
+| `toml` | 76,547 | 23,903 | 5,264 | 3,403 | **5,374** |
+| `yaml-rust2` | 27,862 | 19,767 | 2,690 | 1,979 | **2,895** |
+| `encoding_rs` | 27,750 | 10,376 | 3,092 | 2,699 | **3,423** |
+| `bytes` | 336,369 | 287,943 | 30,631 | **44,728** | 41,547 |
+| `flate2` | 17,010 | 12,799 | 2,386 | 2,008 | **3,095** |
+| `url` | 73,520 | 32,345 | 7,718 | 5,516 | **8,637** |
+| `sha2` | 23,882 | 8,393 | **1,616** | 960 | 1,359 |
+| `rustfft` | 10,231 | 5,550 | 1,396 | 919 | **1,680** |
+| `sqlparser` | 3,973 | 3,127 | 682 | 354 | **684** |
+| `chacha20poly1305` | 12,360 | 11,085 | 1,005 | **1,021** | 900 |
+| `ffi-core` | 351,494 | n/a | 31,679 | **36,844** | 29,635 |
+| `eco-fullstack` | n/a | n/a | **5,037** | 4,128 | 4,449 |
 
 ---
 
@@ -160,15 +160,13 @@ Measured on Node `v26.8.1` (`darwin/arm64`, `scripts/runtime-addr.test.mjs` + co
 ## Key Observations & Next Optimization Targets
 
 1. **Bundle size, ThinLTO link speed & real-crate scalability**:
-   - Four real-world crates (`sqlparser`, `regex`, `toml`, `yaml-rust2`) ship smaller over Brotli-11 than raw LLVM `wasm32-unknown-unknown` with zero JS glue, and `sqlparser` (a 3.26 MB raw / 546.5 KB br `wasm32` recursive AST crate) compresses to **372.3 KB br (`0.68×`)** in `release-size` and **438.5 KB br (`0.80×`)** in `release-speed` with **9,482/9,482** witnesses passing.
-   - Compositional partition-cached ThinLTO (`PartitionReprFacts`, `PartitionHeapFacts`, `PartitionErasedCastFacts`, post-O IR-driven `FlatI64ArrayPlan`, post-ABI windowed chunk slices, `BoxSymMode::FastDirect`, per-callee erased-ADT safety, and post-O native-repr re-emission on `HeapPlan` upgrades) delivers full whole-program runtime parity (`sqlparser`: **2.70 ms Node / 2.99 ms Deno**, **7.7× / 8.5×** of `wasm32`, **0 `_pod_elem_view` Proxy calls**; `ffi-core`: **49.4 / 54.4 KB br** at **0.023–0.025 ms**) while keeping `mires-link` fast and memory-bounded (`sqlparser`: **4.28s / 6.12s** at **1,390 / 1,621 MB** RSS; `regex`: **1.90s / 2.08s** at **726 / 761 MB**; `toml`: **1.22s / 1.33s** at **382 / 382 MB**; `rustfft`: **0.75s / 0.92s** at **324 / 350 MB**; `url`: **0.77s / 0.84s** at **584 / 523 MB**) with bit-for-bit `MIRES_THREADS=1 == MIRES_THREADS=8` determinism.
-   - Struct-embedded `FlatI64ArrayPlan` (post-O live set), zero-copy `InterleavedTypedArray` moves for `core::array::from_fn`, typed JIR-R SSA LICM, and GVN `StoreThrough` forwarding + intra-block DSE eliminate per-block `BigInt` marshaling and array load/store traffic in 64-bit integer kernels (`sha2`: **0.614 ms Node / 0.746 ms Deno**, **5.9× / 7.1×** of `wasm32`).
-   - `PodFlat` + guarded proxy-free windowed chunk-slice lowering (`{ $b, $o, $w }` / `.subarray` / `.set`), pure-`Int32` 4-limb `u128`/`i128` arithmetic (`i128_limbs`) with exact 2-op IEEE-754/`Math.imul` `u64` widening multiply, and post-opt dead field/slice cleanup run `chacha20poly1305` at **0.939–1.04 ms** (`10.0×–11.0×` of `wasm32`, sub-1 ms on both Node and Bun) in **18.4–20.4 KB br**.
-   - Direct-mapped `_bshort`/`bstr_bytes_const`, closed-world `dyn fmt::Write` literal bypass, `UninitSlice` `SliceView` unwrapping, and cross-block fresh byte-array sinking/fusion bring the all-13-crate Deno geomean under 5× (**4.86× Deno / 5.14× Node / 6.69× Bun**) and the original 10-crate geomean to **4.22× Deno / 4.56× Node** (**3.98× Deno** excluding `sha2`).
-   - `eco-fullstack` demonstrates the full `mires-react` (`#[component]` + `rsx!` + `HostBox` hooks + SSR + client updates) + `mires-web` + `mires-bindgen` stack in **18.8–19.2 KB Brotli-11** at **6,173 ops/sec** on Node with 100% cross-engine parity.
+   - Three real-world crates (`sqlparser`, `regex`, `toml`) ship smaller over Brotli-11 than raw LLVM `wasm32-unknown-unknown` with zero JS glue, and `sqlparser` (a 3.26 MB raw / 546.9 KB br `wasm32` recursive AST crate) compresses to **323.7 KB br (`0.59×`)** in `release-size` and **394.3 KB br (`0.72×`)** in `release-speed` with **4,244/4,244** witnesses passing, cutting over-the-wire geomean size to **1.09×** (`release-size`) / **1.26×** (`release-speed`).
+   - Whole-program `AddrFreeRefParams` tracking elision, monomorphic `ErrBox`/`reuse_err`, `fields64`, `rcfree`/`cell_form`, `SoaPlan` v2, and runtime shim elision drive major speedups on large enum/AST and DSP workloads (`sqlparser`: **1.47 ms Node / 1.46 ms Deno**, **4.6×** of `wasm32`, **~1.8×–2.0× faster**; `rustfft`: **0.716 ms Node / 0.595 ms Deno**, **4.0× / 3.3×** of `wasm32`, **1.37×–1.50× faster**; `chacha20poly1305`: **14.9 KB br**, `1.01×` of `wasm32`, **0.979–1.11 ms**; `sha2`: **22.7 / 29.4 KB br**, **0.619 ms Node / 0.736 ms Deno**).
+   - Compositional partition-cached ThinLTO (`PartitionReprFacts`, `PartitionHeapFacts`, `PartitionErasedCastFacts`, `PartitionEnumReprFacts`) delivers full whole-program runtime parity with bounded uncached link memory (`sqlparser`: **7.80s / 9.94s** at **1,344 / 1,671 MB** RSS; `regex`: **2.34s / 2.73s** at **719 / 751 MB**; `toml`: **1.42s / 1.51s** at **378 / 371 MB**; `rustfft`: **0.89s / 1.05s** at **312 / 363 MB**; `url`: **0.93s / 0.97s** at **547 / 504 MB**) and bit-for-bit `MIRES_THREADS=1 == MIRES_THREADS=8` determinism.
+   - `eco-fullstack` exercises the full `mires-react` (SSA memoization + Direct-DOM island runtime + SSR + client updates) + `mires-web` + `mires-bindgen` stack in **24.5–25.1 KB Brotli-11** at **5,037 ops/sec** on Node with 100% cross-engine parity.
 2. **Next general compiler targets**:
-   - **Enum-heavy recursive parsers (`yaml-rust2` `6.3×–7.4×`, `sqlparser` `7.7×–8.5×`)**: Further reducing megamorphic boxed enum / `String` / `Vec` allocation churn in recursive descent parsers.
-   - **Remaining zero-fill loop elision & framing checks (`chacha20poly1305` `10.0×–11.0×`, `bytes` `6.2×–8.5×`)**: Eliding fresh `TypedArray` zero-fill loops exposed after literal propagation + dead-field removal, and tightening `Bytes`/`BytesMut` framing checks.
+   - **Byte-scanning & enum-heavy parsers (`pulldown-cmark` `6.5×`, `yaml-rust2` `6.8×–7.3×`)**: Closing the gap opened by newer LLVM `wasm32` byte-loop vectorization and reducing remaining boxed enum / `String` / `Vec` allocation churn.
+   - **Remaining zero-fill loop elision & framing checks (`chacha20poly1305` `10.9×–12.3×`, `bytes` `6.4×–9.4×`)**: Eliding fresh `TypedArray` zero-fill loops exposed after literal propagation + dead-field removal, and tightening `Bytes`/`BytesMut` framing checks.
 
 ---
 
