@@ -73,10 +73,17 @@ fn ssr_bailout_sentinel() -> JsValue {
 }
 
 /// Returns `true` while executing inside a compiled direct-to-HTML SSR pass.
+///
+/// Under the opt-in `browser-dom-only` feature in release `mires` builds, this folds to `false`
+/// at compile time so `mires-link` dead-code-eliminates all SSR branches in hook implementations.
 #[inline(always)]
 #[must_use]
 pub(crate) fn is_ssr_active() -> bool {
-    #[cfg(mires)]
+    #[cfg(all(mires, not(debug_assertions), feature = "browser-dom-only"))]
+    {
+        false
+    }
+    #[cfg(all(mires, any(debug_assertions, not(feature = "browser-dom-only"))))]
     {
         SSR_ACTIVE.load(Ordering::Relaxed)
     }

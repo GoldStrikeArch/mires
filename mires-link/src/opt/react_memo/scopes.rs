@@ -1433,196 +1433,175 @@ fn collect_scope_slice_and_deps(
     }
 
     let mut visited_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut deferred_multi_use: BTreeSet<ValueId> = BTreeSet::new();
+    let mut finalized_external: BTreeSet<ValueId> = BTreeSet::new();
 
-    while let Some(v) = worklist.pop() {
-        if !visited_vals.insert(v) {
-            continue;
-        }
-        if types.is_zst(func.values[v].ty) {
-            continue;
-        }
-
-        let is_stable = an.stable_values[v];
-
-        // Hard reactive boundaries (raw JS export prop reads & outputs of earlier scopes).
-        if an.raw_prop_reads.contains_key(&v) || scope_output_vals.contains(&v) {
-            if !is_stable {
-                if !eq_class_of(interns, heap, func.values[v].ty).is_comparable() {
-                    return Err("hard-boundary-incomparable");
-                }
-                dep_set.insert(ScopeDep::Value(v));
+    loop {
+        while let Some(v) = worklist.pop() {
+            if !visited_vals.insert(v) {
+                continue;
             }
-            continue;
-        }
+            if types.is_zst(func.values[v].ty) {
+                continue;
+            }
 
-        // Attempt to absorb single-use pure ops (both `plain_ops` and preceding `RTerm::Invoke`
-        // ops) along the unique-predecessor chain — EVEN when `is_stable == true`, so 0-dep
-        // allocations like `ObjLit`/`ArrLit`/`Callback`/`Vec`/`to_js_string` move inside `miss_bb`
-        // instead of executing on cache hits. Allow absorbing a locally mutated value ONLY when
-        // every in-place mutation of `v` is already inside `slice_set` (e.g. `let mut slot =
-        // Some(f)` borrowed mutably inside a `BoxRef` closure).
-        if val_mut_locs[v].iter().all(|loc| slice_set.contains(loc)) {
-            if let Some((def_bi, def_oi)) = an.du.defs[v] {
-                if is_in_slice_window(def_bi, def_oi) && !claimed.contains(&(def_bi, def_oi)) {
-                    let def_is_invoke = def_oi == func.blocks[def_bi].plain_ops.len();
-                    let invoke_edges_bare = !def_is_invoke
-                        || matches!(
-                            &func.blocks[def_bi].term,
-                            RTerm::Invoke { normal, unwind, .. }
-                                if normal.args.is_empty() && unwind.args.is_empty()
-                        );
-                    if invoke_edges_bare {
-                        if let Some(def_op) = func.blocks[def_bi].op(def_oi) {
-                            // Never pull zero-cost stable leaves (`Const`, `Once`, `Init`, `Undefined`,
-                            // `Null`).
-                            if is_stable && is_stable_leaf_op(def_op, interns) {
-                                continue;
-                            }
-                            let single_scope_use = !an.du.term_uses[v]
-                                && an.du.uses[v].iter().all(|loc| slice_set.contains(loc));
-                            // Keep independent nontrivial derived calls (`rank`, `visible`, `describe`)
-                            // as their own cached scopes when reactive, while absorbing pure glue
-                            // (`ObjLit`, `ArrLit`, `Callback`, `Erase`, `JsObject::as_value`, etc.)
-                            // and 0-dep stable builders (`StaticCollectionProp`, `"tick"` strings).
-                            let is_reactive_nontrivial_call = !is_stable
-                                && matches!(
-                                    &def_op.kind,
-                                    OpKind::Call {
-                                        callee: RCallee::Direct { link_name, .. },
-                                        semantic: CallSemantic::Ordinary,
-                                        ..
-                                    } if interns.str(*link_name).is_some_and(|s| {
-                                        facts.nontrivial_fn.contains(&JsName::new(s.to_owned()))
-                                    })
-                                );
+            let is_stable = an.stable_values[v];
 
-                            // Never absorb a reactive `StandardOperation` converting an incomparable
-                            // slice/str ref (like `&str -> String` in `Context::provider`) into a
-                            // comparable value, or a `Field` projecting an O(1) host handle (like
-                            // `state = hook_pair.0`) out of a larger hook tuple.
-                            let keep_as_comparable_dep = !is_stable
-                                && eq_class_of(interns, heap, func.values[v].ty).is_comparable()
-                                && (matches!(
-                                    &def_op.kind,
-                                    OpKind::Call {
-                                        semantic: CallSemantic::Standard(_),
-                                        args,
-                                        ..
-                                    } if args.iter().any(|&a| {
-                                        !an.stable_values[a]
-                                            && !eq_class_of(interns, heap, func.values[a].ty)
-                                                .is_comparable()
-                                    })
-                                ) || (is_host_handle_like(types, func.values[v].ty)
+            // Hard reactive boundaries (raw JS export prop reads & outputs of earlier scopes).
+            if an.raw_prop_reads.contains_key(&v) || scope_output_vals.contains(&v) {
+                if !is_stable {
+                    if !eq_class_of(interns, heap, func.values[v].ty).is_comparable() {
+                        return Err("hard-boundary-incomparable");
+                    }
+                    dep_set.insert(ScopeDep::Value(v));
+                }
+                continue;
+            }
+
+            // Attempt to absorb single-use pure ops (both `plain_ops` and preceding `RTerm::Invoke`
+            // ops) along the unique-predecessor chain — EVEN when `is_stable == true`, so 0-dep
+            // allocations like `ObjLit`/`ArrLit`/`Callback`/`Vec`/`to_js_string` move inside `miss_bb`
+            // instead of executing on cache hits. Allow absorbing a locally mutated value ONLY when
+            // every in-place mutation of `v` is already inside `slice_set` (e.g. `let mut slot =
+            // Some(f)` borrowed mutably inside a `BoxRef` closure).
+            if val_mut_locs[v].iter().all(|loc| slice_set.contains(loc)) {
+                if let Some((def_bi, def_oi)) = an.du.defs[v] {
+                    if is_in_slice_window(def_bi, def_oi) && !claimed.contains(&(def_bi, def_oi)) {
+                        let def_is_invoke = def_oi == func.blocks[def_bi].plain_ops.len();
+                        let invoke_edges_bare = !def_is_invoke
+                            || matches!(
+                                &func.blocks[def_bi].term,
+                                RTerm::Invoke { normal, unwind, .. }
+                                    if normal.args.is_empty() && unwind.args.is_empty()
+                            );
+                        if invoke_edges_bare {
+                            if let Some(def_op) = func.blocks[def_bi].op(def_oi) {
+                                // Never pull zero-cost stable leaves (`Const`, `Once`, `Init`,
+                                // `Undefined`, `Null`) or stable projections off reactive bases
+                                // (e.g. `set_selected = Field(use_state_pair, 1)`), which would
+                                // expose the reactive base aggregate as a false dependency.
+                                let mut reads_reactive_operand = false;
+                                if is_stable {
+                                    def_op.kind.for_each_use(|u| {
+                                        if !types.is_zst(func.values[u].ty) && !an.stable_values[u]
+                                        {
+                                            reads_reactive_operand = true;
+                                        }
+                                    });
+                                }
+                                if is_stable
+                                    && (is_stable_leaf_op(def_op, interns)
+                                        || reads_reactive_operand)
+                                {
+                                    continue;
+                                }
+                                let single_scope_use = !an.du.term_uses[v]
+                                    && an.du.uses[v].iter().all(|loc| slice_set.contains(loc));
+                                // Keep independent nontrivial derived calls (`rank`, `visible`, `describe`)
+                                // as their own cached scopes when reactive, while absorbing pure glue
+                                // (`ObjLit`, `ArrLit`, `Callback`, `Erase`, `JsObject::as_value`, etc.),
+                                // 0-dep stable builders (`StaticCollectionProp`, `"tick"` strings), and
+                                // unclaimed single-use pure calls whose output cannot serve as an
+                                // external dep (e.g. a prop-decoded `Vec<String>`/`Vec<i32>` consumed by
+                                // `.into_iter()` or moved into a map closure, which already failed
+                                // standalone caching in RPO order).
+                                let v_ty = func.values[v].ty;
+                                let cannot_be_ext_dep = !eq_class_of(interns, heap, v_ty)
+                                    .is_comparable()
+                                    || !move_locs[v].is_empty()
+                                    || !is_cacheable_result_ty(types, v_ty);
+                                let is_reactive_nontrivial_call = !is_stable
+                                    && !cannot_be_ext_dep
                                     && matches!(
                                         &def_op.kind,
-                                        OpKind::Field {
-                                            base,
-                                            variant: None,
+                                        OpKind::Call {
+                                            callee: RCallee::Direct { link_name, .. },
+                                            semantic: CallSemantic::Ordinary,
                                             ..
-                                        } if super::common::single_non_zst_field(
-                                            types,
-                                            func.values[*base].ty
-                                        )
-                                        .is_none()
-                                    )));
+                                        } if interns.str(*link_name).is_some_and(|s| {
+                                            facts.nontrivial_fn.contains(&JsName::new(s.to_owned()))
+                                        })
+                                    );
 
-                            if single_scope_use
-                                && !is_reactive_nontrivial_call
-                                && !keep_as_comparable_dep
-                                && op_is_absorbable_pure(def_op, func, interns, items, facts)
-                            {
-                                match &def_op.kind {
-                                    OpKind::BorrowView {
-                                        root: Root::Cell(cell),
-                                        path,
-                                        mutable,
-                                    }
-                                    | OpKind::RawView {
-                                        root: Root::Cell(cell),
-                                        path,
-                                        mutable,
-                                    } => {
-                                        if !path.is_empty() {
-                                            if is_stable {
-                                                continue;
-                                            }
-                                            return Err("borrow-cell-nonempty-path");
-                                        }
-                                        let cell_ty = func.cells[*cell].ty;
-                                        let stores = &cell_stores[*cell];
-                                        if stores.len() != 1 {
-                                            if !*mutable
-                                                && !stores.is_empty()
-                                                && !an.in_loop[bi.0 as usize]
-                                                && !cell_written_after_anchor(
-                                                    func,
-                                                    stores,
-                                                    &cell_mut_locs[*cell],
-                                                    bi,
-                                                    anchor_oi,
-                                                )
-                                                && eq_class_of(interns, heap, cell_ty)
+                                // Never absorb a reactive `StandardOperation` converting an incomparable
+                                // slice/str ref (like `&str -> String` in `Context::provider`) into a
+                                // comparable value, or a `Field` projecting an O(1) host handle (like
+                                // `state = hook_pair.0`) out of a larger hook tuple.
+                                let keep_as_comparable_dep = !is_stable
+                                    && eq_class_of(interns, heap, func.values[v].ty)
+                                        .is_comparable()
+                                    && (matches!(
+                                        &def_op.kind,
+                                        OpKind::Call {
+                                            semantic: CallSemantic::Standard(_),
+                                            args,
+                                            ..
+                                        } if args.iter().any(|&a| {
+                                            !an.stable_values[a]
+                                                && !eq_class_of(interns, heap, func.values[a].ty)
                                                     .is_comparable()
-                                            {
-                                                dep_set.insert(ScopeDep::CellLoad(*cell));
-                                                slice_set.insert((def_bi, def_oi));
-                                                continue;
-                                            }
-                                            if is_stable {
-                                                continue;
-                                            }
-                                            return Err("borrow-cell-multi-store");
+                                        })
+                                    ) || (is_host_handle_like(types, func.values[v].ty)
+                                        && matches!(
+                                            &def_op.kind,
+                                            OpKind::Field {
+                                                base,
+                                                variant: None,
+                                                ..
+                                            } if super::common::single_non_zst_field(
+                                                types,
+                                                func.values[*base].ty
+                                            )
+                                            .is_none()
+                                        )));
+
+                                let absorbable_candidate = !is_reactive_nontrivial_call
+                                    && !keep_as_comparable_dep
+                                    && op_is_absorbable_pure(def_op, func, interns, items, facts);
+
+                                if absorbable_candidate
+                                    && !single_scope_use
+                                    && !finalized_external.contains(&v)
+                                    && !an.jsx_ops.contains(&(def_bi, def_oi))
+                                {
+                                    // Sibling uses (e.g. multiple `Field` projections off a pure
+                                    // props builder `Aggregate`) may enter `slice_set` later in
+                                    // the worklist; defer until the worklist drains.
+                                    deferred_multi_use.insert(v);
+                                    continue;
+                                }
+
+                                if single_scope_use && absorbable_candidate {
+                                    match &def_op.kind {
+                                        OpKind::BorrowView {
+                                            root: Root::Cell(cell),
+                                            path,
+                                            mutable,
                                         }
-                                        let (sbi, soi, stored_v) = stores[0];
-                                        if *mutable {
-                                            if !is_in_slice_window(sbi, soi) {
+                                        | OpKind::RawView {
+                                            root: Root::Cell(cell),
+                                            path,
+                                            mutable,
+                                        } => {
+                                            if !path.is_empty() {
                                                 if is_stable {
                                                     continue;
                                                 }
-                                                return Err("mut-cell-store-outside-window");
+                                                return Err("borrow-cell-nonempty-path");
                                             }
-                                            if claimed.contains(&(sbi, soi)) {
-                                                if is_stable {
-                                                    continue;
-                                                }
-                                                return Err("mut-cell-store-claimed");
-                                            }
-                                            if cell_has_real_drop[*cell] {
-                                                if is_stable {
-                                                    continue;
-                                                }
-                                                return Err("mut-cell-real-drop");
-                                            }
-                                            let exclusive = cell_uses[*cell].iter().all(|loc| {
-                                                *loc == (def_bi, def_oi)
-                                                    || *loc == (sbi, soi)
-                                                    || slice_set.contains(loc)
-                                            });
-                                            if !exclusive {
-                                                if is_stable {
-                                                    continue;
-                                                }
-                                                return Err("mut-cell-not-exclusive");
-                                            }
-                                            slice_set.insert((def_bi, def_oi));
-                                            slice_set.insert((sbi, soi));
-                                            local_cells_in_slice.insert(*cell);
-                                            worklist.push(stored_v);
-                                            continue;
-                                        }
-                                        if an.doms.dominates(sbi, bi)
-                                            && (sbi != bi || soi < anchor_oi)
-                                        {
-                                            if !cell_mut_locs[*cell].is_empty() {
-                                                let all_muts_precede = !an.in_loop[bi.0 as usize]
-                                                    && cell_mut_locs[*cell].iter().all(
-                                                        |&(mb, mo)| {
-                                                            an.doms.dominates(mb, bi)
-                                                                && (mb != bi || mo < anchor_oi)
-                                                        },
-                                                    );
-                                                if all_muts_precede
+                                            let cell_ty = func.cells[*cell].ty;
+                                            let stores = &cell_stores[*cell];
+                                            if stores.len() != 1 {
+                                                if !*mutable
+                                                    && !stores.is_empty()
+                                                    && !an.in_loop[bi.0 as usize]
+                                                    && !cell_written_after_anchor(
+                                                        func,
+                                                        stores,
+                                                        &cell_mut_locs[*cell],
+                                                        bi,
+                                                        anchor_oi,
+                                                    )
                                                     && eq_class_of(interns, heap, cell_ty)
                                                         .is_comparable()
                                                 {
@@ -1630,91 +1609,71 @@ fn collect_scope_slice_and_deps(
                                                     slice_set.insert((def_bi, def_oi));
                                                     continue;
                                                 }
-                                                return Err("imm-cell-mutated-in-place");
-                                            }
-                                            if !an.stable_values[stored_v] {
-                                                if eq_class_of(
-                                                    interns,
-                                                    heap,
-                                                    func.values[stored_v].ty,
-                                                )
-                                                .is_comparable()
-                                                {
-                                                    dep_set.insert(ScopeDep::Value(stored_v));
-                                                } else if eq_class_of(interns, heap, cell_ty)
-                                                    .is_comparable()
-                                                {
-                                                    dep_set.insert(ScopeDep::CellLoad(*cell));
-                                                } else {
-                                                    return Err("imm-cell-incomparable");
+                                                if is_stable {
+                                                    continue;
                                                 }
+                                                return Err("borrow-cell-multi-store");
                                             }
-                                            slice_set.insert((def_bi, def_oi));
-                                            continue;
-                                        }
-                                        if is_stable {
-                                            continue;
-                                        }
-                                        return Err("imm-cell-store-no-dom");
-                                    }
-                                    OpKind::BorrowView {
-                                        root: Root::Value(base),
-                                        path,
-                                        mutable: true,
-                                    }
-                                    | OpKind::RawView {
-                                        root: Root::Value(base),
-                                        path,
-                                        mutable: true,
-                                    } => {
-                                        if !path.is_empty() {
-                                            if is_stable {
-                                                continue;
-                                            }
-                                            return Err("mut-val-nonempty-path");
-                                        }
-                                        let exclusive_base = !an.du.term_uses[*base]
-                                            && an.du.uses[*base].iter().all(|loc| {
-                                                *loc == (def_bi, def_oi) || slice_set.contains(loc)
-                                            });
-                                        if !exclusive_base {
-                                            if is_stable {
-                                                continue;
-                                            }
-                                            return Err("mut-val-not-exclusive");
-                                        }
-                                        slice_set.insert((def_bi, def_oi));
-                                        worklist.push(*base);
-                                        continue;
-                                    }
-                                    OpKind::CellLoad(cell) => {
-                                        let stores = &cell_stores[*cell];
-                                        if !cell_mut_locs[*cell].is_empty() {
-                                            let all_writes_precede = !an.in_loop[bi.0 as usize]
-                                                && !stores.is_empty()
-                                                && stores.iter().all(|&(sbi, soi, _)| {
-                                                    an.doms.dominates(sbi, bi)
-                                                        && (sbi != bi || soi < anchor_oi)
-                                                })
-                                                && cell_mut_locs[*cell].iter().all(|&(mb, mo)| {
-                                                    an.doms.dominates(mb, bi)
-                                                        && (mb != bi || mo < anchor_oi)
-                                                });
-                                            if all_writes_precede
-                                                && eq_class_of(interns, heap, func.cells[*cell].ty)
-                                                    .is_comparable()
-                                            {
-                                                dep_set.insert(ScopeDep::CellLoad(*cell));
-                                                slice_set.insert((def_bi, def_oi));
-                                                continue;
-                                            }
-                                            return Err("cell-load-mutated-in-place");
-                                        }
-                                        if stores.len() == 1 {
                                             let (sbi, soi, stored_v) = stores[0];
+                                            if *mutable {
+                                                if !is_in_slice_window(sbi, soi) {
+                                                    if is_stable {
+                                                        continue;
+                                                    }
+                                                    return Err("mut-cell-store-outside-window");
+                                                }
+                                                if claimed.contains(&(sbi, soi)) {
+                                                    if is_stable {
+                                                        continue;
+                                                    }
+                                                    return Err("mut-cell-store-claimed");
+                                                }
+                                                if cell_has_real_drop[*cell] {
+                                                    if is_stable {
+                                                        continue;
+                                                    }
+                                                    return Err("mut-cell-real-drop");
+                                                }
+                                                let exclusive =
+                                                    cell_uses[*cell].iter().all(|loc| {
+                                                        *loc == (def_bi, def_oi)
+                                                            || *loc == (sbi, soi)
+                                                            || slice_set.contains(loc)
+                                                    });
+                                                if !exclusive {
+                                                    if is_stable {
+                                                        continue;
+                                                    }
+                                                    return Err("mut-cell-not-exclusive");
+                                                }
+                                                slice_set.insert((def_bi, def_oi));
+                                                slice_set.insert((sbi, soi));
+                                                local_cells_in_slice.insert(*cell);
+                                                worklist.push(stored_v);
+                                                continue;
+                                            }
                                             if an.doms.dominates(sbi, bi)
                                                 && (sbi != bi || soi < anchor_oi)
                                             {
+                                                if !cell_mut_locs[*cell].is_empty() {
+                                                    let all_muts_precede = !an.in_loop
+                                                        [bi.0 as usize]
+                                                        && cell_mut_locs[*cell].iter().all(
+                                                            |&(mb, mo)| {
+                                                                an.doms.dominates(mb, bi)
+                                                                    && (mb != bi || mo < anchor_oi)
+                                                            },
+                                                        );
+                                                    if all_muts_precede
+                                                        && eq_class_of(interns, heap, cell_ty)
+                                                            .is_comparable()
+                                                    {
+                                                        dep_set.insert(ScopeDep::CellLoad(*cell));
+                                                        slice_set.insert((def_bi, def_oi));
+                                                        continue;
+                                                    }
+                                                    return Err("imm-cell-mutated-in-place");
+                                                }
                                                 if !an.stable_values[stored_v] {
                                                     if eq_class_of(
                                                         interns,
@@ -1724,41 +1683,133 @@ fn collect_scope_slice_and_deps(
                                                     .is_comparable()
                                                     {
                                                         dep_set.insert(ScopeDep::Value(stored_v));
+                                                    } else if eq_class_of(interns, heap, cell_ty)
+                                                        .is_comparable()
+                                                    {
+                                                        dep_set.insert(ScopeDep::CellLoad(*cell));
                                                     } else {
-                                                        return Err("cell-load-incomparable");
+                                                        return Err("imm-cell-incomparable");
                                                     }
                                                 }
                                                 slice_set.insert((def_bi, def_oi));
                                                 continue;
                                             }
-                                        } else if !stores.is_empty()
-                                            && !an.in_loop[bi.0 as usize]
-                                            && !cell_written_after_anchor(
-                                                func,
-                                                stores,
-                                                &cell_mut_locs[*cell],
-                                                bi,
-                                                anchor_oi,
-                                            )
-                                            && eq_class_of(interns, heap, func.cells[*cell].ty)
-                                                .is_comparable()
-                                        {
-                                            dep_set.insert(ScopeDep::CellLoad(*cell));
+                                            if is_stable {
+                                                continue;
+                                            }
+                                            return Err("imm-cell-store-no-dom");
+                                        }
+                                        OpKind::BorrowView {
+                                            root: Root::Value(base),
+                                            path,
+                                            mutable: true,
+                                        }
+                                        | OpKind::RawView {
+                                            root: Root::Value(base),
+                                            path,
+                                            mutable: true,
+                                        } => {
+                                            if !path.is_empty() {
+                                                if is_stable {
+                                                    continue;
+                                                }
+                                                return Err("mut-val-nonempty-path");
+                                            }
+                                            let exclusive_base = !an.du.term_uses[*base]
+                                                && an.du.uses[*base].iter().all(|loc| {
+                                                    *loc == (def_bi, def_oi)
+                                                        || slice_set.contains(loc)
+                                                });
+                                            if !exclusive_base {
+                                                if is_stable {
+                                                    continue;
+                                                }
+                                                return Err("mut-val-not-exclusive");
+                                            }
                                             slice_set.insert((def_bi, def_oi));
+                                            worklist.push(*base);
                                             continue;
                                         }
-                                        if is_stable {
-                                            continue;
+                                        OpKind::CellLoad(cell) => {
+                                            let stores = &cell_stores[*cell];
+                                            if !cell_mut_locs[*cell].is_empty() {
+                                                let all_writes_precede = !an.in_loop[bi.0 as usize]
+                                                    && !stores.is_empty()
+                                                    && stores.iter().all(|&(sbi, soi, _)| {
+                                                        an.doms.dominates(sbi, bi)
+                                                            && (sbi != bi || soi < anchor_oi)
+                                                    })
+                                                    && cell_mut_locs[*cell].iter().all(
+                                                        |&(mb, mo)| {
+                                                            an.doms.dominates(mb, bi)
+                                                                && (mb != bi || mo < anchor_oi)
+                                                        },
+                                                    );
+                                                if all_writes_precede
+                                                    && eq_class_of(
+                                                        interns,
+                                                        heap,
+                                                        func.cells[*cell].ty,
+                                                    )
+                                                    .is_comparable()
+                                                {
+                                                    dep_set.insert(ScopeDep::CellLoad(*cell));
+                                                    slice_set.insert((def_bi, def_oi));
+                                                    continue;
+                                                }
+                                                return Err("cell-load-mutated-in-place");
+                                            }
+                                            if stores.len() == 1 {
+                                                let (sbi, soi, stored_v) = stores[0];
+                                                if an.doms.dominates(sbi, bi)
+                                                    && (sbi != bi || soi < anchor_oi)
+                                                {
+                                                    if !an.stable_values[stored_v] {
+                                                        if eq_class_of(
+                                                            interns,
+                                                            heap,
+                                                            func.values[stored_v].ty,
+                                                        )
+                                                        .is_comparable()
+                                                        {
+                                                            dep_set
+                                                                .insert(ScopeDep::Value(stored_v));
+                                                        } else {
+                                                            return Err("cell-load-incomparable");
+                                                        }
+                                                    }
+                                                    slice_set.insert((def_bi, def_oi));
+                                                    continue;
+                                                }
+                                            } else if !stores.is_empty()
+                                                && !an.in_loop[bi.0 as usize]
+                                                && !cell_written_after_anchor(
+                                                    func,
+                                                    stores,
+                                                    &cell_mut_locs[*cell],
+                                                    bi,
+                                                    anchor_oi,
+                                                )
+                                                && eq_class_of(interns, heap, func.cells[*cell].ty)
+                                                    .is_comparable()
+                                            {
+                                                dep_set.insert(ScopeDep::CellLoad(*cell));
+                                                slice_set.insert((def_bi, def_oi));
+                                                continue;
+                                            }
+                                            if is_stable {
+                                                continue;
+                                            }
+                                            return Err("cell-load-multi-store");
                                         }
-                                        return Err("cell-load-multi-store");
-                                    }
-                                    _ => {
-                                        if !an.jsx_ops.contains(&(def_bi, def_oi)) {
-                                            slice_set.insert((def_bi, def_oi));
-                                            def_op.kind.for_each_use(|u| {
-                                                worklist.push(u);
-                                            });
-                                            continue;
+                                        _ => {
+                                            if !an.jsx_ops.contains(&(def_bi, def_oi)) {
+                                                slice_set.insert((def_bi, def_oi));
+                                                def_op.kind.for_each_use(|u| {
+                                                    worklist.push(u);
+                                                });
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -1767,102 +1818,141 @@ fn collect_scope_slice_and_deps(
                     }
                 }
             }
-        }
 
-        // If `v` is stable and couldn't be absorbed (leaf / hook setter / multi-use), it adds 0
-        // reactive dependencies.
-        if is_stable {
-            continue;
-        }
+            // If `v` is stable and couldn't be absorbed (leaf / hook setter / multi-use), it adds 0
+            // reactive dependencies.
+            if is_stable {
+                continue;
+            }
 
-        // External reactive dependency: check comparability, or peel non-comparable view/copy ops
-        // (`&visible`, `VecAsSlice`, `StringAsStr`, `Copy`, `Move`) to their underlying value.
-        if super::common::val_mutated_after_anchor(func, &an.du, v, &val_mut_locs[v], bi, anchor_oi)
-        {
-            return Err("ext-dep-val-mutated-after-scope");
-        }
-        let v_ty = func.values[v].ty;
-        if eq_class_of(interns, heap, v_ty).is_comparable() {
-            dep_set.insert(ScopeDep::Value(v));
-        } else if val_mut_locs[v].is_empty() {
-            if let Some((def_bi, def_oi)) = an.du.defs[v] {
-                if an.doms.dominates(def_bi, bi) && (def_bi != bi || def_oi < anchor_oi) {
-                    let def_op = func.blocks[def_bi].op(def_oi).ok_or("def-op-missing")?;
-                    match &def_op.kind {
-                        OpKind::Copy(s) | OpKind::Move(s) => {
-                            worklist.push(*s);
-                            continue;
-                        }
-                        OpKind::BorrowView {
-                            root: Root::Value(base),
-                            mutable: false,
-                            ..
-                        }
-                        | OpKind::RawView {
-                            root: Root::Value(base),
-                            mutable: false,
-                            ..
-                        } => {
-                            worklist.push(*base);
-                            continue;
-                        }
-                        OpKind::BorrowView {
-                            root: Root::Cell(cell),
-                            path,
-                            mutable: false,
-                        }
-                        | OpKind::RawView {
-                            root: Root::Cell(cell),
-                            path,
-                            mutable: false,
-                        } if path.is_empty() && !cell_stores[*cell].is_empty() => {
-                            if cell_mut_locs[*cell].is_empty() && cell_stores[*cell].len() == 1 {
-                                let (sbi, soi, stored_v) = cell_stores[*cell][0];
-                                if an.doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi) {
-                                    worklist.push(stored_v);
-                                    continue;
-                                }
-                            }
-                            if !an.in_loop[bi.0 as usize]
-                                && !cell_written_after_anchor(
-                                    func,
-                                    &cell_stores[*cell],
-                                    &cell_mut_locs[*cell],
-                                    bi,
-                                    anchor_oi,
-                                )
-                                && eq_class_of(interns, heap, func.cells[*cell].ty).is_comparable()
-                            {
-                                dep_set.insert(ScopeDep::CellLoad(*cell));
+            // External reactive dependency: check comparability, or peel non-comparable view/copy ops
+            // (`&visible`, `VecAsSlice`, `StringAsStr`, `Copy`, `Move`) to their underlying value.
+            if super::common::val_mutated_after_anchor(
+                func,
+                &an.du,
+                v,
+                &val_mut_locs[v],
+                bi,
+                anchor_oi,
+            ) {
+                return Err("ext-dep-val-mutated-after-scope");
+            }
+            let v_ty = func.values[v].ty;
+            if eq_class_of(interns, heap, v_ty).is_comparable() {
+                dep_set.insert(ScopeDep::Value(v));
+            } else if val_mut_locs[v].is_empty() {
+                if let Some((def_bi, def_oi)) = an.du.defs[v] {
+                    if an.doms.dominates(def_bi, bi) && (def_bi != bi || def_oi < anchor_oi) {
+                        let def_op = func.blocks[def_bi].op(def_oi).ok_or("def-op-missing")?;
+                        match &def_op.kind {
+                            OpKind::Copy(s) | OpKind::Move(s) => {
+                                worklist.push(*s);
                                 continue;
                             }
-                            return Err("ext-cell-no-dom");
+                            OpKind::BorrowView {
+                                root: Root::Value(base),
+                                mutable: false,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Value(base),
+                                mutable: false,
+                                ..
+                            } => {
+                                worklist.push(*base);
+                                continue;
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Cell(cell),
+                                path,
+                                mutable: false,
+                            }
+                            | OpKind::RawView {
+                                root: Root::Cell(cell),
+                                path,
+                                mutable: false,
+                            } if path.is_empty() && !cell_stores[*cell].is_empty() => {
+                                if cell_mut_locs[*cell].is_empty() && cell_stores[*cell].len() == 1
+                                {
+                                    let (sbi, soi, stored_v) = cell_stores[*cell][0];
+                                    if an.doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi)
+                                    {
+                                        worklist.push(stored_v);
+                                        continue;
+                                    }
+                                }
+                                if !an.in_loop[bi.0 as usize]
+                                    && !cell_written_after_anchor(
+                                        func,
+                                        &cell_stores[*cell],
+                                        &cell_mut_locs[*cell],
+                                        bi,
+                                        anchor_oi,
+                                    )
+                                    && eq_class_of(interns, heap, func.cells[*cell].ty)
+                                        .is_comparable()
+                                {
+                                    dep_set.insert(ScopeDep::CellLoad(*cell));
+                                    continue;
+                                }
+                                return Err("ext-cell-no-dom");
+                            }
+                            OpKind::Call {
+                                args,
+                                semantic: CallSemantic::Standard(std_op),
+                                ..
+                            } if matches!(
+                                std_op,
+                                crate::jir::semantic::StandardOperation::VecAsSlice
+                                    | crate::jir::semantic::StandardOperation::NativeVecAsSlice
+                                    | crate::jir::semantic::StandardOperation::StringAsStr
+                                    | crate::jir::semantic::StandardOperation::NativeStrAsStr
+                            ) && args.len() == 1 =>
+                            {
+                                worklist.push(args[0]);
+                                continue;
+                            }
+                            _ => return Err("ext-dep-incomparable-op"),
                         }
-                        OpKind::Call {
-                            args,
-                            semantic: CallSemantic::Standard(std_op),
-                            ..
-                        } if matches!(
-                            std_op,
-                            crate::jir::semantic::StandardOperation::VecAsSlice
-                                | crate::jir::semantic::StandardOperation::NativeVecAsSlice
-                                | crate::jir::semantic::StandardOperation::StringAsStr
-                                | crate::jir::semantic::StandardOperation::NativeStrAsStr
-                        ) && args.len() == 1 =>
-                        {
-                            worklist.push(args[0]);
-                            continue;
-                        }
-                        _ => return Err("ext-dep-incomparable-op"),
+                    } else {
+                        return Err("ext-dep-no-dom");
                     }
                 } else {
-                    return Err("ext-dep-no-dom");
+                    return Err("ext-dep-param-incomparable");
                 }
             } else {
-                return Err("ext-dep-param-incomparable");
+                return Err("ext-dep-mutated-val-incomparable");
             }
-        } else {
-            return Err("ext-dep-mutated-val-incomparable");
+        }
+
+        // Re-check deferred multi-use values now that sibling uses may have entered `slice_set`.
+        let ready: Vec<ValueId> = deferred_multi_use
+            .iter()
+            .copied()
+            .filter(|&dv| {
+                !an.du.term_uses[dv] && an.du.uses[dv].iter().all(|loc| slice_set.contains(loc))
+            })
+            .collect();
+        if !ready.is_empty() {
+            for dv in ready {
+                deferred_multi_use.remove(&dv);
+                visited_vals.remove(&dv);
+                worklist.push(dv);
+            }
+            continue;
+        }
+        if deferred_multi_use.is_empty() {
+            break;
+        }
+        // Remaining deferred values genuinely have uses outside `slice_set`; finalize them as
+        // external dependencies.
+        let remaining: Vec<ValueId> = core::mem::take(&mut deferred_multi_use)
+            .into_iter()
+            .collect();
+        for dv in remaining {
+            finalized_external.insert(dv);
+            visited_vals.remove(&dv);
+            worklist.push(dv);
         }
     }
 

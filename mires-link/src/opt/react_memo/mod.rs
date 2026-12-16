@@ -31,6 +31,7 @@ mod read_only;
 mod scopes;
 #[cfg(test)]
 mod tests;
+mod unbox_scalar;
 mod zero_copy;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +72,7 @@ pub(crate) fn run(
     ));
     touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
     touched.extend(island::run(table, funcs, live, items, &facts));
+    touched.extend(unbox_scalar::run(table, funcs, live, items));
     touched
 }
 

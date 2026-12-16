@@ -23,7 +23,8 @@ use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, MemberRoot, Re
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::{
-    CallSemantic, ConstTree, HostPayload, ItemId, StandardOperation, TypeId,
+    CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId, StandardOperation,
+    TypeId,
 };
 use mires_object::jir::types::{RepresentationCandidate, TypeTable};
 
@@ -54,6 +55,7 @@ use super::eq_synth::{
 };
 
 const DISPATCH_MARKER_PROP: &str = "__mires_dom_island_dispatch_v1";
+const BROWSER_ONLY_MARKER_PROP: &str = "__mires_dom_browser_only_v1";
 const DOM_CHILD_PROP: &str = "__mires_dom";
 const ACTIVE_CTRL_PROP: &str = "a";
 const MAX_HOST_EL_COUNT: u32 = 1024;
@@ -85,6 +87,14 @@ struct IslandRuntime {
     rt_name: JsName,
     register_component_raw: Option<JsName>,
     runtime_fns: BTreeSet<JsName>,
+    browser_dom_only: bool,
+}
+
+struct DiscoveredDispatch {
+    run_pure: (ItemId, JsName),
+    run_hybrid: (ItemId, JsName),
+    rt: (ItemId, JsName),
+    browser_dom_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -206,18 +216,49 @@ pub(super) fn run(
         &runtime.runtime_fns,
     );
 
+    let direct_hook_fns = if runtime.browser_dom_only {
+        compute_direct_hook_fns(
+            table,
+            funcs,
+            live,
+            items,
+            facts,
+            &runtime,
+            &root_sites,
+            &root_modes,
+            &reg_sites,
+            &hook_targets,
+        )
+    } else {
+        BTreeSet::new()
+    };
+
     let mut failed_hook_fns = BTreeSet::new();
+    let mut staged_direct: Vec<(JsName, VerifiedFunc<PreAbi>, Interns)> = Vec::new();
     for fn_name in &hook_targets {
         if runtime.runtime_fns.contains(fn_name) {
             continue;
         }
-        match rewrite_hooks_in_func(table, funcs, fn_name, &runtime) {
-            HookRewriteResult::Unchanged => {}
-            HookRewriteResult::Committed => {
-                touched.insert(fn_name.clone());
+        if direct_hook_fns.contains(fn_name) {
+            match stage_hook_rewrite_in_func(table, funcs, fn_name, &runtime, true) {
+                StagedHookRewrite::Unchanged => {}
+                StagedHookRewrite::Staged(staged) => {
+                    let (updated, next_interns) = *staged;
+                    staged_direct.push((fn_name.clone(), updated, next_interns));
+                }
+                StagedHookRewrite::RolledBack => {
+                    failed_hook_fns.insert(fn_name.clone());
+                }
             }
-            HookRewriteResult::RolledBack => {
-                failed_hook_fns.insert(fn_name.clone());
+        } else {
+            match rewrite_hooks_in_func(table, funcs, fn_name, &runtime) {
+                HookRewriteResult::Unchanged => {}
+                HookRewriteResult::Committed => {
+                    touched.insert(fn_name.clone());
+                }
+                HookRewriteResult::RolledBack => {
+                    failed_hook_fns.insert(fn_name.clone());
+                }
             }
         }
     }
@@ -234,6 +275,64 @@ pub(super) fn run(
         }
         dom_child_indices =
             classify_dom_children(&reg_sites, &root_modes, &reachable_by_root, &island_facts);
+
+        if !staged_direct.is_empty() {
+            let surviving_targets = collect_hook_rewrite_targets(
+                &root_sites,
+                &root_modes,
+                &local_scans,
+                &reg_sites,
+                &dom_child_indices,
+                &runtime.runtime_fns,
+            );
+            let surviving_direct = compute_direct_hook_fns(
+                table,
+                funcs,
+                live,
+                items,
+                facts,
+                &runtime,
+                &root_sites,
+                &root_modes,
+                &reg_sites,
+                &surviving_targets,
+            );
+            let mut fallback_failed = BTreeSet::new();
+            for (fn_name, updated, next_interns) in staged_direct {
+                if surviving_direct.contains(&fn_name) {
+                    commit_hook_rewrite(table, funcs, &fn_name, &runtime, updated, next_interns);
+                    touched.insert(fn_name);
+                } else if surviving_targets.contains(&fn_name) {
+                    match rewrite_hooks_in_func(table, funcs, &fn_name, &runtime) {
+                        HookRewriteResult::Unchanged => {}
+                        HookRewriteResult::Committed => {
+                            touched.insert(fn_name);
+                        }
+                        HookRewriteResult::RolledBack => {
+                            fallback_failed.insert(fn_name);
+                        }
+                    }
+                }
+            }
+            if !fallback_failed.is_empty() {
+                for (root_body, reach) in &reachable_by_root {
+                    if reach.iter().any(|f| fallback_failed.contains(f)) {
+                        root_modes.insert(root_body.clone(), IslandMode::VdomOnly);
+                    }
+                }
+                dom_child_indices = classify_dom_children(
+                    &reg_sites,
+                    &root_modes,
+                    &reachable_by_root,
+                    &island_facts,
+                );
+            }
+        }
+    } else {
+        for (fn_name, updated, next_interns) in staged_direct {
+            commit_hook_rewrite(table, funcs, &fn_name, &runtime, updated, next_interns);
+            touched.insert(fn_name);
+        }
     }
 
     // 2. Tag eligible internal Direct-DOM child components (`fn.__mires_dom = 1`).
@@ -275,16 +374,19 @@ fn discover_island_runtime(
         ) else {
             continue;
         };
-        if let Some((run_pure, run_hybrid, rt)) = match_dispatch_fn(func, interns, funcs) {
-            found = Some((name.clone(), run_pure, run_hybrid, rt));
+        if let Some(discovered) = match_dispatch_fn(func, interns, funcs) {
+            found = Some((name.clone(), discovered));
             break;
         }
     }
     let (
         dispatch_fn,
-        (run_pure_item, run_pure_name),
-        (run_hybrid_item, run_hybrid_name),
-        (rt_item, rt_name),
+        DiscoveredDispatch {
+            run_pure: (run_pure_item, run_pure_name),
+            run_hybrid: (run_hybrid_item, run_hybrid_name),
+            rt: (rt_item, rt_name),
+            browser_dom_only,
+        },
     ) = found?;
 
     let register_component_raw = discover_register_component_raw(table, funcs, live);
@@ -310,18 +412,15 @@ fn discover_island_runtime(
         rt_name,
         register_component_raw,
         runtime_fns,
+        browser_dom_only,
     })
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "internal tuple of three (ItemId, JsName) runtime entrypoints returned only to discover_island_runtime"
-)]
 fn match_dispatch_fn(
     func: &Func,
     interns: &Interns,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-) -> Option<((ItemId, JsName), (ItemId, JsName), (ItemId, JsName))> {
+) -> Option<DiscoveredDispatch> {
     let params = &func.blocks[RBlockId(0)].params;
     if params.len() != 3 {
         return None;
@@ -388,9 +487,40 @@ fn match_dispatch_fn(
         if run_pure.1 == run_hybrid.1 {
             continue;
         }
-        return Some((run_pure, run_hybrid, rt));
+        let browser_dom_only = cases.iter().any(|c| c.value == 4)
+            && func_has_marker_prop(func, interns, &du.defs, BROWSER_ONLY_MARKER_PROP);
+        return Some(DiscoveredDispatch {
+            run_pure,
+            run_hybrid,
+            rt,
+            browser_dom_only,
+        });
     }
     None
+}
+
+fn func_has_marker_prop(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    marker_prop: &str,
+) -> bool {
+    func.blocks.iter().any(|blk| {
+        blk.all_ops().any(|op| match &op.kind {
+            OpKind::Const(ConstTree::Str(sid)) => interns.str(*sid) == Some(marker_prop),
+            OpKind::Const(ConstTree::Reference(inner)) => matches!(
+                inner.as_ref(),
+                ConstTree::Str(sid) if interns.str(*sid) == Some(marker_prop)
+            ),
+            OpKind::Call { args, .. }
+                if call_host_intrinsic(op, interns) == Some(HostIntrinsic::PropGet)
+                    && args.len() == 2 =>
+            {
+                static_str_peeled(func, interns, defs, args[1]).as_deref() == Some(marker_prop)
+            }
+            _ => is_js_arg_prop_get(op, interns, marker_prop),
+        })
+    })
 }
 
 fn find_direct_2arg_call_in_arm(
@@ -3183,6 +3313,693 @@ fn collect_hook_rewrite_targets(
     seen
 }
 
+#[derive(Clone, Copy)]
+enum ValConsumer {
+    OpArg {
+        block: RBlockId,
+        op_idx: usize,
+        arg_idx: usize,
+    },
+    UniqueReturn,
+    SyncHookInitArg0,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-program fail-closed greatest-fixpoint identifying hook callers provably inside active islands"
+)]
+fn compute_direct_hook_fns(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    facts: &ProgramReactFacts,
+    runtime: &IslandRuntime,
+    root_sites: &[RootCallSite],
+    root_modes: &BTreeMap<JsName, IslandMode>,
+    reg_sites: &[RegisteredComponentSite],
+    hook_targets: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
+    if hook_targets.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut non_func_refs: BTreeSet<JsName> = BTreeSet::new();
+    for name in live {
+        if !matches!(funcs.get(name), Some(Ok(_))) {
+            if let Some(item) = table.get(name) {
+                for r in &item.refs {
+                    non_func_refs.insert(r.clone());
+                }
+            }
+        }
+    }
+
+    let mut fn_ptr_targets: BTreeSet<JsName> = BTreeSet::new();
+    for targets in facts.graph.fn_pointer_targets.values() {
+        for item_id in targets {
+            if let Some(names) = facts.graph.by_item.get(item_id) {
+                for n in names {
+                    fn_ptr_targets.insert(n.clone());
+                }
+            }
+        }
+    }
+
+    let trusted_cb_ops = collect_trusted_dispatch_callbacks(
+        table,
+        funcs,
+        live,
+        items,
+        root_sites,
+        root_modes,
+        &non_func_refs,
+        &fn_ptr_targets,
+    );
+
+    let mut trusted_entry_fns: BTreeSet<JsName> = BTreeSet::new();
+    for site in root_sites {
+        if matches!(
+            root_modes.get(&site.body_name),
+            Some(IslandMode::PureDom | IslandMode::HybridDom)
+        ) {
+            trusted_entry_fns.insert(site.cb_fn_name.clone());
+        }
+    }
+    // Seed with all eligible live functions (including intermediate wrappers such as `cb_fn_name`
+    // that call into `hook_targets` without calling hooks directly), then intersect with
+    // `hook_targets` after the greatest fixpoint converges.
+    let mut direct: BTreeSet<JsName> = live
+        .iter()
+        .filter(|f| {
+            !runtime.runtime_fns.contains(*f)
+                && matches!(funcs.get(*f), Some(Ok(_)))
+                && table.get(*f).is_some_and(|it| !it.linkage.is_exported())
+                && !fn_ptr_targets.contains(*f)
+                && !non_func_refs.contains(*f)
+        })
+        .cloned()
+        .collect();
+    for site in reg_sites {
+        direct.remove(&site.comp_body);
+    }
+    for site in root_sites {
+        if root_modes.get(&site.body_name) == Some(&IslandMode::VdomOnly) {
+            direct.remove(&site.body_name);
+            direct.remove(&site.cb_fn_name);
+        }
+    }
+
+    if direct.is_empty() {
+        return direct;
+    }
+
+    let mut trusted_cb_edges: BTreeSet<(JsName, JsName)> = BTreeSet::new();
+    for (caller, bi, oi) in &trusted_cb_ops {
+        if let (Some(Ok(func)), Some(interns)) = (
+            funcs.get(caller),
+            table.get(caller).and_then(|it| it.jir.interns()),
+        ) {
+            if let Some(Op {
+                kind: OpKind::Call { args, .. },
+                ..
+            }) = func.blocks[*bi].op(*oi)
+            {
+                for &arg in args {
+                    if let Some(cfn) = resolve_closure_fn_name(func.values[arg].ty, interns, items)
+                    {
+                        trusted_cb_edges.insert((caller.clone(), cfn));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sync_callers: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
+    for caller in live {
+        if let Some(callees) = facts.graph.callees.get(caller) {
+            for callee in callees {
+                if direct.contains(callee)
+                    && !trusted_cb_edges.contains(&(caller.clone(), callee.clone()))
+                {
+                    sync_callers
+                        .entry(callee.clone())
+                        .or_default()
+                        .insert(caller.clone());
+                }
+            }
+        }
+        let (Some(Ok(func)), Some(interns)) = (
+            funcs.get(caller),
+            table.get(caller).and_then(|it| it.jir.interns()),
+        ) else {
+            continue;
+        };
+        let mut du_opt: Option<DefsAndUses> = None;
+        for (bi, blk) in func.blocks.iter_enumerated() {
+            for (oi, op) in blk.all_ops().enumerate() {
+                match &op.kind {
+                    OpKind::Const(tree) => {
+                        for_each_const_fn_ref(tree, interns, |target| {
+                            direct.remove(target);
+                        });
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } => {
+                        if let Some(cname) = interns.str(target.link_name) {
+                            direct.remove(cname);
+                        }
+                    }
+                    OpKind::Call { callee, args, .. } => {
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            if let Some(cname) = interns.str(*link_name) {
+                                if direct.contains(cname) {
+                                    sync_callers
+                                        .entry(JsName::new(cname.to_owned()))
+                                        .or_default()
+                                        .insert(caller.clone());
+                                }
+                            }
+                        }
+                        if let Some(intr) = call_host_intrinsic(op, interns) {
+                            let is_trusted_cb = trusted_cb_ops.contains(&(caller.clone(), bi, oi));
+                            for &arg in args {
+                                let Some(cfn) =
+                                    resolve_closure_fn_name(func.values[arg].ty, interns, items)
+                                else {
+                                    continue;
+                                };
+                                if !direct.contains(&cfn) {
+                                    continue;
+                                }
+                                if is_trusted_cb {
+                                    continue;
+                                }
+                                if matches!(
+                                    intr,
+                                    HostIntrinsic::BoxRef
+                                        | HostIntrinsic::BoxMut
+                                        | HostIntrinsic::Try
+                                ) {
+                                    sync_callers.entry(cfn).or_default().insert(caller.clone());
+                                } else if intr == HostIntrinsic::Callback0 {
+                                    let du =
+                                        du_opt.get_or_insert_with(|| build_defs_and_uses(func));
+                                    if op.result.is_some_and(|rv| {
+                                        val_only_flows_to_consumer(
+                                            func,
+                                            interns,
+                                            du,
+                                            rv,
+                                            ValConsumer::SyncHookInitArg0,
+                                        )
+                                    }) {
+                                        sync_callers.entry(cfn).or_default().insert(caller.clone());
+                                    } else {
+                                        direct.remove(&cfn);
+                                    }
+                                } else {
+                                    direct.remove(&cfn);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    loop {
+        let mut removed = Vec::new();
+        for f in &direct {
+            match sync_callers.get(f) {
+                Some(callers) if !callers.is_empty() => {
+                    if callers.iter().any(|c| !direct.contains(c)) {
+                        removed.push(f.clone());
+                    }
+                }
+                _ => {
+                    if !trusted_entry_fns.contains(f) {
+                        removed.push(f.clone());
+                    }
+                }
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for f in removed {
+            direct.remove(&f);
+        }
+    }
+
+    direct.retain(|f| hook_targets.contains(f));
+    direct
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies PureDom/HybridDom dispatch Callback1 chains do not escape outside island runners"
+)]
+fn collect_trusted_dispatch_callbacks(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    root_sites: &[RootCallSite],
+    root_modes: &BTreeMap<JsName, IslandMode>,
+    non_func_refs: &BTreeSet<JsName>,
+    fn_ptr_targets: &BTreeSet<JsName>,
+) -> BTreeSet<(JsName, RBlockId, usize)> {
+    struct CandidateChain {
+        cb_op: (JsName, RBlockId, usize),
+        helpers: Vec<(JsName, (JsName, RBlockId, usize))>,
+    }
+
+    let mut candidates = Vec::new();
+    let mut watched_helpers: BTreeSet<JsName> = BTreeSet::new();
+
+    for site in root_sites {
+        if !matches!(
+            root_modes.get(&site.body_name),
+            Some(IslandMode::PureDom | IslandMode::HybridDom)
+        ) {
+            continue;
+        }
+        if let Some((cb_op, helpers)) = trace_trusted_dispatch_chain(site, table, funcs, items) {
+            for (h, _) in &helpers {
+                watched_helpers.insert(h.clone());
+            }
+            candidates.push(CandidateChain { cb_op, helpers });
+        }
+    }
+
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut helper_refs: BTreeMap<JsName, Vec<(JsName, RBlockId, usize)>> = BTreeMap::new();
+    let mut helper_disqualified: BTreeSet<JsName> = BTreeSet::new();
+    if !watched_helpers.is_empty() {
+        for h in &watched_helpers {
+            if table.get(h).is_none_or(|it| it.linkage.is_exported())
+                || non_func_refs.contains(h)
+                || fn_ptr_targets.contains(h)
+            {
+                helper_disqualified.insert(h.clone());
+            }
+        }
+        for caller in live {
+            let (Some(Ok(func)), Some(interns)) = (
+                funcs.get(caller),
+                table.get(caller).and_then(|it| it.jir.interns()),
+            ) else {
+                continue;
+            };
+            for (bi, blk) in func.blocks.iter_enumerated() {
+                for (oi, op) in blk.all_ops().enumerate() {
+                    match &op.kind {
+                        OpKind::Const(tree) => {
+                            for_each_const_fn_ref(tree, interns, |target| {
+                                if watched_helpers.contains(target) {
+                                    helper_disqualified.insert(JsName::new(target.to_owned()));
+                                }
+                            });
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::Direct(target),
+                            ..
+                        } => {
+                            if let Some(cname) = interns.str(target.link_name) {
+                                if watched_helpers.contains(cname) {
+                                    helper_disqualified.insert(JsName::new(cname.to_owned()));
+                                }
+                            }
+                        }
+                        OpKind::Call { callee, args, .. } => {
+                            if let RCallee::Direct { link_name, .. } = callee {
+                                if let Some(cname) = interns.str(*link_name) {
+                                    if watched_helpers.contains(cname) {
+                                        helper_refs
+                                            .entry(JsName::new(cname.to_owned()))
+                                            .or_default()
+                                            .push((caller.clone(), bi, oi));
+                                    }
+                                }
+                            }
+                            if call_host_intrinsic(op, interns).is_some() {
+                                for &arg in args {
+                                    if let Some(cfn) =
+                                        resolve_closure_fn_name(func.values[arg].ty, interns, items)
+                                    {
+                                        if watched_helpers.contains(&cfn) {
+                                            helper_refs.entry(cfn).or_default().push((
+                                                caller.clone(),
+                                                bi,
+                                                oi,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut expected_helper_sites: BTreeMap<JsName, BTreeSet<(JsName, RBlockId, usize)>> =
+        BTreeMap::new();
+    for cand in &candidates {
+        for (h, expected_site) in &cand.helpers {
+            expected_helper_sites
+                .entry(h.clone())
+                .or_default()
+                .insert(expected_site.clone());
+        }
+    }
+
+    let mut trusted = BTreeSet::new();
+    for cand in candidates {
+        let helpers_ok = cand.helpers.iter().all(|(h, expected_site)| {
+            !helper_disqualified.contains(h)
+                && helper_refs.get(h).is_some_and(|sites| {
+                    !sites.is_empty()
+                        && sites.contains(expected_site)
+                        && expected_helper_sites
+                            .get(h)
+                            .is_some_and(|allowed| sites.iter().all(|s| allowed.contains(s)))
+                })
+        });
+        if helpers_ok {
+            trusted.insert(cand.cb_op);
+        }
+    }
+    trusted
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "private dispatch-chain tracer returning (callback op site, intermediate helper sites)"
+)]
+fn trace_trusted_dispatch_chain(
+    site: &RootCallSite,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    items: &ItemIndex,
+) -> Option<(
+    (JsName, RBlockId, usize),
+    Vec<(JsName, (JsName, RBlockId, usize))>,
+)> {
+    let mut cur_fn = site.caller.clone();
+    let (Some(Ok(caller_func)), Some(_)) = (
+        funcs.get(&cur_fn),
+        table.get(&cur_fn).and_then(|it| it.jir.interns()),
+    ) else {
+        return None;
+    };
+    let dispatch_op = caller_func.blocks[site.block].op(site.op_idx)?;
+    let OpKind::Call { args, .. } = &dispatch_op.kind else {
+        return None;
+    };
+    let mut cur_val = *args.get(1)?;
+    let mut cur_consumer = ValConsumer::OpArg {
+        block: site.block,
+        op_idx: site.op_idx,
+        arg_idx: 1,
+    };
+    let mut helpers = Vec::new();
+    let mut visited_fns = BTreeSet::from([cur_fn.clone()]);
+
+    for _ in 0..4 {
+        let (Some(Ok(func)), Some(interns)) = (
+            funcs.get(&cur_fn),
+            table.get(&cur_fn).and_then(|it| it.jir.interns()),
+        ) else {
+            return None;
+        };
+        let du = build_defs_and_uses(func);
+        let peeled = peel_value(func, interns, &du.defs, cur_val);
+        let (def_bi, def_oi) = du.defs[peeled]?;
+        if !val_only_flows_to_consumer(func, interns, &du, peeled, cur_consumer) {
+            return None;
+        }
+        let def_op = func.blocks[def_bi].op(def_oi)?;
+        match call_host_intrinsic(def_op, interns) {
+            Some(HostIntrinsic::Callback1) => {
+                let OpKind::Call { args, .. } = &def_op.kind else {
+                    return None;
+                };
+                let cb_fn =
+                    resolve_closure_fn_name(func.values[*args.first()?].ty, interns, items)?;
+                if cb_fn != site.cb_fn_name {
+                    return None;
+                }
+                return Some(((cur_fn, def_bi, def_oi), helpers));
+            }
+            Some(HostIntrinsic::Once | HostIntrinsic::Init) => {
+                let OpKind::Call { args, .. } = &def_op.kind else {
+                    return None;
+                };
+                let once_fn =
+                    resolve_closure_fn_name(func.values[*args.first()?].ty, interns, items)?;
+                if !visited_fns.insert(once_fn.clone()) {
+                    return None;
+                }
+                let (Some(Ok(of)), Some(_)) = (
+                    funcs.get(&once_fn),
+                    table.get(&once_fn).and_then(|it| it.jir.interns()),
+                ) else {
+                    return None;
+                };
+                let ret_v = unique_return_value(of)?;
+                helpers.push((once_fn.clone(), (cur_fn, def_bi, def_oi)));
+                cur_fn = once_fn;
+                cur_val = ret_v;
+                cur_consumer = ValConsumer::UniqueReturn;
+            }
+            _ => {
+                let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } = &def_op.kind
+                else {
+                    return None;
+                };
+                if !args.is_empty() {
+                    return None;
+                }
+                let helper_fn = JsName::new(interns.str(*link_name)?.to_owned());
+                if !visited_fns.insert(helper_fn.clone()) {
+                    return None;
+                }
+                let (Some(Ok(hf)), Some(_)) = (
+                    funcs.get(&helper_fn),
+                    table.get(&helper_fn).and_then(|it| it.jir.interns()),
+                ) else {
+                    return None;
+                };
+                let ret_v = unique_return_value(hf)?;
+                helpers.push((helper_fn.clone(), (cur_fn, def_bi, def_oi)));
+                cur_fn = helper_fn;
+                cur_val = ret_v;
+                cur_consumer = ValConsumer::UniqueReturn;
+            }
+        }
+    }
+    None
+}
+
+fn val_only_flows_to_consumer(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    root: ValueId,
+    consumer: ValConsumer,
+) -> bool {
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::from([root]);
+    let mut saw_consumer = false;
+
+    while let Some(v) = stack.pop() {
+        if du.term_uses[v] {
+            let mut ok = true;
+            for blk in &func.blocks {
+                match &blk.term {
+                    RTerm::Return(Some(rv)) if *rv == v => {
+                        if matches!(consumer, ValConsumer::UniqueReturn) {
+                            saw_consumer = true;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    RTerm::Throw(Some(rv)) if *rv == v => {
+                        ok = false;
+                    }
+                    RTerm::Switch { scrut, .. } if *scrut == v => {
+                        ok = false;
+                    }
+                    term => {
+                        term.for_each_target(|t| {
+                            for (pos, &arg) in t.args.iter().enumerate() {
+                                if arg == v {
+                                    if let Some(&p) = func.blocks[t.block].params.get(pos) {
+                                        if seen.insert(p) {
+                                            stack.push(p);
+                                        }
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            if !ok {
+                return false;
+            }
+        }
+
+        for &(bi, oi) in &du.uses[v] {
+            let Some(op) = func.blocks[bi].op(oi) else {
+                return false;
+            };
+            match consumer {
+                ValConsumer::OpArg {
+                    block,
+                    op_idx,
+                    arg_idx,
+                } if bi == block && oi == op_idx => {
+                    let OpKind::Call { args, .. } = &op.kind else {
+                        return false;
+                    };
+                    if args.get(arg_idx) != Some(&v)
+                        || args
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &a)| i != arg_idx && a == v)
+                    {
+                        return false;
+                    }
+                    saw_consumer = true;
+                    continue;
+                }
+                ValConsumer::SyncHookInitArg0
+                    if matches!(supported_hook_method(op, interns), Some("us" | "um")) =>
+                {
+                    let OpKind::Call { args, .. } = &op.kind else {
+                        return false;
+                    };
+                    if args.first() != Some(&v) || args.iter().skip(1).any(|&a| a == v) {
+                        return false;
+                    }
+                    saw_consumer = true;
+                    continue;
+                }
+                _ => {}
+            }
+
+            match &op.kind {
+                OpKind::Copy(_) | OpKind::Move(_) | OpKind::Cast { .. } => {
+                    if let Some(r) = op.result {
+                        if seen.insert(r) {
+                            stack.push(r);
+                        }
+                    }
+                }
+                OpKind::Aggregate { fields, .. } => {
+                    let Some(r) = op.result else {
+                        return false;
+                    };
+                    let Some((f, _)) = single_non_zst_field(&interns.types, func.values[r].ty)
+                    else {
+                        return false;
+                    };
+                    if fields.get(f as usize) != Some(&v)
+                        || fields
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &fv)| i != f as usize && fv == v)
+                    {
+                        return false;
+                    }
+                    if seen.insert(r) {
+                        stack.push(r);
+                    }
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if *base == v
+                    && single_non_zst_field(&interns.types, func.values[*base].ty)
+                        .is_some_and(|(f, _)| f == *field) =>
+                {
+                    if let Some(r) = op.result {
+                        if seen.insert(r) {
+                            stack.push(r);
+                        }
+                    }
+                }
+                OpKind::Drop { .. } => {}
+                OpKind::Call { args, .. }
+                    if matches!(
+                        call_host_intrinsic(op, interns),
+                        Some(HostIntrinsic::Erase | HostIntrinsic::Read)
+                    ) && args.len() == 1 =>
+                {
+                    if let Some(r) = op.result {
+                        if seen.insert(r) {
+                            stack.push(r);
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    saw_consumer
+}
+
+fn for_each_const_fn_ref<'a>(
+    root: &'a ConstTree,
+    interns: &'a Interns,
+    mut f: impl FnMut(&'a str),
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            ConstTree::Global {
+                target: GlobalReference::Function(target),
+                ..
+            } => {
+                if let Some(name) = interns.str(target.link_name) {
+                    f(name);
+                }
+            }
+            ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
+                stack.extend(items.iter());
+            }
+            ConstTree::Variant { fields, .. } => {
+                stack.extend(fields.iter());
+            }
+            ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+                stack.push(inner.as_ref());
+            }
+            _ => {}
+        }
+    }
+}
+
 // =================================================================================================
 // Phase 4: PreAbi JIR-R Rewriting
 // =================================================================================================
@@ -3193,17 +4010,58 @@ enum HookRewriteResult {
     RolledBack,
 }
 
+enum StagedHookRewrite {
+    Unchanged,
+    Staged(Box<(VerifiedFunc<PreAbi>, Interns)>),
+    RolledBack,
+}
+
 fn rewrite_hooks_in_func(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     fn_name: &JsName,
     runtime: &IslandRuntime,
 ) -> HookRewriteResult {
+    match stage_hook_rewrite_in_func(table, funcs, fn_name, runtime, false) {
+        StagedHookRewrite::Unchanged => HookRewriteResult::Unchanged,
+        StagedHookRewrite::Staged(staged) => {
+            let (updated, next_interns) = *staged;
+            commit_hook_rewrite(table, funcs, fn_name, runtime, updated, next_interns);
+            HookRewriteResult::Committed
+        }
+        StagedHookRewrite::RolledBack => HookRewriteResult::RolledBack,
+    }
+}
+
+fn commit_hook_rewrite(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    fn_name: &JsName,
+    runtime: &IslandRuntime,
+    updated: VerifiedFunc<PreAbi>,
+    next_interns: Interns,
+) {
+    if let Some(item) = table.get_mut(fn_name) {
+        item.jir.use_interns(next_interns);
+        add_item_ref(item, &runtime.rt_name);
+    }
+    if let Some(Ok(func_mut)) = funcs.get_mut(fn_name) {
+        *func_mut = updated;
+    }
+}
+
+fn stage_hook_rewrite_in_func(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    fn_name: &JsName,
+    runtime: &IslandRuntime,
+    direct: bool,
+) -> StagedHookRewrite {
     let Some(orig_interns) = table.get(fn_name).and_then(|it| it.jir.interns()) else {
-        return HookRewriteResult::Unchanged;
+        return StagedHookRewrite::Unchanged;
     };
     let Some(Ok(func)) = funcs.get(fn_name) else {
-        return HookRewriteResult::Unchanged;
+        return StagedHookRewrite::Unchanged;
     };
 
     let has_any_hook = func.blocks.iter().any(|blk| {
@@ -3211,14 +4069,20 @@ fn rewrite_hooks_in_func(
             .any(|op| supported_hook_method(op, orig_interns).is_some())
     });
     if !has_any_hook {
-        return HookRewriteResult::Unchanged;
+        return StagedHookRewrite::Unchanged;
     }
 
     let mut next_interns = orig_interns.clone();
     let ids = ensure_synth_interns(&mut next_interns);
     let s_rt_name = next_interns.intern_str(runtime.rt_name.as_str());
-    let s_truthy = next_interns.intern_str(HostIntrinsic::Truthy.section_name());
-    let s_a = next_interns.intern_str(ACTIVE_CTRL_PROP);
+    let guard_ids = if direct {
+        None
+    } else {
+        Some((
+            next_interns.intern_str(HostIntrinsic::Truthy.section_name()),
+            next_interns.intern_str(ACTIVE_CTRL_PROP),
+        ))
+    };
 
     // Pre-intern encoded `JsOp::Method` descriptors for every supported hook call in `func`.
     let mut method_bytes: BTreeMap<(RBlockId, usize), BytesId> = BTreeMap::new();
@@ -3237,11 +4101,8 @@ fn rewrite_hooks_in_func(
         }
     }
 
-    let Some(Ok(func_mut)) = funcs.get_mut(fn_name) else {
-        return HookRewriteResult::Unchanged;
-    };
     let outcome = try_rewrite_func(
-        func_mut,
+        func,
         &next_interns.types,
         |candidate| {
             apply_hook_rewrites(
@@ -3249,8 +4110,7 @@ fn rewrite_hooks_in_func(
                 &ids,
                 runtime.rt_item,
                 s_rt_name,
-                s_truthy,
-                s_a,
+                guard_ids,
                 &method_bytes,
             );
             Some(())
@@ -3260,15 +4120,10 @@ fn rewrite_hooks_in_func(
 
     match outcome {
         TxOutcome::Committed { func: updated, .. } => {
-            if let Some(item) = table.get_mut(fn_name) {
-                item.jir.use_interns(next_interns);
-                add_item_ref(item, &runtime.rt_name);
-            }
-            *func_mut = updated;
-            HookRewriteResult::Committed
+            StagedHookRewrite::Staged(Box::new((updated, next_interns)))
         }
-        TxOutcome::Unchanged => HookRewriteResult::Unchanged,
-        TxOutcome::RolledBack(_) => HookRewriteResult::RolledBack,
+        TxOutcome::Unchanged => StagedHookRewrite::Unchanged,
+        TxOutcome::RolledBack(_) => StagedHookRewrite::RolledBack,
     }
 }
 
@@ -3304,8 +4159,7 @@ fn apply_hook_rewrites(
     ids: &SynthIds,
     rt_item: ItemId,
     s_rt_name: StrId,
-    s_truthy: StrId,
-    s_a: StrId,
+    guard_ids: Option<(StrId, StrId)>,
     method_bytes: &BTreeMap<(RBlockId, usize), BytesId>,
 ) {
     let orig_plain_lens: Vec<usize> = candidate.blocks.iter().map(|b| b.plain_ops.len()).collect();
@@ -3346,7 +4200,11 @@ fn apply_hook_rewrites(
 
         // 1. Rewrite `RTerm::Invoke` hook call first so earlier plain_ops indices stay intact.
         if let Some(&bytes_id) = method_bytes.get(&(bi, orig_len)) {
-            split_invoke_hook_call(candidate, bi, rt_val, bytes_id, ids, s_truthy, s_a);
+            if let Some((s_truthy, s_a)) = guard_ids {
+                split_invoke_hook_call(candidate, bi, rt_val, bytes_id, ids, s_truthy, s_a);
+            } else {
+                replace_invoke_hook_call_direct(candidate, bi, rt_val, bytes_id, ids);
+            }
         }
 
         // 2. Rewrite plain hook calls in descending index order so earlier indices never shift.
@@ -3355,9 +4213,43 @@ fn apply_hook_rewrites(
                 continue;
             };
             let cur_oi = orig_oi + entry_shift;
-            split_plain_hook_call(candidate, bi, cur_oi, rt_val, bytes_id, ids, s_truthy, s_a);
+            if let Some((s_truthy, s_a)) = guard_ids {
+                split_plain_hook_call(candidate, bi, cur_oi, rt_val, bytes_id, ids, s_truthy, s_a);
+            } else {
+                let island_op = {
+                    let orig_op = &candidate.blocks[bi].plain_ops[cur_oi];
+                    build_island_method_op(orig_op, rt_val, bytes_id, orig_op.result, ids)
+                };
+                candidate.blocks[bi].plain_ops[cur_oi] = island_op;
+            }
         }
     }
+}
+
+fn replace_invoke_hook_call_direct(
+    candidate: &mut Func,
+    bi: RBlockId,
+    rt_val: ValueId,
+    method_bytes_id: BytesId,
+    ids: &SynthIds,
+) {
+    let old_term = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable);
+    let RTerm::Invoke {
+        op: orig_invoke,
+        normal,
+        unwind,
+    } = old_term
+    else {
+        candidate.blocks[bi].term = old_term;
+        return;
+    };
+    let orig_op = orig_invoke.into_op();
+    let island_op = build_island_method_op(&orig_op, rt_val, method_bytes_id, orig_op.result, ids);
+    candidate.blocks[bi].term = RTerm::Invoke {
+        op: Box::new(InvokeOp::try_from_op(island_op).expect("invariant: call op is throwing")),
+        normal,
+        unwind,
+    };
 }
 
 fn split_invoke_hook_call(
@@ -4097,5 +4989,1165 @@ fn is_element_clone_objlit(
     ) {
         (Some(b1), Some(b2)) => b1 == b2,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod browser_only_tests {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use mires_marker_abi::block::Block;
+    use mires_marker_abi::descriptor::{
+        BindingRoot, Descriptor, JsOp, MemberRoot, ModuleSpecifier, ReturnKind,
+    };
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, FnBody, Signature, Terminator,
+    };
+    use mires_object::jir::summary::{ItemClass, ItemSummary, PhysicalSummary};
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        TransparentField, TypeDescriptor, TypeKind,
+    };
+
+    use crate::item::{AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo};
+    use crate::jir::origin::OriginTable;
+    use crate::jir::repr::{FuncBuilder, SwitchCase, ThrowingOpKind};
+    use crate::lower::js::host::ItemEntry;
+
+    use super::super::analysis::analyze_program;
+    use super::*;
+
+    const O: OriginId = OriginId(0);
+    const UNIT: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const U32: TypeId = TypeId(3);
+    const JS_VAL: TypeId = TypeId(4);
+    const STR_TY: TypeId = TypeId(5);
+    const REF_STR: TypeId = TypeId(6);
+
+    fn mk_id(hash: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn plain_js(id: TypeId, int: Option<IntFacts>) -> JsFacts {
+        JsFacts {
+            int,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn build_base_interns() -> Interns {
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: plain_js(UNIT, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: plain_js(BOOL, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                width: IntWidth::W32,
+                signed: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: plain_js(
+                U32,
+                Some(IntFacts {
+                    width: IntWidth::W32,
+                    signed: false,
+                }),
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: JS_VAL,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 50,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField { field: 0, ty: U32 }),
+                peeled: U32,
+                ..plain_js(U32, None)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: plain_js(STR_TY, None),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: plain_js(REF_STR, None),
+        });
+        interns
+    }
+
+    struct MiniFixture {
+        interns: Interns,
+        table: BTreeMap<JsName, LinkItem>,
+        funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        live: BTreeSet<JsName>,
+        items: ItemIndex,
+        next_hash: u64,
+        next_ty: u128,
+        s_objlit: StrId,
+        s_propget: StrId,
+        s_null: StrId,
+        s_erase: StrId,
+        s_once: StrId,
+        s_callback1: StrId,
+        s_typeof: StrId,
+        s_type: StrId,
+        s_key: StrId,
+        s_ref: StrId,
+        s_props: StrId,
+        s_children: StrId,
+        dispatch_id: ItemId,
+        run_pure_id: ItemId,
+        run_hybrid_id: ItemId,
+        rt_id: ItemId,
+        reg_raw_id: ItemId,
+    }
+
+    impl MiniFixture {
+        fn new(browser_dom_only: bool) -> Self {
+            let mut interns = build_base_interns();
+            let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+            let s_propget = interns.intern_str(HostIntrinsic::PropGet.section_name());
+            let s_null = interns.intern_str(HostIntrinsic::Null.section_name());
+            let s_erase = interns.intern_str(HostIntrinsic::Erase.section_name());
+            let s_once = interns.intern_str(HostIntrinsic::Once.section_name());
+            let s_callback1 = interns.intern_str(HostIntrinsic::Callback1.section_name());
+            let s_typeof = interns.intern_str("$$typeof");
+            let s_type = interns.intern_str("type");
+            let s_key = interns.intern_str("key");
+            let s_ref = interns.intern_str("ref");
+            let s_props = interns.intern_str("props");
+            let s_children = interns.intern_str("children");
+            let mut fx = Self {
+                interns,
+                table: BTreeMap::new(),
+                funcs: BTreeMap::new(),
+                live: BTreeSet::new(),
+                items: ItemIndex::new(),
+                next_hash: 6000,
+                next_ty: 600,
+                s_objlit,
+                s_propget,
+                s_null,
+                s_erase,
+                s_once,
+                s_callback1,
+                s_typeof,
+                s_type,
+                s_key,
+                s_ref,
+                s_props,
+                s_children,
+                dispatch_id: mk_id(9101),
+                run_pure_id: mk_id(9102),
+                run_hybrid_id: mk_id(9103),
+                rt_id: mk_id(9104),
+                reg_raw_id: mk_id(9105),
+            };
+            fx.install_runtime(browser_dom_only);
+            fx
+        }
+
+        fn alloc_id(&mut self) -> ItemId {
+            let h = self.next_hash;
+            self.next_hash += 1;
+            mk_id(h)
+        }
+
+        fn alloc_closure_ty(&mut self, item: ItemId) -> TypeId {
+            let id = TypeId(self.next_ty);
+            self.next_ty += 1;
+            self.interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: item.definition,
+                    upvars: Vec::new(),
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::zst(),
+                js: plain_js(id, None),
+            });
+            id
+        }
+
+        fn register_closure_item(&mut self, name: &str, ty: TypeId, def: DefinitionId) -> ItemId {
+            let item = ItemId {
+                definition: def,
+                instantiation: ty.0,
+            };
+            self.items.insert(
+                item,
+                ItemEntry {
+                    name: name.to_owned(),
+                    params: Some(1),
+                    result: Some(JS_VAL),
+                    arguments: vec![ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: true,
+                    standard: None,
+                },
+            );
+            item
+        }
+
+        fn extern_call_bytes(&mut self, module: &str, name: &str) -> BytesId {
+            let encoded = Descriptor {
+                op: JsOp::Call {
+                    root: BindingRoot::Module(ModuleSpecifier::new(module).unwrap()),
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                name: name.to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn extern_method_bytes(&mut self, name: &str) -> BytesId {
+            let encoded = Descriptor {
+                op: JsOp::Method {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                name: name.to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn block_bytes(&mut self, js: &str, slots: usize) -> BytesId {
+            let encoded = Block {
+                text: js.to_owned(),
+                slots,
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::block::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn add_fn(&mut self, name: &str, id: ItemId, func: Func, refs: &[&str], exported: bool) {
+            let verified = func
+                .into_verified::<PreAbi>(&self.interns.types)
+                .unwrap_or_else(|e| panic!("fixture fn `{name}` failed PreAbi verify: {e:?}"));
+            let mut it_interns = self.interns.clone();
+            let path_id = it_interns.intern_str("test.rs");
+            let shared = Arc::new(it_interns);
+            let body = Body::Function(FnBody {
+                item: id,
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: UNIT,
+                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            });
+            let hash = crate::jir::summary::semantic_hash(&body, &shared);
+            let physical = PhysicalSummary::of(&body, &shared.types, hash);
+            let linkage = if exported {
+                Linkage::exported(JsName::from(name))
+            } else {
+                Linkage::internal()
+            };
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+                .with_hashes(hash, hash)
+                .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+                .with_physical(physical)
+                .with_linkage(linkage.clone())
+                .with_class(ItemClass::AGGREGATE);
+            let item = LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: refs.iter().map(|r| JsName::from(*r)).collect(),
+                zombies: Vec::new(),
+                linkage,
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Unknown,
+                synthesized: None,
+                jir: LinkJir::from_decoded(summary, body, OriginTable::empty(path_id), shared),
+            };
+            let js_name = JsName::from(name);
+            self.table.insert(js_name.clone(), item);
+            self.funcs.insert(js_name.clone(), Ok(verified));
+            self.live.insert(js_name);
+        }
+
+        fn emit_marker(
+            &self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            section: StrId,
+            args: Vec<ValueId>,
+            ret_ty: TypeId,
+            salt: u64,
+        ) -> ValueId {
+            let def = synthetic_def(salt);
+            b.op(
+                bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def,
+                            instantiation: 0,
+                        },
+                        link_name: section,
+                    },
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section,
+                        def,
+                        helpers: Vec::new(),
+                    }),
+                },
+                ret_ty,
+                O,
+            )
+        }
+
+        fn emit_extern(
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            bytes: BytesId,
+            link_name: StrId,
+            args: Vec<ValueId>,
+            salt: u64,
+        ) -> ValueId {
+            b.op(
+                bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: synthetic_def(salt),
+                            instantiation: 0,
+                        },
+                        link_name,
+                    },
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                },
+                JS_VAL,
+                O,
+            )
+        }
+
+        fn emit_direct(
+            &self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            item: ItemId,
+            link_name: StrId,
+            args: Vec<ValueId>,
+        ) -> ValueId {
+            b.op(
+                bb,
+                OpKind::Call {
+                    callee: RCallee::Direct { item, link_name },
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                JS_VAL,
+                O,
+            )
+        }
+
+        fn emit_host_el(
+            &mut self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            tag: &str,
+            children: Option<ValueId>,
+        ) -> ValueId {
+            let s_tag = self.interns.intern_str(tag);
+            let tag_str = b.op(bb, OpKind::Const(ConstTree::Str(s_tag)), REF_STR, O);
+            let erased_tag = self.emit_marker(b, bb, self.s_erase, vec![tag_str], JS_VAL, 801);
+            let props = if let Some(ch) = children {
+                let k_ch = b.op(
+                    bb,
+                    OpKind::Const(ConstTree::Str(self.s_children)),
+                    REF_STR,
+                    O,
+                );
+                self.emit_marker(b, bb, self.s_objlit, vec![k_ch, ch], JS_VAL, 802)
+            } else {
+                self.emit_marker(b, bb, self.s_objlit, vec![], JS_VAL, 803)
+            };
+            let null_v = self.emit_marker(b, bb, self.s_null, vec![], JS_VAL, 804);
+            let k_typeof = b.op(bb, OpKind::Const(ConstTree::Str(self.s_typeof)), REF_STR, O);
+            let k_type = b.op(bb, OpKind::Const(ConstTree::Str(self.s_type)), REF_STR, O);
+            let k_key = b.op(bb, OpKind::Const(ConstTree::Str(self.s_key)), REF_STR, O);
+            let k_ref = b.op(bb, OpKind::Const(ConstTree::Str(self.s_ref)), REF_STR, O);
+            let k_props = b.op(bb, OpKind::Const(ConstTree::Str(self.s_props)), REF_STR, O);
+            self.emit_marker(
+                b,
+                bb,
+                self.s_objlit,
+                vec![
+                    k_typeof, null_v, k_type, erased_tag, k_key, null_v, k_ref, null_v, k_props,
+                    props,
+                ],
+                JS_VAL,
+                805,
+            )
+        }
+
+        fn emit_comp_el(&self, b: &mut FuncBuilder, bb: RBlockId, comp: ValueId) -> ValueId {
+            let props = self.emit_marker(b, bb, self.s_objlit, vec![], JS_VAL, 806);
+            let null_v = self.emit_marker(b, bb, self.s_null, vec![], JS_VAL, 807);
+            let k_typeof = b.op(bb, OpKind::Const(ConstTree::Str(self.s_typeof)), REF_STR, O);
+            let k_type = b.op(bb, OpKind::Const(ConstTree::Str(self.s_type)), REF_STR, O);
+            let k_key = b.op(bb, OpKind::Const(ConstTree::Str(self.s_key)), REF_STR, O);
+            let k_ref = b.op(bb, OpKind::Const(ConstTree::Str(self.s_ref)), REF_STR, O);
+            let k_props = b.op(bb, OpKind::Const(ConstTree::Str(self.s_props)), REF_STR, O);
+            self.emit_marker(
+                b,
+                bb,
+                self.s_objlit,
+                vec![
+                    k_typeof, null_v, k_type, comp, k_key, null_v, k_ref, null_v, k_props, props,
+                ],
+                JS_VAL,
+                808,
+            )
+        }
+
+        fn install_runtime(&mut self, browser_dom_only: bool) {
+            let s_rt = self.interns.intern_str("rt_singleton");
+            let s_pure = self.interns.intern_str("rt_run_pure");
+            let s_hybrid = self.interns.intern_str("rt_run_hybrid");
+            let s_call = self.interns.intern_str("call");
+            let s_dispatch_marker = self.interns.intern_str(DISPATCH_MARKER_PROP);
+            let s_browser_marker = self.interns.intern_str(BROWSER_ONLY_MARKER_PROP);
+            let b_call = self.extern_method_bytes("call");
+            let b_reg_block = self.block_bytes(
+                "((fn,name,id)=>{fn.displayName=name;globalThis.__miresRefreshRegister(fn,id);return fn})",
+                3,
+            );
+
+            {
+                let mut b = FuncBuilder::new(
+                    self.rt_id,
+                    Signature {
+                        abi: AbiSignature::default(),
+                        arguments: vec![],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let obj = self.emit_marker(&mut b, e, self.s_objlit, vec![], JS_VAL, 810);
+                b.terminate(e, RTerm::Return(Some(obj)));
+                let f = b.finish();
+                self.add_fn("rt_singleton", self.rt_id, f, &[], false);
+            }
+
+            for (name, id) in [
+                ("rt_run_pure", self.run_pure_id),
+                ("rt_run_hybrid", self.run_hybrid_id),
+            ] {
+                let mut b = FuncBuilder::new(
+                    id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let p0 = b.param(JS_VAL, O);
+                let _p1 = b.param(JS_VAL, O);
+                b.terminate(e, RTerm::Return(Some(p0)));
+                let f = b.finish();
+                self.add_fn(name, id, f, &[], false);
+            }
+
+            {
+                let mut b = FuncBuilder::new(
+                    self.dispatch_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 3,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, JS_VAL, U32],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw_props = b.param(JS_VAL, O);
+                let render_fn = b.param(JS_VAL, O);
+                let mode = b.param(U32, O);
+                let b1 = b.block();
+                let b2 = b.block();
+                let b3 = b.block();
+                let bdef = b.block();
+                let mut cases = vec![
+                    SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: b1,
+                            args: vec![],
+                        },
+                    },
+                    SwitchCase {
+                        value: 2,
+                        target: BlockTarget {
+                            block: b2,
+                            args: vec![],
+                        },
+                    },
+                    SwitchCase {
+                        value: 3,
+                        target: BlockTarget {
+                            block: b3,
+                            args: vec![],
+                        },
+                    },
+                ];
+                if browser_dom_only {
+                    let b4 = b.block();
+                    cases.push(SwitchCase {
+                        value: 4,
+                        target: BlockTarget {
+                            block: b4,
+                            args: vec![],
+                        },
+                    });
+                    let rt4 = self.emit_direct(&mut b, b4, self.rt_id, s_rt, vec![]);
+                    let k4 = b.op(
+                        b4,
+                        OpKind::Const(ConstTree::Str(s_browser_marker)),
+                        REF_STR,
+                        O,
+                    );
+                    let r4 =
+                        self.emit_marker(&mut b, b4, self.s_propget, vec![rt4, k4], JS_VAL, 811);
+                    b.terminate(b4, RTerm::Return(Some(r4)));
+                }
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: mode,
+                        scrut_ty: U32,
+                        cases,
+                        default: BlockTarget {
+                            block: bdef,
+                            args: vec![],
+                        },
+                    },
+                );
+                let r1 = self.emit_direct(
+                    &mut b,
+                    b1,
+                    self.run_pure_id,
+                    s_pure,
+                    vec![raw_props, render_fn],
+                );
+                b.terminate(b1, RTerm::Return(Some(r1)));
+                let r2 = self.emit_direct(
+                    &mut b,
+                    b2,
+                    self.run_hybrid_id,
+                    s_hybrid,
+                    vec![raw_props, render_fn],
+                );
+                b.terminate(b2, RTerm::Return(Some(r2)));
+                let rt = self.emit_direct(&mut b, b3, self.rt_id, s_rt, vec![]);
+                let k3 = b.op(
+                    b3,
+                    OpKind::Const(ConstTree::Str(s_dispatch_marker)),
+                    REF_STR,
+                    O,
+                );
+                let r3 = self.emit_marker(&mut b, b3, self.s_propget, vec![rt, k3], JS_VAL, 812);
+                b.terminate(b3, RTerm::Return(Some(r3)));
+                let null_v = self.emit_marker(&mut b, bdef, self.s_null, vec![], JS_VAL, 813);
+                let rdef = Self::emit_extern(
+                    &mut b,
+                    bdef,
+                    b_call,
+                    s_call,
+                    vec![render_fn, null_v, raw_props],
+                    814,
+                );
+                b.terminate(bdef, RTerm::Return(Some(rdef)));
+                let f = b.finish();
+                self.add_fn(
+                    "rt_dispatch",
+                    self.dispatch_id,
+                    f,
+                    &["rt_run_pure", "rt_run_hybrid", "rt_singleton"],
+                    false,
+                );
+            }
+
+            {
+                let mut b = FuncBuilder::new(
+                    self.reg_raw_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 3,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, REF_STR, REF_STR],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let fn_p = b.param(JS_VAL, O);
+                let name_p = b.param(REF_STR, O);
+                let id_p = b.param(REF_STR, O);
+                let res = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: synthetic_def(815),
+                                instantiation: 0,
+                            },
+                            link_name: s_call,
+                        },
+                        args: vec![fn_p, name_p, id_p],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Block(b_reg_block)),
+                    },
+                    JS_VAL,
+                    O,
+                );
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn("rt_reg_raw", self.reg_raw_id, f, &[], false);
+            }
+        }
+
+        fn add_exported_root(&mut self, export_name: &str, body_name: &str, body_id: ItemId) {
+            let s_body = self.interns.intern_str(body_name);
+            let s_dispatch = self.interns.intern_str("rt_dispatch");
+
+            let cb_name = format!("{export_name}__cb");
+            let cb_seed = self.alloc_id();
+            let cb_ty = self.alloc_closure_ty(cb_seed);
+            let cb_id = self.register_closure_item(&cb_name, cb_ty, cb_seed.definition);
+            {
+                let mut b = FuncBuilder::new(
+                    cb_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![cb_ty, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(cb_ty, O);
+                let raw_props = b.param(JS_VAL, O);
+                let res = self.emit_direct(&mut b, e, body_id, s_body, vec![raw_props]);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn(&cb_name, cb_id, f, &[body_name], false);
+            }
+
+            let once_name = format!("{export_name}__once");
+            let once_seed = self.alloc_id();
+            let once_ty = self.alloc_closure_ty(once_seed);
+            let once_id = self.register_closure_item(&once_name, once_ty, once_seed.definition);
+            {
+                let mut b = FuncBuilder::new(
+                    once_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![once_ty],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(once_ty, O);
+                let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), cb_ty, O);
+                let js_fn =
+                    self.emit_marker(&mut b, e, self.s_callback1, vec![clos_v], JS_VAL, 820);
+                b.terminate(e, RTerm::Return(Some(js_fn)));
+                let f = b.finish();
+                self.add_fn(&once_name, once_id, f, &[&cb_name], false);
+            }
+
+            let export_id = self.alloc_id();
+            let mut b = FuncBuilder::new(
+                export_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw_props = b.param(JS_VAL, O);
+            let once_v = b.op(e, OpKind::Const(ConstTree::Unit), once_ty, O);
+            let body_fn = self.emit_marker(&mut b, e, self.s_once, vec![once_v], JS_VAL, 821);
+            let mode0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let res = self.emit_direct(
+                &mut b,
+                e,
+                self.dispatch_id,
+                s_dispatch,
+                vec![raw_props, body_fn, mode0],
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            let f = b.finish();
+            self.add_fn(
+                export_name,
+                export_id,
+                f,
+                &["rt_dispatch", &once_name],
+                true,
+            );
+        }
+
+        fn add_registered_child(&mut self, child_name: &str, child_body_id: ItemId) -> TypeId {
+            let s_child = self.interns.intern_str(child_name);
+            let s_reg_raw = self.interns.intern_str("rt_reg_raw");
+            let s_disp = self.interns.intern_str(child_name);
+
+            let cb_name = format!("{child_name}__cb");
+            let cb_seed = self.alloc_id();
+            let cb_ty = self.alloc_closure_ty(cb_seed);
+            let cb_id = self.register_closure_item(&cb_name, cb_ty, cb_seed.definition);
+            {
+                let mut b = FuncBuilder::new(
+                    cb_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![cb_ty, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(cb_ty, O);
+                let raw_props = b.param(JS_VAL, O);
+                let res = self.emit_direct(&mut b, e, child_body_id, s_child, vec![raw_props]);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn(&cb_name, cb_id, f, &[child_name], false);
+            }
+
+            let once_name = format!("{child_name}__once");
+            let once_seed = self.alloc_id();
+            let once_ty = self.alloc_closure_ty(once_seed);
+            let once_id = self.register_closure_item(&once_name, once_ty, once_seed.definition);
+            {
+                let mut b = FuncBuilder::new(
+                    once_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![once_ty],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(once_ty, O);
+                let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), cb_ty, O);
+                let js_fn =
+                    self.emit_marker(&mut b, e, self.s_callback1, vec![clos_v], JS_VAL, 822);
+                let n1 = b.op(e, OpKind::Const(ConstTree::Str(s_disp)), REF_STR, O);
+                let n2 = b.op(e, OpKind::Const(ConstTree::Str(s_disp)), REF_STR, O);
+                let reg =
+                    self.emit_direct(&mut b, e, self.reg_raw_id, s_reg_raw, vec![js_fn, n1, n2]);
+                b.terminate(e, RTerm::Return(Some(reg)));
+                let f = b.finish();
+                self.add_fn(&once_name, once_id, f, &["rt_reg_raw", &cb_name], false);
+            }
+            once_ty
+        }
+
+        fn sync_all_interns(&mut self) {
+            for item in self.table.values_mut() {
+                item.jir.use_interns(self.interns.clone());
+            }
+        }
+    }
+
+    fn count_hook_shapes(
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        fn_name: &str,
+        rt_method: &str,
+    ) -> (usize, usize, usize) {
+        let name = JsName::from(fn_name);
+        let func = funcs[&name].as_ref().unwrap();
+        let interns = table[&name].jir.interns().unwrap();
+        let mut react_hooks = 0;
+        let mut rt_methods = 0;
+        let mut truthy_guards = 0;
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                if supported_hook_method(op, interns).is_some() {
+                    react_hooks += 1;
+                }
+                if call_host_intrinsic(op, interns) == Some(HostIntrinsic::Truthy) {
+                    truthy_guards += 1;
+                }
+                if let Some(desc) = decode_extern_desc(op, interns) {
+                    if matches!(
+                        desc.op,
+                        JsOp::Method {
+                            root: MemberRoot::Argument,
+                            ..
+                        }
+                    ) && desc.name == rt_method
+                    {
+                        rt_methods += 1;
+                    }
+                }
+            }
+        }
+        (react_hooks, rt_methods, truthy_guards)
+    }
+
+    #[test]
+    fn browser_dom_only_elides_rt_a_guards_only_for_island_exclusive_hooks() {
+        for browser_only in [true, false] {
+            let mut fx = MiniFixture::new(browser_only);
+            let b_c = fx.extern_call_bytes("react/compiler-runtime", "c");
+            let b_us = fx.extern_call_bytes("react", "useState");
+            let b_um = fx.extern_call_bytes("react", "useMemo");
+            let b_uf = fx.extern_call_bytes("react", "useRef");
+            let b_ext_store = fx.extern_call_bytes("react", "useSyncExternalStore");
+            let s_c = fx.interns.intern_str("c");
+            let s_us = fx.interns.intern_str("useState");
+            let s_um = fx.interns.intern_str("useMemo");
+            let s_uf = fx.interns.intern_str("useRef");
+            let s_ext = fx.interns.intern_str("useSyncExternalStore");
+            let s_excl = fx.interns.intern_str("use_state_exclusive");
+            let s_shared = fx.interns.intern_str("use_memo_shared");
+
+            // 1. `use_state_exclusive` (uses Invoke with unwind edge; called ONLY by PureDom root)
+            let excl_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(
+                    excl_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let init = b.param(JS_VAL, O);
+                let norm = b.block();
+                let unw = b.block();
+                let res = b.invoke_op(
+                    e,
+                    ThrowingOpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: synthetic_def(830),
+                                instantiation: 0,
+                            },
+                            link_name: s_us,
+                        },
+                        args: vec![init],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Extern(b_us)),
+                    },
+                    JS_VAL,
+                    O,
+                    BlockTarget {
+                        block: norm,
+                        args: vec![],
+                    },
+                    BlockTarget {
+                        block: unw,
+                        args: vec![],
+                    },
+                );
+                b.terminate(norm, RTerm::Return(Some(res)));
+                b.terminate(unw, RTerm::Throw(None));
+                let f = b.finish();
+                fx.add_fn("use_state_exclusive", excl_id, f, &[], false);
+            }
+
+            // 2. `use_memo_shared` (called by BOTH PureDom root AND DomChild -> must stay guarded!)
+            let shared_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(
+                    shared_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let f_arg = b.param(JS_VAL, O);
+                let res = MiniFixture::emit_extern(&mut b, e, b_um, s_um, vec![f_arg], 831);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                fx.add_fn("use_memo_shared", shared_id, f, &[], false);
+            }
+
+            // 3. `dom_child_body` (registered DomChild calling `useRef` + `use_memo_shared`)
+            let child_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(
+                    child_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw = b.param(JS_VAL, O);
+                let _r = MiniFixture::emit_extern(&mut b, e, b_uf, s_uf, vec![raw], 832);
+                let _m = fx.emit_direct(&mut b, e, shared_id, s_shared, vec![raw]);
+                let el = fx.emit_host_el(&mut b, e, "span", None);
+                b.terminate(e, RTerm::Return(Some(el)));
+                let f = b.finish();
+                fx.add_fn("dom_child_body", child_id, f, &["use_memo_shared"], false);
+            }
+            let child_once_ty = fx.add_registered_child("dom_child_body", child_id);
+
+            // 4. `pure_root_body` (PureDom root calling `c(2)`, `use_state_exclusive`,
+            //    `use_memo_shared`, and rendering `<dom_child_body />` inside `<div>`)
+            let pure_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(
+                    pure_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw = b.param(JS_VAL, O);
+                let two = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let _cache = MiniFixture::emit_extern(&mut b, e, b_c, s_c, vec![two], 833);
+                let _st = fx.emit_direct(&mut b, e, excl_id, s_excl, vec![raw]);
+                let _m = fx.emit_direct(&mut b, e, shared_id, s_shared, vec![raw]);
+                let child_once_v = b.op(e, OpKind::Const(ConstTree::Unit), child_once_ty, O);
+                let child_comp =
+                    fx.emit_marker(&mut b, e, fx.s_once, vec![child_once_v], JS_VAL, 834);
+                let child_el = fx.emit_comp_el(&mut b, e, child_comp);
+                let root_el = fx.emit_host_el(&mut b, e, "div", Some(child_el));
+                b.terminate(e, RTerm::Return(Some(root_el)));
+                let f = b.finish();
+                fx.add_fn(
+                    "pure_root_body",
+                    pure_id,
+                    f,
+                    &[
+                        "use_state_exclusive",
+                        "use_memo_shared",
+                        "dom_child_body__once",
+                    ],
+                    false,
+                );
+            }
+            fx.add_exported_root("PureRoot", "pure_root_body", pure_id);
+
+            // 5. `vdom_root_body` (VdomOnly due to unsupported `useSyncExternalStore`)
+            let vdom_id = fx.alloc_id();
+            {
+                let mut b = FuncBuilder::new(
+                    vdom_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw = b.param(JS_VAL, O);
+                let _s = MiniFixture::emit_extern(&mut b, e, b_ext_store, s_ext, vec![raw], 835);
+                let el = fx.emit_host_el(&mut b, e, "p", None);
+                b.terminate(e, RTerm::Return(Some(el)));
+                let f = b.finish();
+                fx.add_fn("vdom_root_body", vdom_id, f, &[], false);
+            }
+            fx.add_exported_root("VdomRoot", "vdom_root_body", vdom_id);
+
+            fx.sync_all_interns();
+            let facts = analyze_program(&fx.table, &fx.funcs, &fx.live, &fx.items);
+            let touched = run(&mut fx.table, &mut fx.funcs, &fx.live, &fx.items, &facts);
+            assert!(touched.contains(&JsName::from("pure_root_body")));
+            assert!(touched.contains(&JsName::from("use_state_exclusive")));
+            assert!(touched.contains(&JsName::from("use_memo_shared")));
+            assert!(touched.contains(&JsName::from("dom_child_body")));
+
+            // PureDom root body (`c(2)`): direct in browser-dom-only, guarded in default.
+            let (orig_c, rt_c, guard_c) =
+                count_hook_shapes(&fx.table, &fx.funcs, "pure_root_body", "c");
+            assert_eq!(rt_c, 1);
+            if browser_only {
+                assert_eq!(orig_c, 0, "browser-dom-only must drop dead c(N) fallback");
+                assert_eq!(
+                    guard_c, 0,
+                    "browser-dom-only must elide rt.a guard on PureRoot"
+                );
+            } else {
+                assert_eq!(orig_c, 1);
+                assert_eq!(guard_c, 1);
+            }
+
+            // Exclusive `Invoke` hook helper (`useState`): direct in browser-dom-only, guarded in default.
+            let (orig_us, rt_us, guard_us) =
+                count_hook_shapes(&fx.table, &fx.funcs, "use_state_exclusive", "us");
+            assert_eq!(rt_us, 1);
+            if browser_only {
+                assert_eq!(
+                    orig_us, 0,
+                    "browser-dom-only must drop dead useState fallback"
+                );
+                assert_eq!(
+                    guard_us, 0,
+                    "browser-dom-only must elide rt.a guard on Invoke hook"
+                );
+                // Unwind edge must still be preserved on the Invoke terminator.
+                let excl_fn = fx.funcs[&JsName::from("use_state_exclusive")]
+                    .as_ref()
+                    .unwrap();
+                assert!(
+                    excl_fn
+                        .blocks
+                        .iter()
+                        .any(|blk| matches!(blk.term, RTerm::Invoke { .. })),
+                    "direct Invoke hook rewrite must preserve RTerm::Invoke unwind edge"
+                );
+            } else {
+                assert_eq!(orig_us, 1);
+                assert_eq!(guard_us, 1);
+            }
+
+            // Registered `DomChild` component MUST stay guarded even in browser-dom-only (c.pass safety!).
+            let (orig_uf, rt_uf, guard_uf) =
+                count_hook_shapes(&fx.table, &fx.funcs, "dom_child_body", "uf");
+            assert_eq!((orig_uf, rt_uf, guard_uf), (1, 1, 1));
+
+            // Shared helper called by both PureDom root and DomChild MUST stay guarded!
+            let (orig_um, rt_um, guard_um) =
+                count_hook_shapes(&fx.table, &fx.funcs, "use_memo_shared", "um");
+            assert_eq!((orig_um, rt_um, guard_um), (1, 1, 1));
+        }
     }
 }

@@ -28,7 +28,7 @@ use crate::jir::repr::{
     CellId, Dominators, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
     VerifiedFunc,
 };
-use crate::jir::semantic::{CallSemantic, ConstTree, StandardOperation, TypeId};
+use crate::jir::semantic::{BodySemantic, CallSemantic, ConstTree, StandardOperation, TypeId};
 use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
@@ -36,9 +36,9 @@ use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 use super::callbacks::static_str_of;
 use super::common::{
     blocks_in_loops, build_defs_and_uses, calls_hook_unconditionally, can_reach_return,
-    const_u32_val, decode_extern_desc, is_any_ref_or_ptr, is_deeply_freeze_for_memo_elision,
-    is_fieldless_comparable_enum, is_host_handle_like, is_jsx_element_creation_call,
-    single_non_zst_field, DefsAndUses, SmallFieldPath,
+    const_u32_val, decode_extern_desc, is_any_ref_or_ptr, is_cacheable_result_ty,
+    is_deeply_freeze_for_memo_elision, is_fieldless_comparable_enum, is_host_handle_like,
+    is_jsx_element_creation_call, single_non_zst_field, DefsAndUses, SmallFieldPath,
 };
 use super::purity::{check_local_render_pure, LocalPurityInfo};
 
@@ -691,6 +691,48 @@ pub(super) fn analyze_program(
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
             continue;
         };
+        // Compiler-synthesized JS<->Rust value marshaling helpers (`mires.export.fromjs.v1` /
+        // `mires.export.tojs.v1`) carry a dummy `abort` MIR body that is replaced during JS
+        // lowering; they are pure value conversions over their input without external side effects.
+        let body_semantic = table
+            .get(name)
+            .and_then(|it| it.jir.body())
+            .and_then(|b| b.semantic());
+        if matches!(body_semantic, Some(BodySemantic::JsMarshalFromJs)) {
+            let nontrivial = !is_cacheable_result_ty(&interns.types, func.sig.result);
+            local_pure.insert(
+                name.clone(),
+                LocalPurityInfo {
+                    callees: Vec::new(),
+                    nontrivial,
+                    takes_mut_input: false,
+                },
+            );
+            continue;
+        }
+        if matches!(body_semantic, Some(BodySemantic::JsMarshalToJs)) {
+            let input_freeze = func.sig.arguments.first().is_some_and(|&arg_ty| {
+                let pointee = match interns.types.get(arg_ty).map(|d| &d.kind) {
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    }) => *pointee,
+                    _ => arg_ty,
+                };
+                is_deeply_freeze_for_memo_elision(&interns.types, pointee, MAX_EQ_DEPTH)
+            });
+            if input_freeze {
+                local_pure.insert(
+                    name.clone(),
+                    LocalPurityInfo {
+                        callees: Vec::new(),
+                        nontrivial: true,
+                        takes_mut_input: false,
+                    },
+                );
+                continue;
+            }
+        }
         if let Some(info) = check_local_render_pure(func, interns, items, funcs) {
             local_pure.insert(name.clone(), info);
         }

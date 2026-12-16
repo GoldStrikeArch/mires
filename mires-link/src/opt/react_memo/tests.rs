@@ -12,7 +12,7 @@ use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{
-    BlockTarget, Func, OpKind, PreAbi, Proj, RCallee, RTerm, Root, SwitchCase, ValueId,
+    BlockTarget, Func, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
     VerifiedFunc,
 };
 use crate::jir::semantic::{
@@ -16347,5 +16347,1291 @@ mod island_tests {
 
         let touched = island::run(&mut table, &mut funcs, &live, &items, &facts);
         assert!(touched.is_empty());
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end PreAbi fixture verifying stable hook-setter Field projection stays 0-dep without exposing reactive pair"
+)]
+fn scopes_does_not_absorb_stable_hook_setter_projection_off_reactive_pair() {
+    use super::analysis::analyze_program;
+    use crate::opt::memo_slots::is_memo_cache_alloc;
+
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let pair_ty = TypeId(2001);
+    let str_unsized_ty = TypeId(2002);
+    let ref_str = TypeId(2003);
+
+    interns.intern_type(TypeDescriptor {
+        id: pair_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![JS_VAL, JS_VAL]),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: JS_VAL,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: JS_VAL,
+                    offset: 4,
+                },
+            ],
+            ..plain_js(pair_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: str_unsized_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: plain_js(str_unsized_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_unsized_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(ref_str),
+    });
+
+    let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+    let use_state_bytes = interns.intern_bytes(&encode_extern("react", "useState"));
+    let jsx_bytes = interns.intern_bytes(&encode_extern("react/jsx-runtime", "jsx"));
+    let s_c = interns.intern_str("react_c");
+    let s_use_state = interns.intern_str("react_use_state");
+    let s_jsx = interns.intern_str("react_jsx");
+    let s_boxnew = interns.intern_str(HostIntrinsic::BoxNew.section_name());
+    let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+    let s_div = interns.intern_str("div");
+    let s_k_state = interns.intern_str("state");
+    let s_k_onclick = interns.intern_str("onClick");
+
+    let comp_id = mk_id(3001);
+    let mut b = FuncBuilder::new(
+        comp_id,
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: JS_VAL,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let c0_size = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        U32,
+        O,
+    );
+    let _c0 = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3002),
+                link_name: s_c,
+            },
+            args: vec![c0_size],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+        },
+        JS_VAL,
+        O,
+    );
+    let init_v = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        U32,
+        O,
+    );
+    let pair_v = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3003),
+                link_name: s_use_state,
+            },
+            args: vec![init_v],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(use_state_bytes)),
+        },
+        pair_ty,
+        O,
+    );
+    let state_v = b.op(
+        e,
+        OpKind::Field {
+            base: pair_v,
+            variant: None,
+            field: 0,
+        },
+        JS_VAL,
+        O,
+    );
+    let setter_v = b.op(
+        e,
+        OpKind::Field {
+            base: pair_v,
+            variant: None,
+            field: 1,
+        },
+        JS_VAL,
+        O,
+    );
+    let clos_v = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: EVENT_WRAPPER_CLOS,
+            variant: 0,
+            active_field: None,
+            fields: vec![setter_v],
+        },
+        EVENT_WRAPPER_CLOS,
+        O,
+    );
+    let cb_v = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3004),
+                link_name: s_boxnew,
+            },
+            args: vec![clos_v],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: s_boxnew,
+                def: synthetic_def(3004),
+                helpers: Vec::new(),
+            }),
+        },
+        JS_VAL,
+        O,
+    );
+    let k_state = b.op(e, OpKind::Const(ConstTree::Str(s_k_state)), ref_str, O);
+    let k_onclick = b.op(e, OpKind::Const(ConstTree::Str(s_k_onclick)), ref_str, O);
+    let props_v = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3005),
+                link_name: s_objlit,
+            },
+            args: vec![k_state, state_v, k_onclick, cb_v],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: s_objlit,
+                def: synthetic_def(3005),
+                helpers: Vec::new(),
+            }),
+        },
+        JS_VAL,
+        O,
+    );
+    let tag_v = b.op(e, OpKind::Const(ConstTree::Str(s_div)), ref_str, O);
+    let el_v = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3006),
+                link_name: s_jsx,
+            },
+            args: vec![tag_v, props_v],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(jsx_bytes)),
+        },
+        JS_VAL,
+        O,
+    );
+    b.terminate(e, RTerm::Return(Some(el_v)));
+
+    let fn_name = JsName::from("comp_stable_setter");
+    let verified = b
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect("comp_stable_setter verifies");
+    let mut table = BTreeMap::from([(
+        fn_name.clone(),
+        mk_item("comp_stable_setter", comp_id, &interns, &[]),
+    )]);
+    let mut funcs = BTreeMap::from([(fn_name.clone(), Ok(verified))]);
+    let live = BTreeSet::from([fn_name.clone()]);
+    let items = ItemIndex::new();
+    let heap = HeapPlan::default();
+
+    let facts = analyze_program(&table, &funcs, &live, &items);
+    let touched =
+        scopes::memoize_c0_components(&mut table, &mut funcs, &live, &items, &heap, &facts);
+    assert!(touched.contains(&fn_name));
+
+    let out_fn = funcs[&fn_name].as_ref().unwrap();
+    let out_interns = table[&fn_name].jir.interns().unwrap();
+    out_fn
+        .verify(&out_interns.types)
+        .expect("rewritten function verifies");
+    assert!(crate::opt::witness::check_all(&[], out_fn, &out_interns.types).is_ok());
+
+    // Scope 1 (`cb = BoxNew(clos)`): 0 deps + 1 output = 1 slot (MUST NOT depend on `use_state_pair`!).
+    // Scope 2 (`el = jsx(...)`): 1 dep (`state`) + 1 output = 2 slots.
+    // Total upgraded cache size MUST be 3 slots (without Fix #1 it is 4 slots with `pair_ty` dep).
+    let du = build_defs_and_uses(out_fn);
+    let c_size = out_fn.blocks[RBlockId(0)]
+        .plain_ops
+        .iter()
+        .find_map(|op| is_memo_cache_alloc(op, out_interns))
+        .and_then(|arg| const_u32_val(out_fn, &out_interns.types, &du.defs, arg))
+        .expect("upgraded c(N) call present in entry block");
+    assert_eq!(
+        c_size, 3,
+        "expected 1 slot for 0-dep callback + 2 slots for 1-dep JSX = 3 total slots"
+    );
+
+    // `Field(use_state_pair, 1)` MUST remain in entry block `b0` (not absorbed into `cb`'s miss_bb).
+    let setter_in_entry = out_fn.blocks[RBlockId(0)].plain_ops.iter().any(|op| {
+        matches!(
+            op.kind,
+            OpKind::Field {
+                base,
+                variant: None,
+                field: 1,
+            } if base == pair_v
+        )
+    });
+    assert!(
+        setter_in_entry,
+        "stable Field(use_state_pair, 1) must stay outside miss_bb as a 0-dep stable input"
+    );
+}
+
+#[test]
+fn scopes_absorbs_multi_use_builder_aggregate_via_deferred_fixpoint() {
+    use super::analysis::analyze_program;
+    use crate::opt::memo_slots::is_memo_cache_alloc;
+
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let builder_ty = TypeId(2101);
+    let str_unsized_ty = TypeId(2102);
+    let ref_str = TypeId(2103);
+    let s_builder = interns.intern_str("PropsBuilder");
+
+    interns.intern_type(TypeDescriptor {
+        id: builder_ty,
+        name: Some(s_builder),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 2101,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_builder,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: U32,
+                    offset: 4,
+                },
+            ],
+            ..plain_js(builder_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: str_unsized_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: plain_js(str_unsized_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_unsized_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(ref_str),
+    });
+
+    let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+    let jsx_bytes = interns.intern_bytes(&encode_extern("react/jsx-runtime", "jsx"));
+    let s_c = interns.intern_str("react_c");
+    let s_jsx = interns.intern_str("react_jsx");
+    let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+    let s_div = interns.intern_str("div");
+    let s_k_a = interns.intern_str("a");
+    let s_k_b = interns.intern_str("b");
+
+    let comp_id = mk_id(3101);
+    let mut b = FuncBuilder::new(
+        comp_id,
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![U32, U32],
+            result: JS_VAL,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let p_a = b.param(U32, O);
+    let p_b = b.param(U32, O);
+    let c0_size = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        U32,
+        O,
+    );
+    let _c0 = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3102),
+                link_name: s_c,
+            },
+            args: vec![c0_size],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+        },
+        JS_VAL,
+        O,
+    );
+    // Multi-use props builder `{ a, b }` read by two `Field` ops feeding the same JSX `ObjLit`.
+    let builder_v = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: builder_ty,
+            variant: 0,
+            active_field: None,
+            fields: vec![p_a, p_b],
+        },
+        builder_ty,
+        O,
+    );
+    let f0 = b.op(
+        e,
+        OpKind::Field {
+            base: builder_v,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        O,
+    );
+    let f1 = b.op(
+        e,
+        OpKind::Field {
+            base: builder_v,
+            variant: None,
+            field: 1,
+        },
+        U32,
+        O,
+    );
+    let k_a = b.op(e, OpKind::Const(ConstTree::Str(s_k_a)), ref_str, O);
+    let k_b = b.op(e, OpKind::Const(ConstTree::Str(s_k_b)), ref_str, O);
+    let props_v = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3103),
+                link_name: s_objlit,
+            },
+            args: vec![k_a, f0, k_b, f1],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: s_objlit,
+                def: synthetic_def(3103),
+                helpers: Vec::new(),
+            }),
+        },
+        JS_VAL,
+        O,
+    );
+    let tag_v = b.op(e, OpKind::Const(ConstTree::Str(s_div)), ref_str, O);
+    let el_v = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_id(3104),
+                link_name: s_jsx,
+            },
+            args: vec![tag_v, props_v],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(jsx_bytes)),
+        },
+        JS_VAL,
+        O,
+    );
+    b.terminate(e, RTerm::Return(Some(el_v)));
+
+    let fn_name = JsName::from("comp_builder_agg");
+    let verified = b
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect("comp_builder_agg verifies");
+    let mut table = BTreeMap::from([(
+        fn_name.clone(),
+        mk_item("comp_builder_agg", comp_id, &interns, &[]),
+    )]);
+    let mut funcs = BTreeMap::from([(fn_name.clone(), Ok(verified))]);
+    let live = BTreeSet::from([fn_name.clone()]);
+    let items = ItemIndex::new();
+    let heap = HeapPlan::default();
+
+    let facts = analyze_program(&table, &funcs, &live, &items);
+    let touched =
+        scopes::memoize_c0_components(&mut table, &mut funcs, &live, &items, &heap, &facts);
+    assert!(touched.contains(&fn_name));
+
+    let out_fn = funcs[&fn_name].as_ref().unwrap();
+    let out_interns = table[&fn_name].jir.interns().unwrap();
+    out_fn
+        .verify(&out_interns.types)
+        .expect("rewritten builder component verifies");
+    assert!(crate::opt::witness::check_all(&[], out_fn, &out_interns.types).is_ok());
+
+    // `Aggregate(PropsBuilder)` must have moved OUT of entry block `b0` into `miss_bb`!
+    let agg_in_entry = out_fn.blocks[RBlockId(0)]
+        .plain_ops
+        .iter()
+        .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == builder_ty));
+    assert!(
+        !agg_in_entry,
+        "multi-use PropsBuilder Aggregate must be absorbed into miss_bb, not stay in entry block"
+    );
+    let agg_in_miss = out_fn.blocks.iter_enumerated().any(|(bi, blk)| {
+        bi != RBlockId(0)
+            && blk
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == builder_ty))
+    });
+    assert!(
+        agg_in_miss,
+        "absorbed PropsBuilder Aggregate must live inside miss_bb"
+    );
+
+    // 2 direct scalar deps (`a`, `b`) + 1 output = 3 slots (vs 2 slots with structural `PropsBuilder` dep).
+    let du = build_defs_and_uses(out_fn);
+    let c_size = out_fn.blocks[RBlockId(0)]
+        .plain_ops
+        .iter()
+        .find_map(|op| is_memo_cache_alloc(op, out_interns))
+        .and_then(|arg| const_u32_val(out_fn, &out_interns.types, &du.defs, arg))
+        .expect("upgraded c(N) call present");
+    assert_eq!(c_size, 3, "expected 2 scalar deps + 1 JSX output = 3 slots");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end PreAbi fixture verifying unbox_scalar rewrites i32 BoxNew/BoxVal/BoxRef (plain + Invoke, ByVal/ByRef/Tuple1/FnDef) and fails closed on u32 BoxMut and bool BoxTake"
+)]
+fn unbox_scalar_rewrites_boxnew_boxval_boxref_and_fails_closed_on_boxmut() {
+    use mires_jir_ssa::repr::ThrowingOpKind;
+    use mires_object::jir::semantic::DirectItemRef;
+    use mires_object::jir::types::{SigAbi, SigDescriptor, VariantDescriptor};
+
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+
+    let i32_ty = TypeId(2201);
+    let ref_i32 = TypeId(2202);
+    let tup_ref_i32 = TypeId(2203);
+    let box_i32 = TypeId(2204);
+    let box_u32 = TypeId(2205);
+    let mut_ref_u32 = TypeId(2206);
+    let box_bool = TypeId(2207);
+    let opt_bool = TypeId(2208);
+    let clos_byval_ty = TypeId(2210);
+    let clos_byref_ty = TypeId(2211);
+    let ref_mut_clos_byref_ty = TypeId(2212);
+    let fndef_i32_ty = TypeId(2213);
+    let clos_mut_u32_ty = TypeId(2214);
+
+    let d_clos_byval = DefinitionId {
+        crate_id: 2,
+        local_hash: 2210,
+    };
+    let d_clos_byref = DefinitionId {
+        crate_id: 2,
+        local_hash: 2211,
+    };
+    let d_fndef_i32 = DefinitionId {
+        crate_id: 2,
+        local_hash: 2213,
+    };
+    let d_clos_mut_u32 = DefinitionId {
+        crate_id: 2,
+        local_hash: 2214,
+    };
+
+    let s_host_box = interns.intern_str("HostBox");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_fndef_link = interns.intern_str("read_i32_fn");
+    let s_boxnew = interns.intern_str(HostIntrinsic::BoxNew.section_name());
+    let s_boxval = interns.intern_str(HostIntrinsic::BoxVal.section_name());
+    let s_boxref = interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_boxmut = interns.intern_str(HostIntrinsic::BoxMut.section_name());
+    let s_boxtake = interns.intern_str(HostIntrinsic::BoxTake.section_name());
+
+    interns.intern_type(TypeDescriptor {
+        id: i32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(
+            i32_ty,
+            Some(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            }),
+        ),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_i32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: i32_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..plain_js(ref_i32, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: tup_ref_i32,
+        name: None,
+        kind: TypeKind::Tuple(vec![ref_i32]),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: ref_i32,
+                offset: 0,
+            }],
+            ..plain_js(tup_ref_i32, None)
+        },
+    });
+    for (box_id, inner_id, hash) in [
+        (box_i32, i32_ty, 2204u64),
+        (box_u32, U32, 2205u64),
+        (box_bool, BOOL, 2207u64),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: box_id,
+            name: Some(s_host_box),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: vec![inner_id],
+                kind: AdtKind::Struct {
+                    name: s_host_box,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField { field: 0, ty: U32 }),
+                peeled: U32,
+                ..plain_js(U32, None)
+            },
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: mut_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..plain_js(mut_ref_u32, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: opt_bool,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2208,
+            },
+            args: vec![BOOL],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: BOOL,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(opt_bool, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: clos_byval_ty,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_clos_byval,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: plain_js(clos_byval_ty, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: clos_byref_ty,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_clos_byref,
+            upvars: vec![i32_ty],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: false,
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: i32_ty,
+                offset: 0,
+            }],
+            ..plain_js(clos_byref_ty, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_mut_clos_byref_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: clos_byref_ty,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..plain_js(ref_mut_clos_byref_ty, None)
+        },
+    });
+    let fndef_sig = interns.intern_sig(SigDescriptor {
+        inputs: vec![ref_i32],
+        output: i32_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let fndef_item = ItemId {
+        definition: d_fndef_i32,
+        instantiation: 0,
+    };
+    interns.intern_type(TypeDescriptor {
+        id: fndef_i32_ty,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: d_fndef_i32,
+            sig: fndef_sig,
+            instance: Some(DirectItemRef {
+                item: fndef_item,
+                link_name: s_fndef_link,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: plain_js(fndef_i32_ty, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: clos_mut_u32_ty,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_clos_mut_u32,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: plain_js(clos_mut_u32_ty, None),
+    });
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let mk_marker = |sec: StrId, salt: u64| {
+        CallSemantic::Host(HostPayload::Marker {
+            section: sec,
+            def: synthetic_def(salt),
+            helpers: Vec::new(),
+        })
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut item_map: BTreeMap<ItemId, ItemEntry> = BTreeMap::new();
+
+    let mut add_fn = |name: &str, id: ItemId, args: Vec<TypeId>, ret: TypeId, func: Func| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(jn.clone(), mk_item(name, id, &interns, &[]));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .unwrap_or_else(|e| panic!("test fn {name} invalid: {e:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+        item_map.insert(
+            id,
+            ItemEntry {
+                name: name.to_owned(),
+                params: Some(args.len()),
+                result: Some(ret),
+                arguments: args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+    };
+
+    // Callee 1: By-value closure `(clos_byval_ty, &i32) -> i32`.
+    {
+        let id = ItemId {
+            definition: d_clos_byval,
+            instantiation: clos_byval_ty.0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![clos_byval_ty, ref_i32], i32_ty));
+        let e = FuncBuilder::ENTRY;
+        let _env = b.param(clos_byval_ty, O);
+        let r = b.param(ref_i32, O);
+        let v = b.op(e, OpKind::Deref(r), i32_ty, O);
+        b.terminate(e, RTerm::Return(Some(v)));
+        add_fn(
+            "clos_byval_fn",
+            id,
+            vec![clos_byval_ty, ref_i32],
+            i32_ty,
+            b.finish(),
+        );
+    }
+
+    // Callee 2: By-ref closure `(&mut clos_byref_ty, (&i32,)) -> i32`.
+    {
+        let id = ItemId {
+            definition: d_clos_byref,
+            instantiation: clos_byref_ty.0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![ref_mut_clos_byref_ty, tup_ref_i32], i32_ty));
+        let e = FuncBuilder::ENTRY;
+        let env_r = b.param(ref_mut_clos_byref_ty, O);
+        let tup = b.param(tup_ref_i32, O);
+        let env = b.op(e, OpKind::Deref(env_r), clos_byref_ty, O);
+        let cap = b.op(
+            e,
+            OpKind::Field {
+                base: env,
+                variant: None,
+                field: 0,
+            },
+            i32_ty,
+            O,
+        );
+        let r = b.op(
+            e,
+            OpKind::Field {
+                base: tup,
+                variant: None,
+                field: 0,
+            },
+            ref_i32,
+            O,
+        );
+        let v = b.op(e, OpKind::Deref(r), i32_ty, O);
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cap,
+                r: v,
+                ty: i32_ty,
+            },
+            i32_ty,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        add_fn(
+            "clos_byref_fn",
+            id,
+            vec![ref_mut_clos_byref_ty, tup_ref_i32],
+            i32_ty,
+            b.finish(),
+        );
+    }
+
+    // Callee 3: `FnDef` `(&i32) -> i32`.
+    {
+        let mut b = FuncBuilder::new(fndef_item, mk_sig(vec![ref_i32], i32_ty));
+        let e = FuncBuilder::ENTRY;
+        let r = b.param(ref_i32, O);
+        let v = b.op(e, OpKind::Deref(r), i32_ty, O);
+        b.terminate(e, RTerm::Return(Some(v)));
+        add_fn("read_i32_fn", fndef_item, vec![ref_i32], i32_ty, b.finish());
+    }
+
+    // Callee 4: `BoxMut` closure for `u32` `(clos_mut_u32_ty, &mut u32) -> ()`.
+    {
+        let id = ItemId {
+            definition: d_clos_mut_u32,
+            instantiation: clos_mut_u32_ty.0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![clos_mut_u32_ty, mut_ref_u32], UNIT));
+        let e = FuncBuilder::ENTRY;
+        let _env = b.param(clos_mut_u32_ty, O);
+        let _r = b.param(mut_ref_u32, O);
+        b.terminate(e, RTerm::Return(None));
+        add_fn(
+            "clos_mut_u32_fn",
+            id,
+            vec![clos_mut_u32_ty, mut_ref_u32],
+            UNIT,
+            b.finish(),
+        );
+    }
+
+    // Eligible `i32` producer: `make_i32(x: i32) -> HostBox<i32>` via plain `BoxNew`.
+    {
+        let id = mk_id(3201);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![i32_ty], box_i32));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(i32_ty, O);
+        let boxed = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3202),
+                    link_name: s_boxnew,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxnew, 3202),
+            },
+            box_i32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(boxed)));
+        add_fn("make_i32", id, vec![i32_ty], box_i32, b.finish());
+    }
+
+    // Eligible `i32` consumer: `BoxVal` + plain `BoxRef` (ByVal + FnDef) + `Invoke` `BoxRef` (ByRef + Tuple1).
+    {
+        let id = mk_id(3203);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![box_i32, i32_ty], i32_ty));
+        let e = FuncBuilder::ENTRY;
+        let cell = b.param(box_i32, O);
+        let bias = b.param(i32_ty, O);
+        let normal_bb = b.block();
+        let unwind_bb = b.block();
+
+        let v1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3204),
+                    link_name: s_boxval,
+                },
+                args: vec![cell],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxval, 3204),
+            },
+            i32_ty,
+            O,
+        );
+        let c1 = b.op(e, OpKind::Const(ConstTree::Unit), clos_byval_ty, O);
+        let v2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3205),
+                    link_name: s_boxref,
+                },
+                args: vec![cell, c1],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxref, 3205),
+            },
+            i32_ty,
+            O,
+        );
+        let fndef_v = b.op(e, OpKind::Const(ConstTree::Unit), fndef_i32_ty, O);
+        let v3 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3206),
+                    link_name: s_boxref,
+                },
+                args: vec![cell, fndef_v],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxref, 3206),
+            },
+            i32_ty,
+            O,
+        );
+        let c2 = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: clos_byref_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![bias],
+            },
+            clos_byref_ty,
+            O,
+        );
+        let v4 = b.invoke_op(
+            e,
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3207),
+                    link_name: s_boxref,
+                },
+                args: vec![cell, c2],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxref, 3207),
+            },
+            i32_ty,
+            O,
+            BlockTarget::bare(normal_bb),
+            BlockTarget::bare(unwind_bb),
+        );
+
+        let s12 = b.op(
+            normal_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v1,
+                r: v2,
+                ty: i32_ty,
+            },
+            i32_ty,
+            O,
+        );
+        let s34 = b.op(
+            normal_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v3,
+                r: v4,
+                ty: i32_ty,
+            },
+            i32_ty,
+            O,
+        );
+        let total = b.op(
+            normal_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s12,
+                r: s34,
+                ty: i32_ty,
+            },
+            i32_ty,
+            O,
+        );
+        b.terminate(normal_bb, RTerm::Return(Some(total)));
+        b.terminate(unwind_bb, RTerm::Throw(None));
+        add_fn("use_i32", id, vec![box_i32, i32_ty], i32_ty, b.finish());
+    }
+
+    // Disqualified `u32` (uses `BoxMut`): must stay completely untouched!
+    {
+        let id = mk_id(3210);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], U32));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        let bu = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3211),
+                    link_name: s_boxnew,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxnew, 3211),
+            },
+            box_u32,
+            O,
+        );
+        let cm = b.op(e, OpKind::Const(ConstTree::Unit), clos_mut_u32_ty, O);
+        let _m = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3212),
+                    link_name: s_boxmut,
+                },
+                args: vec![bu, cm],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxmut, 3212),
+            },
+            UNIT,
+            O,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3213),
+                    link_name: s_boxval,
+                },
+                args: vec![bu],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxval, 3213),
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn("u32_boxmut_fn", id, vec![U32], U32, b.finish());
+    }
+
+    // Disqualified `bool` (uses `BoxTake`): must stay completely untouched!
+    {
+        let id = mk_id(3220);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![BOOL], BOOL));
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(BOOL, O);
+        let bb_box = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3221),
+                    link_name: s_boxnew,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxnew, 3221),
+            },
+            box_bool,
+            O,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3222),
+                    link_name: s_boxval,
+                },
+                args: vec![bb_box],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxval, 3222),
+            },
+            BOOL,
+            O,
+        );
+        let _taken = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(3223),
+                    link_name: s_boxtake,
+                },
+                args: vec![bb_box],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxtake, 3223),
+            },
+            opt_bool,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn("bool_boxtake_fn", id, vec![BOOL], BOOL, b.finish());
+    }
+
+    let items: ItemIndex = item_map;
+    let touched = unbox_scalar::run(&mut table, &mut funcs, &live, &items);
+
+    assert!(touched.contains(&JsName::from("make_i32")));
+    assert!(touched.contains(&JsName::from("use_i32")));
+    assert!(!touched.contains(&JsName::from("u32_boxmut_fn")));
+    assert!(!touched.contains(&JsName::from("bool_boxtake_fn")));
+
+    // 1. `make_i32`: `BoxNew` -> `RawToJs`, passes PreAbi verify + witness check.
+    let make_fn = funcs[&JsName::from("make_i32")].as_ref().unwrap();
+    let make_ins = table[&JsName::from("make_i32")].jir.interns().unwrap();
+    make_fn.verify(&make_ins.types).expect("make_i32 verifies");
+    assert!(crate::opt::witness::check_all(&[], make_fn, &make_ins.types).is_ok());
+    assert!(make_fn
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.all_ops())
+        .any(|op| call_host_intrinsic(op, make_ins) == Some(HostIntrinsic::RawToJs)));
+    assert!(!make_fn
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.all_ops())
+        .any(|op| call_host_intrinsic(op, make_ins) == Some(HostIntrinsic::BoxNew)));
+
+    // 2. `use_i32`: zero `BoxVal`/`BoxRef`, has `RawFromJs`, direct calls to all 3 callees
+    //    (with `clos_byref_fn` preserved as `RTerm::Invoke`), passes PreAbi verify + witness check.
+    let use_fn = funcs[&JsName::from("use_i32")].as_ref().unwrap();
+    let use_ins = table[&JsName::from("use_i32")].jir.interns().unwrap();
+    use_fn.verify(&use_ins.types).expect("use_i32 verifies");
+    assert!(crate::opt::witness::check_all(&[], use_fn, &use_ins.types).is_ok());
+    let mut direct_callees = BTreeSet::new();
+    let mut saw_raw_from = 0usize;
+    for blk in &use_fn.blocks {
+        for op in blk.all_ops() {
+            let intr = call_host_intrinsic(op, use_ins);
+            assert!(
+                !matches!(intr, Some(HostIntrinsic::BoxVal | HostIntrinsic::BoxRef)),
+                "unexpected remaining HostBox intrinsic in use_i32: {intr:?}"
+            );
+            if intr == Some(HostIntrinsic::RawFromJs) {
+                saw_raw_from += 1;
+            }
+            if let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                semantic: CallSemantic::Ordinary,
+                ..
+            } = &op.kind
+            {
+                if let Some(s) = use_ins.str(*link_name) {
+                    direct_callees.insert(s.to_owned());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        saw_raw_from, 4,
+        "1 BoxVal + 3 BoxRef must emit 4 RawFromJs ops"
+    );
+    assert_eq!(
+        direct_callees,
+        BTreeSet::from([
+            "clos_byref_fn".to_owned(),
+            "clos_byval_fn".to_owned(),
+            "read_i32_fn".to_owned(),
+        ])
+    );
+    assert!(
+        matches!(use_fn.blocks[RBlockId(0)].term, RTerm::Invoke { .. }),
+        "Invoke BoxRef must stay an RTerm::Invoke preserving unwind edges"
+    );
+
+    // 3. `u32_boxmut_fn` and `bool_boxtake_fn` remain completely untouched (zero RawToJs/RawFromJs).
+    for untouched_name in ["u32_boxmut_fn", "bool_boxtake_fn"] {
+        let f = funcs[&JsName::from(untouched_name)].as_ref().unwrap();
+        let ins = table[&JsName::from(untouched_name)].jir.interns().unwrap();
+        assert!(!f.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
+            matches!(
+                call_host_intrinsic(op, ins),
+                Some(HostIntrinsic::RawToJs | HostIntrinsic::RawFromJs)
+            )
+        }));
+        assert!(f
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| call_host_intrinsic(op, ins) == Some(HostIntrinsic::BoxNew)));
     }
 }
