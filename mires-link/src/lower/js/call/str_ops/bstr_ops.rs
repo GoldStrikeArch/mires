@@ -613,6 +613,17 @@ impl JsCx<'_> {
             return Ok(Some(Lowered::Value(std::mem::take(prelude), some_val)));
         }
         if s_known_ascii {
+            let use_bstr_slice = self.opts.is_optimized();
+            let make_slice = |base: Expr, args: Vec<Expr>, statically_short: bool| {
+                if use_bstr_slice && !statically_short {
+                    let mut call_args = Vec::with_capacity(args.len() + 1);
+                    call_args.push(base);
+                    call_args.extend(args);
+                    shim_call(ShimHelper::BstrSlice, call_args)
+                } else {
+                    jsast::method_call(base, "slice", args)
+                }
+            };
             let (cond, sub) = match shape {
                 StrRange::Full => unreachable!("handled above"),
                 StrRange::From { start, .. } => (
@@ -625,36 +636,47 @@ impl JsCx<'_> {
                             jsast::member(s.clone(), "length"),
                         ),
                     ),
-                    jsast::method_call(s, "slice", vec![start]),
+                    make_slice(s, vec![start], false),
                 ),
-                StrRange::To { end, .. } => (
-                    jsast::binary(
-                        jsast::BinOp::And,
-                        jsast::binary(jsast::BinOp::Ge, end.clone(), jsast::num(0)),
-                        jsast::binary(
-                            jsast::BinOp::Le,
-                            end.clone(),
-                            jsast::member(s.clone(), "length"),
-                        ),
-                    ),
-                    jsast::method_call(s, "slice", vec![jsast::num(0), end]),
-                ),
-                StrRange::Bounds { start, end, .. } => (
-                    jsast::binary(
-                        jsast::BinOp::And,
+                StrRange::To { end, .. } => {
+                    let short =
+                        matches!(&end, Expr::Num(n) if n.is_finite() && *n >= 0.0 && *n <= 64.0);
+                    (
                         jsast::binary(
                             jsast::BinOp::And,
-                            jsast::binary(jsast::BinOp::Ge, start.clone(), jsast::num(0)),
-                            jsast::binary(jsast::BinOp::Le, start.clone(), end.clone()),
+                            jsast::binary(jsast::BinOp::Ge, end.clone(), jsast::num(0)),
+                            jsast::binary(
+                                jsast::BinOp::Le,
+                                end.clone(),
+                                jsast::member(s.clone(), "length"),
+                            ),
                         ),
+                        make_slice(s, vec![jsast::num(0), end], short),
+                    )
+                }
+                StrRange::Bounds { start, end, .. } => {
+                    let short = matches!(
+                        (&start, &end),
+                        (Expr::Num(a), Expr::Num(b))
+                            if a.is_finite() && b.is_finite() && *b >= *a && (*b - *a) <= 64.0
+                    );
+                    (
                         jsast::binary(
-                            jsast::BinOp::Le,
-                            end.clone(),
-                            jsast::member(s.clone(), "length"),
+                            jsast::BinOp::And,
+                            jsast::binary(
+                                jsast::BinOp::And,
+                                jsast::binary(jsast::BinOp::Ge, start.clone(), jsast::num(0)),
+                                jsast::binary(jsast::BinOp::Le, start.clone(), end.clone()),
+                            ),
+                            jsast::binary(
+                                jsast::BinOp::Le,
+                                end.clone(),
+                                jsast::member(s.clone(), "length"),
+                            ),
                         ),
-                    ),
-                    jsast::method_call(s, "slice", vec![start, end]),
-                ),
+                        make_slice(s, vec![start, end], short),
+                    )
+                }
             };
             let Some(some_val) =
                 value::enum_value(table, self.interns, ty, some.0, vec![(some.1, sub)])

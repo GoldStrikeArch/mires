@@ -1502,6 +1502,7 @@ pub fn count_ident_reads_stmts(stmts: &[Stmt], target: &str) -> usize {
 }
 
 /// Tallies read occurrences of every identifier in `stmts` (excluding plain assignment LHS).
+#[cfg(test)]
 pub fn tally_ident_reads_stmts(stmts: &[Stmt]) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     IdentReadVisitor(|id: &str| *counts.entry(id.to_owned()).or_insert(0) += 1).visit_stmts(stmts);

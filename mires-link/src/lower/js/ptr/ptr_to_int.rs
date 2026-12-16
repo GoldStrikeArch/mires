@@ -2102,6 +2102,35 @@ impl<'a> JsCx<'a> {
             worklist.push((seed, AddrTrackState::DirectRef));
         }
 
+        let lookup_addr_free = |item: mires_object::jir::semantic::ItemId,
+                                link_name: mires_object::jir::interns::StrId,
+                                pre_idx: usize|
+         -> StdOpArgAddrMode {
+            let primary = match env.call_retargets.get(&item) {
+                Some(r) => r.as_str(),
+                None => match interns.str(link_name) {
+                    Some(s) => s,
+                    None => return StdOpArgAddrMode::MayObserveOrEscape,
+                },
+            };
+            let mode = env.heap().addr_free_ref_params.lookup(primary, pre_idx);
+            if !matches!(mode, StdOpArgAddrMode::MayObserveOrEscape) {
+                return mode;
+            }
+            // `abi_flat` retargets internal calls to private `$f$abiN` clones whose
+            // semantic bodies preserve their source function's pre-ABI parameter address
+            // behavior; `addr_free_ref_params` is keyed by the pre-ABI source name.
+            if let Some(retarget) = env.call_retargets.get(&item) {
+                if let Some(source) = env.abi_plan().and_then(|abi| abi.clones().get(retarget)) {
+                    return env
+                        .heap()
+                        .addr_free_ref_params
+                        .lookup(source.as_str(), pre_idx);
+                }
+            }
+            StdOpArgAddrMode::MayObserveOrEscape
+        };
+
         let check_call = |op: &Op,
                           cur: ValueId,
                           input_state: AddrTrackState,
@@ -2152,14 +2181,7 @@ impl<'a> JsCx<'a> {
                                 let RCallee::Direct { item, link_name } = callee else {
                                     return false;
                                 };
-                                let callee_str = match env.call_retargets.get(item) {
-                                    Some(r) => r.as_str(),
-                                    None => match interns.str(*link_name) {
-                                        Some(s) => s,
-                                        None => return false,
-                                    },
-                                };
-                                env.heap().addr_free_ref_params.lookup(callee_str, pre_idx)
+                                lookup_addr_free(*item, *link_name, pre_idx)
                             }
                             other => other,
                         }
@@ -2176,14 +2198,7 @@ impl<'a> JsCx<'a> {
                             },
                             None => arg_idx,
                         };
-                        let callee_str = match env.call_retargets.get(item) {
-                            Some(r) => r.as_str(),
-                            None => match interns.str(*link_name) {
-                                Some(s) => s,
-                                None => return false,
-                            },
-                        };
-                        env.heap().addr_free_ref_params.lookup(callee_str, pre_idx)
+                        lookup_addr_free(*item, *link_name, pre_idx)
                     }
                     CallSemantic::GlobalAllocator
                     | CallSemantic::RawParts
@@ -2315,15 +2330,22 @@ impl<'a> JsCx<'a> {
                                 if path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
                                     // Drops an inner loaded pointer target (separate allocation).
                                 } else {
-                                    let callee_str = match env.call_retargets.get(&drop_ref.item) {
-                                        Some(r) => r.as_str(),
-                                        None => match interns.str(drop_ref.link_name) {
-                                            Some(s) => s,
+                                    let pre_idx = match env
+                                        .abi_plan()
+                                        .and_then(|abi| abi.call_signature(drop_ref.item))
+                                    {
+                                        Some(sig) => match sig.pre_abi_param_index(0) {
+                                            Some(i) => i,
                                             None => return true,
                                         },
+                                        None => 0,
                                     };
                                     if matches!(
-                                        env.heap().addr_free_ref_params.lookup(callee_str, 0),
+                                        lookup_addr_free(
+                                            drop_ref.item,
+                                            drop_ref.link_name,
+                                            pre_idx,
+                                        ),
                                         StdOpArgAddrMode::MayObserveOrEscape
                                     ) {
                                         return true;

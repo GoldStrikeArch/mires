@@ -246,17 +246,39 @@ pub(super) fn run_speed_post_opts_with_mode(
         });
     }
 
+    if !extra_decls.is_empty() {
+        prepend_decls(body, std::mem::take(&mut extra_decls));
+        changed = true;
+    }
+
     // 2b. Inline zero-alloc `$w` fast path for remaining non-hoisted `__rt.unwindow` accesses.
     if speed_first && features.has_unwindow {
         changed |= crate::profile::time("post_opt.unwindow_fast", || {
-            dce_copy::inline_unwindow_fast_path(body)
+            dce_copy::inline_unwindow_fast_path(body, &local_names)
         });
     }
 
     // 3. Clean up dead pure local assignments and single-write copies inside loops.
     if features.has_loop {
-        changed |= crate::profile::time("post_opt.cleanup_loop_copies", || {
+        let loop_copies_changed = crate::profile::time("post_opt.cleanup_loop_copies", || {
             dce_copy::cleanup_dead_local_assigns(body, &local_names)
+        });
+        if loop_copies_changed {
+            changed = true;
+            // Single-write loop copy substitution (`p = obj; q = "field"` -> `obj["field"]`)
+            // can expose dead write-only fields, fresh TypedArray zero-fill loops, and
+            // single-field object wrappers that Step 1 could not see before substitution.
+            changed |= crate::profile::time("post_opt.fold_const_post_copy", || {
+                dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names)
+            });
+        }
+    }
+
+    // 3b. Sink single-use 1-byte pointer-offset `{ $b, $o [, $s] }` allocations into cold `else`
+    //     fallbacks of guarded byte `copy_nonoverlapping` / `read_unaligned` fast paths.
+    if speed_first && features.has_if {
+        changed |= crate::profile::time("post_opt.sink_byte_offset", || {
+            dce_copy::sink_guarded_byte_offset_allocs(body, &local_names)
         });
     }
 
@@ -279,10 +301,6 @@ pub(super) fn run_speed_post_opts_with_mode(
         });
     }
 
-    if !extra_decls.is_empty() {
-        prepend_decls(body, extra_decls);
-        changed = true;
-    }
     changed
 }
 

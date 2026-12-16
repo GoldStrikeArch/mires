@@ -84,7 +84,7 @@ impl Intrinsic<'_, '_> {
             && !count_is_one
             && self.can_inline_guarded_byte_copy_nonoverlapping(source, target, pointee)
         {
-            return self.inline_guarded_byte_copy_nonoverlapping(source, pointee, dst, src);
+            return self.inline_guarded_byte_copy_nonoverlapping(source, target, pointee, dst, src);
         }
         let count = self.arg(2)?;
         Ok(Outcome::Done(self.cx.ptr_copy(
@@ -521,6 +521,7 @@ impl Intrinsic<'_, '_> {
     fn inline_guarded_byte_copy_nonoverlapping(
         &mut self,
         source: usize,
+        target: usize,
         pointee: TypeId,
         dst: Expr,
         src: Expr,
@@ -549,11 +550,25 @@ impl Intrinsic<'_, '_> {
             self.temp(count)
         };
         let mut body = Vec::new();
-        let (dst_unwrapped, dst_wrapper) =
-            self.unwrap_dst_slice_wrapper(dst, &src, &n, const_count, signed, needs_blk_check);
+        let (dst_unwrapped, dst_wrapper) = self.unwrap_dst_slice_wrapper(
+            dst,
+            target,
+            &src,
+            &n,
+            DstSliceUnwrapCfg {
+                const_count,
+                signed,
+                needs_blk_check,
+            },
+        );
+        let dst_input = if dst_wrapper.is_none() {
+            self.unwrap_byte_offset_input(dst_unwrapped, target, &[&src, &n])
+        } else {
+            dst_unwrapped
+        };
         let mut dst_ep = build_guarded_byte_endpoint(
             self.cx,
-            dst_unwrapped,
+            dst_input,
             &n,
             const_count,
             ta_ctor,
@@ -620,57 +635,17 @@ impl Intrinsic<'_, '_> {
             return Ok(Outcome::Done(body));
         }
 
-        let ssa_fresh_src = const_count.is_some_and(|c| {
-            self.args
-                .get(source)
-                .is_some_and(|&v| is_fresh_local_byte_array_val(self.cx, v, c, signed))
-        });
-        let (sb, soff, src_fallback, src_guard) = if ssa_fresh_src {
-            if let Some((sb_raw, _)) =
-                super::unwrap_safe_slot(&src).filter(|(_, o)| is_zero_expr(o))
-            {
-                let sb = if matches!(sb_raw, Expr::Ident(_)) {
-                    sb_raw
-                } else {
-                    let (bind, id) = self.cx.temp(sb_raw);
-                    body.push(bind);
-                    id
-                };
-                let fb = ptr::slot(sb.clone(), jsast::num(0));
-                (sb, jsast::num(0), fb, None)
-            } else if matches!(&src, Expr::Ident(_)) {
-                let (bind, sb) = self.cx.temp(ptr::slot_buf(src.clone()));
-                body.push(bind);
-                let fb = ptr::slot(sb.clone(), jsast::num(0));
-                (sb, jsast::num(0), fb, None)
-            } else {
-                let src_ep = build_guarded_byte_endpoint(
-                    self.cx,
-                    src,
-                    &n,
-                    const_count,
-                    ta_ctor,
-                    false,
-                    needs_blk_check,
-                    false,
-                    &mut body,
-                );
-                (src_ep.buf, src_ep.off, src_ep.fallback, Some(src_ep.guard))
-            }
-        } else {
-            let src_ep = build_guarded_byte_endpoint(
-                self.cx,
-                src,
-                &n,
-                const_count,
-                ta_ctor,
-                false,
-                needs_blk_check,
-                false,
-                &mut body,
-            );
-            (src_ep.buf, src_ep.off, src_ep.fallback, Some(src_ep.guard))
-        };
+        let (sb, soff, src_fallback, src_guard) = self.lower_guarded_byte_src(
+            source,
+            src,
+            &dst_ep.fallback,
+            &n,
+            const_count,
+            signed,
+            ta_ctor,
+            needs_blk_check,
+            &mut body,
+        );
 
         let mut fast_cond = match src_guard {
             Some(sg) => jsast::binary(BinOp::And, dst_ep.guard, sg),
@@ -777,6 +752,64 @@ impl Intrinsic<'_, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "src endpoint helper threading copy count, TA ctor, signedness, and blk check flags"
+    )]
+    fn lower_guarded_byte_src(
+        &mut self,
+        source: usize,
+        src: Expr,
+        dst_fallback: &Expr,
+        n: &Expr,
+        const_count: Option<u32>,
+        signed: bool,
+        ta_ctor: &str,
+        needs_blk_check: bool,
+        body: &mut Vec<Stmt>,
+    ) -> (Expr, Expr, Expr, Option<Expr>) {
+        let ssa_fresh_src = const_count.is_some_and(|c| {
+            self.args
+                .get(source)
+                .is_some_and(|&v| is_fresh_local_byte_array_val(self.cx, v, c, signed))
+        });
+        if ssa_fresh_src {
+            if let Some((sb_raw, _)) =
+                super::unwrap_safe_slot(&src).filter(|(_, o)| is_zero_expr(o))
+            {
+                let sb = if matches!(sb_raw, Expr::Ident(_)) {
+                    sb_raw
+                } else {
+                    let (bind, id) = self.cx.temp(sb_raw);
+                    body.push(bind);
+                    id
+                };
+                let fb = ptr::slot(sb.clone(), jsast::num(0));
+                return (sb, jsast::num(0), fb, None);
+            }
+            if matches!(&src, Expr::Ident(_)) {
+                let (bind, sb) = self.cx.temp(ptr::slot_buf(src));
+                body.push(bind);
+                let fb = ptr::slot(sb.clone(), jsast::num(0));
+                return (sb, jsast::num(0), fb, None);
+            }
+        }
+        let src_input =
+            self.unwrap_byte_offset_input(GuardedByteInput::Slot(src), source, &[dst_fallback, n]);
+        let src_ep = build_guarded_byte_endpoint(
+            self.cx,
+            src_input,
+            n,
+            const_count,
+            ta_ctor,
+            false,
+            needs_blk_check,
+            false,
+            body,
+        );
+        (src_ep.buf, src_ep.off, src_ep.fallback, Some(src_ep.guard))
+    }
+
     fn take_prelude_fresh_array_elems(
         &mut self,
         src: &Expr,
@@ -870,12 +903,16 @@ impl Intrinsic<'_, '_> {
     fn unwrap_dst_slice_wrapper(
         &mut self,
         dst: Expr,
+        target: usize,
         src: &Expr,
         n: &Expr,
-        const_count: Option<u32>,
-        signed: bool,
-        needs_blk_check: bool,
-    ) -> (Expr, Option<DstSliceWrapper>) {
+        cfg: DstSliceUnwrapCfg,
+    ) -> (GuardedByteInput, Option<DstSliceWrapper>) {
+        let DstSliceUnwrapCfg {
+            const_count,
+            signed,
+            needs_blk_check,
+        } = cfg;
         // Soundness: when `const_count` is `None`, the outer `if (n > 0)` skips both fast and
         // fallback branches on `n === 0`. Only bypass `slice_from_parts(p, len, tag)` when either
         // `const_count > 0` (body always executes, so invalid `p` enters fallback) or
@@ -887,6 +924,10 @@ impl Intrinsic<'_, '_> {
                     && w.len == *n
                     && w.pod_field_byte_len.as_ref().is_none_or(|l| l == n))
         };
+        let target_is_byte_offset = self
+            .args
+            .get(target)
+            .is_some_and(|&v| ssa_is_one_byte_offset(self.cx, v));
         if let Some((inner_p, wrapper)) = match_slice_wrapper_expr(&dst, signed, needs_blk_check) {
             if len_safe(&wrapper)
                 && jsast::is_droppable(&wrapper.len)
@@ -895,41 +936,80 @@ impl Intrinsic<'_, '_> {
                     .as_ref()
                     .is_none_or(jsast::is_droppable)
             {
-                return (inner_p, Some(wrapper));
+                let input = if target_is_byte_offset {
+                    if let Some((base, delta, keep_scale)) = match_one_byte_ptr_add_expr(&inner_p) {
+                        GuardedByteInput::ByteOffset(DeferredByteOffset {
+                            base,
+                            delta,
+                            keep_scale,
+                        })
+                    } else {
+                        GuardedByteInput::Slot(inner_p)
+                    }
+                } else {
+                    GuardedByteInput::Slot(inner_p)
+                };
+                return (input, Some(wrapper));
             }
-            return (dst, None);
+            return (GuardedByteInput::Slot(dst), None);
         }
         let Expr::Ident(ref t_name) = dst else {
-            return (dst, None);
+            return (GuardedByteInput::Slot(dst), None);
         };
         let Some(idx) = find_unique_prelude_temp(&self.prelude, t_name) else {
-            return (dst, None);
+            return (GuardedByteInput::Slot(dst), None);
         };
         if expr_mentions_ident(src, t_name) || expr_mentions_ident(n, t_name) {
-            return (dst, None);
+            return (GuardedByteInput::Slot(dst), None);
         }
         let Some(rhs) = match_prelude_temp_assign(&self.prelude[idx], t_name) else {
-            return (dst, None);
+            return (GuardedByteInput::Slot(dst), None);
         };
         let Some((inner_p, mut wrapper)) = match_slice_wrapper_expr(rhs, signed, needs_blk_check)
         else {
-            return (dst, None);
+            return (GuardedByteInput::Slot(dst), None);
         };
         if !len_safe(&wrapper) {
-            return (dst, None);
+            return (GuardedByteInput::Slot(dst), None);
         }
         let has_trailing = idx + 1 < self.prelude.len();
         let mut replacement = Vec::new();
-        let p_expr = if matches!(&inner_p, Expr::Ident(_))
-            || (!has_trailing
-                && super::unwrap_safe_slot(&inner_p)
-                    .is_some_and(|(b, o)| matches!(b, Expr::Ident(_)) && is_ta_copy_atom(&o)))
-        {
-            inner_p
+        let input = if target_is_byte_offset && match_one_byte_ptr_add_expr(&inner_p).is_some() {
+            let (base_raw, delta_raw, keep_scale) =
+                match_one_byte_ptr_add_expr(&inner_p).expect("checked above");
+            let base = if matches!(&base_raw, Expr::Ident(_)) {
+                base_raw
+            } else {
+                let (bind, id) = self.cx.temp(base_raw);
+                replacement.push(bind);
+                id
+            };
+            let delta =
+                if is_ta_copy_atom(&delta_raw) && (!has_trailing || is_mem_free_pure(&delta_raw)) {
+                    delta_raw
+                } else {
+                    let (bind, id) = self.cx.temp(delta_raw);
+                    replacement.push(bind);
+                    id
+                };
+            GuardedByteInput::ByteOffset(DeferredByteOffset {
+                base,
+                delta,
+                keep_scale,
+            })
         } else {
-            let (bind, id) = self.cx.temp(inner_p);
-            replacement.push(bind);
-            id
+            let p_expr = if matches!(&inner_p, Expr::Ident(_))
+                || (!has_trailing
+                    && super::unwrap_safe_slot(&inner_p)
+                        .is_some_and(|(b, o)| matches!(b, Expr::Ident(_)) && is_ta_copy_atom(&o)))
+            {
+                inner_p
+            } else {
+                let (bind, id) = self.cx.temp(inner_p);
+                replacement.push(bind);
+                id
+            };
+            GuardedByteInput::Slot(p_expr)
         };
         if !is_ta_copy_atom(&wrapper.len)
             && (!jsast::is_droppable(&wrapper.len)
@@ -952,7 +1032,279 @@ impl Intrinsic<'_, '_> {
             wrapper.pod_field_byte_len = Some(pfb_len);
         }
         self.prelude.splice(idx..=idx, replacement);
-        (p_expr, Some(wrapper))
+        (input, Some(wrapper))
+    }
+
+    /// When SSA proves `arg_idx` originates from a 1-byte `BinaryOp::Offset` (`ptr.add(delta)`),
+    /// unwraps the eagerly lowered `{ $b: p.$b, $o: p.$o + d [, $s: p.$s] }` wrapper (inline or
+    /// unique prelude temp) so `build_guarded_byte_endpoint` validates `p` directly and only
+    /// allocates the offset object in the cold fallback branch.
+    fn unwrap_byte_offset_input(
+        &mut self,
+        input: GuardedByteInput,
+        arg_idx: usize,
+        others: &[&Expr],
+    ) -> GuardedByteInput {
+        let GuardedByteInput::Slot(expr) = input else {
+            return input;
+        };
+        if !self
+            .args
+            .get(arg_idx)
+            .is_some_and(|&v| ssa_is_one_byte_offset(self.cx, v))
+        {
+            return GuardedByteInput::Slot(expr);
+        }
+        if let Some((base, delta, keep_scale)) = match_one_byte_ptr_add_expr(&expr) {
+            return GuardedByteInput::ByteOffset(DeferredByteOffset {
+                base,
+                delta,
+                keep_scale,
+            });
+        }
+        let Expr::Ident(ref t_name) = expr else {
+            return GuardedByteInput::Slot(expr);
+        };
+        let Some(idx) = find_unique_prelude_temp(&self.prelude, t_name) else {
+            return GuardedByteInput::Slot(expr);
+        };
+        if others.iter().any(|e| expr_mentions_ident(e, t_name)) {
+            return GuardedByteInput::Slot(expr);
+        }
+        let Some(rhs) = match_prelude_temp_assign(&self.prelude[idx], t_name) else {
+            return GuardedByteInput::Slot(expr);
+        };
+        let Some((base_raw, delta_raw, keep_scale)) = match_one_byte_ptr_add_expr(rhs) else {
+            return GuardedByteInput::Slot(expr);
+        };
+        let has_trailing = idx + 1 < self.prelude.len();
+        let mut replacement = Vec::new();
+        let base = if matches!(&base_raw, Expr::Ident(_)) {
+            base_raw
+        } else {
+            let (bind, id) = self.cx.temp(base_raw);
+            replacement.push(bind);
+            id
+        };
+        let delta =
+            if is_ta_copy_atom(&delta_raw) && (!has_trailing || is_mem_free_pure(&delta_raw)) {
+                delta_raw
+            } else {
+                let (bind, id) = self.cx.temp(delta_raw);
+                replacement.push(bind);
+                id
+            };
+        self.prelude.splice(idx..=idx, replacement);
+        GuardedByteInput::ByteOffset(DeferredByteOffset {
+            base,
+            delta,
+            keep_scale,
+        })
+    }
+}
+
+struct DstSliceUnwrapCfg {
+    const_count: Option<u32>,
+    signed: bool,
+    needs_blk_check: bool,
+}
+
+struct DeferredByteOffset {
+    base: Expr,
+    delta: Expr,
+    keep_scale: bool,
+}
+
+impl DeferredByteOffset {
+    fn materialize(&self) -> Expr {
+        let mut fields = vec![
+            (ptr::BUF, jsast::member(self.base.clone(), ptr::BUF)),
+            (
+                ptr::OFF,
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::member(self.base.clone(), ptr::OFF),
+                    self.delta.clone(),
+                ),
+            ),
+        ];
+        if self.keep_scale {
+            fields.push((ptr::SCALE, jsast::member(self.base.clone(), ptr::SCALE)));
+        }
+        let obj = jsast::object_of(fields);
+        if matches!(self.delta, Expr::Num(n) if n != 0.0) {
+            obj
+        } else {
+            jsast::cond(
+                jsast::binary(BinOp::StrictEq, self.delta.clone(), jsast::num(0)),
+                self.base.clone(),
+                obj,
+            )
+        }
+    }
+}
+
+enum GuardedByteInput {
+    Slot(Expr),
+    ByteOffset(DeferredByteOffset),
+}
+
+fn ssa_is_one_byte_offset(cx: &JsCx<'_>, mut val: ValueId) -> bool {
+    let table = cx.table;
+    for _ in 0..8 {
+        let Some(op) = cx.def_of(val) else {
+            return false;
+        };
+        let cur_ty = cx.func.values[val].ty;
+        match &op.kind {
+            OpKind::Copy(u) | OpKind::Move(u) => val = *u,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                v,
+                ..
+            } => val = *v,
+            OpKind::Aggregate { ty, fields, .. }
+                if table
+                    .get(*ty)
+                    .and_then(|d| d.js.transparent)
+                    .is_some_and(|tf| {
+                        fields.get(tf.field as usize).is_some()
+                            && table.peeled(*ty)
+                                == table.peeled(cx.func.values[fields[tf.field as usize]].ty)
+                    }) =>
+            {
+                let fi = table.get(*ty).and_then(|d| d.js.transparent).unwrap().field as usize;
+                val = fields[fi];
+            }
+            OpKind::Aggregate { ty, fields, .. }
+                if fields.len() == 1
+                    && table.peeled(*ty) == table.peeled(cx.func.values[fields[0]].ty) =>
+            {
+                val = fields[0];
+            }
+            OpKind::Field { base, field, .. }
+                if (*field == 0
+                    || table
+                        .get(cx.func.values[*base].ty)
+                        .and_then(|d| d.js.transparent)
+                        .is_some_and(|tf| tf.field == *field))
+                    && table.peeled(cur_ty) == table.peeled(cx.func.values[*base].ty) =>
+            {
+                val = *base;
+            }
+            OpKind::SliceView { ptr, .. } => val = *ptr,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                r,
+                ..
+            } => {
+                let ptr_ty = table.peeled(cx.func.values[*l].ty);
+                let r_ty = cx.func.values[*r].ty;
+                return value::pointee_of(table, ptr_ty).and_then(|pt| value::size_of(table, pt))
+                    == Some(1)
+                    && !table.is_indirect(r_ty)
+                    && table.int_info(r_ty).is_some_and(|(_, bits)| bits <= 32);
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if matches!(cx.interns.str(*name), Some("offset" | "arith_offset"))
+                    && args.len() >= 2 =>
+            {
+                let ptr_ty = table.peeled(cx.func.values[args[0]].ty);
+                let r_ty = cx.func.values[args[1]].ty;
+                return value::pointee_of(table, ptr_ty).and_then(|pt| value::size_of(table, pt))
+                    == Some(1)
+                    && !table.is_indirect(r_ty)
+                    && table.int_info(r_ty).is_some_and(|(_, bits)| bits <= 32);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_pure_offset_base(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Member(obj, _) => is_pure_offset_base(obj),
+        _ => false,
+    }
+}
+
+fn match_one_byte_ptr_add_obj<'a>(
+    fields: &'a [(String, Expr)],
+    expected_base: Option<&Expr>,
+    expected_delta: Option<&Expr>,
+) -> Option<(&'a Expr, &'a Expr, bool)> {
+    let keep_scale = match fields.len() {
+        2 => false,
+        3 => true,
+        _ => return None,
+    };
+    let buf = fields.iter().find(|(k, _)| k == ptr::BUF).map(|(_, v)| v)?;
+    let off = fields.iter().find(|(k, _)| k == ptr::OFF).map(|(_, v)| v)?;
+    let Expr::Member(base, b_prop) = buf else {
+        return None;
+    };
+    if b_prop != ptr::BUF || !is_pure_offset_base(base) {
+        return None;
+    }
+    if let Some(exp) = expected_base {
+        if base.as_ref() != exp {
+            return None;
+        }
+    }
+    let Expr::Binary(BinOp::Add, off_lhs, delta) = off else {
+        return None;
+    };
+    if !matches!(off_lhs.as_ref(), Expr::Member(o_base, o_prop) if o_prop == ptr::OFF && o_base == base)
+    {
+        return None;
+    }
+    if let Some(exp_d) = expected_delta {
+        if delta.as_ref() != exp_d {
+            return None;
+        }
+    } else if !matches!(delta.as_ref(), Expr::Num(n) if n.is_finite() && *n != 0.0) {
+        return None;
+    }
+    if keep_scale {
+        let scale = fields
+            .iter()
+            .find(|(k, _)| k == ptr::SCALE)
+            .map(|(_, v)| v)?;
+        if !matches!(scale, Expr::Member(s_base, s_prop) if s_prop == ptr::SCALE && s_base == base)
+        {
+            return None;
+        }
+    }
+    Some((base.as_ref(), delta.as_ref(), keep_scale))
+}
+
+fn match_one_byte_ptr_add_expr(expr: &Expr) -> Option<(Expr, Expr, bool)> {
+    match expr {
+        Expr::Cond(cond, then_expr, else_expr) => {
+            let Expr::Binary(BinOp::StrictEq, delta_cond, zero) = cond.as_ref() else {
+                return None;
+            };
+            if !is_zero_expr(zero)
+                || !is_pure_offset_base(then_expr)
+                || !is_mem_free_pure(delta_cond)
+            {
+                return None;
+            }
+            let Expr::Object(fields) = else_expr.as_ref() else {
+                return None;
+            };
+            let (base, delta, keep_scale) =
+                match_one_byte_ptr_add_obj(fields, Some(then_expr), Some(delta_cond))?;
+            Some((base.clone(), delta.clone(), keep_scale))
+        }
+        Expr::Object(fields) => {
+            let (base, delta, keep_scale) = match_one_byte_ptr_add_obj(fields, None, None)?;
+            Some((base.clone(), delta.clone(), keep_scale))
+        }
+        _ => None,
     }
 }
 
@@ -1437,13 +1789,120 @@ struct GuardedByteEndpoint {
     blk_id: Option<Expr>,
 }
 
+fn build_guarded_slot_obj_check(slot: &Expr, check_elem_size: bool) -> Expr {
+    let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
+    let mut no_tags = and(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(slot.clone(), ptr::SCALE),
+            jsast::undefined(),
+        ),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(slot.clone(), ptr::WINDOW),
+            jsast::undefined(),
+        ),
+    );
+    if check_elem_size {
+        no_tags = and(
+            no_tags,
+            jsast::binary(
+                BinOp::StrictEq,
+                ptr::prop(slot.clone(), ptr::PtrProp::ElemSize),
+                jsast::undefined(),
+            ),
+        );
+    }
+    and(
+        and(
+            jsast::binary(BinOp::StrictNe, slot.clone(), jsast::null()),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, slot.clone()),
+                jsast::string("object"),
+            ),
+        ),
+        no_tags,
+    )
+}
+
+fn build_guarded_blk_check(
+    cx: &mut JsCx<'_>,
+    buf: &Expr,
+    needs_blk_check: bool,
+) -> (Expr, Option<Expr>) {
+    let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
+    let rt_prop = |name: &str| jsast::member(jsast::id("__rt"), name);
+    if !needs_blk_check {
+        let not_retyped = jsast::binary(
+            BinOp::StrictNe,
+            jsast::index(buf.clone(), rt_prop("_retyped")),
+            Expr::Bool(true),
+        );
+        return (not_retyped, None);
+    }
+    let blk_var = cx.alloc_temp();
+    let blk = jsast::id(blk_var.clone());
+    let not_freed_or_retyped = and(
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::index(buf.clone(), rt_prop("_freed")),
+            Expr::Bool(true),
+        ),
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::index(buf.clone(), rt_prop("_retyped")),
+            Expr::Bool(true),
+        ),
+    );
+    let blk_live = and(
+        and(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(blk.clone(), "es"),
+                jsast::num(1),
+            ),
+            jsast::binary(
+                BinOp::Or,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(blk.clone(), "typed"),
+                    jsast::undefined(),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(blk.clone(), "typed"),
+                    buf.clone(),
+                ),
+            ),
+        ),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(blk.clone(), "split"),
+            jsast::undefined(),
+        ),
+    );
+    let blk_check = jsast::seq(vec![
+        jsast::assign(
+            jsast::AssignTarget::ident(blk_var),
+            shim_call(ShimHelper::BlkGet, vec![buf.clone()]),
+        ),
+        jsast::cond(
+            jsast::binary(BinOp::StrictEq, blk.clone(), jsast::undefined()),
+            not_freed_or_retyped,
+            blk_live,
+        ),
+    ]);
+    (blk_check, Some(blk))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single-endpoint guard builder threading slot, bounds, TA ctor, and heap/profile flags"
 )]
 fn build_guarded_byte_endpoint(
     cx: &mut JsCx<'_>,
-    expr: Expr,
+    input: GuardedByteInput,
     n: &Expr,
     const_count: Option<u32>,
     ta_ctor: &str,
@@ -1455,74 +1914,76 @@ fn build_guarded_byte_endpoint(
     let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
     let rt_prop = |name: &str| jsast::member(jsast::id("__rt"), name);
 
-    let (buf, off, fallback, slot_prefix) =
-        if let Some((b_raw, o_raw)) = super::unwrap_safe_slot(&expr) {
-            let b = if matches!(b_raw, Expr::Ident(_)) {
-                b_raw
+    let (buf, off, fallback, slot_prefix) = match input {
+        GuardedByteInput::Slot(expr) => {
+            if let Some((b_raw, o_raw)) = super::unwrap_safe_slot(&expr) {
+                let b = if matches!(b_raw, Expr::Ident(_)) {
+                    b_raw
+                } else {
+                    let (bind, id) = cx.temp(b_raw);
+                    body.push(bind);
+                    id
+                };
+                let o = if is_ta_copy_atom(&o_raw) {
+                    o_raw
+                } else {
+                    let (bind, id) = cx.temp(o_raw);
+                    body.push(bind);
+                    id
+                };
+                let fb = ptr::slot(b.clone(), o.clone());
+                (b, o, fb, None)
             } else {
-                let (bind, id) = cx.temp(b_raw);
+                let slot = if matches!(expr, Expr::Ident(_)) {
+                    expr
+                } else {
+                    let (bind, id) = cx.temp(expr);
+                    body.push(bind);
+                    id
+                };
+                let buf_var = cx.alloc_temp();
+                let off_var = cx.alloc_temp();
+                let is_slot_obj = build_guarded_slot_obj_check(&slot, check_elem_size);
+                (
+                    jsast::id(buf_var.clone()),
+                    jsast::id(off_var.clone()),
+                    slot.clone(),
+                    Some((slot, buf_var, off_var, is_slot_obj, None)),
+                )
+            }
+        }
+        GuardedByteInput::ByteOffset(deferred) => {
+            let slot = if matches!(deferred.base, Expr::Ident(_)) {
+                deferred.base
+            } else {
+                let (bind, id) = cx.temp(deferred.base);
                 body.push(bind);
                 id
             };
-            let o = if is_ta_copy_atom(&o_raw) {
-                o_raw
+            let delta = if is_ta_copy_atom(&deferred.delta) {
+                deferred.delta
             } else {
-                let (bind, id) = cx.temp(o_raw);
-                body.push(bind);
-                id
-            };
-            let fb = ptr::slot(b.clone(), o.clone());
-            (b, o, fb, None)
-        } else {
-            let slot = if matches!(expr, Expr::Ident(_)) {
-                expr
-            } else {
-                let (bind, id) = cx.temp(expr);
+                let (bind, id) = cx.temp(deferred.delta);
                 body.push(bind);
                 id
             };
             let buf_var = cx.alloc_temp();
             let off_var = cx.alloc_temp();
-            let mut no_tags = and(
-                jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::member(slot.clone(), ptr::SCALE),
-                    jsast::undefined(),
-                ),
-                jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::member(slot.clone(), ptr::WINDOW),
-                    jsast::undefined(),
-                ),
-            );
-            if check_elem_size {
-                no_tags = and(
-                    no_tags,
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        ptr::prop(slot.clone(), ptr::PtrProp::ElemSize),
-                        jsast::undefined(),
-                    ),
-                );
+            let is_slot_obj = build_guarded_slot_obj_check(&slot, check_elem_size);
+            let fb = DeferredByteOffset {
+                base: slot.clone(),
+                delta: delta.clone(),
+                keep_scale: deferred.keep_scale,
             }
-            let is_slot_obj = and(
-                and(
-                    jsast::binary(BinOp::StrictNe, slot.clone(), jsast::null()),
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::unary(UnOp::TypeOf, slot.clone()),
-                        jsast::string("object"),
-                    ),
-                ),
-                no_tags,
-            );
+            .materialize();
             (
                 jsast::id(buf_var.clone()),
                 jsast::id(off_var.clone()),
-                slot.clone(),
-                Some((slot, buf_var, off_var, is_slot_obj)),
+                fb,
+                Some((slot, buf_var, off_var, is_slot_obj, Some(delta))),
             )
-        };
+        }
+    };
 
     let is_ta = and(
         jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![buf.clone()]),
@@ -1557,23 +2018,29 @@ fn build_guarded_byte_endpoint(
     } else {
         jsast::binary(BinOp::Add, off.clone(), n.clone())
     };
+    let range_ok = and(
+        jsast::binary(BinOp::Ge, off.clone(), jsast::num(0)),
+        jsast::binary(
+            BinOp::Le,
+            off_plus_n.clone(),
+            jsast::member(buf.clone(), "length"),
+        ),
+    );
     let bounds_ok = if is_zero_expr(&off) {
         jsast::binary(BinOp::Le, off_plus_n, jsast::member(buf.clone(), "length"))
     } else {
         and(
-            and(
-                jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::unary(UnOp::TypeOf, off.clone()),
-                    jsast::string("number"),
-                ),
-                jsast::binary(BinOp::Ge, off.clone(), jsast::num(0)),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, off.clone()),
+                jsast::string("number"),
             ),
-            jsast::binary(BinOp::Le, off_plus_n, jsast::member(buf.clone(), "length")),
+            range_ok.clone(),
         )
     };
 
-    let mut guard = if let Some((slot, buf_var, off_var, is_slot_obj)) = slot_prefix {
+    let mut guard = if let Some((slot, buf_var, off_var, is_slot_obj, deferred_delta)) = slot_prefix
+    {
         let bind_buf = jsast::seq(vec![
             jsast::assign(
                 jsast::AssignTarget::ident(buf_var),
@@ -1581,84 +2048,46 @@ fn build_guarded_byte_endpoint(
             ),
             buf_ok,
         ]);
-        let bind_off = jsast::seq(vec![
-            jsast::assign(
-                jsast::AssignTarget::ident(off_var),
-                jsast::member(slot, ptr::OFF),
-            ),
-            bounds_ok,
-        ]);
+        let bind_off = if let Some(delta) = deferred_delta {
+            // Check `typeof base.$o === "number"` BEFORE adding `delta` so non-numeric `$o`
+            // (`null + 4 === 4`, `true + 4 === 5`, `"k" + 4 === "k4"`) fails closed to fallback.
+            let add_and_check = jsast::seq(vec![
+                jsast::assign(
+                    jsast::AssignTarget::ident(off_var.clone()),
+                    jsast::binary(BinOp::Add, off.clone(), delta),
+                ),
+                range_ok,
+            ]);
+            jsast::seq(vec![
+                jsast::assign(
+                    jsast::AssignTarget::ident(off_var),
+                    jsast::member(slot, ptr::OFF),
+                ),
+                and(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, off.clone()),
+                        jsast::string("number"),
+                    ),
+                    add_and_check,
+                ),
+            ])
+        } else {
+            jsast::seq(vec![
+                jsast::assign(
+                    jsast::AssignTarget::ident(off_var),
+                    jsast::member(slot, ptr::OFF),
+                ),
+                bounds_ok,
+            ])
+        };
         and(and(is_slot_obj, bind_buf), bind_off)
     } else {
         and(buf_ok, bounds_ok)
     };
 
-    let blk_id = if needs_blk_check {
-        let blk_var = cx.alloc_temp();
-        let blk = jsast::id(blk_var.clone());
-        let not_freed_or_retyped = and(
-            jsast::binary(
-                BinOp::StrictNe,
-                jsast::index(buf.clone(), rt_prop("_freed")),
-                Expr::Bool(true),
-            ),
-            jsast::binary(
-                BinOp::StrictNe,
-                jsast::index(buf.clone(), rt_prop("_retyped")),
-                Expr::Bool(true),
-            ),
-        );
-        let blk_live = and(
-            and(
-                jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::member(blk.clone(), "es"),
-                    jsast::num(1),
-                ),
-                jsast::binary(
-                    BinOp::Or,
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::member(blk.clone(), "typed"),
-                        jsast::undefined(),
-                    ),
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::member(blk.clone(), "typed"),
-                        buf.clone(),
-                    ),
-                ),
-            ),
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::member(blk.clone(), "split"),
-                jsast::undefined(),
-            ),
-        );
-        let blk_check = jsast::seq(vec![
-            jsast::assign(
-                jsast::AssignTarget::ident(blk_var),
-                shim_call(ShimHelper::BlkGet, vec![buf.clone()]),
-            ),
-            jsast::cond(
-                jsast::binary(BinOp::StrictEq, blk.clone(), jsast::undefined()),
-                not_freed_or_retyped,
-                blk_live,
-            ),
-        ]);
-        guard = and(guard, blk_check);
-        Some(blk)
-    } else {
-        guard = and(
-            guard,
-            jsast::binary(
-                BinOp::StrictNe,
-                jsast::index(buf.clone(), rt_prop("_retyped")),
-                Expr::Bool(true),
-            ),
-        );
-        None
-    };
+    let (blk_guard, blk_id) = build_guarded_blk_check(cx, &buf, needs_blk_check);
+    guard = and(guard, blk_guard);
 
     GuardedByteEndpoint {
         buf,

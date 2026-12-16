@@ -216,12 +216,18 @@ impl<'a> JsCx<'a> {
                 let base = self.byte_view_base_expr(bv, src)?;
                 let off = self.byte_view_off_expr(src)?;
                 let len = self.byte_view_len_expr(src)?;
+                let statically_short =
+                    matches!(&len, Expr::Num(n) if n.is_finite() && *n >= 0.0 && *n <= 64.0);
                 let end = if matches!(off, Expr::Num(n) if n == 0.0) {
                     len
                 } else {
                     Self::unsigned_add(off.clone(), len)
                 };
-                Ok(jsast::method_call(base, "slice", vec![off, end]))
+                if self.opts.is_optimized() && self.bstr_enabled() && !statically_short {
+                    Ok(shim_call(ShimHelper::BstrSlice, vec![base, off, end]))
+                } else {
+                    Ok(jsast::method_call(base, "slice", vec![off, end]))
+                }
             }
             super::super::ByteView::ThinPtr { .. } => Err(decline(
                 OpClass::Place,
