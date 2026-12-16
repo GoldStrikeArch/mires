@@ -3988,9 +3988,17 @@ mod __fuzz_wasm_alloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let align = layout.align().max(1);
             let size = layout.size();
+            let base = unsafe { (*HEAP.0.get()).as_mut_ptr() as usize };
             let mut cur = NEXT.load(Ordering::Relaxed);
             loop {
-                let aligned = (cur + align - 1) & !(align - 1);
+                let Some(addr) = base.checked_add(cur) else {
+                    return ptr::null_mut();
+                };
+                let rem = addr & (align - 1);
+                let pad = if rem == 0 { 0 } else { align - rem };
+                let Some(aligned) = cur.checked_add(pad) else {
+                    return ptr::null_mut();
+                };
                 let end = match aligned.checked_add(size) {
                     Some(e) if e <= HEAP_SIZE => e,
                     _ => return ptr::null_mut(),
