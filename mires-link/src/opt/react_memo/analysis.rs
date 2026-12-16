@@ -662,19 +662,37 @@ pub(super) fn analyze_program(
         }
     }
 
+    // 2b. Propagate `must_call_react_hook` bottom-up on non-recursive singleton SCCs.
+    //     Unlike `calls_react_hook` (may-call), a function enters `must_call_react_hook` only when
+    //     every normal-return path executes a direct React hook or a callee already in
+    //     `must_call_react_hook`. Callers of conditionally-hooked wrappers (such as
+    //     `mires_react::hooks::use_state` while `SSR_ACTIVE` is live) must fail closed rather than
+    //     receiving an unguarded entry `react/compiler-runtime::c(N)` that crashes outside render.
+    let mut must_call_react_hook: BTreeSet<JsName> = BTreeSet::new();
+    for scc in &graph.sccs {
+        if scc.len() != 1 {
+            continue;
+        }
+        let name = &scc[0];
+        if graph.recursive(name) || !calls_react_hook.contains(name) {
+            continue;
+        }
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        if calls_hook_unconditionally(func, interns, &must_call_react_hook) {
+            must_call_react_hook.insert(name.clone());
+        }
+    }
+
     let unconditional_custom_hooks: BTreeSet<JsName> = live
         .iter()
         .filter(|name| {
-            calls_react_hook.contains(*name)
+            must_call_react_hook.contains(*name)
                 && !c0_anchors.contains_key(*name)
                 && !has_nonzero_cache.contains(*name)
                 && !graph.recursive(name)
                 && table.get(*name).is_some_and(|it| it.kind == ItemKind::Fn)
-                && matches!(
-                    (funcs.get(*name), interns_map.get(*name)),
-                    (Some(Ok(f)), Some(&ins))
-                        if calls_hook_unconditionally(f, ins, &calls_react_hook)
-                )
         })
         .cloned()
         .collect();

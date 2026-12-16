@@ -17635,3 +17635,372 @@ fn unbox_scalar_rewrites_boxnew_boxval_boxref_and_fails_closed_on_boxmut() {
             .any(|op| call_host_intrinsic(op, ins) == Some(HostIntrinsic::BoxNew)));
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end negative and positive SSR/conditional hook wrapper soundness test"
+)]
+fn conditional_hook_wrapper_blocks_unconditional_custom_hook_memo() {
+    let mut interns = base_interns();
+    let use_state_bytes = interns.intern_bytes(&encode_extern("react", "useState"));
+    let s_use_state = interns.intern_str("useState");
+    let s_cond_wrap = interns.intern_str("cond_use_state");
+    let s_uncond_wrap = interns.intern_str("uncond_use_state");
+    let s_compute = interns.intern_str("nontrivial_compute");
+
+    let cond_wrap_id = ItemId {
+        definition: synthetic_def(1),
+        instantiation: 0,
+    };
+    let uncond_wrap_id = ItemId {
+        definition: synthetic_def(2),
+        instantiation: 0,
+    };
+    let compute_id = ItemId {
+        definition: synthetic_def(3),
+        instantiation: 0,
+    };
+    let ssr_caller_id = ItemId {
+        definition: synthetic_def(4),
+        instantiation: 0,
+    };
+    let client_hook_id = ItemId {
+        definition: synthetic_def(5),
+        instantiation: 0,
+    };
+    let react_hook_id = ItemId {
+        definition: synthetic_def(6),
+        instantiation: 0,
+    };
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    // 1. `nontrivial_compute(x: u32) -> u32`: render-pure loop so `nontrivial_fn` marks it.
+    let mut cb = FuncBuilder::new(compute_id, mk_sig(vec![U32], U32));
+    let ce = FuncBuilder::ENTRY;
+    let cx = cb.param(U32, O);
+    let cloop = cb.block();
+    let cexit = cb.block();
+    cb.terminate(
+        ce,
+        RTerm::Goto(BlockTarget {
+            block: cloop,
+            args: vec![cx],
+        }),
+    );
+    let ci = cb.block_param(cloop, U32, O);
+    let czero = cb.op(
+        cloop,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        U32,
+        O,
+    );
+    let cone = cb.op(
+        cloop,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        U32,
+        O,
+    );
+    let cdec = cb.op(
+        cloop,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: ci,
+            r: cone,
+            ty: U32,
+        },
+        U32,
+        O,
+    );
+    let cdone = cb.op(
+        cloop,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: ci,
+            r: czero,
+            ty: U32,
+        },
+        BOOL,
+        O,
+    );
+    cb.terminate(
+        cloop,
+        RTerm::Switch {
+            scrut: cdone,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase {
+                value: 1,
+                target: BlockTarget {
+                    block: cexit,
+                    args: vec![ci],
+                },
+            }],
+            default: BlockTarget {
+                block: cloop,
+                args: vec![cdec],
+            },
+        },
+    );
+    let cres = cb.block_param(cexit, U32, O);
+    cb.terminate(cexit, RTerm::Return(Some(cres)));
+    let compute_fn = cb
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect("compute verifies");
+
+    // 2. `cond_use_state(ssr_active: bool) -> u32`: calls React `useState` ONLY when `!ssr_active`
+    //    (models `mires_react::hooks::use_state` while `SSR_ACTIVE` is live).
+    let mut cwb = FuncBuilder::new(cond_wrap_id, mk_sig(vec![BOOL], U32));
+    let cwe = FuncBuilder::ENTRY;
+    let flag = cwb.param(BOOL, O);
+    let ssr_bb = cwb.block();
+    let react_bb = cwb.block();
+    cwb.terminate(
+        cwe,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase {
+                value: 1,
+                target: BlockTarget {
+                    block: ssr_bb,
+                    args: vec![],
+                },
+            }],
+            default: BlockTarget {
+                block: react_bb,
+                args: vec![],
+            },
+        },
+    );
+    let ssr_val = cwb.op(
+        ssr_bb,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        U32,
+        O,
+    );
+    cwb.terminate(ssr_bb, RTerm::Return(Some(ssr_val)));
+    let init_val = cwb.op(
+        react_bb,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        U32,
+        O,
+    );
+    let _hook_v = cwb.op(
+        react_bb,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: react_hook_id,
+                link_name: s_use_state,
+            },
+            args: vec![init_val],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(use_state_bytes)),
+        },
+        JS_VAL,
+        O,
+    );
+    cwb.terminate(react_bb, RTerm::Return(Some(init_val)));
+    let cond_wrap_fn = cwb
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect("cond_use_state verifies");
+
+    // 3. `uncond_use_state() -> u32`: unconditionally calls React `useState` (models client-only
+    //    build where `dead_static_once` folded `SSR_ACTIVE` to `false`).
+    let mut uwb = FuncBuilder::new(uncond_wrap_id, mk_sig(vec![], U32));
+    let uwe = FuncBuilder::ENTRY;
+    let uinit = uwb.op(
+        uwe,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        U32,
+        O,
+    );
+    let _uhook = uwb.op(
+        uwe,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: react_hook_id,
+                link_name: s_use_state,
+            },
+            args: vec![uinit],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(use_state_bytes)),
+        },
+        JS_VAL,
+        O,
+    );
+    uwb.terminate(uwe, RTerm::Return(Some(uinit)));
+    let uncond_wrap_fn = uwb
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect("uncond_use_state verifies");
+
+    // 4. `ssr_caller(flag: bool, x: u32) -> u32`: unconditionally calls `cond_use_state(flag)` and
+    //    `nontrivial_compute(x)` (models `__mires_ssr_Dashboard`).
+    let mut scb = FuncBuilder::new(ssr_caller_id, mk_sig(vec![BOOL, U32], U32));
+    let sce = FuncBuilder::ENTRY;
+    let sc_flag = scb.param(BOOL, O);
+    let sc_x = scb.param(U32, O);
+    let _st = scb.op(
+        sce,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: cond_wrap_id,
+                link_name: s_cond_wrap,
+            },
+            args: vec![sc_flag],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        U32,
+        O,
+    );
+    let sc_out = scb.op(
+        sce,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: compute_id,
+                link_name: s_compute,
+            },
+            args: vec![sc_x],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        U32,
+        O,
+    );
+    scb.terminate(sce, RTerm::Return(Some(sc_out)));
+    let ssr_caller_fn = scb
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect("ssr_caller verifies");
+
+    // 5. `client_custom_hook(x: u32) -> u32`: unconditionally calls `uncond_use_state()` and
+    //    `nontrivial_compute(x)` (control: MUST still be memoized).
+    let mut chb = FuncBuilder::new(client_hook_id, mk_sig(vec![U32], U32));
+    let che = FuncBuilder::ENTRY;
+    let ch_x = chb.param(U32, O);
+    let _ust = chb.op(
+        che,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: uncond_wrap_id,
+                link_name: s_uncond_wrap,
+            },
+            args: vec![],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        U32,
+        O,
+    );
+    let ch_out = chb.op(
+        che,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: compute_id,
+                link_name: s_compute,
+            },
+            args: vec![ch_x],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        U32,
+        O,
+    );
+    chb.terminate(che, RTerm::Return(Some(ch_out)));
+    let client_hook_fn = chb
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect("client_custom_hook verifies");
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::from("nontrivial_compute"),
+        mk_item("nontrivial_compute", compute_id, &interns, &[]),
+    );
+    table.insert(
+        JsName::from("cond_use_state"),
+        mk_item("cond_use_state", cond_wrap_id, &interns, &[]),
+    );
+    table.insert(
+        JsName::from("uncond_use_state"),
+        mk_item("uncond_use_state", uncond_wrap_id, &interns, &[]),
+    );
+    table.insert(
+        JsName::from("ssr_caller"),
+        mk_item(
+            "ssr_caller",
+            ssr_caller_id,
+            &interns,
+            &["cond_use_state", "nontrivial_compute"],
+        ),
+    );
+    table.insert(
+        JsName::from("client_custom_hook"),
+        mk_item(
+            "client_custom_hook",
+            client_hook_id,
+            &interns,
+            &["uncond_use_state", "nontrivial_compute"],
+        ),
+    );
+
+    let mut funcs = BTreeMap::new();
+    funcs.insert(JsName::from("nontrivial_compute"), Ok(compute_fn));
+    funcs.insert(JsName::from("cond_use_state"), Ok(cond_wrap_fn));
+    funcs.insert(JsName::from("uncond_use_state"), Ok(uncond_wrap_fn));
+    funcs.insert(JsName::from("ssr_caller"), Ok(ssr_caller_fn));
+    funcs.insert(JsName::from("client_custom_hook"), Ok(client_hook_fn));
+
+    let mut live: BTreeSet<JsName> = table.keys().cloned().collect();
+    live.insert(JsName::new(mires_jsast::host::extern_import_name(
+        "react/compiler-runtime",
+        "c",
+    )));
+    let items_idx = ItemIndex::new();
+    let heap = HeapPlan::default();
+
+    let facts = super::analysis::analyze_program(&table, &funcs, &live, &items_idx);
+    assert!(facts
+        .calls_react_hook
+        .contains(&JsName::from("cond_use_state")));
+    assert!(facts.calls_react_hook.contains(&JsName::from("ssr_caller")));
+    assert!(!facts
+        .unconditional_custom_hooks
+        .contains(&JsName::from("cond_use_state")));
+    assert!(!facts
+        .unconditional_custom_hooks
+        .contains(&JsName::from("ssr_caller")));
+    assert!(facts
+        .unconditional_custom_hooks
+        .contains(&JsName::from("client_custom_hook")));
+
+    let touched = run(&mut table, &mut funcs, &live, &items_idx, &heap);
+    assert!(
+        !touched.contains(&JsName::from("ssr_caller")),
+        "caller of conditional hook wrapper must not receive entry c(N)"
+    );
+    assert!(
+        touched.contains(&JsName::from("client_custom_hook")),
+        "caller of unconditional hook wrapper must still be memoized"
+    );
+    let ssr_after = funcs[&JsName::from("ssr_caller")].as_ref().unwrap();
+    let ssr_ins = table[&JsName::from("ssr_caller")].jir.interns().unwrap();
+    assert!(!func_has_memo_cache(ssr_after, ssr_ins));
+    let client_after = funcs[&JsName::from("client_custom_hook")].as_ref().unwrap();
+    let client_ins = table[&JsName::from("client_custom_hook")]
+        .jir
+        .interns()
+        .unwrap();
+    assert!(func_has_memo_cache(client_after, client_ins));
+}

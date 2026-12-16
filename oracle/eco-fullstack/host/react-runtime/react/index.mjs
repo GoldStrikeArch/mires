@@ -59,6 +59,13 @@ export function useEffect(effect, deps) {
   return activeDispatcher.useEffect(effect, deps);
 }
 
+export function useLayoutEffect(effect, deps) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useLayoutEffect called outside render");
+  }
+  return activeDispatcher.useLayoutEffect(effect, deps);
+}
+
 export function useMemo(factory, deps) {
   if (!activeDispatcher) {
     throw new Error("Invalid hook call: useMemo called outside render");
@@ -242,6 +249,19 @@ function renderComponentFiber(root, fiber, element, ctxMap, pendingEffects) {
     },
 
     useEffect(effect, deps) {
+      const idx = hookIdx++;
+      if (idx >= fiber.hooks.length) {
+        const hook = { kind: "effect", deps: undefined, cleanup: null, mounted: false };
+        fiber.hooks.push(hook);
+      }
+      const hook = fiber.hooks[idx];
+      const shouldRun = !hook.mounted || deps === undefined || !depsEqual(hook.deps, deps);
+      if (shouldRun) {
+        pendingEffects.push({ hook, effect, deps });
+      }
+    },
+
+    useLayoutEffect(effect, deps) {
       const idx = hookIdx++;
       if (idx >= fiber.hooks.length) {
         const hook = { kind: "effect", deps: undefined, cleanup: null, mounted: false };
@@ -450,6 +470,7 @@ export function __renderSSR(element, renderNodeFn) {
           return { current: initial };
         },
         useEffect() {},
+        useLayoutEffect() {},
         useId() {
           return `:R${idSeq++}:`;
         },
@@ -487,6 +508,7 @@ export default {
   createContext,
   useState,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useCallback,
   useRef,

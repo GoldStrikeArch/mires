@@ -801,12 +801,12 @@ pub(super) fn can_reach_return(func: &Func) -> Vec<bool> {
 }
 
 /// Returns `true` iff `func` can return normally AND every normal return path from entry executes
-/// at least one React hook call (directly or via a callee in `calls_react_hook`), guaranteeing it
-/// is safe to prepend `react/compiler-runtime::c(N)` at entry block `RBlockId(0)`.
+/// at least one direct React hook call or a callee in `must_call_react_hook`, guaranteeing it is
+/// safe to prepend `react/compiler-runtime::c(N)` at entry block `RBlockId(0)`.
 pub(super) fn calls_hook_unconditionally(
     func: &Func,
     interns: &Interns,
-    calls_react_hook: &BTreeSet<JsName>,
+    must_call_react_hook: &BTreeSet<JsName>,
 ) -> bool {
     let reach_ret = can_reach_return(func);
     if !reach_ret[0] {
@@ -824,7 +824,7 @@ pub(super) fn calls_hook_unconditionally(
             } = &op.kind
             {
                 if let Some(cname) = interns.str(*link_name) {
-                    return calls_react_hook.contains(cname);
+                    return must_call_react_hook.contains(cname);
                 }
             }
             false
