@@ -2535,4 +2535,544 @@ mod tests {
                 .any(|op| op.result == Some(bad_len)));
         }
     }
+
+    #[test]
+    fn deref_of_non_immutable_borrow_helper_in_loop_is_not_hoisted() {
+        let mut table = test_table();
+        const RAW_U32: TypeId = TypeId(90);
+        let mut raw_js = base_js(RAW_U32);
+        raw_js.pointer_form = Some(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: RAW_U32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: raw_js,
+        });
+
+        // Case 1: single-use `Binary(Offset, base_ptr, i)` inside loop fed to `Deref(ptr)`.
+        // The loop is memory-clean and `Deref` is guaranteed-exec in the header, so if
+        // `operands_invariant_or_single_helper` mistakenly accepted non-`BorrowView` helpers,
+        // `Deref(ptr)` would hoist ahead of its loop-variant `Offset` def!
+        {
+            let mut b = builder(vec![RAW_U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let base_ptr = b.param(RAW_U32, ORIGIN);
+            let n = b.param(U32, ORIGIN);
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let header = b.block();
+            let i = b.block_param(header, U32, ORIGIN);
+            let acc = b.block_param(header, U32, ORIGIN);
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+            );
+
+            let body = b.block();
+            let exit = b.block();
+            let ptr = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base_ptr,
+                    r: i,
+                    ty: RAW_U32,
+                },
+                RAW_U32,
+                ORIGIN,
+            );
+            let elem = b.op(header, OpKind::Deref(ptr), U32, ORIGIN);
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: elem,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut func, &table, None, None),
+                "Deref of loop-variant Offset pointer must not hoist"
+            );
+            func.verify(&table).expect("post-LICM verifies");
+            assert!(func.blocks[header]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(elem)));
+        }
+
+        // Case 2: single-use `BorrowView { mutable: true }` inside loop fed to `Deref(ptr)`.
+        {
+            let mut b = builder(vec![REF_PAIR, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let pair_ref = b.param(REF_PAIR, ORIGIN);
+            let n = b.param(U32, ORIGIN);
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let header = b.block();
+            let i = b.block_param(header, U32, ORIGIN);
+            let acc = b.block_param(header, U32, ORIGIN);
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+            );
+
+            let body = b.block();
+            let exit = b.block();
+            let mut_f0 = b.op(
+                header,
+                OpKind::BorrowView {
+                    root: Root::Value(pair_ref),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                    mutable: true,
+                },
+                REF_MUT_U32,
+                ORIGIN,
+            );
+            let val = b.op(header, OpKind::Deref(mut_f0), U32, ORIGIN);
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: val,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut func, &table, None, None),
+                "Deref of mutable BorrowView helper must not hoist without its def"
+            );
+            func.verify(&table).expect("post-LICM verifies");
+            assert!(func.blocks[header]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(val)));
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds paired Field and Discriminant loop fixtures for FLAG_WRITTEN soundness checks"
+    )]
+    fn field_and_discriminant_of_pre_loop_written_value_do_not_hoist_past_loop_store() {
+        let mut table = test_table();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        const MAYBE_U32: TypeId = TypeId(91);
+        const REF_MUT_MAYBE: TypeId = TypeId(92);
+        let mut enum_js = base_js(MAYBE_U32);
+        enum_js.is_indirect = true;
+        enum_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: MAYBE_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 91,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: StrId(11),
+                            logical_discr: 0,
+                            fields: Vec::new(),
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: StrId(12),
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(StrId(13)),
+                                ty: U32,
+                                offset: 4,
+                            }],
+                        },
+                    ],
+                    tag_layout: mires_object::jir::types::EnumTagLayout::default(),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: enum_js,
+        });
+        let mut ref_mut_maybe_js = base_js(REF_MUT_MAYBE);
+        ref_mut_maybe_js.pointer_form = Some(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: REF_MUT_MAYBE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: MAYBE_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).expect("non-zero")),
+            js: ref_mut_maybe_js,
+        });
+
+        // 1. `OpKind::Field { base: pair, .. }` where `&mut pair.0` was taken before the loop
+        //    (`FLAG_WRITTEN` on `pair`, not directly in `loop_fx.mutated_values`) and written via
+        //    `StoreThrough` inside the loop (`!loop_fx.is_memory_clean()`).
+        {
+            let mut b = builder(vec![U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let init = b.param(U32, ORIGIN);
+            let n = b.param(U32, ORIGIN);
+            let pair = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: PAIR,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![init, init],
+                },
+                PAIR,
+                ORIGIN,
+            );
+            let f0_mut = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(pair),
+                    path: vec![Proj::Field { field: 0, ty: U32 }],
+                    mutable: true,
+                },
+                REF_MUT_U32,
+                ORIGIN,
+            );
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let header = b.block();
+            let i = b.block_param(header, U32, ORIGIN);
+            let acc = b.block_param(header, U32, ORIGIN);
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+            );
+
+            let body = b.block();
+            let exit = b.block();
+            let read_f0 = b.op(
+                header,
+                OpKind::Field {
+                    base: pair,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                ORIGIN,
+            );
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+
+            b.effect(body, OpKind::StoreThrough { ptr: f0_mut, v: i }, ORIGIN);
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: read_f0,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut func, &table, None, None),
+                "Field on pre-loop mutably borrowed value must not hoist across loop StoreThrough"
+            );
+            assert!(func.blocks[header]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(read_f0)));
+        }
+
+        // 2. Sibling guard: `OpKind::Discriminant(val)` where `&mut val` was taken before the loop
+        //    and overwritten via `StoreThrough` inside the loop.
+        {
+            let mut b = builder(vec![U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let init = b.param(U32, ORIGIN);
+            let n = b.param(U32, ORIGIN);
+            let some_v = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: MAYBE_U32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![init],
+                },
+                MAYBE_U32,
+                ORIGIN,
+            );
+            let none_v = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: MAYBE_U32,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                MAYBE_U32,
+                ORIGIN,
+            );
+            let mut_ref = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(some_v),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                REF_MUT_MAYBE,
+                ORIGIN,
+            );
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let header = b.block();
+            let i = b.block_param(header, U32, ORIGIN);
+            let acc = b.block_param(header, U32, ORIGIN);
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+            );
+
+            let body = b.block();
+            let exit = b.block();
+            let discr = b.op(header, OpKind::Discriminant(some_v), U32, ORIGIN);
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+
+            b.effect(
+                body,
+                OpKind::StoreThrough {
+                    ptr: mut_ref,
+                    v: none_v,
+                },
+                ORIGIN,
+            );
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: discr,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                ORIGIN,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut func, &table, None, None),
+                "Discriminant on pre-loop mutably borrowed value must not hoist across loop StoreThrough"
+            );
+            assert!(func.blocks[header]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(discr)));
+        }
+    }
 }

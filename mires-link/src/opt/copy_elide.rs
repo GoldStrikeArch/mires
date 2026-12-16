@@ -1539,4 +1539,203 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn check_barrier_free_from_rejects_out_of_bounds_plain_op_index_across_blocks() {
+        use crate::jir::origin::OriginId;
+        use crate::jir::repr::{BlockTarget, FuncBuilder};
+        use crate::jir::semantic::{AbiSignature, ItemId, Signature};
+
+        const O: OriginId = OriginId(0);
+        const U32: TypeId = TypeId(1);
+        const PAIR: TypeId = TypeId(2);
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def_id(400),
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![PAIR],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let next = b.block();
+        let src = b.param(PAIR, O);
+        let _copy = b.op(entry, OpKind::Copy(src), PAIR, O);
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(next)));
+        let f = b.op(
+            next,
+            OpKind::Field {
+                base: src,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        b.terminate(next, RTerm::Return(Some(f)));
+        let func = b.finish();
+        let cfg = Cfg::of(&func);
+
+        // `ui == plain_ops.len()` (an Invoke/terminator slot, not a plain op) MUST be rejected.
+        let invoke_slot = func.blocks[next].plain_ops.len();
+        assert!(
+            check_barrier_free_from(&func, &cfg, entry, 0, src, &[(next, invoke_slot)]).is_none(),
+            "barrier site at ui == plain_ops.len() must fail closed"
+        );
+        // Valid in-range plain op index `0` in `next` succeeds.
+        assert!(
+            check_barrier_free_from(&func, &cfg, entry, 0, src, &[(next, 0)]).is_some(),
+            "valid in-range barrier site must succeed"
+        );
+    }
+
+    #[test]
+    fn readonly_copy_forwarding_skips_scalar_fields_at_depth_one_and_depth_two() {
+        use crate::jir::origin::OriginId;
+        use crate::jir::repr::FuncBuilder;
+        use crate::jir::semantic::{AbiSignature, ItemId, Signature};
+        use mires_object::jir::types::IntFacts;
+
+        const O: OriginId = OriginId(0);
+        const U32: TypeId = TypeId(1);
+        const INNER: TypeId = TypeId(2);
+        const OUTER: TypeId = TypeId(3);
+
+        let mut table = TypeTable::new();
+        let mut u32_js = base_js(U32);
+        u32_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4),
+            js: u32_js,
+        });
+        table.insert(struct_desc(INNER, vec![U32], 4));
+        table.insert(struct_desc(OUTER, vec![INNER], 4));
+
+        // 1. Depth-1 scalar field: `c = Copy(src_inner); x = Field(c, 0): u32; return x`.
+        //    `needs_clone(U32) == false`, so `x` must NOT be added to `derived_fields` (whose
+        //    terminator use in `Return(Some(x))` would reject copy forwarding!).
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(401),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![INNER],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let src = b.param(INNER, O);
+            let copy = b.op(entry, OpKind::Copy(src), INNER, O);
+            let x = b.op(
+                entry,
+                OpKind::Field {
+                    base: copy,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(x)));
+            let mut func = b.finish();
+            let mut cfg = CfgCache::new();
+            let mut cache = FreshOwnedTypeCache::default();
+            assert!(
+                elide_same_block_fresh_and_readonly_copies_with_cache(
+                    &mut func, &table, &mut cfg, &mut cache
+                ),
+                "readonly Copy with scalar Field(copy, 0) returned must forward to src"
+            );
+            assert!(
+                func.blocks[entry].plain_ops.iter().any(|op| matches!(
+                    op.kind,
+                    OpKind::Field { base, field: 0, .. } if base == src
+                )),
+                "Field must read directly from src"
+            );
+        }
+
+        // 2. Depth-2 scalar field via derived cloning field:
+        //    `c = Copy(src_outer); inner = Field(c, 0): INNER; x = Field(inner, 0): u32; return x`.
+        //    `inner` has `needs_clone == true` (tracked in `derived_fields`), while `x` has
+        //    `needs_clone == false` and must NOT be tracked in `derived_fields`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def_id(402),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![OUTER],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let src = b.param(OUTER, O);
+            let copy = b.op(entry, OpKind::Copy(src), OUTER, O);
+            let inner = b.op(
+                entry,
+                OpKind::Field {
+                    base: copy,
+                    variant: None,
+                    field: 0,
+                },
+                INNER,
+                O,
+            );
+            let x = b.op(
+                entry,
+                OpKind::Field {
+                    base: inner,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(x)));
+            let mut func = b.finish();
+            let mut cfg = CfgCache::new();
+            let mut cache = FreshOwnedTypeCache::default();
+            assert!(
+                elide_same_block_fresh_and_readonly_copies_with_cache(
+                    &mut func, &table, &mut cfg, &mut cache
+                ),
+                "readonly Copy with nested cloning Field -> scalar Field returned must forward"
+            );
+            assert!(
+                func.blocks[entry].plain_ops.iter().any(|op| matches!(
+                    op.kind,
+                    OpKind::Field { base, field: 0, .. } if base == src
+                )),
+                "outer Field must read directly from src"
+            );
+        }
+    }
 }

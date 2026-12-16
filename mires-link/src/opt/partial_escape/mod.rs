@@ -5234,3 +5234,355 @@ impl Rewriter<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use crate::jir::interns::StrId;
+    use crate::jir::origin::OriginId;
+    use crate::jir::repr::FuncBuilder;
+    use crate::jir::semantic::{AbiSignature, BinaryOp, DefinitionId, ItemId, Signature};
+    use crate::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        PointerForm, TypeDescriptor, TypeKind,
+    };
+
+    const O: OriginId = OriginId(0);
+    const U32: TypeId = TypeId(1);
+    const INNER: TypeId = TypeId(2);
+    const OUTER: TypeId = TypeId(3);
+    const MUT_REF_U32: TypeId = TypeId(4);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn make_table() -> TypeTable {
+        let mut t = TypeTable::new();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut u32_js = base_js(U32);
+        u32_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        t.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        let inner_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(StrId(0)),
+            ty: U32,
+            offset: 0,
+        }];
+        let mut inner_js = base_js(INNER);
+        inner_js.is_indirect = true;
+        inner_js.needs_clone = true;
+        inner_js.fields = inner_fields.clone();
+        t.insert(TypeDescriptor {
+            id: INNER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(1),
+                    fields: inner_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: inner_js,
+        });
+        let outer_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(StrId(2)),
+            ty: INNER,
+            offset: 0,
+        }];
+        let mut outer_js = base_js(OUTER);
+        outer_js.is_indirect = true;
+        outer_js.needs_clone = true;
+        outer_js.fields = outer_fields.clone();
+        t.insert(TypeDescriptor {
+            id: OUTER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(3),
+                    fields: outer_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: outer_js,
+        });
+        let mut ref_js = base_js(MUT_REF_U32);
+        ref_js.pointer_form = Some(PointerForm::Slot);
+        t.insert(TypeDescriptor {
+            id: MUT_REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_js,
+        });
+        t
+    }
+
+    fn make_builder(args: Vec<TypeId>, result: TypeId) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    ..AbiSignature::default()
+                },
+                arguments: args,
+                result,
+            },
+        )
+    }
+
+    #[test]
+    fn guard_mutated_param_cells_only_clones_when_cell_has_multiple_stores() {
+        let table = make_table();
+
+        // 1. Read-only param cell (`store_count == 1`): must NOT insert a spurious `Copy(param)`.
+        {
+            let mut b = make_builder(vec![U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(U32, O);
+            let cell = b.cell(U32, false, O);
+            b.effect(entry, OpKind::CellAlloc(cell), O);
+            b.effect(entry, OpKind::CellStore { cell, v: p }, O);
+            let loaded = b.op(entry, OpKind::CellLoad(cell), U32, O);
+            b.terminate(entry, RTerm::Return(Some(loaded)));
+            let mut func = b.finish();
+            guard_mutated_param_cells(&mut func, &table);
+            assert!(
+                !func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Copy(_) | OpKind::Move(_))),
+                "single-store param cell must remain a direct param alias"
+            );
+            assert!(func.blocks[entry].plain_ops.iter().any(
+                |op| matches!(op.kind, OpKind::CellStore { cell: c, v } if c == cell && v == p)
+            ));
+        }
+
+        // 2. Mutated param cell (`store_count == 2`): MUST insert `Copy(param)` before first store.
+        {
+            let mut b = make_builder(vec![U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(U32, O);
+            let q = b.param(U32, O);
+            let cell = b.cell(U32, false, O);
+            b.effect(entry, OpKind::CellAlloc(cell), O);
+            b.effect(entry, OpKind::CellStore { cell, v: p }, O);
+            b.effect(entry, OpKind::CellStore { cell, v: q }, O);
+            let loaded = b.op(entry, OpKind::CellLoad(cell), U32, O);
+            b.terminate(entry, RTerm::Return(Some(loaded)));
+            let mut func = b.finish();
+            guard_mutated_param_cells(&mut func, &table);
+            assert!(
+                func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Copy(v) if v == p)),
+                "mutated param cell must guard its initial store with Copy(param)"
+            );
+        }
+    }
+
+    #[test]
+    fn fits_int_rejects_zero_bits_and_checks_signed_unsigned_boundaries() {
+        assert!(!fits_int(0, true, 0));
+        assert!(!fits_int(0, false, 0));
+        assert!(!fits_int(1, false, 0));
+        assert!(fits_int(127, true, 8));
+        assert!(!fits_int(128, true, 8));
+        assert!(fits_int(-128, true, 8));
+        assert!(!fits_int(-129, true, 8));
+        assert!(fits_int(0, false, 8));
+        assert!(fits_int(255, false, 8));
+        assert!(!fits_int(256, false, 8));
+        assert!(!fits_int(-1, false, 8));
+        assert!(fits_int(i128::MAX, true, 128));
+        assert!(fits_int(i128::MIN, true, 128));
+        assert!(fits_int(i128::MAX, false, 128));
+        assert!(!fits_int(-1, false, 128));
+    }
+
+    #[test]
+    fn depth_two_mutation_on_child_shared_between_two_parents_refuses_scalarization() {
+        let table = make_table();
+        let mut b = make_builder(vec![U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let init = b.param(U32, O);
+        let new_val = b.param(U32, O);
+
+        // `child` is nested into BOTH `parent1` AND `parent2`. Mutating `parent1.inner.x`
+        // through a depth-2 mutable borrow must NOT allow PEA to scalarize `parent1`/`child`
+        // as if `child` were exclusively owned by `parent1` (otherwise mutating `parent1.inner.x`
+        // would corrupt `parent2.inner.x`!).
+        let child = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: INNER,
+                variant: 0,
+                active_field: None,
+                fields: vec![init],
+            },
+            INNER,
+            O,
+        );
+        let parent1 = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: OUTER,
+                variant: 0,
+                active_field: None,
+                fields: vec![child],
+            },
+            OUTER,
+            O,
+        );
+        let parent2 = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: OUTER,
+                variant: 0,
+                active_field: None,
+                fields: vec![child],
+            },
+            OUTER,
+            O,
+        );
+        let p1_x_mut = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(parent1),
+                path: vec![
+                    Proj::Field {
+                        field: 0,
+                        ty: INNER,
+                    },
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: true,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: p1_x_mut,
+                v: new_val,
+            },
+            O,
+        );
+        let p1_inner = b.op(
+            entry,
+            OpKind::Field {
+                base: parent1,
+                variant: None,
+                field: 0,
+            },
+            INNER,
+            O,
+        );
+        let p1_x = b.op(
+            entry,
+            OpKind::Field {
+                base: p1_inner,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        let p2_inner = b.op(
+            entry,
+            OpKind::Field {
+                base: parent2,
+                variant: None,
+                field: 0,
+            },
+            INNER,
+            O,
+        );
+        let p2_x = b.op(
+            entry,
+            OpKind::Field {
+                base: p2_inner,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p1_x,
+                r: p2_x,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-PEA verifies");
+        let _stats = run(&mut func, &table);
+        func.verify(&table).expect("post-PEA verifies");
+
+        // `parent1`'s `StoreThrough` must NOT be scalarized away when `child` is shared with `parent2`.
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::StoreThrough { .. })),
+            "depth-2 StoreThrough on shared child must keep parent1/child escaped"
+        );
+    }
+}

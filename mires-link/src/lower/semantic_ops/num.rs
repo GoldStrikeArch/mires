@@ -244,3 +244,440 @@ fn build_parse_float_error(
         FieldKey::Index(index) => Some(jsast::object(vec![(format!("_{index}"), kind_expr)])),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::ItemSummary;
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, FnBody, ItemId, Local,
+        LocalRole, Signature, StaticBody, Terminator,
+    };
+    use mires_object::jir::types::{
+        AdtMeta, EnumTagLayout, FieldDescriptor, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        VariantDescriptor, WireEnumRepr,
+    };
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS};
+    use crate::opts::Opts;
+
+    const STR_TY: TypeId = TypeId(1);
+    const REF_STR: TypeId = TypeId(2);
+    const REF_MUT_STR: TypeId = TypeId(3);
+    const F64_TY: TypeId = TypeId(4);
+    const F32_TY: TypeId = TypeId(5);
+    const U32_TY: TypeId = TypeId(6);
+    const FLOAT_ERR_KIND: TypeId = TypeId(7);
+    const PARSE_FLOAT_ERR: TypeId = TypeId(8);
+    const RESULT_TY: TypeId = TypeId(9);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn build_interns(
+        ok_ty: TypeId,
+        ok_idx: u32,
+        ok_key_kind: u8,
+        err_field_key_kind: u8,
+        include_invalid: bool,
+        kind_has_payload: bool,
+    ) -> Interns {
+        let mut interns = Interns::new();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+        let s_empty = interns.intern_str("Empty");
+        let s_invalid = interns.intern_str("Invalid");
+        let s_other = interns.intern_str("Other");
+        let s_kind = interns.intern_str("kind");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_v0 = interns.intern_str("v0");
+        let s_pfe = interns.intern_str("ParseFloatError");
+
+        interns.intern_type(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::default(),
+            js: base_js(STR_TY),
+        });
+        for (id, mutable) in [(REF_STR, false), (REF_MUT_STR, true)] {
+            let mut js = base_js(id);
+            js.pointer_form = Some(PointerForm::Str);
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: STR_TY,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(16, align8),
+                js,
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: F64_TY,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, align8),
+            js: base_js(F64_TY),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: F32_TY,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F32),
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(F32_TY),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: U32_TY,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(U32_TY),
+        });
+
+        let mut kind_variants = vec![
+            VariantDescriptor {
+                name: s_empty,
+                fields: if kind_has_payload {
+                    vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32_TY,
+                        offset: 0,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                logical_discr: 0,
+            },
+            VariantDescriptor {
+                name: s_other,
+                fields: Vec::new(),
+                logical_discr: 2,
+            },
+        ];
+        if include_invalid {
+            kind_variants.push(VariantDescriptor {
+                name: s_invalid,
+                fields: Vec::new(),
+                logical_discr: 1,
+            });
+        }
+        let mut kind_js = base_js(FLOAT_ERR_KIND);
+        kind_js.enum_repr = Some(WireEnumRepr::Number {
+            width: mires_object::jir::types::IntWidth::W8,
+            signed: false,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: FLOAT_ERR_KIND,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: kind_variants,
+                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: kind_js,
+        });
+
+        let err_field_key = match err_field_key_kind {
+            0 => FieldKey::Transparent,
+            1 => FieldKey::Name(s_kind),
+            _ => FieldKey::Index(0),
+        };
+        let err_fields = vec![FieldDescriptor {
+            key: err_field_key,
+            ty: FLOAT_ERR_KIND,
+            offset: 0,
+        }];
+        let mut pfe_js = base_js(PARSE_FLOAT_ERR);
+        pfe_js.fields = err_fields.clone();
+        interns.intern_type(TypeDescriptor {
+            id: PARSE_FLOAT_ERR,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_pfe,
+                    fields: err_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: pfe_js,
+        });
+
+        let ok_field_key = match ok_key_kind {
+            0 => FieldKey::Index(0),
+            1 => FieldKey::Name(s_v0),
+            _ => FieldKey::Transparent,
+        };
+        let ok_variant = VariantDescriptor {
+            name: s_ok,
+            fields: vec![FieldDescriptor {
+                key: ok_field_key,
+                ty: ok_ty,
+                offset: 0,
+            }],
+            logical_discr: 0,
+        };
+        let err_variant = VariantDescriptor {
+            name: s_err,
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: PARSE_FLOAT_ERR,
+                offset: 0,
+            }],
+            logical_discr: 1,
+        };
+        let variants = if ok_idx == 0 {
+            vec![ok_variant, err_variant]
+        } else {
+            vec![err_variant, ok_variant]
+        };
+        let mut res_js = base_js(RESULT_TY);
+        res_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: RESULT_TY,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                    result_ok_variant: Some(ok_idx),
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: res_js,
+        });
+
+        interns
+    }
+
+    fn run_lower(
+        interns: &Interns,
+        body: &Body,
+        is_f32: bool,
+        str_repr: StrWireRepr,
+    ) -> Option<String> {
+        let name = JsName::new("parse_float".to_owned());
+        let summary = ItemSummary::synthetic_available(name.clone(), None);
+        let opts = Opts::default();
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(body),
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: LoweringPhase::BuildOnly,
+            call_retargets: EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::default(),
+            heap: None,
+            nested_clone: NestedClone::default(),
+            str_repr,
+            track_panic_unwind: false,
+        };
+        let res = lower_float_from_str(&input, is_f32)?;
+        let lowered = res.expect("valid float from_str must not decline");
+        assert!(lowered.refs.contains(&JsName::new("__rt".to_owned())));
+        Some(jsast::stmt_to_string(&lowered.decl))
+    }
+
+    fn fn_body(arg_ty: TypeId, res_ty: TypeId, abi: AbiSignature) -> Body {
+        Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            semantic: BodySemantic::Standard(StandardOperation::F64FromStr),
+            signature: Signature {
+                arguments: vec![arg_ty],
+                result: res_ty,
+                abi,
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: res_ty,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: arg_ty,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        })
+    }
+
+    #[test]
+    fn is_float_from_str_matches_only_f64_and_f32() {
+        assert!(is_float_from_str(StandardOperation::F64FromStr));
+        assert!(is_float_from_str(StandardOperation::F32FromStr));
+        assert!(!is_float_from_str(StandardOperation::VecLen));
+        assert!(!is_float_from_str(StandardOperation::BstrEq));
+    }
+
+    #[test]
+    fn lower_float_from_str_handles_f64_f32_bytes_fat_slice_and_field_key_variants() {
+        let abi = AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        };
+        let body = fn_body(REF_STR, RESULT_TY, abi);
+
+        // 1. f64 + Bytes + Transparent ParseFloatError + FieldKey::Index on Ok (ok_idx = 0).
+        let i_f64 = build_interns(F64_TY, 0, 0, 0, true, false);
+        let js_f64 = run_lower(&i_f64, &body, false, StrWireRepr::Bytes).expect("f64 bytes");
+        assert!(
+            js_f64.contains("__rt.parse_f64($s)") && js_f64.contains("$s.length === 0"),
+            "{js_f64}"
+        );
+
+        // 2. f32 + FatSlice + Named ParseFloatError field + Named Ok field (ok_idx = 1).
+        let i_f32 = build_interns(F32_TY, 1, 1, 1, true, false);
+        let js_f32 = run_lower(&i_f32, &body, true, StrWireRepr::FatSlice).expect("f32 fat");
+        assert!(
+            js_f32.contains("__rt.parse_f32(__rt.bstr_of($s.$b, $s.$o, $s.$l))")
+                && js_f32.contains("$s.$l === 0")
+                && js_f32.contains("kind:"),
+            "{js_f32}"
+        );
+
+        // 3. Indexed ParseFloatError field (`_0: ...`).
+        let i_idx = build_interns(F64_TY, 0, 0, 2, true, false);
+        let js_idx = run_lower(&i_idx, &body, false, StrWireRepr::Bytes).expect("indexed err");
+        assert!(js_idx.contains("_0:"), "{js_idx}");
+    }
+
+    #[test]
+    fn lower_float_from_str_fails_closed_on_mismatched_abi_types_and_error_layouts() {
+        let good_abi = AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        };
+        let good_interns = build_interns(F64_TY, 0, 0, 0, true, false);
+
+        // 1. Non-function body (`Body::Static`) -> None.
+        let static_body = Body::Static(StaticBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            ty: U32_TY,
+            mutable: false,
+            init: mires_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 4 },
+        });
+        assert!(run_lower(&good_interns, &static_body, false, StrWireRepr::Bytes).is_none());
+
+        // 2. Bad ABIs (spread, caller_location, wrong parameter count).
+        for bad_abi in [
+            AbiSignature {
+                parameters: 1,
+                spread: Some(mires_object::jir::semantic::SpreadArgument {
+                    local: mires_object::jir::semantic::LocalId(1),
+                    arity: 1,
+                }),
+                ..AbiSignature::default()
+            },
+            AbiSignature {
+                parameters: 1,
+                caller_location: true,
+                ..AbiSignature::default()
+            },
+            AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        ] {
+            let b = fn_body(REF_STR, RESULT_TY, bad_abi);
+            assert!(run_lower(&good_interns, &b, false, StrWireRepr::Bytes).is_none());
+        }
+
+        // 3. Non-&str argument (`u32` or `&mut str`) -> None.
+        for bad_arg in [U32_TY, REF_MUT_STR] {
+            let b = fn_body(bad_arg, RESULT_TY, good_abi);
+            assert!(run_lower(&good_interns, &b, false, StrWireRepr::Bytes).is_none());
+        }
+
+        // 4. Non-Result return type (`U32_TY`) or mismatched float width (`is_f32 = true` on `f64`).
+        let b_u32_ret = fn_body(REF_STR, U32_TY, good_abi);
+        assert!(run_lower(&good_interns, &b_u32_ret, false, StrWireRepr::Bytes).is_none());
+        let b_good = fn_body(REF_STR, RESULT_TY, good_abi);
+        assert!(run_lower(&good_interns, &b_good, true, StrWireRepr::Bytes).is_none());
+
+        // 5. Transparent `Result` Ok field (`entry_key` returns None).
+        let i_trans_ok = build_interns(F64_TY, 0, 2, 0, true, false);
+        assert!(run_lower(&i_trans_ok, &b_good, false, StrWireRepr::Bytes).is_none());
+
+        // 6. Missing `Invalid` variant in `FloatErrorKind` -> None.
+        let i_missing_invalid = build_interns(F64_TY, 0, 0, 0, false, false);
+        assert!(run_lower(&i_missing_invalid, &b_good, false, StrWireRepr::Bytes).is_none());
+
+        // 7. Non-unit variant in `FloatErrorKind` -> None.
+        let i_payload_kind = build_interns(F64_TY, 0, 0, 0, true, true);
+        assert!(run_lower(&i_payload_kind, &b_good, false, StrWireRepr::Bytes).is_none());
+
+        // 8. Non-float Ok field (`U32_TY`) -> None.
+        let i_u32_ok = build_interns(U32_TY, 0, 0, 0, true, false);
+        assert!(run_lower(&i_u32_ok, &b_good, false, StrWireRepr::Bytes).is_none());
+    }
+}

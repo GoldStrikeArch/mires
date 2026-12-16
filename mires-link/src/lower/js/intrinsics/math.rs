@@ -1451,3 +1451,722 @@ impl Int {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{AnyStage, Func, FuncBuilder, OpKind, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, ConstTree, DefinitionId, FnBody, ItemId, Signature,
+    };
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, EnumTagLayout, FloatWidth, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+    };
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{
+        lower_func, LowerInput, LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS,
+    };
+    use crate::opts::{OptimizerConfig, Opts, Profile};
+
+    const O: OriginId = OriginId(0);
+    const U8: TypeId = TypeId(1);
+    const I8: TypeId = TypeId(2);
+    const U16: TypeId = TypeId(3);
+    const U32: TypeId = TypeId(4);
+    const I32: TypeId = TypeId(5);
+    const U64: TypeId = TypeId(6);
+    const I64: TypeId = TypeId(7);
+    const U128: TypeId = TypeId(8);
+    const I128: TypeId = TypeId(9);
+    const BOOL: TypeId = TypeId(10);
+    const CHAR: TypeId = TypeId(11);
+    const F32: TypeId = TypeId(12);
+    const F64: TypeId = TypeId(13);
+    const ORDERING: TypeId = TypeId(14);
+    const OVF_U32: TypeId = TypeId(15);
+    const OVF_U64: TypeId = TypeId(16);
+    const OVF_U128: TypeId = TypeId(17);
+    const TUP_U64_U64: TypeId = TypeId(18);
+    const TUP_U64_I64: TypeId = TypeId(19);
+    const UNIT: TypeId = TypeId(20);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn math_interns() -> Interns {
+        let mut interns = Interns::new();
+        let s_less = interns.intern_str("Less");
+        let s_equal = interns.intern_str("Equal");
+        let s_greater = interns.intern_str("Greater");
+
+        for (id, signed, width, size) in [
+            (U8, false, IntWidth::W8, 1u64),
+            (I8, true, IntWidth::W8, 1),
+            (U16, false, IntWidth::W16, 2),
+            (U32, false, IntWidth::W32, 4),
+            (I32, true, IntWidth::W32, 4),
+            (U64, false, IntWidth::W64, 8),
+            (I64, true, IntWidth::W64, 8),
+            (U128, false, IntWidth::W128, 16),
+            (I128, true, IntWidth::W128, 16),
+        ] {
+            let mut js = base_js(id);
+            js.int = Some(IntFacts { signed, width });
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer { signed, width },
+                layout: LayoutFacts::sized(size, NonZeroU64::new(size.min(8)).unwrap()),
+                js,
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: base_js(BOOL),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: CHAR,
+            name: None,
+            kind: TypeKind::Char,
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: base_js(CHAR),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: F32,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F32),
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: base_js(F32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: F64,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: base_js(F64),
+        });
+        let mut ord_js = base_js(ORDERING);
+        ord_js.enum_repr = Some(WireEnumRepr::Number {
+            width: IntWidth::W8,
+            signed: true,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ORDERING,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 14,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_less,
+                            fields: Vec::new(),
+                            logical_discr: -1,
+                        },
+                        VariantDescriptor {
+                            name: s_equal,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_greater,
+                            fields: Vec::new(),
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: ord_js,
+        });
+        for (id, elems, size) in [
+            (OVF_U32, vec![U32, BOOL], 8u64),
+            (OVF_U64, vec![U64, BOOL], 16),
+            (OVF_U128, vec![U128, BOOL], 24),
+            (TUP_U64_U64, vec![U64, U64], 16),
+            (TUP_U64_I64, vec![U64, I64], 16),
+            (UNIT, Vec::new(), 0),
+        ] {
+            let mut js = base_js(id);
+            js.is_indirect = !elems.is_empty();
+            js.needs_clone = !elems.is_empty();
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Tuple(elems),
+                layout: if size == 0 {
+                    LayoutFacts::zst()
+                } else {
+                    LayoutFacts::sized(size, NonZeroU64::new(8).unwrap())
+                },
+                js,
+            });
+        }
+        interns
+    }
+
+    fn lower_single_intrinsic(
+        interns: &mut Interns,
+        name: &str,
+        arg_tys: Vec<TypeId>,
+        ret_ty: TypeId,
+        const_arg1: Option<(u128, u8)>,
+        optimized: bool,
+    ) -> (String, usize) {
+        let sym = interns.intern_str(name);
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: arg_tys.len() as u16,
+                    ..AbiSignature::default()
+                },
+                arguments: arg_tys.clone(),
+                result: ret_ty,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let mut args: Vec<_> = arg_tys.iter().map(|&ty| b.param(ty, O)).collect();
+        if let Some((bits, bytes)) = const_arg1 {
+            let c = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits, bytes }),
+                arg_tys[1],
+                O,
+            );
+            args[1] = c;
+        }
+        let res = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym,
+                types: Vec::new(),
+                fallback: None,
+                args,
+                track_caller: CallerLocation::NotTracked,
+            },
+            ret_ty,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(res)));
+        let func: Func = b.finish();
+        let verified = func
+            .clone()
+            .into_verified_carriers::<AnyStage>(
+                &interns.types,
+                crate::opt::observed_carriers(&func),
+            )
+            .expect("valid intrinsic func");
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig,
+        });
+        let js_name = JsName::new("intr_test".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = if optimized {
+            Opts {
+                optimizer: OptimizerConfig::on(),
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            }
+        } else {
+            Opts::default()
+        };
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: LoweringPhase::BuildOnly,
+            call_retargets: EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::default(),
+            heap: None,
+            nested_clone: NestedClone::default(),
+            str_repr: StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let lowered = lower_func(&input, &verified).expect("lower math intrinsic");
+        (jsast::stmt_to_string(&lowered.decl), lowered.zombies.len())
+    }
+
+    #[test]
+    fn try_lower_math_runtime_call_maps_all_sysroot_helpers_and_rejects_bad_arity() {
+        let a = jsast::id("a");
+        let b = jsast::id("b");
+        for (sym, method) in [
+            ("__mires_math_tan", "tan"),
+            ("__mires_math_atan", "atan"),
+            ("__mires_math_asin", "asin"),
+            ("__mires_math_acos", "acos"),
+            ("__mires_math_sinh", "sinh"),
+            ("__mires_math_cosh", "cosh"),
+            ("__mires_math_tanh", "tanh"),
+            ("__mires_math_asinh", "asinh"),
+            ("__mires_math_acosh", "acosh"),
+            ("__mires_math_atanh", "atanh"),
+            ("__mires_math_cbrt", "cbrt"),
+            ("__mires_math_expm1", "expm1"),
+            ("__mires_math_log1p", "log1p"),
+        ] {
+            let expr = try_lower_math_runtime_call(sym, std::slice::from_ref(&a)).expect(sym);
+            assert_eq!(jsast::expr_to_string(&expr), format!("Math.{method}(a)"));
+            assert!(try_lower_math_runtime_call(sym, &[a.clone(), b.clone()]).is_none());
+        }
+        for (sym, method) in [
+            ("__mires_math_atan2", "atan2"),
+            ("__mires_math_hypot", "hypot"),
+        ] {
+            let expr = try_lower_math_runtime_call(sym, &[a.clone(), b.clone()]).expect(sym);
+            assert_eq!(jsast::expr_to_string(&expr), format!("Math.{method}(a, b)"));
+            assert!(try_lower_math_runtime_call(sym, std::slice::from_ref(&a)).is_none());
+        }
+        assert!(try_lower_math_runtime_call("__mires_math_unknown", &[a]).is_none());
+    }
+
+    #[test]
+    fn number_and_bigint_integer_intrinsics_lower_all_operations_and_zombies() {
+        let mut interns = math_interns();
+
+        // 32-bit, 16-bit, 8-bit Number paths (unoptimized so BigInt path runs on u128/i128).
+        for op in [
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "unchecked_add",
+            "unchecked_sub",
+            "unchecked_mul",
+            "unchecked_div",
+            "unchecked_rem",
+            "exact_div",
+            "disjoint_bitor",
+            "unchecked_shl",
+            "unchecked_shr",
+            "saturating_add",
+            "saturating_sub",
+            "integer_min",
+            "integer_max",
+            "rotate_left",
+            "rotate_right",
+        ] {
+            for ty in [U32, I32, U16, I8, U128, I128] {
+                let (js, z) =
+                    lower_single_intrinsic(&mut interns, op, vec![ty, ty], ty, None, false);
+                assert_eq!(z, 0, "{op} on {ty:?} produced zombie:\n{js}");
+            }
+        }
+        // Mixed shift-amount representations (`BigInt` shifted by `Number`, `Number` by `BigInt`).
+        for (lhs, rhs) in [(U128, U32), (U32, U128)] {
+            let (_, z) = lower_single_intrinsic(
+                &mut interns,
+                "unchecked_shl",
+                vec![lhs, rhs],
+                lhs,
+                None,
+                false,
+            );
+            assert_eq!(z, 0);
+        }
+        // Constant 0 and non-zero rotate shifts on 32-bit and BigInt.
+        for (ty, bits) in [(U32, 0u128), (U32, 7), (U128, 13)] {
+            for op in ["rotate_left", "rotate_right"] {
+                let (_, z) = lower_single_intrinsic(
+                    &mut interns,
+                    op,
+                    vec![ty, U32],
+                    ty,
+                    Some((bits, 4)),
+                    false,
+                );
+                assert_eq!(z, 0);
+            }
+        }
+        // Overflow tuples on Number & BigInt.
+        for op in [
+            "add_with_overflow",
+            "sub_with_overflow",
+            "mul_with_overflow",
+        ] {
+            for (ty, ovf) in [(U32, OVF_U32), (U128, OVF_U128)] {
+                let (_, z) =
+                    lower_single_intrinsic(&mut interns, op, vec![ty, ty], ovf, None, false);
+                assert_eq!(z, 0);
+            }
+        }
+        // Bit ops on 8/16/32-bit Number & 128-bit BigInt.
+        for op in [
+            "ctpop",
+            "ctlz",
+            "ctlz_nonzero",
+            "cttz",
+            "cttz_nonzero",
+            "bswap",
+            "bitreverse",
+        ] {
+            for ty in [U8, U16, U32, I32, U128, I128] {
+                let ret = if matches!(op, "bswap" | "bitreverse") {
+                    ty
+                } else {
+                    U32
+                };
+                let (_, z) = lower_single_intrinsic(&mut interns, op, vec![ty], ret, None, false);
+                assert_eq!(z, 0, "{op} on {ty:?}");
+            }
+        }
+        // `disjoint_bitor` on bool, `three_way_compare` on int/bool/char, plus unsupported zombies.
+        let (b_or, z) = lower_single_intrinsic(
+            &mut interns,
+            "disjoint_bitor",
+            vec![BOOL, BOOL],
+            BOOL,
+            None,
+            false,
+        );
+        assert_eq!(z, 0);
+        assert!(b_or.contains("||"), "{b_or}");
+
+        for ty in [U32, BOOL, CHAR] {
+            let (_, z) = lower_single_intrinsic(
+                &mut interns,
+                "three_way_compare",
+                vec![ty, ty],
+                ORDERING,
+                None,
+                false,
+            );
+            assert_eq!(z, 0);
+        }
+        // Non-integer operand & bad `three_way_compare` return/operand produce zombies.
+        let (js_non_int, z_non_int) = lower_single_intrinsic(
+            &mut interns,
+            "wrapping_add",
+            vec![F64, F64],
+            F64,
+            None,
+            false,
+        );
+        assert!(
+            z_non_int >= 1 && js_non_int.contains("non-integer"),
+            "{js_non_int}"
+        );
+        let (js_bad_ord, z_bad_ord) = lower_single_intrinsic(
+            &mut interns,
+            "three_way_compare",
+            vec![U32, U32],
+            U32,
+            None,
+            false,
+        );
+        assert!(
+            z_bad_ord >= 1 && js_bad_ord.contains("Ordering"),
+            "{js_bad_ord}"
+        );
+        let (js_cmp_f64, z_cmp_f64) = lower_single_intrinsic(
+            &mut interns,
+            "three_way_compare",
+            vec![F64, F64],
+            ORDERING,
+            None,
+            false,
+        );
+        assert!(
+            z_cmp_f64 >= 1 && js_cmp_f64.contains("not supported"),
+            "{js_cmp_f64}"
+        );
+    }
+
+    #[test]
+    fn i64_pair_i128_limbs_and_carrying_mul_add_lower_cleanly() {
+        let mut interns = math_interns();
+
+        // 1. i64_pair integer intrinsics (unsigned & signed).
+        for op in [
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "unchecked_div",
+            "exact_div",
+            "unchecked_rem",
+            "disjoint_bitor",
+            "unchecked_shl",
+            "unchecked_shr",
+            "rotate_left",
+            "rotate_right",
+            "saturating_add",
+            "saturating_sub",
+            "integer_min",
+            "integer_max",
+        ] {
+            for ty in [U64, I64] {
+                let (_, z) = lower_single_intrinsic(&mut interns, op, vec![ty, ty], ty, None, true);
+                assert_eq!(z, 0, "i64_pair {op} on {ty:?}");
+            }
+        }
+        // Shift amount variants for i64_pair: const, u32, u64, u128.
+        for (rhs, c) in [
+            (U32, Some((5u128, 4u8))),
+            (U32, None),
+            (U64, None),
+            (U128, None),
+        ] {
+            let (_, z) =
+                lower_single_intrinsic(&mut interns, "unchecked_shl", vec![U64, rhs], U64, c, true);
+            assert_eq!(z, 0);
+        }
+        for op in ["ctpop", "ctlz", "cttz", "bswap", "bitreverse"] {
+            let ret = if matches!(op, "bswap" | "bitreverse") {
+                U64
+            } else {
+                U32
+            };
+            let (_, z) = lower_single_intrinsic(&mut interns, op, vec![U64], ret, None, true);
+            assert_eq!(z, 0);
+        }
+        for op in [
+            "add_with_overflow",
+            "sub_with_overflow",
+            "mul_with_overflow",
+        ] {
+            let (_, z) =
+                lower_single_intrinsic(&mut interns, op, vec![U64, U64], OVF_U64, None, true);
+            assert_eq!(z, 0);
+        }
+        let (_, z_ord) = lower_single_intrinsic(
+            &mut interns,
+            "three_way_compare",
+            vec![I64, I64],
+            ORDERING,
+            None,
+            true,
+        );
+        assert_eq!(z_ord, 0);
+        let (js_bad_ord, z_bad_ord) = lower_single_intrinsic(
+            &mut interns,
+            "three_way_compare",
+            vec![I64, I64],
+            U32,
+            None,
+            true,
+        );
+        assert!(
+            z_bad_ord >= 1 && js_bad_ord.contains("Ordering"),
+            "{js_bad_ord}"
+        );
+
+        // 2. `carrying_mul_add` for u64 & i64 (4-limb arithmetic), plus fail-closed non-tuple.
+        let (_, z_u64) = lower_single_intrinsic(
+            &mut interns,
+            "carrying_mul_add",
+            vec![U64, U64, U64, U64],
+            TUP_U64_U64,
+            None,
+            true,
+        );
+        assert_eq!(z_u64, 0);
+        let (_, z_i64) = lower_single_intrinsic(
+            &mut interns,
+            "carrying_mul_add",
+            vec![I64, I64, I64, I64],
+            TUP_U64_I64,
+            None,
+            true,
+        );
+        assert_eq!(z_i64, 0);
+        let (js_bad_cma, z_bad_cma) = lower_single_intrinsic(
+            &mut interns,
+            "carrying_mul_add",
+            vec![U64, U64, U64, U64],
+            U64,
+            None,
+            true,
+        );
+        assert!(
+            z_bad_cma >= 1 && js_bad_cma.contains("__rt.js_abort"),
+            "{js_bad_cma}"
+        );
+
+        // 3. `i128_limbs` path under optimized ReleaseSpeed.
+        for op in [
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "disjoint_bitor",
+            "unchecked_shl",
+            "unchecked_shr",
+            "rotate_left",
+            "rotate_right",
+            "saturating_add",
+            "saturating_sub",
+            "integer_min",
+            "integer_max",
+        ] {
+            for ty in [U128, I128] {
+                let (_, z) = lower_single_intrinsic(&mut interns, op, vec![ty, ty], ty, None, true);
+                assert_eq!(z, 0, "i128_limbs {op} on {ty:?}");
+            }
+        }
+        for op in ["ctpop", "ctlz", "cttz", "bswap", "bitreverse"] {
+            let ret = if matches!(op, "bswap" | "bitreverse") {
+                U128
+            } else {
+                U32
+            };
+            let (_, z) = lower_single_intrinsic(&mut interns, op, vec![U128], ret, None, true);
+            assert_eq!(z, 0);
+        }
+        for op in ["add_with_overflow", "sub_with_overflow"] {
+            let (_, z) =
+                lower_single_intrinsic(&mut interns, op, vec![U128, U128], OVF_U128, None, true);
+            assert_eq!(z, 0);
+        }
+        let (_, z_128_cmp) = lower_single_intrinsic(
+            &mut interns,
+            "three_way_compare",
+            vec![I128, I128],
+            ORDERING,
+            None,
+            true,
+        );
+        assert_eq!(z_128_cmp, 0);
+    }
+
+    #[test]
+    fn float_intrinsics_lower_f32_f64_transcendentals_copysign_pow_and_float_to_int() {
+        let mut interns = math_interns();
+
+        for (sfx, ty) in [("f32", F32), ("f64", F64)] {
+            for base in [
+                "sqrt",
+                "sin",
+                "cos",
+                "exp",
+                "log",
+                "log2",
+                "log10",
+                "floor",
+                "ceil",
+                "trunc",
+                "fabs",
+                "exp2",
+                "round",
+                "round_ties_even_",
+            ] {
+                let name = format!("{base}{sfx}");
+                let (js, z) =
+                    lower_single_intrinsic(&mut interns, &name, vec![ty], ty, None, false);
+                assert_eq!(z, 0, "{name}:\n{js}");
+            }
+            for base in [
+                "pow",
+                "minimum",
+                "maximum",
+                "minimum_number_nsz_",
+                "maximum_number_nsz_",
+                "copysign",
+            ] {
+                let name = format!("{base}{sfx}");
+                let (js, z) =
+                    lower_single_intrinsic(&mut interns, &name, vec![ty, ty], ty, None, false);
+                assert_eq!(z, 0, "{name}:\n{js}");
+            }
+            let powi = format!("powi{sfx}");
+            let (js_powi, z_powi) =
+                lower_single_intrinsic(&mut interns, &powi, vec![ty, I32], ty, None, false);
+            assert_eq!(z_powi, 0);
+            assert_eq!(js_powi.contains("Math.fround"), ty == F32, "{js_powi}");
+
+            for base in ["fma", "fmuladd"] {
+                let name = format!("{base}{sfx}");
+                let (_, z) =
+                    lower_single_intrinsic(&mut interns, &name, vec![ty, ty, ty], ty, None, false);
+                assert_eq!(z, 0, "{name}");
+            }
+        }
+
+        for op in [
+            "fadd_fast",
+            "fsub_fast",
+            "fmul_fast",
+            "fdiv_fast",
+            "frem_fast",
+            "fadd_algebraic",
+            "fsub_algebraic",
+            "fmul_algebraic",
+            "fdiv_algebraic",
+            "frem_algebraic",
+        ] {
+            let (_, z) = lower_single_intrinsic(&mut interns, op, vec![F32, F32], F32, None, false);
+            assert_eq!(z, 0, "{op}");
+        }
+
+        // `float_to_int_unchecked`: Number (`i32`), `i64_pair` (`u64`), BigInt (`i128`), and bad target.
+        for (dst, opt) in [(I32, false), (U64, true), (I128, false)] {
+            let (_, z) = lower_single_intrinsic(
+                &mut interns,
+                "float_to_int_unchecked",
+                vec![F64],
+                dst,
+                None,
+                opt,
+            );
+            assert_eq!(z, 0, "float_to_int_unchecked -> {dst:?}");
+        }
+        let (js_bad, z_bad) = lower_single_intrinsic(
+            &mut interns,
+            "float_to_int_unchecked",
+            vec![F64],
+            F64,
+            None,
+            false,
+        );
+        assert!(z_bad >= 1 && js_bad.contains("non-integer"), "{js_bad}");
+    }
+}

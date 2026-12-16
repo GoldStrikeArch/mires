@@ -908,3 +908,367 @@ fn build_find_str_body(reverse: bool) -> NativeBody {
         statements: stmts,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, FnBody, ItemId, Local,
+        LocalRole, Signature, Terminator,
+    };
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, EnumTagLayout, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+        VariantDescriptor, WireEnumRepr,
+    };
+    use mires_object::jir::OriginTable;
+    use mires_object::object::ItemKind;
+
+    use crate::item::{AllocatorProvider, BodyRef, ItemMap, LinkJir, Linkage, OptimizationInfo};
+
+    const U32: TypeId = TypeId(1);
+    const ORDERING: TypeId = TypeId(2);
+    const BAD_ORDERING: TypeId = TypeId(3);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn make_ordering_interns(include_greater: bool) -> Interns {
+        let mut interns = Interns::new();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let s_less = interns.intern_str("Less");
+        let s_equal = interns.intern_str("Equal");
+        let s_greater = interns.intern_str("Greater");
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(U32),
+        });
+        let mut variants = vec![
+            VariantDescriptor {
+                name: s_less,
+                fields: Vec::new(),
+                logical_discr: -1,
+            },
+            VariantDescriptor {
+                name: s_equal,
+                fields: Vec::new(),
+                logical_discr: 0,
+            },
+        ];
+        if include_greater {
+            variants.push(VariantDescriptor {
+                name: s_greater,
+                fields: Vec::new(),
+                logical_discr: 1,
+            });
+        }
+        let mut ord_js = base_js(ORDERING);
+        ord_js.enum_repr = Some(WireEnumRepr::Number {
+            width: mires_object::jir::types::IntWidth::W8,
+            signed: true,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ORDERING,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: ord_js,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: BAD_ORDERING,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(BAD_ORDERING),
+        });
+        interns
+    }
+
+    fn make_item_and_body(
+        name: &str,
+        argc: usize,
+        result: TypeId,
+        interns: Interns,
+    ) -> (LinkItem, Body) {
+        let mut interns = interns;
+        let path = interns.intern_str("fat_bodies_test.rs");
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let body = Body::Function(FnBody {
+            item: item_id,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32; argc],
+                result,
+                abi: AbiSignature {
+                    parameters: argc as u16,
+                    ..AbiSignature::default()
+                },
+            },
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: result,
+            }]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        });
+        let item = LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Unknown,
+            jir: LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(item_id),
+                ),
+                body.clone(),
+                OriginTable::empty(path),
+                Arc::new(interns),
+            ),
+        };
+        (item, body)
+    }
+
+    fn body_to_js(name: &str, body: &NativeBody) -> String {
+        jsast::stmt_to_string(&jsast::function(
+            name,
+            body.parameters.clone(),
+            body.statements.clone(),
+        ))
+    }
+
+    #[test]
+    fn bridged_nstr_predicate_and_fat_slice_to_bstr_match_contract() {
+        let bridged = [
+            StandardOperation::NativeStrFromStr,
+            StandardOperation::NativeStrAsStr,
+            StandardOperation::StringAsStr,
+            StandardOperation::NativeStrPushStr,
+            StandardOperation::NativeStrReplaceSlice,
+            StandardOperation::NativeStrToAsciiLowercase,
+            StandardOperation::NativeStrToAsciiUppercase,
+            StandardOperation::NativeStrRepeat,
+            StandardOperation::StrToLowercase,
+            StandardOperation::StrToUppercase,
+        ];
+        for op in bridged {
+            assert!(is_fat_str_bridged_nstr_op(op), "{op:?} must be bridged");
+        }
+        for non_bridged in [
+            StandardOperation::BstrEq,
+            StandardOperation::BstrCmp,
+            StandardOperation::VecLen,
+            StandardOperation::F64FromStr,
+        ] {
+            assert!(
+                !is_fat_str_bridged_nstr_op(non_bridged),
+                "{non_bridged:?} must not be bridged"
+            );
+        }
+
+        let js = jsast::expr_to_string(&fat_slice_to_bstr(jsast::id("$s")));
+        assert!(js.contains("$s.$l") && js.contains("__rt.bstr_of("), "{js}");
+    }
+
+    #[test]
+    fn build_fat_str_nstr_bridge_body_emits_every_bridged_operation_with_and_without_capacity() {
+        let ops: &[(StandardOperation, usize, &str)] = &[
+            (StandardOperation::NativeStrFromStr, 1, "__rt.bstr_of"),
+            (StandardOperation::NativeStrAsStr, 1, "__rt.bstr_bytes"),
+            (StandardOperation::StringAsStr, 1, "__rt.bstr_bytes"),
+            (StandardOperation::NativeStrPushStr, 2, "$p1.$l"),
+            (StandardOperation::NativeStrReplaceSlice, 4, ".slice("),
+            (
+                StandardOperation::NativeStrToAsciiLowercase,
+                1,
+                "__rt.nstr_ascii_lower",
+            ),
+            (
+                StandardOperation::NativeStrToAsciiUppercase,
+                1,
+                "__rt.nstr_ascii_upper",
+            ),
+            (StandardOperation::NativeStrRepeat, 2, "__rt.nstr_repeat"),
+            (StandardOperation::StrToLowercase, 1, "__rt.bstr_to_lower"),
+            (StandardOperation::StrToUppercase, 1, "__rt.bstr_to_upper"),
+        ];
+
+        for &(op, expected_params, needle) in ops {
+            for track_cap in [false, true] {
+                let nb = build_fat_str_nstr_bridge_body(op, track_cap);
+                assert_eq!(nb.parameters.len(), expected_params, "{op:?}");
+                let js = body_to_js("bridge", &nb);
+                assert!(js.contains(needle), "{op:?} (cap={track_cap}):\n{js}");
+                if op == StandardOperation::NativeStrPushStr {
+                    assert_eq!(js.contains("__rt.nstr_push"), track_cap, "{js}");
+                    assert_eq!(js.contains("$p0.s +="), !track_cap, "{js}");
+                }
+                if op == StandardOperation::NativeStrReplaceSlice {
+                    assert_eq!(js.contains("__rt.nstr_grow"), track_cap, "{js}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_fat_str_fast_op_body_covers_all_fast_ops_and_rejects_bad_arity_or_ordering() {
+        // 1. BstrEq (2 args valid, 1 arg rejected).
+        let (item2, body2) = make_item_and_body("eq", 2, U32, make_ordering_interns(true));
+        let (nb, ord) =
+            build_fat_str_fast_op_body(StandardOperation::BstrEq, &item2, BodyRef::Decoded(&body2))
+                .expect("BstrEq");
+        assert!(ord.is_none());
+        let eq_js = body_to_js("str_eq", &nb);
+        assert!(eq_js.contains("__rt.compare_bytes") && eq_js.contains("$a.$s === undefined"));
+        let (item1, body1) = make_item_and_body("eq1", 1, U32, make_ordering_interns(true));
+        assert!(build_fat_str_fast_op_body(
+            StandardOperation::BstrEq,
+            &item1,
+            BodyRef::Decoded(&body1)
+        )
+        .is_none());
+
+        // 2. BstrCmp (valid Ordering -> inline variants; missing Greater / non-enum / bad arity -> None).
+        let (item_cmp, body_cmp) =
+            make_item_and_body("cmp", 2, ORDERING, make_ordering_interns(true));
+        let (nb_cmp, ord_cmp) = build_fat_str_fast_op_body(
+            StandardOperation::BstrCmp,
+            &item_cmp,
+            BodyRef::Decoded(&body_cmp),
+        )
+        .expect("BstrCmp");
+        assert!(
+            ord_cmp.is_some(),
+            "scalar Ordering variants have no free idents and should be inlineable"
+        );
+        let cmp_js = body_to_js("str_cmp", &nb_cmp);
+        assert!(cmp_js.contains("__rt.compare_bytes") && cmp_js.contains("$al < $bl"));
+
+        let (item_cmp_inc, body_cmp_inc) =
+            make_item_and_body("cmp_inc", 2, ORDERING, make_ordering_interns(false));
+        assert!(build_fat_str_fast_op_body(
+            StandardOperation::BstrCmp,
+            &item_cmp_inc,
+            BodyRef::Decoded(&body_cmp_inc)
+        )
+        .is_none());
+        let (item_cmp_bad, body_cmp_bad) =
+            make_item_and_body("cmp_bad", 2, BAD_ORDERING, make_ordering_interns(true));
+        assert!(build_fat_str_fast_op_body(
+            StandardOperation::BstrCmp,
+            &item_cmp_bad,
+            BodyRef::Decoded(&body_cmp_bad)
+        )
+        .is_none());
+        assert!(build_fat_str_fast_op_body(
+            StandardOperation::BstrCmp,
+            &item1,
+            BodyRef::Decoded(&body1)
+        )
+        .is_none());
+
+        // 3. BstrStartsWith, BstrEndsWith, BstrContains.
+        for op in [
+            StandardOperation::BstrStartsWith,
+            StandardOperation::BstrEndsWith,
+            StandardOperation::BstrContains,
+        ] {
+            let (nb, ord) =
+                build_fat_str_fast_op_body(op, &item2, BodyRef::Decoded(&body2)).expect("2-arg op");
+            assert!(ord.is_none());
+            let js = body_to_js("op", &nb);
+            assert!(js.contains("const $pl = $b.$l"), "{op:?}:\n{js}");
+            if op == StandardOperation::BstrEndsWith {
+                assert!(js.contains("$a.$o + $hl - $pl"), "{js}");
+            }
+            assert!(
+                build_fat_str_fast_op_body(op, &item1, BodyRef::Decoded(&body1)).is_none(),
+                "1-arg {op:?} must return None"
+            );
+        }
+
+        // 4. BstrFindChar, BstrRfindChar, BstrFindStr, BstrRfindStr (4 args valid, 2 args rejected).
+        let (item4, body4) = make_item_and_body("find4", 4, U32, make_ordering_interns(true));
+        for op in [
+            StandardOperation::BstrFindChar,
+            StandardOperation::BstrRfindChar,
+            StandardOperation::BstrFindStr,
+            StandardOperation::BstrRfindStr,
+        ] {
+            let (nb, ord) =
+                build_fat_str_fast_op_body(op, &item4, BodyRef::Decoded(&body4)).expect("4-arg op");
+            assert!(ord.is_none());
+            assert_eq!(nb.parameters.len(), 4);
+            let js = body_to_js("find_op", &nb);
+            assert!(js.contains("4294967295"), "{op:?}:\n{js}");
+            assert!(
+                build_fat_str_fast_op_body(op, &item2, BodyRef::Decoded(&body2)).is_none(),
+                "2-arg {op:?} must return None"
+            );
+        }
+
+        // 5. Non-fast StandardOperation returns None.
+        assert!(build_fat_str_fast_op_body(
+            StandardOperation::VecLen,
+            &item2,
+            BodyRef::Decoded(&body2)
+        )
+        .is_none());
+    }
+}

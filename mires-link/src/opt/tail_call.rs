@@ -5728,4 +5728,150 @@ console.log(caught + "," + dropped + "," + dealloced + "," + orderOk);
             .count();
         assert_eq!(remaining_self_drops, 1);
     }
+
+    #[test]
+    fn self_tco_rejects_cell_store_to_borrowed_cell_or_non_alias_value() {
+        // Case 1: `aliases.contains(v)` is true, BUT `borrowed_cells.contains(cell)` is true.
+        // Storing the recursive result into a borrowed local cell before returning cannot be
+        // elided by TCO.
+        {
+            let mut interns = base_interns();
+            let sym = interns.intern_str("tco_borrowed_cell");
+            let id = item_id(901);
+            let mut b = FuncBuilder::new(id, sig(vec![U32], U32, false));
+            let entry = FuncBuilder::ENTRY;
+            let n = b.param(U32, O);
+            let c = b.cell(U32, true, O);
+            b.effect(entry, OpKind::CellAlloc(c), O);
+            let _borrow = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_U32,
+                O,
+            );
+            let r = b.op(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id,
+                        link_name: sym,
+                    },
+                    args: vec![n],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.effect(entry, OpKind::CellStore { cell: c, v: r }, O);
+            let loaded = b.op(entry, OpKind::CellLoad(c), U32, O);
+            b.terminate(entry, RTerm::Return(Some(loaded)));
+
+            let verified: VerifiedFunc<PreAbi> =
+                b.finish().into_verified_with_interns(&interns).unwrap();
+            assert!(
+                eliminate_self_tail_calls_verified(
+                    &JsName::new("tco_borrowed_cell".to_owned()),
+                    &verified,
+                    &interns,
+                )
+                .is_none(),
+                "CellStore into a borrowed cell after self-call must refuse TCO"
+            );
+        }
+
+        // Case 2: `!borrowed_cells.contains(cell)` is true, BUT `aliases.contains(v)` is false.
+        // Storing a *different* value (`n`, not the recursive call result `r`) into an unborrowed
+        // cell and returning that loaded value is NOT returning the recursive call result!
+        {
+            let mut interns = base_interns();
+            let sym = interns.intern_str("tco_non_alias_cell");
+            let id = item_id(902);
+            let mut b = FuncBuilder::new(id, sig(vec![U32], U32, false));
+            let entry = FuncBuilder::ENTRY;
+            let n = b.param(U32, O);
+            let c = b.cell(U32, false, O);
+            b.effect(entry, OpKind::CellAlloc(c), O);
+            let _r = b.op(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id,
+                        link_name: sym,
+                    },
+                    args: vec![n],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.effect(entry, OpKind::CellStore { cell: c, v: n }, O);
+            let loaded = b.op(entry, OpKind::CellLoad(c), U32, O);
+            b.terminate(entry, RTerm::Return(Some(loaded)));
+
+            let verified: VerifiedFunc<PreAbi> =
+                b.finish().into_verified_with_interns(&interns).unwrap();
+            assert!(
+                eliminate_self_tail_calls_verified(
+                    &JsName::new("tco_non_alias_cell".to_owned()),
+                    &verified,
+                    &interns,
+                )
+                .is_none(),
+                "CellStore of non-alias value after self-call must refuse TCO"
+            );
+        }
+
+        // Positive control: storing `r` into an unborrowed cell and returning `CellLoad(c)` DOES TCO.
+        {
+            let mut interns = base_interns();
+            let sym = interns.intern_str("tco_unborrowed_alias_cell");
+            let id = item_id(903);
+            let mut b = FuncBuilder::new(id, sig(vec![U32], U32, false));
+            let entry = FuncBuilder::ENTRY;
+            let n = b.param(U32, O);
+            let c = b.cell(U32, false, O);
+            b.effect(entry, OpKind::CellAlloc(c), O);
+            let r = b.op(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id,
+                        link_name: sym,
+                    },
+                    args: vec![n],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.effect(entry, OpKind::CellStore { cell: c, v: r }, O);
+            let loaded = b.op(entry, OpKind::CellLoad(c), U32, O);
+            b.terminate(entry, RTerm::Return(Some(loaded)));
+
+            let verified: VerifiedFunc<PreAbi> =
+                b.finish().into_verified_with_interns(&interns).unwrap();
+            let (out, stats) = eliminate_self_tail_calls_verified(
+                &JsName::new("tco_unborrowed_alias_cell".to_owned()),
+                &verified,
+                &interns,
+            )
+            .expect("unborrowed alias cell return must optimize via TCO");
+            assert_eq!(stats.sites_eliminated, 1);
+            assert_eq!(
+                count_direct_self_calls(
+                    &JsName::new("tco_unborrowed_alias_cell".to_owned()),
+                    out.as_func(),
+                    &interns
+                ),
+                0
+            );
+        }
+    }
 }

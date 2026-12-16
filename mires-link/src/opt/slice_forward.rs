@@ -576,4 +576,301 @@ mod tests {
             } if *v == view && path.as_slice() == [Proj::Deref, Proj::Index(index)]
         )));
     }
+
+    #[test]
+    fn slice_view_forwarding_refuses_non_slot_non_pointer_and_non_slice_result() {
+        let mut t = table();
+        const THIN_U8: TypeId = TypeId(20);
+        const OPAQUE_SLOT: TypeId = TypeId(21);
+        const STR_TY: TypeId = TypeId(22);
+        const REF_STR: TypeId = TypeId(23);
+
+        // 1. Non-Slot pointer form (`PointerForm::Thin`) pointing to `U8`.
+        let mut thin_js = js(THIN_U8);
+        thin_js.pointer_form = Some(PointerForm::Thin);
+        t.insert(TypeDescriptor {
+            id: THIN_U8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U8,
+                mutable: false,
+            },
+            layout: LayoutFacts::unknown(true),
+            js: thin_js,
+        });
+
+        // 2. Non-pointer kind carrying `PointerForm::Slot` (`table.pointee(OPAQUE_SLOT) == None`).
+        let mut opaque_slot_js = js(OPAQUE_SLOT);
+        opaque_slot_js.pointer_form = Some(PointerForm::Slot);
+        t.insert(TypeDescriptor {
+            id: OPAQUE_SLOT,
+            name: None,
+            kind: TypeKind::Opaque,
+            layout: LayoutFacts::unknown(true),
+            js: opaque_slot_js,
+        });
+
+        // 3. `&str` result (`slice_pointee_elem(REF_STR) == None`).
+        t.insert(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::default(),
+            js: js(STR_TY),
+        });
+        let mut ref_str_js = js(REF_STR);
+        ref_str_js.pointer_form = Some(PointerForm::FatSlice);
+        t.insert(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::unknown(true),
+            js: ref_str_js,
+        });
+
+        // Direct guard checks on `slice_view_ptr_matches_element`:
+        assert!(slice_view_ptr_matches_element(&t, RAW_U8, REF_SLICE));
+        assert!(
+            !slice_view_ptr_matches_element(&t, THIN_U8, REF_SLICE),
+            "non-Slot pointer must be rejected"
+        );
+        assert!(
+            !slice_view_ptr_matches_element(&t, REF_SLICE, REF_SLICE),
+            "slice pointer input must be rejected"
+        );
+        assert!(
+            !slice_view_ptr_matches_element(&t, OPAQUE_SLOT, REF_SLICE),
+            "slot-shaped type without pointee must be rejected"
+        );
+        assert!(
+            !slice_view_ptr_matches_element(&t, RAW_U8, REF_STR),
+            "non-slice (&str) SliceView result must be rejected"
+        );
+
+        // End-to-end `run` checks: none of the guarded shapes may forward.
+        for (ptr_ty, view_ty) in [
+            (THIN_U8, REF_SLICE),
+            (OPAQUE_SLOT, REF_SLICE),
+            (RAW_U8, REF_STR),
+        ] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 0,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ptr_ty, U32],
+                    result: U8,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let ptr = b.param(ptr_ty, O);
+            let index = b.param(U32, O);
+            let len = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                U32,
+                O,
+            );
+            let view = b.op(entry, OpKind::SliceView { ptr, len }, view_ty, O);
+            let borrowed = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(view),
+                    path: vec![Proj::Deref, Proj::Index(index)],
+                    mutable: false,
+                },
+                REF_U8,
+                O,
+            );
+            let read = b.op(entry, OpKind::Deref(borrowed), U8, O);
+            b.terminate(entry, RTerm::Return(Some(read)));
+            let mut func = b.finish();
+            assert_eq!(
+                run(&mut func, &t),
+                0,
+                "SliceView({ptr_ty:?} -> {view_ty:?}) must not forward"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_slice_ptr_reinterprets_non_byte_handles_non_slice_and_ptr_casts() {
+        let mut t = TypeTable::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let mut u8_js = js(U8);
+        u8_js.int = Some(IntFacts {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W8,
+        });
+        u8_js.byte_element = true;
+        t.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: u8_js,
+        });
+        let mut u32_js = js(U32);
+        u32_js.int = Some(IntFacts {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        });
+        t.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        t.insert(TypeDescriptor {
+            id: SLICE,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::default(),
+            js: js(SLICE),
+        });
+        for (id, pointee, form, raw) in [
+            (RAW_U8, U8, PointerForm::Slot, true),
+            (REF_SLICE, SLICE, PointerForm::FatSlice, false),
+            (REF_U8, U8, PointerForm::Slot, false),
+        ] {
+            let mut facts = js(id);
+            facts.pointer_form = Some(form);
+            t.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: if raw {
+                    TypeKind::RawPointer {
+                        pointee,
+                        mutable: false,
+                    }
+                } else {
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    }
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: facts,
+            });
+        }
+        const RAW_U32: TypeId = TypeId(30);
+        let mut raw_u32_js = js(RAW_U32);
+        raw_u32_js.pointer_form = Some(PointerForm::Slot);
+        t.insert(TypeDescriptor {
+            id: RAW_U32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: raw_u32_js,
+        });
+        const STR_TY: TypeId = TypeId(31);
+        const REF_STR: TypeId = TypeId(32);
+        t.insert(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::default(),
+            js: js(STR_TY),
+        });
+        let mut ref_str_js = js(REF_STR);
+        ref_str_js.pointer_form = Some(PointerForm::FatSlice);
+        t.insert(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: ref_str_js,
+        });
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 0,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![RAW_U32, U32],
+                result: U8,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let ptr_u32 = b.param(RAW_U32, O);
+        let index = b.param(U32, O);
+        let cast_u8 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: ptr_u32,
+                from: RAW_U32,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let len = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+        let view = b.op(entry, OpKind::SliceView { ptr: cast_u8, len }, REF_SLICE, O);
+        let borrowed = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(view),
+                path: vec![Proj::Deref, Proj::Index(index)],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let read = b.op(entry, OpKind::Deref(borrowed), U8, O);
+        b.terminate(entry, RTerm::Return(Some(read)));
+        let mut func = b.finish();
+        let du = DefUse::of(&func);
+
+        // Non-slice `result_ty` (`&str` / `U8`) must return `false`.
+        assert!(!byte_slice_ptr_reinterprets_non_byte(
+            &func, &t, &du, cast_u8, REF_STR
+        ));
+        assert!(!byte_slice_ptr_reinterprets_non_byte(
+            &func, &t, &du, cast_u8, U8
+        ));
+        // `*const u32 as *const u8` into `&[u8]` MUST be flagged as reinterpreting non-byte.
+        assert!(byte_slice_ptr_reinterprets_non_byte(
+            &func, &t, &du, cast_u8, REF_SLICE
+        ));
+        // End-to-end: `run` must refuse to forward the byte-reinterpreted slice view.
+        assert_eq!(run(&mut func, &t), 0);
+    }
 }

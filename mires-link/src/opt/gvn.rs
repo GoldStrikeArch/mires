@@ -6091,4 +6091,406 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn has_gvn_work_triggers_on_exactly_two_binary_ops() {
+        let mut table = make_table();
+        const TUPLE_U32_U32: TypeId = TypeId(100);
+        let mut tup_js = base_js(TUPLE_U32_U32);
+        tup_js.is_indirect = true;
+        tup_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: TUPLE_U32_U32,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, U32]),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: tup_js,
+        });
+
+        let mut b = builder(vec![U32, U32], TUPLE_U32_U32);
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        let y = b.param(U32, O);
+        let s1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: y,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let s2 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: y,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let agg = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: TUPLE_U32_U32,
+                variant: 0,
+                active_field: None,
+                fields: vec![s1, s2],
+            },
+            TUPLE_U32_U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(agg)));
+        let mut func = b.finish();
+
+        assert!(has_gvn_work(&func, &table));
+        assert!(run(&mut func, &table, None));
+        let agg_fields = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Aggregate { fields, .. } => Some(fields.as_slice()),
+                _ => None,
+            })
+            .expect("aggregate must remain");
+        assert_eq!(
+            agg_fields,
+            &[s1, s1],
+            "exactly two identical binary ops must CSE s2 into s1"
+        );
+    }
+
+    #[test]
+    fn dse_refuses_dynamic_index_opaque_and_zst_stores() {
+        let mut table = make_table();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        const ARR_U32: TypeId = TypeId(101);
+        const OPAQUE: TypeId = TypeId(102);
+        const MUT_REF_OPAQUE: TypeId = TypeId(103);
+        const UNIT: TypeId = TypeId(104);
+        const MUT_REF_UNIT: TypeId = TypeId(105);
+
+        let mut arr_js = base_js(ARR_U32);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: ARR_U32,
+            name: None,
+            kind: TypeKind::Array {
+                element: U32,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: arr_js,
+        });
+        table.insert(TypeDescriptor {
+            id: OPAQUE,
+            name: None,
+            kind: TypeKind::Opaque,
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(OPAQUE),
+        });
+        let mut mut_opq_js = base_js(MUT_REF_OPAQUE);
+        mut_opq_js.pointer_form = Some(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: MUT_REF_OPAQUE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: OPAQUE,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: mut_opq_js,
+        });
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+            js: base_js(UNIT),
+        });
+        let mut mut_unit_js = base_js(MUT_REF_UNIT);
+        mut_unit_js.pointer_form = Some(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: MUT_REF_UNIT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: UNIT,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: mut_unit_js,
+        });
+
+        // 1. Dynamic index path (`!is_dse_const_path`) with `exact_typed == true` must not DSE.
+        {
+            let mut b = builder(vec![U32, U32, U32], UNIT);
+            let entry = FuncBuilder::ENTRY;
+            let idx = b.param(U32, O);
+            let v1 = b.param(U32, O);
+            let v2 = b.param(U32, O);
+            let cell = b.cell(ARR_U32, false, O);
+            let p1 = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Index(idx)],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(entry, OpKind::StoreThrough { ptr: p1, v: v1 }, O);
+            let p2 = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: vec![Proj::Index(idx)],
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(entry, OpKind::StoreThrough { ptr: p2, v: v2 }, O);
+            let u = b.op(entry, OpKind::Const(ConstTree::Unit), UNIT, O);
+            b.terminate(entry, RTerm::Return(Some(u)));
+            let mut func = b.finish();
+            run(&mut func, &table, None);
+            let stores = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::StoreThrough { .. }))
+                .count();
+            assert_eq!(stores, 2, "dynamic-index stores must not be DSE'd");
+        }
+
+        // 2. Opaque pointee (`exact_typed == false`, `!is_zst`, const path) must not DSE.
+        {
+            let mut b = builder(vec![OPAQUE, OPAQUE], UNIT);
+            let entry = FuncBuilder::ENTRY;
+            let o1 = b.param(OPAQUE, O);
+            let o2 = b.param(OPAQUE, O);
+            let cell = b.cell(OPAQUE, false, O);
+            let p = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_REF_OPAQUE,
+                O,
+            );
+            b.effect(entry, OpKind::StoreThrough { ptr: p, v: o1 }, O);
+            b.effect(entry, OpKind::StoreThrough { ptr: p, v: o2 }, O);
+            let u = b.op(entry, OpKind::Const(ConstTree::Unit), UNIT, O);
+            b.terminate(entry, RTerm::Return(Some(u)));
+            let mut func = b.finish();
+            run(&mut func, &table, None);
+            let stores = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::StoreThrough { .. }))
+                .count();
+            assert_eq!(stores, 2, "opaque-typed stores must not be DSE'd");
+        }
+
+        // 3. ZST place (`exact_typed == true`, `is_zst == true`, const path) must not DSE.
+        {
+            let mut b = builder(vec![], UNIT);
+            let entry = FuncBuilder::ENTRY;
+            let cell = b.cell(UNIT, false, O);
+            let p = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_REF_UNIT,
+                O,
+            );
+            let u1 = b.op(entry, OpKind::Const(ConstTree::Unit), UNIT, O);
+            let u2 = b.op(entry, OpKind::Const(ConstTree::Unit), UNIT, O);
+            b.effect(entry, OpKind::StoreThrough { ptr: p, v: u1 }, O);
+            b.effect(entry, OpKind::StoreThrough { ptr: p, v: u2 }, O);
+            b.terminate(entry, RTerm::Return(Some(u2)));
+            let mut func = b.finish();
+            run(&mut func, &table, None);
+            let stores = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::StoreThrough { .. }))
+                .count();
+            assert_eq!(stores, 2, "ZST stores must not be DSE'd");
+        }
+    }
+
+    #[test]
+    fn deref_gvn_refuses_mutated_result_and_non_cse_aggregate_result() {
+        let table = make_table();
+
+        // 1. `is_mutated(res) == true` with scalar CSE type (`U32`) must not forward `v2 -> v1`.
+        {
+            let mut b = builder(vec![REF_U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(REF_U32, O);
+            let replacement = b.param(U32, O);
+            let v1 = b.op(entry, OpKind::Deref(p), U32, O);
+            let v2 = b.op(entry, OpKind::Deref(p), U32, O);
+            let v2_mut = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(v2),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.effect(
+                entry,
+                OpKind::StoreThrough {
+                    ptr: v2_mut,
+                    v: replacement,
+                },
+                O,
+            );
+            let sum = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: v1,
+                    r: v2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(sum)));
+            let mut func = b.finish();
+            run(&mut func, &table, None);
+            let deref_count = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Deref(_)))
+                .count();
+            assert_eq!(
+                deref_count, 2,
+                "mutated Deref result must never be forwarded to an earlier Deref"
+            );
+        }
+
+        // 2. `!is_mutated(res)` with non-CSE aggregate (`HOLDER`) must not forward `h2 -> h1`.
+        {
+            let mut b = builder(vec![REF_HOLDER], HOLDER);
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(REF_HOLDER, O);
+            let _h1 = b.op(entry, OpKind::Deref(p), HOLDER, O);
+            let h2 = b.op(entry, OpKind::Deref(p), HOLDER, O);
+            b.terminate(entry, RTerm::Return(Some(h2)));
+            let mut func = b.finish();
+            assert!(
+                !run(&mut func, &table, None),
+                "non-CSE aggregate Deref must not be forwarded"
+            );
+            let deref_count = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Deref(_)))
+                .count();
+            assert_eq!(deref_count, 2);
+        }
+    }
+
+    #[test]
+    fn normalize_place_path_guards_from_end_const_index_bounds() {
+        let mut table = make_table();
+        const ARR4_U32: TypeId = TypeId(106);
+        let mut arr_js = base_js(ARR4_U32);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: ARR4_U32,
+            name: None,
+            kind: TypeKind::Array {
+                element: U32,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+            js: arr_js,
+        });
+
+        let mut b = builder(vec![ARR4_U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let arr = b.param(ARR4_U32, O);
+        let z = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(z)));
+        let func = b.finish();
+        let root = PlaceRoot::Value(arr);
+
+        // `offset == 0` with `from_end: true` is out-of-range and must NOT normalize to `offset = 4`.
+        let mut zero_path = vec![ProjKey::ConstIndex {
+            offset: 0,
+            from_end: true,
+        }];
+        normalize_place_path(&func, &table, root, &mut zero_path);
+        assert_eq!(
+            zero_path,
+            vec![ProjKey::ConstIndex {
+                offset: 0,
+                from_end: true,
+            }]
+        );
+
+        // `offset > length` with `from_end: true` must NOT underflow or normalize.
+        let mut oob_path = vec![ProjKey::ConstIndex {
+            offset: 5,
+            from_end: true,
+        }];
+        normalize_place_path(&func, &table, root, &mut oob_path);
+        assert_eq!(
+            oob_path,
+            vec![ProjKey::ConstIndex {
+                offset: 5,
+                from_end: true,
+            }]
+        );
+
+        // Boundary in-range offsets `1` and `length` normalize to `3` and `0`.
+        let mut last_path = vec![ProjKey::ConstIndex {
+            offset: 1,
+            from_end: true,
+        }];
+        normalize_place_path(&func, &table, root, &mut last_path);
+        assert_eq!(
+            last_path,
+            vec![ProjKey::ConstIndex {
+                offset: 3,
+                from_end: false,
+            }]
+        );
+
+        let mut first_path = vec![ProjKey::ConstIndex {
+            offset: 4,
+            from_end: true,
+        }];
+        normalize_place_path(&func, &table, root, &mut first_path);
+        assert_eq!(
+            first_path,
+            vec![ProjKey::ConstIndex {
+                offset: 0,
+                from_end: false,
+            }]
+        );
+    }
 }

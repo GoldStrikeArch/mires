@@ -2193,4 +2193,450 @@ mod tests {
             "General DropGlue with a cycle must stay live"
         );
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs multi-function DropGlue helper graphs for cycle, depth, and block-limit checks"
+    )]
+    fn drop_glue_helper_analysis_rejects_cycles_depth_overflow_and_large_helpers() {
+        use crate::item::{
+            AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::{
+            BasicBlock, Body, BodySemantic, DropGlueLoop, FnBody, Local, LocalRole, Terminator,
+        };
+        use mires_object::jir::OriginTable;
+
+        let mut interns = test_interns();
+        const UNIT: TypeId = TypeId(10);
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: UNIT,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let path_id = interns.intern_str("helper_guards.rs");
+        let s_dg_rec = interns.intern_str("dg_calls_rec");
+        let s_rec_a = interns.intern_str("rec_a");
+        let s_rec_b = interns.intern_str("rec_b");
+        let s_dg_loop = interns.intern_str("dg_calls_loop");
+        let s_loop_h = interns.intern_str("loop_helper");
+        let s_dg_big = interns.intern_str("dg_calls_big");
+        let s_big_h = interns.intern_str("big_helper");
+        let s_host_sym = interns.intern_str("host_side_effect");
+        let s_dg_deep = interns.intern_str("dg_calls_deep");
+        let deep_names: Vec<_> = (0..=7)
+            .map(|i| interns.intern_str(&format!("deep_{i}")))
+            .collect();
+        let interns_arc = std::sync::Arc::new(interns);
+
+        let make_item = |name: &str, hash: u64, semantic: BodySemantic| {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let body = Body::Function(FnBody {
+                item: item_id,
+                semantic,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: UNIT,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: UNIT,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            });
+            LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.to_owned(),
+                crate_name: "app".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Unknown,
+                jir: LinkJir::from_decoded(
+                    crate::jir::summary::ItemSummary::synthetic_available(
+                        JsName::from(name),
+                        Some(item_id),
+                    ),
+                    body,
+                    OriginTable::empty(path_id),
+                    std::sync::Arc::clone(&interns_arc),
+                ),
+            }
+        };
+
+        let make_call_func = |hash: u64, target_hash: u64, target_sym| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![U32],
+                    result: UNIT,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(U32, NO_ORIGIN);
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: target_hash,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: target_sym,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(entry, RTerm::Return(None));
+            b.finish()
+                .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns_arc)
+                .expect("call func verifies")
+        };
+
+        // 1. Mutually recursive helpers (`rec_a <-> rec_b`) fail `!visiting.insert(target)`.
+        // 2. Looping helper (`loop_helper`) fails `Cfg::of(func).has_cycle()`.
+        // 3. Large (>12 blocks) helper calling a host effect (`big_helper`) fails `blocks.len() > 12`.
+        // 4. Deep helper chain (>6 hops) ending in a host effect (`deep_0 -> ... -> deep_7`) fails `depth == 0`.
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+
+        let dg_sem = BodySemantic::DropGlue {
+            ty: U32,
+            loop_bound: DropGlueLoop::General,
+        };
+        let n_dg_rec = JsName::new("dg_calls_rec".to_owned());
+        let n_rec_a = JsName::new("rec_a".to_owned());
+        let n_rec_b = JsName::new("rec_b".to_owned());
+        table.insert(n_dg_rec.clone(), make_item("dg_calls_rec", 1, dg_sem));
+        table.insert(
+            n_rec_a.clone(),
+            make_item("rec_a", 2, BodySemantic::Ordinary),
+        );
+        table.insert(
+            n_rec_b.clone(),
+            make_item("rec_b", 3, BodySemantic::Ordinary),
+        );
+        funcs.insert(n_dg_rec.clone(), Ok(make_call_func(1, 2, s_rec_a)));
+        funcs.insert(n_rec_a, Ok(make_call_func(2, 3, s_rec_b)));
+        funcs.insert(n_rec_b, Ok(make_call_func(3, 2, s_rec_a)));
+
+        let n_dg_loop = JsName::new("dg_calls_loop".to_owned());
+        let n_loop_h = JsName::new("loop_helper".to_owned());
+        table.insert(n_dg_loop.clone(), make_item("dg_calls_loop", 10, dg_sem));
+        table.insert(
+            n_loop_h.clone(),
+            make_item("loop_helper", 11, BodySemantic::Ordinary),
+        );
+        funcs.insert(n_dg_loop.clone(), Ok(make_call_func(10, 11, s_loop_h)));
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 11,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![U32],
+                    result: UNIT,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let h = b.block();
+            let exit = b.block();
+            let c = b.param(U32, NO_ORIGIN);
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(h)));
+            b.terminate(
+                h,
+                RTerm::Switch {
+                    scrut: c,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(h),
+                },
+            );
+            b.terminate(exit, RTerm::Return(None));
+            funcs.insert(
+                n_loop_h,
+                Ok(b.finish()
+                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns_arc)
+                    .expect("loop helper verifies")),
+            );
+        }
+
+        let n_dg_big = JsName::new("dg_calls_big".to_owned());
+        let n_big_h = JsName::new("big_helper".to_owned());
+        table.insert(n_dg_big.clone(), make_item("dg_calls_big", 20, dg_sem));
+        table.insert(
+            n_big_h.clone(),
+            make_item("big_helper", 21, BodySemantic::Ordinary),
+        );
+        funcs.insert(n_dg_big.clone(), Ok(make_call_func(20, 21, s_big_h)));
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 21,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![U32],
+                    result: UNIT,
+                },
+            );
+            let _p = b.param(U32, NO_ORIGIN);
+            let mut prev = FuncBuilder::ENTRY;
+            for _ in 0..13 {
+                let next = b.block();
+                b.terminate(prev, RTerm::Goto(BlockTarget::bare(next)));
+                prev = next;
+            }
+            b.effect(
+                prev,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 999,
+                        },
+                        symbol: s_host_sym,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(prev, RTerm::Return(None));
+            funcs.insert(
+                n_big_h,
+                Ok(b.finish()
+                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns_arc)
+                    .expect("big helper verifies")),
+            );
+        }
+
+        let n_dg_deep = JsName::new("dg_calls_deep".to_owned());
+        table.insert(n_dg_deep.clone(), make_item("dg_calls_deep", 30, dg_sem));
+        funcs.insert(n_dg_deep.clone(), Ok(make_call_func(30, 31, deep_names[0])));
+        for i in 0..=7 {
+            let name_str = format!("deep_{i}");
+            let jname = JsName::new(name_str.clone());
+            table.insert(
+                jname.clone(),
+                make_item(&name_str, 31 + i as u64, BodySemantic::Ordinary),
+            );
+            if i < 7 {
+                funcs.insert(
+                    jname,
+                    Ok(make_call_func(
+                        31 + i as u64,
+                        32 + i as u64,
+                        deep_names[i + 1],
+                    )),
+                );
+            } else {
+                let mut b = FuncBuilder::new(
+                    ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 31 + i as u64,
+                        },
+                        instantiation: 0,
+                    },
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![U32],
+                        result: UNIT,
+                    },
+                );
+                let _p = b.param(U32, NO_ORIGIN);
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: 999,
+                            },
+                            symbol: s_host_sym,
+                        },
+                        args: Vec::new(),
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    NO_ORIGIN,
+                );
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+                funcs.insert(
+                    jname,
+                    Ok(b.finish()
+                        .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns_arc)
+                        .expect("leaf effect verifies")),
+                );
+            }
+        }
+        let _ = s_dg_rec;
+        let _ = s_dg_loop;
+        let _ = s_dg_big;
+        let _ = s_dg_deep;
+
+        let heap = HeapPlan::default();
+        let modified = run(&table, &mut funcs, &heap);
+        for kept in [&n_dg_rec, &n_dg_loop, &n_dg_big, &n_dg_deep] {
+            assert!(
+                !modified.contains(kept),
+                "DropGlue `{kept}` calling unsafe/cyclic/deep helper must NOT be pruned"
+            );
+        }
+    }
+
+    #[test]
+    fn dead_loop_pruner_rejects_host_call_even_with_nop_callee() {
+        let mut interns = test_interns();
+        let host_bytes = interns.intern_bytes(b"host_effect");
+        let empty_table = BTreeMap::new();
+        let heap = HeapPlan::default();
+        let pruner = test_pruner(&empty_table, &heap);
+        let noops = BTreeSet::new();
+
+        // Even if `callee` is `RCallee::Nop` (which would otherwise pass the callee match),
+        // `semantic.is_host()` MUST return `false` in `is_pure_loop_op`!
+        let host_call_kind = OpKind::Call {
+            callee: RCallee::Nop,
+            args: Vec::new(),
+            track_caller: CallerLocation::NotTracked,
+            semantic: CallSemantic::Host(mires_object::jir::semantic::HostPayload::Extern(
+                host_bytes,
+            )),
+        };
+        assert!(
+            !pruner.is_pure_loop_op(&host_call_kind, &interns, &noops),
+            "host call must never be treated as a pure loop op"
+        );
+
+        // End-to-end dead counted loop containing that host call must NOT be pruned.
+        let mut b = make_builder(77, 2);
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let end = b.param(U32, NO_ORIGIN);
+        let ret = b.param(U32, NO_ORIGIN);
+        let zero = b.op(entry, u32_const(0), U32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+        let r = b.block_param(header, U32, NO_ORIGIN);
+        let eq = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: r,
+                r: end,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: eq,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        b.effect(body, host_call_kind, NO_ORIGIN);
+        let one = b.op(body, u32_const(1), U32, NO_ORIGIN);
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: r,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(ret)));
+        let mut func = b.finish();
+        assert!(
+            !pruner.prune_dead_drop_loops_in_func(&mut func, &interns, &noops),
+            "dead loop containing a host call must not be pruned"
+        );
+    }
 }

@@ -868,3 +868,1477 @@ fn is_uninit_invalid_at(cx: &JsCx<'_>, ty: TypeId, depth: usize) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{AnyStage, Func, FuncBuilder, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{OriginId, SourceFact};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, DefinitionId, DirectItemRef, FnBody, ItemId, Signature,
+    };
+    use mires_object::jir::types::{
+        AdtMeta, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm,
+        TypeDescriptor, VariantDescriptor,
+    };
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{
+        lower_func, LowerInput, LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS,
+    };
+    use crate::opts::{OptimizerConfig, Opts, Profile};
+
+    const O: OriginId = OriginId(0);
+    const UNIT: TypeId = TypeId(1);
+    const U8: TypeId = TypeId(2);
+    const U16: TypeId = TypeId(3);
+    const U32: TypeId = TypeId(4);
+    const U64: TypeId = TypeId(5);
+    const I64: TypeId = TypeId(6);
+    const BOOL: TypeId = TypeId(7);
+    const CHAR: TypeId = TypeId(8);
+    const NEVER: TypeId = TypeId(9);
+    const REF_U32: TypeId = TypeId(10);
+    const PTR_CONST_U8: TypeId = TypeId(11);
+    const PTR_MUT_U8: TypeId = TypeId(12);
+    const PTR_CONST_U16: TypeId = TypeId(13);
+    const PTR_MUT_U16: TypeId = TypeId(14);
+    const PTR_CONST_U32: TypeId = TypeId(15);
+    const PTR_MUT_U32: TypeId = TypeId(16);
+    const PTR_CONST_U64: TypeId = TypeId(17);
+    const PTR_MUT_U64: TypeId = TypeId(18);
+    const PTR_CONST_I64: TypeId = TypeId(19);
+    const SLICE_U8: TypeId = TypeId(20);
+    const REF_SLICE_U8: TypeId = TypeId(21);
+    const PTR_SLICE_U8: TypeId = TypeId(22);
+    const THIN_U8: TypeId = TypeId(23);
+    const DYN_TRAIT: TypeId = TypeId(24);
+    const PTR_DYN: TypeId = TypeId(25);
+    const FN_PTR: TypeId = TypeId(26);
+    const FN_DEF: TypeId = TypeId(27);
+    const CLONE_STRUCT: TypeId = TypeId(28);
+    const PTR_CLONE_STRUCT: TypeId = TypeId(29);
+    const PACK_TUP: TypeId = TypeId(30);
+    const NONZERO_U32: TypeId = TypeId(31);
+    const NONNULL_U32: TypeId = TypeId(32);
+    const TUP_WITH_REF: TypeId = TypeId(33);
+    const ARR_REF_2: TypeId = TypeId(34);
+    const ARR_REF_0: TypeId = TypeId(35);
+    const ARR_CHAR_2: TypeId = TypeId(36);
+    const STRUCT_WITH_REF: TypeId = TypeId(37);
+    const UNION_ALL_BAD: TypeId = TypeId(38);
+    const UNION_ONE_OK: TypeId = TypeId(39);
+    const ENUM_EMPTY: TypeId = TypeId(40);
+    const ENUM_SINGLE_BAD: TypeId = TypeId(41);
+    const ENUM_NICHE: TypeId = TypeId(42);
+    const ENUM_NONE_BAD: TypeId = TypeId(43);
+    const ENUM_DIRECT_23: TypeId = TypeId(44);
+    const ENUM_DIRECT_01: TypeId = TypeId(45);
+    const PTR_PTR_U8: TypeId = TypeId(46);
+    const OVF_PTR_U8: TypeId = TypeId(47);
+    const OVF_U32: TypeId = TypeId(48);
+    const OVF_STRUCT: TypeId = TypeId(49);
+    const STR_TY: TypeId = TypeId(50);
+    const REF_STR: TypeId = TypeId(51);
+    const LOCATION: TypeId = TypeId(52);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn def(h: u64) -> DefinitionId {
+        DefinitionId {
+            crate_id: 3,
+            local_hash: h,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "shared test TypeTable fixture covering pointer, enum, union, and Location layouts"
+    )]
+    fn ptr_interns() -> Interns {
+        let mut interns = Interns::new();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+        let s_f = interns.intern_str("f");
+        let s_rt_fn = interns.intern_str("runtime_arm_fn");
+        let s_nz = interns.intern_str("core::num::nonzero::NonZero<u32>");
+        let s_nn = interns.intern_str("core::ptr::non_null::NonNull<u32>");
+        let s_v0 = interns.intern_str("V0");
+        let s_v1 = interns.intern_str("V1");
+        let s_st = interns.intern_str("S");
+        let s_loc_path = interns.intern_str("core::panic::location::Location");
+        let s_loc_name = interns.intern_str("Location");
+        let s_file = interns.intern_str("file");
+        let s_line = interns.intern_str("line");
+        let s_col = interns.intern_str("col");
+
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(UNIT),
+        });
+        for (id, signed, width, size) in [
+            (U8, false, IntWidth::W8, 1u64),
+            (U16, false, IntWidth::W16, 2),
+            (U32, false, IntWidth::W32, 4),
+            (U64, false, IntWidth::W64, 8),
+            (I64, true, IntWidth::W64, 8),
+        ] {
+            let mut js = base_js(id);
+            js.int = Some(IntFacts { signed, width });
+            js.byte_element = width == IntWidth::W8;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer { signed, width },
+                layout: LayoutFacts::sized(size, NonZeroU64::new(size).unwrap()),
+                js,
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: base_js(BOOL),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: CHAR,
+            name: None,
+            kind: TypeKind::Char,
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(CHAR),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: NEVER,
+            name: None,
+            kind: TypeKind::Never,
+            layout: LayoutFacts::zst(),
+            js: base_js(NEVER),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U8,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::default(),
+            js: base_js(SLICE_U8),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: DYN_TRAIT,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(def(24)),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::default(),
+            js: base_js(DYN_TRAIT),
+        });
+        for (id, pointee, form, raw, mutable) in [
+            (REF_U32, U32, PointerForm::Slot, false, false),
+            (PTR_CONST_U8, U8, PointerForm::Slot, true, false),
+            (PTR_MUT_U8, U8, PointerForm::Slot, true, true),
+            (PTR_CONST_U16, U16, PointerForm::Slot, true, false),
+            (PTR_MUT_U16, U16, PointerForm::Slot, true, true),
+            (PTR_CONST_U32, U32, PointerForm::Slot, true, false),
+            (PTR_MUT_U32, U32, PointerForm::Slot, true, true),
+            (PTR_CONST_U64, U64, PointerForm::Slot, true, false),
+            (PTR_MUT_U64, U64, PointerForm::Slot, true, true),
+            (PTR_CONST_I64, I64, PointerForm::Slot, true, false),
+            (REF_SLICE_U8, SLICE_U8, PointerForm::FatSlice, false, false),
+            (PTR_SLICE_U8, SLICE_U8, PointerForm::FatSlice, true, false),
+            (THIN_U8, U8, PointerForm::Thin, true, false),
+            (PTR_DYN, DYN_TRAIT, PointerForm::FatDyn, true, false),
+            (
+                PTR_CLONE_STRUCT,
+                CLONE_STRUCT,
+                PointerForm::Thin,
+                true,
+                true,
+            ),
+            (PTR_PTR_U8, PTR_CONST_U8, PointerForm::Slot, true, true),
+        ] {
+            let mut js = base_js(id);
+            js.pointer_form = Some(form);
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: if raw {
+                    TypeKind::RawPointer { pointee, mutable }
+                } else {
+                    TypeKind::Reference { pointee, mutable }
+                },
+                layout: LayoutFacts::sized(
+                    if matches!(form, PointerForm::FatSlice | PointerForm::FatDyn) {
+                        16
+                    } else {
+                        8
+                    },
+                    align8,
+                ),
+                js,
+            });
+        }
+        let fn_sig = interns.intern_sig(mires_object::jir::types::SigDescriptor {
+            inputs: Vec::new(),
+            output: U32,
+            abi: mires_object::jir::types::SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: FN_PTR,
+            name: None,
+            kind: TypeKind::FnPtr { sig: fn_sig },
+            layout: LayoutFacts::sized(8, align8),
+            js: base_js(FN_PTR),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: FN_DEF,
+            name: None,
+            kind: TypeKind::FnDef {
+                def: def(27),
+                sig: fn_sig,
+                instance: Some(DirectItemRef {
+                    item: ItemId {
+                        definition: def(27),
+                        instantiation: 0,
+                    },
+                    link_name: s_rt_fn,
+                }),
+            },
+            layout: LayoutFacts::zst(),
+            js: base_js(FN_DEF),
+        });
+        let cs_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: U32,
+            offset: 0,
+        }];
+        let mut cs_js = base_js(CLONE_STRUCT);
+        cs_js.is_indirect = true;
+        cs_js.needs_clone = true;
+        cs_js.fields = cs_fields.clone();
+        interns.intern_type(TypeDescriptor {
+            id: CLONE_STRUCT,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(28),
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_st,
+                    fields: cs_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: cs_js,
+        });
+        for (id, elems, size) in [
+            (PACK_TUP, vec![U32, CLONE_STRUCT], 8u64),
+            (TUP_WITH_REF, vec![U32, REF_U32], 16),
+            (OVF_PTR_U8, vec![PTR_CONST_U8, BOOL], 16),
+            (OVF_U32, vec![U32, BOOL], 8),
+            (OVF_STRUCT, vec![CLONE_STRUCT, BOOL], 8),
+        ] {
+            let mut js = base_js(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Tuple(elems),
+                layout: LayoutFacts::sized(size, align8),
+                js,
+            });
+        }
+        for (id, name_sym, h) in [(NONZERO_U32, s_nz, 31), (NONNULL_U32, s_nn, 32)] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: Some(name_sym),
+                kind: TypeKind::Adt {
+                    def: def(h),
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: name_sym,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 0,
+                        }],
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: base_js(id),
+            });
+        }
+        for (id, elem, len) in [
+            (ARR_REF_2, REF_U32, 2u64),
+            (ARR_REF_0, REF_U32, 0),
+            (ARR_CHAR_2, CHAR, 2),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Array {
+                    element: elem,
+                    length: len,
+                },
+                layout: if len == 0 {
+                    LayoutFacts::zst()
+                } else {
+                    LayoutFacts::sized(len * 8, align8)
+                },
+                js: base_js(id),
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: STRUCT_WITH_REF,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(37),
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_st,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f),
+                        ty: REF_U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: base_js(STRUCT_WITH_REF),
+        });
+        for (id, h, tys) in [
+            (UNION_ALL_BAD, 38, vec![REF_U32, FN_PTR]),
+            (UNION_ONE_OK, 39, vec![REF_U32, U32]),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: def(h),
+                    args: Vec::new(),
+                    kind: AdtKind::Union {
+                        name: s_st,
+                        fields: tys
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, ty)| FieldDescriptor {
+                                key: FieldKey::Index(i as u32),
+                                ty,
+                                offset: 0,
+                            })
+                            .collect(),
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: base_js(id),
+            });
+        }
+        let mk_enum = |id: TypeId,
+                       h: u64,
+                       variants: Vec<VariantDescriptor>,
+                       tag_layout: EnumTagLayout| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def(h),
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: base_js(id),
+        };
+        interns.intern_type(mk_enum(ENUM_EMPTY, 40, Vec::new(), EnumTagLayout::None));
+        interns.intern_type(mk_enum(
+            ENUM_SINGLE_BAD,
+            41,
+            vec![VariantDescriptor {
+                name: s_v0,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: REF_U32,
+                    offset: 0,
+                }],
+                logical_discr: 0,
+            }],
+            EnumTagLayout::None,
+        ));
+        interns.intern_type(mk_enum(
+            ENUM_NICHE,
+            42,
+            vec![
+                VariantDescriptor {
+                    name: s_v0,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                },
+                VariantDescriptor {
+                    name: s_v1,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: REF_U32,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                },
+            ],
+            EnumTagLayout::Niche(mires_object::jir::types::Niche {
+                untagged_variant: 1,
+                niche_field: vec![0],
+                niche_start: 0,
+                valid_range: (1, u32::MAX as u128),
+            }),
+        ));
+        interns.intern_type(mk_enum(
+            ENUM_NONE_BAD,
+            43,
+            vec![
+                VariantDescriptor {
+                    name: s_v0,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: REF_U32,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                },
+                VariantDescriptor {
+                    name: s_v1,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: FN_PTR,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                },
+            ],
+            EnumTagLayout::None,
+        ));
+        interns.intern_type(mk_enum(
+            ENUM_DIRECT_23,
+            44,
+            vec![
+                VariantDescriptor {
+                    name: s_v0,
+                    fields: Vec::new(),
+                    logical_discr: 2,
+                },
+                VariantDescriptor {
+                    name: s_v1,
+                    fields: Vec::new(),
+                    logical_discr: 3,
+                },
+            ],
+            EnumTagLayout::Direct(IntWidth::W8),
+        ));
+        interns.intern_type(mk_enum(
+            ENUM_DIRECT_01,
+            45,
+            vec![
+                VariantDescriptor {
+                    name: s_v0,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                },
+                VariantDescriptor {
+                    name: s_v1,
+                    fields: Vec::new(),
+                    logical_discr: 1,
+                },
+            ],
+            EnumTagLayout::Direct(IntWidth::W8),
+        ));
+        interns.intern_type(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::default(),
+            js: base_js(STR_TY),
+        });
+        let mut ref_str_js = base_js(REF_STR);
+        ref_str_js.pointer_form = Some(PointerForm::Str);
+        interns.intern_type(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: ref_str_js,
+        });
+        let loc_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_file),
+                ty: REF_STR,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_line),
+                ty: U32,
+                offset: 16,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_col),
+                ty: U32,
+                offset: 20,
+            },
+        ];
+        let mut loc_js = base_js(LOCATION);
+        loc_js.fields = loc_fields.clone();
+        interns.intern_type(TypeDescriptor {
+            id: LOCATION,
+            name: Some(s_loc_path),
+            kind: TypeKind::Adt {
+                def: def(52),
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_loc_name,
+                    fields: loc_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(24, align8),
+            js: loc_js,
+        });
+        interns
+    }
+
+    fn lower_func_with(
+        interns: &Interns,
+        func: &Func,
+        optimized: bool,
+    ) -> Result<(String, usize), crate::jir::decline::Decline> {
+        let verified = func
+            .clone()
+            .into_verified_carriers::<AnyStage>(&interns.types, crate::opt::observed_carriers(func))
+            .expect("valid test func");
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let js_name = JsName::new("ptr_intr_test".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = if optimized {
+            Opts {
+                optimizer: OptimizerConfig::on(),
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            }
+        } else {
+            Opts::default()
+        };
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: LoweringPhase::BuildOnly,
+            call_retargets: EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::default(),
+            heap: None,
+            nested_clone: NestedClone::default(),
+            str_repr: StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let lowered = lower_func(&input, &verified)?;
+        Ok((jsast::stmt_to_string(&lowered.decl), lowered.zombies.len()))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper builds one single-intrinsic JIR function with configurable ABI and generics"
+    )]
+    fn run_intr(
+        interns: &mut Interns,
+        name: &str,
+        types: Vec<TypeId>,
+        arg_tys: Vec<TypeId>,
+        ret_ty: Option<TypeId>,
+        track_caller: CallerLocation,
+        fn_track_caller: bool,
+        optimized: bool,
+    ) -> Result<(String, usize), crate::jir::decline::Decline> {
+        let sym = interns.intern_str(name);
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def(500),
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: arg_tys.len() as u16,
+                    caller_location: fn_track_caller,
+                    ..AbiSignature::default()
+                },
+                arguments: arg_tys.clone(),
+                result: ret_ty.unwrap_or(UNIT),
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let args: Vec<_> = arg_tys.iter().map(|&ty| b.param(ty, O)).collect();
+        let kind = OpKind::Intrinsic {
+            name: sym,
+            types,
+            fallback: None,
+            args,
+            track_caller,
+        };
+        if let Some(rt) = ret_ty {
+            let r = b.op(entry, kind, rt, O);
+            b.terminate(entry, RTerm::Return(Some(r)));
+        } else {
+            b.effect(entry, kind, O);
+            b.terminate(entry, RTerm::Return(None));
+        }
+        let func = b.finish();
+        lower_func_with(interns, &func, optimized)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises control, validity-assertion, caller_location, and const_eval_select intrinsics inline"
+    )]
+    fn control_validity_caller_location_and_const_eval_intrinsics_lower_and_guard() {
+        let mut interns = ptr_interns();
+
+        // 1. Control & hint intrinsics.
+        for (name, needle) in [
+            ("abort", "__rt.js_abort"),
+            ("abort_immediate", "__rt.js_abort"),
+            ("unreachable", "entered unreachable code"),
+            ("breakpoint", "breakpoint"),
+            ("cold_path", "function"),
+            ("assume", "function"),
+            ("prefetch_read_data", "function"),
+            ("prefetch_write_data", "function"),
+            ("prefetch_read_instruction", "function"),
+            ("prefetch_write_instruction", "function"),
+        ] {
+            let args = if name == "assume" {
+                vec![BOOL]
+            } else if name.starts_with("prefetch") {
+                vec![PTR_CONST_U8]
+            } else {
+                Vec::new()
+            };
+            let (js, z) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                args,
+                None,
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(name);
+            assert_eq!(z, 0, "{name}");
+            assert!(js.contains(needle), "{name}:\n{js}");
+        }
+
+        // `likely`/`unlikely`/`black_box`/`rustc_peek`/`select_unpredictable` on scalar & i64_pair.
+        for name in ["likely", "unlikely", "black_box", "rustc_peek"] {
+            let (_, z1) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                vec![U32],
+                Some(U32),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(name);
+            let (_, z2) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                vec![U64],
+                Some(U64),
+                CallerLocation::None,
+                false,
+                true,
+            )
+            .expect(name);
+            assert_eq!((z1, z2), (0, 0));
+        }
+        let (_, z_sel_u32) = run_intr(
+            &mut interns,
+            "select_unpredictable",
+            vec![],
+            vec![BOOL, U32, U32],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("select u32");
+        let (_, z_sel_u64) = run_intr(
+            &mut interns,
+            "select_unpredictable",
+            vec![],
+            vec![BOOL, U64, U64],
+            Some(U64),
+            CallerLocation::None,
+            false,
+            true,
+        )
+        .expect("select u64");
+        assert_eq!((z_sel_u32, z_sel_u64), (0, 0));
+
+        for (name, ret, expected) in [
+            ("is_val_statically_known", BOOL, "false"),
+            ("ub_checks", BOOL, "false"),
+            ("contract_checks", BOOL, "false"),
+            ("overflow_checks", BOOL, "false"),
+            ("overflow_checks_on", BOOL, "true"),
+            ("forget", UNIT, "function"),
+            ("catch_unwind", U32, "return 0"),
+        ] {
+            let args = match name {
+                "is_val_statically_known" | "forget" => vec![U32],
+                "catch_unwind" => vec![FN_PTR, PTR_MUT_U8, FN_PTR],
+                _ => Vec::new(),
+            };
+            let (js, z) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                args,
+                Some(ret),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(name);
+            assert_eq!(z, 0);
+            assert!(js.contains(expected), "{name}:\n{js}");
+        }
+        let (js_ret_addr, z_ret_addr) = run_intr(
+            &mut interns,
+            "return_address",
+            vec![],
+            vec![],
+            Some(PTR_CONST_U8),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("return_address");
+        assert!(
+            z_ret_addr >= 1 && js_ret_addr.contains("return_address"),
+            "{js_ret_addr}"
+        );
+
+        // 2. `assert_inhabited`, `assert_zero_valid`, `assert_mem_uninitialized_valid`.
+        for (ty, expect_abort) in [(U32, false), (NEVER, true), (ENUM_EMPTY, true)] {
+            let (js, _) = run_intr(
+                &mut interns,
+                "assert_inhabited",
+                vec![ty],
+                vec![],
+                None,
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect("assert_inhabited");
+            assert_eq!(js.contains("__rt.js_abort"), expect_abort, "{ty:?}:\n{js}");
+        }
+        for (ty, expect_abort) in [
+            (U32, false),
+            (ARR_REF_0, false),
+            (UNION_ONE_OK, false),
+            (ENUM_NICHE, false),
+            (ENUM_DIRECT_01, false),
+            (NEVER, true),
+            (REF_U32, true),
+            (FN_PTR, true),
+            (NONZERO_U32, true),
+            (NONNULL_U32, true),
+            (TUP_WITH_REF, true),
+            (ARR_REF_2, true),
+            (STRUCT_WITH_REF, true),
+            (UNION_ALL_BAD, true),
+            (ENUM_EMPTY, true),
+            (ENUM_SINGLE_BAD, true),
+            (ENUM_NONE_BAD, true),
+            (ENUM_DIRECT_23, true),
+        ] {
+            let (js, _) = run_intr(
+                &mut interns,
+                "assert_zero_valid",
+                vec![ty],
+                vec![],
+                None,
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect("assert_zero_valid");
+            assert_eq!(
+                js.contains("__rt.js_abort"),
+                expect_abort,
+                "zero {ty:?}:\n{js}"
+            );
+        }
+        for (ty, expect_abort) in [
+            (U32, false),
+            (ARR_REF_0, false),
+            (UNION_ONE_OK, false),
+            (ENUM_NICHE, false),
+            (ENUM_DIRECT_01, false),
+            (NEVER, true),
+            (CHAR, true),
+            (REF_U32, true),
+            (FN_PTR, true),
+            (TUP_WITH_REF, true),
+            (ARR_CHAR_2, true),
+            (STRUCT_WITH_REF, true),
+            (UNION_ALL_BAD, true),
+            (ENUM_EMPTY, true),
+            (ENUM_SINGLE_BAD, true),
+            (ENUM_NONE_BAD, true),
+            (ENUM_DIRECT_23, true),
+        ] {
+            let (js, _) = run_intr(
+                &mut interns,
+                "assert_mem_uninitialized_valid",
+                vec![ty],
+                vec![],
+                None,
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect("assert_mem_uninitialized_valid");
+            assert_eq!(
+                js.contains("__rt.js_abort"),
+                expect_abort,
+                "uninit {ty:?}:\n{js}"
+            );
+        }
+
+        // 3. `caller_location` variants (Forward ok/decline, Site ok/decline, None in/out of track_caller).
+        let file_str = interns.intern_str("test.rs");
+        let fact_id = interns.intern_source_fact(SourceFact {
+            file: file_str,
+            line: 42,
+            col: 7,
+        });
+        let (js_site, _) = run_intr(
+            &mut interns,
+            "caller_location",
+            vec![],
+            vec![],
+            Some(REF_U32),
+            CallerLocation::Site(fact_id),
+            false,
+            false,
+        )
+        .expect("site");
+        assert!(js_site.contains("42"), "{js_site}");
+        assert!(run_intr(
+            &mut interns,
+            "caller_location",
+            vec![],
+            vec![],
+            Some(REF_U32),
+            CallerLocation::Site(mires_object::jir::origin::SourceFactId(999)),
+            false,
+            false,
+        )
+        .is_err());
+        let (js_fwd, _) = run_intr(
+            &mut interns,
+            "caller_location",
+            vec![],
+            vec![],
+            Some(REF_U32),
+            CallerLocation::Forward,
+            true,
+            false,
+        )
+        .expect("forward in track_caller");
+        assert!(js_fwd.contains("$loc"), "{js_fwd}");
+        assert!(run_intr(
+            &mut interns,
+            "caller_location",
+            vec![],
+            vec![],
+            Some(REF_U32),
+            CallerLocation::Forward,
+            false,
+            false,
+        )
+        .is_err());
+        let (js_none_tc, _) = run_intr(
+            &mut interns,
+            "caller_location",
+            vec![],
+            vec![],
+            Some(REF_U32),
+            CallerLocation::None,
+            true,
+            false,
+        )
+        .expect("none in track_caller");
+        assert!(js_none_tc.contains("$loc"), "{js_none_tc}");
+        assert!(run_intr(
+            &mut interns,
+            "caller_location",
+            vec![],
+            vec![],
+            Some(REF_U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .is_err());
+
+        // 4. `const_eval_select`: valid resolved FnDef + tuple pack, plus bad FnDef / bad pack zombies.
+        let (js_ces, z_ces) = run_intr(
+            &mut interns,
+            "const_eval_select",
+            vec![],
+            vec![PACK_TUP, FN_DEF, FN_DEF],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("const_eval_select");
+        assert_eq!(z_ces, 0);
+        assert!(js_ces.contains("runtime_arm_fn("), "{js_ces}");
+        let (js_bad_fn, z_bad_fn) = run_intr(
+            &mut interns,
+            "const_eval_select",
+            vec![],
+            vec![PACK_TUP, U32, U32],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("bad runtime fn");
+        assert!(
+            z_bad_fn >= 1 && js_bad_fn.contains("const_eval_select"),
+            "{js_bad_fn}"
+        );
+        let (js_bad_pack, z_bad_pack) = run_intr(
+            &mut interns,
+            "const_eval_select",
+            vec![],
+            vec![U32, FN_DEF, FN_DEF],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("bad pack");
+        assert!(
+            z_bad_pack >= 1 && js_bad_pack.contains("not a tuple"),
+            "{js_bad_pack}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises pointer and atomic intrinsic families and unsupported-type zombies inline"
+    )]
+    fn pointer_and_atomic_intrinsics_lower_all_arms_and_zombies() {
+        let mut interns = ptr_interns();
+
+        // Pointer intrinsics: metadata, aggregate_raw_ptr (slice/dyn/bad), slice_get_unchecked
+        // (slot/thin/non-ptr/non-slice), offset/arith_offset, ptr_offset_from(_unsigned), ptr_mask.
+        let (_, z_meta) = run_intr(
+            &mut interns,
+            "ptr_metadata",
+            vec![],
+            vec![REF_SLICE_U8],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("ptr_metadata");
+        assert_eq!(z_meta, 0);
+
+        let (_, z_agg_slice) = run_intr(
+            &mut interns,
+            "aggregate_raw_ptr",
+            vec![],
+            vec![PTR_CONST_U8, U32],
+            Some(PTR_SLICE_U8),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("agg slice");
+        let (js_agg_dyn, z_agg_dyn) = run_intr(
+            &mut interns,
+            "aggregate_raw_ptr",
+            vec![],
+            vec![PTR_CONST_U8, PTR_CONST_U8],
+            Some(PTR_DYN),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("agg dyn");
+        let (js_agg_bad, z_agg_bad) = run_intr(
+            &mut interns,
+            "aggregate_raw_ptr",
+            vec![],
+            vec![PTR_CONST_U8, U32],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("agg bad");
+        assert_eq!((z_agg_slice, z_agg_dyn), (0, 0));
+        assert!(
+            z_agg_bad >= 1 && js_agg_bad.contains("aggregate_raw_ptr"),
+            "{js_agg_bad}"
+        );
+        assert!(js_agg_dyn.contains("__rt.dyn_from_raw"), "{js_agg_dyn}");
+
+        for (arg0, ret, expect_zombie) in [
+            (REF_SLICE_U8, PTR_CONST_U8, false),
+            (REF_SLICE_U8, THIN_U8, false),
+            (U32, PTR_CONST_U8, true),
+            (PTR_CONST_U8, PTR_CONST_U8, true),
+        ] {
+            let (js, z) = run_intr(
+                &mut interns,
+                "slice_get_unchecked",
+                vec![],
+                vec![arg0, U32],
+                Some(ret),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect("slice_get_unchecked");
+            assert_eq!(
+                z > 0,
+                expect_zombie,
+                "slice_get_unchecked({arg0:?} -> {ret:?}):\n{js}"
+            );
+        }
+
+        for name in ["offset", "arith_offset"] {
+            let (_, z_ok) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                vec![PTR_CONST_U8, U32],
+                Some(PTR_CONST_U8),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(name);
+            let (_, z_bad) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                vec![U32, U32],
+                Some(U32),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(name);
+            assert_eq!(z_ok, 0);
+            assert!(z_bad >= 1);
+        }
+        for name in ["ptr_offset_from", "ptr_offset_from_unsigned"] {
+            let (_, z_ok) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                vec![PTR_CONST_U8, PTR_CONST_U8],
+                Some(U32),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(name);
+            let (_, z_bad) = run_intr(
+                &mut interns,
+                name,
+                vec![],
+                vec![U32, U32],
+                Some(U32),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(name);
+            assert_eq!(z_ok, 0);
+            assert!(z_bad >= 1);
+        }
+        let (js_mask, z_mask) = run_intr(
+            &mut interns,
+            "ptr_mask",
+            vec![],
+            vec![PTR_CONST_U8, U32],
+            Some(PTR_CONST_U8),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("ptr_mask");
+        assert!(z_mask >= 1 && js_mask.contains("ptr_mask"), "{js_mask}");
+
+        // Atomic intrinsics: fences, load/store/xchg, cxchg(weak) on int/ptr/struct, and all RMWs.
+        for fence in ["atomic_fence_seqcst", "atomic_singlethreadfence_acquire"] {
+            let (_, z) = run_intr(
+                &mut interns,
+                fence,
+                vec![],
+                vec![],
+                None,
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(fence);
+            assert_eq!(z, 0);
+        }
+        let (_, z_load) = run_intr(
+            &mut interns,
+            "atomic_load_relaxed",
+            vec![U32],
+            vec![PTR_CONST_U32],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("atomic_load");
+        let (_, z_store) = run_intr(
+            &mut interns,
+            "atomic_store_release",
+            vec![U32],
+            vec![PTR_MUT_U32, U32],
+            None,
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("atomic_store");
+        let (_, z_xchg) = run_intr(
+            &mut interns,
+            "atomic_xchg_acqrel",
+            vec![U32],
+            vec![PTR_MUT_U32, U32],
+            Some(U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("atomic_xchg");
+        assert_eq!((z_load, z_store, z_xchg), (0, 0, 0));
+
+        // cxchg on u32, raw pointer, and unsupported struct.
+        let (_, z_cx_int) = run_intr(
+            &mut interns,
+            "atomic_cxchg_seqcst_acquire",
+            vec![U32],
+            vec![PTR_MUT_U32, U32, U32],
+            Some(OVF_U32),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("cxchg int");
+        let (_, z_cx_ptr) = run_intr(
+            &mut interns,
+            "atomic_cxchgweak_acqrel_relaxed",
+            vec![PTR_CONST_U8],
+            vec![PTR_PTR_U8, PTR_CONST_U8, PTR_CONST_U8],
+            Some(OVF_PTR_U8),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("cxchg ptr");
+        let (js_cx_bad, z_cx_bad) = run_intr(
+            &mut interns,
+            "atomic_cxchg_seqcst",
+            vec![CLONE_STRUCT],
+            vec![PTR_CLONE_STRUCT, CLONE_STRUCT, CLONE_STRUCT],
+            Some(OVF_STRUCT),
+            CallerLocation::None,
+            false,
+            false,
+        )
+        .expect("cxchg bad");
+        assert_eq!((z_cx_int, z_cx_ptr), (0, 0));
+        assert!(
+            z_cx_bad >= 1 && js_cx_bad.contains("atomic equality"),
+            "{js_cx_bad}"
+        );
+
+        for rmw in [
+            "atomic_xadd_seqcst",
+            "atomic_xsub_relaxed",
+            "atomic_and_acquire",
+            "atomic_nand_release",
+            "atomic_or_acqrel",
+            "atomic_xor_relaxed",
+            "atomic_max_seqcst",
+            "atomic_min_seqcst",
+            "atomic_umax_seqcst",
+            "atomic_umin_seqcst",
+        ] {
+            let (_, z) = run_intr(
+                &mut interns,
+                rmw,
+                vec![U32],
+                vec![PTR_MUT_U32, U32],
+                Some(U32),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(rmw);
+            assert_eq!(z, 0, "{rmw}");
+        }
+        // RMW on unsupported struct (both min/max and xadd branches) produce zombies.
+        for bad_rmw in ["atomic_max_seqcst", "atomic_xadd_seqcst"] {
+            let (js, z) = run_intr(
+                &mut interns,
+                bad_rmw,
+                vec![CLONE_STRUCT],
+                vec![PTR_CLONE_STRUCT, CLONE_STRUCT],
+                Some(CLONE_STRUCT),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(bad_rmw);
+            assert!(
+                z >= 1 && js.contains("not supported"),
+                "{bad_rmw} on struct:\n{js}"
+            );
+        }
+    }
+
+    #[test]
+    fn unscale_scalar_access_lowers_16_32_64_reads_and_writes_and_fails_closed_on_wide_src() {
+        let mut interns = ptr_interns();
+        let s_read = interns.intern_str("read_via_copy");
+        let s_write = interns.intern_str("write_via_move");
+
+        // 1. Reads of u16, u32, u64 (i64_pair), i64 (i64_pair) through `*const u8 -> *const T`.
+        for (dst_ptr, dst_ty) in [
+            (PTR_CONST_U16, U16),
+            (PTR_CONST_U32, U32),
+            (PTR_CONST_U64, U64),
+            (PTR_CONST_I64, I64),
+        ] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(600),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_CONST_U8],
+                    result: dst_ty,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let bp = b.param(PTR_CONST_U8, O);
+            let cast_p = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: bp,
+                    from: PTR_CONST_U8,
+                    to: dst_ptr,
+                },
+                dst_ptr,
+                O,
+            );
+            let copied_p = b.op(entry, OpKind::Copy(cast_p), dst_ptr, O);
+            let val = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_read,
+                    types: vec![dst_ty],
+                    fallback: None,
+                    args: vec![copied_p],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                dst_ty,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(val)));
+            let func = b.finish();
+            let (js, z) = lower_func_with(&interns, &func, true).expect("unscale read");
+            assert_eq!(z, 0);
+            assert!(
+                js.contains("Uint8Array") && js.contains("__rt.unscale_scalar"),
+                "read {dst_ty:?} must emit guarded LE fast path + unscale_scalar fallback:\n{js}"
+            );
+        }
+
+        // 2. Writes of u16, u32, u64 (i64_pair) through `*mut u8 -> *mut T`.
+        for (dst_ptr, dst_ty) in [(PTR_MUT_U16, U16), (PTR_MUT_U32, U32), (PTR_MUT_U64, U64)] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(601),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_MUT_U8, dst_ty],
+                    result: UNIT,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let bp = b.param(PTR_MUT_U8, O);
+            let v = b.param(dst_ty, O);
+            let cast_p = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: bp,
+                    from: PTR_MUT_U8,
+                    to: dst_ptr,
+                },
+                dst_ptr,
+                O,
+            );
+            b.effect(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_write,
+                    types: vec![dst_ty],
+                    fallback: None,
+                    args: vec![cast_p, v],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+            let (js, z) = lower_func_with(&interns, &func, true).expect("unscale write");
+            assert_eq!(z, 0);
+            assert!(
+                js.contains("Uint8Array") && js.contains("__rt.unscale_scalar"),
+                "write {dst_ty:?} must emit guarded LE store fast path + fallback:\n{js}"
+            );
+        }
+
+        // 3. Fail-closed: non-8-bit source (`*const u16 -> *const u32`) must NOT take the
+        //    byte-buffer unscale fast path.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(602),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_CONST_U16],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let wp = b.param(PTR_CONST_U16, O);
+            let cast_p = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: wp,
+                    from: PTR_CONST_U16,
+                    to: PTR_CONST_U32,
+                },
+                PTR_CONST_U32,
+                O,
+            );
+            let val = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_read,
+                    types: vec![U32],
+                    fallback: None,
+                    args: vec![cast_p],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                U32,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(val)));
+            let func = b.finish();
+            let (js, z) = lower_func_with(&interns, &func, true).expect("wide src read");
+            assert_eq!(z, 0);
+            assert!(
+                !js.contains("instanceof Uint8Array"),
+                "u16->u32 cast must not emit byte-buffer unscale guard:\n{js}"
+            );
+        }
+    }
+}

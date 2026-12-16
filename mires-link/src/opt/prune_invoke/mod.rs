@@ -2056,3 +2056,422 @@ mod host_intrinsic_tests {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use crate::item::{LinkJir, Linkage};
+    use crate::jir::interns::{Interns, StrId};
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, PreAbi, RCallee, ThrowingOpKind};
+    use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, Signature, TypeId};
+    use crate::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        PointerForm, TypeDescriptor,
+    };
+    use crate::sourcemap::item_map;
+
+    const O: OriginId = OriginId(0);
+    const UNIT: TypeId = TypeId(0);
+    const U32: TypeId = TypeId(1);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn test_item(name: &str, interns: Interns) -> LinkItem {
+        let jir = LinkJir::from_summary_with_interns(
+            crate::jir::summary::ItemSummary::synthetic_available(JsName::from(name), None),
+            std::sync::Arc::new(interns),
+        );
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: item_map(Vec::new()),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir,
+        }
+    }
+
+    fn base_interns() -> Interns {
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(UNIT),
+        });
+        let mut u32_js = base_js(U32);
+        u32_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: u32_js,
+        });
+        interns
+    }
+
+    fn item_id(hash: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn unit_sig() -> Signature {
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: UNIT,
+        }
+    }
+
+    #[test]
+    fn type_contains_fn_ptr_returns_false_on_repeated_and_recursive_non_fn_types() {
+        let mut types = TypeTable::new();
+        let align4 = NonZeroU64::new(4).unwrap();
+        const PAIR: TypeId = TypeId(10);
+        const NODE: TypeId = TypeId(11);
+        const PTR_NODE: TypeId = TypeId(12);
+
+        let mut u32_js = base_js(U32);
+        u32_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        types.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        // DAG type: `(u32, u32)` visits `U32` twice (`!seen.insert(U32)` on second field).
+        types.insert(TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, U32]),
+            layout: LayoutFacts::sized(8, align4),
+            js: base_js(PAIR),
+        });
+        // Recursive type: `struct Node { next: *const Node, val: u32 }` (`!seen.insert(NODE)`).
+        let mut ptr_js = base_js(PTR_NODE);
+        ptr_js.pointer_form = Some(PointerForm::Slot);
+        types.insert(TypeDescriptor {
+            id: PTR_NODE,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: NODE,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ptr_js,
+        });
+        let node_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(StrId(0)),
+                ty: PTR_NODE,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(StrId(1)),
+                ty: U32,
+                offset: 4,
+            },
+        ];
+        let mut node_js = base_js(NODE);
+        node_js.fields = node_fields.clone();
+        types.insert(TypeDescriptor {
+            id: NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(2),
+                    fields: node_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: node_js,
+        });
+
+        assert!(
+            !type_contains_fn_ptr(PAIR, &types, &mut BTreeSet::new()),
+            "DAG tuple (u32, u32) has no fn ptr"
+        );
+        assert!(
+            !type_contains_fn_ptr(NODE, &types, &mut BTreeSet::new()),
+            "recursive struct Node has no fn ptr"
+        );
+    }
+
+    #[test]
+    fn program_uses_js_panic_error_returns_false_for_declined_and_non_call_ops() {
+        let interns = base_interns();
+        let mut table = BTreeMap::new();
+        let n_ok = JsName::new("const_only".to_owned());
+        let n_err = JsName::new("declined_fn".to_owned());
+        table.insert(n_ok.clone(), test_item("const_only", interns.clone()));
+        table.insert(n_err.clone(), test_item("declined_fn", interns));
+
+        // 1. Declined function alone (`Err(...)`) must NOT report `js_panic_error`.
+        {
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            funcs.insert(n_err, Err(Decline::catalog().remove(0)));
+            assert!(
+                !program_uses_js_panic_error(&table, &funcs),
+                "Decline entry must not claim program uses js_panic_error"
+            );
+        }
+
+        // 2. Function with non-Call ops (`Const`) and no calls must NOT report `js_panic_error`.
+        {
+            let mut b = FuncBuilder::new(item_id(1), unit_sig());
+            let entry = FuncBuilder::ENTRY;
+            let _c = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                U32,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            funcs.insert(n_ok, Ok(b.finish()));
+            assert!(
+                !program_uses_js_panic_error(&table, &funcs),
+                "non-Call ops must not claim program uses js_panic_error"
+            );
+        }
+
+        // 3. Positive control: direct runtime call to `js_panic_error` returns `true`.
+        {
+            let mut pan_interns = base_interns();
+            let sym = pan_interns.intern_str(ShimHelper::JsPanicError.js_name());
+            let n_pan = JsName::new("panicker".to_owned());
+            let mut t2 = BTreeMap::new();
+            t2.insert(n_pan.clone(), test_item("panicker", pan_interns));
+            let mut b = FuncBuilder::new(item_id(2), unit_sig());
+            let entry = FuncBuilder::ENTRY;
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: sym,
+                        sysroot: true,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            funcs.insert(n_pan, Ok(b.finish()));
+            assert!(program_uses_js_panic_error(&t2, &funcs));
+        }
+    }
+
+    #[test]
+    fn throw_analysis_preserves_invoke_when_callee_has_only_direct_deps_or_only_pending_unwinds() {
+        // `thrower` unconditionally throws via `RTerm::Throw(None)`.
+        // `direct_caller` has ONLY a plain `OpKind::Call(thrower)` (`!direct_deps.is_empty()`,
+        //   `pending_unwinds.is_empty()`).
+        // `invoke_caller` has ONLY `RTerm::Invoke(thrower, normal: ret, unwind: throw_bb)`
+        //   (`direct_deps.is_empty()`, `!pending_unwinds.is_empty()`).
+        // `outer` invokes BOTH `direct_caller` and `invoke_caller` with live unwind landing pads;
+        // NEITHER invoke in `outer` may be pruned!
+        let mut interns = base_interns();
+        let s_thrower = interns.intern_str("thrower");
+        let s_direct = interns.intern_str("direct_caller");
+        let s_invoke = interns.intern_str("invoke_caller");
+        let s_cleanup = interns.intern_str("cleanup_side_effect");
+        let cleanup_op = OpKind::Call {
+            callee: RCallee::Foreign {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 99,
+                },
+                symbol: s_cleanup,
+            },
+            args: Vec::new(),
+            track_caller: CallerLocation::NotTracked,
+            semantic: CallSemantic::Ordinary,
+        };
+
+        let n_thrower = JsName::new("thrower".to_owned());
+        let n_direct = JsName::new("direct_caller".to_owned());
+        let n_invoke = JsName::new("invoke_caller".to_owned());
+        let n_outer = JsName::new("outer".to_owned());
+
+        let f_thrower = {
+            let mut b = FuncBuilder::new(item_id(10), unit_sig());
+            b.terminate(FuncBuilder::ENTRY, RTerm::Throw(None));
+            b.finish()
+        };
+
+        let f_direct = {
+            let mut b = FuncBuilder::new(item_id(11), unit_sig());
+            let entry = FuncBuilder::ENTRY;
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id(10),
+                        link_name: s_thrower,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(entry, RTerm::Return(None));
+            b.finish()
+        };
+
+        let f_invoke = {
+            let mut b = FuncBuilder::new(item_id(12), unit_sig());
+            let entry = FuncBuilder::ENTRY;
+            let ok = b.block();
+            let unw = b.block();
+            b.invoke_effect(
+                entry,
+                ThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id(10),
+                        link_name: s_thrower,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+                BlockTarget::bare(ok),
+                BlockTarget::bare(unw),
+            );
+            b.terminate(ok, RTerm::Return(None));
+            b.effect(unw, cleanup_op.clone(), O);
+            b.terminate(unw, RTerm::Throw(None));
+            b.finish()
+        };
+
+        let f_outer = {
+            let mut b = FuncBuilder::new(item_id(13), unit_sig());
+            let entry = FuncBuilder::ENTRY;
+            let mid = b.block();
+            let done = b.block();
+            let unw1 = b.block();
+            let unw2 = b.block();
+            b.invoke_effect(
+                entry,
+                ThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id(11),
+                        link_name: s_direct,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+                BlockTarget::bare(mid),
+                BlockTarget::bare(unw1),
+            );
+            b.invoke_effect(
+                mid,
+                ThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id(12),
+                        link_name: s_invoke,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+                BlockTarget::bare(done),
+                BlockTarget::bare(unw2),
+            );
+            b.terminate(done, RTerm::Return(None));
+            b.effect(unw1, cleanup_op.clone(), O);
+            b.terminate(unw1, RTerm::Throw(None));
+            b.effect(unw2, cleanup_op, O);
+            b.terminate(unw2, RTerm::Throw(None));
+            b.finish()
+        };
+
+        let mut table = BTreeMap::new();
+        for n in [&n_thrower, &n_direct, &n_invoke, &n_outer] {
+            table.insert(n.clone(), test_item(n.as_str(), interns.clone()));
+        }
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+        for (n, f) in [
+            (n_thrower.clone(), f_thrower),
+            (n_direct.clone(), f_direct),
+            (n_invoke.clone(), f_invoke),
+            (n_outer.clone(), f_outer),
+        ] {
+            funcs.insert(n, Ok(f.into_verified_with_interns(&interns).unwrap()));
+        }
+        let live: BTreeSet<JsName> = [n_thrower, n_direct, n_invoke, n_outer.clone()]
+            .into_iter()
+            .collect();
+
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
+        assert_eq!(
+            stats.modified, 0,
+            "neither Invoke in outer nor Invoke in invoke_caller may be pruned"
+        );
+        let outer_after = funcs[&n_outer].as_ref().unwrap().as_func();
+        let invoke_count = outer_after
+            .blocks
+            .iter()
+            .filter(|blk| matches!(blk.term, RTerm::Invoke { .. }))
+            .count();
+        assert_eq!(invoke_count, 2);
+    }
+}
