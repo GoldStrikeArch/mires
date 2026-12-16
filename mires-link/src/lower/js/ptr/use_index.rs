@@ -540,6 +540,10 @@ impl<'a> LowerEnv<'a> {
                     .str(*link_name)
                     .is_some_and(|n| n.ends_with("__rust_dealloc"))
             }
+            RCallee::Foreign { symbol, .. } => self
+                .interns
+                .str(*symbol)
+                .is_some_and(|n| n.ends_with("__rust_dealloc")),
             _ => false,
         }
     }
@@ -631,6 +635,15 @@ impl<'a> LowerEnv<'a> {
                             queue.push(r);
                         }
                         OpKind::Discriminant(v) if *v == cur => {}
+                        OpKind::Binary {
+                            op:
+                                mires_object::jir::semantic::BinaryOp::Eq
+                                | mires_object::jir::semantic::BinaryOp::Ne,
+                            l,
+                            r,
+                            ..
+                        } if (*l == cur && self.is_null_ptr_const(*r))
+                            || (*r == cur && self.is_null_ptr_const(*l)) => {}
                         OpKind::Call {
                             callee,
                             args,
@@ -652,6 +665,33 @@ impl<'a> LowerEnv<'a> {
             }
         }
         saw_dealloc
+    }
+
+    fn is_null_ptr_const(&self, mut v: ValueId) -> bool {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PointerWithExposedProvenance
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 0, ..
+                }) => return true,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn const_scalar_zero(&self, mut v: ValueId) -> bool {

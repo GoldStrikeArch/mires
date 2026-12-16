@@ -452,8 +452,51 @@ fn single_payload_union_field(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
     payload
 }
 
+/// Peels zero-offset single-non-ZST-field `AdtKind::Struct` wrappers (`UnsafeCell<T>`,
+/// `AtomicUsize`, `Cell<T>`, `ManuallyDrop<T>`) when their layout size matches the wrapped field.
+fn peel_single_scalar_struct(table: &TypeTable, mut ty: TypeId) -> TypeId {
+    for _ in 0..8 {
+        ty = table.peeled(ty);
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        }) = value::kind(table, ty)
+        else {
+            break;
+        };
+        let Some(total_size) = value::size_of(table, ty) else {
+            break;
+        };
+        let mut payload = None;
+        let mut valid = true;
+        for f in fields {
+            if table.is_zst(f.ty) {
+                continue;
+            }
+            if payload.is_some() || f.offset != 0 || value::size_of(table, f.ty) != Some(total_size)
+            {
+                valid = false;
+                break;
+            }
+            payload = Some(table.peeled(f.ty));
+        }
+        if !valid {
+            break;
+        }
+        let Some(next) = payload else {
+            break;
+        };
+        if next == ty {
+            break;
+        }
+        ty = next;
+    }
+    ty
+}
+
 /// Whether `a` and `b` are representationally identical pointees for address-free pointer casts:
-/// same peeled type, `str <-> [u8]`, single-payload union wrapper (`MaybeUninit<T> <-> T`), or
+/// same peeled type, `str <-> [u8]`, single-payload union wrapper (`MaybeUninit<T> <-> T`),
+/// single-scalar struct wrapper (`UnsafeCell<usize> <-> usize`, `AtomicUsize <-> usize`), or
 /// slices/same-length arrays of such pointees.
 fn same_repr_pointee(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
     let ap = table.peeled(a);
@@ -464,6 +507,11 @@ fn same_repr_pointee(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
     if single_payload_union_field(table, ap) == Some(bp)
         || single_payload_union_field(table, bp) == Some(ap)
     {
+        return true;
+    }
+    let as_scalar = peel_single_scalar_struct(table, ap);
+    let bs_scalar = peel_single_scalar_struct(table, bp);
+    if as_scalar == bs_scalar && !table.is_indirect(as_scalar) {
         return true;
     }
     match (value::kind(table, ap), value::kind(table, bp)) {
@@ -570,26 +618,47 @@ pub(crate) fn is_select_unpredictable_branch(
         && (args[1] == cur || args[2] == cur)
 }
 
-/// Whether `op` is a safe single-element/metadata intrinsic that never reads `_boxes` or `$bo`
-/// on `cur` and never escapes `cur`.
+/// Whether `op` is a safe single-element/metadata/atomic intrinsic that never reads `_boxes` or
+/// `$bo` on `cur` and never escapes `cur`.
 pub(crate) fn is_addr_free_intrinsic(
     interns: &Interns,
     name: mires_object::jir::interns::StrId,
     args: &[ValueId],
     cur: ValueId,
 ) -> bool {
-    match interns.str(name) {
-        Some("typed_swap_nonoverlapping") => args.len() >= 2 && !args[2..].contains(&cur),
-        Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load") => {
+    const ATOMIC_ORDERINGS: &[&str] = &["seqcst", "acquire", "release", "acqrel", "relaxed"];
+    let Some(s) = interns.str(name) else {
+        return false;
+    };
+    if let Some(mut atomic) = s.strip_prefix("atomic_") {
+        while let Some(stripped) = ATOMIC_ORDERINGS.iter().find_map(|ord| {
+            atomic
+                .strip_suffix(ord)
+                .and_then(|rest| rest.strip_suffix('_'))
+        }) {
+            atomic = stripped;
+        }
+        return match atomic {
+            "fence" | "singlethreadfence" => true,
+            "load" => args.len() == 1 && args[0] == cur,
+            "store" | "xchg" | "xadd" | "xsub" | "and" | "nand" | "or" | "xor" | "max" | "min"
+            | "umax" | "umin" => args.len() == 2 && args[0] == cur && args[1] != cur,
+            "cxchg" | "cxchgweak" => {
+                args.len() == 3 && args[0] == cur && args[1] != cur && args[2] != cur
+            }
+            _ => false,
+        };
+    }
+    match s {
+        "typed_swap_nonoverlapping" => args.len() >= 2 && !args[2..].contains(&cur),
+        "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
             args.len() == 1 && args[0] == cur
         }
-        Some("write_via_move" | "volatile_store" | "unaligned_volatile_store") => {
+        "write_via_move" | "volatile_store" | "unaligned_volatile_store" => {
             args.len() == 2 && args[0] == cur && args[1] != cur
         }
-        Some(
-            "forget" | "needs_drop" | "discriminant_value" | "size_of_val" | "align_of_val"
-            | "raw_eq",
-        ) => true,
+        "forget" | "needs_drop" | "discriminant_value" | "size_of_val" | "align_of_val"
+        | "raw_eq" => true,
         _ => false,
     }
 }
@@ -2006,6 +2075,248 @@ mod tests {
         );
         assert_eq!(
             std_op_addr_free_arg_mode(StandardOperation::TypedAlloc, 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+    }
+
+    #[test]
+    fn atomic_intrinsics_and_unsafe_cell_casts_preserve_addr_free_soundness() {
+        let mut interns = Interns::default();
+        let u32_ty = TypeId(1);
+        let unsafe_cell_u32 = TypeId(2);
+        let raw_cell_ptr = TypeId(3);
+        let raw_u32_ptr = TypeId(4);
+        let raw_ptr_ptr = TypeId(5);
+        let unit_ty = TypeId(6);
+        let val_name = interns.intern_str("value");
+        let load_name = interns.intern_str("atomic_load_relaxed");
+        let xadd_name = interns.intern_str("atomic_xadd_seqcst");
+        let cxchg_name = interns.intern_str("atomic_cxchg_acqrel_relaxed");
+        let store_name = interns.intern_str("atomic_store_release");
+
+        let desc = |id, kind: TypeKind, size: u64, align: u64, indirect, ptr_form| {
+            let int = match &kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts {
+                    signed: *signed,
+                    width: *width,
+                }),
+                _ => None,
+            };
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(align.max(1)).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect: indirect,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: ptr_form,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+
+        interns.types.insert(desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            4,
+            false,
+            None,
+        ));
+        interns.types.insert(desc(
+            unsafe_cell_u32,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: val_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(val_name),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            4,
+            true,
+            None,
+        ));
+        interns.types.insert(desc(
+            raw_cell_ptr,
+            TypeKind::RawPointer {
+                pointee: unsafe_cell_u32,
+                mutable: true,
+            },
+            4,
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            raw_u32_ptr,
+            TypeKind::RawPointer {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            4,
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            raw_ptr_ptr,
+            TypeKind::RawPointer {
+                pointee: raw_u32_ptr,
+                mutable: true,
+            },
+            4,
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(desc(
+            unit_ty,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            1,
+            false,
+            None,
+        ));
+
+        assert!(is_addr_free_same_raw_ptr_cast(
+            &interns.types,
+            raw_cell_ptr,
+            raw_u32_ptr
+        ));
+        assert!(is_addr_free_intrinsic(
+            &interns,
+            load_name,
+            &[ValueId(0)],
+            ValueId(0)
+        ));
+        assert!(is_addr_free_intrinsic(
+            &interns,
+            xadd_name,
+            &[ValueId(0), ValueId(1)],
+            ValueId(0)
+        ));
+        assert!(!is_addr_free_intrinsic(
+            &interns,
+            store_name,
+            &[ValueId(1), ValueId(0)],
+            ValueId(0)
+        ));
+        assert!(is_addr_free_intrinsic(
+            &interns,
+            cxchg_name,
+            &[ValueId(0), ValueId(1), ValueId(2)],
+            ValueId(0)
+        ));
+        assert!(!is_addr_free_intrinsic(
+            &interns,
+            cxchg_name,
+            &[ValueId(1), ValueId(0), ValueId(2)],
+            ValueId(0)
+        ));
+
+        let shared = Arc::new(interns);
+        // Cast `*mut UnsafeCell<u32> -> *mut u32` then `atomic_xadd_seqcst(p, 1)` -> NoAddrNoRet.
+        let f_ok = mk_fn(
+            101,
+            vec![raw_cell_ptr, u32_ty],
+            u32_ty,
+            vec![],
+            vec![
+                vdef(raw_cell_ptr),
+                vdef(u32_ty),
+                vdef(raw_u32_ptr),
+                vdef(u32_ty),
+            ],
+            vec![
+                Op {
+                    result: Some(ValueId(2)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: raw_cell_ptr,
+                        to: raw_u32_ptr,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(3)),
+                    kind: OpKind::Intrinsic {
+                        name: xadd_name,
+                        args: vec![ValueId(2), ValueId(1)],
+                        types: vec![u32_ty],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: O,
+                },
+            ],
+            RTerm::Return(Some(ValueId(3))),
+        );
+        // Storing tracked pointer as value via `atomic_store_release(dst, tracked)` -> fails closed.
+        let f_escape = mk_fn(
+            102,
+            vec![raw_ptr_ptr, raw_u32_ptr],
+            unit_ty,
+            vec![],
+            vec![vdef(raw_ptr_ptr), vdef(raw_u32_ptr)],
+            vec![Op {
+                result: None,
+                kind: OpKind::Intrinsic {
+                    name: store_name,
+                    args: vec![ValueId(0), ValueId(1)],
+                    types: vec![raw_u32_ptr],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                origin: O,
+            }],
+            RTerm::Return(None),
+        );
+        let entries = [
+            (
+                JsName::from("atomic_ok"),
+                mk_item("atomic_ok", shared.clone(), 101),
+                f_ok,
+            ),
+            (
+                JsName::from("atomic_escape"),
+                mk_item("atomic_escape", shared.clone(), 102),
+                f_escape,
+            ),
+        ];
+        let refs: Vec<(&JsName, &LinkItem, &Func, &Interns)> = entries
+            .iter()
+            .map(|(n, it, f)| (n, it, f, shared.as_ref()))
+            .collect();
+        let solved = compute_addr_free_ref_params(&refs);
+        assert_eq!(solved.lookup("atomic_ok", 0), StdOpArgAddrMode::NoAddrNoRet);
+        assert_eq!(
+            solved.lookup("atomic_escape", 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("atomic_escape", 1),
             StdOpArgAddrMode::MayObserveOrEscape
         );
     }

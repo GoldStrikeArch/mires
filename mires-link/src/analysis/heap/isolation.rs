@@ -1550,6 +1550,28 @@ fn is_structural_same_element_cast(
         (_, Some(TypeKind::Array { element, .. })) if table.peeled(*element) == f => {
             return true;
         }
+        // Same-ADT struct whose fields match 1:1 after peeling transparent wrappers
+        // (e.g. `ArcInner<MaybeUninit<T>>` <-> `ArcInner<T>` in `Arc::new_cyclic_in`, or
+        // `RcInner<MaybeUninit<T>>` <-> `RcInner<T>`).
+        (
+            Some(TypeKind::Adt {
+                def: def_f,
+                kind: AdtKind::Struct { fields: ff, .. },
+                ..
+            }),
+            Some(TypeKind::Adt {
+                def: def_t,
+                kind: AdtKind::Struct { fields: ft, .. },
+                ..
+            }),
+        ) if def_f == def_t
+            && ff.len() == ft.len()
+            && ff.iter().zip(ft.iter()).all(|(a, b)| {
+                a.key == b.key && a.offset == b.offset && table.peeled(a.ty) == table.peeled(b.ty)
+            }) =>
+        {
+            return true;
+        }
         _ => {}
     }
     // Offset-0 struct prefix (`InternalNode { data: LeafNode, .. } <-> LeafNode`).

@@ -17,7 +17,7 @@ use mires_object::jir::hash::{Hash128, Hasher128};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, BorrowKind, CallSemantic, CastKind, ConstTree, DropGlue,
-    GlobalReference, HostPayload, Terminator,
+    GlobalReference, Terminator,
 };
 use mires_object::jir::summary::{
     ItemClass, ItemSummary, PhysicalSummary, ThinFlags, PHYSICAL_SUMMARY_FORMAT,
@@ -1437,7 +1437,10 @@ pub(crate) fn compute_fn_body_meta_facts(
 
 /// Whether `body` forces [`crate::runtime_emit::BoxSymMode::NonEnumerable`] (mirrors
 /// `link/emit.rs::select_box_sym_mode`).
-pub(crate) fn body_needs_box_sym_non_enum(body: Option<&Body>) -> bool {
+pub(crate) fn body_needs_box_sym_non_enum(
+    body: Option<&Body>,
+    interns: Option<&crate::jir::Interns>,
+) -> bool {
     let Some(body) = body else {
         return false;
     };
@@ -1447,15 +1450,13 @@ pub(crate) fn body_needs_box_sym_non_enum(body: Option<&Body>) -> bool {
     ) {
         return true;
     }
+    let types = interns.map(|i| &i.types);
     body.as_fn().is_some_and(|fn_body| {
         fn_body.blocks.iter().any(|block| {
             matches!(
                 &block.terminator,
                 Terminator::Call(call)
-                    if matches!(
-                        call.semantic,
-                        CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
-                    )
+                    if crate::link::emit::host_call_may_expose_box_sym(types, call)
             )
         })
     })

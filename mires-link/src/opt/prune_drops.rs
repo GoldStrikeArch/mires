@@ -318,13 +318,13 @@ impl<'a> DropPruner<'a> {
         if Cfg::of(func).has_cycle() {
             let known_bounded = match drop_info {
                 Some((drop_ty, loop_bound)) => {
-                    let peeled = interns.types.peeled(drop_ty);
                     loop_bound == DropGlueLoop::BoundedStd
                         || crate::analysis::heap::is_direct_global_vec_ty(&interns.types, drop_ty)
-                        || matches!(
-                            interns.types.get(peeled).map(|d| &d.kind),
-                            Some(TypeKind::Slice(_) | TypeKind::Array { .. })
-                        )
+                        || (interns.types.peeled(drop_ty) == drop_ty
+                            && matches!(
+                                interns.types.get(drop_ty).map(|d| &d.kind),
+                                Some(TypeKind::Slice(_) | TypeKind::Array { .. })
+                            ))
                 }
                 None => true,
             };

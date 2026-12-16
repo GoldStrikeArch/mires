@@ -1,14 +1,22 @@
 // Std-support helpers. Append below, do not reorder.
 globalThis.__rt._unwind_panic = true;
 globalThis.__rt.js_eprint_str = (s) => console.error(s);
+let _panic_errors_cache = null;
 globalThis.__rt._panic_errors = () => {
-  const key = Symbol.for("mires.panic-errors.v1");
-  return globalThis[key] || (globalThis[key] = new WeakSet());
+  if (_panic_errors_cache === null) {
+    const key = Symbol.for("mires.panic-errors.v1");
+    _panic_errors_cache = globalThis[key] || (globalThis[key] = new WeakSet());
+  }
+  return _panic_errors_cache;
 };
 globalThis.__rt.is_panic = (error) => __rt._panic_errors().has(error);
+let _unwind_state_cache = null;
 globalThis.__rt._unwind_state = () => {
-  const key = Symbol.for("mires.unwind-state.v1");
-  return globalThis[key] || (globalThis[key] = { d: 0 });
+  if (_unwind_state_cache === null) {
+    const key = Symbol.for("mires.unwind-state.v1");
+    _unwind_state_cache = globalThis[key] || (globalThis[key] = { d: 0 });
+  }
+  return _unwind_state_cache;
 };
 globalThis.__rt.unwind_enter = (error) => {
   if (__rt.is_panic(error)) __rt._unwind_state().d++;

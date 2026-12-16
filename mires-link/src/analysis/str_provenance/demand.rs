@@ -164,6 +164,12 @@ pub(super) fn detect_func_demands<'a>(
         }
     }
 
+    if hits.is_empty() {
+        if let Some(hit) = detect_byte_loop_str_demand(af) {
+            hits.push(hit);
+        }
+    }
+
     let from_string = match flags {
         LazyFlags::FromString { computed, .. } => computed,
         LazyFlags::Fixed(_) => None,
@@ -216,7 +222,208 @@ pub(super) fn detect_func_monotone_demands<'a>(
             }
         }
     }
+    if hits.is_empty() {
+        if let Some(hit) = detect_byte_loop_str_demand(af) {
+            hits.push(hit);
+        }
+    }
     hits
+}
+
+fn is_u8_slice_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    let pointee = match value::kind(table, table.peeled(ty)) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            *pointee
+        }
+        _ => return false,
+    };
+    matches!(
+        value::kind(table, table.peeled(pointee)),
+        Some(TypeKind::Slice(elem))
+            if matches!(
+                value::kind(table, table.peeled(*elem)),
+                Some(TypeKind::Integer {
+                    signed: false,
+                    width: mires_object::jir::types::IntWidth::W8,
+                })
+            )
+    )
+}
+
+fn is_str_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    let pointee = match value::kind(table, table.peeled(ty)) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            *pointee
+        }
+        _ => return false,
+    };
+    matches!(
+        value::kind(table, table.peeled(pointee)),
+        Some(TypeKind::Str)
+    )
+}
+
+/// Iterative Tarjan SCC over reachable CFG blocks returning which blocks belong to a cycle.
+fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut is_reached = vec![false; n];
+    for &b in reached {
+        if (b.0 as usize) < n {
+            is_reached[b.0 as usize] = true;
+        }
+    }
+    let mut index = vec![u32::MAX; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut in_loop = vec![false; n];
+    let mut next_index = 0u32;
+
+    // Iterative DFS frame: `(block_idx, succs, next_succ_pos)`.
+    let mut dfs: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    for &start_b in reached {
+        let start = start_b.0 as usize;
+        if start >= n || index[start] != u32::MAX {
+            continue;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        let succs: Vec<usize> = func.blocks[start_b]
+            .term
+            .edges()
+            .into_iter()
+            .map(|(t, _)| t.0 as usize)
+            .filter(|&t| t < n && is_reached[t])
+            .collect();
+        dfs.push((start, succs, 0));
+
+        while let Some((v, succs, pos)) = dfs.last_mut() {
+            let v = *v;
+            if *pos < succs.len() {
+                let w = succs[*pos];
+                *pos += 1;
+                if w == v {
+                    in_loop[v] = true;
+                }
+                if index[w] == u32::MAX {
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    let w_succs: Vec<usize> = func.blocks[RBlockId(w as u32)]
+                        .term
+                        .edges()
+                        .into_iter()
+                        .map(|(t, _)| t.0 as usize)
+                        .filter(|&t| t < n && is_reached[t])
+                        .collect();
+                    dfs.push((w, w_succs, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w]);
+                }
+            } else {
+                if lowlink[v] == index[v] {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if scc.len() > 1 {
+                        for w in scc {
+                            in_loop[w] = true;
+                        }
+                    }
+                }
+                let child_low = lowlink[v];
+                dfs.pop();
+                if let Some((parent, _, _)) = dfs.last() {
+                    lowlink[*parent] = lowlink[*parent].min(child_low);
+                }
+            }
+        }
+    }
+    in_loop
+}
+
+/// Detects non-stdlib byte-oriented `&str` parsers/scanners that perform both dynamic `&str`
+/// subslicing and `&str -> &[u8]` (`str::as_bytes`) conversions across a loop, where primitive
+/// JS-string `&str` lowering incurs quadratic byte-copying / `SlicedString` comparison overhead.
+///
+/// Emits a strictly monotone `FatDecoupled` hit (`may_observe_string: false`) so universal
+/// `NativeString` remains enabled and `FatStrRegion` scopes fat `&str` to the parser region.
+fn detect_byte_loop_str_demand(af: &ActiveFunc<'_>) -> Option<DemandHit> {
+    let func = af.func;
+    let ty_table = &af.interns.types;
+    let reached = af.facts.flow.reached_blocks();
+    let in_loop = compute_loop_blocks(func, reached);
+    let mut has_loop_as_bytes = false;
+    let mut has_str_subslice = false;
+
+    for &b_idx in reached {
+        let b_in_loop = in_loop.get(b_idx.0 as usize).copied().unwrap_or(false);
+        for op in func.blocks[b_idx].all_ops() {
+            match &op.kind {
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Transmute,
+                    from,
+                    to,
+                    ..
+                } => {
+                    if b_in_loop
+                        && is_const_str_ref(ty_table, *from)
+                        && is_u8_slice_ref_or_ptr(ty_table, *to)
+                    {
+                        has_loop_as_bytes = true;
+                    }
+                    if is_u8_slice_ref_or_ptr(ty_table, *from) && is_str_ref_or_ptr(ty_table, *to) {
+                        has_str_subslice = true;
+                    }
+                }
+                OpKind::SliceView { .. } => {
+                    if let Some(res) = op.result {
+                        if let Some(r_ty) = func.ty(res) {
+                            if is_str_ref_or_ptr(ty_table, r_ty) {
+                                has_str_subslice = true;
+                            }
+                        }
+                    }
+                }
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::StrIndex
+                            | StandardOperation::StrGet
+                            | StandardOperation::StrSliceUnchecked
+                            | StandardOperation::StrTrim
+                            | StandardOperation::StrTrimStart
+                            | StandardOperation::StrTrimEnd
+                            | StandardOperation::StrStripPrefix
+                            | StandardOperation::StrStripSuffix,
+                        ),
+                    ..
+                } => {
+                    has_str_subslice = true;
+                }
+                _ => {}
+            }
+            if has_loop_as_bytes && has_str_subslice {
+                return Some(DemandHit {
+                    reason: "loop-carried &str -> &[u8] with dynamic &str subslice".to_owned(),
+                    may_observe_string: false,
+                    monotone: true,
+                    sink_callee: None,
+                });
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

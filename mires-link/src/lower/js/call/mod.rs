@@ -982,11 +982,16 @@ impl JsCx<'_> {
                         _ => None,
                     };
                     root_check.and_then(|(ty, expr)| {
-                        let peeled = self.table.peeled(ty);
-                        let desc = self.table.get(peeled)?;
+                        // Never peel transparent/newtype-erased wrappers (e.g. an RAII guard
+                        // `struct ResetOnDrop(Option<T>)` with a custom `Drop` impl whose drop
+                        // must still execute when the inner `Option` is `None`).
+                        if self.table.peeled(ty) != ty {
+                            return None;
+                        }
+                        let desc = self.table.get(ty)?;
                         (desc.boundary_kind() == mires_object::jir::types::BoundaryKind::Option
                             && matches!(
-                                self.table.enum_repr(peeled),
+                                self.table.enum_repr(ty),
                                 Some(mires_object::jir::types::EnumRepr::NullNiche { .. })
                             ))
                         .then_some(expr)

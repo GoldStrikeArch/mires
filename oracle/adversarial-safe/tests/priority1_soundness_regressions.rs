@@ -1051,3 +1051,94 @@ fn pooled_small_const_byte_slices_preserve_nonzero_offset_across_abi_flat() {
     assert_eq!(got, b"how\nare\n\"you\"?");
     assert_eq!(digest_only_const_slices(b"theta08"), b"theta08");
 }
+
+#[test]
+fn newtype_raii_drop_guard_over_option_runs_drop_when_none() {
+    // Mirrors Leptos `SetObserverOnDrop(Option<AnySubscriber>)` / `SetOwnerOnDrop(Option<Owner>)`:
+    // `enum_repr` erases single-field newtypes over `NullNiche` `Option<T>`, and `DropGlue::Direct`
+    // must NOT peel transparent/newtype-erased wrappers when adding `if (val !== null)` guards,
+    // otherwise `Drop::drop` is silently skipped whenever the wrapped `Option` is `None`.
+    use std::cell::RefCell;
+    use std::sync::{Arc, RwLock, Weak};
+
+    thread_local! {
+        static ACTIVE: RefCell<Option<Arc<u32>>> = const { RefCell::new(None) };
+    }
+
+    struct ResetGuard(Option<Arc<u32>>);
+
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
+    #[repr(transparent)]
+    struct TransparentResetGuard(Option<Arc<u32>>);
+
+    impl Drop for TransparentResetGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn push_guard(next: Option<Arc<u32>>) -> ResetGuard {
+        let prev = ACTIVE.with(|slot| core::mem::replace(&mut *slot.borrow_mut(), next));
+        ResetGuard(prev)
+    }
+
+    #[inline(never)]
+    fn push_transparent_guard(next: Option<Arc<u32>>) -> TransparentResetGuard {
+        let prev = ACTIVE.with(|slot| core::mem::replace(&mut *slot.borrow_mut(), next));
+        TransparentResetGuard(prev)
+    }
+
+    {
+        let _g1 = push_guard(Some(Arc::new(11)));
+        assert_eq!(ACTIVE.with(|s| s.borrow().as_deref().copied()), Some(11));
+        {
+            let _g2 = push_guard(Some(Arc::new(22)));
+            assert_eq!(ACTIVE.with(|s| s.borrow().as_deref().copied()), Some(22));
+        }
+        assert_eq!(ACTIVE.with(|s| s.borrow().as_deref().copied()), Some(11));
+    }
+    // `_g1` held `None` (the previous `ACTIVE`); its `Drop::drop` MUST have restored `None`!
+    assert_eq!(ACTIVE.with(|s| s.borrow().as_deref().copied()), None);
+
+    {
+        let _tg = push_transparent_guard(Some(Arc::new(33)));
+        assert_eq!(ACTIVE.with(|s| s.borrow().as_deref().copied()), Some(33));
+    }
+    assert_eq!(ACTIVE.with(|s| s.borrow().as_deref().copied()), None);
+
+    // Also exercise `Arc::new_cyclic` + `RwLock` scalar state (`read`/`try_read`/`write`/`try_write`/poison).
+    struct Node {
+        self_weak: Weak<Node>,
+        lock: RwLock<u32>,
+    }
+    let node = Arc::new_cyclic(|weak| Node {
+        self_weak: weak.clone(),
+        lock: RwLock::new(7),
+    });
+    assert!(node.self_weak.upgrade().is_some());
+    {
+        let r1 = node.lock.read().unwrap();
+        let r2 = node.lock.try_read().unwrap();
+        assert_eq!(*r1 + *r2, 14);
+        assert!(node.lock.try_write().is_err());
+    }
+    {
+        let mut w = node.lock.write().unwrap();
+        assert!(node.lock.try_read().is_err());
+        assert!(node.lock.try_write().is_err());
+        *w += 5;
+    }
+    assert_eq!(*node.lock.read().unwrap(), 12);
+}

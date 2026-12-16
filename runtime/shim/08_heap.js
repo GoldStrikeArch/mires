@@ -632,6 +632,8 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl) => {
     raw: undefined,
     split: undefined,
     hdr: undefined,
+    sv: undefined,
+    svk: undefined,
   };
   return { $b: buf, $o: 0 };
 };
@@ -742,6 +744,8 @@ globalThis.__rt.dealloc = (p, size, align) => {
     block.split.buf[globalThis.__rt._freed] = true;
     if (_has_minted_addrs) globalThis.__rt._addr_release(block.split.buf);
   }
+  block.sv = undefined;
+  block.svk = undefined;
   if (block.typed !== undefined) block.typed[_blk] = undefined;
   if (_has_minted_addrs) globalThis.__rt._addr_release(active);
   if (Array.isArray(active)) active.length = 0;
@@ -821,6 +825,8 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     }
     if (block.typed === active) block.typed = nextActive;
     block.bytes = new_size;
+    block.sv = undefined;
+    block.svk = undefined;
     if (_has_minted_addrs) globalThis.__rt._addr_release(active);
     active[globalThis.__rt._freed] = true;
     _has_freed_ta = true;

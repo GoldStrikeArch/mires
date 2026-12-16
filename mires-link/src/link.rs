@@ -1107,7 +1107,10 @@ impl<'a> DecodedProgram<'a> {
             for entry_name in entry_names {
                 if let Some(item) = self.table.get_mut(&entry_name) {
                     if item.jir.decode_with_origins(false).is_err()
-                        || partition::body_needs_box_sym_non_enum(item.jir.body())
+                        || partition::body_needs_box_sym_non_enum(
+                            item.jir.body(),
+                            item.jir.interns(),
+                        )
                     {
                         thin_lto_needs_box_sym_non_enum = Some(true);
                         break;

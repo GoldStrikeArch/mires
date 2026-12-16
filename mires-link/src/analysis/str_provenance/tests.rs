@@ -2879,3 +2879,136 @@ fn shared_clone_callee_propagates_transitively_into_shared_clones() {
         "shared_leaf must NOT be misclassified as fat_only"
     );
 }
+
+#[test]
+fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+
+    // 1. Non-stdlib function with a CFG loop performing `&str -> &[u8]` AND a dynamic `&str`
+    //    subslice -> must trigger `FatDecoupled` (keeping `NativeString` enabled!).
+    let loop_fn = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![fb.ref_str_ty],
+            result: fb.ref_str_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(fb.ref_str_ty),
+            val_def(fb.ref_slice_u8_ty),
+            val_def(fb.ref_str_ty),
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    op(
+                        Some(1),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(0),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(1),
+                            from: fb.ref_slice_u8_ty,
+                            to: fb.ref_str_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+    let loop_item = fb.make_item(
+        "scan_loop",
+        "user",
+        99,
+        1,
+        Linkage::exported(JsName::from("scan_loop")),
+        &[],
+        loop_fn,
+    );
+    let plan = run_plan(vec![loop_item]);
+    assert!(
+        matches!(plan, StrProvenancePlan::FatDecoupled { .. }),
+        "loop-carried &str -> &[u8] + subslice must trigger FatDecoupled, got {plan:?}"
+    );
+    assert!(!plan.string_provenance_observed());
+
+    // 2. Acyclic function doing `&str -> &[u8]` + `&str` subslice without a loop stays Primitive.
+    let acyclic_fn = make_func(
+        99,
+        2,
+        vec![fb.ref_str_ty],
+        fb.ref_str_ty,
+        vec![fb.ref_slice_u8_ty, fb.ref_str_ty],
+        vec![
+            op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(2),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 99,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: str_slice_name,
+                    },
+                    args: vec![ValueId(0)],
+                    semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                    track_caller: CallerLocation::None,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(2))),
+    );
+    let acyclic_item = fb.make_item(
+        "scan_once",
+        "user",
+        99,
+        2,
+        Linkage::exported(JsName::from("scan_once")),
+        &[],
+        acyclic_fn,
+    );
+    let plan_acyclic = run_plan(vec![acyclic_item]);
+    assert_eq!(plan_acyclic, StrProvenancePlan::Primitive);
+}

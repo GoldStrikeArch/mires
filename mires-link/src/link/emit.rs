@@ -643,32 +643,107 @@ fn check_non_inline_wasm_bindgen_members(dcx: &Sink, members: &BTreeSet<String>)
     emit_wasm_bindgen_error(dcx, &wbg);
 }
 
-/// Whether `ty` crossing an external JS↔Rust entry boundary is guaranteed to be a JS primitive
-/// or `undefined` (never a Rust aggregate/object that could enter `_boxes` / `_offset0_of` and
-/// have an enumerable Symbol property observed via `assert.deepStrictEqual` or `{ ...obj }`).
-fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_export: bool) -> bool {
+fn is_primitive_or_zst(table: &TypeTable, ty: TypeId) -> bool {
     if table.is_zst(ty) {
         return true;
     }
     let peeled = table.peeled(ty);
-    match table.get(peeled).map(|d| &d.kind) {
+    matches!(
+        table.get(peeled).map(|d| &d.kind),
         Some(
             TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::Integer { .. }
-            | TypeKind::Float(_)
-            | TypeKind::Never,
-        ) => true,
-        Some(TypeKind::Reference {
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never
+        )
+    )
+}
+
+/// Whether a JIR call is a `Host(Block | Extern)` call whose arguments or return value could pass
+/// or receive a non-primitive JS object (allowing external JS to observe an enumerable
+/// `Symbol("mires.box")` property via `{ ...obj }` or `assert.deepStrictEqual`). Pure
+/// scalar/ZST host calls (such as `RandomState` entropy or `performance.now()`) cannot expose any
+/// boxed Rust aggregate.
+pub(crate) fn host_call_may_expose_box_sym(
+    types: Option<&TypeTable>,
+    call: &mires_object::jir::semantic::Call,
+) -> bool {
+    if !matches!(
+        call.semantic,
+        CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
+    ) {
+        return false;
+    }
+    let Some(types) = types else {
+        return true;
+    };
+    !is_primitive_or_zst(types, call.destination.ty)
+        || call
+            .arguments
+            .iter()
+            .any(|arg| !is_primitive_or_zst(types, arg.ty))
+}
+
+/// Whether `ty` crossing an external JS↔Rust entry boundary is guaranteed to be a JS primitive,
+/// `undefined`, or a freshly-marshaled JS string/array/null containing only safe values (never a
+/// Rust aggregate/object passed by identity that could enter `_boxes` / `_offset0_of` and have an
+/// enumerable Symbol property observed via `assert.deepStrictEqual` or `{ ...obj }`).
+fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_export: bool) -> bool {
+    is_box_sym_safe_boundary_ty_at(table, ty, is_wrapped_js_export, 0)
+}
+
+fn is_box_sym_safe_boundary_ty_at(
+    table: &TypeTable,
+    ty: TypeId,
+    is_wrapped_js_export: bool,
+    depth: u8,
+) -> bool {
+    if is_primitive_or_zst(table, ty) {
+        return true;
+    }
+    if !is_wrapped_js_export || depth >= 4 {
+        return false;
+    }
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Reference {
             pointee,
             mutable: false,
-        }) if is_wrapped_js_export => matches!(
+        } => matches!(
             table.get(table.peeled(*pointee)).map(|d| &d.kind),
             Some(TypeKind::Str)
         ),
-        Some(TypeKind::Adt { .. }) if is_wrapped_js_export => table
-            .get(peeled)
-            .is_some_and(|d| d.candidate() == RepresentationCandidate::String),
+        TypeKind::Adt { kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String
+                || desc.boundary_kind() == mires_object::jir::types::BoundaryKind::String
+            {
+                return true;
+            }
+            if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
+                return is_box_sym_safe_boundary_ty_at(table, elem_ty, true, depth + 1);
+            }
+            if desc.boundary_kind() == mires_object::jir::types::BoundaryKind::Option {
+                if let mires_object::jir::types::AdtKind::Enum { variants, .. } = kind {
+                    if variants.len() == 2 {
+                        let non_zst_fields: Vec<TypeId> = variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                            .filter(|&fty| !table.is_zst(fty))
+                            .collect();
+                        if non_zst_fields.len() <= 1 {
+                            return non_zst_fields.into_iter().all(|fty| {
+                                is_box_sym_safe_boundary_ty_at(table, fty, true, depth + 1)
+                            });
+                        }
+                    }
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -717,19 +792,14 @@ pub(super) fn select_box_sym_mode_with_prescan(
                 ) {
                     return BoxSymMode::NonEnumerable;
                 }
+                let types = item.jir.interns().map(|i| &i.types);
                 let has_host_block_or_extern = match body_ref {
                     crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
                     crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
                         fn_body.blocks.iter().any(|block| {
                             matches!(
                                 &block.terminator,
-                                Terminator::Call(call)
-                                    if matches!(
-                                        call.semantic,
-                                        CallSemantic::Host(
-                                            HostPayload::Block(_) | HostPayload::Extern(_)
-                                        )
-                                    )
+                                Terminator::Call(call) if host_call_may_expose_box_sym(types, call)
                             )
                         })
                     }),
@@ -3722,6 +3792,118 @@ assert.strictEqual(bare('ok'), 'ok');
             select_box_sym_mode_with_prescan(&opt_inline, 1, &import_unit, Some(false)),
             BoxSymMode::NonEnumerable
         );
+    }
+
+    #[test]
+    fn host_call_may_expose_box_sym_allows_primitive_host_block_and_rejects_agg() {
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::{DefinitionId, ItemId};
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+        };
+        // Primitive-only Host(Block) (e.g. entropy/logging) does NOT disable FastDirect, while a
+        // Host(Block) taking an aggregate/pointer argument still fails closed to NonEnumerable.
+        let mut host_interns = Interns::new();
+        let h_u32 = TypeId(1);
+        let h_struct = TypeId(2);
+        let h_ref_struct = TypeId(3);
+        let h_name = host_interns.strings.intern("Agg".to_owned());
+        let h_arg = host_interns.strings.intern("a".to_owned());
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let mk_js = |peeled, is_indirect| JsFacts {
+            int: None,
+            is_indirect,
+            needs_clone: false,
+            peeled,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: Vec::new(),
+        };
+        host_interns.types.insert(TypeDescriptor {
+            id: h_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: mk_js(h_u32, false),
+        });
+        host_interns.types.insert(TypeDescriptor {
+            id: h_struct,
+            name: Some(h_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 5,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: h_name,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: mk_js(h_struct, true),
+        });
+        host_interns.types.insert(TypeDescriptor {
+            id: h_ref_struct,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: h_struct,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: mk_js(h_ref_struct, false),
+        });
+        let mk_host_call = |arg_ty: TypeId| mires_object::jir::semantic::Call {
+            callee: mires_object::jir::semantic::Callee::Direct(
+                mires_object::jir::semantic::DirectItemRef {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 9,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: h_arg,
+                },
+            ),
+            arguments: vec![mires_object::jir::semantic::Operand {
+                kind: mires_object::jir::semantic::OperandKind::Copy(
+                    mires_object::jir::semantic::Place {
+                        local: mires_object::jir::semantic::LocalId(0),
+                        projection: Vec::new(),
+                        ty: arg_ty,
+                    },
+                ),
+                ty: arg_ty,
+            }],
+            destination: mires_object::jir::semantic::Place {
+                local: mires_object::jir::semantic::LocalId(0),
+                projection: Vec::new(),
+                ty: h_u32,
+            },
+            target: None,
+            unwind: mires_object::jir::semantic::Unwind::Continue,
+            semantic: CallSemantic::Host(HostPayload::Block(mires_object::jir::interns::BytesId(
+                0,
+            ))),
+            track_caller: mires_object::jir::origin::CallerLocation::None,
+        };
+        assert!(!host_call_may_expose_box_sym(
+            Some(&host_interns.types),
+            &mk_host_call(h_u32)
+        ));
+        assert!(host_call_may_expose_box_sym(
+            Some(&host_interns.types),
+            &mk_host_call(h_ref_struct)
+        ));
     }
 
     #[test]

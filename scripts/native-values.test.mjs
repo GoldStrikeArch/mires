@@ -3438,3 +3438,44 @@ test("pod_byte_array_ref/view, pod_elem_array_ref/view, and pod_unbyte_view work
     assert.equal(roundTrip.$o, "other");
   }
 });
+
+test("Proxy _scalar_view + block.sv inline cache preserves exact LE byte aliasing across split layouts, realloc, and multi-kind views", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+  vm.runInContext(shimSource, ctx);
+  const localRt = ctx.__rt;
+  // Simulate hashbrown RawTable<u32> layout: 16 bytes buckets [0..16) + 12 bytes ctrl [16..28) = 28 bytes.
+  const raw = localRt.alloc(28, 8);
+  const ctrl = { $b: raw.$b, $o: 16 };
+  localRt.write_bytes(ctrl, 0xff, 12);
+  // First unscale_scalar caches u32 Proxy view directly on block.sv/block.svk.
+  const u32a = localRt.unscale_scalar(ctrl, 4, () => 0, "u32");
+  const u32b = localRt.unscale_scalar(ctrl, 4, () => 0, "u32");
+  assert.equal(u32a.$b, u32b.$b, "repeat unscale_scalar must hit block.sv cache");
+  assert.equal(u32a.$o, 4);
+  assert.equal(u32a.$b.length, 7);
+  // Backwards bucket write (hashbrown bucket(0) = ctrl.sub(1)) aliases raw bytes [12..16).
+  u32a.$b[u32a.$o - 1] = 0x12345678;
+  assert.deepEqual(Array.from(raw.$b.slice(12, 16)), [0x78, 0x56, 0x34, 0x12]);
+  // Forward read AT ctrl offset (index 4 = [16..20)) observes the 0xff control bytes exactly!
+  assert.equal(u32a.$b[u32a.$o], 0xffffffff);
+  // Second distinct kind on the same block (u16) and unaligned phase (@1) work without colliding.
+  const u16v = localRt.unscale_scalar({ $b: raw.$b, $o: 12 }, 2, () => 0, "u16");
+  assert.equal(u16v.$b[u16v.$o], 0x5678);
+  assert.equal(u16v.$b[u16v.$o + 1], 0x1234);
+  const phase1 = localRt.unscale_scalar({ $b: raw.$b, $o: 13 }, 2, () => 0, "u16");
+  assert.equal(phase1.$b[phase1.$o], 0x3456);
+  // Realloc grows the underlying array in place and Proxy.length updates automatically.
+  const grown = localRt.realloc(raw, 28, 8, 44);
+  assert.equal(u32a.$b.length, 11);
+  u32a.$b[10] = 0xdeadbeef;
+  assert.deepEqual(Array.from(grown.$b.slice(40, 44)), [0xef, 0xbe, 0xad, 0xde]);
+  assert.equal(localRt.addr({ $b: u32a.$b, $o: 3 }, 4), localRt.addr({ $b: grown.$b, $o: 12 }, 1));
+  localRt.dealloc(grown, 44, 8);
+  assert.equal(u32a.$b.length, 0);
+  // Cached _unwind_state preserves cross-helper depth updates.
+  assert.equal(localRt.js_unwind_depth(), 0);
+  localRt.js_set_unwind_depth(2);
+  assert.equal(localRt.js_unwind_depth(), 2);
+  localRt.js_set_unwind_depth(0);
+});

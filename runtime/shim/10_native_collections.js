@@ -60,6 +60,8 @@ globalThis.__rt.nstr_into_vec = (s) => {
       raw: undefined,
       split: undefined,
       hdr: undefined,
+      sv: undefined,
+      svk: undefined,
     });
   }
   return {

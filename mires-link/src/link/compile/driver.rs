@@ -749,7 +749,10 @@ fn run_thin_lto_partition_hoist_consts(
         .collect();
 }
 
-fn body_ref_needs_box_sym_non_enum(body_ref: Option<crate::item::BodyRef<'_>>) -> bool {
+fn body_ref_needs_box_sym_non_enum(
+    body_ref: Option<crate::item::BodyRef<'_>>,
+    interns: Option<&crate::jir::Interns>,
+) -> bool {
     let Some(body_ref) = body_ref else {
         return true;
     };
@@ -765,7 +768,7 @@ fn body_ref_needs_box_sym_non_enum(body_ref: Option<crate::item::BodyRef<'_>>) -
     match body_ref {
         crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
         crate::item::BodyRef::Decoded(body) => {
-            crate::link::partition::body_needs_box_sym_non_enum(Some(body))
+            crate::link::partition::body_needs_box_sym_non_enum(Some(body), interns)
         }
     }
 }
@@ -1917,6 +1920,7 @@ fn lower_thin_lto_batch(
                                                         needs_box_sym_non_enum:
                                                             body_ref_needs_box_sym_non_enum(
                                                                 item.jir.body_ref(),
+                                                                item.jir.interns(),
                                                             ),
                                                     }))
                                                 } else {
@@ -2289,6 +2293,7 @@ fn lower_thin_lto_batch(
                                                         needs_box_sym_non_enum:
                                                             body_ref_needs_box_sym_non_enum(
                                                                 item.jir.body_ref(),
+                                                                item.jir.interns(),
                                                             ),
                                                     }))
                                                 } else {
@@ -2488,7 +2493,7 @@ fn lower_thin_lto_batch(
                 any_needs_box_sym_non_enum = true;
                 break;
             };
-            if body_ref_needs_box_sym_non_enum(item.jir.body_ref()) {
+            if body_ref_needs_box_sym_non_enum(item.jir.body_ref(), item.jir.interns()) {
                 any_needs_box_sym_non_enum = true;
                 break;
             }
@@ -3091,7 +3096,10 @@ fn lower_partition_miss_batch(
     for (name, res, _, _) in &lowered {
         needs_box_sym_by_item.insert(
             name.clone(),
-            body_needs_box_sym_non_enum(table.get(name).and_then(|it| it.jir.body())),
+            body_needs_box_sym_non_enum(
+                table.get(name).and_then(|it| it.jir.body()),
+                table.get(name).and_then(|it| it.jir.interns()),
+            ),
         );
         if let Ok(lowering) = res {
             if !lowering.bigints.is_empty() {
@@ -3192,7 +3200,7 @@ fn lower_partition_miss_batch(
         let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
         let bytes_jir = fast_item.js.len();
         let refs_changed = item.refs != fast_item.refs;
-        let needs_box_sym = body_needs_box_sym_non_enum(item.jir.body());
+        let needs_box_sym = body_needs_box_sym_non_enum(item.jir.body(), item.jir.interns());
         let zombies_cached: Vec<CachedZombie> =
             fast_item.zombies.iter().map(CachedZombie::from).collect();
         let bigints_list: Vec<String> = fast_item.bigints.into_iter().collect();
@@ -6628,13 +6636,7 @@ fn build_evicted_fn_header(
                 }
             }
         }
-        if matches!(
-            call.semantic,
-            crate::jir::semantic::CallSemantic::Host(
-                crate::jir::semantic::HostPayload::Block(_)
-                    | crate::jir::semantic::HostPayload::Extern(_)
-            )
-        ) {
+        if crate::link::emit::host_call_may_expose_box_sym(interns.map(|i| &i.types), call) {
             has_host_block_or_extern = true;
         }
         if let Some(interns) = interns {
