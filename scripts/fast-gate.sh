@@ -158,6 +158,7 @@ touch_runtime=0
 touch_ecosystem=0
 touch_plugins=0
 touch_react_bindgen=0
+touch_react_memo=0
 touch_scaffold=0
 touch_crates=()
 touch_scripts=()
@@ -193,6 +194,11 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 	mires-link/*)
 		touch_compiler=1
 		add_crate mires-link
+		case "$f" in
+		mires-link/src/opt/react_memo/*)
+			touch_react_memo=1
+			;;
+		esac
 		;;
 	mires-interp/* | structurizer/*)
 		touch_compiler=1
@@ -241,11 +247,15 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 			;;
 		ecosystem/mires-react/* | ecosystem/mires-react-macro/*)
 			touch_react_bindgen=1
+			touch_react_memo=1
 			;;
 		esac
 		;;
 	scripts/react-ecosystem-smoke.sh)
 		touch_react_bindgen=1
+		;;
+	scripts/react-dom-island-hardening.sh | oracle/react-memo/*)
+		touch_react_memo=1
 		;;
 	scripts/scaffold-e2e.sh)
 		touch_scaffold=1
@@ -279,6 +289,7 @@ if [ "$run_all" -eq 1 ]; then
 	touch_ecosystem=1
 	touch_plugins=1
 	touch_react_bindgen=1
+	touch_react_memo=1
 	touch_scaffold=1
 	for c in mires-object mires-jir-ssa mires-jsast mires-runtime mires-link cargo-mires mires-build; do
 		add_crate "$c"
@@ -295,7 +306,7 @@ if [ "${#touch_crates[@]}" -gt 0 ]; then
 	crates_label="${touch_crates[*]}"
 fi
 
-echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime ecosystem=$touch_ecosystem plugins=$touch_plugins react_bindgen=$touch_react_bindgen scaffold=$touch_scaffold) crates=($crates_label)"
+echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime ecosystem=$touch_ecosystem plugins=$touch_plugins react_bindgen=$touch_react_bindgen react_memo=$touch_react_memo scaffold=$touch_scaffold) crates=($crates_label)"
 
 # 1. Always: shim sync check + formatting + workspace clippy + shell syntax check on touched scripts.
 step "node scripts/build-shim.mjs --check"
@@ -318,6 +329,9 @@ if [ "$touch_ecosystem" -eq 1 ]; then
 
 	step "cargo clippy --manifest-path ecosystem/Cargo.toml --workspace --all-targets -- -D warnings"
 	cargo clippy --manifest-path ecosystem/Cargo.toml --workspace --all-targets -- -D warnings
+
+	step "cargo clippy --manifest-path ecosystem/Cargo.toml -p mires-react --features browser-dom-only --all-targets -- -D warnings"
+	cargo clippy --manifest-path ecosystem/Cargo.toml -p mires-react --features browser-dom-only --all-targets -- -D warnings
 
 	step "RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path ecosystem/Cargo.toml --workspace --no-deps"
 	RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path ecosystem/Cargo.toml --workspace --no-deps
@@ -400,7 +414,7 @@ if [ "$touch_plugins" -eq 1 ]; then
 fi
 
 # 6. CLI / std / build / DX fast integration smoke.
-if [ "$touch_cli" -eq 1 ] || [ "$touch_react_bindgen" -eq 1 ] || [ "$touch_scaffold" -eq 1 ] || [ "$touch_plugins" -eq 1 ]; then
+if [ "$touch_cli" -eq 1 ] || [ "$touch_react_bindgen" -eq 1 ] || [ "$touch_react_memo" -eq 1 ] || [ "$touch_scaffold" -eq 1 ] || [ "$touch_plugins" -eq 1 ]; then
 	if [ "$compiler_built" -eq 0 ]; then
 		step "Release compiler & cargo-mires build (scripts/build.sh --locked)"
 		bash scripts/build.sh --locked
@@ -416,6 +430,14 @@ fi
 if [ "$touch_react_bindgen" -eq 1 ]; then
 	step "React ecosystem bindgen smoke suite (scripts/react-ecosystem-smoke.sh)"
 	bash scripts/react-ecosystem-smoke.sh
+fi
+
+if [ "$touch_react_memo" -eq 1 ] && [ -d "$root/oracle/react-memo/node_modules/react" ]; then
+	step "React Direct-DOM island hardening & SSR hydration suite (scripts/react-dom-island-hardening.sh)"
+	bash scripts/react-dom-island-hardening.sh
+
+	step "React memo-shape regression oracle (node oracle/react-memo/run.mjs --check)"
+	node oracle/react-memo/run.mjs --check
 fi
 
 if [ "$touch_scaffold" -eq 1 ]; then

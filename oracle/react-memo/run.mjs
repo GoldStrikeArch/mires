@@ -81,6 +81,7 @@ async function buildLanes() {
   for (const name of ["common", ...SOURCES]) {
     const file = path.join(suiteDir, "tsx", `${name}.tsx`);
     const { code } = transformSync(fs.readFileSync(file, "utf8"), {
+      cwd: suiteDir,
       filename: file,
       babelrc: false,
       configFile: false,
