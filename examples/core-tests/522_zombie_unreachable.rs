@@ -1,6 +1,6 @@
 //! Unreachable zombies cost nothing and are eliminated from the emitted program.
 //!
-//! Neither `align_down` nor `repack` carries `#[no_mangle]` / `#[export_name]` / `#[used]` or
+//! Neither `gpu_devices` nor `repack` carries `#[no_mangle]` / `#[export_name]` / `#[used]` or
 //! is called from `rust_entry`, so reachability drops them along with every unreachable zombie in
 //! `core` (`522_zombie_unreachable.absent` checks that neither survives into the JS output).
 
@@ -14,8 +14,8 @@ mod prelude;
 use prelude::*;
 
 #[inline(never)]
-pub fn align_down(p: *const i32) -> *const i32 {
-    core::intrinsics::ptr_mask(p, 3)
+pub fn gpu_devices() -> i32 {
+    core::intrinsics::offload_get_num_devices()
 }
 
 pub struct Pair {

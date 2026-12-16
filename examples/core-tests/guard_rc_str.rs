@@ -1,7 +1,7 @@
-//! The boundary of `Rc::<str>::from_raw`: `Rc::<str>::from` now works directly over `[u8]` tail
-//! blocks (see `433_str_tail_dst.rs`), while `Rc::<str>::from_raw` on a bare `*const str` still
-//! refuses loudly at compile time because a JS string carries no enclosing `RcInner` block to step
-//! backwards into via `byte_sub(data_offset)`.
+//! The boundary of `Rc::<str>::from_raw`: `Rc::<str>::from` and `Rc::<str>::from_raw` work over
+//! live `RcInner<str>` allocations (see `433_str_tail_dst.rs`), while `Rc::<str>::from_raw` on a
+//! bare static string literal aborts loudly at runtime because the pointer does not name a live
+//! `RcInner<str>` block.
 
 #![no_std]
 #![no_main]

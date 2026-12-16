@@ -1,8 +1,8 @@
 //! A zombie the program can reach is an error, reported where it was recorded.
 //!
-//! `rust_entry` calls `align_down` (`ptr_mask`) and `repack` (size-changing aggregate pointer
-//! pun), so link-time reachability keeps both items and turns their zombies into diagnostics
-//! naming this file plus the chain of items that made them reachable.
+//! `rust_entry` calls `gpu_devices` (`offload_get_num_devices`) and `repack` (size-changing
+//! aggregate pointer pun), so link-time reachability keeps both items and turns their zombies into
+//! diagnostics naming this file plus the chain of items that made them reachable.
 
 #![no_std]
 #![no_main]
@@ -14,8 +14,8 @@ mod prelude;
 use prelude::*;
 
 #[inline(never)]
-fn align_down(p: *const i32) -> *const i32 {
-    core::intrinsics::ptr_mask(p, 3)
+fn gpu_devices() -> i32 {
+    core::intrinsics::offload_get_num_devices()
 }
 
 pub struct Pair {
@@ -36,8 +36,7 @@ fn repack(p: *const Pair) -> *const Triple {
 
 #[unsafe(no_mangle)]
 pub fn rust_entry() {
-    let x = 7;
-    let _ = align_down(&x as *const i32);
+    let _ = gpu_devices();
     let pair = Pair { a: 1, b: 2 };
     let _ = repack(&pair as *const Pair);
     print_i32(0);
