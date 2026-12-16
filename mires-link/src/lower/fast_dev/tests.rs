@@ -7162,3 +7162,480 @@ check({ $b: new Uint8Array([1, 2, 3]), $o: 1, $l: 2 });
         "StandardOperation::StrLen must still fall back when fat_str = false"
     );
 }
+
+#[test]
+fn float_boxed_cells_and_arrays_preserve_nan_bits_in_v8() {
+    use mires_object::jir::semantic::BlockId;
+
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let ref_f64 = TypeId(200);
+    interns
+        .types
+        .insert(ref_desc(ref_f64, F64, false, PointerForm::Thin));
+    let arr4_f64 = TypeId(201);
+    let mut d4 = desc(
+        arr4_f64,
+        TypeKind::Array {
+            element: F64,
+            length: 4,
+        },
+        32,
+    );
+    d4.js.is_indirect = true;
+    interns.types.insert(d4);
+    let arr2_f64 = TypeId(202);
+    let mut d2 = desc(
+        arr2_f64,
+        TypeKind::Array {
+            element: F64,
+            length: 2,
+        },
+        16,
+    );
+    d2.js.is_indirect = true;
+    interns.types.insert(d2);
+    let read_ref_sym = interns.intern_str("helper_read_f64_ref");
+
+    // 1. Address-taken f64 local (`let v = x; read(&v)`): both fast_dev and lower/js must use
+    //    `[undefined]` so cold V8 `PACKED_SMI -> PACKED_DOUBLE` does not canonicalize `-NaN`.
+    let boxed_local_fn = make_fn(
+        vec![F64],
+        F64,
+        vec![F64, ref_f64],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(pl(2, F64), Rvalue::Use(op_copy(1, F64))),
+                    stmt_assign(
+                        pl(3, ref_f64),
+                        Rvalue::Reference {
+                            kind: BorrowKind::Shared,
+                            place: pl(2, F64),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(901),
+                        link_name: read_ref_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(3, ref_f64)],
+                    destination: pl(0, F64),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast_local, ref_local) = run_both(
+        "f64_boxed_local",
+        &boxed_local_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(
+        fast_local.js.contains("[undefined]") && ref_local.contains("[undefined]"),
+        "expected [undefined] float boxed cell:\nfast:\n{}\nref:\n{}",
+        fast_local.js,
+        ref_local
+    );
+    let bit_check_prelude = r#"
+function helper_read_f64_ref(p) { return p.$b[p.$o]; }
+const _dv = new DataView(new ArrayBuffer(8));
+function mkF64(hi, lo) { _dv.setUint32(0, hi, false); _dv.setUint32(4, lo, false); return _dv.getFloat64(0, false); }
+function f64Hex(v) { _dv.setFloat64(0, v, false); return _dv.getUint32(0, false).toString(16).padStart(8,"0") + "_" + _dv.getUint32(4, false).toString(16).padStart(8,"0"); }
+"#;
+    let nan_harness = r#"
+for (const [hi, lo] of [[0xfff80000, 0], [0x7ff81234, 0x56789abc], [0xfff7ffff, 0xffffffff]]) {
+  const x = mkF64(hi, lo);
+  const exp = f64Hex(x);
+  const fg = f64Hex(fast_fn(x));
+  const rg = f64Hex(ref_fn(x));
+  if (fg !== exp || rg !== exp) throw new Error(`NaN bits lost: exp=${exp} fast=${fg} ref=${rg}`);
+}
+"#;
+    run_node_diff(
+        "f64_boxed_local",
+        &fast_local.js,
+        &ref_local,
+        bit_check_prelude,
+        nan_harness,
+    );
+
+    // 2. Boxed f64 parameter (`&param` taken directly).
+    let boxed_param_fn = make_fn(
+        vec![F64],
+        F64,
+        vec![ref_f64],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(2, ref_f64),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Shared,
+                        place: pl(1, F64),
+                    },
+                )],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(902),
+                        link_name: read_ref_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, ref_f64)],
+                    destination: pl(0, F64),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast_param, ref_param) = run_both(
+        "f64_boxed_param",
+        &boxed_param_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "f64_boxed_param",
+        &fast_param.js,
+        &ref_param,
+        bit_check_prelude,
+        nan_harness,
+    );
+
+    // 3. Float repeat `[x; 4]` and float array literal `[x, x]` must preserve `-NaN` / `kHoleNan`.
+    let repeat_fn = make_fn(
+        vec![F64],
+        F64,
+        vec![arr4_f64],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(2, arr4_f64),
+                    Rvalue::Repeat {
+                        value: op_copy(1, F64),
+                        count: 4,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, F64),
+                    Rvalue::Use(Operand {
+                        ty: F64,
+                        kind: OperandKind::Copy(pl_proj(
+                            2,
+                            vec![Projection::ConstantIndex {
+                                offset: 2,
+                                min_length: 4,
+                                from_end: false,
+                            }],
+                            F64,
+                        )),
+                    }),
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast_rep, ref_rep) = run_both(
+        "f64_repeat",
+        &repeat_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(
+        fast_rep.js.contains("Float64Array") && ref_rep.contains("Float64Array"),
+        "expected Float64Array for float repeat:\nfast:\n{}\nref:\n{}",
+        fast_rep.js,
+        ref_rep
+    );
+    run_node_diff(
+        "f64_repeat",
+        &fast_rep.js,
+        &ref_rep,
+        bit_check_prelude,
+        nan_harness,
+    );
+
+    let lit_fn = make_fn(
+        vec![F64],
+        F64,
+        vec![arr2_f64],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(2, arr2_f64),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Array(F64),
+                        result: arr2_f64,
+                        operands: vec![op_copy(1, F64), op_copy(1, F64)],
+                    },
+                ),
+                stmt_assign(
+                    pl(0, F64),
+                    Rvalue::Use(Operand {
+                        ty: F64,
+                        kind: OperandKind::Copy(pl_proj(
+                            2,
+                            vec![Projection::ConstantIndex {
+                                offset: 1,
+                                min_length: 2,
+                                from_end: false,
+                            }],
+                            F64,
+                        )),
+                    }),
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast_lit, ref_lit) =
+        run_both("f64_arr_lit", &lit_fn, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "f64_arr_lit",
+        &fast_lit.js,
+        &ref_lit,
+        bit_check_prelude,
+        nan_harness,
+    );
+}
+
+#[test]
+fn acyclic_cfg_detrampolines_linear_chains_and_single_switches() {
+    use mires_object::jir::semantic::BlockId;
+
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bump_sym = interns.intern_str("helper_bump_i32");
+
+    // 1. Linear 3-block call chain (`bb0 -> call -> bb1 -> call -> bb2 -> return`).
+    let linear_fn = make_fn(
+        vec![I32],
+        I32,
+        vec![I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(910),
+                        link_name: bump_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, I32)],
+                    destination: pl(2, I32),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(910),
+                        link_name: bump_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(0, I32),
+                    target: Some(BlockId(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast_lin, ref_lin) = run_both(
+        "acyclic_linear_chain",
+        &linear_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(
+        !fast_lin.js.contains("while (true)") && !fast_lin.js.contains("$bb"),
+        "linear chain must omit $bb trampoline:\n{}",
+        fast_lin.js
+    );
+    run_node_diff(
+        "acyclic_linear_chain",
+        &fast_lin.js,
+        &ref_lin,
+        "function helper_bump_i32(x) { return (x + 1) | 0; }",
+        "for (const x of [-5, 0, 41]) check(x);",
+    );
+
+    // 2. Single bool if-else diamond with shared join (`bb0 -> if -> bb1/bb2 -> bb3(join)`).
+    let bool_diamond_fn = make_fn(
+        vec![BOOL, I32],
+        I32,
+        vec![I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, BOOL),
+                    targets: vec![(0, BlockId(2))],
+                    otherwise: BlockId(1),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(3, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(2, I32),
+                        right: op_scalar(10, I32),
+                    },
+                )],
+                terminator: Terminator::Goto(BlockId(3)),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(3, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Sub,
+                        left: op_copy(2, I32),
+                        right: op_scalar(10, I32),
+                    },
+                )],
+                terminator: Terminator::Goto(BlockId(3)),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Mul,
+                        left: op_copy(3, I32),
+                        right: op_scalar(2, I32),
+                    },
+                )],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast_if, ref_if) = run_both(
+        "acyclic_bool_diamond",
+        &bool_diamond_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(
+        !fast_if.js.contains("while (true)") && !fast_if.js.contains("$bb"),
+        "bool diamond must omit $bb trampoline:\n{}",
+        fast_if.js
+    );
+    run_node_diff(
+        "acyclic_bool_diamond",
+        &fast_if.js,
+        &ref_if,
+        "",
+        "for (const c of [false, true]) for (const x of [-3, 0, 7]) check(c, x);",
+    );
+
+    // 3. Single integer switch diamond (`bb0 -> switch(i32) -> bb1/bb2/join -> join`).
+    let int_switch_fn = make_fn(
+        vec![I32],
+        I32,
+        vec![I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(2, I32), Rvalue::Use(op_scalar(100, I32)))],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, I32),
+                    targets: vec![(0, BlockId(1)), (1, BlockId(1)), (2, BlockId(2))],
+                    otherwise: BlockId(3),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(2, I32), Rvalue::Use(op_scalar(10, I32)))],
+                terminator: Terminator::Goto(BlockId(3)),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(999, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(2, I32),
+                        right: op_copy(1, I32),
+                    },
+                )],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast_sw, ref_sw) = run_both(
+        "acyclic_int_switch",
+        &int_switch_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(
+        !fast_sw.js.contains("while (true)") && !fast_sw.js.contains("$bb"),
+        "single int switch must omit $bb trampoline:\n{}",
+        fast_sw.js
+    );
+    run_node_diff(
+        "acyclic_int_switch",
+        &fast_sw.js,
+        &ref_sw,
+        "",
+        "for (const x of [-1, 0, 1, 2, 3, 50]) check(x);",
+    );
+}

@@ -15,11 +15,16 @@ use super::iv::{width_max, Iv};
 use super::{peeled_desc, Analysis, RangeInputs};
 
 impl Analysis {
-    /// Computes `[min, max]` over all elements when `ptr` indexes a constant or immutable-static
-    /// scalar array/slice.
+    /// Computes `[min, max]` over all elements when `ptr` indexes an immutable constant or
+    /// immutable-static scalar array/slice.
+    ///
+    /// By-value `ConstTree::Aggregate` locals (e.g. `let mut bytes = FILLER;`) are mutable JS
+    /// arrays in place and may be mutated through `&mut` slices or raw views; they are only
+    /// treated as constant when every use of the root value in `func` is strictly read-only.
     pub(super) fn const_array_element_interval(
         &self,
         func: &Func,
+        table: &TypeTable,
         arena_facts: Option<&ProgramBoundsFacts>,
         ptr: ValueId,
         max: u128,
@@ -28,25 +33,42 @@ impl Analysis {
             OpKind::BorrowView {
                 root: Root::Value(v),
                 path,
+                mutable: false,
                 ..
             }
             | OpKind::RawView {
                 root: Root::Value(v),
                 path,
+                mutable: false,
                 ..
             } => (*v, path),
             _ => return None,
         };
-        let valid_path = matches!(
-            path.as_slice(),
-            [Proj::Index(_)] | [Proj::Deref, Proj::Index(_)]
-        );
-        if !valid_path {
+        let is_deref_index = matches!(path.as_slice(), [Proj::Deref, Proj::Index(_)]);
+        let is_direct_index = matches!(path.as_slice(), [Proj::Index(_)]);
+        if !is_deref_index && !is_direct_index {
             return None;
         }
-        let OpKind::Const(root_tree) = self.def_kind(func, self.canon(root_val))? else {
+        let root_canon = self.canon(root_val);
+        let OpKind::Const(root_tree) = self.def_kind(func, root_canon)? else {
             return None;
         };
+        if is_deref_index {
+            // Indexing through a pointer/reference: only immutable shared references (`&[T; N]`
+            // / `&[T]`) are guaranteed unmutated for scalar (Freeze) elements.
+            if !matches!(
+                peeled_desc(table, func.values[root_val].ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { mutable: false, .. })
+            ) {
+                return None;
+            }
+        } else {
+            // Direct indexing on a by-value `ConstTree::Aggregate` local: reject if `canon`
+            // chased through a `Copy`/`Move` or if `root_val` has any potentially mutating use.
+            if root_val != root_canon || !is_unmutated_const_aggregate(func, root_val) {
+                return None;
+            }
+        }
         let mut tree: &ConstTree = root_tree;
         while let ConstTree::Reference(inner) = tree {
             tree = inner.as_ref();
@@ -945,7 +967,7 @@ pub(super) fn same_slice_pointer(table: &TypeTable, a: TypeId, b: TypeId) -> boo
     )
 }
 
-pub(super) fn same_slice_or_str_pointer(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
+pub(in super::super) fn same_slice_or_str_pointer(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
     match (
         slice_pointee_element(table, a),
         slice_pointee_element(table, b),
@@ -957,4 +979,48 @@ pub(super) fn same_slice_or_str_pointer(table: &TypeTable, a: TypeId, b: TypeId)
         }
         _ => false,
     }
+}
+
+fn is_unmutated_const_aggregate(func: &Func, target: ValueId) -> bool {
+    for block in func.blocks.iter() {
+        for op in block.all_ops() {
+            let mut used = false;
+            op.kind.for_each_use(|v| {
+                if v == target {
+                    used = true;
+                }
+            });
+            if !used {
+                continue;
+            }
+            let read_only = match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    mutable: false,
+                    ..
+                } if *r == target => true,
+                OpKind::Field { base, .. } if *base == target => true,
+                OpKind::Copy(v) if *v == target => true,
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                } if *r == target => true,
+                _ => false,
+            };
+            if !read_only {
+                return false;
+            }
+        }
+        let mut term_used = false;
+        block.term.for_each_use(|v| {
+            if v == target {
+                term_used = true;
+            }
+        });
+        if term_used {
+            return false;
+        }
+    }
+    true
 }

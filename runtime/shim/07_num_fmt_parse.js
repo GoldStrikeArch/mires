@@ -615,3 +615,53 @@ globalThis.__rt.parse_f32 = (s) => {
   return neg ? -adj : adj;
 };
 
+// Exact IEEE-754 `scalbn`/`scalbnf`/`ilogb`/`ilogbf` (called by `core::num::imp::libm`).
+// Down-scaling uses 2^-969 (2^(-1022+53)) so any normal >= 2^-53 stays normal across
+// intermediate steps and any smaller value underflows directly to signed 0 without
+// double rounding.
+globalThis.__rt.scalbn = (x, n) => {
+  n |= 0;
+  if (n === 0 || x === 0 || !Number.isFinite(x)) return x;
+  if (n > 1023) {
+    x *= 8.98846567431158e+307; // 2^1023
+    n -= 1023;
+    if (n > 1023) {
+      x *= 8.98846567431158e+307;
+      n -= 1023;
+      if (n > 1023) n = 1023;
+    }
+  } else if (n < -1022) {
+    x *= 2.0041683600089728e-292; // 2^-969
+    n += 969;
+    if (n < -1022) {
+      x *= 2.0041683600089728e-292;
+      n += 969;
+      if (n < -1022) n = -1022;
+    }
+  }
+  return x * Math.pow(2, n);
+};
+
+globalThis.__rt.scalbnf = (x, n) => {
+  n |= 0;
+  if (n === 0 || x === 0 || !Number.isFinite(x)) return Math.fround(x);
+  return Math.fround(x * Math.pow(2, n > 300 ? 300 : n < -300 ? -300 : n));
+};
+
+globalThis.__rt.ilogb = (x) => {
+  const mag = Math.abs(x);
+  if (mag === 0) return -2147483648;
+  if (!Number.isFinite(mag)) return 2147483647;
+  const dv = globalThis.__rt._num_dv;
+  dv.setFloat64(0, mag, false);
+  const hi = dv.getUint32(0, false);
+  const exp = (hi >>> 20) & 0x7ff;
+  if (exp !== 0) return (exp - 1023) | 0;
+  const fracHi = hi & 0xfffff;
+  if (fracHi !== 0) return (-1011 - Math.clz32(fracHi)) | 0;
+  return (-1043 - Math.clz32(dv.getUint32(4, false))) | 0;
+};
+
+globalThis.__rt.ilogbf = (x) => globalThis.__rt.ilogb(Math.fround(x));
+
+

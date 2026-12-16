@@ -1303,6 +1303,234 @@ fn witness_peel_affine(cx: &WitnessCheckCx<'_>, v: ValueId) -> (ValueId, i128) {
     (cur, offset)
 }
 
+/// Peels length-preserving slice/str wrappers (matching `opt/range/metadata.rs::peel_slice_source_at`)
+/// toward either an explicit length operand (`Ok(len)`) or the innermost slice pointer (`Err(root)`).
+fn peel_witness_slice_source(cx: &WitnessCheckCx<'_>, slice: ValueId) -> Result<ValueId, ValueId> {
+    peel_witness_slice_source_at(cx, slice, 0)
+}
+
+fn peel_witness_slice_source_at(
+    cx: &WitnessCheckCx<'_>,
+    slice: ValueId,
+    depth: u8,
+) -> Result<ValueId, ValueId> {
+    let mut cur = cx.peel(slice);
+    for _ in 0..8 {
+        let Some(cur_ty) = cx.func.values.get(cur).map(|d| d.ty) else {
+            break;
+        };
+        match cx.def_kind(cur) {
+            Some(OpKind::SliceView { len, .. }) => return Ok(cx.peel(*len)),
+            Some(OpKind::Aggregate { ty, fields, .. })
+                if fields.len() == 2 && super::range::is_slice_pointer(cx.table, *ty) =>
+            {
+                return Ok(cx.peel(fields[1]));
+            }
+            Some(OpKind::Intrinsic { name, args, .. })
+                if args.len() == 2
+                    && super::range::is_slice_pointer(cx.table, cur_ty)
+                    && cx
+                        .interns
+                        .is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
+            {
+                return Ok(cx.peel(args[1]));
+            }
+            Some(OpKind::Intrinsic { name, args, .. })
+                if args.len() == 1
+                    && cx.interns.is_some_and(|i| {
+                        matches!(i.str(*name), Some("transmute" | "transmute_unchecked"))
+                    })
+                    && super::range::same_slice_or_str_pointer(
+                        cx.table,
+                        cur_ty,
+                        cx.func.values[args[0]].ty,
+                    ) =>
+            {
+                cur = cx.peel(args[0]);
+            }
+            Some(OpKind::Call {
+                callee:
+                    crate::jir::repr::RCallee::Runtime {
+                        member,
+                        sysroot: true,
+                    },
+                semantic: CallSemantic::RawParts,
+                args,
+                ..
+            }) if args.len() == 2
+                && super::range::is_slice_pointer(cx.table, cur_ty)
+                && cx
+                    .interns
+                    .is_none_or(|i| i.str(*member) == Some("slice_from_parts")) =>
+            {
+                return Ok(cx.peel(args[1]));
+            }
+            Some(OpKind::Call {
+                callee:
+                    crate::jir::repr::RCallee::Runtime {
+                        member,
+                        sysroot: true,
+                    },
+                semantic: CallSemantic::Ordinary | CallSemantic::RawParts,
+                args,
+                ..
+            }) if args.len() == 1
+                && super::range::same_slice_or_str_pointer(
+                    cx.table,
+                    cur_ty,
+                    cx.func.values[args[0]].ty,
+                )
+                && cx
+                    .interns
+                    .is_none_or(|i| i.str(*member) == Some("byte_slice_ref")) =>
+            {
+                cur = cx.peel(args[0]);
+            }
+            Some(
+                OpKind::BorrowView {
+                    root: Root::Value(source),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(source),
+                    path,
+                    ..
+                },
+            ) if path.as_slice() == [Proj::Deref]
+                && super::range::is_slice_pointer(cx.table, cur_ty)
+                && cx
+                    .func
+                    .values
+                    .get(*source)
+                    .is_some_and(|d| super::range::is_slice_pointer(cx.table, d.ty)) =>
+            {
+                cur = cx.peel(*source);
+            }
+            Some(OpKind::Cast {
+                kind:
+                    CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype
+                    | CastKind::Transmute,
+                v: source,
+                from,
+                to,
+            }) if super::range::same_slice_or_str_pointer(cx.table, *to, *from) => {
+                cur = cx.peel(*source);
+            }
+            Some(OpKind::Field {
+                base,
+                variant,
+                field,
+            }) if super::range::is_slice_pointer(cx.table, cur_ty) => {
+                let base_p = cx.peel(*base);
+                if let Some(OpKind::Aggregate {
+                    variant: agg_v,
+                    active_field: None,
+                    fields,
+                    ..
+                }) = cx.def_kind(base_p)
+                {
+                    if variant.unwrap_or(0) == *agg_v
+                        && !witness_aggregate_field_is_mutated(cx, base_p, *field)
+                    {
+                        if let Some(&fval) = fields.get(*field as usize) {
+                            if super::range::same_slice_or_str_pointer(
+                                cx.table,
+                                cur_ty,
+                                cx.func.values[fval].ty,
+                            ) {
+                                cur = cx.peel(fval);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            None if depth < 2 && super::range::is_slice_pointer(cx.table, cur_ty) => {
+                // Non-entry slice block parameter whose incoming edges either all supply the same
+                // length (mirroring `peel_slice_param_len`) or carry a lockstep `(p_len, p_slice)`
+                // pair (mirroring `unify_lockstep_slice_params`).
+                if let Some((blk, pos)) = cx.def_use().param_site(cur).filter(|(b, _)| b.0 != 0) {
+                    let edges: Vec<&[ValueId]> = cx.cfg().preds[blk]
+                        .iter()
+                        .flat_map(|&p| cx.func.blocks[p].term.edges())
+                        .filter(|&(t, _)| t == blk)
+                        .map(|(_, args)| args)
+                        .collect();
+                    if !edges.is_empty() {
+                        let mut common_len: Option<ValueId> = None;
+                        let mut all_same = true;
+                        for args in &edges {
+                            let Some(&arg) = args.get(pos) else {
+                                all_same = false;
+                                break;
+                            };
+                            let arg = cx.peel(arg);
+                            if arg == cur {
+                                continue;
+                            }
+                            let Ok(len) = peel_witness_slice_source_at(cx, arg, depth + 1) else {
+                                all_same = false;
+                                break;
+                            };
+                            match common_len {
+                                None => common_len = Some(len),
+                                Some(prev) if same_ssa_value(cx, prev, len, 0) => {}
+                                Some(_) => {
+                                    all_same = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_same {
+                            if let Some(len) = common_len {
+                                return Ok(len);
+                            }
+                        }
+                        // Check lockstep `(p_len, p_slice)` parameter pair.
+                        for (li, &p_len) in cx.func.blocks[blk].params.iter().enumerate() {
+                            if li == pos || cx.unsigned_bits(p_len).is_none() {
+                                continue;
+                            }
+                            let mut any_seed = false;
+                            let mut ok = true;
+                            for args in &edges {
+                                let (Some(&s_arg), Some(&l_arg)) = (args.get(pos), args.get(li))
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                let sa = cx.peel(s_arg);
+                                let la = cx.peel(l_arg);
+                                if sa == cur && la == p_len {
+                                    continue;
+                                }
+                                if peel_witness_slice_source_at(cx, sa, depth + 1)
+                                    .is_ok_and(|len| same_ssa_value(cx, len, la, 0))
+                                {
+                                    any_seed = true;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && any_seed {
+                                return Ok(cx.peel(p_len));
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    Err(cur)
+}
+
 /// Resolves a length-like SSA expression (e.g. `PtrMetadata(SliceView { len })`, `VecLen`,
 /// `VecAsSlice`, `VecWithCapacity`, `VecFromElem`, `StrLen`) toward an underlying canonical
 /// length value or container root for structural equivalence checks.
@@ -1314,23 +1542,12 @@ fn resolve_len_source(cx: &WitnessCheckCx<'_>, mut v: ValueId) -> ValueId {
                 op: UnaryOp::PtrMetadata,
                 v: slice,
                 ..
-            }) => match cx.def_kind(cx.peel(*slice)) {
-                Some(OpKind::SliceView { len, .. }) => {
-                    v = *len;
+            }) => {
+                if let Ok(len) = peel_witness_slice_source(cx, *slice) {
+                    v = len;
                     continue;
                 }
-                Some(OpKind::Cast {
-                    kind: CastKind::PointerCoercion,
-                    v: inner,
-                    ..
-                }) => {
-                    if let Some(OpKind::SliceView { len, .. }) = cx.def_kind(cx.peel(*inner)) {
-                        v = *len;
-                        continue;
-                    }
-                }
-                _ => {}
-            },
+            }
             Some(OpKind::Call {
                 semantic:
                     CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
@@ -1361,16 +1578,79 @@ fn resolve_len_source(cx: &WitnessCheckCx<'_>, mut v: ValueId) -> ValueId {
     cx.peel(v)
 }
 
-fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<ValueId> {
+fn witness_aggregate_field_is_mutated(
+    cx: &WitnessCheckCx<'_>,
+    base_canon: ValueId,
+    target_field: u32,
+) -> bool {
+    let is_union = matches!(
+        cx.table
+            .get(cx.table.peeled(cx.func.values[base_canon].ty))
+            .map(|d| &d.kind),
+        Some(TypeKind::Adt {
+            kind: crate::jir::types::AdtKind::Union { .. },
+            ..
+        })
+    );
+    for blk in &cx.func.blocks {
+        for op in blk.all_ops() {
+            match &op.kind {
+                OpKind::SetField { base, field, .. } if cx.peel(*base) == base_canon => {
+                    if is_union || *field == target_field {
+                        return true;
+                    }
+                }
+                OpKind::SetDiscriminant { base, .. } if cx.peel(*base) == base_canon => {
+                    return true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    mutable: true,
+                } if cx.peel(*v) == base_canon => {
+                    if is_union {
+                        return true;
+                    }
+                    let sibling_only = matches!(
+                        path.first(),
+                        Some(Proj::Field { field, .. }) if *field != target_field
+                    );
+                    if !sibling_only {
+                        return true;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } if cx.peel(*v) == base_canon => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VecContainerRoot {
+    Value(ValueId),
+    Cell(CellId),
+}
+
+fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<VecContainerRoot> {
     let mut cur = cx.peel(v);
-    for _ in 0..6 {
+    for _ in 0..8 {
         match cx.def_kind(cur) {
             Some(OpKind::Unary {
                 op: UnaryOp::PtrMetadata,
                 v: slice,
                 ..
             }) => {
-                cur = cx.peel(*slice);
+                cur = match peel_witness_slice_source(cx, *slice) {
+                    Ok(len) => len,
+                    Err(root) => root,
+                };
                 continue;
             }
             Some(OpKind::Call {
@@ -1386,24 +1666,80 @@ fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<ValueId> {
                 args,
                 ..
             }) => {
-                return args.first().map(|&a| cx.peel(a));
+                cur = cx.peel(*args.first()?);
+                continue;
+            }
+            Some(OpKind::Field { base, .. })
+                if cx
+                    .func
+                    .values
+                    .get(*base)
+                    .is_some_and(|d| is_global_vec_ty(cx.table, d.ty)) =>
+            {
+                cur = cx.peel(*base);
+                continue;
+            }
+            Some(OpKind::CellLoad(c)) => return Some(VecContainerRoot::Cell(*c)),
+            Some(OpKind::BorrowView {
+                root: Root::Cell(c),
+                path,
+                ..
+            }) if path.is_empty() || matches!(path.as_slice(), [Proj::Field { .. }]) => {
+                return Some(VecContainerRoot::Cell(*c));
+            }
+            Some(OpKind::BorrowView {
+                root: Root::Value(inner),
+                path,
+                ..
+            }) if matches!(
+                path.as_slice(),
+                [] | [Proj::Deref] | [Proj::Deref, Proj::Field { .. }]
+            ) =>
+            {
+                cur = cx.peel(*inner);
+                continue;
             }
             Some(OpKind::Deref(ptr)) => {
                 cur = cx.peel(*ptr);
                 continue;
             }
             Some(OpKind::Cast {
-                kind: CastKind::PointerCoercion,
+                kind:
+                    CastKind::PointerCoercion
+                    | CastKind::PtrToPtr
+                    | CastKind::Subtype
+                    | CastKind::Transmute,
                 v: inner,
-                ..
-            }) => {
+                from,
+                to,
+            }) if super::range::same_slice_or_str_pointer(cx.table, *to, *from)
+                || matches!(
+                    cx.def_kind(cur),
+                    Some(OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        ..
+                    })
+                ) =>
+            {
                 cur = cx.peel(*inner);
                 continue;
             }
-            _ => return Some(cur),
+            _ => return Some(VecContainerRoot::Value(cur)),
         }
     }
-    Some(cur)
+    Some(VecContainerRoot::Value(cur))
+}
+
+fn same_vec_container_root(
+    cx: &WitnessCheckCx<'_>,
+    a: VecContainerRoot,
+    b: VecContainerRoot,
+) -> bool {
+    match (a, b) {
+        (VecContainerRoot::Cell(ca), VecContainerRoot::Cell(cb)) => ca == cb,
+        (VecContainerRoot::Value(va), VecContainerRoot::Value(vb)) => same_ssa_value(cx, va, vb, 0),
+        _ => false,
+    }
 }
 
 fn same_ssa_value(cx: &WitnessCheckCx<'_>, a: ValueId, b: ValueId, depth: usize) -> bool {
@@ -1594,21 +1930,24 @@ fn same_length_value(
     }
     if is_length_like_expr(cx, ra) && is_length_like_expr(cx, rb) {
         if let (Some(ca), Some(cb)) = (vec_container_root(cx, ra), vec_container_root(cx, rb)) {
-            if same_ssa_value(cx, ca, cb, 0) {
+            if same_vec_container_root(cx, ca, cb) {
                 return true;
             }
             // Also check `ParamSliceEqLen` whole-program facts (e.g. `a.len() == b.len()`).
-            if let Some(facts) = arena_facts {
-                if let Some(eqs) = facts.param_slice_eq_len.get(&cx.func.item) {
-                    let params = cx.func.params();
-                    for eq in eqs {
-                        if let (Some(&va), Some(&vb)) =
-                            (params.get(eq.param_a), params.get(eq.param_b))
-                        {
-                            if (same_ssa_value(cx, ca, va, 0) && same_ssa_value(cx, cb, vb, 0))
-                                || (same_ssa_value(cx, ca, vb, 0) && same_ssa_value(cx, cb, va, 0))
+            if let (VecContainerRoot::Value(ca), VecContainerRoot::Value(cb)) = (ca, cb) {
+                if let Some(facts) = arena_facts {
+                    if let Some(eqs) = facts.param_slice_eq_len.get(&cx.func.item) {
+                        let params = cx.func.params();
+                        for eq in eqs {
+                            if let (Some(&va), Some(&vb)) =
+                                (params.get(eq.param_a), params.get(eq.param_b))
                             {
-                                return true;
+                                if (same_ssa_value(cx, ca, va, 0) && same_ssa_value(cx, cb, vb, 0))
+                                    || (same_ssa_value(cx, ca, vb, 0)
+                                        && same_ssa_value(cx, cb, va, 0))
+                                {
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -1626,14 +1965,17 @@ fn same_length_value(
         let Some(root) = vec_container_root(cx, len_op) else {
             return false;
         };
-        let cell_id = match cx.def_kind(root) {
-            Some(OpKind::BorrowView {
-                root: Root::Cell(c),
-                path,
-                ..
-            }) if path.is_empty() => Some(*c),
-            Some(OpKind::CellLoad(c)) => Some(*c),
-            _ => None,
+        let cell_id = match root {
+            VecContainerRoot::Cell(c) => Some(c),
+            VecContainerRoot::Value(v) => match cx.def_kind(v) {
+                Some(OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                }) if path.is_empty() => Some(*c),
+                Some(OpKind::CellLoad(c)) => Some(*c),
+                _ => None,
+            },
         };
         if let Some(cid) = cell_id {
             for blk in &cx.func.blocks {
@@ -1671,9 +2013,10 @@ fn same_length_value(
     // matches the other side, or a counted push loop whose bound matches the other side.
     if is_length_like_expr(cx, ra) || is_length_like_expr(cx, rb) {
         let has_vec_init_call = |v: ValueId| {
-            vec_container_root(cx, v).is_some_and(|root| {
-                let is_call_or_cell = matches!(
-                    cx.def_kind(root),
+            vec_container_root(cx, v).is_some_and(|root| match root {
+                VecContainerRoot::Cell(_) => true,
+                VecContainerRoot::Value(rv) => matches!(
+                    cx.def_kind(rv),
                     Some(
                         OpKind::Call { .. }
                             | OpKind::BorrowView {
@@ -1683,8 +2026,7 @@ fn same_length_value(
                             | OpKind::CellLoad(_)
                             | OpKind::Deref(_)
                     )
-                );
-                is_call_or_cell
+                ),
             })
         };
         if (is_length_like_expr(cx, ra) && has_vec_init_call(ra) && is_length_like_expr(cx, rb))
@@ -1693,16 +2035,17 @@ fn same_length_value(
             // Two distinct container lengths: check if a dominating equality or arena/return_len
             // fact relates them; do NOT blindly assume unrelated slices have equal length!
             let is_local_vec_cell = |v: ValueId| {
-                vec_container_root(cx, v).is_some_and(|root| {
-                    matches!(
-                        cx.def_kind(root),
+                vec_container_root(cx, v).is_some_and(|root| match root {
+                    VecContainerRoot::Cell(_) => true,
+                    VecContainerRoot::Value(rv) => matches!(
+                        cx.def_kind(rv),
                         Some(
                             OpKind::BorrowView {
                                 root: Root::Cell(_),
                                 ..
                             } | OpKind::CellLoad(_)
                         )
-                    )
+                    ),
                 })
             };
             if is_local_vec_cell(ra) || is_local_vec_cell(rb) {

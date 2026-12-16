@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::jir::repr::{Carrier, Func, FuncBuilder, OpKind, Proj, RBlockId, Root, ValueId};
+use crate::jir::repr::{Carrier, Func, FuncBuilder, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, TypeId};
 use crate::jir::types::{TypeKind, TypeTable};
 
@@ -2007,6 +2007,91 @@ fn is_taken_niche_move(
         && has_overwriting_same_place_store(func, table, du, bb, i1, i2, *old, res)
 }
 
+/// Checks whether `src` traces backward through `Copy`/`Move` hops to a fieldless
+/// `OpKind::Aggregate` of type `ty` AND neither the aggregate nor any intermediate value (or
+/// transitive `Move` alias) has any potentially mutating or escaping use.
+fn unmutated_fieldless_aggregate(
+    func: &Func,
+    du: &DefUse,
+    sites: &[Vec<UseLoc>],
+    src: ValueId,
+    ty: TypeId,
+) -> Option<(TypeId, u32, Option<u32>)> {
+    let mut chain: Vec<ValueId> = Vec::with_capacity(4);
+    let mut cur = src;
+    let found = loop {
+        if chain.len() >= 16 || chain.contains(&cur) {
+            return None;
+        }
+        chain.push(cur);
+        match du.def_kind(func, cur)? {
+            OpKind::Copy(prev) | OpKind::Move(prev) => {
+                cur = *prev;
+            }
+            OpKind::Aggregate {
+                ty: agg_ty,
+                variant,
+                active_field,
+                fields,
+            } if fields.is_empty()
+                && *agg_ty == ty
+                && func.values[cur].ty == ty
+                && func.values[cur].carrier == Carrier::Baseline =>
+            {
+                break (*agg_ty, *variant, *active_field);
+            }
+            _ => return None,
+        }
+    };
+
+    // Every value on the chain and every transitive `OpKind::Move` alias shares JS object identity
+    // and must only have strictly non-mutating uses. `OpKind::Copy` detaches object identity so we
+    // do not need to walk into its result.
+    let mut visited: Vec<ValueId> = Vec::with_capacity(chain.len() * 2);
+    let mut queue: VecDeque<ValueId> = VecDeque::with_capacity(chain.len() * 2);
+    for v in chain {
+        if !visited.contains(&v) {
+            visited.push(v);
+            queue.push_back(v);
+        }
+    }
+    while let Some(w) = queue.pop_front() {
+        for &loc in &sites[w.0 as usize] {
+            match loc {
+                UseLoc::Op(u_bb, u_oi) => {
+                    let u_op = func.blocks[u_bb].op(u_oi)?;
+                    match &u_op.kind {
+                        OpKind::Copy(_)
+                        | OpKind::Discriminant(_)
+                        | OpKind::Field { .. }
+                        | OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Move(_) => {
+                            let m_res = u_op.result?;
+                            if !visited.contains(&m_res) {
+                                if visited.len() >= 64 {
+                                    return None;
+                                }
+                                visited.push(m_res);
+                                queue.push_back(m_res);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                UseLoc::Term(u_bb) => {
+                    if !matches!(func.blocks[u_bb].term, RTerm::Return(_)) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
 /// Elides deep clones on fieldless aggregates and same-block `Option::take()` / `mem::replace()`
 /// idioms:
 /// 1. `Copy(src)` of any fieldless `Aggregate` (such as `Option::None` or a fieldless enum
@@ -2051,24 +2136,16 @@ fn elide_replace_take_copies(
                 }
                 let is_indirect = ty_desc.js.is_indirect;
 
-                // Pattern 1a: direct fieldless Aggregate (`Option::None`, fieldless variants).
-                let peeled_src = du.peel_copy_move(func, *src);
-                if let Some(OpKind::Aggregate {
-                    ty: agg_ty,
-                    variant,
-                    active_field,
-                    fields,
-                }) = du.def_kind(func, peeled_src)
+                // Pattern 1a: direct fieldless Aggregate (`Option::None`, fieldless variants),
+                // ONLY when no value along the `Copy`/`Move` chain (nor any transitive `Move`
+                // alias) can be mutated in place (e.g. captured via `&mut` in a closure/loop).
+                if let Some((agg_ty, variant, active_field)) =
+                    unmutated_fieldless_aggregate(func, du, sites, *src, ty)
                 {
-                    if fields.is_empty()
-                        && *agg_ty == ty
-                        && func.values[peeled_src].ty == ty
-                        && func.values[peeled_src].carrier == Carrier::Baseline
-                    {
-                        materialize_none.push((bb, i2, *agg_ty, *variant, *active_field));
-                        continue;
-                    }
+                    materialize_none.push((bb, i2, agg_ty, variant, active_field));
+                    continue;
                 }
+                let peeled_src = du.peel_copy_move(func, *src);
                 // Pattern 1b: `u = Aggregate(fieldless); g = BorrowView(Value(u), []); t = Deref(g);
                 // Copy(t)` in the same block with no intervening memory writes.
                 if let Some(OpKind::Deref(ptr)) = du.def_kind(func, peeled_src) {

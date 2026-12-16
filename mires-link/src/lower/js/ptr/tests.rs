@@ -9544,3 +9544,379 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         "align == 1 pointer (odd dangling/field offset hazard) must NOT classify as OddTagOnly"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fixture verifying container->field casts, align_to ordering, zombie guards, and Node execution"
+)]
+fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to_and_zombies() {
+    use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact};
+    use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{IntFacts, PointerForm};
+
+    let mut interns = Interns::new();
+    let t_usize = TypeId(1);
+    let t_u8 = TypeId(2);
+    let t_u32 = TypeId(3);
+    let t_i32 = TypeId(4);
+    let t_str = TypeId(5);
+    let t_ref_str = TypeId(6);
+    let t_box_ref_str = TypeId(7);
+    let t_rc_inner = TypeId(8);
+    let t_arc_inner = TypeId(9);
+    let t_pair = TypeId(10);
+    let t_triple = TypeId(11);
+    let t_mixed = TypeId(12);
+
+    interns.intern_type(make_usize_desc(t_usize.0));
+    let mk_int = |id: TypeId, signed: bool, width: IntWidth, size: u64| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Integer { signed, width },
+        layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts { signed, width }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: size == 1,
+            fields: Vec::new(),
+        },
+    };
+    interns.intern_type(mk_int(t_u8, false, IntWidth::W8, 1));
+    interns.intern_type(mk_int(t_u32, false, IntWidth::W32, 4));
+    interns.intern_type(mk_int(t_i32, true, IntWidth::W32, 4));
+    interns.intern_type(TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_str,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_str,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_ref_str,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    // `Box<&str>` peels to a thin raw pointer (`*const &str`), 4 bytes, non-indirect.
+    interns.intern_type(TypeDescriptor {
+        id: t_box_ref_str,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_ref_str,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_box_ref_str,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Slot),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let s_strong = interns.intern_str("strong");
+    let s_weak = interns.intern_str("weak");
+    let s_value = interns.intern_str("value");
+    let s_data = interns.intern_str("data");
+    let s_rc_inner = interns.intern_str("RcInner");
+    let s_arc_inner = interns.intern_str("ArcInner");
+    let s_a = interns.intern_str("a");
+    let s_b = interns.intern_str("b");
+    let s_c = interns.intern_str("c");
+    let s_pair = interns.intern_str("Pair");
+    let s_triple = interns.intern_str("Triple");
+    let s_mixed = interns.intern_str("Mixed");
+
+    interns.intern_type(make_struct_desc(
+        t_rc_inner.0,
+        12,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_strong),
+                ty: t_usize,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_weak),
+                ty: t_usize,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_value),
+                ty: t_box_ref_str,
+                offset: 8,
+            },
+        ],
+        s_rc_inner,
+    ));
+    interns.intern_type(make_struct_desc(
+        t_arc_inner.0,
+        12,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_strong),
+                ty: t_usize,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_weak),
+                ty: t_usize,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_data),
+                ty: t_box_ref_str,
+                offset: 8,
+            },
+        ],
+        s_arc_inner,
+    ));
+    interns.intern_type(make_struct_desc(
+        t_pair.0,
+        8,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_a),
+                ty: t_i32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_b),
+                ty: t_i32,
+                offset: 4,
+            },
+        ],
+        s_pair,
+    ));
+    interns.intern_type(make_struct_desc(
+        t_triple.0,
+        12,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_a),
+                ty: t_i32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_b),
+                ty: t_i32,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_c),
+                ty: t_i32,
+                offset: 8,
+            },
+        ],
+        s_triple,
+    ));
+    interns.intern_type(make_struct_desc(
+        t_mixed.0,
+        8,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_a),
+                ty: t_u8,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_b),
+                ty: t_u32,
+                offset: 4,
+            },
+        ],
+        s_mixed,
+    ));
+
+    let slice_mod_file = interns.intern_str("library/core/src/slice/mod.rs");
+    let slice_fact = interns.intern_source_fact(SourceFact {
+        file: slice_mod_file,
+        line: 100,
+        col: 1,
+    });
+    let mut origins = OriginTable::empty(slice_mod_file);
+    origins.origins.push(Origin {
+        kind: OriginKind::Statement,
+        source: Some(slice_fact),
+        local_name: None,
+        inline_stack: Vec::new(),
+    });
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 999,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_usize],
+            result: t_usize,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![ValueDef {
+            ty: t_usize,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        }]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: Vec::new(),
+            term: RTerm::Return(Some(ValueId(0))),
+        }]),
+    };
+    let opts = crate::opts::Opts::default();
+    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from("weak_raw_cast"), None);
+    let mut cx = JsCx::new(
+        &func,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        Some(&origins),
+    );
+
+    // 1. Forward container -> non-zero-offset field casts (`Weak::as_ptr` dangling sentinel arm).
+    let rc_fwd = jsast::expr_to_string(
+        &cx.cast_pointer(t_rc_inner, t_box_ref_str, jsast::id("p"))
+            .unwrap(),
+    );
+    let arc_fwd = jsast::expr_to_string(
+        &cx.cast_pointer(t_arc_inner, t_box_ref_str, jsast::id("p"))
+            .unwrap(),
+    );
+    let rc_rev = jsast::expr_to_string(
+        &cx.cast_pointer(t_box_ref_str, t_rc_inner, jsast::id("p"))
+            .unwrap(),
+    );
+    let arc_rev = jsast::expr_to_string(
+        &cx.cast_pointer(t_box_ref_str, t_arc_inner, jsast::id("p"))
+            .unwrap(),
+    );
+    assert_eq!(rc_fwd, "__rt.unproject_field(p, [])");
+    assert_eq!(arc_fwd, "__rt.unproject_field(p, [])");
+    assert_eq!(rc_rev, "__rt.unproject_field(p, [\"value\", 8])");
+    assert_eq!(arc_rev, "__rt.unproject_field(p, [\"data\", 8])");
+    assert!(
+        cx.state.zombies.is_empty(),
+        "RcInner/ArcInner <-> Box<&str> casts must not record zombies: {:?}",
+        cx.state.zombies
+    );
+
+    // 2. Ordering control: inside `core/src/slice/mod.rs`, `Mixed { a: u8, b: u32 } -> u32`
+    //    must still lower via `__rt.pod_stride_view` rather than `__rt.unproject_field`.
+    cx.at(Some(OriginId(0)));
+    let align_to_js =
+        jsast::expr_to_string(&cx.cast_pointer(t_mixed, t_u32, jsast::id("p")).unwrap());
+    assert!(
+        align_to_js.contains("__rt.pod_stride_view("),
+        "slice::align_to must keep pod_stride_view: {align_to_js}"
+    );
+    assert!(
+        cx.state.zombies.is_empty(),
+        "slice::align_to cast must not record zombies"
+    );
+    cx.at(None);
+
+    // 3. Negative control: disjoint size-growing struct pun (`Pair -> Triple`) stays a zombie.
+    let _ = cx.cast_pointer(t_pair, t_triple, jsast::id("p")).unwrap();
+    assert_eq!(
+        cx.state.zombies.len(),
+        1,
+        "Pair -> Triple must stay a compile-time zombie"
+    );
+
+    // 4. Node.js runtime verification against `runtime/shim.js`: dangling sentinels round-trip,
+    //    live field-back pointers recover their container, and live container casts fail closed.
+    let script = format!(
+        "{shim}\n\
+         const rcFwd = (p) => {rc_fwd};\n\
+         const rcRev = (p) => {rc_rev};\n\
+         // Weak::new() dangling sentinel (usize::MAX) round-trips cleanly.\n\
+         const maxU32 = 4294967295;\n\
+         if (rcFwd(maxU32) !== maxU32) throw new Error('max fwd');\n\
+         if (rcRev(rcFwd(maxU32)) !== maxU32) throw new Error('max roundtrip');\n\
+         if (rcFwd(0) !== 0) throw new Error('null fwd');\n\
+         const d4 = rcFwd(4);\n\
+         if (typeof d4 !== 'object' || __rt.addr(d4, 4) !== 4) throw new Error('dangling 4');\n\
+         // Live Weak::into_raw -> Weak::from_raw path via field_ptr + scale + offset(-8) + unscale.\n\
+         const inner = {{ strong: 1, weak: 2, value: {{ $b: ['hello'], $o: 0 }} }};\n\
+         const parent = {{ $b: [inner], $o: 0 }};\n\
+         const fp = __rt.field_ptr(parent, 'value', 0, 8);\n\
+         const scaled = __rt.scale(fp, 4);\n\
+         const backed = __rt.unscale(__rt.offset(scaled, -8), 4);\n\
+         const recovered = rcRev(backed);\n\
+         if (recovered !== parent) throw new Error('live roundtrip failed');\n\
+         // Live non-dangling container cast directly to non-zero-offset field MUST fail closed.\n\
+         let threw = false;\n\
+         try {{\n\
+           rcFwd(parent);\n\
+         }} catch (e) {{\n\
+           if (!__rt.is_abort(e)) throw new Error('expected abort error, got: ' + e);\n\
+           threw = true;\n\
+         }}\n\
+         if (!threw) throw new Error('live container cast did not fail closed');\n\
+         console.log('OK');\n",
+        shim = crate::runtime_shim::SHIM,
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

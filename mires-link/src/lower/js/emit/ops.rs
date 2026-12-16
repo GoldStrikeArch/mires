@@ -860,15 +860,28 @@ impl<'a> JsCx<'a> {
                 // parameter's own binding becomes the box — only when the parameter's canonical
                 // name is actually a formal parameter in the JS signature (not expanded into lanes).
                 if self.plan.param_cells.get(cell).is_some_and(|p| p == v) {
-                    let cell_name = self.cell_name(*cell)?;
-                    if self.is_formal_param_name(cell_name) {
+                    let cell_name = self.cell_name(*cell)?.to_owned();
+                    if self.is_formal_param_name(&cell_name) {
                         if !self.cell_boxed(*cell) {
                             return Ok(());
                         }
-                        out.push(jsast::assign_stmt(
-                            jsast::AssignTarget::ident(cell_name),
-                            jsast::array(vec![value]),
-                        ));
+                        if value::float_bits(self.table, self.cell_ty(*cell)?).is_some() {
+                            let (bind, tmp) = self.temp(value);
+                            out.push(bind);
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(cell_name.clone()),
+                                jsast::array(vec![jsast::undefined()]),
+                            ));
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::index(jsast::id(cell_name), jsast::num(0)),
+                                tmp,
+                            ));
+                        } else {
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(cell_name),
+                                jsast::array(vec![value]),
+                            ));
+                        }
                         return Ok(());
                     }
                 }

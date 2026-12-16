@@ -651,6 +651,17 @@ impl<'a> JsCx<'a> {
                 ));
             }
         }
+        // Dangling-sentinel / container -> non-zero-offset field cast (the dual of `rev_fields`,
+        // e.g. `Weak::as_ptr` casting a dangling `*mut RcInner<T>` / `*mut ArcInner<T>` sentinel
+        // to `*const T` after `is_dangling(ptr)`). Passes null/numeric/dangling sentinels through
+        // unchanged and fails closed (`__rt.abort_error`) on any live object pointer.
+        if !self.nonzero_offset_fields(from, Some(to)).is_empty() {
+            let empty_pairs = self.hoist_ptr_const("$fp", jsast::array(Vec::new()));
+            return Some(shim_call(
+                ShimHelper::UnprojectField,
+                vec![value, empty_pairs],
+            ));
+        }
         None
     }
 

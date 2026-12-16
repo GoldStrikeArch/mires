@@ -61,29 +61,61 @@ impl<'a> JsCx<'a> {
         }
         match &descriptor.kind {
             TypeKind::Array { element, length } => {
-                if self.opts.is_optimized()
-                    && !table.needs_clone(*element)
-                    && (8..=0x7fff_ffff).contains(length)
-                    && values.len() == *length as usize
-                {
+                if !table.needs_clone(*element) && values.len() == *length as usize {
                     if let Some((ctor, is_float)) = typed_array_ctor(table, *element) {
                         let crosses_union = table.crosses_transparent_union(*element);
-                        if values
-                            .iter()
-                            .all(|v| is_typed_array_zero_elem(v, is_float, crosses_union))
-                        {
-                            return Ok(jsast::new(
-                                jsast::id(ctor),
-                                vec![jsast::num(*length as f64)],
-                            ));
-                        }
-                        if let Some(first) = values.first() {
-                            if super::super::ast_util::is_pure_atom(first)
-                                && values.iter().skip(1).all(|v| v == first)
+                        if is_float && (1..=0x7fff_ffff).contains(length) {
+                            if values
+                                .iter()
+                                .all(|v| is_typed_array_zero_elem(v, true, crosses_union))
                             {
-                                let alloc =
-                                    jsast::new(jsast::id(ctor), vec![jsast::num(*length as f64)]);
-                                return Ok(jsast::method_call(alloc, "fill", vec![first.clone()]));
+                                return Ok(jsast::new(
+                                    jsast::id(ctor),
+                                    vec![jsast::num(*length as f64)],
+                                ));
+                            }
+                            if let Some(first) = values.first() {
+                                if super::super::ast_util::is_pure_atom(first)
+                                    && values.iter().skip(1).all(|v| v == first)
+                                {
+                                    let alloc = jsast::new(
+                                        jsast::id(ctor),
+                                        vec![jsast::num(*length as f64)],
+                                    );
+                                    return Ok(jsast::method_call(
+                                        alloc,
+                                        "fill",
+                                        vec![first.clone()],
+                                    ));
+                                }
+                            }
+                            if values.len() <= 256 {
+                                return Ok(jsast::method_call(jsast::id(ctor), "of", values));
+                            }
+                        } else if self.opts.is_optimized() && (8..=0x7fff_ffff).contains(length) {
+                            if values
+                                .iter()
+                                .all(|v| is_typed_array_zero_elem(v, is_float, crosses_union))
+                            {
+                                return Ok(jsast::new(
+                                    jsast::id(ctor),
+                                    vec![jsast::num(*length as f64)],
+                                ));
+                            }
+                            if let Some(first) = values.first() {
+                                if super::super::ast_util::is_pure_atom(first)
+                                    && values.iter().skip(1).all(|v| v == first)
+                                {
+                                    let alloc = jsast::new(
+                                        jsast::id(ctor),
+                                        vec![jsast::num(*length as f64)],
+                                    );
+                                    return Ok(jsast::method_call(
+                                        alloc,
+                                        "fill",
+                                        vec![first.clone()],
+                                    ));
+                                }
                             }
                         }
                     }
@@ -367,6 +399,24 @@ impl<'a> JsCx<'a> {
             return jsast::undefined();
         }
         if !self.table.needs_clone(element_ty) {
+            if let Some((ctor, true)) = typed_array_ctor(self.table, element_ty) {
+                if count == 0 {
+                    return if jsast::is_droppable(&element) {
+                        jsast::array(Vec::new())
+                    } else {
+                        jsast::seq(vec![element, jsast::array(Vec::new())])
+                    };
+                }
+                if count <= 0x7fff_ffff {
+                    let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(count as f64)]);
+                    let crosses_union = self.table.crosses_transparent_union(element_ty);
+                    return if is_typed_array_zero_elem(&element, true, crosses_union) {
+                        alloc
+                    } else {
+                        jsast::method_call(alloc, "fill", vec![element])
+                    };
+                }
+            }
             if self.opts.is_optimized() {
                 if (8..=0x7fff_ffff).contains(&count) {
                     if let Some((ctor, is_float)) = typed_array_ctor(self.table, element_ty) {

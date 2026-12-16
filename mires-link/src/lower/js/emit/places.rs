@@ -1152,7 +1152,28 @@ impl<'a> JsCx<'a> {
             value
         };
         let target = value::field_expr(self.interns, self.expr_of(base)?, descriptor.key);
-        self.write_place(JsPlace::Var(target), descriptor.ty, value)
+        let mut stmts = if self.originates_from_raw_deref(base)? {
+            raw_slot_field_init_guards(&JsPlace::Var(target.clone()))
+        } else {
+            Vec::new()
+        };
+        stmts.extend(self.write_place(JsPlace::Var(target), descriptor.ty, value)?);
+        Ok(stmts)
+    }
+
+    fn originates_from_raw_deref(&self, mut v: ValueId) -> Res<bool> {
+        for _ in 0..32 {
+            match self.def_of(v).map(|op| &op.kind) {
+                Some(OpKind::Deref(ptr)) => {
+                    return Ok(value::is_raw(self.table, self.ty_of(*ptr)?));
+                }
+                Some(OpKind::Field { base, .. } | OpKind::Copy(base) | OpKind::Move(base)) => {
+                    v = *base;
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn emit_store_through_stmts(
@@ -1196,7 +1217,57 @@ impl<'a> JsCx<'a> {
                 return self.overwrite_indirect(walk.ty, target, value);
             }
         }
-        self.write_place(walk.place, walk.ty, value)
+        let mut stmts = if self.store_through_derefs_raw_pointer(pointer)? {
+            raw_slot_field_init_guards(&walk.place)
+        } else {
+            Vec::new()
+        };
+        stmts.extend(self.write_place(walk.place, walk.ty, value)?);
+        Ok(stmts)
+    }
+
+    fn store_through_derefs_raw_pointer(&self, pointer: ValueId) -> Res<bool> {
+        if value::is_raw(self.table, self.ty_of(pointer)?) {
+            return Ok(true);
+        }
+        if let Some(Op {
+            kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+            ..
+        }) = self.def_of(pointer)
+        {
+            if path.iter().any(|step| matches!(step, Proj::Deref)) {
+                let mut cur_ty = match root {
+                    Root::Value(v) => Some(self.ty_of(*v)?),
+                    Root::Cell(c) => Some(self.cell_ty(*c)?),
+                };
+                for step in path {
+                    let Some(ty) = cur_ty else {
+                        break;
+                    };
+                    match step {
+                        Proj::Deref => {
+                            if value::is_raw(self.table, ty) {
+                                return Ok(true);
+                            }
+                            cur_ty = value::pointee_of(self.table, ty);
+                        }
+                        Proj::Field { ty, .. } => {
+                            cur_ty = Some(*ty);
+                        }
+                        Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                            cur_ty = match value::kind(self.table, ty) {
+                                Some(
+                                    TypeKind::Array { element, .. } | TypeKind::Slice(element),
+                                ) => Some(*element),
+                                _ => None,
+                            };
+                        }
+                        Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the one use of an inlined pointer value reads the pointer record more than once.
@@ -1792,4 +1863,91 @@ fn compute_pod_flat_alias_fields(
         .into_iter()
         .filter_map(|(v, c)| c.valid.then_some(v))
         .collect()
+}
+
+/// Guards field-by-field initialization through a raw pointer into an uninitialized heap/stack slot
+/// (e.g. `Arc::new_uninit_in(CustomAlloc)` where an oversized allocation leaves `p.$b[p.$o]`
+/// `undefined` until the first `(&raw mut (*p).field).write(...)`).
+pub(in crate::lower::js) fn raw_slot_parent_init_guards(parent: &Expr) -> Vec<Stmt> {
+    let mut cur: &Expr = parent;
+    let mut nested_keys: Vec<String> = Vec::new();
+    while let Expr::Member(inner, key) = cur {
+        nested_keys.push(key.clone());
+        cur = inner.as_ref();
+    }
+    let Expr::Index(buf, off) = cur else {
+        return Vec::new();
+    };
+    let (Expr::Member(p1, b_key), Expr::Member(p2, o_key)) = (buf.as_ref(), off.as_ref()) else {
+        return Vec::new();
+    };
+    if b_key != ptr::BUF || o_key != ptr::OFF || !matches!(p1.as_ref(), Expr::Ident(_)) || p1 != p2
+    {
+        return Vec::new();
+    }
+
+    let mut stmts = Vec::with_capacity(1 + nested_keys.len());
+    let slot_expr = cur.clone();
+    stmts.push(jsast::if_(
+        jsast::binary(BinOp::StrictEq, slot_expr.clone(), jsast::undefined()),
+        vec![jsast::expr_stmt(shim_call(
+            ShimHelper::Put,
+            vec![
+                buf.as_ref().clone(),
+                off.as_ref().clone(),
+                jsast::object(Vec::new()),
+            ],
+        ))],
+    ));
+
+    let mut parent = slot_expr;
+    for key in nested_keys.into_iter().rev() {
+        parent = jsast::member(parent, key);
+        if let Ok(target) = jsast::AssignTarget::try_from_expr(parent.clone()) {
+            stmts.push(jsast::if_(
+                jsast::binary(BinOp::StrictEq, parent.clone(), jsast::undefined()),
+                vec![jsast::assign_stmt(target, jsast::object(Vec::new()))],
+            ));
+        }
+    }
+    stmts
+}
+
+pub(in crate::lower::js) fn raw_slot_field_init_guards_expr(expr: &Expr) -> Vec<Stmt> {
+    match expr {
+        Expr::Member(parent, _) => raw_slot_parent_init_guards(parent.as_ref()),
+        _ => Vec::new(),
+    }
+}
+
+fn raw_slot_field_init_guards(place: &JsPlace) -> Vec<Stmt> {
+    let parent: &Expr = match place {
+        JsPlace::Var(Expr::Member(parent, _)) | JsPlace::Deref(Expr::Member(parent, _)) => {
+            parent.as_ref()
+        }
+        JsPlace::Slot { pointer, .. } => {
+            let tail = match pointer {
+                Expr::Seq(items) => items.last().unwrap_or(pointer),
+                other => other,
+            };
+            let Expr::Object(entries) = tail else {
+                return Vec::new();
+            };
+            let mut buf = None;
+            let mut is_named_field = false;
+            for (k, v) in entries {
+                if k == ptr::BUF {
+                    buf = Some(v);
+                } else if k == ptr::OFF && matches!(v, Expr::Str(_)) {
+                    is_named_field = true;
+                }
+            }
+            match (buf, is_named_field) {
+                (Some(b), true) => b,
+                _ => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    raw_slot_parent_init_guards(parent)
 }

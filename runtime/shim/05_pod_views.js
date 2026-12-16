@@ -1323,6 +1323,10 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   if (typeof p === "number") return p;
   if (p === null || p === undefined) return 0;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
+  if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
+    const da = globalThis.__rt._dangling_of.get(p.$b);
+    if (da !== undefined) return (da + (typeof p.$o === "number" ? (p.$s !== undefined ? p.$o : p.$o * size) : 0)) >>> 0;
+  }
   if (globalThis.__rt._element_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
     const ev = globalThis.__rt._element_view_of.get(p.$b);
     if (ev !== undefined) p = { $b: ev.buf, $o: ev.off + p.$o };
@@ -1512,7 +1516,7 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
     if (el !== undefined) return el;
     if (ub !== undefined) {
       const bbuf = wantSigned ? globalThis.__rt.byte_sign({ $b: ub.buf, $o: 0 }, true).$b : ub.buf;
-      el = globalThis.__rt._element_view(bbuf, ub.off + idx * size, size, 1);
+      el = globalThis.__rt._element_view(bbuf, ub.off + idx * size, size, 1, true);
     } else {
       el = new Proxy([], {
         get(t, prop, r) {
@@ -2048,7 +2052,7 @@ function _dag_alias_elem_spec(dag, nid) {
   return spec;
 }
 
-globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
+globalThis.__rt._pod_elem_view = (buf, count, dag, key, bo, ps) => {
   if (globalThis.__rt._pod_elem_views === null) globalThis.__rt._pod_elem_views = new WeakMap();
   if (globalThis.__rt._pod_elem_view_of === null) globalThis.__rt._pod_elem_view_of = new WeakMap();
   let views = globalThis.__rt._pod_elem_views.get(buf);
@@ -2059,7 +2063,16 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
   const dagSig = globalThis.__rt._dag_sig(dag);
   const cacheKey = count + (key === undefined ? "" : ":k:" + key) + ":" + dagSig;
   let view = views.get(cacheKey);
-  if (view !== undefined) return view;
+  if (view !== undefined) {
+    if (bo !== undefined) {
+      const pev = globalThis.__rt._pod_elem_view_of.get(view);
+      if (pev !== undefined && pev.bo === undefined) {
+        pev.bo = bo;
+        if (ps !== undefined) pev.ps = ps;
+      }
+    }
+    return view;
+  }
   const single = key !== undefined;
   const singleIsStr = typeof key === "string";
   const root = dag.length - 1;
@@ -2160,7 +2173,7 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_elem_view_of.set(view, { buf, count, dag, dagSig, key });
+  globalThis.__rt._pod_elem_view_of.set(view, { buf, count, dag, dagSig, key, bo, ps });
   return view;
 };
 
@@ -2225,11 +2238,11 @@ globalThis.__rt.pod_elem_view = (p, count, dag, elemOff) => {
     }
   }
   if (p.$pr !== undefined) {
-    const view = globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o);
+    const view = globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o, p.$bo, p.$ps);
     return add === 0 ? { $b: view, $o: 0, $pr: p.$pr, $ps: p.$ps } : { $b: view, $o: add };
   }
   if (typeof p.$o !== "number" || p.$f === 1) {
-    return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o), $o: add };
+    return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o, p.$bo, p.$ps), $o: add };
   }
   return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag), $o: p.$o * count + add };
 };
@@ -2412,7 +2425,7 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
     let el = elemCache.get(idx);
     if (el !== undefined) return el;
     if (ub !== undefined) {
-      el = globalThis.__rt._element_view(ub.buf, ub.off + idx * count, count);
+      el = globalThis.__rt._element_view(ub.buf, ub.off + idx * count, count, undefined, true);
     } else {
       el = new Proxy([], {
         get(t, prop, r) {

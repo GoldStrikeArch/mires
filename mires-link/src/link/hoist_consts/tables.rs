@@ -1869,7 +1869,7 @@ const COMPACT_HEX_U8_TUPLES_MAX_K: usize = 8;
 const COMPACT_HEX_U64_MIN_LEN: usize = 12;
 const COMPACT_AV46_PAIRS_MIN_LEN: usize = 16;
 
-const SLICE_POOL_MAX_ELEMS: usize = 64;
+pub(crate) const SLICE_POOL_MAX_ELEMS: usize = 64;
 const SLICE_POOL_MIN_BINDINGS: usize = 16;
 
 const fn decimal_u64_len(mut v: u64) -> usize {

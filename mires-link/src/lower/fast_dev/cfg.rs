@@ -1,13 +1,14 @@
 //! Control-flow reachability and flat CFG emission for direct JIR-S → JavaScript `dev` lowering.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use mires_object::jir::origin::SourceFact;
 use mires_object::jir::semantic::{
-    AssertMessage, BlockId, Call, Callee, DropGlue, FnBody, LocalId, TerminateReason, Terminator,
-    Unwind,
+    AssertMessage, BlockId, Call, Callee, DropGlue, FnBody, LocalId, Operand, TerminateReason,
+    Terminator, Unwind,
 };
-use mires_object::jir::types::{AdtKind, IntRepr, TypeId, TypeKind};
+use mires_object::jir::types::{AdtKind, IntRepr, TypeId, TypeKind, TypeTable};
 
 use crate::lower::js::value;
 
@@ -114,17 +115,361 @@ pub(super) fn compute_reachable(body: &FnBody) -> Option<(Vec<BlockId>, bool, bo
     Some((order, has_self_loop, has_unwind_cleanup))
 }
 
-/// Emits the executable body into `em.out` (straight-line for single-block functions, flat
-/// `$bb` switch trampoline for multi-block functions).
-pub(super) fn emit_body(em: &mut Emitter<'_>) -> Option<()> {
-    let reachable = &em.analysis.reachable;
-    let is_single_block =
-        reachable.len() == 1 && !em.analysis.has_self_loop && !em.analysis.has_unwind_cleanup;
-    if is_single_block {
-        emit_block_contents(em, reachable[0], "  ", false)?;
+enum LinearSucc {
+    Next(BlockId),
+    Terminal,
+    Switch,
+    Other,
+}
+
+fn linear_succ(term: &Terminator) -> LinearSucc {
+    match term {
+        Terminator::Goto(t)
+        | Terminator::FalseEdge { real: t, .. }
+        | Terminator::FalseUnwind { real: t, .. }
+        | Terminator::Drop { target: t, .. }
+        | Terminator::Assert { target: t, .. } => LinearSucc::Next(*t),
+        Terminator::Call(call) => match call.target {
+            Some(t) => LinearSucc::Next(t),
+            None => LinearSucc::Terminal,
+        },
+        Terminator::Return | Terminator::Unreachable => LinearSucc::Terminal,
+        Terminator::Switch { .. } => LinearSucc::Switch,
+        Terminator::UnwindResume | Terminator::UnwindTerminate(_) => LinearSucc::Other,
+    }
+}
+
+enum AcyclicPlan {
+    Linear(Vec<BlockId>),
+    SingleBranch {
+        prefix: Vec<BlockId>,
+        branch_bb: BlockId,
+        arm_chains: BTreeMap<BlockId, Vec<BlockId>>,
+        join: Vec<BlockId>,
+    },
+}
+
+/// Attempts to plan an acyclic, unwind-free function without a `while (true) { switch ($bb) }`
+/// trampoline: either a straight-line chain of blocks or a single `Switch` fork/diamond with at
+/// most one convergence tail and zero block duplication.
+fn plan_acyclic(
+    body: &FnBody,
+    table: &TypeTable,
+    has_self_loop: bool,
+    has_unwind_cleanup: bool,
+) -> Option<AcyclicPlan> {
+    if has_self_loop || has_unwind_cleanup || body.blocks.is_empty() {
+        return None;
+    }
+    let n = body.blocks.len();
+    let mut prefix_seen = vec![false; n];
+    let mut prefix = Vec::new();
+    let mut cur = BlockId(0);
+    let branch_bb = loop {
+        let idx = cur.0 as usize;
+        if idx >= n || prefix_seen[idx] {
+            return None;
+        }
+        prefix_seen[idx] = true;
+        match linear_succ(&body.blocks[cur].terminator) {
+            LinearSucc::Next(next) => {
+                prefix.push(cur);
+                cur = next;
+            }
+            LinearSucc::Terminal => {
+                prefix.push(cur);
+                return Some(AcyclicPlan::Linear(prefix));
+            }
+            LinearSucc::Switch => break cur,
+            LinearSucc::Other => return None,
+        }
+    };
+
+    let Terminator::Switch {
+        discriminant,
+        targets,
+        otherwise,
+    } = &body.blocks[branch_bb].terminator
+    else {
+        return None;
+    };
+
+    let mut unique_targets: Vec<BlockId> = Vec::new();
+    let mut push_unique = |t: BlockId| {
+        if !unique_targets.contains(&t) {
+            unique_targets.push(t);
+        }
+    };
+    if value::is_bool(table, discriminant.ty) {
+        let false_bb = targets
+            .iter()
+            .find_map(|&(v, t)| (v == 0).then_some(t))
+            .unwrap_or(*otherwise);
+        let true_bb = targets
+            .iter()
+            .find_map(|&(v, t)| (v == 1).then_some(t))
+            .unwrap_or(*otherwise);
+        push_unique(true_bb);
+        push_unique(false_bb);
+    } else {
+        for &(_, t) in targets {
+            push_unique(t);
+        }
+        push_unique(*otherwise);
+    }
+
+    let mut full_walks: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    let mut reach_count = vec![0usize; n];
+    for &t in &unique_targets {
+        let mut walk = Vec::new();
+        let mut arm_seen = vec![false; n];
+        let mut b = t;
+        loop {
+            let idx = b.0 as usize;
+            if idx >= n || prefix_seen[idx] || arm_seen[idx] {
+                return None;
+            }
+            arm_seen[idx] = true;
+            walk.push(b);
+            reach_count[idx] += 1;
+            match linear_succ(&body.blocks[b].terminator) {
+                LinearSucc::Next(next) => b = next,
+                LinearSucc::Terminal => break,
+                LinearSucc::Switch | LinearSucc::Other => return None,
+            }
+        }
+        full_walks.insert(t, walk);
+    }
+
+    let mut join_bb: Option<BlockId> = None;
+    let mut arm_chains: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    for &t in &unique_targets {
+        let walk = &full_walks[&t];
+        if let Some(pos) = walk.iter().position(|b| reach_count[b.0 as usize] > 1) {
+            let cand = walk[pos];
+            match join_bb {
+                None => join_bb = Some(cand),
+                Some(prev) if prev == cand => {}
+                Some(_) => return None,
+            }
+            arm_chains.insert(t, walk[..pos].to_vec());
+        } else {
+            arm_chains.insert(t, walk.clone());
+        }
+    }
+
+    let join = if let Some(jbb) = join_bb {
+        let walk = full_walks
+            .values()
+            .find(|w| w.contains(&jbb))
+            .expect("invariant: join_bb came from a full walk");
+        let pos = walk
+            .iter()
+            .position(|&b| b == jbb)
+            .expect("invariant: join_bb position in walk");
+        walk[pos..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    if !value::is_bool(table, discriminant.ty) {
+        let mut target_uses: BTreeMap<BlockId, usize> = BTreeMap::new();
+        let mut i = 0usize;
+        while i < targets.len() {
+            let t = targets[i].1;
+            *target_uses.entry(t).or_default() += 1;
+            while i < targets.len() && targets[i].1 == t {
+                i += 1;
+            }
+        }
+        *target_uses.entry(*otherwise).or_default() += 1;
+        for (&t, &uses) in &target_uses {
+            if uses > 1 && arm_chains.get(&t).is_some_and(|c| !c.is_empty()) {
+                return None;
+            }
+        }
+    }
+
+    Some(AcyclicPlan::SingleBranch {
+        prefix,
+        branch_bb,
+        arm_chains,
+        join,
+    })
+}
+
+fn emit_block_statements(em: &mut Emitter<'_>, bb: BlockId, indent: &str) -> Option<()> {
+    let block = &em.input.body.blocks[bb];
+    let stmt_base = em.analysis.stmt_bases[bb.0 as usize];
+    for (idx, stmt) in block.statements.iter().enumerate() {
+        let origin = em.input.origins.and_then(|o| o.statement(stmt_base + idx));
+        em.record_origin(origin);
+        expr::emit_statement(em, indent, stmt)?;
+    }
+    Some(())
+}
+
+fn emit_chain(
+    em: &mut Emitter<'_>,
+    chain: &[BlockId],
+    indent: &str,
+    diverge_return: bool,
+) -> Option<()> {
+    for &bb in chain {
+        emit_block_contents(em, bb, indent, false, diverge_return)?;
+    }
+    Some(())
+}
+
+fn chain_exits_function(body: &FnBody, chain: &[BlockId]) -> bool {
+    chain.last().is_some_and(|&bb| {
+        matches!(
+            body.blocks[bb].terminator,
+            Terminator::Return | Terminator::Unreachable
+        )
+    })
+}
+
+fn emit_acyclic(em: &mut Emitter<'_>, plan: &AcyclicPlan) -> Option<()> {
+    match plan {
+        AcyclicPlan::Linear(chain) => emit_chain(em, chain, "  ", false),
+        AcyclicPlan::SingleBranch {
+            prefix,
+            branch_bb,
+            arm_chains,
+            join,
+        } => {
+            emit_chain(em, prefix, "  ", false)?;
+            emit_block_statements(em, *branch_bb, "  ")?;
+            let term_origin = em.input.origins.and_then(|o| o.terminator(*branch_bb));
+            em.record_origin(term_origin);
+            let Terminator::Switch {
+                discriminant,
+                targets,
+                otherwise,
+            } = &em.input.body.blocks[*branch_bb].terminator
+            else {
+                return None;
+            };
+            emit_structured_switch(
+                em,
+                discriminant,
+                targets,
+                *otherwise,
+                arm_chains,
+                !join.is_empty(),
+            )?;
+            emit_chain(em, join, "  ", false)
+        }
+    }
+}
+
+fn emit_structured_switch(
+    em: &mut Emitter<'_>,
+    discriminant: &Operand,
+    targets: &[(u128, BlockId)],
+    otherwise: BlockId,
+    arm_chains: &BTreeMap<BlockId, Vec<BlockId>>,
+    has_join: bool,
+) -> Option<()> {
+    let table = em.input.table;
+    let body = em.input.body;
+    let disc = expr::emit_operand(em, "  ", discriminant)?;
+    let disc_ty = discriminant.ty;
+
+    if value::is_bool(table, disc_ty) {
+        let false_bb = targets
+            .iter()
+            .find_map(|&(v, t)| (v == 0).then_some(t))
+            .unwrap_or(otherwise);
+        let true_bb = targets
+            .iter()
+            .find_map(|&(v, t)| (v == 1).then_some(t))
+            .unwrap_or(otherwise);
+        if true_bb == false_bb {
+            return emit_chain(em, &arm_chains[&true_bb], "  ", has_join);
+        }
+        let then_chain = &arm_chains[&true_bb];
+        let else_chain = &arm_chains[&false_bb];
+        match (then_chain.is_empty(), else_chain.is_empty()) {
+            (false, false) => {
+                let _ = writeln!(em.out, "  if ({disc}) {{");
+                emit_chain(em, then_chain, "    ", has_join)?;
+                em.out.push_str("  } else {\n");
+                emit_chain(em, else_chain, "    ", has_join)?;
+                em.out.push_str("  }\n");
+            }
+            (false, true) => {
+                let _ = writeln!(em.out, "  if ({disc}) {{");
+                emit_chain(em, then_chain, "    ", has_join)?;
+                em.out.push_str("  }\n");
+            }
+            (true, false) => {
+                let _ = writeln!(em.out, "  if (!({disc})) {{");
+                emit_chain(em, else_chain, "    ", has_join)?;
+                em.out.push_str("  }\n");
+            }
+            (true, true) => {}
+        }
         return Some(());
     }
 
+    let is_char = value::is_char(table, disc_ty);
+    let int_info = if is_char {
+        None
+    } else {
+        Some((table.int_info(disc_ty)?, table.int_repr(disc_ty)))
+    };
+
+    let _ = writeln!(em.out, "  switch ({disc}) {{");
+    let mut i = 0usize;
+    while i < targets.len() {
+        let target_bb = targets[i].1;
+        while i < targets.len() && targets[i].1 == target_bb {
+            let raw = targets[i].0;
+            let lit = if is_char {
+                (raw as u32).to_string()
+            } else {
+                let ((signed, bits), repr) = int_info?;
+                match repr {
+                    IntRepr::Number => value::resign(signed, bits, raw).to_string(),
+                    IntRepr::BigInt => format_u64_bigint_lit(signed, bits, raw),
+                }
+            };
+            let _ = writeln!(em.out, "    case {lit}:");
+            i += 1;
+        }
+        let chain = &arm_chains[&target_bb];
+        emit_chain(em, chain, "      ", true)?;
+        if !chain_exits_function(body, chain) {
+            em.out.push_str("      break;\n");
+        }
+    }
+    let def_chain = &arm_chains[&otherwise];
+    if !def_chain.is_empty() {
+        em.out.push_str("    default:\n");
+        emit_chain(em, def_chain, "      ", true)?;
+        if !chain_exits_function(body, def_chain) {
+            em.out.push_str("      break;\n");
+        }
+    }
+    em.out.push_str("  }\n");
+    Some(())
+}
+
+/// Emits the executable body into `em.out` (structured straight-line / single-branch code for
+/// acyclic unwind-free functions, flat `$bb` switch trampoline for loops or unwind cleanup).
+pub(super) fn emit_body(em: &mut Emitter<'_>) -> Option<()> {
+    if let Some(plan) = plan_acyclic(
+        em.input.body,
+        em.input.table,
+        em.analysis.has_self_loop,
+        em.analysis.has_unwind_cleanup,
+    ) {
+        return emit_acyclic(em, &plan);
+    }
+
+    let reachable = &em.analysis.reachable;
     em.out.push_str("  let $bb = 0;\n");
     em.out.push_str("  while (true) {\n");
     em.out.push_str("    switch ($bb) {\n");
@@ -134,7 +479,7 @@ pub(super) fn emit_body(em: &mut Emitter<'_>) -> Option<()> {
     blocks.sort_unstable();
     for bb in blocks {
         let _ = writeln!(em.out, "      case {}:", bb.0);
-        emit_block_contents(em, bb, "        ", true)?;
+        emit_block_contents(em, bb, "        ", true, true)?;
     }
 
     em.record_ref("Error");
@@ -150,19 +495,19 @@ fn emit_block_contents(
     bb: BlockId,
     indent: &str,
     in_trampoline: bool,
+    diverge_return: bool,
 ) -> Option<()> {
-    let block = &em.input.body.blocks[bb];
-    let stmt_base = em.analysis.stmt_bases[bb.0 as usize];
-
-    for (idx, stmt) in block.statements.iter().enumerate() {
-        let origin = em.input.origins.and_then(|o| o.statement(stmt_base + idx));
-        em.record_origin(origin);
-        expr::emit_statement(em, indent, stmt)?;
-    }
-
+    emit_block_statements(em, bb, indent)?;
     let term_origin = em.input.origins.and_then(|o| o.terminator(bb));
     em.record_origin(term_origin);
-    emit_terminator(em, bb, &block.terminator, indent, in_trampoline)
+    emit_terminator(
+        em,
+        bb,
+        &em.input.body.blocks[bb].terminator,
+        indent,
+        in_trampoline,
+        diverge_return,
+    )
 }
 
 fn emit_jump(em: &mut Emitter<'_>, indent: &str, target: BlockId) {
@@ -189,6 +534,7 @@ fn emit_terminator(
     term: &Terminator,
     indent: &str,
     in_trampoline: bool,
+    diverge_return: bool,
 ) -> Option<()> {
     let table = em.input.table;
     let interns = em.input.interns;
@@ -197,10 +543,9 @@ fn emit_terminator(
         Terminator::Goto(t)
         | Terminator::FalseEdge { real: t, .. }
         | Terminator::FalseUnwind { real: t, .. } => {
-            if !in_trampoline {
-                return None;
+            if in_trampoline {
+                emit_jump(em, indent, *t);
             }
-            emit_jump(em, indent, *t);
             Some(())
         }
         Terminator::Return => {
@@ -293,22 +638,30 @@ fn emit_terminator(
             let _ = writeln!(em.out, "{indent}break;");
             Some(())
         }
-        Terminator::Call(call) => {
-            emit_call_terminator(em, bb, call, cleanup_target(term), indent, in_trampoline)
-        }
+        Terminator::Call(call) => emit_call_terminator(
+            em,
+            bb,
+            call,
+            cleanup_target(term),
+            indent,
+            in_trampoline,
+            diverge_return,
+        ),
         Terminator::Drop {
             place,
             target,
             glue,
             ..
         } => {
-            if !in_trampoline {
+            let cleanup_bb = cleanup_target(term);
+            if cleanup_bb.is_some() && !in_trampoline {
                 return None;
             }
-            let cleanup_bb = cleanup_target(term);
             match glue {
                 DropGlue::None => {
-                    emit_jump(em, indent, *target);
+                    if in_trampoline {
+                        emit_jump(em, indent, *target);
+                    }
                 }
                 DropGlue::Direct(direct) => {
                     let name = interns.str(direct.link_name)?;
@@ -323,7 +676,9 @@ fn emit_terminator(
                     } else {
                         let arg = expr::emit_borrow_place(em, indent, place, true)?;
                         let _ = writeln!(em.out, "{indent}{name}({arg});");
-                        emit_jump(em, indent, *target);
+                        if in_trampoline {
+                            emit_jump(em, indent, *target);
+                        }
                     }
                 }
                 DropGlue::Dynamic => return None,
@@ -337,10 +692,10 @@ fn emit_terminator(
             target,
             ..
         } => {
-            if !in_trampoline {
+            let cleanup_bb = cleanup_target(term);
+            if cleanup_bb.is_some() && !in_trampoline {
                 return None;
             }
-            let cleanup_bb = cleanup_target(term);
             let op_indent_owned;
             let op_indent = if cleanup_bb.is_some() {
                 let _ = writeln!(em.out, "{indent}try {{");
@@ -397,7 +752,7 @@ fn emit_terminator(
             if let Some(cleanup_bb) = cleanup_bb {
                 let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
                 emit_cleanup_catch(em, indent, cleanup_bb);
-            } else {
+            } else if in_trampoline {
                 emit_jump(em, indent, *target);
             }
             Some(())
@@ -424,17 +779,17 @@ fn emit_call_terminator(
     cleanup_bb: Option<BlockId>,
     indent: &str,
     in_trampoline: bool,
+    diverge_return: bool,
 ) -> Option<()> {
     let table = em.input.table;
     let interns = em.input.interns;
 
     if matches!(call.callee, Callee::Nop) {
         if let Some(target) = call.target {
-            if !in_trampoline {
-                return None;
+            if in_trampoline {
+                emit_jump(em, indent, target);
             }
-            emit_jump(em, indent, target);
-        } else if in_trampoline {
+        } else if diverge_return {
             let _ = writeln!(em.out, "{indent}return;");
         }
         return Some(());
@@ -450,6 +805,7 @@ fn emit_call_terminator(
             types,
             indent,
             in_trampoline,
+            diverge_return,
             cleanup_bb,
         );
     }
@@ -507,9 +863,6 @@ fn emit_call_terminator(
     };
 
     if let Some(target) = call.target {
-        if !in_trampoline {
-            return None;
-        }
         if table.is_zst(call.destination.ty) {
             let _ = writeln!(em.out, "{op_indent}{call_expr};");
         } else {
@@ -518,7 +871,7 @@ fn emit_call_terminator(
         if let Some(cleanup_bb) = cleanup_bb {
             let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
             emit_cleanup_catch(em, indent, cleanup_bb);
-        } else {
+        } else if in_trampoline {
             emit_jump(em, indent, target);
         }
     } else {
@@ -526,7 +879,7 @@ fn emit_call_terminator(
         if let Some(cleanup_bb) = cleanup_bb {
             let _ = writeln!(em.out, "{op_indent}return;");
             emit_cleanup_catch(em, indent, cleanup_bb);
-        } else if in_trampoline {
+        } else if diverge_return {
             let _ = writeln!(em.out, "{indent}return;");
         }
     }
@@ -545,6 +898,7 @@ fn emit_intrinsic_call(
     types: &[TypeId],
     indent: &str,
     in_trampoline: bool,
+    diverge_return: bool,
     cleanup_bb: Option<BlockId>,
 ) -> Option<()> {
     let table = em.input.table;
@@ -659,9 +1013,6 @@ fn emit_intrinsic_call(
     };
 
     if let Some(target) = call.target {
-        if !in_trampoline {
-            return None;
-        }
         if let Some(rhs) = val_expr {
             if !table.is_zst(call.destination.ty) {
                 expr::emit_write_place(em, op_indent, &call.destination, rhs)?;
@@ -670,13 +1021,13 @@ fn emit_intrinsic_call(
         if let Some(cleanup_bb) = cleanup_bb {
             let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
             emit_cleanup_catch(em, indent, cleanup_bb);
-        } else {
+        } else if in_trampoline {
             emit_jump(em, indent, target);
         }
     } else if let Some(cleanup_bb) = cleanup_bb {
         let _ = writeln!(em.out, "{op_indent}return;");
         emit_cleanup_catch(em, indent, cleanup_bb);
-    } else if in_trampoline {
+    } else if diverge_return {
         let _ = writeln!(em.out, "{indent}return;");
     }
     Some(())

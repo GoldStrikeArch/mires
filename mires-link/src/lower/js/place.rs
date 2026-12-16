@@ -2769,7 +2769,8 @@ impl<'a> JsCx<'a> {
         {
             return Ok(None);
         }
-        let walk_prefix = self.walk_place(&cur_root, &cur_path[..k])?;
+        let track_addr = result.is_some_and(|r| self.view_may_observe_addr(&[r]));
+        let walk_prefix = self.walk_place_with(&cur_root, &cur_path[..k], track_addr)?;
         if matches!(
             walk_prefix.place,
             JsPlace::SoaElem { .. }
@@ -2792,6 +2793,32 @@ impl<'a> JsCx<'a> {
             PlaceMeta::ObjectValue => {
                 let obj = self.read_place(&walk_prefix.place);
                 self.ref_to_raw(agg_ty, obj)
+            }
+            PlaceMeta::Field(
+                f @ FieldPlaceMeta {
+                    owned_slot: true, ..
+                },
+            ) if self.table.is_indirect(agg_ty) => {
+                let slot = match walk_prefix.place {
+                    JsPlace::Var(Expr::Member(base, name)) => {
+                        ptr::owned_field_slot(*base, jsast::string(name))
+                    }
+                    JsPlace::Var(Expr::Index(base, key)) => ptr::owned_field_slot(*base, *key),
+                    place => self.slot_of(place, agg_ty)?,
+                };
+                if track_addr && f.needs_addr_meta() {
+                    attach_field_addr_meta(slot, &f)
+                } else {
+                    slot
+                }
+            }
+            PlaceMeta::Field(f) => {
+                let slot = self.slot_of(walk_prefix.place, agg_ty)?;
+                if track_addr && f.needs_addr_meta() {
+                    attach_field_addr_meta(slot, &f)
+                } else {
+                    slot
+                }
             }
             _ => self.slot_of(walk_prefix.place, agg_ty)?,
         };

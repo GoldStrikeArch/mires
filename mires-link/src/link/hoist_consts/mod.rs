@@ -36,6 +36,8 @@ use crate::sourcemap::item_map;
 
 use self::bigint_props::{fold_readonly_bigint_tables, split_bigint_props};
 use self::exclusions::{collect_program_exclusions, ProgramExclusions};
+pub(crate) use self::tables::SLICE_POOL_MAX_ELEMS;
+
 use self::tables::{
     collect_bound_idents, collect_bound_idents_in_set, collect_declared_locals,
     collect_potential_table_locals, compact_const_stmt, compact_const_tables, decl_binds_any,

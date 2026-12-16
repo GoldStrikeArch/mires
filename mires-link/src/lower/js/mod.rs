@@ -2552,6 +2552,20 @@ impl<'a> LowerEnv<'a> {
     }
 }
 
+/// Initializer for an empty boxed scalar cell (`let c = ...;`).
+///
+/// V8 allocates `[]` as `PACKED_SMI_ELEMENTS`; the cold `c[0] = float` elements transition into
+/// `FixedDoubleArray` canonicalizes `-NaN` and NaN payloads to positive quiet NaN. Initializing
+/// float cells as `[undefined]` starts in `PACKED_ELEMENTS` (tagged `HeapNumber`s), preserving all
+/// IEEE-754 bits verbatim while keeping non-float cells on fast `PACKED_SMI_ELEMENTS`.
+pub(super) fn boxed_cell_empty_init(table: &TypeTable, ty: TypeId) -> Expr {
+    if value::float_bits(table, ty).is_some() {
+        jsast::array(vec![jsast::undefined()])
+    } else {
+        jsast::array(Vec::new())
+    }
+}
+
 impl<'a> JsCx<'a> {
     /// Constructs a lowering context with all whole-program driver and analysis plans upfront.
     pub fn with_plans(
@@ -3369,7 +3383,12 @@ impl<'a> JsCx<'a> {
                     OpKind::CellStore { cell, v } => {
                         let foldable = !block.is_invoke_op(oi)
                             && !self.plan.param_cells.get(cell).is_some_and(|p| p == v)
-                            && !self.is_dead_encode_utf8_scratch_cell(*cell);
+                            && !self.is_dead_encode_utf8_scratch_cell(*cell)
+                            && self
+                                .func
+                                .cells
+                                .get(*cell)
+                                .is_none_or(|d| value::float_bits(self.table, d.ty).is_none());
                         (*cell, false, foldable)
                     }
                     OpKind::BorrowView {

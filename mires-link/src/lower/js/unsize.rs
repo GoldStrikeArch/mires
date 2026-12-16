@@ -1562,8 +1562,17 @@ impl JsCx<'_> {
         depth: usize,
     ) -> Res<Option<Expr>> {
         let table = self.table;
-        let Some(bits) = super::pod_codec::niche_scalar_bits(table, from) else {
-            return Ok(None);
+        let is_thin_ptr = matches!(
+            ReprClass::of(table, from),
+            ReprClass::Pointer(PtrWidth::Thin)
+        );
+        let bits = if is_thin_ptr {
+            POINTER_BITS
+        } else {
+            let Some(bits) = super::pod_codec::niche_scalar_bits(table, from) else {
+                return Ok(None);
+            };
+            bits
         };
         let peeled = table.peeled(to);
         let Some(TypeKind::Adt {
@@ -1586,23 +1595,6 @@ impl JsCx<'_> {
         let Some(tags) = value::niche_variant_tags(table, variants, niche, bits) else {
             return Ok(None);
         };
-        let mut niche_cases = Vec::with_capacity(tags.len());
-        for (variant_index, raw_bits) in tags {
-            let empty = &variants[variant_index as usize];
-            if empty.fields.iter().any(|field| !table.is_zst(field.ty)) {
-                return Ok(None);
-            }
-            let Some(niche_lit) = super::pod_codec::niche_scalar_literal(table, from, raw_bits)
-            else {
-                return Ok(None);
-            };
-            let Some(empty_value) =
-                value::enum_value(table, self.interns, to, variant_index, Vec::new())
-            else {
-                return Ok(None);
-            };
-            niche_cases.push((niche_lit, empty_value));
-        }
 
         let untagged = niche.untagged_variant;
         let payload = &variants[untagged as usize];
@@ -1616,10 +1608,67 @@ impl JsCx<'_> {
         let Some(key) = value::key_name(self.interns, field.key) else {
             return Ok(None);
         };
+
+        // When transmuting a thin pointer (raw ptr / ref / `fn(...)`) into a pointer-niche enum
+        // like `Option<NonNull<T>>`, keep pointer provenance and test null via `__rt.ptr_is_null`.
+        // When transmuting into an integer-niche enum like `Option<NonZero<usize>>` (e.g.
+        // `FnAddr::addr` after MIR fuses `ptr::addr` + `NonZero::new`), materialize the 32-bit
+        // address first and compare against integer niche values.
+        let keep_ptr_provenance = is_thin_ptr
+            && matches!(
+                ReprClass::of(table, field.ty),
+                ReprClass::Pointer(PtrWidth::Thin)
+            );
         let bound = jsast::id(NICHE_PARAM);
-        let Some(filled_field) = self.try_transmute(from, field.ty, bound.clone(), depth + 1)?
-        else {
-            return Ok(None);
+
+        let mut niche_cases = Vec::with_capacity(tags.len());
+        for (variant_index, raw_bits) in tags {
+            let empty = &variants[variant_index as usize];
+            if empty.fields.iter().any(|f| !table.is_zst(f.ty)) {
+                return Ok(None);
+            }
+            let cond = if keep_ptr_provenance {
+                if raw_bits != 0 {
+                    return Ok(None);
+                }
+                call_rt(ShimHelper::PtrIsNull, vec![bound.clone()])
+            } else if is_thin_ptr {
+                jsast::binary(
+                    BinOp::StrictEq,
+                    bound.clone(),
+                    jsast::num((raw_bits as u32) as f64),
+                )
+            } else {
+                let Some(niche_lit) = super::pod_codec::niche_scalar_literal(table, from, raw_bits)
+                else {
+                    return Ok(None);
+                };
+                jsast::binary(BinOp::StrictEq, bound.clone(), niche_lit)
+            };
+            let Some(empty_value) =
+                value::enum_value(table, self.interns, to, variant_index, Vec::new())
+            else {
+                return Ok(None);
+            };
+            niche_cases.push((cond, empty_value));
+        }
+
+        let (arg_expr, filled_field) = if is_thin_ptr && !keep_ptr_provenance {
+            let (inner_field, wrappers) = self.target_wrappers(field.ty);
+            let ReprClass::Int(b) = ReprClass::of(table, inner_field) else {
+                return Ok(None);
+            };
+            if b.bits != POINTER_BITS {
+                return Ok(None);
+            }
+            let addr = jsast::u32_wrap(self.thin_ptr_addr(from, value));
+            let masked = value::mask(b.repr, b.signed, b.bits, bound);
+            (addr, self.rebuild(&wrappers, masked))
+        } else {
+            let Some(filled_field) = self.try_transmute(from, field.ty, bound, depth + 1)? else {
+                return Ok(None);
+            };
+            (value, filled_field)
         };
         let Some(filled) =
             value::enum_value(table, self.interns, to, untagged, vec![(key, filled_field)])
@@ -1627,16 +1676,12 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let mut decoded = filled;
-        for (niche_lit, empty_value) in niche_cases.into_iter().rev() {
-            decoded = jsast::cond(
-                jsast::binary(BinOp::StrictEq, bound.clone(), niche_lit),
-                empty_value,
-                decoded,
-            );
+        for (cond, empty_value) in niche_cases.into_iter().rev() {
+            decoded = jsast::cond(cond, empty_value, decoded);
         }
         Ok(Some(jsast::call(
             jsast::arrow(vec![NICHE_PARAM.to_owned()], decoded),
-            vec![value],
+            vec![arg_expr],
         )))
     }
 

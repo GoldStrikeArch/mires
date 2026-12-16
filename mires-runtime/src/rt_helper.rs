@@ -429,6 +429,14 @@ define_runtime_registry! {
         CopyNonoverlapping => ("copy_nonoverlapping", READ_WRITE_DIVERGE, true, arity!(3..=5)),
         WriteBytes => ("write_bytes", WRITE_DIVERGE, true, arity!(3..=4)),
         CompareBytes => ("compare_bytes", READ_DIVERGE, true, arity!(3)),
+        // -----------------------------------------------------------------------------------------
+        // Float formatting, parsing, and exponent libm helpers
+        // -----------------------------------------------------------------------------------------
+        Scalbn => ("scalbn", PURE, false, arity!(2)),
+        Scalbnf => ("scalbnf", PURE, false, arity!(2)),
+        Ilogb => ("ilogb", PURE, false, arity!(1)),
+        Ilogbf => ("ilogbf", PURE, false, arity!(1)),
+        Strlen => ("strlen", READ_DIVERGE, true, arity!(1)),
         Overwrite => ("overwrite", READ_WRITE, true, arity!(2)),
         Put => ("_put", WRITE, true, arity!(3..=4)),
         PutTracked => ("_put_tracked", WRITE_ALLOC, true, arity!(3)),
@@ -1103,6 +1111,7 @@ mod tests {
             "realloc",
             "write_bytes",
             "compare_bytes",
+            "strlen",
             "t_alloc_arr",
             "t_alloc_z",
             "t_box_new_blk",

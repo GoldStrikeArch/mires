@@ -3930,3 +3930,165 @@ fn gvn_ignores_non_vec_slice_cell_stores() {
     );
     assert_eq!(asserts(&f), 1);
 }
+
+#[test]
+fn mutated_const_aggregate_array_never_folds_element_comparison() {
+    use mires_object::jir::semantic::ConstTree;
+
+    let mut tbl = table();
+    const ARR_U8: TypeId = TypeId(71);
+    const REF_U8: TypeId = TypeId(72);
+    const MUT_REF_ARR: TypeId = TypeId(73);
+    const BOOL: TypeId = TypeId(74);
+    let plain_js = |id: TypeId, pointer_form: Option<PointerForm>| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: ARR_U8,
+        name: None,
+        kind: TypeKind::Array {
+            element: U8,
+            length: 4,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..plain_js(ARR_U8, None)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_U8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(REF_U8, Some(PointerForm::Slot)),
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_REF_ARR,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ARR_U8,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(MUT_REF_ARR, Some(PointerForm::Thin)),
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: plain_js(BOOL, None),
+    });
+
+    let build_case = |mutate_via_borrow: bool| {
+        let mut b = builder();
+        let e = FuncBuilder::ENTRY;
+        let idx = b.param(U32, NO_ORIGIN);
+        let arr = b.op(
+            e,
+            OpKind::Const(ConstTree::Aggregate(vec![
+                ConstTree::Scalar {
+                    bits: 126,
+                    bytes: 1
+                };
+                4
+            ])),
+            ARR_U8,
+            NO_ORIGIN,
+        );
+        if mutate_via_borrow {
+            let mut_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(arr),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_REF_ARR,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 999,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(0),
+                    },
+                    args: vec![mut_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+        }
+        let elem_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![Proj::Index(idx)],
+                mutable: false,
+            },
+            REF_U8,
+            NO_ORIGIN,
+        );
+        let elem = b.op(e, OpKind::Deref(elem_ref), U8, NO_ORIGIN);
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            U8,
+            NO_ORIGIN,
+        );
+        let eq = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: elem,
+                r: zero,
+                ty: U8,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(eq)));
+        finished(b)
+    };
+
+    // 1. Negative: mutably borrowed by-value `ConstTree::Aggregate` (`bs58` regression) MUST NOT fold.
+    let mut mutated = build_case(true);
+    let mut w1 = Vec::new();
+    let s1 = run(&mut mutated, &tbl, &mut w1);
+    assert_eq!(
+        s1.comparisons_folded, 0,
+        "mutated by-value ConstTree::Aggregate must not fold `arr[idx] == 0`"
+    );
+
+    // 2. Positive: unmutated by-value `ConstTree::Aggregate` still proves `[126, 126]` and folds.
+    let mut unmutated = build_case(false);
+    let mut w2 = Vec::new();
+    let s2 = run(&mut unmutated, &tbl, &mut w2);
+    assert_eq!(
+        s2.comparisons_folded, 1,
+        "unmutated by-value ConstTree::Aggregate should still prove `[126, 126]`"
+    );
+    super::super::witness::check_all(&w2, &unmutated, &tbl).expect("witness checks");
+}

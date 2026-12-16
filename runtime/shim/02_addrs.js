@@ -230,7 +230,14 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       if (globalThis.__rt._pod_elem_view_of !== null) {
         const pev = globalThis.__rt._pod_elem_view_of.get(buf);
         if (pev !== undefined) {
-          if (pev.key !== undefined) {
+          if (pev.bo !== undefined) {
+            off = (inBytes ? off : off * (es !== undefined ? es : size)) + pev.bo;
+            inBytes = true;
+            fieldKey = pev.key;
+            if (pev.ps !== undefined && (parentSize === undefined || pev.ps > parentSize)) {
+              parentSize = pev.ps;
+            }
+          } else if (pev.key !== undefined) {
             fieldKey = pev.key;
             off = 0;
           } else {

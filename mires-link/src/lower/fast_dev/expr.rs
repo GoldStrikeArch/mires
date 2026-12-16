@@ -68,9 +68,19 @@ pub(super) fn fresh_container_expr(em: &mut Emitter<'_>, ty: TypeId) -> Option<S
         )
         .then(|| "{}".to_owned()),
         TypeKind::Tuple(_) | TypeKind::Closure { .. } => Some("[]".to_owned()),
-        TypeKind::Array { length, .. } => {
-            em.record_ref("Array");
-            Some(format!("new Array({length})"))
+        TypeKind::Array { element, length } => {
+            if let Some(bits) = value::float_bits(table, element) {
+                let ctor = if bits == 32 {
+                    "Float32Array"
+                } else {
+                    "Float64Array"
+                };
+                em.record_ref(ctor);
+                Some(format!("new {ctor}({length})"))
+            } else {
+                em.record_ref("Array");
+                Some(format!("new Array({length})"))
+            }
         }
         _ => None,
     }
@@ -1475,10 +1485,24 @@ pub(super) fn emit_rvalue(
         }
         Rvalue::Repeat { value: op, count } => {
             let elem = emit_operand(em, indent, op)?;
-            em.record_ref("Array");
             if !table.needs_clone(op.ty) {
-                Some(format!("new Array({count}).fill({elem})"))
+                if let Some(bits) = value::float_bits(table, op.ty) {
+                    if *count == 0 {
+                        return Some("[]".to_owned());
+                    }
+                    let ctor = if bits == 32 {
+                        "Float32Array"
+                    } else {
+                        "Float64Array"
+                    };
+                    em.record_ref(ctor);
+                    Some(format!("new {ctor}({count}).fill({elem})"))
+                } else {
+                    em.record_ref("Array");
+                    Some(format!("new Array({count}).fill({elem})"))
+                }
             } else {
+                em.record_ref("Array");
                 let seed = materialize_if_needed(em, indent, elem);
                 let cloned = emit_clone_expr(em, indent, op.ty, seed, 0, true)?;
                 Some(format!(
@@ -1550,7 +1574,29 @@ pub(super) fn emit_rvalue(
                 return vals.into_iter().nth(inner.field as usize);
             }
             match kind {
-                AggregateKind::Array(_) | AggregateKind::Tuple | AggregateKind::Closure(_) => {
+                AggregateKind::Array(elem_ty) => {
+                    if !table.needs_clone(*elem_ty) && !vals.is_empty() && vals.len() <= 256 {
+                        if let Some(bits) = value::float_bits(table, *elem_ty) {
+                            let ctor = if bits == 32 {
+                                "Float32Array"
+                            } else {
+                                "Float64Array"
+                            };
+                            em.record_ref(ctor);
+                            return Some(format!("{ctor}.of({})", vals.join(", ")));
+                        }
+                    }
+                    let mut out = String::from("[");
+                    for (i, v) in vals.into_iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&v);
+                    }
+                    out.push(']');
+                    Some(out)
+                }
+                AggregateKind::Tuple | AggregateKind::Closure(_) => {
                     let mut out = String::from("[");
                     for (i, v) in vals.into_iter().enumerate() {
                         if i > 0 {

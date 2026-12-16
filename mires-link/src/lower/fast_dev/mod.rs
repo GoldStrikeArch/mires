@@ -357,7 +357,14 @@ fn emit_function(input: &FastDevInput<'_>, analysis: &Analysis) -> Option<FastDe
         }
         if analysis.boxed_locals[local] {
             let name = analysis.local_names[local].as_str();
-            let _ = writeln!(header, "  {name} = [{name}];");
+            if value::float_bits(input.table, input.body.locals[local].ty).is_some() {
+                let _ = writeln!(
+                    header,
+                    "  {{ const $fp = {name}; {name} = [undefined]; {name}[0] = $fp; }}"
+                );
+            } else {
+                let _ = writeln!(header, "  {name} = [{name}];");
+            }
         }
     }
 
@@ -373,7 +380,12 @@ fn emit_function(input: &FastDevInput<'_>, analysis: &Analysis) -> Option<FastDe
         }
         let name = analysis.local_names[local].as_str();
         if analysis.boxed_locals[local] {
-            init_decls.push((name, "[]".to_owned()));
+            let init = if value::float_bits(input.table, decl.ty).is_some() {
+                "[undefined]"
+            } else {
+                "[]"
+            };
+            init_decls.push((name, init.to_owned()));
         } else if analysis.needs_fresh_container[local] {
             let init = expr::fresh_container_expr(&mut body_em, decl.ty)?;
             init_decls.push((name, init));

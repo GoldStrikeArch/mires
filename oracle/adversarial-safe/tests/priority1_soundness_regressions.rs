@@ -770,3 +770,284 @@ fn stdlib_os_string_fmt_write_ascii_ext_and_process_child_handles() {
 
     exercise_child_types(black_box(None));
 }
+
+#[test]
+fn float_boxed_cells_and_arrays_preserve_neg_nan_sign_and_total_cmp() {
+    #[inline(never)]
+    fn parse_and_total_cmp_f64(s: &str) -> (bool, f32) {
+        let value = s.parse::<f64>().unwrap();
+        let matches_f32 = value.total_cmp(&f64::from(value as f32)).is_eq();
+        (matches_f32, value as f32)
+    }
+
+    #[inline(never)]
+    fn take_ref_f64(x: f64) -> (u64, core::cmp::Ordering) {
+        let mut local = black_box(x);
+        let r: &mut f64 = black_box(&mut local);
+        *r = black_box(x);
+        let cmp = r.total_cmp(&black_box(x));
+        (r.to_bits(), cmp)
+    }
+
+    #[inline(never)]
+    fn take_ref_f32(x: f32) -> (u32, core::cmp::Ordering) {
+        let mut local = black_box(x);
+        let r: &mut f32 = black_box(&mut local);
+        *r = black_box(x);
+        let cmp = r.total_cmp(&black_box(x));
+        (r.to_bits(), cmp)
+    }
+
+    // Mirrors `ron::parse::ParsedFloat::parse("-NaN")` + `F32::total_cmp` across dev/release.
+    let (pos_eq, pos_f32) = parse_and_total_cmp_f64(black_box("NaN"));
+    let (neg_eq, neg_f32) = parse_and_total_cmp_f64(black_box("-NaN"));
+    assert!(pos_eq && pos_f32.is_nan());
+    assert!(neg_eq && neg_f32.is_nan());
+
+    let neg_nan_64 = black_box(-f64::NAN);
+    let neg_nan_32 = black_box(-f32::NAN);
+
+    // V8 (Node/Deno) and native preserve NaN sign bits; JSC (Bun) NaN-boxes all JSValues to
+    // canonical positive NaN. Assert exact sign preservation whenever the host preserves `-NaN`.
+    if neg_nan_64.is_sign_negative() {
+        assert_eq!(pos_f32.total_cmp(&f32::NAN), core::cmp::Ordering::Equal);
+        assert_eq!(neg_f32.total_cmp(&(-f32::NAN)), core::cmp::Ordering::Equal);
+        assert_ne!(neg_f32.total_cmp(&f32::NAN), core::cmp::Ordering::Equal);
+
+        let (bits64, ord64) = take_ref_f64(neg_nan_64);
+        assert_eq!(bits64, neg_nan_64.to_bits());
+        assert_eq!(ord64, core::cmp::Ordering::Equal);
+
+        let (bits32, ord32) = take_ref_f32(neg_nan_32);
+        assert_eq!(bits32, neg_nan_32.to_bits());
+        assert_eq!(ord32, core::cmp::Ordering::Equal);
+
+        let rep64 = black_box([neg_nan_64; 4]);
+        assert_eq!(rep64[0].to_bits(), neg_nan_64.to_bits());
+        assert_eq!(rep64[3].to_bits(), neg_nan_64.to_bits());
+
+        let rep32 = black_box([neg_nan_32; 4]);
+        assert_eq!(rep32[0].to_bits(), neg_nan_32.to_bits());
+        assert_eq!(rep32[3].to_bits(), neg_nan_32.to_bits());
+
+        let lit64 = black_box([1.5_f64, neg_nan_64]);
+        assert_eq!(lit64[1].to_bits(), neg_nan_64.to_bits());
+
+        let lit32 = black_box([1.5_f32, neg_nan_32]);
+        assert_eq!(lit32[1].to_bits(), neg_nan_32.to_bits());
+    }
+}
+
+#[test]
+fn dangling_tagged_pointer_byte_offset_roundtrip_without_refusal() {
+    // Mirrors `once_cell::imp::strict::with_addr` pointer-tagging roundtrip on low sentinel
+    // addresses (`0 -> 1 -> 0`, `0 -> 2 -> 0`) across indirect structs, scalars, and POD structs.
+    #[repr(align(4))]
+    struct WaiterLike {
+        a: Cell<Option<u64>>,
+        b: Cell<bool>,
+        next: *mut WaiterLike,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Pod16 {
+        lo: u64,
+        hi: u64,
+    }
+
+    #[inline(never)]
+    fn with_addr_roundtrip<T>(ptr: *mut T, addr: usize) -> *mut T {
+        let delta = (addr as isize).wrapping_sub(ptr.addr() as isize);
+        ptr.cast::<u8>().wrapping_offset(delta).cast::<T>()
+    }
+
+    let w0: *mut WaiterLike = core::ptr::without_provenance_mut(0);
+    let w1 = black_box(with_addr_roundtrip(black_box(w0), 1));
+    assert_eq!(w1.addr(), 1);
+    assert!(!w1.is_null());
+    let w_back = black_box(with_addr_roundtrip(w1, 0));
+    assert!(w_back.is_null());
+    assert_eq!(w_back.addr(), 0);
+    let w2 = black_box(with_addr_roundtrip(w1, 2));
+    assert_eq!(w2.addr(), 2);
+    assert!(with_addr_roundtrip(w2, 0).is_null());
+
+    let s0: *mut u64 = core::ptr::without_provenance_mut(0);
+    let s1 = black_box(with_addr_roundtrip(black_box(s0), 1));
+    assert_eq!(s1.addr(), 1);
+    assert!(with_addr_roundtrip(s1, 0).is_null());
+
+    let p0: *mut Pod16 = core::ptr::without_provenance_mut(0);
+    let p1 = black_box(with_addr_roundtrip(black_box(p0), 1));
+    assert_eq!(p1.addr(), 1);
+    assert!(with_addr_roundtrip(p1, 0).is_null());
+}
+
+#[test]
+fn full_span_as_chunks_pointer_alignment_and_addr_avoid_boxes_cycle() {
+    // Mirrors `twox-hash` (`backported_as_chunks`) and `encoding_rs` (`utf16_valid_up_to`) where
+    // `slice.len() == N` produces a 1-chunk full-span view whose element must not alias the
+    // backing array inside `_boxes` and cause infinite recursion in `_addr_resolve`.
+    let v8 = black_box(vec![1u8, 2, 3, 4]);
+    let (chunks8, rem8) = v8.as_chunks::<4>();
+    assert_eq!(chunks8.len(), 1);
+    assert!(rem8.is_empty());
+    let c8: &[u8; 4] = black_box(&chunks8[0]);
+    assert!(c8.as_ptr().is_aligned());
+    assert_eq!(c8.as_ptr().addr(), v8.as_ptr().addr());
+    assert_eq!(c8, &[1, 2, 3, 4]);
+
+    let mut v16 = black_box(vec![10u16, 20, 30, 40, 50, 60, 70, 80]);
+    let (chunks16, rem16) = v16.as_chunks_mut::<8>();
+    assert_eq!(chunks16.len(), 1);
+    assert!(rem16.is_empty());
+    let c16: &mut [u16; 8] = black_box(&mut chunks16[0]);
+    assert!(c16.as_ptr().is_aligned());
+    c16[0] = 99;
+    assert_eq!(c16.as_ptr().addr(), v16.as_ptr().addr());
+    assert_eq!(v16[0], 99);
+}
+
+#[test]
+fn mutated_const_array_local_not_folded_by_range_analysis() {
+    // Mirrors `bs58::tests::encode::test_encode`: `let mut bytes = FILLER;` starts as a
+    // `ConstTree::Aggregate([b'~'; 64])` local array, is mutated in place through `&mut [u8]` /
+    // `&mut str`, and then indexed at a dynamic position `bytes[len]` compared against `0`.
+    // Range analysis must never infer `[126, 126]` on a mutated by-value `ConstTree::Aggregate`.
+    const FILLER: [u8; 64] = [b'~'; 64];
+
+    #[inline(never)]
+    fn write_ascii_and_nul(dst: &mut str, payload: &[u8]) {
+        // SAFETY-free: mutate through `&mut str` -> `as_bytes_mut` would be unsafe, so use
+        // safe `copy_from_slice` on `&mut [u8]` via a helper taking `&mut [u8]` + `&mut str` check.
+        let _ = dst;
+        let _ = payload;
+    }
+
+    #[inline(never)]
+    fn overwrite_with_nul(buf: &mut [u8], pos: usize) {
+        for b in &mut buf[..pos] {
+            *b = b'A';
+        }
+        buf[pos] = 0;
+    }
+
+    for len in [1usize, 4, 17, 31] {
+        let mut bytes = FILLER;
+        bytes[len - 1..=len].copy_from_slice("Ę".as_bytes());
+        let s = core::str::from_utf8_mut(&mut bytes[..]).unwrap();
+        assert!(s.len() == 64);
+        write_ascii_and_nul(s, b"ok");
+        overwrite_with_nul(&mut bytes[..], black_box(len));
+        assert_eq!(0, bytes[len], "mutated const-array element at {len}");
+        assert_eq!(&FILLER[len + 1..], &bytes[len + 1..]);
+    }
+}
+
+#[test]
+fn closure_mutating_fieldless_none_enum_in_loop_not_folded_to_none() {
+    // Mirrors `kurbo::bezpath::BezPath::control_box`: a local `Option<Rect>` starts as fieldless
+    // `None`, is captured by `&mut` inside an `FnMut` closure invoked in a loop (mutating it in
+    // place to `Some(Rect)`), and is then copied/consumed after the loop via `unwrap_or_default()`.
+    // `partial_escape::copy_elide` Pattern 1a must never rematerialize `Copy(cbox)` as fresh `None`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Rect4 {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    }
+
+    impl Rect4 {
+        #[inline(never)]
+        fn from_pt(x: f64, y: f64) -> Self {
+            Self {
+                x0: x,
+                y0: y,
+                x1: x,
+                y1: y,
+            }
+        }
+
+        #[inline(never)]
+        fn union_pt(self, x: f64, y: f64) -> Self {
+            Self {
+                x0: self.x0.min(x),
+                y0: self.y0.min(y),
+                x1: self.x1.max(x),
+                y1: self.y1.max(y),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn control_box_like(pts: &[(f64, f64)]) -> Rect4 {
+        let mut cbox: Option<Rect4> = None;
+        let mut add_pts = |slice: &[(f64, f64)]| {
+            for &(x, y) in slice {
+                cbox = match cbox {
+                    Some(r) => Some(r.union_pt(x, y)),
+                    None => Some(Rect4::from_pt(x, y)),
+                };
+            }
+        };
+        for &p in pts {
+            add_pts(&[p]);
+        }
+        cbox.unwrap_or_default()
+    }
+
+    let pts = black_box(vec![(50.0, 50.0), (350.0, 120.0), (100.0, 300.0)]);
+    assert_eq!(
+        control_box_like(&pts),
+        Rect4 {
+            x0: 50.0,
+            y0: 50.0,
+            x1: 350.0,
+            y1: 300.0,
+        }
+    );
+    assert_eq!(control_box_like(black_box(&[])), Rect4::default());
+}
+
+#[test]
+fn pooled_small_const_byte_slices_preserve_nonzero_offset_across_abi_flat() {
+    // Mirrors `csv::serializer::tests::bytes`: when 16+ small immutable `[u8; 1..=64]` slices
+    // trigger Stage 6 `hoist_consts::pool_small_slice_consts` into a shared `$sp_b` buffer at
+    // non-zero `$o`, `abi_flat::zero_offset` must never specialize a callee taking `&[u8]` as
+    // `ZeroOffsetSlice` (`off === 0`) and silently read from offset 0 of `$sp_b`.
+    #[inline(never)]
+    fn digest_only_const_slices(s: &[u8]) -> Vec<u8> {
+        s.to_vec()
+    }
+
+    let mut acc = 0usize;
+    let pool: [&[u8]; 18] = [
+        b"quux",
+        b"a\xffb",
+        b"d",
+        b"xyz\xff\xffx",
+        b"label",
+        b"prop1",
+        b"prop2",
+        b"foobar",
+        b"alpha01",
+        b"beta02",
+        b"gamma03",
+        b"delta04",
+        b"epsilon05",
+        b"zeta06",
+        b"eta07",
+        b"theta08",
+        b"iota09",
+        b"how\nare\n\"you\"?",
+    ];
+    for item in pool {
+        acc = acc.wrapping_add(black_box(item).len());
+    }
+    assert!(acc > 0);
+    let got = digest_only_const_slices(b"how\nare\n\"you\"?");
+    assert_eq!(got, b"how\nare\n\"you\"?");
+    assert_eq!(digest_only_const_slices(b"theta08"), b"theta08");
+}

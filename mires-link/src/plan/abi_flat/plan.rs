@@ -1998,6 +1998,8 @@ impl AbiPlan {
                         pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
                         chunked,
                         native_vec_enabled: op_policy.native_vec,
+                        slice_pooling_possible: !chunked
+                            && crate::opt::pass_config::PassConfig::from_opts(opts).hoist_consts(),
                     },
                     &mut plan,
                 );

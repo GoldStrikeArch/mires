@@ -3243,12 +3243,17 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
             REF_SLICE_U32,
             NO_ORIGIN,
         );
+        // Unpoolable constant slice (`len > SLICE_POOL_MAX_ELEMS` = 64) stays guaranteed `$o === 0`
+        // even when Stage 6 `hoist_consts::pool_small_slice_consts` is active.
         let const_sl = b.op(
             e,
-            OpKind::Const(ConstTree::Slice(vec![ConstTree::Scalar {
-                bits: 1,
-                bytes: 4,
-            }])),
+            OpKind::Const(ConstTree::Slice(vec![
+                ConstTree::Scalar {
+                    bits: 1,
+                    bytes: 4
+                };
+                crate::link::SLICE_POOL_MAX_ELEMS + 1
+            ])),
             REF_SLICE_U32,
             NO_ORIGIN,
         );
@@ -3695,6 +3700,114 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
         assert_eq!(sig.slice_jir_positions(), vec![0]);
         assert!(sig.off_zero_slice_jir_positions().is_empty());
         assert!(sig.recursive_jir_positions().is_empty());
+    }
+
+    // Small constant slice (`1..=SLICE_POOL_MAX_ELEMS`, e.g. `csv::serializer::tests::bytes`) may
+    // be repacked by Stage 6 `pool_small_slice_consts` at non-zero `$o`, so `abi_flat` must keep
+    // it 3-arg when `hoist_consts` is active, and only specialize when chunked (no pooling).
+    {
+        let small_id = item(910);
+        let caller_id = item(911);
+        let small_fn = {
+            let mut b = FuncBuilder::new(
+                small_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![REF_SLICE_U32],
+                    result: U32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(REF_SLICE_U32, NO_ORIGIN);
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: U32,
+                },
+                U32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(len)));
+            b.finish()
+        };
+        let caller_fn = {
+            let mut b = FuncBuilder::new(
+                caller_id,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: U32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let small_sl = b.op(
+                e,
+                OpKind::Const(ConstTree::Slice(vec![
+                    ConstTree::Scalar {
+                        bits: 7,
+                        bytes: 4
+                    };
+                    14
+                ])),
+                REF_SLICE_U32,
+                NO_ORIGIN,
+            );
+            let r = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: small_id,
+                        link_name: s_leaf,
+                    },
+                    args: vec![small_sl],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        let small_table = BTreeMap::from([
+            (
+                JsName::new("leaf".to_owned()),
+                make_link_item("leaf", small_id, small_fn.sig.clone(), false, &[]),
+            ),
+            (
+                JsName::new("entry".to_owned()),
+                make_link_item("entry", caller_id, caller_fn.sig.clone(), true, &["leaf"]),
+            ),
+        ]);
+        let small_funcs = BTreeMap::from([
+            (JsName::new("leaf".to_owned()), Ok(small_fn)),
+            (JsName::new("entry".to_owned()), Ok(caller_fn)),
+        ]);
+        let small_plan = plan_excluding_with_fat_str(
+            &small_table,
+            &small_funcs,
+            &speed_opts,
+            &BTreeSet::new(),
+            false,
+            Some(&native_vec_heap),
+            None,
+        );
+        let p = small_plan
+            .call_signature(small_id)
+            .expect("small_const_callee flattened")
+            .params[0]
+            .as_ref()
+            .expect("slice param");
+        assert!(
+            !p.is_off_zero_slice(),
+            "poolable 14-element ConstTree::Slice MUST NOT be off_zero when hoist_consts is active: {p:?}"
+        );
+        assert_eq!(p.fields(), 3);
     }
 
     // All optimized profiles run the unified pipeline and specialize zero-offset slices.

@@ -814,7 +814,14 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       if (globalThis.__rt._pod_elem_view_of !== null) {
         const pev = globalThis.__rt._pod_elem_view_of.get(buf);
         if (pev !== undefined) {
-          if (pev.key !== undefined) {
+          if (pev.bo !== undefined) {
+            off = (inBytes ? off : off * (es !== undefined ? es : size)) + pev.bo;
+            inBytes = true;
+            fieldKey = pev.key;
+            if (pev.ps !== undefined && (parentSize === undefined || pev.ps > parentSize)) {
+              parentSize = pev.ps;
+            }
+          } else if (pev.key !== undefined) {
             fieldKey = pev.key;
             off = 0;
           } else {
@@ -3486,6 +3493,44 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
   return 0;
 };
 
+// strlen(p): C `strlen` for `core::ffi::CStr::from_ptr` (returns byte count up to first NUL).
+globalThis.__rt.strlen = (p) => {
+  if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
+    p = globalThis.__rt.resolve_addr(p, 1);
+  }
+  if (p === null || typeof p !== "object" || p.$b === undefined) {
+    throw __rt.abort_error(new Error("mires: `strlen` through a pointer that names no buffer"));
+  }
+  const b = p.$b;
+  const o = p.$o;
+  if (typeof o === "string") {
+    const v = Object.prototype.hasOwnProperty.call(b, o) ? b[o] : undefined;
+    if (v === undefined) {
+      throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+    }
+    if ((v & 255) === 0) return 0;
+    throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+  }
+  if (p.$s === undefined && p.$w === undefined && typeof o === "number") {
+    const len = b.length;
+    if (typeof len === "number" && o >= 0) {
+      for (let i = o; i < len; i++) {
+        if ((b[i] & 255) === 0) return i - o;
+      }
+      throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+    }
+  }
+  for (let i = 0; ; i++) {
+    const v = p.$s !== undefined
+      ? globalThis.__rt.read_byte({ $b: b, $o: o + i, $s: p.$s }, false)
+      : globalThis.__rt.read_byte_at(b, o + i, false);
+    if (v === undefined) {
+      throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+    }
+    if ((v & 255) === 0) return i;
+  }
+};
+
 // read_array(p, n): the `n` elements at `p` as a JavaScript array, which is
 // what a read through a window slot (`*const [E; N]`) produces.
 //
@@ -3629,8 +3674,11 @@ globalThis.__rt._parse_idx = (s) => {
 globalThis.__rt._views = null;
 globalThis.__rt._element_view_of = null;
 
-// _element_view(buf, off, n, es): an array view aliasing `buf[off .. off + n]`.
-globalThis.__rt._element_view = (buf, off, n, es) => {
+// _element_view(buf, off, n, es, noAlias): an array view aliasing `buf[off .. off + n]`.
+// Container proxies (`chunk_slice`, `pod_byte_array_view`, `pod_elem_array_view`) pass
+// `noAlias = true` so a full-span element view does not return `buf` itself and cause
+// `_track_elem` to register a cyclic `_boxes` entry `buf -> proxy -> buf`.
+globalThis.__rt._element_view = (buf, off, n, es, noAlias) => {
   if (buf === null || typeof buf !== "object") {
     throw __rt.abort_error(new Error("mires: this pointer names no buffer to take an array out of"));
   }
@@ -3644,7 +3692,7 @@ globalThis.__rt._element_view = (buf, off, n, es) => {
   }
   // The buffer already is that array, which is the common case: a window over the
   // whole of what it was cast from.
-  if (off === 0 && buf.length === n && (Array.isArray(buf) || ArrayBuffer.isView(buf))) return buf;
+  if (!noAlias && off === 0 && buf.length === n && (Array.isArray(buf) || ArrayBuffer.isView(buf))) return buf;
 
   if (globalThis.__rt._views === null) globalThis.__rt._views = new WeakMap();
   if (globalThis.__rt._element_view_of === null) globalThis.__rt._element_view_of = new WeakMap();
@@ -4011,7 +4059,7 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
               if (typeof prop === "string") {
                 const idx = parseIdx(prop);
                 if (idx >= 0) {
-                  return globalThis.__rt._element_view(srcBuf, baseOff + idx * width, width, elemEs);
+                  return globalThis.__rt._element_view(srcBuf, baseOff + idx * width, width, elemEs, true);
                 }
               }
               return Reflect.get(_t, prop, receiver);
@@ -4251,6 +4299,10 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
   if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
+  if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
+    const da = globalThis.__rt._dangling_of.get(p.$b);
+    if (da !== undefined) return (da + (typeof p.$o === "number" ? (p.$s !== undefined ? p.$o : p.$o * size) : 0)) >>> 0;
+  }
   if (globalThis.__rt._flatten_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
     let fb = p.$b, fo = p.$o, fmul = 1;
     while (fb !== null && typeof fb === "object") {
@@ -4539,7 +4591,7 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps, bo) => {
 // Unwraps arbitrary layers of prefix (`pr`), scalar views (`_scalar_view_of`),
 // byte views (`_byte_view_of`), prefix markers (`_prefix_of`), and pre-retype
 // raw allocation arrays (`block.typed`) down to the underlying backing buffer.
-globalThis.__rt._unwrap_view = (p) => {
+globalThis.__rt._unwrap_view = (p, elemSize) => {
   let outerPs;
   while (p.$pr !== undefined) {
     if (p.$ps !== undefined) outerPs = p.$ps;
@@ -4578,7 +4630,13 @@ globalThis.__rt._unwrap_view = (p) => {
     if (globalThis.__rt._pod_elem_view_of !== null) {
       const pev = globalThis.__rt._pod_elem_view_of.get(buf);
       if (pev !== undefined) {
-        if (pev.key !== undefined) {
+        if (pev.bo !== undefined) {
+          const unit = es !== undefined ? es : elemSize;
+          off = (inBytes ? off : (unit !== undefined ? off * unit : off)) + pev.bo;
+          inBytes = true;
+          key = pev.key;
+          if (pev.ps !== undefined && (ps === undefined || pev.ps > ps)) ps = pev.ps;
+        } else if (pev.key !== undefined) {
           key = pev.key;
           off = 0;
         } else {
@@ -5158,7 +5216,7 @@ globalThis.__rt._bv_enable = (() => {
         }
       }
       globalThis.__rt._named(p, "addr");
-      return globalThis.__rt._unwrap_view(p);
+      return globalThis.__rt._unwrap_view(p, size);
     },
     ptr_eq(a, b) {
       if (a === b) return true;
@@ -5813,6 +5871,10 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
+  if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
+    const da = globalThis.__rt._dangling_of.get(p.$b);
+    if (da !== undefined) return (da + (typeof p.$o === "number" ? (p.$s !== undefined ? p.$o : p.$o * size) : 0)) >>> 0;
+  }
   if (globalThis.__rt._element_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
     const ev = globalThis.__rt._element_view_of.get(p.$b);
     if (ev !== undefined) p = { $b: ev.buf, $o: ev.off + p.$o };
@@ -7281,6 +7343,10 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   if (typeof p === "number") return p;
   if (p === null || p === undefined) return 0;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
+  if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
+    const da = globalThis.__rt._dangling_of.get(p.$b);
+    if (da !== undefined) return (da + (typeof p.$o === "number" ? (p.$s !== undefined ? p.$o : p.$o * size) : 0)) >>> 0;
+  }
   if (globalThis.__rt._element_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
     const ev = globalThis.__rt._element_view_of.get(p.$b);
     if (ev !== undefined) p = { $b: ev.buf, $o: ev.off + p.$o };
@@ -7470,7 +7536,7 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
     if (el !== undefined) return el;
     if (ub !== undefined) {
       const bbuf = wantSigned ? globalThis.__rt.byte_sign({ $b: ub.buf, $o: 0 }, true).$b : ub.buf;
-      el = globalThis.__rt._element_view(bbuf, ub.off + idx * size, size, 1);
+      el = globalThis.__rt._element_view(bbuf, ub.off + idx * size, size, 1, true);
     } else {
       el = new Proxy([], {
         get(t, prop, r) {
@@ -8006,7 +8072,7 @@ function _dag_alias_elem_spec(dag, nid) {
   return spec;
 }
 
-globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
+globalThis.__rt._pod_elem_view = (buf, count, dag, key, bo, ps) => {
   if (globalThis.__rt._pod_elem_views === null) globalThis.__rt._pod_elem_views = new WeakMap();
   if (globalThis.__rt._pod_elem_view_of === null) globalThis.__rt._pod_elem_view_of = new WeakMap();
   let views = globalThis.__rt._pod_elem_views.get(buf);
@@ -8017,7 +8083,16 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
   const dagSig = globalThis.__rt._dag_sig(dag);
   const cacheKey = count + (key === undefined ? "" : ":k:" + key) + ":" + dagSig;
   let view = views.get(cacheKey);
-  if (view !== undefined) return view;
+  if (view !== undefined) {
+    if (bo !== undefined) {
+      const pev = globalThis.__rt._pod_elem_view_of.get(view);
+      if (pev !== undefined && pev.bo === undefined) {
+        pev.bo = bo;
+        if (ps !== undefined) pev.ps = ps;
+      }
+    }
+    return view;
+  }
   const single = key !== undefined;
   const singleIsStr = typeof key === "string";
   const root = dag.length - 1;
@@ -8118,7 +8193,7 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_elem_view_of.set(view, { buf, count, dag, dagSig, key });
+  globalThis.__rt._pod_elem_view_of.set(view, { buf, count, dag, dagSig, key, bo, ps });
   return view;
 };
 
@@ -8183,11 +8258,11 @@ globalThis.__rt.pod_elem_view = (p, count, dag, elemOff) => {
     }
   }
   if (p.$pr !== undefined) {
-    const view = globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o);
+    const view = globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o, p.$bo, p.$ps);
     return add === 0 ? { $b: view, $o: 0, $pr: p.$pr, $ps: p.$ps } : { $b: view, $o: add };
   }
   if (typeof p.$o !== "number" || p.$f === 1) {
-    return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o), $o: add };
+    return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag, p.$o, p.$bo, p.$ps), $o: add };
   }
   return { $b: globalThis.__rt._pod_elem_view(p.$b, count, dag), $o: p.$o * count + add };
 };
@@ -8370,7 +8445,7 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
     let el = elemCache.get(idx);
     if (el !== undefined) return el;
     if (ub !== undefined) {
-      el = globalThis.__rt._element_view(ub.buf, ub.off + idx * count, count);
+      el = globalThis.__rt._element_view(ub.buf, ub.off + idx * count, count, undefined, true);
     } else {
       el = new Proxy([], {
         get(t, prop, r) {
@@ -11313,6 +11388,56 @@ globalThis.__rt.parse_f32 = (s) => {
   const adj = dv.getFloat32(0, false);
   return neg ? -adj : adj;
 };
+
+// Exact IEEE-754 `scalbn`/`scalbnf`/`ilogb`/`ilogbf` (called by `core::num::imp::libm`).
+// Down-scaling uses 2^-969 (2^(-1022+53)) so any normal >= 2^-53 stays normal across
+// intermediate steps and any smaller value underflows directly to signed 0 without
+// double rounding.
+globalThis.__rt.scalbn = (x, n) => {
+  n |= 0;
+  if (n === 0 || x === 0 || !Number.isFinite(x)) return x;
+  if (n > 1023) {
+    x *= 8.98846567431158e+307; // 2^1023
+    n -= 1023;
+    if (n > 1023) {
+      x *= 8.98846567431158e+307;
+      n -= 1023;
+      if (n > 1023) n = 1023;
+    }
+  } else if (n < -1022) {
+    x *= 2.0041683600089728e-292; // 2^-969
+    n += 969;
+    if (n < -1022) {
+      x *= 2.0041683600089728e-292;
+      n += 969;
+      if (n < -1022) n = -1022;
+    }
+  }
+  return x * Math.pow(2, n);
+};
+
+globalThis.__rt.scalbnf = (x, n) => {
+  n |= 0;
+  if (n === 0 || x === 0 || !Number.isFinite(x)) return Math.fround(x);
+  return Math.fround(x * Math.pow(2, n > 300 ? 300 : n < -300 ? -300 : n));
+};
+
+globalThis.__rt.ilogb = (x) => {
+  const mag = Math.abs(x);
+  if (mag === 0) return -2147483648;
+  if (!Number.isFinite(mag)) return 2147483647;
+  const dv = globalThis.__rt._num_dv;
+  dv.setFloat64(0, mag, false);
+  const hi = dv.getUint32(0, false);
+  const exp = (hi >>> 20) & 0x7ff;
+  if (exp !== 0) return (exp - 1023) | 0;
+  const fracHi = hi & 0xfffff;
+  if (fracHi !== 0) return (-1011 - Math.clz32(fracHi)) | 0;
+  return (-1043 - Math.clz32(dv.getUint32(4, false))) | 0;
+};
+
+globalThis.__rt.ilogbf = (x) => globalThis.__rt.ilogb(Math.fround(x));
+
 
 // TypedArray constructor table indexed by element kind tags 0..=7:
 // u8, i8, u16, i16, u32, i32, f32, f64.

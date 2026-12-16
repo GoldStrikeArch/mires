@@ -261,6 +261,74 @@ fn const_u64_of(func: &Func, table: &TypeTable, du: &DefUse, v: ValueId) -> Opti
     u64::try_from(mask(*bits, *bytes)).ok()
 }
 
+/// Checks whether `v` (tracing backward through `Copy`/`Move` hops to an `OpKind::Aggregate`)
+/// and all transitive `Move` aliases of every value on that chain have only non-mutating uses
+/// (plus an optional single `allowed_op`, such as the `StoreThrough` currently being lowered).
+fn unmutated_aggregate_chain(
+    func: &Func,
+    du: &DefUse,
+    op_uses: &[Vec<(RBlockId, usize)>],
+    term_used: &[bool],
+    start: ValueId,
+    allowed_op: Option<(RBlockId, usize)>,
+) -> Option<ValueId> {
+    let mut chain: Vec<ValueId> = Vec::with_capacity(4);
+    let mut cur = start;
+    let agg_val = loop {
+        if chain.len() >= 16 || chain.contains(&cur) {
+            return None;
+        }
+        chain.push(cur);
+        match du.def_kind(func, cur)? {
+            OpKind::Copy(prev) | OpKind::Move(prev) => cur = *prev,
+            OpKind::Aggregate { .. } => break cur,
+            _ => return None,
+        }
+    };
+
+    let mut visited: Vec<ValueId> = Vec::with_capacity(chain.len() * 2);
+    let mut queue: std::collections::VecDeque<ValueId> =
+        std::collections::VecDeque::with_capacity(chain.len() * 2);
+    for v in chain {
+        if !visited.contains(&v) {
+            visited.push(v);
+            queue.push_back(v);
+        }
+    }
+    while let Some(w) = queue.pop_front() {
+        if term_used.get(w.0 as usize).copied().unwrap_or(true) {
+            return None;
+        }
+        for &(u_bb, u_oi) in &op_uses[w.0 as usize] {
+            if allowed_op == Some((u_bb, u_oi)) {
+                continue;
+            }
+            let u_op = func.blocks[u_bb].op(u_oi)?;
+            match &u_op.kind {
+                OpKind::Copy(_)
+                | OpKind::Discriminant(_)
+                | OpKind::Field { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Move(_) => {
+                    let m_res = u_op.result?;
+                    if !visited.contains(&m_res) {
+                        if visited.len() >= 64 {
+                            return None;
+                        }
+                        visited.push(m_res);
+                        queue.push_back(m_res);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(agg_val)
+}
+
 fn peel_trivial_alias(func: &Func, du: &DefUse, mut v: ValueId) -> ValueId {
     for _ in 0..12 {
         match du.def_kind(func, v) {
@@ -270,17 +338,24 @@ fn peel_trivial_alias(func: &Func, du: &DefUse, mut v: ValueId) -> ValueId {
                 variant,
                 field,
             }) => {
-                let peeled_base = peel_trivial_alias(func, du, *base);
-                if let Some(OpKind::Aggregate {
-                    variant: agg_v,
-                    fields,
-                    ..
-                }) = du.def_kind(func, peeled_base)
+                // Only look through `Field(Aggregate)` when the aggregate chain cannot be mutated
+                // in place; otherwise a later `SetField` or `&mut` borrow invalidates the initial
+                // field value.
+                let (op_uses, term_used) = build_op_and_term_uses(func);
+                if let Some(peeled_base) =
+                    unmutated_aggregate_chain(func, du, &op_uses, &term_used, *base, None)
                 {
-                    if variant.unwrap_or(0) == *agg_v {
-                        if let Some(&fv) = fields.get(*field as usize) {
-                            v = fv;
-                            continue;
+                    if let Some(OpKind::Aggregate {
+                        variant: agg_v,
+                        fields,
+                        ..
+                    }) = du.def_kind(func, peeled_base)
+                    {
+                        if variant.unwrap_or(0) == *agg_v {
+                            if let Some(&fv) = fields.get(*field as usize) {
+                                v = fv;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1068,6 +1143,7 @@ fn decompose_byte_ptr_stores(
 
     let mut plans: Vec<StorePlan> = {
         let du = du_cache.get(func);
+        let mut op_term_uses = None;
         let mut plans: Vec<StorePlan> = Vec::new();
         for &bb in &cfg.doms.rpo {
             for (op_idx, op) in func.blocks[bb].plain_ops.iter().enumerate() {
@@ -1138,30 +1214,36 @@ fn decompose_byte_ptr_stores(
                             if (length as u32) * eb > 16 {
                                 continue;
                             }
-                            // Check if the array is a direct dominating `Aggregate` (zero ref type
-                            // needed), otherwise require `&elem_ty` for
+                            // Check if the array is a direct dominating unmutated `Aggregate`
+                            // (zero ref type needed), otherwise require `&elem_ty` for
                             // `BorrowView([ConstantIndex]) + Deref`.
                             let direct = if unwrap_steps.is_empty() {
-                                let peeled_v = peel_trivial_alias(func, du, *v);
-                                if let Some(OpKind::Aggregate { fields, .. }) =
-                                    du.def_kind(func, peeled_v)
-                                {
-                                    if fields.len() == length as usize
+                                let (op_uses, term_used) = op_term_uses
+                                    .get_or_insert_with(|| build_op_and_term_uses(func));
+                                unmutated_aggregate_chain(
+                                    func,
+                                    du,
+                                    op_uses,
+                                    term_used,
+                                    *v,
+                                    Some((bb, op_idx)),
+                                )
+                                .and_then(|peeled_v| {
+                                    let OpKind::Aggregate { fields, .. } =
+                                        du.def_kind(func, peeled_v)?
+                                    else {
+                                        return None;
+                                    };
+                                    (fields.len() == length as usize
                                         && fields.iter().all(|&f| {
                                             func.values[f].ty == element
                                                 && func.values[f].carrier == Carrier::Baseline
                                                 && du
                                                     .def_block(f)
                                                     .is_some_and(|db| cfg.doms.dominates(db, bb))
-                                        })
-                                    {
-                                        Some(fields.clone())
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
+                                        }))
+                                    .then(|| fields.clone())
+                                })
                             } else {
                                 None
                             };

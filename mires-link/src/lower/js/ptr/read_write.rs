@@ -300,7 +300,10 @@ impl<'a> JsCx<'a> {
             return self.soa_deref_write(layout, pointer.into_expr(), value);
         }
         if !is_slot_pointee(table, pointee) {
-            return self.write_indirect(pointee, pointer.into_expr(), value);
+            let ptr_expr = pointer.into_expr();
+            let mut stmts = super::super::emit::places::raw_slot_field_init_guards_expr(&ptr_expr);
+            stmts.extend(self.write_indirect(pointee, ptr_expr, value)?);
+            return Ok(stmts);
         }
         if let Some((element, _)) = self.flat_array_shape(pointee) {
             if self.opts.is_optimized() && !self.byte_views.raw_byte_derefs() {
@@ -348,6 +351,9 @@ impl<'a> JsCx<'a> {
                 Err(raw_slot) => {
                     let (mut stmts, element) =
                         peel_seq_stmts(SlotExpr::from_expr(raw_slot).element(self));
+                    stmts.extend(super::super::emit::places::raw_slot_field_init_guards_expr(
+                        &element,
+                    ));
                     stmts.extend(self.write_indirect(pointee, element, value)?);
                     return Ok(stmts);
                 }
@@ -361,6 +367,11 @@ impl<'a> JsCx<'a> {
             }
         }
         let (mut stmts, target) = slot.element_target(self);
+        if let jsast::AssignTarget::Member(parent, _) = &target {
+            stmts.extend(super::super::emit::places::raw_slot_parent_init_guards(
+                parent.as_ref(),
+            ));
+        }
         stmts.push(jsast::assign_stmt(target, value));
         Ok(stmts)
     }

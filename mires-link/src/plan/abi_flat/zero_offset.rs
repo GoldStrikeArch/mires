@@ -31,6 +31,10 @@ pub(super) struct ZeroOffsetContext<'a, F> {
     pub pinned_by_tracked_caller: &'a BTreeSet<ItemId>,
     pub chunked: bool,
     pub native_vec_enabled: bool,
+    /// True when Stage 6 `hoist_consts::pool_small_slice_consts` may pack `1..=SLICE_POOL_MAX_ELEMS`
+    /// constant arrays into a shared pool buffer at non-zero `$o`, invalidating `off === 0` on
+    /// small constant slices.
+    pub slice_pooling_possible: bool,
 }
 
 /// Identifies one slice position eligible for whole-program zero-offset (`off === 0`)
@@ -78,6 +82,7 @@ struct OffZeroBody<'a> {
     item: ItemId,
     trust_own_params: bool,
     native_vec_enabled: bool,
+    slice_pooling_possible: bool,
     func: &'a Func,
     types: &'a TypeTable,
     calls: Vec<(ItemId, &'a [ValueId])>,
@@ -373,6 +378,7 @@ fn collect_one_body<'a>(
     pinned_by_tracked_caller: &BTreeSet<ItemId>,
     chunked: bool,
     native_vec_enabled: bool,
+    slice_pooling_possible: bool,
     clone_sources: &FastSet<&str>,
     recursive_callees: &FastSet<ItemId>,
     plan: &PlannedAbi,
@@ -455,6 +461,7 @@ fn collect_one_body<'a>(
                 func.item,
                 trust_own_params,
                 native_vec_enabled,
+                slice_pooling_possible,
                 ret_mode,
                 func,
                 types,
@@ -518,6 +525,7 @@ fn collect_one_body<'a>(
                 clone_item,
                 trust_own_params,
                 native_vec_enabled,
+                slice_pooling_possible,
                 clone_ret_mode,
                 func,
                 types,
@@ -588,6 +596,7 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
     let pinned_by_tracked_caller = ctx.pinned_by_tracked_caller;
     let chunked = ctx.chunked;
     let native_vec_enabled = ctx.native_vec_enabled;
+    let slice_pooling_possible = ctx.slice_pooling_possible;
     let run_one = |item: &BodyWorkItem<'a, '_>| {
         collect_one_body(
             item,
@@ -597,6 +606,7 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
             pinned_by_tracked_caller,
             chunked,
             native_vec_enabled,
+            slice_pooling_possible,
             &clone_sources,
             recursive_callees,
             plan,
@@ -1014,6 +1024,10 @@ fn slice_element_ty(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
 }
 
 fn array_ref_element_ty(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
+    array_ref_info(types, ty).map(|(elem, _, is_raw)| (elem, is_raw))
+}
+
+fn array_ref_info(types: &TypeTable, ty: TypeId) -> Option<(TypeId, u64, bool)> {
     let desc = types.get(ty)?;
     let peeled_desc = if desc.js.peeled == ty {
         desc
@@ -1032,9 +1046,60 @@ fn array_ref_element_ty(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)>
         types.get(p_desc.js.peeled)?
     };
     match p_peeled.kind {
-        TypeKind::Array { element, .. } => Some((element, is_raw)),
+        TypeKind::Array { element, length } => Some((element, length, is_raw)),
         _ => None,
     }
+}
+
+#[inline]
+fn is_poolable_const_len(len: u64) -> bool {
+    len >= 1 && len <= crate::link::SLICE_POOL_MAX_ELEMS as u64
+}
+
+/// Conservatively checks whether `v` may originate from a module-level `ItemKind::Const` array
+/// whose slice representation could be repacked by Stage 6 `hoist_consts::pool_small_slice_consts`
+/// to a non-zero `$o`.
+fn may_originate_from_const_array(body: &OffZeroBody<'_>, mut v: ValueId) -> bool {
+    for _ in 0..8 {
+        if body.param_index(v).is_some() {
+            // A function parameter received a bare array reference (`$msb$h...`), never a slice
+            // literal `{ $b: $msb$h..., $o: 0, $l: N }`, so slice pooling disqualifies it.
+            return false;
+        }
+        let Some((bi, oi)) = body.value_def(v) else {
+            return true;
+        };
+        let Some(op) = body.func.blocks[bi].op(oi) else {
+            return true;
+        };
+        match &op.kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                v: src,
+                ..
+            } => v = *src,
+            OpKind::Const(_) => return true,
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(src),
+                path,
+                ..
+            } if path.is_empty() || path.as_slice() == [Proj::Deref] => v = *src,
+            OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::Aggregate { .. }
+            | OpKind::Call { .. }
+            | OpKind::SliceView { .. } => return false,
+            _ => return true,
+        }
+    }
+    true
 }
 
 fn ptr_pointee_ty(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
@@ -1087,6 +1152,7 @@ fn build_off_zero_body<'a>(
     item: ItemId,
     trust_own_params: bool,
     native_vec_enabled: bool,
+    slice_pooling_possible: bool,
     ret_mode: RetZeroMode,
     func: &'a Func,
     types: &'a TypeTable,
@@ -1285,6 +1351,7 @@ fn build_off_zero_body<'a>(
         item,
         trust_own_params,
         native_vec_enabled,
+        slice_pooling_possible,
         func,
         types,
         calls,
@@ -1385,8 +1452,18 @@ fn value_is_zero_offset_slice(
     match &op.kind {
         OpKind::Copy(src) | OpKind::Move(src) => bitset_contains(slice_bits, *src),
         OpKind::Const(tree) => match tree {
-            ConstTree::Slice(_) | ConstTree::SliceAddress { .. } => true,
-            ConstTree::Reference(inner) => matches!(inner.as_ref(), ConstTree::Slice(_)),
+            ConstTree::Slice(elems) => {
+                !body.slice_pooling_possible || !is_poolable_const_len(elems.len() as u64)
+            }
+            ConstTree::SliceAddress { length, .. } => {
+                !body.slice_pooling_possible || !is_poolable_const_len(*length)
+            }
+            ConstTree::Reference(inner) => match inner.as_ref() {
+                ConstTree::Slice(elems) => {
+                    !body.slice_pooling_possible || !is_poolable_const_len(elems.len() as u64)
+                }
+                _ => false,
+            },
             ConstTree::StaticSlice { start: 0, .. } => true,
             _ => false,
         },
@@ -1430,11 +1507,16 @@ fn value_is_zero_offset_slice(
                 slice_element_ty(types, *from).is_some() && bitset_contains(slice_bits, *src)
             }
             CastKind::PointerCoercion => {
-                if let (Some((arr_elem, is_raw)), Some(slice_elem)) = (
-                    array_ref_element_ty(types, *from),
-                    slice_element_ty(types, *to),
-                ) {
+                if let (Some((arr_elem, arr_len, is_raw)), Some(slice_elem)) =
+                    (array_ref_info(types, *from), slice_element_ty(types, *to))
+                {
                     if types.peeled(arr_elem) == types.peeled(slice_elem) {
+                        if body.slice_pooling_possible
+                            && is_poolable_const_len(arr_len)
+                            && may_originate_from_const_array(body, *src)
+                        {
+                            return false;
+                        }
                         return !is_raw
                             || types.is_zst(arr_elem)
                             || bitset_contains(ptr_bits, *src);
@@ -1470,8 +1552,12 @@ fn value_is_zero_offset_slice(
                 return false;
             };
             if types.pointer_form(ptr_ty) == Some(PointerForm::Thin)
-                && array_ref_element_ty(types, ptr_ty)
-                    .is_some_and(|(ae, _)| types.peeled(ae) == types.peeled(slice_elem))
+                && array_ref_info(types, ptr_ty).is_some_and(|(ae, arr_len, _)| {
+                    types.peeled(ae) == types.peeled(slice_elem)
+                        && (!body.slice_pooling_possible
+                            || !is_poolable_const_len(arr_len)
+                            || !may_originate_from_const_array(body, *ptr))
+                })
             {
                 return true;
             }
@@ -1536,7 +1622,7 @@ fn value_is_zero_offset_ptr(
 
     match &op.kind {
         OpKind::Copy(src) | OpKind::Move(src) => bitset_contains(ptr_bits, *src),
-        OpKind::Const(ConstTree::Address(_)) => true,
+        OpKind::Const(ConstTree::Address(_)) => !body.slice_pooling_possible,
         OpKind::Const(ConstTree::Global {
             target: GlobalReference::Static(_),
             offset: 0,
@@ -1598,7 +1684,10 @@ fn value_is_zero_offset_ptr(
                 (Root::Value(val), []) => body.func.ty(*val).is_some_and(|t| {
                     matches!(
                         types.get(types.peeled(t)).map(|d| &d.kind),
-                        Some(TypeKind::Array { .. })
+                        Some(TypeKind::Array { length, .. })
+                            if !body.slice_pooling_possible
+                                || !is_poolable_const_len(*length)
+                                || !may_originate_from_const_array(body, *val)
                     )
                 }),
                 (
@@ -1623,7 +1712,11 @@ fn value_is_zero_offset_ptr(
                     }],
                 ) => body.func.ty(*src).is_some_and(|t| {
                     (types.pointer_form(t) == Some(PointerForm::Thin)
-                        && array_ref_element_ty(types, t).is_some())
+                        && array_ref_info(types, t).is_some_and(|(_, arr_len, _)| {
+                            !body.slice_pooling_possible
+                                || !is_poolable_const_len(arr_len)
+                                || !may_originate_from_const_array(body, *src)
+                        }))
                         || (slice_element_ty(types, t).is_some()
                             && bitset_contains(slice_bits, *src))
                 }),

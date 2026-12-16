@@ -47,6 +47,7 @@ mod facades;
 // `ReprBlock`, which is defined beside the sidecar it is rendered into.
 pub(crate) mod compile;
 mod hoist_consts;
+pub(crate) use hoist_consts::SLICE_POOL_MAX_ELEMS;
 pub(crate) mod partition;
 /// The initialization order of module level bindings, and the two-step form of a cycle of statics.
 mod statics;

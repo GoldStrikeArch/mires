@@ -120,8 +120,8 @@ use super::witness::{
 };
 use gvn::LenOrigin;
 use iv::{width_max, Iv};
-pub(super) use metadata::is_slice_pointer;
 use metadata::is_vec_len_preserving_call;
+pub(super) use metadata::{is_slice_pointer, same_slice_or_str_pointer};
 use signed::SignedAnalysis;
 
 /// What the narrow range pass proved in one function.
@@ -1142,4 +1142,323 @@ struct Analysis {
     ret_vec_elem_len: BTreeMap<ValueId, (ValueId, ItemId)>,
     /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
     mode: RangeMode,
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::FuncBuilder;
+    use crate::jir::semantic::{AbiSignature, InlineHint, Signature};
+    use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm};
+    use crate::opt::witness;
+
+    const O: OriginId = OriginId(0);
+    const U32: TypeId = TypeId(1);
+    const I32: TypeId = TypeId(2);
+    const BOOL: TypeId = TypeId(3);
+    const U8: TypeId = TypeId(4);
+    const SLICE_U8: TypeId = TypeId(5);
+    const REF_SLICE_U8: TypeId = TypeId(6);
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn make_table() -> TypeTable {
+        let mut t = TypeTable::new();
+        let sized = LayoutFacts::unknown(true);
+        for (id, signed, width) in [
+            (U32, false, IntWidth::W32),
+            (I32, true, IntWidth::W32),
+            (U8, false, IntWidth::W8),
+        ] {
+            let mut js = base_js(id);
+            js.int = Some(IntFacts { signed, width });
+            t.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer { signed, width },
+                layout: sized,
+                js,
+            });
+        }
+        t.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: sized,
+            js: base_js(BOOL),
+        });
+        t.insert(TypeDescriptor {
+            id: SLICE_U8,
+            name: None,
+            kind: TypeKind::Slice(U8),
+            layout: LayoutFacts::default(),
+            js: base_js(SLICE_U8),
+        });
+        let mut ref_js = base_js(REF_SLICE_U8);
+        ref_js.pointer_form = Some(PointerForm::FatSlice);
+        t.insert(TypeDescriptor {
+            id: REF_SLICE_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            layout: sized,
+            js: ref_js,
+        });
+        t
+    }
+
+    fn make_builder(args: Vec<TypeId>, result: TypeId) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 0,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: args,
+                result,
+            },
+        )
+    }
+
+    #[test]
+    fn nonneg_i31_u32_values_skips_when_only_non_u32_ops_exist() {
+        let table = make_table();
+        let interns = Interns::default();
+        let mut b = make_builder(vec![I32, I32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let a = b.param(I32, O);
+        let c = b.param(I32, O);
+        // Only signed i32 arithmetic + a plain u32 Const (no u32 Binary/Cast/Intrinsic).
+        let _sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: a,
+                r: c,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        let five = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(five)));
+        let func = b.finish();
+
+        let smi = nonneg_i31_u32_values(&func, &table, &interns);
+        assert!(
+            smi.is_empty(),
+            "has_candidate must ignore non-u32 ops and fast-return empty"
+        );
+    }
+
+    #[test]
+    fn downward_loop_switch_fold_rolls_back_when_backedge_would_vanish() {
+        let table = make_table();
+        let mut b = make_builder(vec![REF_SLICE_U8], U32);
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE_U8, O);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE_U8,
+            },
+            U32,
+            O,
+        );
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, O);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![len])));
+
+        let zero = b.op(
+            header,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        let nz = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Ne,
+                l: i,
+                r: zero,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: nz,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let i1 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let lt = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i1,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Assert {
+                cond: lt,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    index: i1,
+                    length: len,
+                },
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        // A foldable switch on the backedge: folding it to `Goto(exit)` removes `header`'s
+        // backedge, which would invalidate the `DownwardLoop` witness unless `cfg_still_valid`
+        // rolls back the switch fold.
+        let dead_cmp = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: zero,
+                r: one,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            body,
+            RTerm::Switch {
+                scrut: dead_cmp,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(header, vec![i1]))],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        b.terminate(exit, RTerm::Return(Some(zero)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-range verifies");
+
+        let mut witnesses = Vec::new();
+        let stats = run(&mut func, &table, &mut witnesses);
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "downward-loop bounds check must be proved and removed"
+        );
+        assert!(
+            witnesses.iter().any(|w| matches!(
+                w,
+                Witness::BoundsRemoved {
+                    fact: BoundsFact::DownwardLoop { .. },
+                    ..
+                }
+            )),
+            "expected DownwardLoop witness, got {witnesses:?}"
+        );
+        assert!(
+            matches!(func.blocks[body].term, RTerm::Switch { .. }),
+            "backedge switch fold must be rolled back by ProtectedBoundsInfo::cfg_still_valid"
+        );
+        witness::check_all(&witnesses, &func, &table)
+            .expect("all range witnesses must verify after rollback");
+    }
+
+    #[test]
+    fn protected_bounds_info_cfg_still_valid_rejects_broken_downward_header() {
+        let mut b = make_builder(vec![], U32);
+        let entry = FuncBuilder::ENTRY;
+        let middle = b.block();
+        let exit = b.block();
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(middle)));
+        b.terminate(middle, RTerm::Goto(BlockTarget::bare(exit)));
+        b.terminate(exit, RTerm::Return(Some(zero)));
+        let func = b.finish();
+
+        // `middle` has an entry predecessor but no backedge (`!has_back`).
+        let no_back = ProtectedBoundsInfo {
+            values: BTreeSet::new(),
+            guard_blocks: BTreeSet::new(),
+            blocks: BTreeSet::from([middle]),
+            downward_headers: BTreeSet::from([middle]),
+            dominance_pairs: Vec::new(),
+        };
+        assert!(!no_back.cfg_still_valid(&func));
+
+        // `entry` has neither backedge nor non-dominated entry predecessor (`!has_entry`).
+        let no_entry = ProtectedBoundsInfo {
+            values: BTreeSet::new(),
+            guard_blocks: BTreeSet::new(),
+            blocks: BTreeSet::from([entry]),
+            downward_headers: BTreeSet::from([entry]),
+            dominance_pairs: Vec::new(),
+        };
+        assert!(!no_entry.cfg_still_valid(&func));
+    }
 }

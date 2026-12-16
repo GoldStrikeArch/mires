@@ -1830,3 +1830,41 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
   return 0;
 };
 
+// strlen(p): C `strlen` for `core::ffi::CStr::from_ptr` (returns byte count up to first NUL).
+globalThis.__rt.strlen = (p) => {
+  if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
+    p = globalThis.__rt.resolve_addr(p, 1);
+  }
+  if (p === null || typeof p !== "object" || p.$b === undefined) {
+    throw __rt.abort_error(new Error("mires: `strlen` through a pointer that names no buffer"));
+  }
+  const b = p.$b;
+  const o = p.$o;
+  if (typeof o === "string") {
+    const v = Object.prototype.hasOwnProperty.call(b, o) ? b[o] : undefined;
+    if (v === undefined) {
+      throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+    }
+    if ((v & 255) === 0) return 0;
+    throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+  }
+  if (p.$s === undefined && p.$w === undefined && typeof o === "number") {
+    const len = b.length;
+    if (typeof len === "number" && o >= 0) {
+      for (let i = o; i < len; i++) {
+        if ((b[i] & 255) === 0) return i - o;
+      }
+      throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+    }
+  }
+  for (let i = 0; ; i++) {
+    const v = p.$s !== undefined
+      ? globalThis.__rt.read_byte({ $b: b, $o: o + i, $s: p.$s }, false)
+      : globalThis.__rt.read_byte_at(b, o + i, false);
+    if (v === undefined) {
+      throw __rt.abort_error(new Error("mires: `strlen` read past end of buffer without finding NUL"));
+    }
+    if ((v & 255) === 0) return i;
+  }
+};
+

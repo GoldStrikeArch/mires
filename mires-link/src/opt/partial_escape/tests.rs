@@ -6095,4 +6095,157 @@ mod unit {
             "negative signed offset `-4i32` must NOT rewrite"
         );
     }
+
+    #[test]
+    fn copy_elide_never_replaces_mutably_borrowed_fieldless_aggregate_with_fresh_none() {
+        // Regression (`kurbo::bezpath::BezPath::control_box`):
+        //   cbox = Aggregate(Option::None)
+        //   bv   = BorrowView(cbox, [], mutable: true)
+        //   call mutate(bv)   // updates `cbox` in place to `Some(pair)`
+        //   out  = Copy(cbox) // MUST NOT be rewritten into fresh `Aggregate(Option::None)`!
+        const OPT_PAIR: TypeId = TypeId(90);
+        const MUT_OPT: TypeId = TypeId(91);
+        const UNIT_TY: TypeId = TypeId(92);
+
+        let mut tbl = table();
+        let mut opt_js = js(OPT_PAIR, Vec::new(), true);
+        opt_js.needs_clone = true;
+        opt_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        tbl.insert(descriptor(
+            OPT_PAIR,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 90,
+                },
+                args: vec![PAIR],
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(1),
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: PAIR,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            opt_js,
+        ));
+        tbl.insert(descriptor(
+            MUT_OPT,
+            TypeKind::Reference {
+                pointee: OPT_PAIR,
+                mutable: true,
+            },
+            js(MUT_OPT, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            UNIT_TY,
+            TypeKind::Tuple(Vec::new()),
+            js(UNIT_TY, Vec::new(), false),
+        ));
+
+        let callee = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        let build = |hash: u64, via_copy: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: OPT_PAIR,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cbox0 = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: OPT_PAIR,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                OPT_PAIR,
+                NO_ORIGIN,
+            );
+            let target = if via_copy {
+                b.op(entry, OpKind::Copy(cbox0), OPT_PAIR, NO_ORIGIN)
+            } else {
+                cbox0
+            };
+            let bv = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(target),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_OPT,
+                NO_ORIGIN,
+            );
+            let _ = b.op(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee,
+                        link_name: StrId(0),
+                    },
+                    args: vec![bv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                UNIT_TY,
+                NO_ORIGIN,
+            );
+            let snap = b.op(entry, OpKind::Copy(target), OPT_PAIR, NO_ORIGIN);
+            b.terminate(entry, RTerm::Return(Some(snap)));
+            b.finish()
+        };
+
+        for (case_idx, via_copy) in [(91, false), (92, true)] {
+            let mut func = build(case_idx, via_copy);
+            func.verify(&tbl).expect("pre verify");
+            let _ = run(&mut func, &tbl);
+            func.verify(&tbl).expect("post verify");
+            // `Return` must still return the result of `Copy`/`Move` of `target`, NEVER a freshly
+            // fabricated `Aggregate(None)` that discards the in-place mutation through `bv`!
+            let RTerm::Return(Some(ret_v)) = func.blocks[FuncBuilder::ENTRY].term else {
+                panic!("expected Return(Some(_))");
+            };
+            let ret_op = func.blocks[FuncBuilder::ENTRY]
+                .plain_ops
+                .iter()
+                .find(|op| op.result == Some(ret_v))
+                .expect("return value defined in entry");
+            assert!(
+                !matches!(ret_op.kind, OpKind::Aggregate { ref fields, .. } if fields.is_empty()),
+                "mutated fieldless aggregate (via_copy={via_copy}) must NOT be rematerialized as fresh None: {:?}",
+                ret_op.kind
+            );
+        }
+    }
 }

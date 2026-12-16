@@ -756,7 +756,7 @@ impl Analysis {
                 }
             }
             OpKind::Deref(ptr) => self
-                .const_array_element_interval(func, ctx.arena_facts, *ptr, max)
+                .const_array_element_interval(func, table, ctx.arena_facts, *ptr, max)
                 .or(top),
             OpKind::Cast {
                 kind: CastKind::IntToInt,

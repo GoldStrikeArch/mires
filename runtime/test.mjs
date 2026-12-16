@@ -1081,3 +1081,37 @@ test("ptr_eq matches boxed aggregate pointer against field-slot pointer carrying
     }
   }
 });
+
+test("scalbn/scalbnf/ilogb/ilogbf handle normals, subnormals, signed zero, inf, and extreme exponents", () => {
+  const rt = makeRuntime();
+  assert.equal(rt.scalbn(3.0, 4), 48.0);
+  assert.equal(rt.scalbn(-3.0, 4), -48.0);
+  assert.equal(Object.is(rt.scalbn(-0.0, 4), -0.0), true);
+  assert.equal(rt.scalbn(1.0, 2147483647), Infinity);
+  assert.equal(Object.is(rt.scalbn(1.0, -2147483648), 0.0), true);
+  assert.equal(Object.is(rt.scalbn(-1.0, -2147483648), -0.0), true);
+  assert.equal(rt.scalbn(5e-324, 1074), 1.0);
+  assert.equal(rt.scalbn(Number.MAX_VALUE, -1023), 2 - Math.pow(2, -52));
+  assert.equal(rt.scalbn(Number.MAX_VALUE, -2097), 1e-323);
+  assert.equal(Number.isNaN(rt.scalbn(NaN, 100)), true);
+  // Zero double-rounding on normal -> subnormal boundary
+  assert.equal(rt.scalbn(1.5, -1074), 1e-323);
+  assert.equal(rt.scalbn(2.5, -1074), 1e-323);
+
+  assert.equal(rt.scalbnf(3.0, 4), 48.0);
+  assert.equal(Object.is(rt.scalbnf(-0.0, 4), -0.0), true);
+  assert.equal(rt.scalbnf(Math.fround(3.4028235e38), 1), Infinity);
+  assert.equal(Object.is(rt.scalbnf(Math.fround(1.4012985e-45), -1), 0.0), true);
+  assert.equal(Object.is(rt.scalbnf(Math.fround(-1.4012985e-45), -1), -0.0), true);
+
+  assert.equal(rt.ilogb(1.0), 0);
+  assert.equal(rt.ilogb(-32.0), 5);
+  assert.equal(rt.ilogb(0.5), -1);
+  assert.equal(rt.ilogb(5e-324), -1074);
+  assert.equal(rt.ilogb(2.225073858507201e-308), -1023);
+  assert.equal(rt.ilogb(Infinity), 2147483647);
+  assert.equal(rt.ilogb(-Infinity), 2147483647);
+  assert.equal(rt.ilogb(0.0), -2147483648);
+  assert.equal(rt.ilogbf(Math.fround(1.4012985e-45)), -149);
+  assert.equal(rt.ilogbf(Math.fround(32.0)), 5);
+});

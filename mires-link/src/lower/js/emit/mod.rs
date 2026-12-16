@@ -29,7 +29,7 @@ mod byte_view;
 mod i128;
 mod i64;
 mod ops;
-mod places;
+pub(in crate::lower::js) mod places;
 mod sentinel;
 mod terms;
 
@@ -538,9 +538,10 @@ impl<'a> JsCx<'a> {
             {
                 for cell in start_cells {
                     let cell_name = self.cell_name(cell)?;
+                    let cell_ty = self.cell_ty(cell)?;
                     out.push(jsast::assign_stmt(
                         jsast::AssignTarget::ident(cell_name),
-                        jsast::array(Vec::new()),
+                        super::boxed_cell_empty_init(self.table, cell_ty),
                     ));
                 }
             }
@@ -557,9 +558,10 @@ impl<'a> JsCx<'a> {
                     {
                         for cell in cells {
                             let cell_name = self.cell_name(cell)?;
+                            let cell_ty = self.cell_ty(cell)?;
                             out.push(jsast::assign_stmt(
                                 jsast::AssignTarget::ident(cell_name),
-                                jsast::array(Vec::new()),
+                                super::boxed_cell_empty_init(self.table, cell_ty),
                             ));
                         }
                     }

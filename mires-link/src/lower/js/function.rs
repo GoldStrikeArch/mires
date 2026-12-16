@@ -799,7 +799,7 @@ fn lower_body_regions(
         }
         let init = (cx.cell_boxed(*cell)
             && !cx.state.boxed_cell_inits.prelude_elided.contains(cell))
-        .then(|| jsast::array(Vec::new()));
+        .then(|| super::boxed_cell_empty_init(cx.table, cx.func.cells[*cell].ty));
         declarations.push((name.clone(), init));
     }
     for info in cx.pair_arrays().arrays.values() {
