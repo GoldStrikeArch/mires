@@ -14373,3 +14373,1979 @@ fn in_place_mutated_value_and_cell_are_never_zero_dep_cached() {
         );
     }
 }
+
+// =================================================================================================
+// Phase 5.1B: Linker-Driven Direct-DOM Island Classification & Hook Rewriting Tests
+// =================================================================================================
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "shared PreAbi JIR-R fixture builder for Direct-DOM island tests"
+)]
+mod island_tests {
+    use super::*;
+    use crate::jir::repr::{RBlockId, ThrowingOpKind};
+    use mires_marker_abi::block::Block;
+
+    const REF_STR: TypeId = TypeId(80);
+    const STR_TY: TypeId = TypeId(81);
+
+    struct IslandFixture {
+        interns: Interns,
+        table: BTreeMap<JsName, LinkItem>,
+        funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        live: BTreeSet<JsName>,
+        items: ItemIndex,
+        next_hash: u64,
+        next_ty: u128,
+        // Common interned strings/bytes
+        s_objlit: StrId,
+        s_arrlit: StrId,
+        s_propget: StrId,
+        s_propset: StrId,
+        s_vecarr: StrId,
+        s_null: StrId,
+        s_erase: StrId,
+        s_once: StrId,
+        s_callback1: StrId,
+        s_typeof: StrId,
+        s_type: StrId,
+        s_key: StrId,
+        s_ref: StrId,
+        s_props: StrId,
+        s_children: StrId,
+        s_provider: StrId,
+        s_dispatch_marker: StrId,
+        // Runtime ItemIds
+        dispatch_id: ItemId,
+        run_pure_id: ItemId,
+        run_hybrid_id: ItemId,
+        rt_id: ItemId,
+        reg_raw_id: ItemId,
+    }
+
+    impl IslandFixture {
+        fn new() -> Self {
+            let mut interns = base_interns();
+            let plain_js = |id: TypeId| JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: STR_TY,
+                name: None,
+                kind: TypeKind::Str,
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+                js: plain_js(STR_TY),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: REF_STR,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: STR_TY,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: plain_js(REF_STR),
+            });
+
+            let s_objlit = interns.intern_str(HostIntrinsic::ObjLit.section_name());
+            let s_arrlit = interns.intern_str(HostIntrinsic::ArrLit.section_name());
+            let s_propget = interns.intern_str(HostIntrinsic::PropGet.section_name());
+            let s_propset = interns.intern_str(HostIntrinsic::PropSet.section_name());
+            let s_vecarr = interns.intern_str(HostIntrinsic::VecArr.section_name());
+            let s_null = interns.intern_str(HostIntrinsic::Null.section_name());
+            let s_erase = interns.intern_str(HostIntrinsic::Erase.section_name());
+            let s_once = interns.intern_str(HostIntrinsic::Once.section_name());
+            let s_callback1 = interns.intern_str(HostIntrinsic::Callback1.section_name());
+            let s_typeof = interns.intern_str("$$typeof");
+            let s_type = interns.intern_str("type");
+            let s_key = interns.intern_str("key");
+            let s_ref = interns.intern_str("ref");
+            let s_props = interns.intern_str("props");
+            let s_children = interns.intern_str("children");
+            let s_provider = interns.intern_str("Provider");
+            let s_dispatch_marker = interns.intern_str("__mires_dom_island_dispatch_v1");
+
+            let mut fx = Self {
+                interns,
+                table: BTreeMap::new(),
+                funcs: BTreeMap::new(),
+                live: BTreeSet::new(),
+                items: ItemIndex::new(),
+                next_hash: 5000,
+                next_ty: 500,
+                s_objlit,
+                s_arrlit,
+                s_propget,
+                s_propset,
+                s_vecarr,
+                s_null,
+                s_erase,
+                s_once,
+                s_callback1,
+                s_typeof,
+                s_type,
+                s_key,
+                s_ref,
+                s_props,
+                s_children,
+                s_provider,
+                s_dispatch_marker,
+                dispatch_id: mk_id(9001),
+                run_pure_id: mk_id(9002),
+                run_hybrid_id: mk_id(9003),
+                rt_id: mk_id(9004),
+                reg_raw_id: mk_id(9005),
+            };
+            fx.install_runtime();
+            fx
+        }
+
+        fn alloc_id(&mut self) -> ItemId {
+            let h = self.next_hash;
+            self.next_hash += 1;
+            mk_id(h)
+        }
+
+        fn alloc_closure_ty(&mut self, item: ItemId) -> TypeId {
+            let id = TypeId(self.next_ty);
+            self.next_ty += 1;
+            self.interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: item.definition,
+                    upvars: Vec::new(),
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::zst(),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            id
+        }
+
+        fn register_closure_item(&mut self, name: &str, ty: TypeId, def: DefinitionId) -> ItemId {
+            let item = ItemId {
+                definition: def,
+                instantiation: ty.0,
+            };
+            self.items.insert(
+                item,
+                ItemEntry {
+                    name: name.to_owned(),
+                    params: Some(1),
+                    result: Some(JS_VAL),
+                    arguments: vec![ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: true,
+                    standard: None,
+                },
+            );
+            item
+        }
+
+        fn add_fn(&mut self, name: &str, id: ItemId, func: Func, refs: &[&str]) {
+            let verified = func
+                .into_verified::<PreAbi>(&self.interns.types)
+                .unwrap_or_else(|e| panic!("fixture fn `{name}` failed PreAbi verify: {e:?}"));
+            let js_name = JsName::from(name);
+            self.table
+                .insert(js_name.clone(), mk_item(name, id, &self.interns, refs));
+            self.funcs.insert(js_name.clone(), Ok(verified));
+            self.live.insert(js_name);
+        }
+
+        fn sync_all_interns(&mut self) {
+            for item in self.table.values_mut() {
+                item.jir.use_interns(self.interns.clone());
+            }
+        }
+
+        fn extern_call_bytes(&mut self, module: &str, name: &str) -> mires_object::jir::BytesId {
+            self.interns.intern_bytes(&encode_extern(module, name))
+        }
+
+        fn extern_get_module_bytes(
+            &mut self,
+            module: &str,
+            name: &str,
+        ) -> mires_object::jir::BytesId {
+            let encoded = Descriptor {
+                op: JsOp::Get {
+                    root: MemberRoot::Module(ModuleSpecifier::new(module).unwrap()),
+                    return_kind: ReturnKind::Plain,
+                },
+                name: name.to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn extern_method_bytes(&mut self, name: &str) -> mires_object::jir::BytesId {
+            let encoded = Descriptor {
+                op: JsOp::Method {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                name: name.to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn block_bytes(&mut self, js: &str, slots: usize) -> mires_object::jir::BytesId {
+            let encoded = Block {
+                text: js.to_owned(),
+                slots,
+            }
+            .encode();
+            let body = encoded
+                .strip_prefix(mires_marker_abi::block::PREFIX)
+                .unwrap();
+            self.interns.intern_bytes(body.as_bytes())
+        }
+
+        fn emit_marker(
+            &self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            section: StrId,
+            args: Vec<ValueId>,
+            ret_ty: TypeId,
+            salt: u64,
+        ) -> ValueId {
+            let def = synthetic_def(salt);
+            b.op(
+                bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: def,
+                            instantiation: 0,
+                        },
+                        link_name: section,
+                    },
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section,
+                        def,
+                        helpers: Vec::new(),
+                    }),
+                },
+                ret_ty,
+                O,
+            )
+        }
+
+        fn emit_extern(
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            bytes: mires_object::jir::BytesId,
+            link_name: StrId,
+            args: Vec<ValueId>,
+            ret_ty: Option<TypeId>,
+            salt: u64,
+        ) -> Option<ValueId> {
+            let kind = OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(salt),
+                        instantiation: 0,
+                    },
+                    link_name,
+                },
+                args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+            };
+            if let Some(ty) = ret_ty {
+                Some(b.op(bb, kind, ty, O))
+            } else {
+                b.effect(bb, kind, O);
+                None
+            }
+        }
+
+        fn emit_direct(
+            &self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            item: ItemId,
+            link_name: StrId,
+            args: Vec<ValueId>,
+            ret_ty: TypeId,
+        ) -> ValueId {
+            b.op(
+                bb,
+                OpKind::Call {
+                    callee: RCallee::Direct { item, link_name },
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ret_ty,
+                O,
+            )
+        }
+
+        fn emit_react_el(
+            &mut self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            el_type: ValueId,
+            props: ValueId,
+        ) -> ValueId {
+            let null_v = self.emit_marker(b, bb, self.s_null, vec![], JS_VAL, 701);
+            let k_typeof = b.op(bb, OpKind::Const(ConstTree::Str(self.s_typeof)), REF_STR, O);
+            let k_type = b.op(bb, OpKind::Const(ConstTree::Str(self.s_type)), REF_STR, O);
+            let k_key = b.op(bb, OpKind::Const(ConstTree::Str(self.s_key)), REF_STR, O);
+            let k_ref = b.op(bb, OpKind::Const(ConstTree::Str(self.s_ref)), REF_STR, O);
+            let k_props = b.op(bb, OpKind::Const(ConstTree::Str(self.s_props)), REF_STR, O);
+            self.emit_marker(
+                b,
+                bb,
+                self.s_objlit,
+                vec![
+                    k_typeof, null_v, k_type, el_type, k_key, null_v, k_ref, null_v, k_props, props,
+                ],
+                JS_VAL,
+                702,
+            )
+        }
+
+        fn emit_host_el(
+            &mut self,
+            b: &mut FuncBuilder,
+            bb: RBlockId,
+            tag: &str,
+            children: Option<ValueId>,
+        ) -> ValueId {
+            let s_tag = self.interns.intern_str(tag);
+            let tag_str = b.op(bb, OpKind::Const(ConstTree::Str(s_tag)), REF_STR, O);
+            let erased_tag = self.emit_marker(b, bb, self.s_erase, vec![tag_str], JS_VAL, 703);
+            let props = if let Some(ch) = children {
+                let k_ch = b.op(
+                    bb,
+                    OpKind::Const(ConstTree::Str(self.s_children)),
+                    REF_STR,
+                    O,
+                );
+                self.emit_marker(b, bb, self.s_objlit, vec![k_ch, ch], JS_VAL, 704)
+            } else {
+                self.emit_marker(b, bb, self.s_objlit, vec![], JS_VAL, 705)
+            };
+            self.emit_react_el(b, bb, erased_tag, props)
+        }
+
+        /// Adds an exported wrapper calling `dom_island_dispatch(raw_props, body_fn, 0)` where
+        /// `body_fn` is wrapped in either `Once(Callback1(body_clos))` or direct `Callback1`.
+        fn add_exported_root(
+            &mut self,
+            export_name: &str,
+            body_name: &str,
+            body_id: ItemId,
+            use_once: bool,
+        ) {
+            let s_body = self.interns.intern_str(body_name);
+            let s_dispatch = self.interns.intern_str("rt_dispatch");
+
+            // Forwarding Callback1 closure `cb_clos(raw_props) -> body_name(raw_props)`
+            let cb_name = format!("{export_name}__cb");
+            let cb_seed = self.alloc_id();
+            let cb_ty = self.alloc_closure_ty(cb_seed);
+            let cb_id = self.register_closure_item(&cb_name, cb_ty, cb_seed.definition);
+            {
+                let mut b = FuncBuilder::new(
+                    cb_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![cb_ty, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(cb_ty, O);
+                let raw_props = b.param(JS_VAL, O);
+                let res = self.emit_direct(&mut b, e, body_id, s_body, vec![raw_props], JS_VAL);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn(&cb_name, cb_id, f, &[body_name]);
+            }
+
+            let export_id = self.alloc_id();
+            if use_once {
+                let once_name = format!("{export_name}__once");
+                let once_seed = self.alloc_id();
+                let once_ty = self.alloc_closure_ty(once_seed);
+                let once_id = self.register_closure_item(&once_name, once_ty, once_seed.definition);
+                {
+                    let mut b = FuncBuilder::new(
+                        once_id,
+                        Signature {
+                            abi: AbiSignature {
+                                parameters: 1,
+                                ..AbiSignature::default()
+                            },
+                            arguments: vec![once_ty],
+                            result: JS_VAL,
+                        },
+                    );
+                    let e = FuncBuilder::ENTRY;
+                    let _env = b.param(once_ty, O);
+                    let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), cb_ty, O);
+                    let js_fn =
+                        self.emit_marker(&mut b, e, self.s_callback1, vec![clos_v], JS_VAL, 710);
+                    b.terminate(e, RTerm::Return(Some(js_fn)));
+                    let f = b.finish();
+                    self.add_fn(&once_name, once_id, f, &[&cb_name]);
+                }
+
+                let mut b = FuncBuilder::new(
+                    export_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw_props = b.param(JS_VAL, O);
+                let once_v = b.op(e, OpKind::Const(ConstTree::Unit), once_ty, O);
+                let body_fn = self.emit_marker(&mut b, e, self.s_once, vec![once_v], JS_VAL, 711);
+                let mode0 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let res = self.emit_direct(
+                    &mut b,
+                    e,
+                    self.dispatch_id,
+                    s_dispatch,
+                    vec![raw_props, body_fn, mode0],
+                    JS_VAL,
+                );
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn(export_name, export_id, f, &["rt_dispatch", &once_name]);
+            } else {
+                let mut b = FuncBuilder::new(
+                    export_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw_props = b.param(JS_VAL, O);
+                let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), cb_ty, O);
+                let body_fn =
+                    self.emit_marker(&mut b, e, self.s_callback1, vec![clos_v], JS_VAL, 712);
+                let mode0 = b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    U32,
+                    O,
+                );
+                let res = self.emit_direct(
+                    &mut b,
+                    e,
+                    self.dispatch_id,
+                    s_dispatch,
+                    vec![raw_props, body_fn, mode0],
+                    JS_VAL,
+                );
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn(export_name, export_id, f, &["rt_dispatch", &cb_name]);
+            }
+        }
+
+        /// Registers an internal component via `Once(once_fn)` calling `register_component_raw`
+        /// and returns `(once_ty, once_fn_name)` so parent components can reference it via `Once`.
+        fn add_registered_child(
+            &mut self,
+            child_name: &str,
+            child_body_id: ItemId,
+        ) -> (TypeId, String) {
+            let s_child = self.interns.intern_str(child_name);
+            let s_reg_raw = self.interns.intern_str("rt_reg_raw");
+            let s_disp = self.interns.intern_str(child_name);
+
+            let cb_name = format!("{child_name}__cb");
+            let cb_seed = self.alloc_id();
+            let cb_ty = self.alloc_closure_ty(cb_seed);
+            let cb_id = self.register_closure_item(&cb_name, cb_ty, cb_seed.definition);
+            {
+                let mut b = FuncBuilder::new(
+                    cb_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![cb_ty, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(cb_ty, O);
+                let raw_props = b.param(JS_VAL, O);
+                let res =
+                    self.emit_direct(&mut b, e, child_body_id, s_child, vec![raw_props], JS_VAL);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn(&cb_name, cb_id, f, &[child_name]);
+            }
+
+            let once_name = format!("{child_name}__once");
+            let once_seed = self.alloc_id();
+            let once_ty = self.alloc_closure_ty(once_seed);
+            let once_id = self.register_closure_item(&once_name, once_ty, once_seed.definition);
+            {
+                let mut b = FuncBuilder::new(
+                    once_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 1,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![once_ty],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let _env = b.param(once_ty, O);
+                let clos_v = b.op(e, OpKind::Const(ConstTree::Unit), cb_ty, O);
+                let js_fn =
+                    self.emit_marker(&mut b, e, self.s_callback1, vec![clos_v], JS_VAL, 720);
+                let n1 = b.op(e, OpKind::Const(ConstTree::Str(s_disp)), REF_STR, O);
+                let n2 = b.op(e, OpKind::Const(ConstTree::Str(s_disp)), REF_STR, O);
+                let reg = self.emit_direct(
+                    &mut b,
+                    e,
+                    self.reg_raw_id,
+                    s_reg_raw,
+                    vec![js_fn, n1, n2],
+                    JS_VAL,
+                );
+                b.terminate(e, RTerm::Return(Some(reg)));
+                let f = b.finish();
+                self.add_fn(&once_name, once_id, f, &["rt_reg_raw", &cb_name]);
+            }
+            (once_ty, once_name)
+        }
+
+        fn install_runtime(&mut self) {
+            let s_rt = self.interns.intern_str("rt_singleton");
+            let s_shell = self.interns.intern_str("rt_shell_helper");
+            let s_pure = self.interns.intern_str("rt_run_pure");
+            let s_hybrid = self.interns.intern_str("rt_run_hybrid");
+            let s_use_ref = self.interns.intern_str("useRef");
+            let s_use_state = self.interns.intern_str("useState");
+            let s_call = self.interns.intern_str("call");
+            let b_use_ref = self.extern_call_bytes("react", "useRef");
+            let b_use_state = self.extern_call_bytes("react", "useState");
+            let b_call = self.extern_method_bytes("call");
+            let b_reg_block = self.block_bytes(
+                "((fn,name,id)=>{fn.displayName=name;globalThis.__miresRefreshRegister(fn,id);return fn})",
+                3,
+            );
+
+            // 1. `rt_singleton() -> JsValue`
+            {
+                let mut b = FuncBuilder::new(
+                    self.rt_id,
+                    Signature {
+                        abi: AbiSignature::default(),
+                        arguments: vec![],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let obj = self.emit_marker(&mut b, e, self.s_objlit, vec![], JS_VAL, 730);
+                b.terminate(e, RTerm::Return(Some(obj)));
+                let f = b.finish();
+                self.add_fn("rt_singleton", self.rt_id, f, &[]);
+            }
+
+            // 2. `rt_shell_helper(raw_props, render_fn) -> Element` calling React hooks that MUST
+            //    NOT be rewritten because it is reachable from `rt_run_pure` / `rt_run_hybrid`!
+            let shell_id = self.alloc_id();
+            {
+                let mut b = FuncBuilder::new(
+                    shell_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let p0 = b.param(JS_VAL, O);
+                let _p1 = b.param(JS_VAL, O);
+                let null_v = self.emit_marker(&mut b, e, self.s_null, vec![], JS_VAL, 731);
+                let _r = Self::emit_extern(
+                    &mut b,
+                    e,
+                    b_use_ref,
+                    s_use_ref,
+                    vec![null_v],
+                    Some(JS_VAL),
+                    732,
+                );
+                let _st = Self::emit_extern(
+                    &mut b,
+                    e,
+                    b_use_state,
+                    s_use_state,
+                    vec![p0],
+                    Some(JS_VAL),
+                    733,
+                );
+                b.terminate(e, RTerm::Return(Some(p0)));
+                let f = b.finish();
+                self.add_fn("rt_shell_helper", shell_id, f, &[]);
+            }
+
+            // 3. `rt_run_pure(raw_props, render_fn) -> Element`
+            {
+                let mut b = FuncBuilder::new(
+                    self.run_pure_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let p0 = b.param(JS_VAL, O);
+                let p1 = b.param(JS_VAL, O);
+                let res = self.emit_direct(&mut b, e, shell_id, s_shell, vec![p0, p1], JS_VAL);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn("rt_run_pure", self.run_pure_id, f, &["rt_shell_helper"]);
+            }
+
+            // 4. `rt_run_hybrid(raw_props, render_fn) -> Element`
+            {
+                let mut b = FuncBuilder::new(
+                    self.run_hybrid_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 2,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, JS_VAL],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let p0 = b.param(JS_VAL, O);
+                let p1 = b.param(JS_VAL, O);
+                let res = self.emit_direct(&mut b, e, shell_id, s_shell, vec![p0, p1], JS_VAL);
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn("rt_run_hybrid", self.run_hybrid_id, f, &["rt_shell_helper"]);
+            }
+
+            // 5. `rt_dispatch(raw_props, render_fn, mode: u32) -> Element`
+            {
+                let mut b = FuncBuilder::new(
+                    self.dispatch_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 3,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, JS_VAL, U32],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let raw_props = b.param(JS_VAL, O);
+                let render_fn = b.param(JS_VAL, O);
+                let mode = b.param(U32, O);
+                let b1 = b.block();
+                let b2 = b.block();
+                let b3 = b.block();
+                let bdef = b.block();
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: mode,
+                        scrut_ty: U32,
+                        cases: vec![
+                            SwitchCase {
+                                value: 1,
+                                target: BlockTarget {
+                                    block: b1,
+                                    args: vec![],
+                                },
+                            },
+                            SwitchCase {
+                                value: 2,
+                                target: BlockTarget {
+                                    block: b2,
+                                    args: vec![],
+                                },
+                            },
+                            SwitchCase {
+                                value: 3,
+                                target: BlockTarget {
+                                    block: b3,
+                                    args: vec![],
+                                },
+                            },
+                        ],
+                        default: BlockTarget {
+                            block: bdef,
+                            args: vec![],
+                        },
+                    },
+                );
+                let r1 = self.emit_direct(
+                    &mut b,
+                    b1,
+                    self.run_pure_id,
+                    s_pure,
+                    vec![raw_props, render_fn],
+                    JS_VAL,
+                );
+                b.terminate(b1, RTerm::Return(Some(r1)));
+
+                let r2 = self.emit_direct(
+                    &mut b,
+                    b2,
+                    self.run_hybrid_id,
+                    s_hybrid,
+                    vec![raw_props, render_fn],
+                    JS_VAL,
+                );
+                b.terminate(b2, RTerm::Return(Some(r2)));
+
+                let rt = self.emit_direct(&mut b, b3, self.rt_id, s_rt, vec![], JS_VAL);
+                let k_mark = b.op(
+                    b3,
+                    OpKind::Const(ConstTree::Str(self.s_dispatch_marker)),
+                    REF_STR,
+                    O,
+                );
+                let r3 =
+                    self.emit_marker(&mut b, b3, self.s_propget, vec![rt, k_mark], JS_VAL, 734);
+                b.terminate(b3, RTerm::Return(Some(r3)));
+
+                let null_v = self.emit_marker(&mut b, bdef, self.s_null, vec![], JS_VAL, 735);
+                let rdef = Self::emit_extern(
+                    &mut b,
+                    bdef,
+                    b_call,
+                    s_call,
+                    vec![render_fn, null_v, raw_props],
+                    Some(JS_VAL),
+                    736,
+                )
+                .unwrap();
+                b.terminate(bdef, RTerm::Return(Some(rdef)));
+
+                let f = b.finish();
+                self.add_fn(
+                    "rt_dispatch",
+                    self.dispatch_id,
+                    f,
+                    &["rt_run_pure", "rt_run_hybrid", "rt_singleton"],
+                );
+            }
+
+            // 6. `rt_reg_raw(func: JsValue, name: &str, refresh_id: &str) -> JsValue`
+            {
+                let mut b = FuncBuilder::new(
+                    self.reg_raw_id,
+                    Signature {
+                        abi: AbiSignature {
+                            parameters: 3,
+                            ..AbiSignature::default()
+                        },
+                        arguments: vec![JS_VAL, REF_STR, REF_STR],
+                        result: JS_VAL,
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let fn_v = b.param(JS_VAL, O);
+                let name_v = b.param(REF_STR, O);
+                let id_v = b.param(REF_STR, O);
+                let s_blk = self.interns.intern_str("reg_block");
+                let res = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: synthetic_def(737),
+                                instantiation: 0,
+                            },
+                            link_name: s_blk,
+                        },
+                        args: vec![fn_v, name_v, id_v],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Block(b_reg_block)),
+                    },
+                    JS_VAL,
+                    O,
+                );
+                b.terminate(e, RTerm::Return(Some(res)));
+                let f = b.finish();
+                self.add_fn("rt_reg_raw", self.reg_raw_id, f, &[]);
+            }
+        }
+
+        fn run_island(&mut self) -> BTreeSet<JsName> {
+            self.sync_all_interns();
+            let facts =
+                analysis::analyze_program(&self.table, &self.funcs, &self.live, &self.items);
+            island::run(
+                &mut self.table,
+                &mut self.funcs,
+                &self.live,
+                &self.items,
+                &facts,
+            )
+        }
+
+        fn direct_callees_of(&self, fn_name: &str) -> Vec<(String, usize)> {
+            let f = self.funcs[&JsName::from(fn_name)].as_ref().unwrap();
+            let it = self.table[&JsName::from(fn_name)].jir.interns().unwrap();
+            let mut out = Vec::new();
+            for blk in &f.blocks {
+                for op in blk.all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(s) = it.str(*link_name) {
+                            out.push((s.to_owned(), args.len()));
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        fn rt_method_calls_of(&self, fn_name: &str) -> BTreeSet<String> {
+            let f = self.funcs[&JsName::from(fn_name)].as_ref().unwrap();
+            let it = self.table[&JsName::from(fn_name)].jir.interns().unwrap();
+            let rt_val = f.blocks[RBlockId(0)].plain_ops.first().and_then(|op| {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } = &op.kind
+                {
+                    (it.str(*link_name) == Some("rt_singleton"))
+                        .then_some(op.result)
+                        .flatten()
+                } else {
+                    None
+                }
+            });
+            let mut out = BTreeSet::new();
+            for blk in &f.blocks {
+                for op in blk.all_ops() {
+                    if let Some(m) = super::callbacks::js_arg_method_name(op, it) {
+                        if let OpKind::Call { args, .. } = &op.kind {
+                            if rt_val.is_some() && args.first().copied() == rt_val {
+                                out.insert(m);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        fn has_dom_child_tag(&self, fn_name: &str) -> bool {
+            let f = self.funcs[&JsName::from(fn_name)].as_ref().unwrap();
+            let it = self.table[&JsName::from(fn_name)].jir.interns().unwrap();
+            let du = build_defs_and_uses(f);
+            for blk in &f.blocks {
+                for op in blk.all_ops() {
+                    if call_host_intrinsic(op, it) == Some(HostIntrinsic::PropSet) {
+                        if let OpKind::Call { args, .. } = &op.kind {
+                            if args.len() == 3
+                                && super::callbacks::static_str_of(f, it, &du.defs, args[1])
+                                    .as_deref()
+                                    == Some("__mires_dom")
+                                && const_u32_val(f, &it.types, &du.defs, args[2]) == Some(1)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        fn has_active_branch(&self, fn_name: &str) -> bool {
+            let f = self.funcs[&JsName::from(fn_name)].as_ref().unwrap();
+            let it = self.table[&JsName::from(fn_name)].jir.interns().unwrap();
+            let du = build_defs_and_uses(f);
+            let mut saw_prop_a = false;
+            let mut saw_truthy = false;
+            for blk in &f.blocks {
+                for op in blk.all_ops() {
+                    match call_host_intrinsic(op, it) {
+                        Some(HostIntrinsic::PropGet) => {
+                            if let OpKind::Call { args, .. } = &op.kind {
+                                if args.len() == 2
+                                    && super::callbacks::static_str_of(f, it, &du.defs, args[1])
+                                        .as_deref()
+                                        == Some("a")
+                                {
+                                    saw_prop_a = true;
+                                }
+                            }
+                        }
+                        Some(HostIntrinsic::Truthy) => saw_truthy = true,
+                        _ => {}
+                    }
+                }
+            }
+            saw_prop_a && saw_truthy
+        }
+    }
+
+    #[test]
+    fn island_pure_dom_rewrites_dispatch_custom_hook_dom_child_and_skips_runtime() {
+        let mut fx = IslandFixture::new();
+        let b_us = fx.extern_call_bytes("react", "useState");
+        let b_ur = fx.extern_call_bytes("react", "useReducer");
+        let b_uf = fx.extern_call_bytes("react", "useRef");
+        let b_um = fx.extern_call_bytes("react", "useMemo");
+        let b_ue = fx.extern_call_bytes("react", "useEffect");
+        let b_ul = fx.extern_call_bytes("react", "useLayoutEffect");
+        let b_ui = fx.extern_call_bytes("react", "useId");
+        let b_c = fx.extern_call_bytes("react/compiler-runtime", "c");
+        let s_hook = fx.interns.intern_str("hook");
+        let s_custom = fx.interns.intern_str("use_counter_hook");
+
+        // 1. Custom hook calling useState + useMemo
+        let custom_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                custom_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let init = b.param(JS_VAL, O);
+            let st =
+                IslandFixture::emit_extern(&mut b, e, b_us, s_hook, vec![init], Some(JS_VAL), 801)
+                    .unwrap();
+            let memo = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_um,
+                s_hook,
+                vec![st, init],
+                Some(JS_VAL),
+                802,
+            )
+            .unwrap();
+            b.terminate(e, RTerm::Return(Some(memo)));
+            let f = b.finish();
+            fx.add_fn("use_counter_hook", custom_id, f, &[]);
+        }
+
+        // 2. Internal stateful child component `child_body` calling useState + rendering <div>
+        let child_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                child_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(JS_VAL, O);
+            let _st =
+                IslandFixture::emit_extern(&mut b, e, b_us, s_hook, vec![p], Some(JS_VAL), 803);
+            let div = fx.emit_host_el(&mut b, e, "div", None);
+            b.terminate(e, RTerm::Return(Some(div)));
+            let f = b.finish();
+            fx.add_fn("child_body", child_id, f, &[]);
+        }
+        let (child_once_ty, child_once_name) = fx.add_registered_child("child_body", child_id);
+
+        // 3. Root `pure_body` calling custom hook + useReducer/useRef/useEffect/useLayoutEffect/useId/c(4)
+        //    and rendering `<section><ChildComp /></section>`.
+        let root_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                root_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw_props = b.param(JS_VAL, O);
+            let n4 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                U32,
+                O,
+            );
+            let _cache =
+                IslandFixture::emit_extern(&mut b, e, b_c, s_hook, vec![n4], Some(JS_VAL), 804);
+            let _ch = fx.emit_direct(&mut b, e, custom_id, s_custom, vec![raw_props], JS_VAL);
+            let _ur = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_ur,
+                s_hook,
+                vec![raw_props, raw_props, raw_props],
+                Some(JS_VAL),
+                805,
+            );
+            let _uf = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_uf,
+                s_hook,
+                vec![raw_props],
+                Some(JS_VAL),
+                806,
+            );
+            IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_ue,
+                s_hook,
+                vec![raw_props, raw_props],
+                None,
+                807,
+            );
+            IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_ul,
+                s_hook,
+                vec![raw_props, raw_props],
+                None,
+                808,
+            );
+            let _ui =
+                IslandFixture::emit_extern(&mut b, e, b_ui, s_hook, vec![], Some(JS_VAL), 809);
+
+            let once_v = b.op(e, OpKind::Const(ConstTree::Unit), child_once_ty, O);
+            let child_comp = fx.emit_marker(&mut b, e, fx.s_once, vec![once_v], JS_VAL, 810);
+            let empty_props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 811);
+            let child_el = fx.emit_react_el(&mut b, e, child_comp, empty_props);
+            let section = fx.emit_host_el(&mut b, e, "section", Some(child_el));
+            b.terminate(e, RTerm::Return(Some(section)));
+            let f = b.finish();
+            fx.add_fn(
+                "pure_body",
+                root_id,
+                f,
+                &["use_counter_hook", &child_once_name],
+            );
+        }
+
+        fx.add_exported_root("export_pure", "pure_body", root_id, true);
+
+        let touched = fx.run_island();
+        assert!(touched.contains(&JsName::from("export_pure")));
+        assert!(touched.contains(&JsName::from("pure_body")));
+        assert!(touched.contains(&JsName::from("use_counter_hook")));
+        assert!(touched.contains(&JsName::from("child_body")));
+        assert!(touched.contains(&JsName::from(child_once_name.as_str())));
+
+        // 1. Exported wrapper calls `rt_run_pure(raw_props, body_fn)`.
+        assert_eq!(
+            fx.direct_callees_of("export_pure"),
+            vec![("rt_run_pure".to_owned(), 2)]
+        );
+        assert!(fx.table[&JsName::from("export_pure")]
+            .refs
+            .contains(&JsName::from("rt_run_pure")));
+
+        // 2. Internal child registration got `PropSet(fn, "__mires_dom", 1_u32)`.
+        assert!(fx.has_dom_child_tag(&child_once_name));
+
+        // 3. Root, custom hook, and DomChild all got `rt.a` branches + `rt.<method>` dispatches.
+        assert!(fx.has_active_branch("pure_body"));
+        assert!(fx.has_active_branch("use_counter_hook"));
+        assert!(fx.has_active_branch("child_body"));
+        assert_eq!(
+            fx.rt_method_calls_of("pure_body"),
+            BTreeSet::from([
+                "c".to_owned(),
+                "ue".to_owned(),
+                "uf".to_owned(),
+                "ui".to_owned(),
+                "ul".to_owned(),
+                "ur".to_owned(),
+            ])
+        );
+        assert_eq!(
+            fx.rt_method_calls_of("use_counter_hook"),
+            BTreeSet::from(["um".to_owned(), "us".to_owned()])
+        );
+        assert_eq!(
+            fx.rt_method_calls_of("child_body"),
+            BTreeSet::from(["us".to_owned()])
+        );
+        assert!(fx.table[&JsName::from("pure_body")]
+            .refs
+            .contains(&JsName::from("rt_singleton")));
+
+        // 4. Runtime internals MUST NOT be rewritten!
+        for rt_fn in [
+            "rt_dispatch",
+            "rt_run_pure",
+            "rt_run_hybrid",
+            "rt_shell_helper",
+            "rt_singleton",
+            "rt_reg_raw",
+        ] {
+            assert!(
+                !touched.contains(&JsName::from(rt_fn)),
+                "runtime function `{rt_fn}` must never be touched"
+            );
+            assert!(
+                !fx.has_active_branch(rt_fn),
+                "runtime function `{rt_fn}` must never have hooks rewritten"
+            );
+        }
+    }
+
+    #[test]
+    fn island_hybrid_dom_for_portal_safe_shell_and_vdom_for_thin_extern_wrapper() {
+        let mut fx = IslandFixture::new();
+        let b_badge = fx.extern_get_module_bytes("react-memo-host", "HostBadge");
+        let b_push = fx.extern_method_bytes("push");
+        let b_us = fx.extern_call_bytes("react", "useState");
+        let s_ext = fx.interns.intern_str("ext");
+
+        // 1. Meaningful HybridDom shell: `<section><output/><button/><button/><ul>{badges}</ul></section>`
+        //    with direct Callback1 (no Once) to test both wrapper shapes!
+        let hybrid_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                hybrid_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw_props = b.param(JS_VAL, O);
+            let _st = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_us,
+                s_ext,
+                vec![raw_props],
+                Some(JS_VAL),
+                820,
+            );
+
+            // Build `badges = []; badges.push(<HostBadge />);`
+            let badges = fx.emit_marker(&mut b, e, fx.s_arrlit, vec![], JS_VAL, 821);
+            let badge_comp =
+                IslandFixture::emit_extern(&mut b, e, b_badge, s_ext, vec![], Some(JS_VAL), 822)
+                    .unwrap();
+            let badge_props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 823);
+            let badge_el = fx.emit_react_el(&mut b, e, badge_comp, badge_props);
+            IslandFixture::emit_extern(&mut b, e, b_push, s_ext, vec![badges, badge_el], None, 824);
+
+            let ul = fx.emit_host_el(&mut b, e, "ul", Some(badges));
+            let out = fx.emit_host_el(&mut b, e, "output", None);
+            let btn1 = fx.emit_host_el(&mut b, e, "button", None);
+            let btn2 = fx.emit_host_el(&mut b, e, "button", None);
+            let section_children = fx.emit_marker(
+                &mut b,
+                e,
+                fx.s_arrlit,
+                vec![out, btn1, btn2, ul],
+                JS_VAL,
+                825,
+            );
+            let section = fx.emit_host_el(&mut b, e, "section", Some(section_children));
+            b.terminate(e, RTerm::Return(Some(section)));
+            let f = b.finish();
+            fx.add_fn("hybrid_body", hybrid_id, f, &[]);
+        }
+        fx.add_exported_root("export_hybrid", "hybrid_body", hybrid_id, false);
+
+        // 2. Thin extern wrapper `<div><HostBadge /></div>` (only 1 host element, no keyed list) -> VdomOnly!
+        let thin_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                thin_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _raw_props = b.param(JS_VAL, O);
+            let badge_comp =
+                IslandFixture::emit_extern(&mut b, e, b_badge, s_ext, vec![], Some(JS_VAL), 826)
+                    .unwrap();
+            let badge_props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 827);
+            let badge_el = fx.emit_react_el(&mut b, e, badge_comp, badge_props);
+            let div = fx.emit_host_el(&mut b, e, "div", Some(badge_el));
+            b.terminate(e, RTerm::Return(Some(div)));
+            let f = b.finish();
+            fx.add_fn("thin_body", thin_id, f, &[]);
+        }
+        fx.add_exported_root("export_thin", "thin_body", thin_id, true);
+
+        let _touched = fx.run_island();
+
+        assert_eq!(
+            fx.direct_callees_of("export_hybrid"),
+            vec![("rt_run_hybrid".to_owned(), 2)]
+        );
+        assert!(fx.has_active_branch("hybrid_body"));
+        assert_eq!(
+            fx.rt_method_calls_of("hybrid_body"),
+            BTreeSet::from(["us".to_owned()])
+        );
+
+        assert_eq!(
+            fx.direct_callees_of("export_thin"),
+            vec![("thin_body".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn island_vdom_only_negative_cases_and_context_provider_positive() {
+        let mut fx = IslandFixture::new();
+        let b_sync_ext = fx.extern_call_bytes("react", "useSyncExternalStore");
+        let b_use_ctx = fx.extern_call_bytes("react", "useContext");
+        let b_create_portal = fx.extern_call_bytes("react-dom", "createPortal");
+        let b_grid = fx.extern_get_module_bytes("@bench/widgets", "Grid");
+        let b_suspense = fx.extern_get_module_bytes("react", "Suspense");
+        let b_err_cls = fx.block_bytes(
+            "class MiresErrorBoundary { static getDerivedStateFromError(e){return {e}} componentDidCatch(){} }",
+            0,
+        );
+        let s_ext = fx.interns.intern_str("ext");
+
+        // Case 1: Unsupported hook (`useSyncExternalStore`) -> VdomOnly (direct body call)
+        let unsup_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                unsup_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(JS_VAL, O);
+            let _v = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_sync_ext,
+                s_ext,
+                vec![p, p],
+                Some(JS_VAL),
+                830,
+            );
+            let div = fx.emit_host_el(&mut b, e, "div", None);
+            b.terminate(e, RTerm::Return(Some(div)));
+            let f = b.finish();
+            fx.add_fn("unsup_hook_body", unsup_id, f, &[]);
+        }
+        fx.add_exported_root("export_unsup_hook", "unsup_hook_body", unsup_id, true);
+
+        // Case 2: Explicit `react-dom::createPortal` -> VdomOnly
+        let portal_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                portal_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(JS_VAL, O);
+            let div = fx.emit_host_el(&mut b, e, "div", None);
+            let port = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_create_portal,
+                s_ext,
+                vec![div, p],
+                Some(JS_VAL),
+                831,
+            )
+            .unwrap();
+            b.terminate(e, RTerm::Return(Some(port)));
+            let f = b.finish();
+            fx.add_fn("user_portal_body", portal_id, f, &[]);
+        }
+        fx.add_exported_root("export_user_portal", "user_portal_body", portal_id, true);
+
+        // Case 3: Unresolved external `useContext` (no Provider in root) -> VdomOnly
+        let ext_ctx_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                ext_ctx_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let ctx = b.param(JS_VAL, O);
+            let _v = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_use_ctx,
+                s_ext,
+                vec![ctx],
+                Some(JS_VAL),
+                832,
+            );
+            let div = fx.emit_host_el(&mut b, e, "div", None);
+            b.terminate(e, RTerm::Return(Some(div)));
+            let f = b.finish();
+            fx.add_fn("ext_ctx_body", ext_ctx_id, f, &[]);
+        }
+        fx.add_exported_root("export_ext_ctx", "ext_ctx_body", ext_ctx_id, true);
+
+        // Case 4: `ContextConsumers`: root provides Context via real `ctx.Provider || ctx` phi
+        //         and renders internal child `themed_row` calling `useContext` -> PureDom + DomChild!
+        let themed_row_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                themed_row_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let ctx = b.param(JS_VAL, O);
+            let _v = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_use_ctx,
+                s_ext,
+                vec![ctx],
+                Some(JS_VAL),
+                833,
+            );
+            let span = fx.emit_host_el(&mut b, e, "span", None);
+            b.terminate(e, RTerm::Return(Some(span)));
+            let f = b.finish();
+            fx.add_fn("themed_row_body", themed_row_id, f, &[]);
+        }
+        let (themed_once_ty, themed_once_name) =
+            fx.add_registered_child("themed_row_body", themed_row_id);
+
+        let ctx_root_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                ctx_root_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let ctx = b.param(JS_VAL, O);
+            let k_prov = b.op(e, OpKind::Const(ConstTree::Str(fx.s_provider)), REF_STR, O);
+            let prov = fx.emit_marker(&mut b, e, fx.s_propget, vec![ctx, k_prov], JS_VAL, 834);
+            let flag = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                BOOL,
+                O,
+            );
+            let join_bb = b.block();
+            let prov_type = b.block_param(join_bb, JS_VAL, O);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: join_bb,
+                            args: vec![prov],
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: join_bb,
+                        args: vec![ctx],
+                    },
+                },
+            );
+            let once_v = b.op(join_bb, OpKind::Const(ConstTree::Unit), themed_once_ty, O);
+            let child_comp = fx.emit_marker(&mut b, join_bb, fx.s_once, vec![once_v], JS_VAL, 835);
+            let empty_p = fx.emit_marker(&mut b, join_bb, fx.s_objlit, vec![], JS_VAL, 836);
+            let child_el = fx.emit_react_el(&mut b, join_bb, child_comp, empty_p);
+            let k_ch = b.op(
+                join_bb,
+                OpKind::Const(ConstTree::Str(fx.s_children)),
+                REF_STR,
+                O,
+            );
+            let prov_props = fx.emit_marker(
+                &mut b,
+                join_bb,
+                fx.s_objlit,
+                vec![k_ch, child_el],
+                JS_VAL,
+                837,
+            );
+            let prov_el = fx.emit_react_el(&mut b, join_bb, prov_type, prov_props);
+            let section = fx.emit_host_el(&mut b, join_bb, "section", Some(prov_el));
+            b.terminate(join_bb, RTerm::Return(Some(section)));
+            let f = b.finish();
+            fx.add_fn("ctx_consumers_body", ctx_root_id, f, &[&themed_once_name]);
+        }
+        fx.add_exported_root(
+            "export_ctx_consumers",
+            "ctx_consumers_body",
+            ctx_root_id,
+            true,
+        );
+
+        // Case 5: Foreign component with sibling elements (`<section><output/><Grid/></section>`) -> VdomOnly!
+        let sibling_foreign_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                sibling_foreign_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _p = b.param(JS_VAL, O);
+            let out = fx.emit_host_el(&mut b, e, "output", None);
+            let btn = fx.emit_host_el(&mut b, e, "button", None);
+            let grid_comp =
+                IslandFixture::emit_extern(&mut b, e, b_grid, s_ext, vec![], Some(JS_VAL), 838)
+                    .unwrap();
+            let gp = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 839);
+            let grid_el = fx.emit_react_el(&mut b, e, grid_comp, gp);
+            let arr = fx.emit_marker(&mut b, e, fx.s_arrlit, vec![out, btn, grid_el], JS_VAL, 840);
+            let section = fx.emit_host_el(&mut b, e, "section", Some(arr));
+            b.terminate(e, RTerm::Return(Some(section)));
+            let f = b.finish();
+            fx.add_fn("sibling_foreign_body", sibling_foreign_id, f, &[]);
+        }
+        fx.add_exported_root(
+            "export_sibling_foreign",
+            "sibling_foreign_body",
+            sibling_foreign_id,
+            true,
+        );
+
+        // Case 6: ErrorBoundary & Suspense -> VdomOnly even as sole child of host element!
+        let eb_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                eb_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _p = b.param(JS_VAL, O);
+            let eb_cls = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: synthetic_def(841),
+                            instantiation: 0,
+                        },
+                        link_name: s_ext,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Block(b_err_cls)),
+                },
+                JS_VAL,
+                O,
+            );
+            let ep = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 842);
+            let eb_el = fx.emit_react_el(&mut b, e, eb_cls, ep);
+            let s1 = fx.emit_host_el(&mut b, e, "div", None);
+            let s2 = fx.emit_host_el(&mut b, e, "span", None);
+            let s3 = fx.emit_host_el(&mut b, e, "p", Some(eb_el));
+            let arr = fx.emit_marker(&mut b, e, fx.s_arrlit, vec![s1, s2, s3], JS_VAL, 843);
+            let root = fx.emit_host_el(&mut b, e, "section", Some(arr));
+            b.terminate(e, RTerm::Return(Some(root)));
+            let f = b.finish();
+            fx.add_fn("error_boundary_body", eb_id, f, &[]);
+        }
+        fx.add_exported_root("export_error_boundary", "error_boundary_body", eb_id, true);
+
+        let susp_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                susp_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _p = b.param(JS_VAL, O);
+            let susp_comp =
+                IslandFixture::emit_extern(&mut b, e, b_suspense, s_ext, vec![], Some(JS_VAL), 844)
+                    .unwrap();
+            let sp = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 845);
+            let susp_el = fx.emit_react_el(&mut b, e, susp_comp, sp);
+            let root = fx.emit_host_el(&mut b, e, "section", Some(susp_el));
+            b.terminate(e, RTerm::Return(Some(root)));
+            let f = b.finish();
+            fx.add_fn("suspense_body", susp_id, f, &[]);
+        }
+        fx.add_exported_root("export_suspense", "suspense_body", susp_id, true);
+
+        let _touched = fx.run_island();
+
+        // All VdomOnly roots rewrite directly to their body function (1 arg, no island wrapper).
+        assert_eq!(
+            fx.direct_callees_of("export_unsup_hook"),
+            vec![("unsup_hook_body".to_owned(), 1)]
+        );
+        assert_eq!(
+            fx.direct_callees_of("export_user_portal"),
+            vec![("user_portal_body".to_owned(), 1)]
+        );
+        assert_eq!(
+            fx.direct_callees_of("export_ext_ctx"),
+            vec![("ext_ctx_body".to_owned(), 1)]
+        );
+        assert!(!fx.has_active_branch("ext_ctx_body"));
+        assert_eq!(
+            fx.direct_callees_of("export_sibling_foreign"),
+            vec![("sibling_foreign_body".to_owned(), 1)]
+        );
+        assert_eq!(
+            fx.direct_callees_of("export_error_boundary"),
+            vec![("error_boundary_body".to_owned(), 1)]
+        );
+        assert_eq!(
+            fx.direct_callees_of("export_suspense"),
+            vec![("suspense_body".to_owned(), 1)]
+        );
+
+        // ContextConsumers root is PureDom, child is DomChild, and child `useContext` -> `rt.ux`.
+        assert_eq!(
+            fx.direct_callees_of("export_ctx_consumers"),
+            vec![("rt_run_pure".to_owned(), 2)]
+        );
+        assert!(fx.has_dom_child_tag(&themed_once_name));
+        assert!(fx.has_active_branch("themed_row_body"));
+        assert_eq!(
+            fx.rt_method_calls_of("themed_row_body"),
+            BTreeSet::from(["ux".to_owned()])
+        );
+    }
+
+    #[test]
+    fn island_rewrites_invoke_hook_sites_preserving_unwind_edges_and_preabi_validity() {
+        let mut fx = IslandFixture::new();
+        let b_us = fx.extern_call_bytes("react", "useState");
+        let b_ue = fx.extern_call_bytes("react", "useEffect");
+        let b_uf = fx.extern_call_bytes("react", "useRef");
+        let s_hook = fx.interns.intern_str("hook");
+
+        // Build a PureDom component whose entry block contains BOTH a plain `useRef` op AND a
+        // result-bearing `Invoke` `useState`, followed by a void `Invoke` `useEffect`, sharing a
+        // cleanup unwind block (`Throw(None)`).
+        let body_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                body_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let raw_props = b.param(JS_VAL, O);
+            let b_after_state = b.block();
+            let b_after_effect = b.block();
+            let b_unwind = b.block();
+
+            // Plain hook in entry block before Invoke hook.
+            let ref_v = IslandFixture::emit_extern(
+                &mut b,
+                e,
+                b_uf,
+                s_hook,
+                vec![raw_props],
+                Some(JS_VAL),
+                850,
+            )
+            .unwrap();
+
+            // Result-bearing Invoke `useState(ref_v)`.
+            let state_v = b.invoke_op(
+                e,
+                ThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: synthetic_def(851),
+                            instantiation: 0,
+                        },
+                        link_name: s_hook,
+                    },
+                    args: vec![ref_v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_us)),
+                },
+                JS_VAL,
+                O,
+                BlockTarget {
+                    block: b_after_state,
+                    args: vec![],
+                },
+                BlockTarget {
+                    block: b_unwind,
+                    args: vec![],
+                },
+            );
+
+            // Void Invoke `useEffect(state_v, raw_props)`.
+            b.invoke_effect(
+                b_after_state,
+                ThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: synthetic_def(852),
+                            instantiation: 0,
+                        },
+                        link_name: s_hook,
+                    },
+                    args: vec![state_v, raw_props],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_ue)),
+                },
+                O,
+                BlockTarget {
+                    block: b_after_effect,
+                    args: vec![],
+                },
+                BlockTarget {
+                    block: b_unwind,
+                    args: vec![],
+                },
+            );
+
+            // Normal exit returns `<div>{state_v}</div>`.
+            let div = fx.emit_host_el(&mut b, b_after_effect, "div", Some(state_v));
+            b.terminate(b_after_effect, RTerm::Return(Some(div)));
+
+            // Unwind rethrow block.
+            b.terminate(b_unwind, RTerm::Throw(None));
+
+            let f = b.finish();
+            fx.add_fn("invoke_body", body_id, f, &[]);
+        }
+        fx.add_exported_root("export_invoke", "invoke_body", body_id, true);
+
+        let touched = fx.run_island();
+        assert!(touched.contains(&JsName::from("export_invoke")));
+        assert!(touched.contains(&JsName::from("invoke_body")));
+        assert_eq!(
+            fx.direct_callees_of("export_invoke"),
+            vec![("rt_run_pure".to_owned(), 2)]
+        );
+        assert!(fx.has_active_branch("invoke_body"));
+        assert_eq!(
+            fx.rt_method_calls_of("invoke_body"),
+            BTreeSet::from(["ue".to_owned(), "uf".to_owned(), "us".to_owned()])
+        );
+
+        // Confirm rewritten `invoke_body` still has `RTerm::Invoke` edges (both island and vdom
+        // branches preserve unwind protection!) and passes strict `PreAbi` re-verification.
+        let rewritten = fx.funcs[&JsName::from("invoke_body")].as_ref().unwrap();
+        let interns = fx.table[&JsName::from("invoke_body")]
+            .jir
+            .interns()
+            .unwrap();
+        let invoke_count = rewritten
+            .blocks
+            .iter()
+            .filter(|blk| matches!(blk.term, RTerm::Invoke { .. }))
+            .count();
+        assert_eq!(
+            invoke_count, 4,
+            "expected 2 Invoke hook sites x 2 branches (island + vdom) = 4 Invoke terminators"
+        );
+        rewritten
+            .verify(&interns.types)
+            .expect("rewritten Invoke-bearing function must pass full PreAbi verify");
+    }
+
+    #[test]
+    fn island_hybrid_helper_vecarr_and_keyed_list_and_zero_host_vdom_only() {
+        let mut fx = IslandFixture::new();
+        let b_badge = fx.extern_get_module_bytes("react-memo-host", "HostBadge");
+        let b_frag = fx.extern_get_module_bytes("react/jsx-runtime", "Fragment");
+        let s_ext = fx.interns.intern_str("ext");
+        let s_render_badge = fx.interns.intern_str("render_badge_helper");
+
+        // Helper returning a keyed ForeignComp element (`<HostBadge key="k" />`).
+        let helper_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                helper_id,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: vec![],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let badge_comp =
+                IslandFixture::emit_extern(&mut b, e, b_badge, s_ext, vec![], Some(JS_VAL), 860)
+                    .unwrap();
+            let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 861);
+            let el = fx.emit_react_el(&mut b, e, badge_comp, props);
+            let k_key = b.op(e, OpKind::Const(ConstTree::Str(fx.s_key)), REF_STR, O);
+            let k_val = b.op(e, OpKind::Const(ConstTree::Str(s_ext)), REF_STR, O);
+            let _ = fx.emit_marker(&mut b, e, fx.s_propset, vec![el, k_key, k_val], UNIT, 862);
+            b.terminate(e, RTerm::Return(Some(el)));
+            let f = b.finish();
+            fx.add_fn("render_badge_helper", helper_id, f, &[]);
+        }
+
+        // Root with ONLY 1 host element (`<ul>`) + keyed list (`has_keyed_list == true`) + `VecArr`
+        // -> qualifies for `HybridDom` via `has_keyed_list`!
+        let keyed_hybrid_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                keyed_hybrid_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _raw_props = b.param(JS_VAL, O);
+            let badge = fx.emit_direct(&mut b, e, helper_id, s_render_badge, vec![], JS_VAL);
+            let arr = fx.emit_marker(&mut b, e, fx.s_vecarr, vec![badge], JS_VAL, 863);
+            let ul = fx.emit_host_el(&mut b, e, "ul", Some(arr));
+            b.terminate(e, RTerm::Return(Some(ul)));
+            let f = b.finish();
+            fx.add_fn(
+                "keyed_hybrid_body",
+                keyed_hybrid_id,
+                f,
+                &["render_badge_helper"],
+            );
+        }
+        fx.add_exported_root(
+            "export_keyed_hybrid",
+            "keyed_hybrid_body",
+            keyed_hybrid_id,
+            true,
+        );
+
+        // Root rendering ONLY a Fragment (0 host DOM elements) -> VdomOnly!
+        let frag_only_id = fx.alloc_id();
+        {
+            let mut b = FuncBuilder::new(
+                frag_only_id,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![JS_VAL],
+                    result: JS_VAL,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let _raw_props = b.param(JS_VAL, O);
+            let frag_t =
+                IslandFixture::emit_extern(&mut b, e, b_frag, s_ext, vec![], Some(JS_VAL), 864)
+                    .unwrap();
+            let props = fx.emit_marker(&mut b, e, fx.s_objlit, vec![], JS_VAL, 865);
+            let el = fx.emit_react_el(&mut b, e, frag_t, props);
+            b.terminate(e, RTerm::Return(Some(el)));
+            let f = b.finish();
+            fx.add_fn("frag_only_body", frag_only_id, f, &[]);
+        }
+        fx.add_exported_root("export_frag_only", "frag_only_body", frag_only_id, true);
+
+        let _touched = fx.run_island();
+
+        assert_eq!(
+            fx.direct_callees_of("export_keyed_hybrid"),
+            vec![("rt_run_hybrid".to_owned(), 2)]
+        );
+        assert_eq!(
+            fx.direct_callees_of("export_frag_only"),
+            vec![("frag_only_body".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn island_is_noop_when_dispatch_runtime_absent() {
+        let interns = base_interns();
+        let id = mk_id(9999);
+        let mut b = FuncBuilder::new(
+            id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let c = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(c)));
+        let f = b.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        let name = JsName::from("plain_fn");
+        let mut table = BTreeMap::from([(name.clone(), mk_item("plain_fn", id, &interns, &[]))]);
+        let mut funcs = BTreeMap::from([(name.clone(), Ok(f))]);
+        let live = BTreeSet::from([name]);
+        let items = ItemIndex::new();
+        let facts = analysis::analyze_program(&table, &funcs, &live, &items);
+
+        let touched = island::run(&mut table, &mut funcs, &live, &items, &facts);
+        assert!(touched.is_empty());
+    }
+}

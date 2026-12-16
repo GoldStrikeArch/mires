@@ -117,13 +117,16 @@ pub(super) enum BoxRefReadSummary {
 }
 
 /// Whole-program React SSA facts computed once over `live` functions.
-#[expect(
-    dead_code,
-    reason = "shared analysis facts consumed across custom_hooks, scopes, keyed, and island passes"
-)]
 pub(super) struct ProgramReactFacts {
     pub(super) graph: Callgraph,
     pub(super) c0_anchors: BTreeMap<JsName, C0Anchor>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained in shared ProgramReactFacts and asserted in analysis unit tests"
+        )
+    )]
     pub(super) has_nonzero_cache: BTreeSet<JsName>,
     pub(super) calls_react_hook: BTreeSet<JsName>,
     pub(super) unconditional_custom_hooks: BTreeSet<JsName>,

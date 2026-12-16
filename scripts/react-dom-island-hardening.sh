@@ -529,6 +529,8 @@ function assertDirectDomIsland(container, label) {
 
   const c = makeContainer();
   c.innerHTML = ssrHtml;
+  const origH2 = c.querySelector(".hydrate-heading");
+  const origBtn = c.querySelector('[data-act="inc"]');
   const recoverableErrors = [];
   let root;
   flushSync(() => {
@@ -539,9 +541,20 @@ function assertDirectDomIsland(container, label) {
     });
   });
 
-  // Verify clean takeover: single shell, single heading, single output, single button, live clicks.
+  // Verify zero-warning SSR takeover: 0 recoverable errors, exact DOM, live interactivity.
+  assert.equal(
+    recoverableErrors.length,
+    0,
+    `hydrateRoot must emit 0 recoverable hydration notices, got: ${recoverableErrors.map(String).join("; ")}`,
+  );
   assert.equal(c.querySelectorAll(".hydrate-shell").length, 1, "hydrateRoot: single shell");
   assert.equal(c.querySelectorAll(".hydrate-heading").length, 1, "hydrateRoot: no duplicated SSR heading");
+  const adoptedInPlace =
+    c.querySelector(".hydrate-heading") === origH2 &&
+    c.querySelector('[data-act="inc"]') === origBtn;
+  if (process.env.MIRES_ASSERT_INPLACE_HYDRATE === "1") {
+    assert.ok(adoptedInPlace, "hydrateRoot: expected in-place adoption of SSR heading and button nodes");
+  }
   assert.equal(c.querySelector(".hydrate-heading").textContent, "Server Title");
   assert.equal(c.querySelector(".hydrate-count").textContent, "0");
 

@@ -203,6 +203,7 @@ impl SiteCollector<'_> {
             args,
         ) || (cx.caller_has_c0_anchor
             && self.is_c0_memoizable_derived_helper(callee_func, callee_interns))
+            || self.is_looping_react_element_builder(cx, callee_func, callee_interns)
         {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
@@ -676,6 +677,149 @@ impl SiteCollector<'_> {
             }
         }
         has_nontrivial_call
+    }
+
+    /// Preserves non-`#[inline(always)]` looping functions that build a React `Element`
+    /// (`HostHandle`-like return type + natural loop + element construction) as explicit call
+    /// boundaries so `opt::react_memo::keyed` can memoize each outer loop iteration cleanly
+    /// without splicing inner loops into the caller's list loop.
+    fn is_looping_react_element_builder(
+        &self,
+        cx: &CollectSiteCx<'_, '_>,
+        callee_func: &Func,
+        callee_interns: InternsView<'_>,
+    ) -> bool {
+        if callee_func.sig.abi.inline.is_always() || callee_func.blocks.is_empty() {
+            return false;
+        }
+        if self
+            .config
+            .items
+            .get(&callee_func.item)
+            .is_some_and(|e| e.is_core)
+        {
+            return false;
+        }
+        let base_interns = callee_interns.base_interns();
+        let types = &base_interns.types;
+        // Require a `HostHandle`-like return type (`Element` / `JsValue` transparent wrapper over
+        // `u32` handle slot).
+        let res_ty = callee_func.sig.result;
+        let is_host_ret = types.get(res_ty).is_some_and(|desc| {
+            desc.layout.is_sized()
+                && !desc.layout.is_zst()
+                && !desc.layout.needs_drop()
+                && !desc.js.needs_clone
+                && !desc.js.is_indirect
+                && desc.js.pointer_form.is_none()
+                && !matches!(
+                    desc.kind,
+                    crate::jir::types::TypeKind::Bool
+                        | crate::jir::types::TypeKind::Char
+                        | crate::jir::types::TypeKind::Integer { .. }
+                        | crate::jir::types::TypeKind::Float(_)
+                )
+                && {
+                    let peeled = types.peeled(res_ty);
+                    peeled != res_ty
+                        && matches!(
+                            types.get(peeled).map(|d| &d.kind),
+                            Some(crate::jir::types::TypeKind::Integer {
+                                signed: false,
+                                width: mires_object::jir::types::IntWidth::W32,
+                            })
+                        )
+                }
+        });
+        if !is_host_ret {
+            return false;
+        }
+        // Keep closures (iterator adapters, `BoxRef` closures) inlineable.
+        if let Some(&p0) = callee_func.blocks[RBlockId(0)].params.first() {
+            let mut ty = callee_func.values[p0].ty;
+            for _ in 0..3 {
+                let Some(desc) = types.get(types.peeled(ty)) else {
+                    break;
+                };
+                match &desc.kind {
+                    crate::jir::types::TypeKind::Closure { .. } => return false,
+                    crate::jir::types::TypeKind::Reference { pointee, .. }
+                    | crate::jir::types::TypeKind::RawPointer { pointee, .. } => ty = *pointee,
+                    _ => break,
+                }
+            }
+        }
+        // Protect non-`#[inline(always)]`, non-core, non-closure functions returning a `HostHandle`
+        // (`Element`, etc.) that contain a loop directly OR transitively invoke a looping direct
+        // callee within 2 hops (such as `Vec::from_iter` -> `spec_extend` before inlining splices
+        // `Frame` / `Group` into the outer list loop). Non-looping leaf components (`Row`,
+        // `TradingRow`) and straight-line builders (`direct_element`, `rect`) have no loops and
+        // remain inlineable for zero-overhead flattening.
+        let func_has_loop = |f: &Func| -> bool {
+            f.blocks.len() > 2
+                && crate::opt::cfg::Cfg::of(f)
+                    .looping_blocks()
+                    .iter()
+                    .any(|&in_loop| in_loop)
+        };
+        if func_has_loop(callee_func) {
+            return true;
+        }
+        let mut work: Vec<(u8, JsName)> = Vec::new();
+        let mut seen: BTreeSet<JsName> = BTreeSet::new();
+        for blk in &callee_func.blocks {
+            for op in blk.all_ops() {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } = &op.kind
+                {
+                    if let Some(cname) = base_interns.str(*link_name) {
+                        let jn = JsName::new(cname.to_owned());
+                        if seen.insert(jn.clone()) {
+                            work.push((1, jn));
+                        }
+                    }
+                }
+            }
+        }
+        while let Some((depth, jn)) = work.pop() {
+            let Some(inner) = cx.lookup.func(&jn) else {
+                continue;
+            };
+            if func_has_loop(inner) {
+                return true;
+            }
+            if depth >= 6 || seen.len() >= 48 {
+                continue;
+            }
+            let Some(inner_meta) = cx.lookup.metadata(&jn) else {
+                continue;
+            };
+            let inner_interns = self
+                .resolver
+                .callee_view(inner_meta, cx.lookup.delta(&jn))
+                .base_interns();
+            for blk in &inner.blocks {
+                for op in blk.all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } = &op.kind
+                    {
+                        if let Some(cname) = inner_interns.str(*link_name) {
+                            let next = JsName::new(cname.to_owned());
+                            if seen.insert(next.clone()) {
+                                work.push((depth + 1, next));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

@@ -1552,6 +1552,23 @@ fn collect_scope_slice_and_deps(
                                         let cell_ty = func.cells[*cell].ty;
                                         let stores = &cell_stores[*cell];
                                         if stores.len() != 1 {
+                                            if !*mutable
+                                                && !stores.is_empty()
+                                                && !an.in_loop[bi.0 as usize]
+                                                && !cell_written_after_anchor(
+                                                    func,
+                                                    stores,
+                                                    &cell_mut_locs[*cell],
+                                                    bi,
+                                                    anchor_oi,
+                                                )
+                                                && eq_class_of(interns, heap, cell_ty)
+                                                    .is_comparable()
+                                            {
+                                                dep_set.insert(ScopeDep::CellLoad(*cell));
+                                                slice_set.insert((def_bi, def_oi));
+                                                continue;
+                                            }
                                             if is_stable {
                                                 continue;
                                             }
@@ -1714,6 +1731,21 @@ fn collect_scope_slice_and_deps(
                                                 slice_set.insert((def_bi, def_oi));
                                                 continue;
                                             }
+                                        } else if !stores.is_empty()
+                                            && !an.in_loop[bi.0 as usize]
+                                            && !cell_written_after_anchor(
+                                                func,
+                                                stores,
+                                                &cell_mut_locs[*cell],
+                                                bi,
+                                                anchor_oi,
+                                            )
+                                            && eq_class_of(interns, heap, func.cells[*cell].ty)
+                                                .is_comparable()
+                                        {
+                                            dep_set.insert(ScopeDep::CellLoad(*cell));
+                                            slice_set.insert((def_bi, def_oi));
+                                            continue;
                                         }
                                         if is_stable {
                                             continue;
@@ -1783,13 +1815,25 @@ fn collect_scope_slice_and_deps(
                             root: Root::Cell(cell),
                             path,
                             mutable: false,
-                        } if path.is_empty()
-                            && cell_mut_locs[*cell].is_empty()
-                            && cell_stores[*cell].len() == 1 =>
-                        {
-                            let (sbi, soi, stored_v) = cell_stores[*cell][0];
-                            if an.doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi) {
-                                worklist.push(stored_v);
+                        } if path.is_empty() && !cell_stores[*cell].is_empty() => {
+                            if cell_mut_locs[*cell].is_empty() && cell_stores[*cell].len() == 1 {
+                                let (sbi, soi, stored_v) = cell_stores[*cell][0];
+                                if an.doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi) {
+                                    worklist.push(stored_v);
+                                    continue;
+                                }
+                            }
+                            if !an.in_loop[bi.0 as usize]
+                                && !cell_written_after_anchor(
+                                    func,
+                                    &cell_stores[*cell],
+                                    &cell_mut_locs[*cell],
+                                    bi,
+                                    anchor_oi,
+                                )
+                                && eq_class_of(interns, heap, func.cells[*cell].ty).is_comparable()
+                            {
+                                dep_set.insert(ScopeDep::CellLoad(*cell));
                                 continue;
                             }
                             return Err("ext-cell-no-dom");
@@ -1888,6 +1932,55 @@ fn collect_scope_slice_and_deps(
 
     let slice_ops: Vec<(RBlockId, usize)> = slice_set.into_iter().collect();
     Ok((slice_ops, dep_set.into_iter().collect()))
+}
+
+/// Returns `true` if any store or in-place mutation of a cell can execute at or after
+/// `(anchor_bi, anchor_oi)` in the CFG.
+fn cell_written_after_anchor(
+    func: &Func,
+    stores: &[(RBlockId, usize, ValueId)],
+    muts: &[(RBlockId, usize)],
+    anchor_bi: RBlockId,
+    anchor_oi: usize,
+) -> bool {
+    let mut has_other_block = false;
+    for &(b, o, _) in stores {
+        if b == anchor_bi {
+            if o >= anchor_oi {
+                return true;
+            }
+        } else {
+            has_other_block = true;
+        }
+    }
+    for &(b, o) in muts {
+        if b == anchor_bi {
+            if o >= anchor_oi {
+                return true;
+            }
+        } else {
+            has_other_block = true;
+        }
+    }
+    if !has_other_block {
+        return false;
+    }
+    let mut reachable: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut work: Vec<RBlockId> = Vec::new();
+    func.blocks[anchor_bi].term.for_each_target(|t| {
+        if reachable.insert(t.block) {
+            work.push(t.block);
+        }
+    });
+    while let Some(cur) = work.pop() {
+        func.blocks[cur].term.for_each_target(|t| {
+            if reachable.insert(t.block) {
+                work.push(t.block);
+            }
+        });
+    }
+    stores.iter().any(|&(b, _, _)| reachable.contains(&b))
+        || muts.iter().any(|&(b, _)| reachable.contains(&b))
 }
 
 /// Checks if `op` is `HostIntrinsic::BoxRef(box_handle, clos)` where `clos` only reads a strict

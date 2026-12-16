@@ -206,17 +206,18 @@ fn expand_component_with_options(
         };
     }
 
-    if !parsed_attr.no_memo && !is_flattened {
+    if parsed_attr.is_exported() && params.is_empty() && !parsed_attr.no_memo {
+        let export_stmt = emit_zero_param_export_body(
+            &item_fn.sig.ident,
+            direct_export_dom_island.as_ref(),
+            &orig_fn.block,
+        );
+        item_fn.block.stmts.clear();
+        item_fn.block.stmts.push(export_stmt);
+    } else if !parsed_attr.no_memo && !is_flattened {
         let anchor_tokens = emit_ssa_memo_anchor_tokens();
         let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
         item_fn.block.stmts.insert(0, anchor_stmt);
-    }
-
-    if let Some((fn_id, supported_fn, island_fn)) = direct_export_dom_island {
-        item_fn.block.stmts.insert(
-            0,
-            emit_zero_param_dom_dispatch(&fn_id, &supported_fn, &island_fn, &orig_fn.block),
-        );
     }
 
     if let Some(marker) = direct_export_sig_marker {
@@ -1389,7 +1390,17 @@ fn emit_export_mires_wrapper(
     };
 
     let mut vdom_fallback_fn = quote! {};
+    let mut island_body_fn = quote! {};
     let body_tokens = if !ctx.attr.no_memo {
+        let fn_raw_name = ctx.fn_raw_name;
+        let island_body_ident = format_ident!("__mires_island_body_{fn_raw_name}");
+        let island_has_props_init = if all_optional {
+            quote! {
+                let __mires_has_props = !__mires_raw_props.is_undefined();
+            }
+        } else {
+            quote! {}
+        };
         let ssa_vdom_tokens = {
             let plain_body = emit_plain_export_fallback(ctx.orig_fn, export_memo_params);
             quote! {
@@ -1397,9 +1408,43 @@ fn emit_export_mires_wrapper(
                 #plain_body
             }
         };
+        island_body_fn = quote! {
+            #[cfg(all(mires, not(debug_assertions)))]
+            #[inline(never)]
+            #[allow(
+                non_snake_case,
+                dead_code,
+                unused_variables,
+                unused_mut,
+                clippy::all,
+                reason = "linker-driven Direct-DOM island render body for exported component"
+            )]
+            #[doc(hidden)]
+            fn #island_body_ident(
+                __mires_raw_props: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element {
+                #island_has_props_init
+                #(#raw_extracts)*
+                #ssa_vdom_tokens
+            }
+        };
+        let dispatch_tokens = quote! {
+            let __mires_body_fn = ::mires_react::__private::mires::js_once(|| {
+                ::mires_react::__private::mires::JsFn::<
+                    (::mires_react::__private::mires::JsValue,),
+                    ::mires_react::__private::Element,
+                >::new(|__mires_p: ::mires_react::__private::mires::JsValue| {
+                    #island_body_ident(__mires_p)
+                })
+            });
+            ::mires_react::__private::dom_island_dispatch(
+                __mires_raw_props,
+                __mires_body_fn,
+                0_u32,
+            )
+        };
         if let Some(dom_island_fn) = ctx.dom_root_island_fn {
             let supported_fn = ctx.dom_root_supported_fn;
-            let fn_raw_name = ctx.fn_raw_name;
             let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
             let raw_idents: Vec<&Ident> = export_memo_params.iter().map(|p| &p.raw_ident).collect();
             let raw_params = export_memo_params.iter().map(|p| {
@@ -1429,26 +1474,42 @@ fn emit_export_mires_wrapper(
             quote! {
                 #[cfg(debug_assertions)]
                 {
+                    #(#raw_extracts)*
                     #ssa_vdom_tokens
                 }
                 #[cfg(not(debug_assertions))]
                 {
                     if #fn_ident::#supported_fn() {
+                        #(#raw_extracts)*
                         if ::mires_react::__private::dom_island_available() {
                             #dom_island_fn(#(#raw_idents),*)
                         } else {
                             #vdom_fallback_ident(#(#raw_idents),*)
                         }
                     } else {
-                        #ssa_vdom_tokens
+                        #dispatch_tokens
                     }
                 }
             }
         } else {
-            ssa_vdom_tokens
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    #(#raw_extracts)*
+                    #ssa_vdom_tokens
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    #dispatch_tokens
+                }
+            }
         }
     } else {
-        emit_uncached_export_forward(fn_ident, export_memo_params)
+        let forward = emit_uncached_export_forward(fn_ident, export_memo_params);
+        quote! {
+            #(#raw_extracts)*
+            #forward
+        }
     };
 
     quote! {
@@ -1474,33 +1535,62 @@ fn emit_export_mires_wrapper(
             ) -> ::mires_react::__private::Element {
                 #sig_stmt
                 #raw_obj_init
-                #(#raw_extracts)*
                 #body_tokens
             }
 
+            #island_body_fn
             #vdom_fallback_fn
         };
     }
 }
 
-fn emit_zero_param_dom_dispatch(
-    fn_id: &Ident,
-    supported_fn: &Ident,
-    island_fn: &Ident,
-    orig_block: &syn::Block,
-) -> syn::Stmt {
-    let fn_raw_name = strip_raw_ident(fn_id);
-    let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
-    let plain_stmts = &orig_block.stmts;
-    syn::parse_quote! {
+fn emit_zero_param_linker_island_dispatch(
+    fn_raw_name: &str,
+    plain_stmts: &[syn::Stmt],
+) -> TokenStream {
+    let island_body_ident = format_ident!("__mires_island_body_{fn_raw_name}");
+    quote! {
+        #[inline(never)]
         #[allow(
-            unexpected_cfgs,
+            non_snake_case,
             unused_variables,
             unused_mut,
-            reason = "mires target release Direct-DOM island dispatch"
+            clippy::all,
+            reason = "linker-driven Direct-DOM island render body for exported component"
         )]
-        {
-            #[cfg(all(mires, not(debug_assertions)))]
+        fn #island_body_ident(
+            _raw: ::mires_react::__private::mires::JsValue,
+        ) -> ::mires_react::__private::Element {
+            let _ = ::mires_react::__private::MemoCache::new(0_u32);
+            #(#plain_stmts)*
+        }
+        let __mires_body_fn = ::mires_react::__private::mires::js_once(|| {
+            ::mires_react::__private::mires::JsFn::<
+                (::mires_react::__private::mires::JsValue,),
+                ::mires_react::__private::Element,
+            >::new(|__mires_p: ::mires_react::__private::mires::JsValue| {
+                #island_body_ident(__mires_p)
+            })
+        });
+        ::mires_react::__private::dom_island_dispatch(
+            ::mires_react::__private::mires::JsValue::undefined(),
+            __mires_body_fn,
+            0_u32,
+        )
+    }
+}
+
+fn emit_zero_param_export_body(
+    fn_ident: &Ident,
+    dom_island: Option<&(Ident, Ident, Ident)>,
+    orig_block: &syn::Block,
+) -> syn::Stmt {
+    let fn_raw_name = strip_raw_ident(fn_ident);
+    let plain_stmts = &orig_block.stmts;
+    let linker_dispatch = emit_zero_param_linker_island_dispatch(&fn_raw_name, plain_stmts);
+    let release_body = if let Some((fn_id, supported_fn, island_fn)) = dom_island {
+        let vdom_fallback_ident = format_ident!("__mires_vdom_fallback_{fn_raw_name}");
+        quote! {
             if #fn_id::#supported_fn() {
                 if ::mires_react::__private::dom_island_available() {
                     return #island_fn();
@@ -1518,6 +1608,31 @@ fn emit_zero_param_dom_dispatch(
                     #(#plain_stmts)*
                 }
                 return #vdom_fallback_ident();
+            } else {
+                #linker_dispatch
+            }
+        }
+    } else {
+        linker_dispatch
+    };
+
+    syn::parse_quote! {
+        #[allow(
+            unexpected_cfgs,
+            unused_variables,
+            unused_mut,
+            reason = "mires target release Direct-DOM island dispatch"
+        )]
+        {
+            #[cfg(all(mires, not(debug_assertions)))]
+            {
+                #release_body
+            }
+            #[cfg(not(all(mires, not(debug_assertions))))]
+            {
+                #[cfg(mires)]
+                let _ = ::mires_react::__private::MemoCache::new(0_u32);
+                #(#plain_stmts)*
             }
         }
     }
@@ -3536,9 +3651,13 @@ mod tests {
             "0-param VDOM export must emit c(0) anchor:\n{export_zero_vdom}"
         );
         assert!(
+            export_zero_vdom.contains("dom_island_dispatch"),
+            "0-param export must emit linker dom_island_dispatch:\n{export_zero_vdom}"
+        );
+        assert!(
             !export_zero_vdom.contains("memo_eq_probe")
                 && !export_zero_vdom.contains("dom_island_available"),
-            "no_dom_island mode must skip syntactic memo & dom_island:\n{export_zero_vdom}"
+            "no_dom_island mode must skip syntactic memo & macro dom_island:\n{export_zero_vdom}"
         );
 
         let export_props = expand_component_with_options(
@@ -3555,23 +3674,65 @@ mod tests {
         let wrapper_start = export_props
             .find("fn __mires_export_Parent")
             .expect("emits export wrapper");
-        let wrapper_tail = &export_props[wrapper_start..];
-        let prop_get_pos = wrapper_tail
+        let island_body_start = export_props
+            .find("fn __mires_island_body_Parent")
+            .expect("emits linker island body fn");
+        let wrapper_slice = &export_props[wrapper_start..island_body_start];
+        let prop_get_pos = wrapper_slice
             .rfind("js_prop_get")
-            .expect("extracts raw JS props");
-        let c0_pos = wrapper_tail
+            .expect("extracts raw JS props in debug export wrapper");
+        let c0_pos = wrapper_slice
             .find("MemoCache :: new (0_u32)")
-            .expect("emits c(0) anchor in export wrapper");
-        let decode_pos = wrapper_tail
+            .expect("emits c(0) anchor in debug export wrapper");
+        let decode_pos = wrapper_slice
             .find("export_decode_prop")
-            .expect("decodes props inside export wrapper");
+            .expect("decodes props inside debug export wrapper");
         assert!(
             prop_get_pos < c0_pos && c0_pos < decode_pos,
-            "c(0) must sit between raw js_prop_get and export_decode_prop:\n{wrapper_tail}"
+            "c(0) must sit between raw js_prop_get and export_decode_prop:\n{wrapper_slice}"
+        );
+        assert!(
+            wrapper_slice.contains("dom_island_dispatch"),
+            "release props export wrapper must call dom_island_dispatch:\n{wrapper_slice}"
+        );
+        let island_body_slice = &export_props[island_body_start..];
+        let body_prop_get = island_body_slice
+            .rfind("js_prop_get")
+            .expect("extracts raw JS props inside island body");
+        let body_c0 = island_body_slice
+            .find("MemoCache :: new (0_u32)")
+            .expect("emits c(0) anchor inside island body");
+        let body_decode = island_body_slice
+            .find("export_decode_prop")
+            .expect("decodes props inside island body");
+        assert!(
+            body_prop_get < body_c0 && body_c0 < body_decode,
+            "island body c(0) must sit between raw js_prop_get and export_decode_prop:\n{island_body_slice}"
         );
         assert!(
             !export_props.contains("dom_island_available"),
             "no_dom_island mode must skip macro dom_island on props export:\n{export_props}"
+        );
+
+        let all_opt_export = expand_component_with_options(
+            quote! { export },
+            quote! {
+                pub fn OptPanel(title: Option<String>) -> Element {
+                    rsx! { <section>{title.unwrap_or_default()}</section> }
+                }
+            },
+            true,
+        )
+        .expect("all-optional props export expands")
+        .to_string();
+        let opt_body_start = all_opt_export
+            .find("fn __mires_island_body_OptPanel")
+            .expect("emits linker island body for all-optional export");
+        assert!(
+            all_opt_export[opt_body_start..]
+                .contains("let __mires_has_props = ! __mires_raw_props . is_undefined () ;"),
+            "all-optional island body must guard js_prop_get on is_undefined:\n{}",
+            &all_opt_export[opt_body_start..]
         );
 
         let flat_row = expand_component_with_options(

@@ -24,6 +24,7 @@ mod callbacks;
 mod common;
 mod custom_hooks;
 mod eq_synth;
+mod island;
 mod keyed;
 mod purity;
 mod read_only;
@@ -69,6 +70,7 @@ pub(crate) fn run(
         table, funcs, live, items, heap, &facts,
     ));
     touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
+    touched.extend(island::run(table, funcs, live, items, &facts));
     touched
 }
 

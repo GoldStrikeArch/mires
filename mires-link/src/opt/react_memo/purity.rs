@@ -99,7 +99,7 @@ pub(super) fn check_local_render_pure(
         }
     }
 
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut changed = false;
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -150,7 +150,7 @@ pub(super) fn check_local_render_pure(
                             changed = true;
                         }
                     }
-                    OpKind::Const(_) => {
+                    OpKind::Const(_) | OpKind::Repeat { .. } => {
                         if !is_local_obj[res] {
                             is_local_obj[res] = true;
                             changed = true;
@@ -299,12 +299,15 @@ pub(super) fn check_local_render_pure(
                         field,
                     } => {
                         let res_ty = func.values[res].ty;
-                        if is_local_obj[*base]
+                        let single_field_match =
+                            super::common::single_non_zst_field(types, func.values[*base].ty)
+                                .map(|(f, _)| f)
+                                == Some(*field);
+                        if (is_local_obj[*base] || is_owned_param[*base])
+                            && !is_any_ref_or_ptr(types, func.values[*base].ty)
                             && !is_local_obj[res]
                             && !is_any_ref_or_ptr(types, res_ty)
-                            && super::common::single_non_zst_field(types, func.values[*base].ty)
-                                .map(|(f, _)| f)
-                                == Some(*field)
+                            && (single_field_match || !is_host_handle_like(types, res_ty))
                         {
                             is_local_obj[res] = true;
                             changed = true;
@@ -324,7 +327,7 @@ pub(super) fn check_local_render_pure(
                             is_mut_param_ptr[res] = true;
                             changed = true;
                         }
-                        if (is_local_obj[*base] || is_local_ptr[*base])
+                        if (is_local_obj[*base] || is_local_ptr[*base] || is_owned_param[*base])
                             && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
                                 || is_any_ref_or_ptr(types, res_ty))
                             && !is_local_ptr[res]
@@ -335,6 +338,18 @@ pub(super) fn check_local_render_pure(
                     }
                     OpKind::Field { base, .. } | OpKind::Deref(base) => {
                         let res_ty = func.values[res].ty;
+                        let is_deref = matches!(op.kind, OpKind::Deref(_));
+                        if !is_local_obj[res]
+                            && !is_any_ref_or_ptr(types, res_ty)
+                            && !is_host_handle_like(types, res_ty)
+                            && ((is_deref && is_local_ptr[*base])
+                                || (!is_deref
+                                    && (is_local_obj[*base] || is_owned_param[*base])
+                                    && !is_any_ref_or_ptr(types, func.values[*base].ty)))
+                        {
+                            is_local_obj[res] = true;
+                            changed = true;
+                        }
                         if is_static_ptr[*base]
                             && is_any_ref_or_ptr(types, res_ty)
                             && !is_static_ptr[res]
@@ -350,7 +365,7 @@ pub(super) fn check_local_render_pure(
                             is_mut_param_ptr[res] = true;
                             changed = true;
                         }
-                        if (is_local_obj[*base] || is_local_ptr[*base])
+                        if (is_local_obj[*base] || is_local_ptr[*base] || is_owned_param[*base])
                             && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
                                 || is_any_ref_or_ptr(types, res_ty))
                             && !is_local_ptr[res]
@@ -369,10 +384,18 @@ pub(super) fn check_local_render_pure(
                             is_local_obj[res] = true;
                             changed = true;
                         }
+                        if matches!(semantic, CallSemantic::GlobalAllocator) && !is_local_ptr[res] {
+                            is_local_ptr[res] = true;
+                            changed = true;
+                        }
                         if let CallSemantic::Standard(std_op) = semantic {
                             if is_mut_std_return(*std_op) {
                                 if let Some(&recv) = args.first() {
-                                    if is_local_ptr[recv] && !is_local_ptr[res] {
+                                    if (is_local_ptr[recv]
+                                        || is_local_obj[recv]
+                                        || is_owned_param[recv])
+                                        && !is_local_ptr[res]
+                                    {
                                         is_local_ptr[res] = true;
                                         changed = true;
                                     }
@@ -712,7 +735,7 @@ pub(super) fn check_local_clone_pure(
         }
     }
 
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut changed = false;
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -763,7 +786,7 @@ pub(super) fn check_local_clone_pure(
                             changed = true;
                         }
                     }
-                    OpKind::Const(_) => {
+                    OpKind::Const(_) | OpKind::Repeat { .. } => {
                         if !is_local_obj[res] {
                             is_local_obj[res] = true;
                             changed = true;
@@ -1178,7 +1201,7 @@ pub(super) fn is_identity_vec_or_str_clone_body(
     let mut cell_elem: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
     ptr_from_src[src_ref] = true;
 
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut changed = false;
         for blk in &func.blocks {
             for op in blk.all_ops() {
@@ -1967,7 +1990,7 @@ pub(super) fn compute_purity_sets(
 
     let mut arg_mut_pure: BTreeSet<JsName> = BTreeSet::new();
     let mut render_pure: BTreeSet<JsName> = BTreeSet::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut progress = false;
         for scc in &graph.sccs {
             if scc.iter().all(|m| arg_mut_pure.contains(m)) {
@@ -2000,7 +2023,7 @@ pub(super) fn compute_purity_sets(
     }
 
     let mut clone_pure: BTreeSet<JsName> = BTreeSet::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut progress = false;
         for scc in &graph.sccs {
             if scc.iter().all(|m| clone_pure.contains(m)) {
@@ -2030,7 +2053,7 @@ pub(super) fn compute_purity_sets(
 
     let mut identity_clone_fns: BTreeSet<JsName> = BTreeSet::new();
     let mut du_map: BTreeMap<JsName, DefsAndUses> = BTreeMap::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut progress = false;
         for name in &clone_pure {
             if identity_clone_fns.contains(name) {

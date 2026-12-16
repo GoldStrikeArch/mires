@@ -256,9 +256,10 @@ pub(super) fn memoize_keyed_lists(
         &reaches_keyed_site,
     );
 
-    // Mark any keyed wrapper that transitively invokes a nested list component.
+    // Mark any keyed wrapper (or callee reached by an inlined `PropSet` site) that transitively
+    // invokes a nested list component.
+    let mut calls_nested: BTreeSet<JsName> = nested_plans.keys().cloned().collect();
     if !nested_plans.is_empty() {
-        let mut calls_nested: BTreeSet<JsName> = nested_plans.keys().cloned().collect();
         loop {
             let mut changed = false;
             for fn_name in live {
@@ -324,13 +325,56 @@ pub(super) fn memoize_keyed_lists(
         comp_owner_plans.insert(comp_name.clone(), owners);
     }
 
-    // Collect every non-c0 function reachable from `comp_owner_plans` components.
+    // Collect every non-c0 keyed site function directly owned by a `c(N)` component's `$kc[0]`
+    // frame or a `NestedListPlan`'s freshly pushed `$kc[0]` frame. Stop traversal once hitting a
+    // non-c0 function in `raw_site_fns` so deeper inner lists (e.g. `SheetRow` -> `<td>` or
+    // `Line` -> `<span>` when not a `NestedListPlan`) never collide with the outer list's `$kc[0]`.
     {
         let mut work: Vec<JsName> = comp_owner_plans.keys().cloned().collect();
         let mut seen: BTreeSet<JsName> = work.iter().cloned().collect();
+        for (nested_fn, plan) in &nested_plans {
+            let (Some(Ok(func)), Some(interns)) = (
+                funcs.get(nested_fn),
+                table.get(nested_fn).and_then(|it| it.jir.interns()),
+            ) else {
+                continue;
+            };
+            if let Some(op) = func.blocks[plan.list_call_block].op(plan.list_call_oi) {
+                if let Some(HostIntrinsic::BoxRef) = call_host_intrinsic(op, interns) {
+                    if let OpKind::Call { args, .. } = &op.kind {
+                        if let Some(&clos) = args.get(1) {
+                            if let Some(cname) =
+                                resolve_closure_fn_name(func.values[clos].ty, interns, items)
+                            {
+                                if !facts.c0_anchors.contains_key(&cname)
+                                    && seen.insert(cname.clone())
+                                {
+                                    work.push(cname);
+                                }
+                            }
+                        }
+                    }
+                } else if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } = &op.kind
+                {
+                    if let Some(cname_str) = interns.str(*link_name) {
+                        let cname = JsName::new(cname_str.to_owned());
+                        if !facts.c0_anchors.contains_key(&cname) && seen.insert(cname.clone()) {
+                            work.push(cname);
+                        }
+                    }
+                }
+            }
+        }
         while let Some(cur) = work.pop() {
             if raw_site_fns.contains(&cur) && !facts.c0_anchors.contains_key(&cur) {
-                active_site_fns.insert(cur.clone());
+                active_site_fns.insert(cur);
+                // Do not descend past a keyed-site owner into deeper callees that would share the
+                // same `$kc[0]` slot without pushing a fresh nested frame.
+                continue;
             }
             let (Some(Ok(func)), Some(interns)) = (
                 funcs.get(&cur),
@@ -364,9 +408,29 @@ pub(super) fn memoize_keyed_lists(
         };
 
         let raw_sites = discover_raw_keyed_sites(func, orig_interns, &keyed_wrappers, is_c0);
+        // Never instrument an inner loop's keyed site with the same `$kc[0]` Map when an
+        // enclosing outer loop in the same function already has a keyed site (prevents inner vs
+        // outer key collisions in functions like `Tree`'s folder/file loops).
+        let cfg = Cfg::of(func);
+        let site_loops: Vec<Option<BTreeSet<RBlockId>>> = raw_sites
+            .iter()
+            .map(|s| find_innermost_loop_containing(&cfg, s.block).map(|(_, lset)| lset))
+            .collect();
         let mut planned: Vec<PlannedKeyedSite> = Vec::new();
         let mut claimed: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
-        for site in raw_sites {
+        for (si, site) in raw_sites.into_iter().enumerate() {
+            if let Some(ref my_loop) = site_loops[si] {
+                let nested_inside_outer_site =
+                    site_loops.iter().enumerate().any(|(oi, other_loop)| {
+                        oi != si
+                            && other_loop
+                                .as_ref()
+                                .is_some_and(|ol| my_loop.len() < ol.len() && my_loop.is_subset(ol))
+                    });
+                if nested_inside_outer_site {
+                    continue;
+                }
+            }
             if let Ok(ps) = plan_keyed_site(
                 func,
                 orig_interns,
@@ -375,6 +439,7 @@ pub(super) fn memoize_keyed_lists(
                 heap,
                 facts,
                 &keyed_wrappers,
+                &calls_nested,
                 &claimed,
                 site,
             ) {
@@ -1988,6 +2053,7 @@ fn plan_keyed_site(
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
     keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
+    calls_nested: &BTreeSet<JsName>,
     claimed: &BTreeSet<(RBlockId, usize)>,
     site: RawKeyedSite,
 ) -> Result<PlannedKeyedSite, &'static str> {
@@ -2803,7 +2869,19 @@ fn plan_keyed_site(
             .get(wname)
             .is_some_and(|w| w.calls_nested_list),
         _ => false,
-    };
+    } || (!calls_nested.is_empty()
+        && slice_ops.iter().any(|&(sb, so)| {
+            func.blocks[sb].op(so).is_some_and(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } if interns.str(*link_name).is_some_and(|c| calls_nested.contains(c))
+                )
+            })
+        }));
 
     // Ensure `slice_ops` actually does memo-worthy work (JSX/wrapper call/ObjLit).
     let _ = items;
