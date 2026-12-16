@@ -204,7 +204,7 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 		touch_compiler=1
 		add_crate "${f%%/*}"
 		;;
-	stdlib/*)
+	stdlib/* | patches/*)
 		touch_compiler=1
 		;;
 	runtime/*)
@@ -380,7 +380,19 @@ if [ "$touch_compiler" -eq 1 ]; then
 	SKIP_BUILD=1 MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
 		bash scripts/test.sh --require-core \
 		517_round2_array_rest_write 518_round2_large_enum_copy \
-		519_round2_static_projection_cycle 520_round2_static_proto_field
+		519_round2_static_projection_cycle 520_round2_static_proto_field \
+		524_box_str_clone_and_map_tier_a
+
+	step "Tier-A heap preservation guard (524_box_str_clone_and_map_tier_a)"
+	MIRES_HEAP_DEBUG=1 SKIP_BUILD=1 MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on \
+		JS_EXTRA_ARGS='js-profile=release-speed' \
+		bash scripts/test.sh --require-core 524_box_str_clone_and_map_tier_a >/dev/null
+	if ! grep -Fq "typed=true typed_mode=Unregistered nvec=true nstr=true raw_alloc=false" \
+		"$root/build/logs/524_box_str_clone_and_map_tier_a.compile.log"; then
+		echo "fast-gate: Tier-A regression in 524_box_str_clone_and_map_tier_a:" >&2
+		grep -E '\[heap' "$root/build/logs/524_box_str_clone_and_map_tier_a.compile.log" >&2 || true
+		exit 1
+	fi
 
 	if [ "$run_fuzz" -eq 1 ]; then
 		step "Fast 1-per-family differential fuzz smoke (10 seeds, dev + release-speed, --no-shrink)"

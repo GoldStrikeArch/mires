@@ -863,3 +863,43 @@
                  self.ptr.cast(),
                  rc_inner_layout_for_value_layout(self.layout_for_value),
              );
+--- a/library/alloc/src/ffi/c_str.rs
++++ b/library/alloc/src/ffi/c_str.rs
+@@ -780,7 +780,9 @@ impl From<&CStr> for Box<CStr> {
+     /// Converts a `&CStr` into a `Box<CStr>`,
+     /// by copying the contents into a newly allocated [`Box`].
+     fn from(s: &CStr) -> Box<CStr> {
+-        Box::clone_from_ref(s)
++        let boxed: Box<[u8]> = Box::from(s.to_bytes_with_nul());
++        // SAFETY: `CStr` is a transparent wrapper around `[c_char]` / `[u8]`.
++        unsafe { Box::from_raw(Box::into_raw(boxed) as *mut CStr) }
+     }
+ }
+ 
+@@ -867,7 +869,11 @@ impl TryFrom<CString> for String {
+ impl<A: Allocator + Clone> Clone for Box<CStr, A> {
+     #[inline]
+     fn clone(&self) -> Self {
+-        Box::clone_from_ref_in(&**self, Self::allocator(self).clone())
++        let buf =
++            self.to_bytes_with_nul().to_vec_in(Self::allocator(self).clone()).into_boxed_slice();
++        let (raw, alloc) = Box::into_raw_with_allocator(buf);
++        // SAFETY: `CStr` is a transparent wrapper around `[c_char]` / `[u8]`.
++        unsafe { Box::from_raw_in(raw as *mut CStr, alloc) }
+     }
+ }
+ 
+--- a/library/alloc/src/byte_str.rs
++++ b/library/alloc/src/byte_str.rs
+@@ -601,7 +601,10 @@ impl<A: Allocator + Clone> Clone for Box<ByteStr, A> {
+ impl<A: Allocator + Clone> Clone for Box<ByteStr, A> {
+     #[inline]
+     fn clone(&self) -> Self {
+-        Box::clone_from_ref_in(&**self, Self::allocator(self).clone())
++        let buf = self.as_bytes().to_vec_in(Self::allocator(self).clone()).into_boxed_slice();
++        let (raw, alloc) = Box::into_raw_with_allocator(buf);
++        // SAFETY: `ByteStr` is a transparent wrapper around `[u8]`.
++        unsafe { Box::from_raw_in(raw as *mut ByteStr, alloc) }
+     }
+ }
+
