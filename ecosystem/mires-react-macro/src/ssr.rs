@@ -17,7 +17,7 @@ use crate::rsx::{
 
 /// Returns `true` when `item_fn` can compile to a direct-to-HTML SSR companion function.
 pub(crate) fn is_ssr_eligible(item_fn: &ItemFn) -> bool {
-    !item_fn.block.stmts.is_empty() && !crate::memo::is_diverging_tail(&item_fn.block.stmts)
+    !item_fn.block.stmts.is_empty() && !is_diverging_tail(&item_fn.block.stmts)
 }
 
 /// Returns `true` when `item_fn` is safe to register as a top-level `fn.__miresSsr` entry point
@@ -51,8 +51,8 @@ pub(crate) fn generate_ssr_companion(
     ssr_fn.sig.ident = ssr_fn_ident.clone();
     ssr_fn.sig.output = syn::parse_quote!(-> ::mires_react::__private::SsrHtml);
 
-    let direct_html_tail = !crate::memo::contains_early_return(&ssr_fn.block)
-        && try_rewrite_block_as_ssr_html(&mut ssr_fn.block);
+    let direct_html_tail =
+        !contains_early_return(&ssr_fn.block) && try_rewrite_block_as_ssr_html(&mut ssr_fn.block);
     if !direct_html_tail {
         rewrite_block_for_ssr(&mut ssr_fn.block);
         let rewritten_block = &ssr_fn.block;
@@ -79,7 +79,7 @@ pub(crate) fn generate_ssr_companion(
     }
 }
 
-pub(crate) fn type_mentions_react_node_or_el(ty: &Type) -> bool {
+fn type_mentions_react_node_or_el(ty: &Type) -> bool {
     match ty {
         Type::Path(tp) => tp.path.segments.iter().any(|seg| {
             let name = seg.ident.to_string();
@@ -375,7 +375,83 @@ fn rewrite_expr_for_ssr(expr: &mut Expr) {
     }
 }
 
-fn path_ends_with(path: &syn::Path, name: &str) -> bool {
+pub(crate) fn is_diverging_tail(stmts: &[Stmt]) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    let path = match last {
+        Stmt::Expr(Expr::Macro(m), _) => &m.mac.path,
+        Stmt::Macro(m) => &m.mac.path,
+        _ => return false,
+    };
+    ["todo", "unimplemented", "panic", "unreachable"]
+        .iter()
+        .any(|name| path_ends_with(path, name))
+}
+
+pub(crate) fn contains_early_return(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_early_return)
+}
+
+fn stmt_has_early_return(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
+            expr_has_early_return(&init.expr)
+                || init
+                    .diverge
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_has_early_return(e))
+        }),
+        Stmt::Expr(e, _) => expr_has_early_return(e),
+        Stmt::Item(_) | Stmt::Macro(_) => false,
+    }
+}
+
+fn expr_has_early_return(expr: &Expr) -> bool {
+    match expr {
+        Expr::Return(_) => true,
+        // Closures have their own return target.
+        Expr::Closure(_) => false,
+        Expr::Block(eb) => contains_early_return(&eb.block),
+        Expr::If(ei) => {
+            expr_has_early_return(&ei.cond)
+                || contains_early_return(&ei.then_branch)
+                || ei
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_has_early_return(e))
+        }
+        Expr::Match(em) => {
+            expr_has_early_return(&em.expr)
+                || em.arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|(_, g)| expr_has_early_return(g))
+                        || expr_has_early_return(&arm.body)
+                })
+        }
+        Expr::Loop(el) => contains_early_return(&el.body),
+        Expr::While(ew) => expr_has_early_return(&ew.cond) || contains_early_return(&ew.body),
+        Expr::ForLoop(ef) => expr_has_early_return(&ef.expr) || contains_early_return(&ef.body),
+        Expr::Call(ec) => {
+            expr_has_early_return(&ec.func) || ec.args.iter().any(expr_has_early_return)
+        }
+        Expr::MethodCall(mc) => {
+            expr_has_early_return(&mc.receiver) || mc.args.iter().any(expr_has_early_return)
+        }
+        Expr::Binary(eb) => expr_has_early_return(&eb.left) || expr_has_early_return(&eb.right),
+        Expr::Unary(eu) => expr_has_early_return(&eu.expr),
+        Expr::Paren(ep) => expr_has_early_return(&ep.expr),
+        Expr::Group(eg) => expr_has_early_return(&eg.expr),
+        Expr::Tuple(et) => et.elems.iter().any(expr_has_early_return),
+        Expr::Array(ea) => ea.elems.iter().any(expr_has_early_return),
+        Expr::Assign(ea) => expr_has_early_return(&ea.left) || expr_has_early_return(&ea.right),
+        Expr::Let(el) => expr_has_early_return(&el.expr),
+        _ => false,
+    }
+}
+
+pub(crate) fn path_ends_with(path: &syn::Path, name: &str) -> bool {
     path.segments.last().is_some_and(|s| s.ident == name)
 }
 
@@ -730,7 +806,7 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
     }
 }
 
-pub(crate) fn react_prop_to_html_attr(js_name: &str) -> &str {
+fn react_prop_to_html_attr(js_name: &str) -> &str {
     match js_name {
         "className" => "class",
         "htmlFor" => "for",
@@ -756,7 +832,7 @@ pub(crate) fn react_prop_to_html_attr(js_name: &str) -> &str {
     }
 }
 
-pub(crate) fn is_html_boolean_attr(html_name: &str) -> bool {
+fn is_html_boolean_attr(html_name: &str) -> bool {
     matches!(
         html_name,
         "disabled"
@@ -784,7 +860,7 @@ pub(crate) fn is_html_boolean_attr(html_name: &str) -> bool {
     )
 }
 
-pub(crate) fn is_void_html_tag(tag: &str) -> bool {
+fn is_void_html_tag(tag: &str) -> bool {
     matches!(
         tag,
         "area"
@@ -804,7 +880,7 @@ pub(crate) fn is_void_html_tag(tag: &str) -> bool {
     )
 }
 
-pub(crate) fn escape_html_static(input: &str) -> String {
+fn escape_html_static(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

@@ -815,7 +815,6 @@ fn emit_extern_component(
     let build_impl = emit_extern_build_impl(item, &raw_name, cfg_attrs, &builder_generics, &layout);
 
     let render_methods = emit_extern_render_methods(&getter_ident);
-    let dom_stub_methods = crate::dom_island::emit_extern_dom_stub_methods();
 
     Ok(quote! {
         #(#cfg_attrs)*
@@ -896,8 +895,6 @@ fn emit_extern_component(
             ) -> ::mires_react::__private::SsrHtml {
                 ::mires_react::__private::ssr_bailout()
             }
-
-            #dom_stub_methods
         }
     })
 }

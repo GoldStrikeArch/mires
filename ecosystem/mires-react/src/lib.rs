@@ -84,10 +84,9 @@ mod tests {
         assert_eq!(size_of::<Context<String>>(), size_of::<HostHandle>());
         assert_eq!(size_of::<Root>(), size_of::<HostHandle>());
         assert_eq!(size_of::<SsrHtml>(), size_of::<JsValue>());
-        assert_eq!(size_of::<crate::__private::DepSlot>(), size_of::<u32>());
         assert_eq!(
-            size_of::<crate::__private::ValueSlot<Element>>(),
-            size_of::<u32>()
+            size_of::<crate::__private::MemoCache>(),
+            size_of::<JsValue>()
         );
 
         assert_eq!(Element::__MIRES_TS_TYPE, "React.ReactElement");
@@ -487,172 +486,50 @@ mod tests {
     }
 
     #[test]
-    fn memo_dep_and_memo_slot_autoref_dispatch_work_for_known_and_custom_types() {
+    fn private_memo_jsx_ssr_extern_and_export_contracts_typecheck() {
         use crate::__private::{
-            memo_eval_probe, MemoCache, MemoDep, MemoDepFallback as _, MemoDepProbe, MemoSlot,
-            MemoSlotBoxed as _, MemoSlotProbe,
+            export_decode_prop, extern_prop_probe, memo_sentinel, MemoCache, RawExportProps,
         };
 
         #[derive(Clone)]
         struct CustomStruct {
             _id: u32,
         }
-
-        // Verify all documented `MemoDep` impls exist.
-        fn assert_memo_dep<T: MemoDep + ?Sized>() {}
-        assert_memo_dep::<bool>();
-        assert_memo_dep::<i8>();
-        assert_memo_dep::<i16>();
-        assert_memo_dep::<i32>();
-        assert_memo_dep::<i64>();
-        assert_memo_dep::<isize>();
-        assert_memo_dep::<u8>();
-        assert_memo_dep::<u16>();
-        assert_memo_dep::<u32>();
-        assert_memo_dep::<u64>();
-        assert_memo_dep::<usize>();
-        assert_memo_dep::<f32>();
-        assert_memo_dep::<f64>();
-        assert_memo_dep::<char>();
-        assert_memo_dep::<str>();
-        assert_memo_dep::<&str>();
-        assert_memo_dep::<String>();
-        assert_memo_dep::<&String>();
-        assert_memo_dep::<JsString>();
-        assert_memo_dep::<JsValue>();
-        assert_memo_dep::<JsObject>();
-        assert_memo_dep::<mires::JsArray<JsValue>>();
-        assert_memo_dep::<mires::JsArray<i32>>();
-        assert_memo_dep::<()>();
-        assert_memo_dep::<Element>();
-        assert_memo_dep::<ReactNode>();
-        assert_memo_dep::<NodeRef>();
-        assert_memo_dep::<HostHandle>();
-        assert_memo_dep::<State<CustomStruct>>();
-        assert_memo_dep::<Memo<CustomStruct>>();
-        assert_memo_dep::<Ref<CustomStruct>>();
-        assert_memo_dep::<StateSetter<CustomStruct>>();
-        assert_memo_dep::<Context<CustomStruct>>();
-        assert_memo_dep::<Component<CustomStruct>>();
-        assert_memo_dep::<Callback<CustomStruct>>();
-        assert_memo_dep::<Option<i32>>();
-        assert_memo_dep::<Option<String>>();
-
-        // Priority-1 inherent dispatch returns `Some`; Priority-2 fallback returns `None`.
-        assert!(MemoDepProbe(&42_i32).__mires_dep_key().is_some());
-        assert!(MemoDepProbe("hello").__mires_dep_key().is_some());
-        let owned = String::from("owned");
-        assert!(MemoDepProbe(&owned).__mires_dep_key().is_some());
-        let state = State::from_box(HostBox::new(CustomStruct { _id: 1 }));
-        assert!(MemoDepProbe(&state).__mires_dep_key().is_some());
-        let cb: Callback<i32> = Callback::noop();
-        assert!(MemoDepProbe(&cb).__mires_dep_key().is_some());
-        let opt_some: Option<u32> = Some(7);
-        let opt_none: Option<u32> = None;
-        assert!(MemoDepProbe(&opt_some).__mires_dep_key().is_some());
-        assert!(MemoDepProbe(&opt_none).__mires_dep_key().is_some());
-
-        let custom = CustomStruct { _id: 99 };
-        assert!(MemoDepProbe(&custom).__mires_dep_key().is_none());
-        let custom_vec = vec![1_i32, 2, 3];
-        assert!(MemoDepProbe(&custom_vec).__mires_dep_key().is_none());
-
-        #[expect(
-            clippy::needless_borrow,
-            reason = "verifies double-reference autoref dispatch syntax directly"
-        )]
-        {
-            assert!((&&MemoDepProbe(&42_i32)).__mires_dep_key().is_some());
-            assert!((&&MemoDepProbe(&custom)).__mires_dep_key().is_none());
+        struct NonCloneStruct {
+            _id: u32,
         }
 
-        // Verify all documented `MemoSlot` direct JS-value impls exist.
-        fn assert_memo_slot<T: MemoSlot>() {}
-        assert_memo_slot::<Element>();
-        assert_memo_slot::<ReactNode>();
-        assert_memo_slot::<JsValue>();
-        assert_memo_slot::<JsString>();
-        assert_memo_slot::<JsObject>();
-        assert_memo_slot::<HostHandle>();
-        assert_memo_slot::<mires::JsArray<JsValue>>();
-        assert_memo_slot::<mires::JsArray<i32>>();
-        assert_memo_slot::<bool>();
-        assert_memo_slot::<i8>();
-        assert_memo_slot::<i16>();
-        assert_memo_slot::<i32>();
-        assert_memo_slot::<i64>();
-        assert_memo_slot::<u8>();
-        assert_memo_slot::<u16>();
-        assert_memo_slot::<u32>();
-        assert_memo_slot::<u64>();
-        assert_memo_slot::<isize>();
-        assert_memo_slot::<usize>();
-        assert_memo_slot::<f32>();
-        assert_memo_slot::<f64>();
-        assert_memo_slot::<char>();
-        assert_memo_slot::<&'static str>();
-        assert_memo_slot::<String>();
-        assert_memo_slot::<Option<Element>>();
-        assert_memo_slot::<Option<ReactNode>>();
-        assert_memo_slot::<Callback<i32>>();
-        assert_memo_slot::<(i32, Element)>();
-        assert_memo_slot::<(i32, Element, Element)>();
-        assert_memo_slot::<(i32, Element, Element, Element)>();
-        assert_memo_slot::<(i32, i32, i32, Element, bool)>();
+        let direct_str = String::from("hi");
+        let fallback_custom = CustomStruct { _id: 1 };
+        assert!(extern_prop_probe(&42_i32).is_direct_prop());
+        assert!(extern_prop_probe(&direct_str).is_direct_prop());
+        assert!(!extern_prop_probe(&fallback_custom).is_direct_prop());
+        assert_eq!(
+            size_of::<crate::__private::ExternPropProbe<CustomStruct>>(),
+            0
+        );
 
-        // Autoref dispatch for `MemoSlotProbe`: direct JS values hit priority-1 (`true`),
-        // arbitrary `Clone + 'static` structs/vecs hit `MemoSlotBoxed` fallback (`false`).
-        assert!(MemoSlotProbe::<Element>::new().is_direct_slot());
-        assert!(MemoSlotProbe::for_val(&42_i32).is_direct_slot());
-        assert!(MemoSlotProbe::for_val(&owned).is_direct_slot());
-        assert!(MemoSlotProbe::for_val(&cb).is_direct_slot());
-        assert!(!MemoSlotProbe::for_val(&custom).is_direct_slot());
-        assert!(!MemoSlotProbe::for_val(&custom_vec).is_direct_slot());
+        let (thunk_num, thunk_setter) =
+            crate::__private::use_state_with_thunk(mires::js_once(|| {
+                crate::__private::make_state_init_thunk(|| 0)
+            }));
+        thunk_setter.set(7_u32);
+        assert_eq!(thunk_num.get(), 0_u32);
 
-        // Autoref dispatch for `MemoEvalProbe` with inferred closure return types.
-        assert!(memo_eval_probe(|| 42_i32).is_direct_eval());
-        assert!(memo_eval_probe(|| String::from("ok")).is_direct_eval());
-        assert!(!memo_eval_probe(|| CustomStruct { _id: 1 }).is_direct_eval());
-        assert!(!memo_eval_probe(|| vec![1_i32, 2]).is_direct_eval());
+        let (thunk_non_clone, _) = crate::__private::use_state_with_thunk(mires::js_once(|| {
+            crate::__private::make_state_init_thunk(|| NonCloneStruct { _id: 11 })
+        }));
+        assert_eq!(thunk_non_clone.with(|v| v._id), 11);
 
-        // Type-check full runtime helper surface for Phase B codegen.
-        fn check_phase_b_helpers(el: Element, node: ReactNode, comp: Component<i32>) {
-            use crate::__private::{DepSlot, ValueSlot};
-
-            let cache = MemoCache::new(8);
-            let dep0 = DepSlot::new(0);
-            let k = MemoDepProbe(&42_i32).__mires_dep_key().unwrap();
-            let dirty = cache.is_dep_sentinel(dep0) || cache.dep_changed(dep0, k);
-            if dirty {
-                cache.set_dep(dep0, k);
-            }
-            let el_slot = ValueSlot::<Element>::new(1);
-            let _ = cache.is_sentinel(el_slot);
-            cache.set_element(el_slot, el);
-            let _: Element = cache.get_element(el_slot);
-            let cb = Callback::new(|_n: i32| {});
-            let cb_slot = ValueSlot::<Callback<i32>>::new(2);
-            cache.set_callback(cb_slot, &cb);
-            let _: Callback<i32> = cache.get_callback(cb_slot);
-
-            let p_el = MemoSlotProbe::for_val(&el);
-            let p_el_slot = ValueSlot::<Element>::new(3);
-            p_el.store_slot(cache, p_el_slot, &el);
-            let _: Element = MemoSlotProbe::<Element>::new().load_slot(cache, p_el_slot);
-
-            let custom_val = CustomStruct { _id: 7 };
-            let p_custom = MemoSlotProbe::for_val(&custom_val);
-            let p_custom_slot = ValueSlot::<CustomStruct>::new(4);
-            p_custom.store_slot(cache, p_custom_slot, &custom_val);
-            let _: CustomStruct =
-                MemoSlotProbe::<CustomStruct>::new().load_slot(cache, p_custom_slot);
-
-            let _: Element = memo_eval_probe(|| el).eval_slot(cache, ValueSlot::new(5), dirty);
-            let _: CustomStruct = memo_eval_probe(|| CustomStruct { _id: 8 }).eval_slot(
-                cache,
-                ValueSlot::new(6),
-                dirty,
-            );
+        fn check_private_runtime_helpers(
+            el: Element,
+            node: ReactNode,
+            comp: Component<i32>,
+            raw: JsValue,
+        ) {
+            let cache = MemoCache::new(0);
+            let _cache_raw: JsValue = cache.as_value();
+            let _sentinel: JsValue = memo_sentinel();
 
             let props = crate::__private::obj2(
                 "className",
@@ -687,9 +564,6 @@ mod tests {
             let _ = crate::__private::jsxs_component_unkeyed(comp, props);
             let _ = crate::__private::jsxs_component_keyed(comp, props, key);
 
-            // Scalar-array MemoDep and SsrHtml runtime contracts.
-            let arr_dep = [1_i32, 2, 3, 4];
-            assert!(MemoDepProbe(&arr_dep).__mires_dep_key().is_some());
             let _ = crate::__private::set_fresh_element_key(el, key);
             let _ = crate::__private::clone_element_with_key(el, key);
             let frag: SsrHtml = crate::__private::ssr_add(
@@ -701,127 +575,17 @@ mod tests {
             );
             let _ = crate::__private::ssr_html_element(frag);
             let _ = crate::__private::ssr_html_node(frag);
-        }
-        let _keep: fn(Element, ReactNode, Component<i32>) = check_phase_b_helpers;
-    }
 
-    #[test]
-    fn deref_chain_memo_eq_eval_and_export_probes_dispatch_cleanly() {
-        use crate::__private::{
-            export_decode_probe, extern_prop_probe, memo_eq_probe, memo_eval_probe, DepSlot,
-            MemoCache, RawExportProps, ValueSlot,
-        };
-
-        #[derive(Clone)]
-        struct CustomStruct {
-            _id: u32,
-        }
-        #[derive(Clone, PartialEq)]
-        struct EqStruct {
-            id: u32,
-        }
-        struct NonCloneStruct {
-            _id: u32,
-        }
-
-        let owned = String::from("owned");
-        let custom = CustomStruct { _id: 99 };
-        let custom_vec = vec![1_i32, 2, 3];
-        let eq_val = EqStruct { id: 42 };
-        let non_clone = NonCloneStruct { _id: 5 };
-        let eq_ref: &EqStruct = &eq_val;
-        let eq_double_ref: &&EqStruct = &eq_ref;
-        let slice_ref: &[i32] = custom_vec.as_slice();
-        let non_eq_ref: &CustomStruct = &custom;
-        let opt_ref: Option<&EqStruct> = Some(&eq_val);
-        let vec_refs: Vec<&EqStruct> = vec![&eq_val];
-        let empty_els: Vec<Element> = Vec::new();
-        let empty_nodes: Vec<ReactNode> = Vec::new();
-
-        // Borrowck-safe bypass for non-`'static` references and `!Clone` values in `MemoEvalProbe`.
-        assert!(!memo_eval_probe(|| NonCloneStruct { _id: 3 }).is_direct_eval());
-        {
-            let local_str = String::from("local");
-            let local_item = EqStruct { id: 7 };
-            let local_ref: &str = local_str.as_str();
-            let local_opt: Option<&EqStruct> = Some(&local_item);
-            let local_vec: Vec<&EqStruct> = vec![&local_item];
-            assert!(!memo_eval_probe(|| local_ref).is_direct_eval());
-            assert!(!memo_eval_probe(|| &local_item).is_direct_eval());
-            assert!(!memo_eval_probe(|| local_opt).is_direct_eval());
-            assert!(!memo_eval_probe(|| local_vec).is_direct_eval());
-        }
-
-        // 8-tier `MemoEqProbe` dispatch verification (zero `&&`, zero borrowck failures).
-        assert_eq!(memo_eq_probe(&42_i32).eq_tier(), 1);
-        assert_eq!(memo_eq_probe(&owned).eq_tier(), 1);
-        assert_eq!(memo_eq_probe(&empty_els).eq_tier(), 2);
-        assert_eq!(memo_eq_probe(&empty_nodes).eq_tier(), 2);
-        assert_eq!(memo_eq_probe(&eq_double_ref).eq_tier(), 3);
-        assert_eq!(memo_eq_probe(&eq_ref).eq_tier(), 4);
-        assert_eq!(memo_eq_probe(&slice_ref).eq_tier(), 5);
-        assert_eq!(memo_eq_probe(&non_eq_ref).eq_tier(), 5);
-        assert_eq!(memo_eq_probe(&opt_ref).eq_tier(), 6);
-        assert_eq!(memo_eq_probe(&vec_refs).eq_tier(), 6);
-        assert_eq!(memo_eq_probe(&custom_vec).eq_tier(), 7);
-        assert_eq!(memo_eq_probe(&eq_val).eq_tier(), 7);
-        assert_eq!(memo_eq_probe(&custom).eq_tier(), 8);
-        assert_eq!(memo_eq_probe(&non_clone).eq_tier(), 8);
-
-        assert!(export_decode_probe::<Vec<i32>>().is_cached());
-        assert!(!export_decode_probe::<NonCloneStruct>().is_cached());
-        let direct_str = String::from("hi");
-        let fallback_custom = CustomStruct { _id: 1 };
-        assert!(extern_prop_probe(&42_i32).is_direct_prop());
-        assert!(extern_prop_probe(&direct_str).is_direct_prop());
-        assert!(!extern_prop_probe(&fallback_custom).is_direct_prop());
-        assert_eq!(
-            size_of::<crate::__private::ExternPropProbe<CustomStruct>>(),
-            0
-        );
-
-        let (thunk_num, thunk_setter) =
-            crate::__private::use_state_with_thunk(mires::js_once(|| {
-                crate::__private::make_state_init_thunk(|| 0)
-            }));
-        thunk_setter.set(7_u32);
-        assert_eq!(thunk_num.get(), 0_u32);
-
-        let (thunk_non_clone, _) = crate::__private::use_state_with_thunk(mires::js_once(|| {
-            crate::__private::make_state_init_thunk(|| NonCloneStruct { _id: 11 })
-        }));
-        assert_eq!(thunk_non_clone.with(|v| v._id), 11);
-
-        fn check_new_probe_helpers(key: JsValue, dirty: bool) {
-            let cache = MemoCache::new(8);
-            let dep0 = DepSlot::new(0);
-            let _slot_raw = cache.get_slot_raw(0);
-            let _cb1 =
-                cache.eval_callback(ValueSlot::<Callback<i32>>::new(2), dirty, || |_n: i32| {});
-            let _cb2 = cache
-                .eval_event_callback(ValueSlot::<Callback<i32>>::new(2), dirty, || |_n: i32| {});
-            let _eq_chk = memo_eq_probe(&42_i32).check_dep(cache, dep0);
-            memo_eq_probe(&42_i32).store_dep(cache, dep0, _eq_chk);
             let _raw_type_check: Option<RawExportProps<CustomStruct>> = None;
-            crate::__private::assert_props_object(key);
-            let _: CustomStruct = export_decode_probe::<CustomStruct>().decode_cached(
-                cache,
-                dep0,
-                ValueSlot::new(4),
-                key,
-            );
-            let _: NonCloneStruct = export_decode_probe::<NonCloneStruct>().decode_cached(
-                cache,
-                dep0,
-                ValueSlot::new(4),
-                key,
-            );
+            crate::__private::assert_props_object(raw);
+            let _: CustomStruct = export_decode_prop::<CustomStruct>(raw);
+            let _: NonCloneStruct = export_decode_prop::<NonCloneStruct>(raw);
             let v = 42_i32;
             let _ = extern_prop_probe(&v).into_extern_prop(v);
             let cv = CustomStruct { _id: 1 };
             let _ = extern_prop_probe(&cv).into_extern_prop(cv);
         }
-        let _keep: fn(JsValue, bool) = check_new_probe_helpers;
+        let _keep: fn(Element, ReactNode, Component<i32>, JsValue) = check_private_runtime_helpers;
     }
 
     #[test]

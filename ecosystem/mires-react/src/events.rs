@@ -299,22 +299,6 @@ impl<T: 'static> Callback<T> {
         }
     }
 
-    /// Replaces the closure inside this callback handle in place while preserving JS `===`
-    /// identity (used by `MemoCache::eval_event_callback` for latest-closure event handlers).
-    #[inline(always)]
-    pub(crate) fn update_in_place(&self, f: impl Fn(T) + 'static) {
-        #[cfg(mires)]
-        {
-            HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(self.0.as_value())
-                .with_mut(|slot| *slot = Box::new(f));
-        }
-        #[cfg(not(mires))]
-        {
-            let rc: Rc<dyn Fn(T)> = Rc::new(f);
-            crate::native_arena::replace(self.0, rc);
-        }
-    }
-
     /// Returns a no-op callback that ignores its argument.
     #[must_use]
     pub fn noop() -> Self {
@@ -358,18 +342,11 @@ impl<T: 'static> Callback<T> {
         }
     }
 
-    /// Restores a [`Callback<T>`] handle previously stored in a `MemoCache` slot.
+    /// Restores a [`Callback<T>`] handle from a raw JS handle value (used by `hooks::use_callback`).
+    #[cfg(mires)]
     #[inline(always)]
     pub(crate) fn from_raw_value(raw: JsValue) -> Self {
-        #[cfg(mires)]
-        {
-            Self(HostHandle::from_value(raw), PhantomData)
-        }
-        #[cfg(not(mires))]
-        {
-            let _ = raw;
-            panic!("Callback::from_raw_value is only available on the mires JS target")
-        }
+        Self(HostHandle::from_value(raw), PhantomData)
     }
 }
 

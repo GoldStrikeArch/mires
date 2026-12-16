@@ -28,7 +28,7 @@ pub(crate) fn parse_rsx_tokens(input: TokenStream) -> syn::Result<RsxNode> {
     Ok(root.node)
 }
 
-/// Extensible expansion hook allowing `#[component]` auto-memoization to intercept `rsx!` subtrees.
+/// Expansion hook for customizing `rsx!` subtree lowering (e.g., deferred boundary children).
 pub(crate) trait NodeExpander: Sized {
     fn expand_node(&mut self, node: &RsxNode) -> TokenStream {
         expand_node_default(node, self)
@@ -63,7 +63,7 @@ impl NodeExpander for DeferredExpander<'_> {
     }
 }
 
-/// Default `rsx!` expander with no memo-cache interception.
+/// Default `rsx!` expander.
 #[derive(Default)]
 pub(crate) struct PlainExpander {
     defer: bool,
@@ -1465,9 +1465,6 @@ pub(crate) fn expand_children_to_react_node<E: NodeExpander>(
 
 fn expand_rsx_if_react_node<E: NodeExpander>(rsx_if: &RsxIf, expander: &mut E) -> TokenStream {
     let cond = expander.expand_expr(&rsx_if.cond);
-    // Use `PlainExpander` for conditional/loop child bodies: `if let` introduces new pattern-bound
-    // locals unknown to outer `MemoRsxExpander`, and caching inside branches/loops violates
-    // unconditional MemoCache slot indexing.
     let mut plain = PlainExpander {
         defer: expander.defer_components(),
     };

@@ -12,18 +12,16 @@ pub use mires::{
     js_obj5 as obj5, js_obj6 as obj6, js_obj7 as obj7, js_obj8 as obj8, js_obj9 as obj9,
 };
 
-pub use crate::dom_island::*;
+pub use crate::dom_island::{
+    dom_island_available, dom_island_dispatch, dom_island_rt, dom_island_run_hybrid,
+    dom_island_run_pure,
+};
 pub use crate::events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoOptionalCallback, KeyboardEvent, MouseEvent,
     SyntheticEvent,
 };
 pub use crate::hooks::{make_state_init_thunk, use_state_with_thunk, StateInitThunk};
-pub use crate::memo_cache::{
-    memo_eq_probe, memo_eval_probe, memo_eval_probe_for, memo_sentinel, ByValueCheck, DepSlot,
-    DirectCheck, MemoCache, MemoDep, MemoDepFallback, MemoDepProbe, MemoEqProbe, MemoEvalBoxed,
-    MemoEvalProbe, MemoEvalProbeFor, MemoSlot, MemoSlotBoxed, MemoSlotProbe, UntrackedCheck,
-    ValueSlot,
-};
+pub use crate::memo_cache::{memo_sentinel, MemoCache};
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,
     ssr_child, ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_join_child,
@@ -286,86 +284,6 @@ pub fn assert_props_object(raw: mires::JsValue) {
 #[must_use]
 pub fn export_decode_prop<T>(raw: mires::JsValue) -> T {
     mires::marshal_from_js_unchecked(raw)
-}
-
-#[doc(hidden)]
-#[repr(transparent)]
-pub struct ExportDecodeFallback<T>(core::marker::PhantomData<fn() -> T>);
-
-/// 2-tier Deref-chain probe for per-prop cached decoding on `#[component(export)]`: caches
-/// decoded `T: Clone + 'static` in `MemoCache` keyed by JS `===`, and falls back to uncached
-/// decoding for `!Clone` types.
-#[repr(transparent)]
-pub struct ExportDecodeProbe<T>(ExportDecodeFallback<T>);
-
-impl<T> core::ops::Deref for ExportDecodeProbe<T> {
-    type Target = ExportDecodeFallback<T>;
-
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[inline(always)]
-#[must_use]
-pub const fn export_decode_probe<T>() -> ExportDecodeProbe<T> {
-    ExportDecodeProbe(ExportDecodeFallback(core::marker::PhantomData))
-}
-
-impl<T: Clone + 'static> ExportDecodeProbe<T> {
-    #[inline(always)]
-    #[must_use]
-    pub fn decode_cached(
-        &self,
-        cache: MemoCache,
-        dep: DepSlot,
-        val: ValueSlot<T>,
-        raw: mires::JsValue,
-    ) -> T {
-        #[cfg(mires)]
-        {
-            if cache.dep_changed(dep, raw) {
-                let decoded: T = mires::marshal_from_js_unchecked(raw);
-                cache.set_dep(dep, raw);
-                cache.set_raw(val.index(), mires::HostBox::new(decoded.clone()).as_value());
-                decoded
-            } else {
-                mires::HostBox::<T>::from_value_unchecked(cache.get_raw(val.index())).get_cloned()
-            }
-        }
-        #[cfg(not(mires))]
-        {
-            let _ = (cache, dep, val);
-            export_decode_prop::<T>(raw)
-        }
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_cached(&self) -> bool {
-        true
-    }
-}
-
-impl<T> ExportDecodeFallback<T> {
-    #[inline(always)]
-    #[must_use]
-    pub fn decode_cached(
-        &self,
-        _cache: MemoCache,
-        _dep: DepSlot,
-        _val: ValueSlot<T>,
-        raw: mires::JsValue,
-    ) -> T {
-        export_decode_prop::<T>(raw)
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_cached(&self) -> bool {
-        false
-    }
 }
 
 #[doc(hidden)]

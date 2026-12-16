@@ -549,12 +549,11 @@ function assertDirectDomIsland(container, label) {
   );
   assert.equal(c.querySelectorAll(".hydrate-shell").length, 1, "hydrateRoot: single shell");
   assert.equal(c.querySelectorAll(".hydrate-heading").length, 1, "hydrateRoot: no duplicated SSR heading");
-  const adoptedInPlace =
+  assert.ok(
     c.querySelector(".hydrate-heading") === origH2 &&
-    c.querySelector('[data-act="inc"]') === origBtn;
-  if (process.env.MIRES_ASSERT_INPLACE_HYDRATE === "1") {
-    assert.ok(adoptedInPlace, "hydrateRoot: expected in-place adoption of SSR heading and button nodes");
-  }
+      c.querySelector('[data-act="inc"]') === origBtn,
+    "hydrateRoot: expected in-place adoption of SSR heading and button nodes",
+  );
   assert.equal(c.querySelector(".hydrate-heading").textContent, "Server Title");
   assert.equal(c.querySelector(".hydrate-count").textContent, "0");
 
