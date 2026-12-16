@@ -177,6 +177,55 @@ pub fn render_hydrate_ssr(heading: String) -> String {
     mires_react::render_to_string(rsx! { <HydrateApp heading={heading} /> })
 }
 
+// 2b. Pre-hydration form controls preservation target (input text, checkbox, textarea, select).
+#[component(export)]
+pub fn HydrateFormApp(initial_account: String) -> Element {
+    let (account, set_account) = use_state(move || initial_account.clone());
+    let (agreed, set_agreed) = use_state(|| false);
+    let (bio, set_bio) = use_state(|| String::from("hello"));
+    let (plan, set_plan) = use_state(|| String::from("free"));
+    let account_val = account.get();
+    let account_mirror = account_val.clone();
+    let agreed_val = agreed.get();
+    let bio_val = bio.get();
+    let plan_val = plan.get();
+    rsx! {
+        <form class="hydrate-form">
+            <input
+                class="pre-text"
+                value={account_val}
+                on_change={move |e: ChangeEvent| set_account.set(e.target_value())}
+            />
+            <input
+                class="pre-check"
+                r#type="checkbox"
+                checked={agreed_val}
+                on_change={move |e: ChangeEvent| set_agreed.set(e.target_checked())}
+            />
+            <textarea
+                class="pre-area"
+                value={bio_val}
+                on_change={move |e: ChangeEvent| set_bio.set(e.target_value())}
+            />
+            <select
+                class="pre-select"
+                value={plan_val}
+                on_change={move |e: ChangeEvent| set_plan.set(e.target_value())}
+            >
+                <option value="free">"Free"</option>
+                <option value="pro">"Pro"</option>
+            </select>
+            <output class="pre-mirror">{account_mirror}</output>
+            <button data-act="reset" r#type="button" on_click={move |_| set_account.set(String::from("reset"))}>"reset"</button>
+        </form>
+    }
+}
+
+#[js_export]
+pub fn render_hydrate_form_ssr(initial_account: String) -> String {
+    mires_react::render_to_string(rsx! { <HydrateFormApp initial_account={initial_account} /> })
+}
+
 // 4a. Direct `<svg>` root island with dynamic viewBox, stroke-width, and class.
 #[component(export)]
 pub fn SvgRootBoard(vb: String, stroke_w: u32, cls: String, r: u32) -> Element {
@@ -341,6 +390,8 @@ const {
   NestedFormHost,
   HydrateApp,
   render_hydrate_ssr,
+  HydrateFormApp,
+  render_hydrate_form_ssr,
   SvgRootBoard,
   SvgNestedBoard,
   DynamicHandler,
@@ -569,6 +620,93 @@ function assertDirectDomIsland(container, label) {
   flushSync(() => root.unmount());
   c.remove();
   console.log(`PASS 2: hydrateRoot SSR takeover (recoverable notices: ${recoverableErrors.length})`);
+}
+
+// ---------------------------------------------------------------------------
+// Test 2b: Pre-hydration form state preservation (typed text, checkbox, textarea, select, focus)
+// ---------------------------------------------------------------------------
+{
+  const ssrHtml = render_hydrate_form_ssr("acme");
+  assert.ok(ssrHtml.includes('value="acme"'), `expected SSR form HTML to contain initial value, got: ${ssrHtml}`);
+
+  const c = makeContainer();
+  c.innerHTML = ssrHtml;
+  const origForm = c.querySelector(".hydrate-form");
+  const origInput = c.querySelector(".pre-text");
+  const origCheck = c.querySelector(".pre-check");
+  const origArea = c.querySelector(".pre-area");
+  const origSelect = c.querySelector(".pre-select");
+
+  // Simulate user interacting with SSR form controls BEFORE JS hydrates.
+  origInput.focus();
+  origInput.value = "typed-before-hydration";
+  origCheck.checked = true;
+  origArea.value = "edited-bio";
+  origSelect.value = "pro";
+
+  const recoverableErrors = [];
+  let root;
+  flushSync(() => {
+    root = hydrateRoot(c, createElement(HydrateFormApp, { initialAccount: "acme" }), {
+      onRecoverableError(err) {
+        recoverableErrors.push(err);
+      },
+    });
+  });
+
+  assert.equal(
+    recoverableErrors.length,
+    0,
+    `HydrateFormApp: expected 0 recoverable notices, got: ${recoverableErrors.map(String).join("; ")}`,
+  );
+  assert.ok(c.querySelector(".hydrate-form") === origForm, "HydrateFormApp: form root retained");
+  assert.ok(c.querySelector(".pre-text") === origInput, "HydrateFormApp: input node retained");
+  assert.ok(c.querySelector(".pre-check") === origCheck, "HydrateFormApp: checkbox node retained");
+  assert.ok(c.querySelector(".pre-area") === origArea, "HydrateFormApp: textarea node retained");
+  assert.ok(c.querySelector(".pre-select") === origSelect, "HydrateFormApp: select node retained");
+  assert.equal(
+    document.activeElement,
+    origInput,
+    "HydrateFormApp: pre-hydration focus preserved",
+  );
+  assert.equal(
+    origInput.value,
+    "typed-before-hydration",
+    "HydrateFormApp: pre-hydration typed input text must not be clobbered",
+  );
+  assert.equal(
+    origCheck.checked,
+    true,
+    "HydrateFormApp: pre-hydration checkbox toggle must not be clobbered",
+  );
+  assert.equal(
+    origArea.value,
+    "edited-bio",
+    "HydrateFormApp: pre-hydration textarea edit must not be clobbered",
+  );
+  assert.equal(
+    origSelect.value,
+    "pro",
+    "HydrateFormApp: pre-hydration select choice must not be clobbered",
+  );
+
+  // Post-hydration live interaction continues seamlessly.
+  origInput.value = "typed-before-hydration!";
+  origInput.dispatchEvent(new Event("input", { bubbles: true }));
+  assert.equal(
+    c.querySelector(".pre-mirror").textContent,
+    "typed-before-hydration!",
+    "HydrateFormApp: post-hydration typing updates state live",
+  );
+
+  // Subsequent controlled state update still updates the DOM input value normally.
+  c.querySelector('[data-act="reset"]').click();
+  assert.equal(origInput.value, "reset", "HydrateFormApp: post-hydration controlled reset updates input");
+  assert.equal(c.querySelector(".pre-mirror").textContent, "reset");
+
+  flushSync(() => root.unmount());
+  c.remove();
+  console.log("PASS 2b: hydrateRoot pre-hydration form input/checkbox/textarea/select + focus preservation");
 }
 
 // ---------------------------------------------------------------------------
