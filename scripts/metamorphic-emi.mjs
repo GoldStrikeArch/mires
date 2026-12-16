@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// Pass-Ablation & Source-Level EMI Metamorphic Oracle for Mires (Rust -> JS).
+// Pass-Ablation, Source-Level EMI, ThinLTO, and Shipped-Config Metamorphic Oracle for Mires (Rust -> JS).
 //
-// Part A (`--mode ablate`):
+// Part A (`--ablate` / `--mode ablate`):
 //   Compiles and executes curated `examples/core-tests/` fixtures across:
-//     1. `dev` (`js-fast-dev=on`) vs `dev` (`js-fast-dev=off`)
+//     1. `dev` (`js-fast-dev=on`, with cache dir so `fast_dev` engages) vs
+//        `dev` (`js-fast-dev=off`)
 //     2. `release-speed` (`js-thin-lto=on`) vs `release-speed` (`js-thin-lto=off`)
 //     3. `release-speed` (`MIRES_WITNESS_CHECK=1 MIRES_WITNESS_STRICT=1`) vs
 //        `release-speed` (no witness flag) — asserts BOTH stdout/exit parity AND
@@ -13,7 +14,7 @@
 //        (`loop_opt`, `post_opt`, `sroa`, `hoist_consts`, `fn_opt`, `bstr_opt`)
 //        plus `js-jir-flat-abi=off`.
 //
-// Part B (`--mode emi`):
+// Part B (`--emi` / `--mode emi`):
 //   Applies 4 deterministic source-level Equivalence Modulo Inputs (EMI) &
 //   perturbation transforms to real `#![no_std]` fixtures:
 //     1. `emi_dead_branch`: injects `if core::hint::black_box(false) { ... }`
@@ -25,6 +26,25 @@
 //   Compiles and executes original + all mutated variants across `dev`,
 //   `release-size`, and `release-speed` with `MIRES_WITNESS_CHECK=1 MIRES_WITNESS_STRICT=1`,
 //   asserting byte-for-byte identical stdout and exit class.
+//
+// Part C (`--thin-lto` / `--mode thin-lto`):
+//   Compiles and executes multi-CGU (`-Ccodegen-units=4`) fixtures and a 3-crate
+//   dependency chain (`thinlto_leaf` -> `thinlto_mid` -> `thinlto_app`) across
+//   optimized profiles (`release-speed`, `release-size`, and `release-fast` on multi-crate)
+//   comparing whole-program monomorphic linking (`MIRES_THIN_LTO=0 js-thin-lto=off`)
+//   against ThinLTO partitioned linking (`MIRES_THIN_LTO=1 js-thin-lto=on`) under
+//   `MIRES_WITNESS_CHECK=1 MIRES_WITNESS_STRICT=1`, plus cold-vs-warm disk-cached
+//   ThinLTO builds. Verifies via `MIRES_COST_PROFILE=1` and cache `.part` artifacts
+//   that ThinLTO genuinely partitioned and ran, asserting exact stdout + exit-code parity
+//   and cold-vs-warm JS byte-for-byte identity.
+//
+// Part D (`--shipped` / `--mode shipped`):
+//   Compares the shipped no-witness user configuration (`MIRES_WITNESS_CHECK` unset / `0`
+//   with `MIRES_CACHE_DIR` active so `fast_dev` and ThinLTO caches engage) across `dev`,
+//   `release-fast`, `release-size`, and `release-speed` against witness-checked builds
+//   (`MIRES_WITNESS_CHECK=1 MIRES_WITNESS_STRICT=1`). Asserts exact stdout + exit-code
+//   parity, explicitly verifies `phase.lane.C.fast_dev.calls >= 1` and distinct `fast_dev`
+//   JS emission under `dev`, and asserts byte-for-byte JS identity on release profiles.
 
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -84,11 +104,30 @@ const ABLATE_PASS_POOL = [
   "bstr_opt",
 ];
 
-const VALID_MODES = ["ablate", "emi", "both"];
+const VALID_PARTS = ["ablate", "emi", "thin-lto", "shipped"];
 const VALID_EMI_PROFILES = ["dev", "release-fast", "release-size", "release-speed"];
 
+function expandModeTokens(rawMode) {
+  const parts = [];
+  for (const tok of rawMode.split(",").map((s) => s.trim()).filter(Boolean)) {
+    if (tok === "both") {
+      parts.push("ablate", "emi");
+    } else if (tok === "all") {
+      parts.push(...VALID_PARTS);
+    } else if (VALID_PARTS.includes(tok)) {
+      parts.push(tok);
+    } else {
+      throw new Error(
+        `Invalid --mode token '${tok}'; expected one of: ${VALID_PARTS.join(", ")}, both, all`,
+      );
+    }
+  }
+  return parts;
+}
+
 function parseArgs(argv) {
-  let mode = "both";
+  const requestedParts = new Set();
+  let explicitSelection = false;
   let fast = false;
   let seed = 20260727;
   let jobs = Math.max(1, Math.min(4, os.cpus().length));
@@ -102,9 +141,23 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--mode" && i + 1 < argv.length) {
-      mode = argv[++i].trim();
+      for (const p of expandModeTokens(argv[++i])) requestedParts.add(p);
+      explicitSelection = true;
     } else if (a.startsWith("--mode=")) {
-      mode = a.slice("--mode=".length).trim();
+      for (const p of expandModeTokens(a.slice("--mode=".length))) requestedParts.add(p);
+      explicitSelection = true;
+    } else if (a === "--ablate") {
+      requestedParts.add("ablate");
+      explicitSelection = true;
+    } else if (a === "--emi") {
+      requestedParts.add("emi");
+      explicitSelection = true;
+    } else if (a === "--thin-lto") {
+      requestedParts.add("thin-lto");
+      explicitSelection = true;
+    } else if (a === "--shipped") {
+      requestedParts.add("shipped");
+      explicitSelection = true;
     } else if (a === "--fast") {
       fast = true;
     } else if (a === "--full") {
@@ -143,8 +196,13 @@ function parseArgs(argv) {
       console.log(`Usage: node scripts/metamorphic-emi.mjs [OPTIONS]
 
 Options:
-  --mode <ablate|emi|both>   Run pass-ablation, EMI perturbations, or both (default: both)
-  --fast                     Run curated fast fixture set (15 fixtures)
+  --ablate                   Run pass-ablation & mode-equivalence oracle (Part A)
+  --emi                      Run source-level EMI perturbation oracle (Part B)
+  --thin-lto                 Run ThinLTO vs whole-program parity oracle (Part C)
+  --shipped                  Run shipped no-witness vs witness-checked parity oracle (Part D)
+  --mode <list>              Comma-separated subset of ablate,emi,thin-lto,shipped,both,all
+                             (default when no part flags are given: both)
+  --fast                     Run curated fast fixture set (${CURATED_FIXTURES.length} fixtures)
   --full                     Run expanded fixture set (${CURATED_FIXTURES.length + EXTRA_FULL_FIXTURES.length} fixtures)
   --seed <N>                 Deterministic PRNG seed (default: ${seed})
   -j, --jobs <N>             Max concurrent fixture workers (default: ${jobs})
@@ -161,9 +219,16 @@ Options:
     }
   }
 
-  if (!VALID_MODES.includes(mode)) {
-    throw new Error(`Invalid --mode '${mode}'; expected one of: ${VALID_MODES.join(", ")}`);
+  if (!explicitSelection) {
+    requestedParts.add("ablate");
+    requestedParts.add("emi");
   }
+  const parts = VALID_PARTS.filter((p) => requestedParts.has(p));
+  if (parts.length === 0) {
+    throw new Error("No metamorphic mode selected");
+  }
+  const mode = parts.join(",");
+
   if (!Number.isInteger(seed)) {
     throw new Error(`Invalid --seed '${seed}'; expected an integer`);
   }
@@ -181,7 +246,7 @@ Options:
     }
   }
 
-  return { mode, fast, seed, jobs, profiles, only, skipBuild, keep, verbose, timeoutSecs };
+  return { mode, parts, fast, seed, jobs, profiles, only, skipBuild, keep, verbose, timeoutSecs };
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,15 +1297,233 @@ function execAsync(cmd, args, { cwd = REPO_ROOT, env, timeoutMs = 0 } = {}) {
   });
 }
 
-async function compileAndRunFixture({
-  srcPath,
-  outDir,
-  esmShimPath,
-  remapRoot,
+function parseCostProfile(stderrText) {
+  const profile = {};
+  for (const line of stderrText.split("\n")) {
+    const idx = line.indexOf("mires-cost-profile:");
+    if (idx === -1) continue;
+    const rest = line.slice(idx + "mires-cost-profile:".length).trim();
+    const eq = rest.indexOf("=");
+    if (eq === -1) continue;
+    const key = rest.slice(0, eq).trim();
+    const val = Number(rest.slice(eq + 1).trim());
+    if (key && Number.isFinite(val)) {
+      profile[key] = val;
+    }
+  }
+  return profile;
+}
+
+function countCachePartitions(cacheDir) {
+  if (!cacheDir) return { stage1Parts: 0, stage2Parts: 0, total: 0 };
+  const countExt = (subdir, ext) => {
+    const dir = path.join(cacheDir, subdir);
+    if (!fs.existsSync(dir)) return 0;
+    return fs.readdirSync(dir).filter((name) => name.endsWith(ext)).length;
+  };
+  const stage2Parts = countExt("parts", ".part");
+  const stage1Parts = Math.max(
+    countExt("repr", ".repr"),
+    countExt("heap", ".heap"),
+    countExt("ecast", ".ecast"),
+  );
+  return { stage1Parts, stage2Parts, total: Math.max(stage1Parts, stage2Parts) };
+}
+
+function fixtureUsesMires(srcPath) {
+  const text = fs.readFileSync(srcPath, "utf8");
+  return /\bmires::|\buse mires\b/.test(text);
+}
+
+function buildSanitizedCompilerEnv({
+  toolchain,
   jsExtraArgs,
+  remapRoot,
+  witnessMode,
   witnessCheck,
   witnessStrict,
   disablePasses,
+  thinLto,
+  cacheDir,
+  costProfile,
+}) {
+  const env = { ...process.env };
+  delete env.CARGO_INCREMENTAL;
+  delete env.MIRES_CACHE_DISABLE;
+  delete env.MIRES_CACHE_DIR;
+  delete env.MIRES_WITNESS_CHECK;
+  delete env.MIRES_WITNESS_STRICT;
+  delete env.MIRES_ASSERT_ZERO_WITNESS_FAILURES;
+  delete env.MIRES_WITNESS_FAULT;
+  delete env.MIRES_THIN_LTO;
+  delete env.MIRES_DISABLE_PASSES;
+  delete env.MIRES_COST_PROFILE;
+  delete env.MIRES_REMAP_ROOT;
+
+  if (toolchain?.miresLink) {
+    env.MIRES_LINK_BIN = toolchain.miresLink;
+  }
+
+  if (cacheDir) {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    env.MIRES_CACHE_DIR = cacheDir;
+  } else {
+    env.MIRES_CACHE_DISABLE = "1";
+  }
+
+  if (jsExtraArgs !== undefined && jsExtraArgs !== null) {
+    env.JS_EXTRA_ARGS = jsExtraArgs;
+  }
+
+  if (remapRoot) {
+    env.MIRES_REMAP_ROOT = remapRoot;
+  }
+
+  if (witnessMode === "strict") {
+    env.MIRES_WITNESS_CHECK = "1";
+    env.MIRES_WITNESS_STRICT = "1";
+  } else if (witnessMode === "zero") {
+    env.MIRES_WITNESS_CHECK = "0";
+  } else if (witnessMode === "unset") {
+    // Intentionally leave all witness variables unset (default shipped user shell).
+  } else {
+    if (witnessCheck) env.MIRES_WITNESS_CHECK = "1";
+    if (witnessStrict) env.MIRES_WITNESS_STRICT = "1";
+  }
+
+  if (disablePasses) {
+    env.MIRES_DISABLE_PASSES = disablePasses;
+  }
+
+  if (thinLto === "on") {
+    env.MIRES_THIN_LTO = "1";
+  } else if (thinLto === "off") {
+    env.MIRES_THIN_LTO = "0";
+  }
+
+  if (costProfile) {
+    env.MIRES_COST_PROFILE = "1";
+  }
+
+  return env;
+}
+
+async function compileRustcArtifact({
+  toolchain,
+  srcPath,
+  outPath,
+  outDir,
+  crateType = "cdylib",
+  crateName = null,
+  codegenUnits = 1,
+  externs = [],
+  searches = [],
+  remapRoot = null,
+  jsExtraArgs = "",
+  witnessMode = null,
+  witnessCheck = false,
+  witnessStrict = false,
+  disablePasses = null,
+  thinLto = null,
+  cacheDir = null,
+  costProfile = false,
+}) {
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.rmSync(outPath, { force: true });
+
+  const env = buildSanitizedCompilerEnv({
+    toolchain,
+    jsExtraArgs: null,
+    remapRoot: null,
+    witnessMode,
+    witnessCheck,
+    witnessStrict,
+    disablePasses,
+    thinLto,
+    cacheDir,
+    costProfile,
+  });
+
+  const args = [
+    `+${toolchain.channel}`,
+    `-Zcodegen-backend=${toolchain.dylib}`,
+    "--edition",
+    "2021",
+    "--target",
+    toolchain.target,
+    ...toolchain.unstableArgs,
+    "--sysroot",
+    toolchain.sysroot,
+    "--crate-type",
+    crateType,
+  ];
+  if (crateName) {
+    args.push("--crate-name", crateName);
+  }
+  args.push(
+    `-Ccodegen-units=${codegenUnits}`,
+    toolchain.panicFlag,
+    "-Coverflow-checks=off",
+    "-Cdebug-assertions=off",
+    "-Cdebuginfo=0",
+  );
+  if (process.env.MIRES_RUST_OPT_LEVEL) {
+    args.push(`-Copt-level=${process.env.MIRES_RUST_OPT_LEVEL}`);
+  }
+  if (process.env.MIRES_RUST_MIR_INLINE === "on") {
+    args.push("-Zinline-mir");
+  }
+  args.push("--remap-path-prefix", `${REPO_ROOT}/=`);
+  if (remapRoot) {
+    args.push("--remap-path-prefix", `${path.resolve(remapRoot)}/=`);
+  }
+  args.push("--cfg", "mires", "--check-cfg=cfg(mires)");
+  for (const ext of externs) {
+    args.push("--extern", ext);
+  }
+  for (const dir of searches) {
+    args.push("-L", `dependency=${dir}`);
+  }
+  args.push(`-Cllvm-args=js-producer=${toolchain.producerSha256}`);
+  if (jsExtraArgs && jsExtraArgs.trim().length > 0) {
+    args.push(`-Cllvm-args=${jsExtraArgs.trim()}`);
+  }
+  args.push("-o", outPath, srcPath);
+
+  const compileStarted = Date.now();
+  const compRes = await execAsync("rustc", args, { cwd: outDir, env });
+  const compileMs = Date.now() - compileStarted;
+  if (compRes.code !== 0) {
+    fs.rmSync(outPath, { force: true });
+  }
+  return {
+    code: compRes.code,
+    stdout: compRes.stdout,
+    stderr: compRes.stderr,
+    compileMs,
+    costProfile: costProfile ? parseCostProfile(compRes.stderr) : {},
+    cachePartitions: countCachePartitions(cacheDir),
+  };
+}
+
+async function compileAndRunFixture({
+  toolchain,
+  srcPath,
+  outDir,
+  esmShimPath,
+  remapRoot = null,
+  jsExtraArgs,
+  witnessMode = null,
+  witnessCheck = false,
+  witnessStrict = false,
+  disablePasses = null,
+  thinLto = null,
+  cacheDir = null,
+  costProfile = false,
+  codegenUnits = null,
+  externs = [],
+  searches = [],
+  crateName = null,
   timeoutSecs,
 }) {
   fs.mkdirSync(outDir, { recursive: true });
@@ -1248,36 +1531,86 @@ async function compileAndRunFixture({
   const shimLink = path.join(outDir, "shim.mjs");
   const bundlePath = path.join(outDir, "bundle.mjs");
 
-  const env = { ...process.env };
-  delete env.CARGO_INCREMENTAL;
-  env.MIRES_CACHE_DISABLE = "1";
-  env.JS_EXTRA_ARGS = `${jsExtraArgs} js-shim-module=./shim.mjs`;
-  if (remapRoot) env.MIRES_REMAP_ROOT = remapRoot;
-  else delete env.MIRES_REMAP_ROOT;
+  const effectiveExterns = [...externs];
+  const effectiveSearches = [...searches];
+  if (toolchain?.miresExtern && fixtureUsesMires(srcPath)) {
+    effectiveExterns.push(`mires=${toolchain.miresExtern.rlibPath}`);
+    effectiveSearches.push(toolchain.miresExtern.procMacroDir);
+  }
 
-  if (witnessCheck) env.MIRES_WITNESS_CHECK = "1";
-  else delete env.MIRES_WITNESS_CHECK;
+  const fullJsExtraArgs = `${jsExtraArgs} js-shim-module=./shim.mjs`;
+  let compRes;
+  let compileMs;
+  let parsedProfile = {};
+  let cachePartitions = { stage1Parts: 0, stage2Parts: 0, total: 0 };
 
-  if (witnessStrict) env.MIRES_WITNESS_STRICT = "1";
-  else delete env.MIRES_WITNESS_STRICT;
+  if (codegenUnits !== null || crateName !== null) {
+    const res = await compileRustcArtifact({
+      toolchain,
+      srcPath,
+      outPath: progPath,
+      outDir,
+      crateType: "cdylib",
+      crateName,
+      codegenUnits: codegenUnits ?? 1,
+      externs: effectiveExterns,
+      searches: effectiveSearches,
+      remapRoot,
+      jsExtraArgs: fullJsExtraArgs,
+      witnessMode,
+      witnessCheck,
+      witnessStrict,
+      disablePasses,
+      thinLto,
+      cacheDir,
+      costProfile,
+    });
+    compRes = res;
+    compileMs = res.compileMs;
+    parsedProfile = res.costProfile;
+    cachePartitions = res.cachePartitions;
+  } else {
+    const env = buildSanitizedCompilerEnv({
+      toolchain,
+      jsExtraArgs: fullJsExtraArgs,
+      remapRoot,
+      witnessMode,
+      witnessCheck,
+      witnessStrict,
+      disablePasses,
+      thinLto,
+      cacheDir,
+      costProfile,
+    });
+    const compileArgs = [srcPath, progPath];
+    for (const ext of effectiveExterns) {
+      compileArgs.push("--extern", ext);
+    }
+    for (const dir of effectiveSearches) {
+      compileArgs.push("--search", dir);
+    }
+    const compileStarted = Date.now();
+    compRes = await execAsync(COMPILE_CORE_SH, compileArgs, { env });
+    compileMs = Date.now() - compileStarted;
+    parsedProfile = costProfile ? parseCostProfile(compRes.stderr) : {};
+    cachePartitions = countCachePartitions(cacheDir);
+  }
 
-  if (disablePasses) env.MIRES_DISABLE_PASSES = disablePasses;
-  else delete env.MIRES_DISABLE_PASSES;
-
-  const compileStarted = Date.now();
-  const compRes = await execAsync(COMPILE_CORE_SH, [srcPath, progPath], { env });
-  const compileMs = Date.now() - compileStarted;
   if (compRes.code !== 0 || !fs.existsSync(progPath)) {
     return {
       ok: false,
       stage: "compile",
       compileMs,
       runMs: 0,
+      exitCode: compRes.code,
       exitClass: "compile-error",
       stdout: "",
       stderr: `${compRes.stdout}\n${compRes.stderr}`.trim(),
+      compileStderr: compRes.stderr,
       jsSha256: null,
       jsPath: progPath,
+      costProfile: parsedProfile,
+      cachePartitions,
     };
   }
 
@@ -1313,9 +1646,12 @@ async function compileAndRunFixture({
     exitClass,
     stdout: runRes.stdout,
     stderr: runRes.stderr,
+    compileStderr: compRes.stderr,
     jsSha256,
     jsBytes: jsBuf.length,
     jsPath: progPath,
+    costProfile: parsedProfile,
+    cachePartitions,
   };
 }
 
@@ -1332,6 +1668,18 @@ function shortDiff(labelA, textA, labelB, textB) {
   return lines.join("\n");
 }
 
+function thinLtoTotalCalls(costProfile) {
+  return costProfile?.["phase.thin_lto.total.calls"] ?? 0;
+}
+
+function thinLtoStage1Calls(costProfile) {
+  return costProfile?.["phase.thin_lto.stage1.calls"] ?? 0;
+}
+
+function fastDevCalls(costProfile) {
+  return costProfile?.["phase.lane.C.fast_dev.calls"] ?? 0;
+}
+
 // ---------------------------------------------------------------------------
 // Part A: Pass-Ablation & Mode-Equivalence Oracle
 // ---------------------------------------------------------------------------
@@ -1342,65 +1690,83 @@ function buildAblationConfigs(fixtureName, seed, fast) {
     {
       name: "dev_fast_on",
       jsExtraArgs: "js-profile=dev",
-      witnessCheck: false,
-      witnessStrict: false,
+      witnessMode: "unset",
       disablePasses: null,
+      thinLto: null,
+      useCache: true,
+      costProfile: true,
     },
     {
       name: "dev_fast_off",
       jsExtraArgs: "js-profile=dev js-fast-dev=off",
-      witnessCheck: false,
-      witnessStrict: false,
+      witnessMode: "unset",
       disablePasses: null,
+      thinLto: null,
+      useCache: true,
+      costProfile: true,
     },
     {
       name: "release_speed_thinlto_on",
       jsExtraArgs: "js-profile=release-speed js-thin-lto=on",
-      witnessCheck: false,
-      witnessStrict: false,
+      witnessMode: "unset",
       disablePasses: null,
+      thinLto: "on",
+      useCache: false,
+      costProfile: false,
     },
     {
       name: "release_speed_thinlto_off",
       jsExtraArgs: "js-profile=release-speed js-thin-lto=off",
-      witnessCheck: false,
-      witnessStrict: false,
+      witnessMode: "unset",
       disablePasses: null,
+      thinLto: "off",
+      useCache: false,
+      costProfile: false,
     },
     {
       name: "release_speed_witness_strict",
       jsExtraArgs: "js-profile=release-speed",
-      witnessCheck: true,
-      witnessStrict: true,
+      witnessMode: "strict",
       disablePasses: null,
+      thinLto: null,
+      useCache: false,
+      costProfile: false,
     },
     {
       name: "release_speed_no_witness",
       jsExtraArgs: "js-profile=release-speed",
-      witnessCheck: false,
-      witnessStrict: false,
+      witnessMode: "unset",
       disablePasses: null,
+      thinLto: null,
+      useCache: false,
+      costProfile: false,
     },
     {
       name: "release_fast",
       jsExtraArgs: "js-profile=release-fast",
-      witnessCheck: true,
-      witnessStrict: true,
+      witnessMode: "strict",
       disablePasses: null,
+      thinLto: null,
+      useCache: false,
+      costProfile: false,
     },
     {
       name: "release_size",
       jsExtraArgs: "js-profile=release-size",
-      witnessCheck: true,
-      witnessStrict: true,
+      witnessMode: "strict",
       disablePasses: null,
+      thinLto: null,
+      useCache: false,
+      costProfile: false,
     },
     {
       name: "release_speed_flat_abi_off",
       jsExtraArgs: "js-profile=release-speed js-jir-flat-abi=off",
-      witnessCheck: true,
-      witnessStrict: true,
+      witnessMode: "strict",
       disablePasses: null,
+      thinLto: null,
+      useCache: false,
+      costProfile: false,
     },
   ];
 
@@ -1417,16 +1783,18 @@ function buildAblationConfigs(fixtureName, seed, fast) {
       name: `ablate_rand_${s + 1}(${csv})`,
       dirSlug: `ablate_rand_${s + 1}`,
       jsExtraArgs: "js-profile=release-speed",
-      witnessCheck: true,
-      witnessStrict: true,
+      witnessMode: "strict",
       disablePasses: csv,
+      thinLto: null,
+      useCache: false,
+      costProfile: false,
     });
   }
 
   return configs;
 }
 
-async function runAblationFixture({ fixture, workDir, esmShimPath, opts }) {
+async function runAblationFixture({ fixture, workDir, toolchain, opts }) {
   const started = Date.now();
   const srcPath = path.join(CORE_TESTS_DIR, `${fixture}.rs`);
   const expectedPath = path.join(CORE_TESTS_DIR, `${fixture}.expected`);
@@ -1443,15 +1811,19 @@ async function runAblationFixture({ fixture, workDir, esmShimPath, opts }) {
 
   for (const cfg of configs) {
     const outDir = path.join(fixtureDir, cfg.dirSlug ?? cfg.name);
+    const cacheDir = cfg.useCache ? path.join(outDir, "cache") : null;
     const r = await compileAndRunFixture({
+      toolchain,
       srcPath,
       outDir,
-      esmShimPath,
+      esmShimPath: toolchain.esmShimPath,
       remapRoot: null,
       jsExtraArgs: cfg.jsExtraArgs,
-      witnessCheck: cfg.witnessCheck,
-      witnessStrict: cfg.witnessStrict,
+      witnessMode: cfg.witnessMode,
       disablePasses: cfg.disablePasses,
+      thinLto: cfg.thinLto,
+      cacheDir,
+      costProfile: cfg.costProfile,
       timeoutSecs: opts.timeoutSecs,
     });
     results.set(cfg.name, r);
@@ -1530,6 +1902,7 @@ async function runAblationFixture({ fixture, workDir, esmShimPath, opts }) {
     ok,
     configsRun: configs.length,
     witnessJsIdentical,
+    fastDevEngaged: fastDevCalls(baseline?.costProfile) >= 1,
     durationMs: Date.now() - started,
     failures,
   };
@@ -1539,7 +1912,7 @@ async function runAblationFixture({ fixture, workDir, esmShimPath, opts }) {
 // Part B: Source-Level EMI & Perturbation Metamorphic Testing
 // ---------------------------------------------------------------------------
 
-async function runEmiFixture({ fixture, workDir, emiSrcDir, esmShimPath, opts }) {
+async function runEmiFixture({ fixture, workDir, emiSrcDir, toolchain, opts }) {
   const started = Date.now();
   const origSrcPath = path.join(CORE_TESTS_DIR, `${fixture}.rs`);
   const origSrc = fs.readFileSync(origSrcPath, "utf8");
@@ -1575,13 +1948,13 @@ async function runEmiFixture({ fixture, workDir, emiSrcDir, esmShimPath, opts })
       const label = `${variant.name}[${profile}]`;
       const outDir = path.join(fixtureWorkDir, `${variant.name}_${profile}`);
       const r = await compileAndRunFixture({
+        toolchain,
         srcPath: variant.srcPath,
         outDir,
-        esmShimPath,
+        esmShimPath: toolchain.esmShimPath,
         remapRoot: variant.remapRoot,
         jsExtraArgs: `js-profile=${profile}`,
-        witnessCheck: true,
-        witnessStrict: true,
+        witnessMode: "strict",
         disablePasses: null,
         timeoutSecs: opts.timeoutSecs,
       });
@@ -1655,10 +2028,994 @@ async function runEmiFixture({ fixture, workDir, emiSrcDir, esmShimPath, opts })
 }
 
 // ---------------------------------------------------------------------------
+// Part C: ThinLTO Partitioned vs Whole-Program Monomorphic Parity
+// ---------------------------------------------------------------------------
+
+// ThinLTO only activates under optimized profiles (`opts.is_optimized() == true` in
+// `mires-link/src/link.rs::thin_lto_enabled`); `dev` always runs the baseline path.
+const THIN_LTO_FIXTURE_PROFILES = ["release-speed", "release-size"];
+const THIN_LTO_CGU = 4;
+
+async function runThinLtoFixture({ fixture, workDir, toolchain, opts }) {
+  const started = Date.now();
+  const srcPath = path.join(CORE_TESTS_DIR, `${fixture}.rs`);
+  const expectedPath = path.join(CORE_TESTS_DIR, `${fixture}.expected`);
+  const expectAbort = fs.existsSync(path.join(CORE_TESTS_DIR, `${fixture}.expect_abort`));
+  const expectedClass = expectAbort ? "aborted" : "ok";
+  const expectedStdout = fs.existsSync(expectedPath)
+    ? fs.readFileSync(expectedPath, "utf8")
+    : null;
+
+  const fixtureDir = path.join(workDir, "thin-lto", fixture);
+  const failures = [];
+  let pairsRun = 0;
+  let thinLtoEngagedRuns = 0;
+  let maxPartitionsObserved = 0;
+  let maxStage2PartsObserved = 0;
+  let coldWarmJsIdentical = false;
+
+  const profileRuns = new Map();
+
+  for (const profile of THIN_LTO_FIXTURE_PROFILES) {
+    const wholeDir = path.join(fixtureDir, `${profile}_whole`);
+    const thinDir = path.join(fixtureDir, `${profile}_thinlto`);
+
+    const whole = await compileAndRunFixture({
+      toolchain,
+      srcPath,
+      outDir: wholeDir,
+      esmShimPath: toolchain.esmShimPath,
+      jsExtraArgs: `js-profile=${profile} js-thin-lto=off`,
+      witnessMode: "strict",
+      thinLto: "off",
+      cacheDir: null,
+      costProfile: true,
+      codegenUnits: THIN_LTO_CGU,
+      timeoutSecs: opts.timeoutSecs,
+    });
+    const thin = await compileAndRunFixture({
+      toolchain,
+      srcPath,
+      outDir: thinDir,
+      esmShimPath: toolchain.esmShimPath,
+      jsExtraArgs: `js-profile=${profile} js-thin-lto=on`,
+      witnessMode: "strict",
+      thinLto: "on",
+      cacheDir: null,
+      costProfile: true,
+      codegenUnits: THIN_LTO_CGU,
+      timeoutSecs: opts.timeoutSecs,
+    });
+
+    profileRuns.set(profile, { whole, thin });
+    pairsRun++;
+
+    for (const [label, r] of [
+      [`whole[${profile}]`, whole],
+      [`thin_lto[${profile}]`, thin],
+    ]) {
+      if (!r.ok) {
+        failures.push({
+          config: label,
+          kind: "compile-error",
+          detail: r.stderr.slice(-1200),
+        });
+        continue;
+      }
+      if (r.exitClass !== expectedClass) {
+        failures.push({
+          config: label,
+          kind: "exit-class",
+          detail: `expected=${expectedClass} actual=${r.exitClass} (code=${r.exitCode})\n${r.stderr.slice(0, 600)}`,
+        });
+      }
+      if (expectedStdout !== null && r.stdout !== expectedStdout) {
+        failures.push({
+          config: label,
+          kind: "golden-mismatch",
+          detail: shortDiff("expected", expectedStdout, label, r.stdout),
+        });
+      }
+    }
+
+    if (whole.ok && thinLtoTotalCalls(whole.costProfile) !== 0) {
+      failures.push({
+        config: `whole[${profile}]`,
+        kind: "thin-lto-not-disabled",
+        detail: `expected phase.thin_lto.total.calls == 0 under MIRES_THIN_LTO=0, got ${thinLtoTotalCalls(whole.costProfile)}`,
+      });
+    }
+
+    if (thin.ok) {
+      const tCalls = thinLtoTotalCalls(thin.costProfile);
+      const s1Calls = thinLtoStage1Calls(thin.costProfile);
+      if (tCalls < 1 || s1Calls < 1) {
+        failures.push({
+          config: `thin_lto[${profile}]`,
+          kind: "thin-lto-not-engaged",
+          detail: `expected ThinLTO Stage 1 -> Stage 2 to run (phase.thin_lto.total.calls=${tCalls}, stage1.calls=${s1Calls})`,
+        });
+      } else {
+        thinLtoEngagedRuns++;
+      }
+    }
+
+    if (whole.ok && thin.ok) {
+      if (whole.exitCode !== thin.exitCode || whole.exitClass !== thin.exitClass) {
+        failures.push({
+          config: `thin_lto[${profile}] vs whole[${profile}]`,
+          kind: "thin-lto-exit-divergence",
+          detail: `whole=(${whole.exitClass}, code=${whole.exitCode}) vs thin_lto=(${thin.exitClass}, code=${thin.exitCode})`,
+        });
+      } else if (whole.stdout !== thin.stdout) {
+        failures.push({
+          config: `thin_lto[${profile}] vs whole[${profile}]`,
+          kind: "thin-lto-stdout-divergence",
+          detail: shortDiff(`whole[${profile}]`, whole.stdout, `thin_lto[${profile}]`, thin.stdout),
+        });
+      }
+    }
+  }
+
+  // Cold + warm disk-cached ThinLTO check on `release-speed` (with `MIRES_WITNESS_CHECK` unset
+  // so `MIRES_WITNESS_STRICT` does not bypass partition cache writes): verifies real multi-partition
+  // `.part` emission (>= 2 partitions) and bit-for-bit identical cold/warm/witness JS output.
+  const sharedCacheDir = path.join(fixtureDir, "release-speed_cache");
+  const cold = await compileAndRunFixture({
+    toolchain,
+    srcPath,
+    outDir: path.join(fixtureDir, "release-speed_thinlto_cold"),
+    esmShimPath: toolchain.esmShimPath,
+    jsExtraArgs: "js-profile=release-speed js-thin-lto=on",
+    witnessMode: "unset",
+    thinLto: "on",
+    cacheDir: sharedCacheDir,
+    costProfile: true,
+    codegenUnits: THIN_LTO_CGU,
+    timeoutSecs: opts.timeoutSecs,
+  });
+  const warm = await compileAndRunFixture({
+    toolchain,
+    srcPath,
+    outDir: path.join(fixtureDir, "release-speed_thinlto_warm"),
+    esmShimPath: toolchain.esmShimPath,
+    jsExtraArgs: "js-profile=release-speed js-thin-lto=on",
+    witnessMode: "unset",
+    thinLto: "on",
+    cacheDir: sharedCacheDir,
+    costProfile: true,
+    codegenUnits: THIN_LTO_CGU,
+    timeoutSecs: opts.timeoutSecs,
+  });
+
+  const speedRef = profileRuns.get("release-speed");
+  for (const [label, r] of [
+    ["thin_lto_cold[release-speed]", cold],
+    ["thin_lto_warm[release-speed]", warm],
+  ]) {
+    if (!r.ok) {
+      failures.push({
+        config: label,
+        kind: "compile-error",
+        detail: r.stderr.slice(-1200),
+      });
+      continue;
+    }
+    if (thinLtoTotalCalls(r.costProfile) < 1) {
+      failures.push({
+        config: label,
+        kind: "thin-lto-not-engaged",
+        detail: `expected phase.thin_lto.total.calls >= 1, got ${thinLtoTotalCalls(r.costProfile)}`,
+      });
+    } else {
+      thinLtoEngagedRuns++;
+    }
+    if (r.exitClass !== expectedClass) {
+      failures.push({
+        config: label,
+        kind: "exit-class",
+        detail: `expected=${expectedClass} actual=${r.exitClass} (code=${r.exitCode})`,
+      });
+    }
+    if (expectedStdout !== null && r.stdout !== expectedStdout) {
+      failures.push({
+        config: label,
+        kind: "golden-mismatch",
+        detail: shortDiff("expected", expectedStdout, label, r.stdout),
+      });
+    }
+  }
+
+  if (cold.ok) {
+    maxPartitionsObserved = Math.max(maxPartitionsObserved, cold.cachePartitions.total);
+    maxStage2PartsObserved = Math.max(maxStage2PartsObserved, cold.cachePartitions.stage2Parts);
+    if (cold.cachePartitions.total < 2) {
+      failures.push({
+        config: "thin_lto_cold[release-speed]",
+        kind: "thin-lto-partition-count-too-low",
+        detail: `expected >= 2 ThinLTO partition cache artifacts under -Ccodegen-units=${THIN_LTO_CGU}, found s1=${cold.cachePartitions.stage1Parts}, s2=${cold.cachePartitions.stage2Parts}`,
+      });
+    }
+  }
+  if (cold.ok && warm.ok) {
+    coldWarmJsIdentical = cold.jsSha256 === warm.jsSha256;
+    if (!coldWarmJsIdentical) {
+      failures.push({
+        config: "thin_lto_cold vs thin_lto_warm[release-speed]",
+        kind: "thin-lto-cache-js-divergence",
+        detail: `cold=${cold.jsSha256.slice(0, 12)} (${cold.jsBytes}B) vs warm=${warm.jsSha256.slice(0, 12)} (${warm.jsBytes}B)`,
+      });
+    }
+  }
+  if (cold.ok && speedRef?.thin?.ok && cold.jsSha256 !== speedRef.thin.jsSha256) {
+    failures.push({
+      config: "thin_lto_cold vs thin_lto_witness[release-speed]",
+      kind: "thin-lto-witness-js-divergence",
+      detail: `cold=${cold.jsSha256.slice(0, 12)} (${cold.jsBytes}B) vs witness=${speedRef.thin.jsSha256.slice(0, 12)} (${speedRef.thin.jsBytes}B)`,
+    });
+  }
+  if (warm.ok && speedRef?.whole?.ok) {
+    if (warm.exitCode !== speedRef.whole.exitCode || warm.stdout !== speedRef.whole.stdout) {
+      failures.push({
+        config: "thin_lto_warm[release-speed] vs whole[release-speed]",
+        kind: "thin-lto-stdout-divergence",
+        detail: shortDiff("whole", speedRef.whole.stdout, "thin_lto_warm", warm.stdout),
+      });
+    }
+  }
+
+  const ok = failures.length === 0;
+  if (ok && !opts.keep) {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  return {
+    part: "thin-lto",
+    fixture,
+    ok,
+    pairsRun,
+    thinLtoEngagedRuns,
+    partitions: maxPartitionsObserved,
+    stage2Parts: maxStage2PartsObserved,
+    coldWarmJsIdentical,
+    durationMs: Date.now() - started,
+    failures,
+  };
+}
+
+const MULTICRATE_LEAF_RS = `#![no_std]
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::num::NonZeroU32;
+
+pub trait Compute {
+    fn eval(&self, x: i32) -> i32;
+    fn tag(&self) -> &'static str;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WordPair {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Empty,
+    Token(NonZeroU32),
+    Span(i32, i32),
+}
+
+#[inline(always)]
+pub fn mix_u32(a: u32, b: u32) -> u32 {
+    a.wrapping_mul(2654435761u32) ^ b.rotate_left(7)
+}
+
+#[inline(never)]
+pub fn classify(v: Verdict) -> i32 {
+    match v {
+        Verdict::Empty => -1,
+        Verdict::Token(nz) => (nz.get() as i32).wrapping_mul(3),
+        Verdict::Span(a, b) => a.wrapping_sub(b).wrapping_mul(5),
+    }
+}
+
+#[inline(never)]
+pub fn checksum_pairs(pairs: &[WordPair]) -> u32 {
+    let mut acc = 0x811c9dc5u32;
+    for p in pairs {
+        for b in p.lo.to_le_bytes() {
+            acc = (acc ^ (b as u32)).wrapping_mul(16777619u32);
+        }
+        for b in p.hi.to_le_bytes() {
+            acc = (acc ^ (b as u32)).wrapping_mul(16777619u32);
+        }
+    }
+    acc
+}
+
+pub struct Affine {
+    pub slope: i32,
+    pub bias: i32,
+}
+
+impl Compute for Affine {
+    #[inline(never)]
+    fn eval(&self, x: i32) -> i32 {
+        x.wrapping_mul(self.slope).wrapping_add(self.bias)
+    }
+
+    fn tag(&self) -> &'static str {
+        "affine"
+    }
+}
+
+pub struct Quad {
+    pub scale: i32,
+}
+
+impl Compute for Quad {
+    #[inline(never)]
+    fn eval(&self, x: i32) -> i32 {
+        x.wrapping_mul(x).wrapping_mul(self.scale)
+    }
+
+    fn tag(&self) -> &'static str {
+        "quad"
+    }
+}
+
+#[inline(never)]
+pub fn make_words(seed: u32, count: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(count);
+    let mut s = seed;
+    for i in 0..count {
+        s = mix_u32(s, i as u32);
+        let mut word = String::new();
+        word.push_str(if (s & 1) == 0 { "alpha-" } else { "omega-" });
+        let ch = (b'a' + ((s >> 3) % 26) as u8) as char;
+        word.push(ch);
+        word.push((b'0' + ((s >> 8) % 10) as u8) as char);
+        out.push(word);
+    }
+    out
+}
+`;
+
+const MULTICRATE_MID_RS = `#![no_std]
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::num::NonZeroU32;
+use thinlto_leaf::{classify, mix_u32, Affine, Compute, Quad, Verdict, WordPair};
+
+#[inline(never)]
+pub fn build_ops(n: i32) -> Vec<Box<dyn Compute>> {
+    let mut v: Vec<Box<dyn Compute>> = Vec::new();
+    for i in 0..n {
+        if i % 2 == 0 {
+            v.push(Box::new(Affine { slope: i + 2, bias: i * 3 - 5 }));
+        } else {
+            v.push(Box::new(Quad { scale: i + 1 }));
+        }
+    }
+    v
+}
+
+#[inline(never)]
+pub fn eval_ops(ops: &[Box<dyn Compute>], xs: &[i32]) -> (i64, usize) {
+    let mut total: i64 = 0;
+    let mut tag_bytes: usize = 0;
+    for (idx, op) in ops.iter().enumerate() {
+        let x = xs[idx % xs.len()];
+        total = total.wrapping_add(op.eval(x) as i64);
+        tag_bytes = tag_bytes.wrapping_add(op.tag().len());
+    }
+    (total, tag_bytes)
+}
+
+#[inline(never)]
+pub fn build_verdicts(count: u32) -> BTreeMap<u32, Verdict> {
+    let mut map = BTreeMap::new();
+    for i in 0..count {
+        let v = match i % 3 {
+            0 => Verdict::Empty,
+            1 => Verdict::Token(NonZeroU32::new(i * 7 + 1).unwrap()),
+            _ => Verdict::Span((i as i32) * 4, -((i as i32) + 2)),
+        };
+        map.insert(i, v);
+    }
+    map
+}
+
+#[inline(never)]
+pub fn sum_verdicts(map: &BTreeMap<u32, Verdict>) -> i64 {
+    let mut acc: i64 = 0;
+    for (&k, &v) in map.iter() {
+        acc = acc.wrapping_add((classify(v) as i64).wrapping_mul((k + 1) as i64));
+    }
+    acc
+}
+
+#[inline(never)]
+pub fn fold_words(words: &[String], cut: usize) -> (usize, u32) {
+    let mut total_len = 0usize;
+    let mut hash = 0u32;
+    for w in words {
+        let sub = if cut < w.len() { &w[cut..] } else { w.as_str() };
+        total_len += sub.len();
+        for b in sub.as_bytes() {
+            hash = mix_u32(hash, *b as u32);
+        }
+    }
+    (total_len, hash)
+}
+
+pub fn fold_pairs<F: Fn(WordPair) -> u32>(pairs: &[WordPair], f: F) -> u32 {
+    let mut acc = 0u32;
+    for &p in pairs {
+        acc = mix_u32(acc, f(p));
+    }
+    acc
+}
+`;
+
+const MULTICRATE_APP_RS = `#![no_std]
+#![no_main]
+extern crate alloc;
+
+mod prelude;
+
+use alloc::vec;
+use prelude::*;
+use thinlto_leaf::{checksum_pairs, make_words, mix_u32, WordPair};
+use thinlto_mid::{build_ops, build_verdicts, eval_ops, fold_pairs, fold_words, sum_verdicts};
+
+#[no_mangle]
+pub extern "C" fn rust_entry() {
+    let ops = build_ops(8);
+    let xs = [3i32, -5, 11, 0, 7];
+    let (eval_sum, tag_len) = eval_ops(&ops, &xs);
+    print_i64(eval_sum);
+    print_usize(tag_len);
+
+    let verdicts = build_verdicts(18);
+    print_i64(sum_verdicts(&verdicts));
+
+    let mut pairs = vec![
+        WordPair { lo: 0x1122_3344, hi: 0x5566_7788 },
+        WordPair { lo: 0x99aa_bbcc, hi: 0xddee_ff01 },
+        WordPair { lo: 0x0102_0304, hi: 0xfedc_ba98 },
+        WordPair { lo: 42, hi: 9001 },
+    ];
+    pairs.sort_by_key(|p| p.lo ^ p.hi);
+    print_u32(checksum_pairs(&pairs));
+    print_u32(fold_pairs(&pairs, |p| mix_u32(p.lo, p.hi)));
+
+    let words = make_words(0xdead_beef, 12);
+    let (sub_len, word_hash) = fold_words(&words, 3);
+    print_usize(sub_len);
+    print_u32(word_hash);
+    if let Some(first) = words.first() {
+        print_str(first.as_str());
+    }
+}
+`;
+
+async function runThinLtoMultiCrate({ workDir, toolchain, opts }) {
+  const started = Date.now();
+  const mcDir = path.join(workDir, "thin-lto", "__multicrate__");
+  const srcDir = path.join(mcDir, "src");
+  const depsDir = path.join(mcDir, "deps");
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.mkdirSync(depsDir, { recursive: true });
+
+  fs.copyFileSync(path.join(CORE_TESTS_DIR, "prelude.rs"), path.join(srcDir, "prelude.rs"));
+  const leafSrc = path.join(srcDir, "thinlto_leaf.rs");
+  const midSrc = path.join(srcDir, "thinlto_mid.rs");
+  const appSrc = path.join(srcDir, "thinlto_app.rs");
+  fs.writeFileSync(leafSrc, MULTICRATE_LEAF_RS, "utf8");
+  fs.writeFileSync(midSrc, MULTICRATE_MID_RS, "utf8");
+  fs.writeFileSync(appSrc, MULTICRATE_APP_RS, "utf8");
+
+  const leafRlib = path.join(depsDir, "libthinlto_leaf.rlib");
+  const midRlib = path.join(depsDir, "libthinlto_mid.rlib");
+  const failures = [];
+
+  const leafBuild = await compileRustcArtifact({
+    toolchain,
+    srcPath: leafSrc,
+    outPath: leafRlib,
+    outDir: depsDir,
+    crateType: "rlib",
+    crateName: "thinlto_leaf",
+    codegenUnits: THIN_LTO_CGU,
+    remapRoot: srcDir,
+    jsExtraArgs: "",
+    witnessMode: "strict",
+  });
+  if (leafBuild.code !== 0 || !fs.existsSync(leafRlib)) {
+    return {
+      part: "thin-lto",
+      fixture: "__multicrate__(3-crate+cgu4)",
+      ok: false,
+      pairsRun: 0,
+      thinLtoEngagedRuns: 0,
+      partitions: 0,
+      coldWarmJsIdentical: false,
+      durationMs: Date.now() - started,
+      failures: [
+        {
+          config: "build-rlib:thinlto_leaf",
+          kind: "compile-error",
+          detail: leafBuild.stderr.slice(-1200),
+        },
+      ],
+    };
+  }
+
+  const midBuild = await compileRustcArtifact({
+    toolchain,
+    srcPath: midSrc,
+    outPath: midRlib,
+    outDir: depsDir,
+    crateType: "rlib",
+    crateName: "thinlto_mid",
+    codegenUnits: THIN_LTO_CGU,
+    externs: [`thinlto_leaf=${leafRlib}`],
+    searches: [depsDir],
+    remapRoot: srcDir,
+    jsExtraArgs: "",
+    witnessMode: "strict",
+  });
+  if (midBuild.code !== 0 || !fs.existsSync(midRlib)) {
+    return {
+      part: "thin-lto",
+      fixture: "__multicrate__(3-crate+cgu4)",
+      ok: false,
+      pairsRun: 0,
+      thinLtoEngagedRuns: 0,
+      partitions: 0,
+      coldWarmJsIdentical: false,
+      durationMs: Date.now() - started,
+      failures: [
+        {
+          config: "build-rlib:thinlto_mid",
+          kind: "compile-error",
+          detail: midBuild.stderr.slice(-1200),
+        },
+      ],
+    };
+  }
+
+  const profiles = ["release-speed", "release-size", "release-fast"];
+  const externs = [`thinlto_leaf=${leafRlib}`, `thinlto_mid=${midRlib}`];
+  const searches = [depsDir];
+
+  let baseline = null;
+  let pairsRun = 0;
+  let thinLtoEngagedRuns = 0;
+  let maxPartitionsObserved = 0;
+  let maxStage2PartsObserved = 0;
+  let coldWarmJsIdentical = true;
+
+  for (const profile of profiles) {
+    const whole = await compileAndRunFixture({
+      toolchain,
+      srcPath: appSrc,
+      outDir: path.join(mcDir, `${profile}_whole`),
+      esmShimPath: toolchain.esmShimPath,
+      remapRoot: srcDir,
+      jsExtraArgs: `js-profile=${profile} js-thin-lto=off`,
+      witnessMode: "strict",
+      thinLto: "off",
+      cacheDir: null,
+      costProfile: true,
+      codegenUnits: THIN_LTO_CGU,
+      externs,
+      searches,
+      crateName: "thinlto_app",
+      timeoutSecs: opts.timeoutSecs,
+    });
+    const thin = await compileAndRunFixture({
+      toolchain,
+      srcPath: appSrc,
+      outDir: path.join(mcDir, `${profile}_thinlto`),
+      esmShimPath: toolchain.esmShimPath,
+      remapRoot: srcDir,
+      jsExtraArgs: `js-profile=${profile} js-thin-lto=on`,
+      witnessMode: "strict",
+      thinLto: "on",
+      cacheDir: null,
+      costProfile: true,
+      codegenUnits: THIN_LTO_CGU,
+      externs,
+      searches,
+      crateName: "thinlto_app",
+      timeoutSecs: opts.timeoutSecs,
+    });
+    pairsRun++;
+
+    for (const [label, r] of [
+      [`whole[${profile}]`, whole],
+      [`thin_lto[${profile}]`, thin],
+    ]) {
+      if (!r.ok) {
+        failures.push({
+          config: label,
+          kind: "compile-error",
+          detail: r.stderr.slice(-1200),
+        });
+        continue;
+      }
+      if (r.exitClass !== "ok" || r.exitCode !== 0) {
+        failures.push({
+          config: label,
+          kind: "exit-class",
+          detail: `expected ok (0), got ${r.exitClass} (${r.exitCode})\n${r.stderr.slice(0, 600)}`,
+        });
+        continue;
+      }
+      if (!baseline) {
+        baseline = { label, stdout: r.stdout, exitCode: r.exitCode };
+      } else if (r.stdout !== baseline.stdout || r.exitCode !== baseline.exitCode) {
+        failures.push({
+          config: label,
+          kind: "thin-lto-multicrate-divergence",
+          detail: shortDiff(baseline.label, baseline.stdout, label, r.stdout),
+        });
+      }
+    }
+
+    if (whole.ok && thinLtoTotalCalls(whole.costProfile) !== 0) {
+      failures.push({
+        config: `whole[${profile}]`,
+        kind: "thin-lto-not-disabled",
+        detail: `expected phase.thin_lto.total.calls == 0, got ${thinLtoTotalCalls(whole.costProfile)}`,
+      });
+    }
+    if (thin.ok) {
+      if (thinLtoTotalCalls(thin.costProfile) < 1 || thinLtoStage1Calls(thin.costProfile) < 1) {
+        failures.push({
+          config: `thin_lto[${profile}]`,
+          kind: "thin-lto-not-engaged",
+          detail: `expected ThinLTO Stage 1 -> Stage 2 to run`,
+        });
+      } else {
+        thinLtoEngagedRuns++;
+      }
+    }
+
+    // Verify disk-cached multi-crate + multi-CGU partition emission and cold/warm bit-identity
+    if (profile === "release-speed" || profile === "release-fast") {
+      const cacheDir = path.join(mcDir, `${profile}_cache`);
+      const cold = await compileAndRunFixture({
+        toolchain,
+        srcPath: appSrc,
+        outDir: path.join(mcDir, `${profile}_thinlto_cold`),
+        esmShimPath: toolchain.esmShimPath,
+        remapRoot: srcDir,
+        jsExtraArgs: `js-profile=${profile} js-thin-lto=on`,
+        witnessMode: "unset",
+        thinLto: "on",
+        cacheDir,
+        costProfile: true,
+        codegenUnits: THIN_LTO_CGU,
+        externs,
+        searches,
+        crateName: "thinlto_app",
+        timeoutSecs: opts.timeoutSecs,
+      });
+      const warm = await compileAndRunFixture({
+        toolchain,
+        srcPath: appSrc,
+        outDir: path.join(mcDir, `${profile}_thinlto_warm`),
+        esmShimPath: toolchain.esmShimPath,
+        remapRoot: srcDir,
+        jsExtraArgs: `js-profile=${profile} js-thin-lto=on`,
+        witnessMode: "unset",
+        thinLto: "on",
+        cacheDir,
+        costProfile: true,
+        codegenUnits: THIN_LTO_CGU,
+        externs,
+        searches,
+        crateName: "thinlto_app",
+        timeoutSecs: opts.timeoutSecs,
+      });
+      for (const [label, r] of [
+        [`thin_lto_cold[${profile}]`, cold],
+        [`thin_lto_warm[${profile}]`, warm],
+      ]) {
+        if (!r.ok) {
+          failures.push({
+            config: label,
+            kind: "compile-error",
+            detail: r.stderr.slice(-1200),
+          });
+          continue;
+        }
+        if (thinLtoTotalCalls(r.costProfile) < 1) {
+          failures.push({
+            config: label,
+            kind: "thin-lto-not-engaged",
+            detail: `expected phase.thin_lto.total.calls >= 1`,
+          });
+        } else {
+          thinLtoEngagedRuns++;
+        }
+        if (baseline && (r.stdout !== baseline.stdout || r.exitCode !== baseline.exitCode)) {
+          failures.push({
+            config: label,
+            kind: "thin-lto-multicrate-divergence",
+            detail: shortDiff(baseline.label, baseline.stdout, label, r.stdout),
+          });
+        }
+      }
+      if (cold.ok) {
+        maxPartitionsObserved = Math.max(maxPartitionsObserved, cold.cachePartitions.total);
+        maxStage2PartsObserved = Math.max(maxStage2PartsObserved, cold.cachePartitions.stage2Parts);
+        if (cold.cachePartitions.total < 5) {
+          failures.push({
+            config: `thin_lto_cold[${profile}]`,
+            kind: "thin-lto-partition-count-too-low",
+            detail: `expected >= 5 partitions across 3 crates + core/alloc, found s1=${cold.cachePartitions.stage1Parts}, s2=${cold.cachePartitions.stage2Parts}`,
+          });
+        }
+      }
+      if (cold.ok && warm.ok) {
+        if (cold.jsSha256 !== warm.jsSha256) {
+          coldWarmJsIdentical = false;
+          failures.push({
+            config: `thin_lto_cold vs thin_lto_warm[${profile}]`,
+            kind: "thin-lto-cache-js-divergence",
+            detail: `cold=${cold.jsSha256.slice(0, 12)} vs warm=${warm.jsSha256.slice(0, 12)}`,
+          });
+        }
+      }
+      if (cold.ok && thin.ok && cold.jsSha256 !== thin.jsSha256) {
+        failures.push({
+          config: `thin_lto_cold vs thin_lto_witness[${profile}]`,
+          kind: "thin-lto-witness-js-divergence",
+          detail: `cold=${cold.jsSha256.slice(0, 12)} vs witness=${thin.jsSha256.slice(0, 12)}`,
+        });
+      }
+    }
+  }
+
+  const ok = failures.length === 0;
+  if (ok && !opts.keep) {
+    fs.rmSync(mcDir, { recursive: true, force: true });
+  }
+
+  return {
+    part: "thin-lto",
+    fixture: "__multicrate__(3-crate+cgu4)",
+    ok,
+    pairsRun,
+    thinLtoEngagedRuns,
+    partitions: maxPartitionsObserved,
+    stage2Parts: maxStage2PartsObserved,
+    coldWarmJsIdentical,
+    durationMs: Date.now() - started,
+    failures,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Part D: Shipped-Config (`MIRES_WITNESS_CHECK=0` / unset) vs Witness Parity
+// ---------------------------------------------------------------------------
+
+// Matches shipped `cargo-mires` profile defaults (`dev` & `release-fast` use multi-CGU +
+// persistent cache dir so `fast_dev` and ThinLTO partition caches genuinely engage;
+// `release-size` & `release-speed` default to single-CGU + ThinLTO).
+const SHIPPED_PROFILE_SPECS = [
+  { profile: "dev", codegenUnits: 4, expectFastDev: true, expectThinLto: false },
+  { profile: "release-fast", codegenUnits: 4, expectFastDev: false, expectThinLto: true },
+  { profile: "release-size", codegenUnits: 1, expectFastDev: false, expectThinLto: true },
+  { profile: "release-speed", codegenUnits: 1, expectFastDev: false, expectThinLto: true },
+];
+
+async function runShippedFixture({ fixture, fixtureIdx, workDir, toolchain, opts }) {
+  const started = Date.now();
+  const srcPath = path.join(CORE_TESTS_DIR, `${fixture}.rs`);
+  const expectedPath = path.join(CORE_TESTS_DIR, `${fixture}.expected`);
+  const expectAbort = fs.existsSync(path.join(CORE_TESTS_DIR, `${fixture}.expect_abort`));
+  const expectedClass = expectAbort ? "aborted" : "ok";
+  const expectedStdout = fs.existsSync(expectedPath)
+    ? fs.readFileSync(expectedPath, "utf8")
+    : null;
+
+  const fixtureDir = path.join(workDir, "shipped", fixture);
+  const failures = [];
+  let fastDevEngaged = false;
+  let fastDevDistinctJs = false;
+  let releaseWitnessJsIdentical = true;
+  let thinLtoAutoEngagedCount = 0;
+  let baseline = null;
+
+  // Alternate between unset and explicit `MIRES_WITNESS_CHECK=0` across fixtures so both
+  // shipped no-witness spellings are verified continuously with zero extra compile cost.
+  const shippedWitnessMode = fixtureIdx % 2 === 0 ? "unset" : "zero";
+
+  for (const spec of SHIPPED_PROFILE_SPECS) {
+    const shippedOutDir = path.join(fixtureDir, `${spec.profile}_shipped`);
+    const witnessOutDir = path.join(fixtureDir, `${spec.profile}_witness`);
+    const shippedCacheDir = path.join(shippedOutDir, "cache");
+
+    const shipped = await compileAndRunFixture({
+      toolchain,
+      srcPath,
+      outDir: shippedOutDir,
+      esmShimPath: toolchain.esmShimPath,
+      jsExtraArgs: `js-profile=${spec.profile}`,
+      witnessMode: shippedWitnessMode,
+      thinLto: null,
+      cacheDir: shippedCacheDir,
+      costProfile: true,
+      codegenUnits: spec.codegenUnits,
+      timeoutSecs: opts.timeoutSecs,
+    });
+    const witness = await compileAndRunFixture({
+      toolchain,
+      srcPath,
+      outDir: witnessOutDir,
+      esmShimPath: toolchain.esmShimPath,
+      jsExtraArgs: `js-profile=${spec.profile}`,
+      witnessMode: "strict",
+      thinLto: null,
+      cacheDir: null,
+      costProfile: true,
+      codegenUnits: spec.codegenUnits,
+      timeoutSecs: opts.timeoutSecs,
+    });
+
+    for (const [label, r] of [
+      [`shipped[${spec.profile}]`, shipped],
+      [`witness[${spec.profile}]`, witness],
+    ]) {
+      if (!r.ok) {
+        failures.push({
+          config: label,
+          kind: "compile-error",
+          detail: r.stderr.slice(-1200),
+        });
+        continue;
+      }
+      if (r.exitClass !== expectedClass) {
+        failures.push({
+          config: label,
+          kind: "exit-class",
+          detail: `expected=${expectedClass} actual=${r.exitClass} (code=${r.exitCode})\n${r.stderr.slice(0, 600)}`,
+        });
+      }
+      if (expectedStdout !== null && r.stdout !== expectedStdout) {
+        failures.push({
+          config: label,
+          kind: "golden-mismatch",
+          detail: shortDiff("expected", expectedStdout, label, r.stdout),
+        });
+      }
+      if (!baseline) {
+        baseline = { label, exitClass: r.exitClass, exitCode: r.exitCode, stdout: r.stdout };
+      } else if (r.exitClass !== baseline.exitClass || r.exitCode !== baseline.exitCode) {
+        failures.push({
+          config: label,
+          kind: "shipped-cross-profile-exit-divergence",
+          detail: `${baseline.label}=(${baseline.exitClass}, code=${baseline.exitCode}) vs ${label}=(${r.exitClass}, code=${r.exitCode})`,
+        });
+      } else if (r.stdout !== baseline.stdout) {
+        failures.push({
+          config: label,
+          kind: "shipped-cross-profile-stdout-divergence",
+          detail: shortDiff(baseline.label, baseline.stdout, label, r.stdout),
+        });
+      }
+    }
+
+    if (shipped.ok && witness.ok) {
+      if (shipped.exitCode !== witness.exitCode || shipped.exitClass !== witness.exitClass) {
+        failures.push({
+          config: `shipped[${spec.profile}] vs witness[${spec.profile}]`,
+          kind: "shipped-vs-witness-exit-divergence",
+          detail: `shipped=(${shipped.exitClass}, code=${shipped.exitCode}) vs witness=(${witness.exitClass}, code=${witness.exitCode})`,
+        });
+      } else if (shipped.stdout !== witness.stdout) {
+        failures.push({
+          config: `shipped[${spec.profile}] vs witness[${spec.profile}]`,
+          kind: "shipped-vs-witness-stdout-divergence",
+          detail: shortDiff(`witness[${spec.profile}]`, witness.stdout, `shipped[${spec.profile}]`, shipped.stdout),
+        });
+      }
+    }
+
+    if (spec.expectFastDev) {
+      if (shipped.ok) {
+        const fdCalls = fastDevCalls(shipped.costProfile);
+        if (fdCalls < 1) {
+          failures.push({
+            config: `shipped[${spec.profile}]`,
+            kind: "fast-dev-not-engaged",
+            detail: `expected phase.lane.C.fast_dev.calls >= 1 under shipped dev (witness=${shippedWitnessMode}), got ${fdCalls}`,
+          });
+        } else {
+          fastDevEngaged = true;
+        }
+      }
+      if (witness.ok && fastDevCalls(witness.costProfile) !== 0) {
+        failures.push({
+          config: `witness[${spec.profile}]`,
+          kind: "fast-dev-unexpected-under-witness",
+          detail: `expected phase.lane.C.fast_dev.calls == 0 under MIRES_WITNESS_CHECK=1, got ${fastDevCalls(witness.costProfile)}`,
+        });
+      }
+      if (shipped.ok && witness.ok && shipped.jsSha256 !== witness.jsSha256) {
+        fastDevDistinctJs = true;
+      }
+    }
+
+    if (spec.expectThinLto) {
+      if (shipped.ok) {
+        if (thinLtoTotalCalls(shipped.costProfile) < 1) {
+          failures.push({
+            config: `shipped[${spec.profile}]`,
+            kind: "thin-lto-not-engaged",
+            detail: `expected ThinLTO auto-engagement under shipped ${spec.profile}, got phase.thin_lto.total.calls=${thinLtoTotalCalls(shipped.costProfile)}`,
+          });
+        } else {
+          thinLtoAutoEngagedCount++;
+        }
+      }
+      if (shipped.ok && witness.ok && shipped.jsSha256 !== witness.jsSha256) {
+        releaseWitnessJsIdentical = false;
+        failures.push({
+          config: `shipped[${spec.profile}] vs witness[${spec.profile}]`,
+          kind: "shipped-release-witness-js-divergence",
+          detail: `SHA-256 mismatch (shipped=${shipped.jsSha256.slice(0, 12)} [${shipped.jsBytes}B] vs witness=${witness.jsSha256.slice(0, 12)} [${witness.jsBytes}B])`,
+        });
+      }
+    }
+  }
+
+  const ok = failures.length === 0;
+  if (ok && !opts.keep) {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  return {
+    part: "shipped",
+    fixture,
+    ok,
+    witnessMode: shippedWitnessMode,
+    profilesRun: SHIPPED_PROFILE_SPECS.length,
+    fastDevEngaged,
+    fastDevDistinctJs,
+    thinLtoAutoEngagedCount,
+    releaseWitnessJsIdentical,
+    durationMs: Date.now() - started,
+    failures,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Pre-build & Main Driver
 // ---------------------------------------------------------------------------
 
-function ensureCompilerAndSysroot(workDir, skipBuild) {
+function readToolchainChannel() {
+  const tomlPath = path.join(REPO_ROOT, "rust-toolchain.toml");
+  if (!fs.existsSync(tomlPath)) return "nightly";
+  const text = fs.readFileSync(tomlPath, "utf8");
+  const m = text.match(/^\s*channel\s*=\s*"([^"]+)"/m);
+  return m ? m[1] : "nightly";
+}
+
+function ensureCompilerAndSysroot(workDir, skipBuild, fixtures) {
   if (!skipBuild) {
     console.log("==> Building Mires compiler via scripts/build.sh --locked ...");
     const env = { ...process.env };
@@ -1687,6 +3044,20 @@ function ensureCompilerAndSysroot(workDir, skipBuild) {
     }
   }
 
+  const producerSha256 = crypto.createHash("sha256").update(fs.readFileSync(dylib)).digest("hex");
+  const channel = readToolchainChannel();
+  const panicMode = process.env.MIRES_PANIC ?? "unwind";
+  const panicFmt = process.env.MIRES_PANIC_FMT ?? "full";
+  if (panicMode !== "unwind" && panicMode !== "abort") {
+    throw new Error(`Invalid MIRES_PANIC='${panicMode}' (expected unwind or abort)`);
+  }
+  const target =
+    panicMode === "unwind"
+      ? path.join(REPO_ROOT, "targets", "mires32-unwind.json")
+      : "wasm32-unknown-unknown";
+  const panicFlag = panicMode === "unwind" ? "-Cpanic=unwind" : "-Cpanic=abort";
+  const unstableArgs = panicMode === "unwind" ? ["-Zunstable-options"] : [];
+
   const env = { ...process.env };
   delete env.CARGO_INCREMENTAL;
 
@@ -1698,9 +3069,9 @@ function ensureCompilerAndSysroot(workDir, skipBuild) {
       "--profile",
       "dev",
       "--panic",
-      process.env.MIRES_PANIC ?? "unwind",
+      panicMode,
       "--panic-fmt",
-      process.env.MIRES_PANIC_FMT ?? "full",
+      panicFmt,
       "--mires-root",
       REPO_ROOT,
     ],
@@ -1708,6 +3079,10 @@ function ensureCompilerAndSysroot(workDir, skipBuild) {
   );
   if (sysRes.status !== 0) {
     throw new Error(`cargo-mires sysroot failed:\n${sysRes.stderr}`);
+  }
+  const sysroot = sysRes.stdout.trim();
+  if (!sysroot || !fs.existsSync(sysroot)) {
+    throw new Error(`cargo-mires sysroot returned invalid path: '${sysroot}'`);
   }
 
   const esmShimPath = path.join(workDir, "shim.mjs");
@@ -1727,7 +3102,71 @@ function ensureCompilerAndSysroot(workDir, skipBuild) {
     throw new Error(`mires-link --emit-runtime failed:\n${shimRes.stderr}`);
   }
 
-  return { esmShimPath };
+  let miresExtern = null;
+  const needMires = fixtures.some((f) => fixtureUsesMires(path.join(CORE_TESTS_DIR, `${f}.rs`)));
+  if (needMires) {
+    const macroRes = spawnSync("cargo", ["build", "-p", "mires-macro"], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: "utf8",
+    });
+    if (macroRes.status !== 0) {
+      throw new Error(`cargo build -p mires-macro failed:\n${macroRes.stderr}`);
+    }
+    const procMacro = path.join(
+      REPO_ROOT,
+      "target",
+      "debug",
+      process.platform === "darwin" ? "libmires_macro.dylib" : "libmires_macro.so",
+    );
+    const procMacroDir = path.join(workDir, "proc-macro");
+    fs.mkdirSync(procMacroDir, { recursive: true });
+    const procMacroLink = path.join(procMacroDir, path.basename(procMacro));
+    try {
+      fs.rmSync(procMacroLink, { force: true });
+      fs.symlinkSync(procMacro, procMacroLink);
+    } catch {
+      fs.copyFileSync(procMacro, procMacroLink);
+    }
+    const miresDir = path.join(workDir, "mires-rlib");
+    fs.mkdirSync(miresDir, { recursive: true });
+    const rlibPath = path.join(miresDir, "libmires.rlib");
+    const rlibEnv = { ...env, JS_EXTRA_ARGS: "" };
+    const rlibRes = spawnSync(
+      COMPILE_CORE_SH,
+      [
+        path.join(REPO_ROOT, "mires", "src", "lib.rs"),
+        rlibPath,
+        "--crate-type",
+        "rlib",
+        "--crate-name",
+        "mires",
+        "--extern",
+        `mires_macro=${procMacro}`,
+      ],
+      { cwd: REPO_ROOT, env: rlibEnv, encoding: "utf8" },
+    );
+    if (rlibRes.status !== 0 || !fs.existsSync(rlibPath)) {
+      throw new Error(`building libmires.rlib failed:\n${rlibRes.stderr}`);
+    }
+    miresExtern = { rlibPath, procMacroDir };
+  }
+
+  return {
+    cargoMires,
+    miresLink,
+    dylib,
+    producerSha256,
+    channel,
+    sysroot,
+    panicMode,
+    panicFmt,
+    panicFlag,
+    target,
+    unstableArgs,
+    esmShimPath,
+    miresExtern,
+  };
 }
 
 async function runPool(items, jobs, workerFn) {
@@ -1751,6 +3190,10 @@ function formatDuration(ms) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const runAblate = opts.parts.includes("ablate");
+  const runEmi = opts.parts.includes("emi");
+  const runThinLto = opts.parts.includes("thin-lto");
+  const runShipped = opts.parts.includes("shipped");
 
   let fixtures;
   if (opts.only) {
@@ -1772,64 +3215,168 @@ async function main() {
   fs.rmSync(workDir, { recursive: true, force: true });
   fs.mkdirSync(workDir, { recursive: true });
 
-  const { esmShimPath } = ensureCompilerAndSysroot(workDir, opts.skipBuild);
+  const toolchain = ensureCompilerAndSysroot(workDir, opts.skipBuild, fixtures);
 
   const emiSrcDir = path.join(workDir, "emi-src");
-  fs.mkdirSync(emiSrcDir, { recursive: true });
-  fs.copyFileSync(
-    path.join(CORE_TESTS_DIR, "prelude.rs"),
-    path.join(emiSrcDir, "prelude.rs"),
-  );
+  if (runEmi) {
+    fs.mkdirSync(emiSrcDir, { recursive: true });
+    fs.copyFileSync(
+      path.join(CORE_TESTS_DIR, "prelude.rs"),
+      path.join(emiSrcDir, "prelude.rs"),
+    );
+  }
 
   console.log(
-    `==> Mires Pass-Ablation & Source-Level EMI Oracle (mode=${opts.mode}, tier=${opts.fast ? "fast" : "full"}, fixtures=${fixtures.length}, seed=${opts.seed}, jobs=${opts.jobs}, emi-profiles=${opts.profiles.join(",")})`,
+    `==> Mires Metamorphic Oracle (mode=${opts.mode}, tier=${opts.fast ? "fast" : "full"}, fixtures=${fixtures.length}, seed=${opts.seed}, jobs=${opts.jobs}, emi-profiles=${opts.profiles.join(",")})`,
   );
 
   const overallStart = Date.now();
   const ablateResults = [];
   const emiResults = [];
+  const thinLtoResults = [];
+  const shippedResults = [];
+  const globalFailures = [];
 
-  if (opts.mode === "ablate" || opts.mode === "both") {
+  if (runAblate) {
     console.log(`\n==> Part A: Pass-Ablation & Mode-Equivalence (${fixtures.length} fixture(s))`);
     const res = await runPool(fixtures, opts.jobs, async (fixture) => {
-      const r = await runAblationFixture({ fixture, workDir, esmShimPath, opts });
+      const r = await runAblationFixture({ fixture, workDir, toolchain, opts });
       const tag = r.ok ? "PASS" : "FAIL";
       const wjs = r.witnessJsIdentical ? "witness-js=IDENTICAL" : "witness-js=DIVERGED";
+      const fd = r.fastDevEngaged ? "fast_dev=ON" : "fast_dev=OFF";
       console.log(
-        `  [ablate] ${tag}  ${fixture.padEnd(36)} (${r.configsRun} configs, ${wjs}, ${formatDuration(r.durationMs)})`,
+        `  [ablate]   ${tag}  ${fixture.padEnd(36)} (${r.configsRun} configs, ${wjs}, ${fd}, ${formatDuration(r.durationMs)})`,
       );
       return r;
     });
     ablateResults.push(...res);
   }
 
-  if (opts.mode === "emi" || opts.mode === "both") {
+  if (runEmi) {
     console.log(
       `\n==> Part B: Source-Level EMI & Perturbations (${fixtures.length} fixture(s) × 5 variants × ${opts.profiles.length} profiles)`,
     );
     const res = await runPool(fixtures, opts.jobs, async (fixture) => {
-      const r = await runEmiFixture({ fixture, workDir, emiSrcDir, esmShimPath, opts });
+      const r = await runEmiFixture({ fixture, workDir, emiSrcDir, toolchain, opts });
       const tag = r.ok ? "PASS" : "FAIL";
       const siteSummary = Object.entries(r.mutationSites)
         .map(([k, v]) => `${k.replace(/^emi_/, "")}=${v}`)
         .join(",");
       console.log(
-        `  [emi]    ${tag}  ${fixture.padEnd(36)} (${r.cellsRun} cells, sites: ${siteSummary}, ${formatDuration(r.durationMs)})`,
+        `  [emi]      ${tag}  ${fixture.padEnd(36)} (${r.cellsRun} cells, sites: ${siteSummary}, ${formatDuration(r.durationMs)})`,
       );
       return r;
     });
     emiResults.push(...res);
   }
 
-  const allResults = [...ablateResults, ...emiResults];
-  const failedRuns = allResults.filter((r) => !r.ok);
+  if (runThinLto) {
+    console.log(
+      `\n==> Part C: ThinLTO Partitioned vs Whole-Program Parity (${fixtures.length} fixture(s), -Ccodegen-units=${THIN_LTO_CGU}, profiles=${THIN_LTO_FIXTURE_PROFILES.join(",")}, plus multi-crate)`,
+    );
+    const res = await runPool(fixtures, opts.jobs, async (fixture) => {
+      const r = await runThinLtoFixture({ fixture, workDir, toolchain, opts });
+      const tag = r.ok ? "PASS" : "FAIL";
+      const cw = r.coldWarmJsIdentical ? "cold/warm=IDENTICAL" : "cold/warm=DIVERGED";
+      console.log(
+        `  [thin-lto] ${tag}  ${fixture.padEnd(36)} (${r.pairsRun} pairs, parts=${r.partitions}, ${cw}, ${formatDuration(r.durationMs)})`,
+      );
+      return r;
+    });
+    thinLtoResults.push(...res);
+
+    if (!opts.only) {
+      const mc = await runThinLtoMultiCrate({ workDir, toolchain, opts });
+      const tag = mc.ok ? "PASS" : "FAIL";
+      const cw = mc.coldWarmJsIdentical ? "cold/warm=IDENTICAL" : "cold/warm=DIVERGED";
+      console.log(
+        `  [thin-lto] ${tag}  ${mc.fixture.padEnd(36)} (${mc.pairsRun} pairs, parts=${mc.partitions}, ${cw}, ${formatDuration(mc.durationMs)})`,
+      );
+      thinLtoResults.push(mc);
+    }
+
+    const totalEngaged = thinLtoResults.reduce((acc, r) => acc + r.thinLtoEngagedRuns, 0);
+    const totalStage2Parts = thinLtoResults.reduce((acc, r) => acc + (r.stage2Parts ?? 0), 0);
+    if (totalEngaged === 0) {
+      globalFailures.push({
+        part: "thin-lto",
+        fixture: "__global__",
+        failures: [
+          {
+            config: "thin-lto-engagement",
+            kind: "thin-lto-never-engaged",
+            detail: "ThinLTO did not engage on any fixture or multi-crate build",
+          },
+        ],
+      });
+    }
+    if (totalStage2Parts === 0 && thinLtoResults.length > 0 && !opts.only) {
+      globalFailures.push({
+        part: "thin-lto",
+        fixture: "__global__",
+        failures: [
+          {
+            config: "thin-lto-stage2-cache",
+            kind: "thin-lto-stage2-cache-never-populated",
+            detail: "Expected at least one ThinLTO target to populate Stage 2 parts/*.part disk cache",
+          },
+        ],
+      });
+    }
+  }
+
+  if (runShipped) {
+    console.log(
+      `\n==> Part D: Shipped-Config (no-witness / fast_dev) vs Witness Parity (${fixtures.length} fixture(s) × ${SHIPPED_PROFILE_SPECS.length} profiles)`,
+    );
+    const res = await runPool(fixtures, opts.jobs, async (fixture, idx) => {
+      const r = await runShippedFixture({ fixture, fixtureIdx: idx, workDir, toolchain, opts });
+      const tag = r.ok ? "PASS" : "FAIL";
+      const fd = r.fastDevEngaged
+        ? r.fastDevDistinctJs
+          ? "fast_dev=ENGAGED(distinct-js)"
+          : "fast_dev=ENGAGED(same-js)"
+        : "fast_dev=NOT-ENGAGED";
+      const rjs = r.releaseWitnessJsIdentical ? "rel-js=IDENTICAL" : "rel-js=DIVERGED";
+      console.log(
+        `  [shipped]  ${tag}  ${fixture.padEnd(36)} (witness=${r.witnessMode}, ${fd}, ${rjs}, ${formatDuration(r.durationMs)})`,
+      );
+      return r;
+    });
+    shippedResults.push(...res);
+
+    const fastDevEngagedCount = shippedResults.filter((r) => r.fastDevEngaged).length;
+    const fastDevDistinctJsCount = shippedResults.filter((r) => r.fastDevDistinctJs).length;
+    if (fastDevEngagedCount === 0 || fastDevDistinctJsCount === 0) {
+      globalFailures.push({
+        part: "shipped",
+        fixture: "__global__",
+        failures: [
+          {
+            config: "fast-dev-verification",
+            kind: "fast-dev-not-verified",
+            detail: `expected fast_dev to engage and emit distinct JS on at least one fixture (engaged=${fastDevEngagedCount}/${shippedResults.length}, distinct_js=${fastDevDistinctJsCount}/${shippedResults.length})`,
+          },
+        ],
+      });
+    }
+  }
+
+  const allResults = [...ablateResults, ...emiResults, ...thinLtoResults, ...shippedResults];
+  const failedRuns = [...allResults.filter((r) => !r.ok), ...globalFailures];
   const allPassed = failedRuns.length === 0;
   const durationMs = Date.now() - overallStart;
 
+  const thinLtoEngagedTotal = thinLtoResults.reduce((acc, r) => acc + r.thinLtoEngagedRuns, 0);
+  const thinLtoMaxParts = thinLtoResults.reduce((acc, r) => Math.max(acc, r.partitions), 0);
+  const shippedFastDevEngaged = shippedResults.filter((r) => r.fastDevEngaged).length;
+  const shippedFastDevDistinctJs = shippedResults.filter((r) => r.fastDevDistinctJs).length;
+
   const receipt = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     timestamp: new Date().toISOString(),
     mode: opts.mode,
+    parts: opts.parts,
     fast: opts.fast,
     seed: opts.seed,
     profiles: opts.profiles,
@@ -1848,6 +3395,23 @@ async function main() {
       failed: emiResults.filter((r) => !r.ok).length,
       results: emiResults,
     },
+    thinLto: {
+      total: thinLtoResults.length,
+      passed: thinLtoResults.filter((r) => r.ok).length,
+      failed: thinLtoResults.filter((r) => !r.ok).length,
+      thinLtoEngagedRuns: thinLtoEngagedTotal,
+      maxPartitionsObserved: thinLtoMaxParts,
+      results: thinLtoResults,
+    },
+    shipped: {
+      total: shippedResults.length,
+      passed: shippedResults.filter((r) => r.ok).length,
+      failed: shippedResults.filter((r) => !r.ok).length,
+      fastDevEngagedFixtures: shippedFastDevEngaged,
+      fastDevDistinctJsFixtures: shippedFastDevDistinctJs,
+      results: shippedResults,
+    },
+    globalFailures,
   };
 
   const receiptPath = path.join(workDir, "receipt.json");
@@ -1856,18 +3420,28 @@ async function main() {
   console.log("\n========================================================================");
   if (ablateResults.length > 0) {
     console.log(
-      `Pass-Ablation: ${receipt.ablate.passed}/${receipt.ablate.total} fixtures passed`,
+      `Pass-Ablation:  ${receipt.ablate.passed}/${receipt.ablate.total} fixtures passed`,
     );
   }
   if (emiResults.length > 0) {
     console.log(
-      `Source EMI:    ${receipt.emi.passed}/${receipt.emi.total} fixtures passed`,
+      `Source EMI:     ${receipt.emi.passed}/${receipt.emi.total} fixtures passed`,
+    );
+  }
+  if (thinLtoResults.length > 0) {
+    console.log(
+      `ThinLTO Parity: ${receipt.thinLto.passed}/${receipt.thinLto.total} targets passed (ThinLTO engaged=${thinLtoEngagedTotal} runs, max partitions=${thinLtoMaxParts})`,
+    );
+  }
+  if (shippedResults.length > 0) {
+    console.log(
+      `Shipped Parity: ${receipt.shipped.passed}/${receipt.shipped.total} fixtures passed (fast_dev engaged=${shippedFastDevEngaged}/${receipt.shipped.total}, distinct_js=${shippedFastDevDistinctJs}/${receipt.shipped.total})`,
     );
   }
   console.log(
-    `Overall:       ${allPassed ? "PASS (100%)" : `FAIL (${failedRuns.length} fixture failure(s))`} (${formatDuration(durationMs)})`,
+    `Overall:        ${allPassed ? "PASS (100%)" : `FAIL (${failedRuns.length} failure(s))`} (${formatDuration(durationMs)})`,
   );
-  console.log(`Receipt:       ${path.relative(REPO_ROOT, receiptPath)}`);
+  console.log(`Receipt:        ${path.relative(REPO_ROOT, receiptPath)}`);
   console.log("========================================================================");
 
   if (!allPassed) {

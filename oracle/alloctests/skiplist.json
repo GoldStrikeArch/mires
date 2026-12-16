@@ -10,6 +10,7 @@
     "borrow",
     "boxed",
     "btree_set_hash",
+    "c_str",
     "c_str2",
     "collections",
     "const_fns",
@@ -30,6 +31,7 @@
     "borrow",
     "boxed",
     "btree_set_hash",
+    "c_str",
     "c_str2",
     "collections",
     "const_fns",
@@ -49,19 +51,12 @@
     "vec_deque"
   ],
   "skipped_modules": {
-    "c_str": "Single test (to_str) calls CStr::from_ptr which links external C strlen (not provided by js-runtime=inline)",
     "heap": "Overaligned allocation requests (32B > 16B JS runtime heap granule) fail alignment check",
     "thin_box": "Compiles cleanly (4/16 ZST tests pass), but remaining 12/16 pack a 4B vtable header + differently-sized payload in one heap block (mixed-width retype guard) or require 64B alignment (>16B granule)"
   },
   "compile_skipped_tests": {
-    "c_str2::borrowed": "Calls CStr::from_ptr which links external C strlen (not provided by js-runtime=inline)",
-    "c_str2::c_to_rust": "Calls CStr::from_ptr which links external C strlen (not provided by js-runtime=inline)",
-    "c_str2::equal_hash": "Calls CStr::from_ptr which links external C strlen (not provided by js-runtime=inline)",
-    "c_str2::to_owned": "Calls CStr::from_ptr which links external C strlen (not provided by js-runtime=inline)",
-    "rc::into_from_weak_raw": "Compile-time refusal: Weak::into_raw casts RcInner<Box<&str>> ptr to Box<&str> ptr (`alloc/src/rc.rs:3446`)",
     "rc::test_into_from_raw_unsized": "Compile-time refusal: Rc::<str>::from_raw casts str ptr to RcInner<str> ptr (`alloc/src/rc.rs:1753`)",
     "rc::test_into_from_weak_raw_unsized": "Compile-time refusal: Weak::<str>::from_raw casts str ptr to RcInner<str> ptr (`alloc/src/rc.rs:3544`)",
-    "sync::into_from_weak_raw": "Compile-time refusal: Weak::into_raw casts ArcInner<Box<&str>> ptr to Box<&str> ptr (`alloc/src/sync.rs:3194`)",
     "sync::test_into_from_raw_unsized": "Compile-time refusal: Arc::<str>::from_raw casts str ptr to ArcInner<str> ptr (`alloc/src/sync.rs:1916`)",
     "sync::test_into_from_weak_raw_unsized": "Compile-time refusal: Weak::<str>::from_raw/into_raw casts str ptr to/from ArcInner<str> ptr (`alloc/src/sync.rs:3194,3291,3298`)"
   },

@@ -8,8 +8,8 @@
 # (normal exit vs. abort) and matches each fixture's `.expected` golden file.
 #
 # Usage:
-#   scripts/metamorphic-test.sh [--fast | --full] [--ablate] [--emi] [--seed <N>]
-#                               [--profiles <csv>] [-j <N>]
+#   scripts/metamorphic-test.sh [--fast | --full] [--ablate] [--emi] [--thin-lto] [--shipped]
+#                               [--seed <N>] [--profiles <csv>] [-j <N>]
 #                               [--engine <node|bun|deno>] [--timeout <secs>]
 #                               [--rust-opt-level <0|1|2|3|s|z>]
 #                               [--skip-build] [--keep] [<fixture>...]
@@ -19,6 +19,8 @@
 #   --full                         Run every fixture in examples/core-tests/ across all profiles
 #   --ablate                       Run pass-ablation & mode-equivalence oracle (via scripts/metamorphic-emi.mjs)
 #   --emi                          Run source-level EMI perturbation oracle (via scripts/metamorphic-emi.mjs)
+#   --thin-lto                     Run ThinLTO partitioned vs whole-program parity oracle (via scripts/metamorphic-emi.mjs)
+#   --shipped                      Run shipped no-witness (fast_dev/release-fast) vs witness parity oracle (via scripts/metamorphic-emi.mjs)
 #   --seed <N>                     Deterministic PRNG seed for --ablate / --emi
 #   --profiles <csv>               Comma-separated profiles to check (default: all 5)
 #                                  Valid: dev,release-size,release-speed,
@@ -166,7 +168,7 @@ LLVM_WASM32_RUNTIME_GUARD_SKIP=(
 KNOWN_MIR_INLINE_SKIP=()
 
 usage() {
-	sed -n '3,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '3,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 item_in_list() {
@@ -646,6 +648,8 @@ fi
 mode=""
 run_ablate=0
 run_emi=0
+run_thin_lto=0
+run_shipped=0
 emi_seed=""
 profiles_csv=""
 jobs=1
@@ -669,6 +673,14 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--emi)
 		run_emi=1
+		shift
+		;;
+	--thin-lto)
+		run_thin_lto=1
+		shift
+		;;
+	--shipped)
+		run_shipped=1
 		shift
 		;;
 	--seed)
@@ -756,15 +768,24 @@ if ! [ "$jobs" -ge 1 ] 2>/dev/null; then
 	exit 2
 fi
 
-if [ "$run_ablate" -eq 1 ] || [ "$run_emi" -eq 1 ]; then
-	emi_mode="both"
-	if [ "$run_ablate" -eq 1 ] && [ "$run_emi" -eq 0 ]; then
-		emi_mode="ablate"
-	elif [ "$run_ablate" -eq 0 ] && [ "$run_emi" -eq 1 ]; then
-		emi_mode="emi"
+if [ "$run_ablate" -eq 1 ] || [ "$run_emi" -eq 1 ] || [ "$run_thin_lto" -eq 1 ] || [ "$run_shipped" -eq 1 ]; then
+	emi_args=()
+	if [ "$run_ablate" -eq 1 ]; then
+		emi_args+=(--ablate)
 	fi
-	emi_args=(--mode "$emi_mode" --jobs "$jobs" --timeout "$MIRES_RUN_TIMEOUT")
-	if [ "$mode" != "full" ]; then
+	if [ "$run_emi" -eq 1 ]; then
+		emi_args+=(--emi)
+	fi
+	if [ "$run_thin_lto" -eq 1 ]; then
+		emi_args+=(--thin-lto)
+	fi
+	if [ "$run_shipped" -eq 1 ]; then
+		emi_args+=(--shipped)
+	fi
+	emi_args+=(--jobs "$jobs" --timeout "$MIRES_RUN_TIMEOUT")
+	if [ "$mode" = "full" ]; then
+		emi_args+=(--full)
+	else
 		emi_args+=(--fast)
 	fi
 	if [ -n "$emi_seed" ]; then

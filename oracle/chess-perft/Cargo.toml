@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "mires-oracle-chess-perft"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Zero-dependency #![forbid(unsafe_code)] bitboard chess move generator & canonical perft conformance suite for Mires differential verification"
+
+[dependencies]

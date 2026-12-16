@@ -40,6 +40,10 @@ const DEFAULT_CORPUS_PATH = path.join(__dirname, "crater", "corpus.json");
 const UPSTREAM_MANIFEST_PATH = path.join(__dirname, "upstream-crates", "manifest.json");
 const LOCK_PATH = path.join(__dirname, "crates", "Cargo.lock");
 const CRATES_MANIFEST_PATH = path.join(__dirname, "crates", "Cargo.toml");
+const WASI_RUNNER = path.join(REPO_ROOT, "scripts", "wasi-runner.mjs");
+
+const VALID_TIERS = ["smoke", "fast", "full", "extended", "all"];
+const VALID_REF_TARGETS = ["native", "wasm32-wasip1", "auto"];
 
 const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
 const PROFILE_ALIASES = {
@@ -107,6 +111,7 @@ function parseArgs(argv) {
   let crates = null;
   let fromLockfile = false;
   let profiles = ["dev", "release-speed"];
+  let refTarget = "auto";
   let jobs = 2;
   let timeoutSecs = 120;
   let offline = false;
@@ -138,6 +143,10 @@ function parseArgs(argv) {
       profiles = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a.startsWith("--profiles=")) {
       profiles = a.slice("--profiles=".length).split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (a === "--ref-target" && i + 1 < argv.length) {
+      refTarget = argv[++i].trim();
+    } else if (a.startsWith("--ref-target=")) {
+      refTarget = a.slice("--ref-target=".length).trim();
     } else if (a === "--jobs" && i + 1 < argv.length) {
       jobs = Number(argv[++i]);
     } else if (a.startsWith("--jobs=")) {
@@ -176,10 +185,14 @@ function parseArgs(argv) {
 Crater-style Top-N crates.io compatibility & refusal-bucketing runner for Mires.
 
 Options:
-  --tier <smoke|fast|full>   Corpus tier (default: smoke; smoke=10, fast=25, full=all)
+  --tier <smoke|fast|full|extended|all>
+                             Corpus tier (default: smoke; smoke=10, fast=25, full=95, extended/all=200+)
   --crates <c1,c2,...>       Run specific crate names (e.g. --crates semver,hex,bumpalo)
   --from-lockfile            Pull crates from oracle/crates/Cargo.lock + upstream manifest
   --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")} (default: dev,release-speed)
+  --ref-target <target>      Differential reference target: ${VALID_REF_TARGETS.join("|")} (default: auto)
+                             auto tries wasm32-wasip1 when installed and falls back to native if
+                             the wasm32-wasip1 reference build fails for host-only test deps
   --jobs <N>                 Parallel workers per profile (default: 2)
   --timeout <secs>           Per-crate timeout in seconds (default: 120)
   --offline                  Only test crates cached in ~/.cargo/registry / Cargo.lock
@@ -197,8 +210,13 @@ Options:
     }
   }
 
-  if (!["smoke", "fast", "full"].includes(tier)) {
-    throw new Error(`Invalid --tier '${tier}'; expected smoke, fast, or full`);
+  if (!VALID_TIERS.includes(tier)) {
+    throw new Error(`Invalid --tier '${tier}'; expected one of: ${VALID_TIERS.join(", ")}`);
+  }
+  if (!VALID_REF_TARGETS.includes(refTarget)) {
+    throw new Error(
+      `Invalid --ref-target '${refTarget}'; expected one of: ${VALID_REF_TARGETS.join(", ")}`,
+    );
   }
   if (!Number.isInteger(jobs) || jobs < 1) {
     throw new Error(`Invalid --jobs '${jobs}'; expected a positive integer`);
@@ -237,6 +255,7 @@ Options:
     crates,
     fromLockfile,
     profiles: selectedProfiles,
+    refTarget,
     jobs,
     timeoutSecs,
     offline,
@@ -247,6 +266,30 @@ Options:
     cargoMires,
     verbose,
   };
+}
+
+function isWasiTargetInstalled() {
+  if (!fs.existsSync(WASI_RUNNER)) return false;
+  const sysrootRes = spawnSync("rustc", ["--print", "sysroot"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  if (sysrootRes.status === 0) {
+    const sysroot = sysrootRes.stdout.trim();
+    if (sysroot && fs.existsSync(path.join(sysroot, "lib", "rustlib", "wasm32-wasip1", "lib"))) {
+      return true;
+    }
+  }
+  const rustupRes = spawnSync("rustup", ["target", "list", "--installed"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  if (rustupRes.status === 0) {
+    return rustupRes.stdout
+      .split(/\r?\n/)
+      .some((line) => line.trim() === "wasm32-wasip1");
+  }
+  return false;
 }
 
 function getRustcVersion() {
@@ -678,6 +721,9 @@ function rewriteCargoToml(rawToml, availPkgs, crateCfg, offline) {
   if (crateCfg.enableGetrandom02Custom) {
     out += `\n[dev-dependencies.mires_getrandom_02_custom]\npackage = "getrandom"\nversion = "0.2"\nfeatures = ["custom"]\n`;
   }
+  if (crateCfg.enableGetrandom03) {
+    out += `\n[dev-dependencies.getrandom]\nversion = "0.3"\n`;
+  }
   for (const t of keepTests) {
     const esc = escapeRegExp(t);
     if (!new RegExp(`\\[\\[test\\]\\][\\s\\S]*?name\\s*=\\s*"${esc}"`).test(out)) {
@@ -784,10 +830,365 @@ function materializeCrateHarness(workRoot, srcDir, lockPkgs, availPkgs, crateCfg
   return {
     cfg: effectiveCfg,
     manifestPath,
+    pkgDir,
+    srcDir,
     droppedDevDeps,
     hasLib,
     usesPinnedLock: canUseLock,
   };
+}
+
+function normalizeBinKey(name) {
+  return name.replace(/-/g, "_");
+}
+
+function parseSingleTestLine(trimmed) {
+  if (!trimmed.startsWith("test ")) return null;
+  const rest = trimmed.slice(5);
+  const sep = rest.lastIndexOf(" ... ");
+  if (sep === -1) return null;
+  const lhs = rest.slice(0, sep);
+  const rhs = rest.slice(sep + 5);
+  const isShouldPanic = lhs.endsWith(" - should panic");
+  const name = (isShouldPanic ? lhs.slice(0, -" - should panic".length) : lhs).trim();
+  const validName = name.length > 0 && !/\s/.test(name);
+  let outcome = null;
+  let ignoreReason = "";
+  if (rhs === "ok" || (validName && rhs.endsWith("ok"))) outcome = "ok";
+  else if (rhs === "FAILED" || (validName && rhs.endsWith("FAILED"))) outcome = "FAILED";
+  else if (
+    rhs === "ignored" ||
+    rhs.startsWith("ignored,") ||
+    (validName && rhs.endsWith("ignored"))
+  ) {
+    outcome = "ignored";
+    if (rhs.startsWith("ignored,")) {
+      ignoreReason = rhs.slice("ignored,".length).trim();
+    }
+  }
+  if (!outcome) return null;
+  return { name, outcome, isShouldPanic, ignoreReason };
+}
+
+function parseMiresMultiBinaryOutput(stdout) {
+  const outcomes = new Map(); // `${kind}:${binKey}::${name}` -> outcome
+  const binaries = [];
+  let currentBin = "unittests:default";
+
+  for (const rawLine of stdout.split("\n")) {
+    const trimmed = stripAnsi(rawLine).replace(/\r$/, "").trim();
+    const runMatch = trimmed.match(/^Running (unittests|tests|bin) ([^\s(]+)/);
+    if (runMatch) {
+      const kind = runMatch[1] === "tests" ? "tests" : "unittests";
+      currentBin = `${kind}:${normalizeBinKey(runMatch[2])}`;
+      continue;
+    }
+    const resMatch = trimmed.match(
+      /^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out/,
+    );
+    if (resMatch) {
+      binaries.push({
+        name: currentBin,
+        status: resMatch[1],
+        passed: Number(resMatch[2]),
+        failed: Number(resMatch[3]),
+        ignored: Number(resMatch[4]),
+        filteredOut: Number(resMatch[5]),
+      });
+      continue;
+    }
+    const parsed = parseSingleTestLine(trimmed);
+    if (parsed) {
+      outcomes.set(`${currentBin}::${parsed.name}`, parsed.outcome);
+    }
+  }
+  return { outcomes, binaries };
+}
+
+function parseRefSingleBinaryOutput(stdout) {
+  const outcomes = new Map();
+  const shouldPanicIgnored = new Set();
+  let state = "running";
+  let pendingTrappedTest = null;
+
+  for (const rawLine of stdout.split("\n")) {
+    const trimmed = stripAnsi(rawLine).replace(/\r$/, "").trim();
+    if (/^running \d+ tests?$/.test(trimmed)) {
+      state = "running";
+      continue;
+    }
+    if (trimmed.startsWith("test result: ")) {
+      state = "summary";
+      continue;
+    }
+    if (trimmed === "successes:" || trimmed === "failures:") {
+      state = state === "running" ? "outputs" : "summary";
+      continue;
+    }
+    if (state === "running") {
+      const parsed = parseSingleTestLine(trimmed);
+      if (parsed) {
+        outcomes.set(parsed.name, parsed.outcome);
+        if (
+          parsed.outcome === "ignored" &&
+          (parsed.isShouldPanic || /unwind|panic\s*=\s*"?abort"?/i.test(parsed.ignoreReason))
+        ) {
+          shouldPanicIgnored.add(parsed.name);
+        }
+      } else {
+        const trapped = trimmed.match(/^test\s+([^\s]+)(?:\s+-\s+should panic)?\s+\.\.\.\s*/);
+        if (trapped) {
+          pendingTrappedTest = trapped[1];
+        }
+      }
+    }
+  }
+  return { outcomes, shouldPanicIgnored, pendingTrappedTest };
+}
+
+function extractRustFnBody(src, fnName) {
+  const re = new RegExp(`\\bfn\\s+${escapeRegExp(fnName)}\\b[^{]*\\{`);
+  const m = re.exec(src);
+  if (!m) return null;
+  let depth = 0;
+  let started = false;
+  for (let i = m.index + m[0].length - 1; i < src.length; i++) {
+    if (src[i] === "{") {
+      depth++;
+      started = true;
+    } else if (src[i] === "}") {
+      depth--;
+      if (started && depth === 0) {
+        return src.slice(m.index, i + 1);
+      }
+    }
+  }
+  return src.slice(m.index);
+}
+
+function collectRsFilesBounded(rootDir, maxFiles = 120, maxDepth = 4) {
+  const out = [];
+  if (!rootDir || !fs.existsSync(rootDir)) return out;
+  const stack = [{ dir: rootDir, depth: 0 }];
+  while (stack.length > 0 && out.length < maxFiles) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (out.length >= maxFiles) break;
+      const full = path.join(dir, ent.name);
+      if (ent.name.endsWith(".rs")) {
+        out.push(full);
+      } else if (
+        depth < maxDepth &&
+        (ent.isDirectory() || ent.isSymbolicLink()) &&
+        ent.name !== "target" &&
+        ent.name !== ".git"
+      ) {
+        try {
+          if (fs.statSync(full).isDirectory()) {
+            stack.push({ dir: full, depth: depth + 1 });
+          }
+        } catch {}
+      }
+    }
+  }
+  return out;
+}
+
+function candidateSourceFilesForTest(srcPaths, testName, pkgDir) {
+  const candidates = [];
+  const parts = testName.split("::");
+  const mods = parts.slice(0, -1);
+  for (const srcPath of srcPaths) {
+    if (!srcPath) continue;
+    const dir = path.dirname(srcPath);
+    for (let len = mods.length; len >= 1; len--) {
+      const prefix = mods.slice(0, len);
+      candidates.push(path.join(dir, ...prefix.slice(0, -1), `${prefix[prefix.length - 1]}.rs`));
+      candidates.push(path.join(dir, ...prefix, "mod.rs"));
+      candidates.push(path.join(dir, ...prefix, "tests.rs"));
+    }
+    candidates.push(srcPath);
+  }
+  const unique = [...new Set(candidates)];
+  if (pkgDir) {
+    for (const sub of ["src", "tests"]) {
+      for (const f of collectRsFilesBounded(path.join(pkgDir, sub))) {
+        if (!unique.includes(f)) unique.push(f);
+      }
+    }
+  }
+  return unique;
+}
+
+function testGatedOnUnwind(srcPaths, testName, pkgDir) {
+  const parts = testName.split("::");
+  const leaf = parts[parts.length - 1];
+  const mods = parts.slice(0, -1);
+  const itemRes = [
+    new RegExp(
+      `^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:unsafe\\s+)?(?:async\\s+)?fn\\s+${escapeRegExp(leaf)}\\b`,
+    ),
+    ...mods.map(
+      (m) => new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${escapeRegExp(m)}\\b`),
+    ),
+  ];
+  for (const file of candidateSourceFilesForTest(srcPaths, testName, pkgDir)) {
+    if (!fs.existsSync(file)) continue;
+    let lines;
+    try {
+      lines = fs.readFileSync(file, "utf8").split("\n");
+    } catch {
+      continue;
+    }
+    for (let i = 0; i < lines.length; i++) {
+      if (!itemRes.some((re) => re.test(lines[i]))) continue;
+      const attrs = [];
+      for (let j = i - 1; j >= Math.max(0, i - 12); j--) {
+        const t = lines[j].trim();
+        if (t.startsWith("#[") || t.startsWith("///") || t === "") {
+          attrs.push(t);
+        } else {
+          break;
+        }
+      }
+      const attrText = attrs.join("\n");
+      if (/not\(panic\s*=\s*"abort"\)|panic\s*=\s*"unwind"/.test(attrText)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function testUsesUnwind(srcPaths, testName, pkgDir) {
+  const leaf = testName.includes("::")
+    ? testName.slice(testName.lastIndexOf("::") + 2)
+    : testName;
+  for (const file of candidateSourceFilesForTest(srcPaths, testName, pkgDir)) {
+    if (!fs.existsSync(file)) continue;
+    let src;
+    try {
+      src = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    const body = extractRustFnBody(src, leaf);
+    if (body) {
+      if (/\b(?:catch_unwind|resume_unwind)\b/.test(body)) return true;
+      for (const callMatch of body.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/g)) {
+        const callee = callMatch[1];
+        if (callee === leaf) continue;
+        const calleeBody = extractRustFnBody(src, callee);
+        if (calleeBody && /\b(?:catch_unwind|resume_unwind)\b/.test(calleeBody)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function classifyJsUnsupportedMessage(text) {
+  if (/spawning threads is not supported on JavaScript targets/.test(text)) return "threads";
+  if (/(?:filesystem operations are|current_dir is) not supported on JavaScript targets/.test(text)) {
+    return "fs";
+  }
+  if (/process spawning is not supported on JavaScript targets/.test(text)) return "process";
+  if (/networking sockets are not supported on JavaScript targets/.test(text)) return "net";
+  if (/(?:set_current_dir|current_exe) is not supported on JavaScript targets/.test(text)) {
+    return "env";
+  }
+  if (/not supported on JavaScript targets/.test(text)) return "host_os";
+  return null;
+}
+
+function extractJsUnsupportedFailures(miresStdout) {
+  const failedKeys = [];
+  const jsUnsupportedByKey = new Map();
+  let currentBin = "unittests:default";
+  let inFailureBlocks = false;
+  let activeTest = null;
+  let activeLines = [];
+
+  const flushActive = () => {
+    if (!activeTest) return;
+    const cap = classifyJsUnsupportedMessage(activeLines.join("\n"));
+    if (cap) {
+      jsUnsupportedByKey.set(`${currentBin}::${activeTest}`, cap);
+    }
+    activeTest = null;
+    activeLines = [];
+  };
+
+  for (const rawLine of (miresStdout ?? "").split("\n")) {
+    const trimmed = stripAnsi(rawLine).replace(/\r$/, "").trim();
+    const runMatch = trimmed.match(/^Running (unittests|tests|bin) ([^\s(]+)/);
+    if (runMatch) {
+      flushActive();
+      const kind = runMatch[1] === "tests" ? "tests" : "unittests";
+      currentBin = `${kind}:${normalizeBinKey(runMatch[2])}`;
+      inFailureBlocks = false;
+      continue;
+    }
+    if (trimmed === "failures:") {
+      flushActive();
+      inFailureBlocks = !inFailureBlocks;
+      continue;
+    }
+    if (trimmed.startsWith("test result: ")) {
+      flushActive();
+      inFailureBlocks = false;
+      continue;
+    }
+    if (inFailureBlocks) {
+      const hdr = trimmed.match(/^---- (.+) stdout ----$/);
+      if (hdr) {
+        flushActive();
+        activeTest = hdr[1].trim();
+        activeLines = [];
+      } else if (activeTest) {
+        activeLines.push(trimmed);
+      }
+      continue;
+    }
+    const parsed = parseSingleTestLine(trimmed);
+    if (parsed && parsed.outcome === "FAILED") {
+      failedKeys.push(`${currentBin}::${parsed.name}`);
+    }
+  }
+  flushActive();
+
+  const allFailedAreJsUnsupported =
+    failedKeys.length > 0 && failedKeys.every((k) => jsUnsupportedByKey.has(k));
+  const primaryCap = allFailedAreJsUnsupported ? jsUnsupportedByKey.get(failedKeys[0]) : null;
+  return {
+    allFailedAreJsUnsupported,
+    failedKeys,
+    jsUnsupportedByKey,
+    primaryCap,
+  };
+}
+
+function summarizeRefBuildError(output) {
+  const clean = stripAnsi(output ?? "");
+  const lines = clean
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const errLine =
+    lines.find((l) => /^error(?:\[E\d+\])?:/.test(l)) ??
+    lines.find((l) =>
+      /failed to run custom build command|could not compile|linker .* not found|the wasm/i.test(l),
+    ) ??
+    lines[0] ??
+    "reference target build failed";
+  return errLine.slice(0, 180);
 }
 
 function parseCargoMiresOutput(rawOutput) {
@@ -817,7 +1218,7 @@ function parseCargoMiresOutput(rawOutput) {
   }
 
   const diffMatch = output.match(
-    /Differential check (PASSED|FAILED)(?: \(\+ stdout parity\))?: (\d+)\/(\d+) tests matched native rustc \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
+    /Differential check (PASSED|FAILED)(?: \(\+ stdout parity\))?: (\d+)\/(\d+) tests matched (?:native rustc|wasm32-wasip1|native) \((\d+) passed, (\d+) failed, (\d+) ignored\)/,
   );
   const diffFailedMatch = output.match(/error: differential check FAILED \((\d+) mismatch/);
 
@@ -1057,7 +1458,18 @@ function extractRuntimeRefusal(cleanText) {
   return null;
 }
 
-function classifyOutcome({ exitCode, timedOut, stdout, stderr, parsed, mode }) {
+function classifyOutcome({
+  exitCode,
+  timedOut,
+  stdout,
+  stderr,
+  parsed,
+  mode,
+  refTarget = "native",
+  wasiAbortSkipped = 0,
+  refBuildFailed = null,
+  jsUnsupportedEnvBlock = null,
+}) {
   const clean = stripAnsi(`${stdout}\n${stderr}`);
   const declineIds = extractDeclineIds(clean);
 
@@ -1083,11 +1495,13 @@ function classifyOutcome({ exitCode, timedOut, stdout, stderr, parsed, mode }) {
 
   // 2. Clean pass (differential test match or 0-test library build fallback).
   if (mode === "diff_test" && exitCode === 0 && parsed.diffMatched && parsed.failed === 0) {
+    const refLabel = refTarget && refTarget !== "none" ? refTarget : "native";
+    const unwindNote = wasiAbortSkipped > 0 ? `, ${wasiAbortSkipped} unwind-only` : "";
     return {
       bucket: "pass",
       bucketKey: "pass",
       declineIds,
-      detail: `${parsed.passed} passed, ${parsed.ignored} ignored (100% native parity)`,
+      detail: `${parsed.passed} passed, ${parsed.ignored} ignored (100% ${refLabel} parity${unwindNote})`,
     };
   }
   if (mode !== "diff_test" && exitCode === 0) {
@@ -1096,6 +1510,16 @@ function classifyOutcome({ exitCode, timedOut, stdout, stderr, parsed, mode }) {
       bucketKey: "pass",
       declineIds,
       detail: `compiled cleanly (${mode})`,
+    };
+  }
+
+  // 2b. Reference-target build failure (Mires compiled & ran, only reference target could not build).
+  if (refBuildFailed) {
+    return {
+      bucket: "env_blocked",
+      bucketKey: `env_blocked:ref_build_failed:${refBuildFailed.refTarget}`,
+      declineIds,
+      detail: `${refBuildFailed.refTarget} reference build failed: ${refBuildFailed.reason}`.slice(0, 180),
     };
   }
 
@@ -1177,20 +1601,34 @@ function classifyOutcome({ exitCode, timedOut, stdout, stderr, parsed, mode }) {
     };
   }
 
-  // 7. Silent differential mismatch (compiled and ran, disagreed with native rustc!).
+  // 6b. Explicit JS host-OS unsupported boundaries (threads/fs/process/net/env) when
+  //     EVERY failing test panicked with `mires-std`'s `"not supported on JavaScript targets"`
+  //     and zero passing/ignored tests diverged from the reference target.
+  if (jsUnsupportedEnvBlock) {
+    const refLabel = refTarget && refTarget !== "none" ? refTarget : "reference";
+    return {
+      bucket: "env_blocked",
+      bucketKey: `env_blocked:js_unsupported:${jsUnsupportedEnvBlock.capability}`,
+      declineIds,
+      detail: `${jsUnsupportedEnvBlock.count} test(s) require host ${jsUnsupportedEnvBlock.capability} (not supported on JS); remaining ${parsed.passed} test(s) matched ${refLabel}`,
+    };
+  }
+
+  // 7. Silent differential mismatch (compiled and ran, disagreed with reference target!).
   if (
-    /Differential check FAILED|error: differential check FAILED|MISMATCH/.test(clean) ||
+    /Differential check(?: vs [^\s]+)? FAILED|error: differential check(?: vs [^\s]+)? FAILED|MISMATCH/.test(clean) ||
     (parsed.failed > 0 && /Running (?:unittests|tests|bin) /.test(clean))
   ) {
     const mLine =
-      clean.match(/error: differential check FAILED[^\n]*/) ??
-      clean.match(/Differential check FAILED[^\n]*/) ??
+      clean.match(/error: differential check(?: vs [^\s]+)? FAILED[^\n]*/) ??
+      clean.match(/Differential check(?: vs [^\s]+)? FAILED[^\n]*/) ??
       clean.match(/MISMATCH[^\n]*/);
+    const refLabel = refTarget && refTarget !== "none" ? refTarget : "native rustc";
     return {
       bucket: "diff_mismatch",
       bucketKey: "diff_mismatch",
       declineIds,
-      detail: (mLine?.[0] ?? `${parsed.failed} test(s) diverged from native rustc`).trim().slice(0, 180),
+      detail: (mLine?.[0] ?? `${parsed.failed} test(s) diverged from ${refLabel}`).trim().slice(0, 180),
     };
   }
 
@@ -1312,18 +1750,334 @@ function spawnWithTimeout(cmd, args, { cwd, env, timeoutMs, verbose }) {
   });
 }
 
+async function runReferenceTarget({
+  target,
+  manifestPath,
+  pkgDir,
+  targetDir,
+  profile,
+  cfg,
+  useLib,
+  skipKeys,
+  knownJsUnsupportedKeys = new Set(),
+  offline,
+  timeoutMs,
+  verbose,
+}) {
+  const started = Date.now();
+  const refEnv = { ...process.env, CARGO_TERM_COLOR: "never" };
+  delete refEnv.CARGO_INCREMENTAL;
+  delete refEnv.RUSTUP_TOOLCHAIN;
+  delete refEnv.RUSTC_WRAPPER;
+  delete refEnv.MIRES_WRAPPER_ACTIVE;
+  delete refEnv.MIRES_WRAPPER_CONFIG;
+  delete refEnv.MIRES_LINK_WRAPPER;
+  if (offline) {
+    refEnv.CARGO_NET_OFFLINE = "true";
+  }
+
+  const refBuildArgs = [
+    "test",
+    "--no-run",
+    ...(target === "wasm32-wasip1" ? ["--target", "wasm32-wasip1"] : []),
+    "--manifest-path",
+    manifestPath,
+    "--target-dir",
+    `${targetDir}-ref-${target}`,
+    "--color=never",
+    "--message-format=json-render-diagnostics",
+  ];
+  if (profile === "release-size" || profile === "release-speed") {
+    refBuildArgs.push("--release");
+  }
+  if (cfg.noDefaultFeatures) {
+    refBuildArgs.push("--no-default-features");
+  }
+  if (cfg.features && cfg.features.length > 0) {
+    refBuildArgs.push("--features", cfg.features.join(","));
+  }
+  if (useLib) refBuildArgs.push("--lib");
+  for (const t of cfg.tests ?? []) {
+    refBuildArgs.push("--test", t);
+  }
+
+  const buildRes = await spawnWithTimeout("cargo", refBuildArgs, {
+    cwd: REPO_ROOT,
+    env: refEnv,
+    timeoutMs,
+    verbose,
+  });
+  if (buildRes.timedOut) {
+    return {
+      status: "timeout",
+      target,
+      durationMs: Date.now() - started,
+      stdout: buildRes.stdout,
+      stderr: buildRes.stderr,
+    };
+  }
+  if (buildRes.exitCode !== 0) {
+    return {
+      status: "build_failed",
+      target,
+      exitCode: buildRes.exitCode,
+      durationMs: Date.now() - started,
+      stdout: buildRes.stdout,
+      stderr: buildRes.stderr,
+      reason: summarizeRefBuildError(`${buildRes.stderr}\n${buildRes.stdout}`),
+    };
+  }
+
+  const refBins = [];
+  for (const line of (buildRes.stdout ?? "").split("\n")) {
+    if (!line.trim().startsWith("{")) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg.reason === "compiler-artifact" && msg.profile?.test && msg.executable) {
+        const targetName = msg.target?.name ?? path.basename(msg.executable);
+        const targetKind =
+          Array.isArray(msg.target?.kind) && msg.target.kind.includes("test")
+            ? "tests"
+            : "unittests";
+        refBins.push({
+          binKey: `${targetKind}:${normalizeBinKey(targetName)}`,
+          executable: msg.executable,
+          srcPath: msg.target?.src_path ?? null,
+        });
+      }
+    } catch {
+      // ignore non-JSON lines
+    }
+  }
+
+  const refBinsByKey = new Map();
+  for (const bin of refBins) {
+    if (!refBinsByKey.has(bin.binKey)) refBinsByKey.set(bin.binKey, []);
+    if (bin.srcPath) refBinsByKey.get(bin.binKey).push(bin.srcPath);
+  }
+
+  const runEnv = {
+    ...refEnv,
+    CARGO_MANIFEST_DIR: pkgDir,
+    CARGO_PKG_NAME: cfg.name,
+    CARGO_PKG_VERSION: cfg.version,
+  };
+
+  const refOutcomes = new Map();
+  const refShouldPanicIgnored = new Set();
+  const refWasiAborted = new Set();
+  const runMismatches = [];
+  let refAllOk = true;
+  let refStdoutLog = "";
+  let refStderrLog = "";
+
+  for (const bin of refBins) {
+    const skippedSoFar = [];
+    let binOk = false;
+    const srcPaths = refBinsByKey.get(bin.binKey) ?? (bin.srcPath ? [bin.srcPath] : []);
+
+    for (let attempt = 0; attempt < 256; attempt++) {
+      const elapsed = Date.now() - started;
+      const remainingMs = Math.max(5_000, timeoutMs - elapsed);
+      const runHarnessArgs = ["--test-threads=1"];
+      for (const s of skipKeys) {
+        runHarnessArgs.push("--skip", s);
+      }
+      for (const s of skippedSoFar) {
+        runHarnessArgs.push("--skip", s);
+      }
+
+      const cmd = target === "wasm32-wasip1" ? process.execPath : bin.executable;
+      const args =
+        target === "wasm32-wasip1"
+          ? [WASI_RUNNER, bin.executable, ...runHarnessArgs]
+          : runHarnessArgs;
+      const runRes = await spawnWithTimeout(cmd, args, {
+        cwd: pkgDir,
+        env: runEnv,
+        timeoutMs: remainingMs,
+        verbose,
+      });
+
+      refStdoutLog += `\n--- ref(${target}) ${bin.binKey} stdout ---\n${runRes.stdout}`;
+      if (runRes.stderr) {
+        refStderrLog += `\n--- ref(${target}) ${bin.binKey} stderr ---\n${runRes.stderr}`;
+      }
+
+      if (runRes.timedOut) {
+        return {
+          status: "timeout",
+          target,
+          durationMs: Date.now() - started,
+          stdout: refStdoutLog,
+          stderr: refStderrLog,
+        };
+      }
+
+      const parsed = parseRefSingleBinaryOutput(runRes.stdout ?? "");
+      for (const [t, o] of parsed.outcomes) refOutcomes.set(`${bin.binKey}::${t}`, o);
+      for (const t of parsed.shouldPanicIgnored) refShouldPanicIgnored.add(`${bin.binKey}::${t}`);
+
+      if (runRes.exitCode === 0) {
+        binOk = true;
+        break;
+      }
+
+      const isWasiTrap =
+        target === "wasm32-wasip1" &&
+        parsed.pendingTrappedTest &&
+        /WebAssembly trap: unreachable/.test(runRes.stderr ?? "");
+      if (isWasiTrap && !skippedSoFar.includes(parsed.pendingTrappedTest)) {
+        const trapped = parsed.pendingTrappedTest;
+        const trappedKey = `${bin.binKey}::${trapped}`;
+        if (testUsesUnwind(srcPaths, trapped, pkgDir)) {
+          refWasiAborted.add(trappedKey);
+          skippedSoFar.push(trapped);
+          continue;
+        }
+        if (knownJsUnsupportedKeys.has(trappedKey)) {
+          skippedSoFar.push(trapped);
+          continue;
+        }
+      }
+
+      runMismatches.push(
+        `  ${bin.binKey}: reference ${target} exited with ${runRes.exitCode}: ${(runRes.stderr ?? "").trim().slice(0, 300)}`,
+      );
+      break;
+    }
+    if (!binOk) refAllOk = false;
+  }
+
+  return {
+    status: "ran",
+    target,
+    durationMs: Date.now() - started,
+    refAllOk,
+    refOutcomes,
+    refShouldPanicIgnored,
+    refWasiAborted,
+    refBinsByKey,
+    runMismatches,
+    stdout: refStdoutLog,
+    stderr: refStderrLog,
+  };
+}
+
+function compareMiresAgainstRef(miresParsed, miresSucceeded, refResult, pkgDir, jsUnsupportedInfo) {
+  const { target, refOutcomes, refShouldPanicIgnored, refWasiAborted, refBinsByKey, refAllOk } =
+    refResult;
+  const mismatches = [...refResult.runMismatches];
+  const nonJsUnsupportedMismatches = [...refResult.runMismatches];
+  const knownJsUnsupportedKeys = jsUnsupportedInfo?.allFailedAreJsUnsupported
+    ? new Set(jsUnsupportedInfo.failedKeys)
+    : new Set();
+  const pushMismatch = (key, msg) => {
+    mismatches.push(msg);
+    if (!knownJsUnsupportedKeys.has(key)) {
+      nonJsUnsupportedMismatches.push(msg);
+    }
+  };
+  let passed = 0;
+  let failed = 0;
+  let ignored = 0;
+  let wasiAbortSkipped = 0;
+
+  for (const [key, miresOutcome] of miresParsed.outcomes) {
+    if (miresOutcome === "ok") passed++;
+    else if (miresOutcome === "FAILED") failed++;
+    else if (miresOutcome === "ignored") ignored++;
+
+    if (target === "wasm32-wasip1" && (refShouldPanicIgnored.has(key) || refWasiAborted.has(key))) {
+      if (miresOutcome === "ok") {
+        wasiAbortSkipped++;
+      } else if (refShouldPanicIgnored.has(key) && miresOutcome === "ignored") {
+        // Test carries both `#[ignore]` and `#[should_panic]`: both targets ignored it.
+      } else {
+        pushMismatch(key, `  ${key}: wasi_abort_skip vs mires=${miresOutcome}`);
+      }
+      continue;
+    }
+
+    const refOutcome = refOutcomes.get(key);
+    if (!refOutcome) {
+      const sep = key.indexOf("::");
+      const binKey = sep !== -1 ? key.slice(0, sep) : "";
+      const testName = sep !== -1 ? key.slice(sep + 2) : key;
+      const srcPaths = refBinsByKey.get(binKey) ?? [];
+      if (
+        target === "wasm32-wasip1" &&
+        miresOutcome === "ok" &&
+        testGatedOnUnwind(srcPaths, testName, pkgDir)
+      ) {
+        wasiAbortSkipped++;
+        continue;
+      }
+      pushMismatch(key, `  ${key}: ${target}=MISSING vs mires=${miresOutcome}`);
+    } else if (refOutcome !== miresOutcome) {
+      pushMismatch(key, `  ${key}: ${target}=${refOutcome} vs mires=${miresOutcome}`);
+    }
+  }
+
+  for (const [key, refOutcome] of refOutcomes) {
+    if (!miresParsed.outcomes.has(key)) {
+      pushMismatch(key, `  ${key}: ${target}=${refOutcome} vs mires=MISSING`);
+    }
+  }
+
+  if (miresSucceeded !== refAllOk && mismatches.length === 0) {
+    const msg = `  exit status mismatch: ${target}_ok=${refAllOk} vs mires_ok=${miresSucceeded}`;
+    mismatches.push(msg);
+    if (knownJsUnsupportedKeys.size === 0) {
+      nonJsUnsupportedMismatches.push(msg);
+    }
+  }
+
+  const diffMatched = refAllOk && mismatches.length === 0;
+  const diffTotal = miresParsed.outcomes.size;
+  const jsUnsupportedEnvBlock =
+    jsUnsupportedInfo?.allFailedAreJsUnsupported &&
+    refAllOk &&
+    nonJsUnsupportedMismatches.length === 0
+      ? {
+          capability: jsUnsupportedInfo.primaryCap,
+          count: jsUnsupportedInfo.failedKeys.length,
+        }
+      : null;
+  const summaryLine = diffMatched
+    ? `Differential check PASSED: ${diffTotal}/${diffTotal} tests matched ${target} (${passed} passed, ${failed} failed, ${ignored} ignored${wasiAbortSkipped > 0 ? `, ${wasiAbortSkipped} unwind-only` : ""})`
+    : `error: differential check vs ${target} FAILED (${mismatches.length} mismatch(es)):\n${mismatches.slice(0, 40).join("\n")}`;
+
+  return {
+    diffMatched,
+    passed,
+    failed,
+    ignored,
+    diffTotal,
+    wasiAbortSkipped,
+    jsUnsupportedEnvBlock,
+    mismatches,
+    summaryLine,
+  };
+}
+
 async function runCrateProfile({
   cargoMires,
   prepared,
   targetDir,
   profile,
+  refTargetMode,
+  wasiAvailable,
   witness,
   timeoutSecs,
   offline,
   logsDir,
   verbose,
 }) {
-  const { cfg, manifestPath, droppedDevDeps, hasLib, usesPinnedLock } = prepared;
+  const { cfg, manifestPath, pkgDir, srcDir, droppedDevDeps, hasLib, usesPinnedLock } = prepared;
+  const useSeparateRef =
+    refTargetMode === "wasm32-wasip1" || (refTargetMode === "auto" && wasiAvailable);
+
   const env = { ...process.env };
   delete env.CARGO_INCREMENTAL;
   env.MIRES_WITNESS_CHECK = witness;
@@ -1335,7 +2089,8 @@ async function runCrateProfile({
     const args = [
       "mires",
       subcmd,
-      ...(subcmd === "test" ? ["--diff"] : []),
+      ...(subcmd === "test" && !useSeparateRef ? ["--diff"] : []),
+      ...(subcmd === "test" && cfg.fixtureFs ? ["--fixture-fs", pkgDir, "--fixture-fs", srcDir] : []),
       "--manifest-path",
       manifestPath,
       "--target-dir",
@@ -1387,6 +2142,8 @@ async function runCrateProfile({
 
   // If `getrandom 0.2` failed only because `custom` feature was not activated
   // (Mires supplies zero-config getrandom 0.2 custom support), inject it once and retry.
+  // Similarly, crates with `#[cfg(target_arch = "wasm32")] use getrandom as _;` gate the
+  // dev-dep on `target_os = "unknown"`, which misses `target_os = "mires"` — inject `getrandom = "0.3"`.
   if (
     !res.timedOut &&
     res.exitCode !== 0 &&
@@ -1400,6 +2157,26 @@ async function runCrateProfile({
         manifestPath,
         `${curToml}\n[dev-dependencies.mires_getrandom_02_custom]\npackage = "getrandom"\nversion = "0.2"\nfeatures = ["custom"]\n`,
       );
+      const retryRes = await spawnWithTimeout(cargoMires, testArgs, {
+        cwd: REPO_ROOT,
+        env,
+        timeoutMs: timeoutSecs * 1000,
+        verbose,
+      });
+      totalDurationMs += retryRes.durationMs;
+      res = retryRes;
+      combined = `${retryRes.stdout}\n${retryRes.stderr}`;
+      parsed = parseCargoMiresOutput(combined);
+    }
+  } else if (
+    !res.timedOut &&
+    res.exitCode !== 0 &&
+    !cfg.enableGetrandom03 &&
+    /unresolved import `getrandom`/.test(combined)
+  ) {
+    const curToml = fs.readFileSync(manifestPath, "utf8");
+    if (!curToml.includes("[dev-dependencies.getrandom]")) {
+      fs.writeFileSync(manifestPath, `${curToml}\n[dev-dependencies.getrandom]\nversion = "0.3"\n`);
       const retryRes = await spawnWithTimeout(cargoMires, testArgs, {
         cwd: REPO_ROOT,
         env,
@@ -1428,6 +2205,12 @@ async function runCrateProfile({
     hasLib &&
     missingDroppedDevDep(combined, droppedDevDeps);
 
+  let actualRefTarget = "none";
+  let refFallbackReason = null;
+  let wasiAbortSkipped = 0;
+  let refBuildFailed = null;
+  let jsUnsupportedEnvBlock = null;
+
   if (hasLib && devDepBlocked) {
     mode = "build_fallback_devdep";
     const buildArgs = buildCommonFlags("build");
@@ -1443,8 +2226,195 @@ async function runCrateProfile({
     combined = `${buildRes.stdout}\n${buildRes.stderr}`;
     parsed = parseCargoMiresOutput(combined);
   } else if (zeroTests) {
-    // `cargo mires test --diff` already compiled and linked the test binary cleanly with 0 tests.
+    // `cargo mires test` already compiled and linked the test binary cleanly with 0 tests.
     mode = "build_fallback_0tests";
+  } else if (!useSeparateRef) {
+    const cleanCombined = stripAnsi(combined);
+    if (/Running native `cargo test`|Differential check/.test(cleanCombined)) {
+      actualRefTarget = "native";
+    }
+    if (res.exitCode !== 0 && !res.timedOut) {
+      const jsUnsup = extractJsUnsupportedFailures(res.stdout ?? "");
+      if (jsUnsup.allFailedAreJsUnsupported) {
+        const bareFailed = new Set(
+          jsUnsup.failedKeys.map((k) => k.replace(/^(?:unittests|tests):/, "")),
+        );
+        const mismatchLines = [...cleanCombined.matchAll(/^  ([^\s:]+::[^\s:]+(?:::[^\s:]+)*):\s+native=(\S+)\s+vs\s+mires=(\S+)$/gm)];
+        const allMismatchesAreKnown =
+          mismatchLines.length > 0 &&
+          mismatchLines.every((m) => bareFailed.has(m[1]) && m[3] === "FAILED");
+        if (allMismatchesAreKnown) {
+          jsUnsupportedEnvBlock = {
+            capability: jsUnsup.primaryCap,
+            count: jsUnsup.failedKeys.length,
+          };
+        }
+      }
+    }
+  } else {
+    const miresParsed = parseMiresMultiBinaryOutput(res.stdout ?? "");
+    const jsUnsup = extractJsUnsupportedFailures(res.stdout ?? "");
+    const knownJsUnsupportedKeys = jsUnsup.allFailedAreJsUnsupported
+      ? new Set(jsUnsup.failedKeys)
+      : new Set();
+    const miresRanTests =
+      miresParsed.outcomes.size > 0 ||
+      /^\s*Running (?:unittests|tests|bin) /m.test(stripAnsi(combined));
+    const preCheckVerdict =
+      res.exitCode !== 0 || res.timedOut
+        ? classifyOutcome({
+            exitCode: res.exitCode,
+            timedOut: res.timedOut,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            parsed,
+            mode,
+            refTarget: "none",
+          })
+        : null;
+    const skipRefDueToMiresFailure =
+      res.timedOut ||
+      !miresRanTests ||
+      (preCheckVerdict &&
+        [
+          "ice",
+          "compile_refusal",
+          "stdlib_gap",
+          "runtime_refusal",
+          "env_blocked",
+          "compile_error",
+          "timeout",
+        ].includes(preCheckVerdict.bucket));
+
+    if (!skipRefDueToMiresFailure) {
+      let refRes = await runReferenceTarget({
+        target: "wasm32-wasip1",
+        manifestPath,
+        pkgDir,
+        targetDir,
+        profile,
+        cfg,
+        useLib,
+        skipKeys,
+        knownJsUnsupportedKeys,
+        offline,
+        timeoutMs: timeoutSecs * 1000,
+        verbose,
+      });
+      totalDurationMs += refRes.durationMs;
+
+      if (refRes.status === "build_failed" && refTargetMode === "auto") {
+        refFallbackReason = refRes.reason;
+        res.stderr += `\n[crater] wasm32-wasip1 reference build failed (${refRes.reason}); falling back to native reference\n${refRes.stderr}`;
+        refRes = await runReferenceTarget({
+          target: "native",
+          manifestPath,
+          pkgDir,
+          targetDir,
+          profile,
+          cfg,
+          useLib,
+          skipKeys,
+          knownJsUnsupportedKeys,
+          offline,
+          timeoutMs: timeoutSecs * 1000,
+          verbose,
+        });
+        totalDurationMs += refRes.durationMs;
+      }
+
+      if (refRes.status === "timeout") {
+        actualRefTarget = refRes.target;
+        res = {
+          ...res,
+          timedOut: true,
+          exitCode: 124,
+          stdout: `${res.stdout}\n${refRes.stdout ?? ""}`,
+          stderr: `${res.stderr}\n${refRes.stderr ?? ""}`,
+        };
+      } else if (refRes.status === "build_failed") {
+        actualRefTarget = refRes.target;
+        refBuildFailed = { refTarget: refRes.target, reason: refRes.reason };
+        res = {
+          ...res,
+          exitCode: refRes.exitCode || 1,
+          stdout: `${res.stdout}\n${refRes.stdout ?? ""}`,
+          stderr: `${res.stderr}\n[crater] ${refRes.target} reference build failed: ${refRes.reason}\n${refRes.stderr ?? ""}`,
+        };
+      } else {
+        actualRefTarget = refRes.target;
+        let cmp = compareMiresAgainstRef(
+          miresParsed,
+          res.exitCode === 0,
+          refRes,
+          pkgDir,
+          jsUnsup,
+        );
+        // When `wasm32-wasip1` skipped `#[should_panic]` tests (panic=abort) and mires failed ONLY
+        // on those skipped tests (e.g. unguarded `debug_assert!` should_panic tests under --release
+        // like `kurbo`), verify against native unwinding so we never report a false mismatch OR
+        // miss a real panic-unwind divergence.
+        const onlyWasiAbortMismatches =
+          refTargetMode === "auto" &&
+          refRes.target === "wasm32-wasip1" &&
+          !cmp.diffMatched &&
+          cmp.mismatches.length > 0 &&
+          cmp.mismatches.every((m) => m.includes(": wasi_abort_skip vs mires="));
+        if (onlyWasiAbortMismatches) {
+          const nativeRes = await runReferenceTarget({
+            target: "native",
+            manifestPath,
+            pkgDir,
+            targetDir,
+            profile,
+            cfg,
+            useLib,
+            skipKeys,
+            knownJsUnsupportedKeys,
+            offline,
+            timeoutMs: timeoutSecs * 1000,
+            verbose,
+          });
+          totalDurationMs += nativeRes.durationMs;
+          if (nativeRes.status === "ran") {
+            const remaining = cmp.mismatches.filter((m) => {
+              const match = m.match(/^\s*(.+?): wasi_abort_skip vs mires=(.+)$/);
+              if (!match) return true;
+              const [, key, miresOut] = match;
+              return nativeRes.refOutcomes.get(key) !== miresOut;
+            });
+            if (remaining.length === 0) {
+              cmp = {
+                ...cmp,
+                diffMatched: true,
+                failed: 0,
+                mismatches: [],
+                summaryLine: `Differential check PASSED: ${cmp.diffTotal}/${cmp.diffTotal} tests matched wasm32-wasip1 + native unwind verification (${cmp.passed} passed, ${cmp.ignored} ignored, ${cmp.mismatches.length} release should_panic matched native)`,
+              };
+            }
+          }
+        }
+        wasiAbortSkipped = cmp.wasiAbortSkipped;
+        jsUnsupportedEnvBlock = cmp.jsUnsupportedEnvBlock;
+        parsed = {
+          binaries: miresParsed.binaries,
+          passed: cmp.passed,
+          failed: cmp.failed,
+          ignored: cmp.ignored,
+          diffMatched: cmp.diffMatched,
+          diffTotal: cmp.diffTotal,
+        };
+        const ok = (res.exitCode === 0 || onlyWasiAbortMismatches) && cmp.failed === 0 && cmp.diffMatched;
+        res = {
+          ...res,
+          exitCode: ok ? 0 : res.exitCode || 1,
+          stdout: `${res.stdout}\n${cmp.summaryLine}\n${refRes.stdout}`,
+          stderr: cmp.diffMatched
+            ? `${res.stderr}\n${refRes.stderr}`
+            : `${res.stderr}\n${cmp.summaryLine}\n${refRes.stderr}`,
+        };
+      }
+    }
   }
 
   const verdict = classifyOutcome({
@@ -1454,6 +2424,10 @@ async function runCrateProfile({
     stderr: res.stderr,
     parsed,
     mode,
+    refTarget: actualRefTarget,
+    wasiAbortSkipped,
+    refBuildFailed,
+    jsUnsupportedEnvBlock,
   });
 
   let logPath = null;
@@ -1463,7 +2437,7 @@ async function runCrateProfile({
     logPath = path.join(logsDir, safeName);
     fs.writeFileSync(
       logPath,
-      `# ${cfg.name}@${cfg.version} [${profile}] mode=${mode} bucket=${verdict.bucketKey} exit=${res.exitCode}\n` +
+      `# ${cfg.name}@${cfg.version} [${profile}] mode=${mode} refTarget=${actualRefTarget}${refFallbackReason ? ` (fallback: ${refFallbackReason})` : ""} bucket=${verdict.bucketKey} exit=${res.exitCode}\n` +
         `# declineIds: ${JSON.stringify(verdict.declineIds)}\n\n` +
         `--- STDOUT ---\n${res.stdout}\n\n--- STDERR ---\n${res.stderr}\n`,
     );
@@ -1476,6 +2450,9 @@ async function runCrateProfile({
     status: cfg.status ?? "untested",
     profile,
     mode,
+    refTarget: actualRefTarget,
+    refFallbackReason,
+    wasiAbortSkipped,
     bucket: verdict.bucket,
     bucketKey: verdict.bucketKey,
     declineIds: verdict.declineIds,
@@ -1595,8 +2572,15 @@ function renderHistogramMarkdown(receipt) {
   const lines = [];
   lines.push("# Mires Crater Compatibility & Refusal Histogram");
   lines.push("");
+  const refSummaryParts = Object.entries(s.refTargetCounts ?? {})
+    .filter(([, count]) => count > 0)
+    .map(([k, count]) => `${k}: ${count}`);
+  const refSummary =
+    refSummaryParts.length > 0
+      ? ` (${refSummaryParts.join(", ")}${s.wasiFallbackCount > 0 ? `; ${s.wasiFallbackCount} native fallback` : ""})`
+      : "";
   lines.push(
-    `- **Selection**: \`${receipt.config.selection}\` | **Profiles**: ${receipt.config.profiles.map((p) => `\`${p}\``).join(", ")} | **Offline**: \`${receipt.config.offline}\` | **Witness**: \`${receipt.config.witnessCheck}\` | **Commit**: \`${receipt.gitSha}\` | **Toolchain**: \`${receipt.rustcVersion}\``,
+    `- **Selection**: \`${receipt.config.selection}\` | **Profiles**: ${receipt.config.profiles.map((p) => `\`${p}\``).join(", ")} | **Ref Target**: \`${receipt.config.refTarget}\`${refSummary} | **Offline**: \`${receipt.config.offline}\` | **Witness**: \`${receipt.config.witnessCheck}\` | **Commit**: \`${receipt.gitSha}\` | **Toolchain**: \`${receipt.rustcVersion}\``,
   );
   lines.push(
     `- **Headline Metrics**: **${formatPct(s.passRate)} pass rate** (${s.bucketCounts.pass}/${s.evaluatedRuns} non-env-blocked runs; ${s.bucketCounts.pass}/${s.totalRuns} total) | **${formatPct(s.refusalRate)} refusal rate** (${s.refusalRuns}/${s.evaluatedRuns}) | **Silent Diff Mismatches**: **${s.diffMismatchCount}** | **ICEs**: **${s.iceCount}** | **Wall Time**: ${formatDuration(s.durationMs)}`,
@@ -1677,12 +2661,16 @@ function renderHistogramMarkdown(receipt) {
     const cells = receipt.config.profiles.map((prof) => {
       const r = receipt.runs.find((x) => x.crate === cname && x.profile === prof);
       if (!r) return "-";
+      const refTag =
+        r.refTarget && r.refTarget !== "none"
+          ? `, ${r.refTarget}${r.refFallbackReason ? " fallback" : ""}`
+          : "";
       const extra =
         r.bucket === "pass"
           ? r.mode === "diff_test"
-            ? `${r.passed} tests, ${formatDuration(r.durationMs)}`
+            ? `${r.passed} tests${refTag}, ${formatDuration(r.durationMs)}`
             : `${r.mode}, ${formatDuration(r.durationMs)}`
-          : formatDuration(r.durationMs);
+          : `${r.refTarget && r.refTarget !== "none" ? `${r.refTarget}, ` : ""}${formatDuration(r.durationMs)}`;
       return `${mdCode(r.bucketKey)} (${extra})`;
     });
     lines.push(
@@ -1773,7 +2761,9 @@ function selectCrates(opts, corpus, upstreamManifest, lockPkgs, registry) {
       ? new Set(["smoke"])
       : opts.tier === "fast"
         ? new Set(["smoke", "fast"])
-        : new Set(["smoke", "fast", "full"]);
+        : opts.tier === "full"
+          ? new Set(["smoke", "fast", "full"])
+          : new Set(["smoke", "fast", "full", "extended"]);
 
   return {
     selection: `tier:${opts.tier}`,
@@ -1788,6 +2778,13 @@ async function main() {
   if (!fs.existsSync(opts.cargoMires)) {
     throw new Error(
       `cargo-mires binary not found at ${opts.cargoMires}. Run 'bash scripts/build.sh --locked' first.`,
+    );
+  }
+
+  const wasiAvailable = opts.refTarget === "native" ? false : isWasiTargetInstalled();
+  if (opts.refTarget === "wasm32-wasip1" && !wasiAvailable) {
+    throw new Error(
+      "--ref-target wasm32-wasip1 requested, but wasm32-wasip1 target or scripts/wasi-runner.mjs is unavailable. Run 'rustup target add wasm32-wasip1' first.",
     );
   }
 
@@ -1861,8 +2858,12 @@ async function main() {
     );
   }
 
+  const refBanner =
+    opts.refTarget === "auto"
+      ? `auto (${wasiAvailable ? "wasm32-wasip1 -> native fallback" : "wasm32-wasip1 unavailable -> native"})`
+      : opts.refTarget;
   console.log(
-    `==> Mires Crater Runner (${selection}, crates=${prepared.length}, skipped=${skippedCrates.length}, profiles=${opts.profiles.join(",")}, jobs=${opts.jobs}, timeout=${opts.timeoutSecs}s, offline=${opts.offline}, witness=${opts.witness})`,
+    `==> Mires Crater Runner (${selection}, crates=${prepared.length}, skipped=${skippedCrates.length}, profiles=${opts.profiles.join(",")}, ref-target=${refBanner}, jobs=${opts.jobs}, timeout=${opts.timeoutSecs}s, offline=${opts.offline}, witness=${opts.witness})`,
   );
 
   const overallStart = Date.now();
@@ -1875,8 +2876,12 @@ async function main() {
     const [first, ...rest] = prepared;
     const logRow = (r) => {
       const tag = r.bucket === "pass" ? "PASS" : r.bucket.toUpperCase();
+      const refSuffix =
+        r.refTarget && r.refTarget !== "none"
+          ? ` [${r.refTarget}${r.refFallbackReason ? " fallback" : ""}]`
+          : "";
       console.log(
-        `  [${profile}] ${tag.padEnd(15)} ${(r.crate + "@" + r.version).padEnd(26)} ${r.bucketKey.padEnd(46)} (${formatDuration(r.durationMs)})`,
+        `  [${profile}] ${tag.padEnd(15)} ${(r.crate + "@" + r.version).padEnd(26)} ${r.bucketKey.padEnd(46)} (${formatDuration(r.durationMs)})${refSuffix}`,
       );
     };
 
@@ -1885,6 +2890,8 @@ async function main() {
       prepared: first,
       targetDir: path.join(workRoot, `target-${profile}-w0`),
       profile,
+      refTargetMode: opts.refTarget,
+      wasiAvailable,
       witness: opts.witness,
       timeoutSecs: opts.timeoutSecs,
       offline: opts.offline,
@@ -1905,6 +2912,8 @@ async function main() {
           prepared: item,
           targetDir,
           profile,
+          refTargetMode: opts.refTarget,
+          wasiAvailable,
           witness: opts.witness,
           timeoutSecs: opts.timeoutSecs,
           offline: opts.offline,
@@ -1939,8 +2948,17 @@ async function main() {
     env_blocked: 0,
     compile_error: 0,
   };
+  const refTargetCounts = {
+    "wasm32-wasip1": 0,
+    native: 0,
+    none: 0,
+  };
+  let wasiFallbackCount = 0;
   for (const r of runs) {
     bucketCounts[r.bucket] = (bucketCounts[r.bucket] ?? 0) + 1;
+    const rt = r.refTarget ?? "none";
+    refTargetCounts[rt] = (refTargetCounts[rt] ?? 0) + 1;
+    if (r.refFallbackReason) wasiFallbackCount += 1;
   }
 
   const totalRuns = runs.length;
@@ -1967,6 +2985,8 @@ async function main() {
       selection,
       tier: opts.tier,
       profiles: opts.profiles,
+      refTarget: opts.refTarget,
+      wasiTargetAvailable: wasiAvailable,
       jobs: opts.jobs,
       timeoutSecs: opts.timeoutSecs,
       offline: opts.offline,
@@ -1981,6 +3001,8 @@ async function main() {
       evaluatedRuns,
       skippedUncached: skippedCrates.length,
       bucketCounts,
+      refTargetCounts,
+      wasiFallbackCount,
       refusalRuns,
       passRate: Number(passRate.toFixed(4)),
       refusalRate: Number(refusalRate.toFixed(4)),

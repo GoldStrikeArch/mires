@@ -53,6 +53,27 @@
       "skippedTests": {}
     },
     {
+      "name": "arrayvec",
+      "version": "0.7.9",
+      "category": "collections",
+      "tier": "full",
+      "lib": true,
+      "tests": [
+        "borsh",
+        "serde",
+        "tests"
+      ],
+      "features": [
+        "serde",
+        "borsh",
+        "zeroize"
+      ],
+      "skippedTests": {
+        "deny_max_capacity_arrayvec_value": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "deny_max_capacity_arrayvec_value_const": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit)."
+      }
+    },
+    {
       "name": "base64",
       "version": "0.22.1",
       "category": "encoding",
@@ -322,6 +343,7 @@
         "empty-read",
         "gunzip",
         "gzip-read-errors",
+        "partial-write",
         "write-after-finish",
         "zero-write",
         "zlib-rs-uninit"
@@ -331,7 +353,16 @@
         "rust_backend"
       ],
       "fixtureFs": true,
-      "notes": "tests/gunzip.rs fixture tests (good-file.gz, multi.gz) unlocked via read-only --fixture-fs; lib tests require quickcheck (not yet pinned in oracle/crates/Cargo.lock); partial-write uses rand::rng() (blocked by MIRES-ECO-004: rand_chacha/ppv-lite86).",
+      "notes": "tests/gunzip.rs fixture tests (good-file.gz, multi.gz) unlocked via read-only --fixture-fs; tests/partial-write.rs unlocked; lib tests require quickcheck.",
+      "skippedTests": {}
+    },
+    {
+      "name": "fnv",
+      "version": "1.0.7",
+      "category": "hashing",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
       "skippedTests": {}
     },
     {
@@ -598,6 +629,25 @@
       "skippedTests": {}
     },
     {
+      "name": "kdl",
+      "version": "6.7.1",
+      "category": "parsing",
+      "tier": "full",
+      "lib": true,
+      "tests": [
+        "formatting"
+      ],
+      "noDefaultFeatures": true,
+      "features": [
+        "span"
+      ],
+      "dropDevDeps": [
+        "miette"
+      ],
+      "notes": "Lib + formatting integration suite (tests/compliance.rs requires miette derive macro not pinned in oracle/crates/Cargo.lock).",
+      "skippedTests": {}
+    },
+    {
       "name": "litemap",
       "version": "0.8.3",
       "category": "collections",
@@ -724,6 +774,7 @@
         "bigint_scalar",
         "biguint",
         "biguint_scalar",
+        "fuzzed",
         "modpow",
         "roots"
       ],
@@ -908,6 +959,7 @@
       "lib": false,
       "tests": [
         "drop_order",
+        "proper_unpin",
         "test"
       ],
       "skippedTests": {}
@@ -1103,9 +1155,29 @@
         "difference_with",
         "intersect_with",
         "is_disjoint",
-        "is_subset"
+        "is_subset",
+        "iter_next_range",
+        "lib",
+        "ops",
+        "push",
+        "serialization",
+        "size_hint",
+        "symmetric_difference_with",
+        "treemap_clone",
+        "treemap_difference_with",
+        "treemap_intersect_with",
+        "treemap_is_disjoint",
+        "treemap_is_subset",
+        "treemap_iter_advance_to",
+        "treemap_lib",
+        "treemap_ops",
+        "treemap_serialization",
+        "treemap_size_hint",
+        "treemap_symmetric_difference_with",
+        "treemap_union_with",
+        "union_with"
       ],
-      "notes": "5 integration suites; lib/iter require proptest.",
+      "notes": "25 integration suites including RoaringBitmap/RoaringTreemap serialization fixtures; excludes proptest suites and 64-bit ExactSizeIterator iter_advance_to.",
       "skippedTests": {}
     },
     {
@@ -1119,7 +1191,11 @@
         "crlf",
         "fix_tree",
         "from_reader",
-        "from_str"
+        "from_str",
+        "lifetimes",
+        "non_ascii_comparison",
+        "shrink_to_fit",
+        "small_random_inserts"
       ],
       "noDefaultFeatures": true,
       "features": [
@@ -1127,7 +1203,7 @@
       ],
       "enableGetrandom02Custom": true,
       "skippedTests": {},
-      "notes": "Lib + all 5 integration suites including tests/crlf.rs (rand_chacha 0.3.1)."
+      "notes": "Lib + 9 integration suites (excludes thread/fxhash/proptest suites)."
     },
     {
       "name": "roxmltree",
@@ -1293,9 +1369,13 @@
       "tier": "full",
       "lib": true,
       "tests": [
+        "serde",
         "slab"
       ],
-      "notes": "Lib and tests/slab.rs pass across dev, release-size, and release-speed (3 expected-substring capacity-overflow panic tests skipped in release pending js_panic_error payload forwarding).",
+      "features": [
+        "serde"
+      ],
+      "notes": "Lib + tests/slab.rs + tests/serde.rs pass across dev, release-size, and release-speed (3 expected-substring capacity-overflow panic tests skipped in release pending js_panic_error payload forwarding).",
       "skippedTests": {
         "double_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
         "invalid_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch."
@@ -1435,7 +1515,9 @@
       "category": "fonts",
       "tier": "full",
       "lib": true,
-      "tests": [],
+      "tests": [
+        "bitmap"
+      ],
       "skippedTests": {}
     },
     {

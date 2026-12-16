@@ -2,10 +2,13 @@
 // `core` / `alloc` / `std` Doctest Differential Oracle Runner for Mires (Rust -> JS).
 //
 // Extracts runnable fenced Rust doc-test blocks from upstream rustc sysroot
-// `library/core/src/`, `library/alloc/src/`, and `mires-std/src/`, batches them
+// `library/core/src/`, `library/alloc/src/`, and `library/std/src/`, batches them
 // into a single synthetic Cargo test crate (one isolated `mod dt_NNNN` + `#[test]`
 // per doctest), pre-validates native compilation, and executes differentially
 // against native `rustc` (or `wasm32-wasip1`) via `cargo-mires test --diff --compare-stdout`.
+//
+// Supports curated multi-module sweep tiers (`--tier fast|broad`) as well as
+// ad-hoc single-crate filtering (`--crate`, `--module`, `--limit`).
 //
 // Outputs:
 //   - <out-dir>/receipt.json
@@ -27,7 +30,72 @@ const MIRES_ROOT = process.env.MIRES_ROOT
 
 const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
 const VALID_CRATES = ["core", "alloc", "std", "all"];
+const VALID_TIERS = ["fast", "broad"];
 const VALID_REF_TARGETS = ["native", "wasm32-wasip1"];
+
+// Curated module source mappings under `<sysroot>/lib/rustlib/src/rust/library/`.
+// Includes fallback paths across rustc versions (e.g. `alloc/src/rcs/{rc,arc}.rs`
+// and `alloc/src/io`, `core/src/io`, `alloc/src/ffi`, `core/src/ffi` re-exported
+// by `std::io` and `std::ffi` in rustc 1.102+).
+const CURATED_MODULE_SPECS = {
+  "core::option": { crate: "core", paths: ["core/src/option.rs"] },
+  "core::result": { crate: "core", paths: ["core/src/result.rs"] },
+  "core::str": { crate: "core", paths: ["core/src/str"] },
+  "core::slice": { crate: "core", paths: ["core/src/slice"] },
+  "core::iter": { crate: "core", paths: ["core/src/iter"] },
+  "core::num": { crate: "core", paths: ["core/src/num"] },
+  "core::mem": { crate: "core", paths: ["core/src/mem"] },
+  "core::ptr": { crate: "core", paths: ["core/src/ptr"] },
+  "core::fmt": { crate: "core", paths: ["core/src/fmt"] },
+  "alloc::vec": { crate: "alloc", paths: ["alloc/src/vec"] },
+  "alloc::string": { crate: "alloc", paths: ["alloc/src/string.rs"] },
+  "alloc::collections": { crate: "alloc", paths: ["alloc/src/collections"] },
+  "alloc::boxed": { crate: "alloc", paths: ["alloc/src/boxed.rs", "alloc/src/boxed"] },
+  "alloc::rc": { crate: "alloc", paths: ["alloc/src/rcs/rc.rs", "alloc/src/rc.rs"] },
+  "alloc::sync": { crate: "alloc", paths: ["alloc/src/rcs/arc.rs", "alloc/src/sync.rs"] },
+  "std::collections": { crate: "std", paths: ["std/src/collections"] },
+  "std::path": { crate: "std", paths: ["std/src/path.rs"] },
+  "std::ffi": { crate: "std", paths: ["std/src/ffi", "alloc/src/ffi", "core/src/ffi"] },
+  "std::io": { crate: "std", paths: ["std/src/io", "alloc/src/io", "core/src/io"] },
+};
+
+const TIER_PRESETS = {
+  fast: {
+    defaultLimitPerModule: 12,
+    modules: [
+      "core::option",
+      "core::result",
+      "core::str",
+      "alloc::vec",
+      "alloc::string",
+      "std::path",
+    ],
+  },
+  broad: {
+    defaultLimitPerModule: 20,
+    modules: [
+      "core::option",
+      "core::result",
+      "core::str",
+      "core::slice",
+      "core::iter",
+      "core::num",
+      "core::mem",
+      "core::ptr",
+      "core::fmt",
+      "alloc::vec",
+      "alloc::string",
+      "alloc::collections",
+      "alloc::boxed",
+      "alloc::rc",
+      "alloc::sync",
+      "std::collections",
+      "std::path",
+      "std::ffi",
+      "std::io",
+    ],
+  },
+};
 
 const ALLOWED_RUST_FENCE_TOKENS = new Set([
   "",
@@ -39,14 +107,16 @@ const ALLOWED_RUST_FENCE_TOKENS = new Set([
 ]);
 
 function parseArgs(argv) {
+  let tier = null;
   let crateSel = "core";
   let moduleFilter = "";
-  let limit = 50;
+  let limit = null;
   let profiles = ["dev", "release-speed"];
   let refTarget = "native";
   let jobs = 2;
   let outDir = path.join(REPO_ROOT, "build", "oracle", "doctests");
   let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
+  let witnessStrict = process.env.MIRES_WITNESS_STRICT ?? "1";
   let cargoMires = path.join(
     MIRES_ROOT,
     "target",
@@ -57,7 +127,13 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--crate" && i + 1 < argv.length) {
+    if ((a === "--tier" || a === "--suite") && i + 1 < argv.length) {
+      tier = argv[++i];
+    } else if (a.startsWith("--tier=")) {
+      tier = a.slice("--tier=".length);
+    } else if (a.startsWith("--suite=")) {
+      tier = a.slice("--suite=".length);
+    } else if (a === "--crate" && i + 1 < argv.length) {
       crateSel = argv[++i];
     } else if (a.startsWith("--crate=")) {
       crateSel = a.slice("--crate=".length);
@@ -89,6 +165,10 @@ function parseArgs(argv) {
       witness = argv[++i];
     } else if (a.startsWith("--witness=")) {
       witness = a.slice("--witness=".length);
+    } else if (a === "--witness-strict" && i + 1 < argv.length) {
+      witnessStrict = argv[++i];
+    } else if (a.startsWith("--witness-strict=")) {
+      witnessStrict = a.slice("--witness-strict=".length);
     } else if (a === "--cargo-mires" && i + 1 < argv.length) {
       cargoMires = path.resolve(argv[++i]);
     } else if (a.startsWith("--cargo-mires=")) {
@@ -98,19 +178,24 @@ function parseArgs(argv) {
     } else if (a === "--help" || a === "-h") {
       console.log(`Usage: node scripts/doctest-oracle.mjs [OPTIONS]
 
-Extract runnable Rust doctests from upstream core/alloc and mires-std, batch them
-into a synthetic Cargo test crate, and verify 100% differential parity (outcomes +
+Extract runnable Rust doctests from upstream core/alloc/std, batch them into a
+synthetic Cargo test crate, and verify 100% differential parity (outcomes +
 stdout) between native rustc (or wasm32-wasip1) and cargo-mires.
 
 Options:
-  --crate <core|alloc|std|all>      Source crate(s) to extract (default: core)
+  --tier, --suite <fast|broad>      Curated multi-module sweep across core/alloc/std:
+                                      fast  = 6 modules (core::option/result/str, alloc::vec/string, std::path)
+                                      broad = 19 modules across core, alloc, and std
+  --crate <core|alloc|std|all>      Source crate(s) in ad-hoc mode (default: core)
   --module <substring>              Filter source files by relative path substring
-  --limit <N>                       Max doctests to batch; 0 for unlimited (default: 50)
+  --limit <N>                       Per-module max in --tier mode (defaults: fast=12, broad=20),
+                                    or global max in ad-hoc mode (default: 50); 0 = unlimited
   --profiles <p1,p2,...>            Profiles: ${CANONICAL_PROFILES.join(", ")} (default: dev,release-speed)
   --ref-target <native|wasm32-wasip1> Reference target (default: native)
   --jobs <N>                        Max concurrent profile jobs (default: 2)
   --out-dir <dir>                   Output directory (default: build/oracle/doctests)
   --witness <0|1>                   Set MIRES_WITNESS_CHECK (default: 1)
+  --witness-strict <0|1>            Set MIRES_WITNESS_STRICT (default: 1)
   --cargo-mires <path>              Path to cargo-mires binary
   -v, --verbose                     Print full cargo-mires output
   -h, --help                        Print this help
@@ -121,11 +206,16 @@ Options:
     }
   }
 
+  if (tier !== null && !VALID_TIERS.includes(tier)) {
+    throw new Error(`Invalid --tier '${tier}'; expected one of: ${VALID_TIERS.join(", ")}`);
+  }
   if (!VALID_CRATES.includes(crateSel)) {
     throw new Error(`Invalid --crate '${crateSel}'; expected one of: ${VALID_CRATES.join(", ")}`);
   }
-  if (!Number.isInteger(limit) || limit < 0) {
-    throw new Error(`Invalid --limit '${limit}'; expected a non-negative integer`);
+  const effectiveLimit =
+    limit !== null ? limit : tier ? TIER_PRESETS[tier].defaultLimitPerModule : 50;
+  if (!Number.isInteger(effectiveLimit) || effectiveLimit < 0) {
+    throw new Error(`Invalid --limit '${effectiveLimit}'; expected a non-negative integer`);
   }
   if (!VALID_REF_TARGETS.includes(refTarget)) {
     throw new Error(
@@ -137,6 +227,9 @@ Options:
   }
   if (witness !== "0" && witness !== "1") {
     throw new Error(`Invalid --witness '${witness}'; expected '0' or '1'`);
+  }
+  if (witnessStrict !== "0" && witnessStrict !== "1") {
+    throw new Error(`Invalid --witness-strict '${witnessStrict}'; expected '0' or '1'`);
   }
   if (profiles.length === 0) {
     throw new Error("At least one profile must be specified in --profiles");
@@ -153,14 +246,16 @@ Options:
   }
 
   return {
-    crateSel,
+    tier,
+    crateSel: tier ? "all" : crateSel,
     moduleFilter,
-    limit,
+    limit: effectiveLimit,
     profiles: dedupProfiles,
     refTarget,
     jobs,
     outDir,
     witness,
+    witnessStrict,
     cargoMires,
     verbose,
   };
@@ -182,7 +277,7 @@ function resolveCrateRoots(crateSel, sysroot) {
   const all = {
     core: path.join(rustLibSrc, "core", "src"),
     alloc: path.join(rustLibSrc, "alloc", "src"),
-    std: path.join(REPO_ROOT, "mires-std", "src"),
+    std: path.join(rustLibSrc, "std", "src"),
   };
   const selected = crateSel === "all" ? ["core", "alloc", "std"] : [crateSel];
   const out = [];
@@ -199,9 +294,13 @@ function resolveCrateRoots(crateSel, sysroot) {
   return out;
 }
 
-function collectRustFiles(rootDir) {
+function collectRustFiles(rootPath) {
+  const stat = fs.statSync(rootPath);
+  if (stat.isFile()) {
+    return rootPath.endsWith(".rs") && !rootPath.endsWith(".miri.rs") ? [rootPath] : [];
+  }
   const out = [];
-  const stack = [rootDir];
+  const stack = [rootPath];
   while (stack.length > 0) {
     const dir = stack.pop();
     const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -212,12 +311,27 @@ function collectRustFiles(rootDir) {
       if (e.isDirectory()) {
         if (e.name === "tests" || e.name === "benches") continue;
         stack.push(full);
-      } else if (e.isFile() && e.name.endsWith(".rs") && !e.name.endsWith(".miri.rs")) {
+      } else if (
+        e.isFile() &&
+        e.name.endsWith(".rs") &&
+        !e.name.endsWith(".miri.rs") &&
+        e.name !== "tests.rs" &&
+        e.name !== "benches.rs"
+      ) {
         out.push(full);
       }
     }
   }
-  out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  // Sort deterministically with `mod.rs` first within each directory so primary
+  // module docs take precedence over internal helpers/experimental primitives.
+  out.sort((a, b) => {
+    const aMod = path.basename(a) === "mod.rs" ? 0 : 1;
+    const bMod = path.basename(b) === "mod.rs" ? 0 : 1;
+    const aDir = path.dirname(a);
+    const bDir = path.dirname(b);
+    if (aDir === bDir && aMod !== bMod) return aMod - bMod;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
   return out;
 }
 
@@ -329,27 +443,90 @@ function classifySnippetContent(code, crateName) {
     return { ok: false, reason: "nested_test_attr" };
   }
   const scanned = stripLineAndBlockCommentsForScan(trimmed);
+  if (/\$(?:SelfT|Int|ActualT|SignedInt|UnsignedInt|Ty)\b/.test(scanned)) {
+    return { ok: false, reason: "macro_template" };
+  }
   if (
-    /\bstd::(?:fs|net|thread|os|process::Command|env::(?:args|var|var_os|current_dir|set_current_dir)|io::stdin)\b/.test(
+    /\bstd::(?:fs|net|thread|os|process::Command|env::(?:args|var|var_os|current_dir|set_current_dir)|io::(?:stdin|pipe))\b/.test(
+      scanned,
+    ) ||
+    /\buse\s+std::\{[^}]*\b(?:fs|net|thread|os|process|env)\b/.test(scanned) ||
+    /\b(?:File::open|File::create|OpenOptions::new|fs::(?:read|write|metadata|File|create_dir|remove_file)|thread::spawn|TcpStream|TcpListener|UdpSocket|UnixStream|last_os_error|from_raw_os_error|raw_os_error)\b/.test(
+      scanned,
+    ) ||
+    /\.\s*(?:exists|try_exists|is_file|is_dir|is_symlink|metadata|symlink_metadata|canonicalize|read_link|read_dir|is_terminal)\s*\(\s*\)/.test(
+      scanned,
+    ) ||
+    /\bcfg\s*\([^)]*(?:unix|windows|target_os|target_family|target_endian|target_arch)\b/.test(
       scanned,
     )
   ) {
     return { ok: false, reason: "host_os_api" };
   }
-  if ((crateName === "core" || crateName === "alloc") && /\bcrate::/.test(scanned)) {
+  if (/\bcrate::/.test(scanned)) {
     return { ok: false, reason: "internal_crate_path" };
   }
   if (
     /target_pointer_width\s*=\s*"64"/.test(scanned) ||
-    /\busize::BITS\b/.test(scanned) ||
-    /\bsize_of::<.*usize/.test(scanned)
+    /\b(?:usize|isize)::(?:BITS|MAX|MIN)\b/.test(scanned) ||
+    /\b(?:size_of|align_of)::<[^>]*(?:usize|isize|\*const|\*mut|&|Box|Vec|String|Rc|Arc|NonNull)/.test(
+      scanned,
+    )
   ) {
     return { ok: false, reason: "pointer_width_dependent" };
+  }
+  if (
+    /\{[^}]*:p\}/.test(scanned) ||
+    /\bfmt::Pointer\b/.test(scanned)
+  ) {
+    return { ok: false, reason: "nondeterministic_ptr_fmt" };
+  }
+  // HashMap / HashSet iteration order is randomized per process by RandomState,
+  // so doctests that print map/set contents cannot be diffed byte-for-byte on stdout.
+  if (
+    /\b(?:HashMap|HashSet)\b/.test(scanned) &&
+    /\b(?:println|print|eprintln|eprint|dbg)!\s*\(/.test(scanned)
+  ) {
+    return { ok: false, reason: "nondeterministic_hash_order" };
+  }
+  // mires-std API gaps (Rust 1.88+ methods not yet implemented on mires-std types):
+  //   - `std::io::BufWriter::into_parts` (IntoInnerError::into_parts is supported)
+  //   - `std::collections::{HashMap,HashSet}::extract_if`
+  if (
+    crateName === "std" &&
+    ((/\bBufWriter\b/.test(scanned) &&
+      !/\binto_inner_err\.into_parts\s*\(\s*\)/.test(scanned) &&
+      /\.into_parts\s*\(\s*\)/.test(scanned)) ||
+      (/\b(?:HashMap|HashSet)\b/.test(scanned) && /\.extract_if\s*\(/.test(scanned)))
+  ) {
+    return { ok: false, reason: "mires_std_gap" };
+  }
+  // Intentional fail-closed Mires boundaries on raw-byte/type-punning unsafe ops:
+  //   1. `*mut i32` -> `*mut [u32; 2]` type-punning cast in `core::ptr::swap` doc
+  //   2. `ptr::write_bytes` filling a non-zero byte over multi-byte typed elements
+  if (crateName === "core" && /\.as_mut_ptr\(\)\.cast::<\[u32;\s*2\]>\(\)/.test(scanned)) {
+    return { ok: false, reason: "unsupported_unsafe_ptr_pun" };
+  }
+  if (
+    crateName === "core" &&
+    /\bwrite_bytes\s*\([^,]+,\s*(?!0x0+\b|0\b)[^,]+,/.test(scanned)
+  ) {
+    return { ok: false, reason: "unsupported_nonzero_write_bytes" };
+  }
+  // Known Rc/Arc raw-allocation gaps (also tracked in oracle/alloctests/skiplist.json):
+  //   - `Rc/Arc::<[T]>::new_zeroed_slice` retypes zero-filled raw allocation
+  //   - `Rc/Arc::from_raw(slice_ptr.cast::<[T; N]>())` recovers sized Rc/Arc from unsized slice ptr
+  if (
+    crateName === "alloc" &&
+    (/\bnew_zeroed_slice\s*\(/.test(scanned) ||
+      /\b(?:Rc|Arc)::from_raw\s*\([^)]*\.cast::<\[/.test(scanned))
+  ) {
+    return { ok: false, reason: "known_rc_arc_raw_layout" };
   }
   return { ok: true };
 }
 
-function extractDocBlocksFromFile(filePath, crateName, relPath) {
+function extractDocBlocksFromFile(filePath, crateName, relPath, moduleKey = null) {
   const text = fs.readFileSync(filePath, "utf8");
   const lines = text.split("\n");
 
@@ -424,6 +601,7 @@ function extractDocBlocksFromFile(filePath, crateName, relPath) {
             } else {
               runnable.push({
                 crate: crateName,
+                moduleKey: moduleKey ?? `${crateName}::${relPath.split("/")[0].replace(/\.rs$/, "")}`,
                 file: relPath,
                 line: fenceStartLine,
                 shouldPanic: fenceClass.shouldPanic,
@@ -471,13 +649,10 @@ function renderDoctestModule(modName, dt) {
       bodyLines.push(l);
     }
   }
-  const innerAttrsBlock = innerAttrLines.map((l) => `    ${l}`).join("\n");
+  const innerAttrsBlock = innerAttrLines.join("\n");
   const bodyCode = bodyLines.join("\n");
-  const indent = (s, pad) =>
-    s
-      .split("\n")
-      .map((l) => (l.length > 0 ? pad + l : ""))
-      .join("\n");
+  // Emit `bodyCode` without re-indenting lines so multiline string literals
+  // preserve their exact whitespace (indenting breaks formatted Debug assertions).
 
   if (hasMain) {
     if (hasReturnType && !dt.shouldPanic) {
@@ -485,7 +660,7 @@ function renderDoctestModule(modName, dt) {
         header,
         `mod ${modName} {`,
         ...(innerAttrsBlock ? [innerAttrsBlock] : []),
-        indent(bodyCode, "    "),
+        bodyCode,
         "    #[test]",
         "    fn doctest() -> impl std::process::Termination {",
         "        main()",
@@ -497,7 +672,7 @@ function renderDoctestModule(modName, dt) {
       header,
       `mod ${modName} {`,
       ...(innerAttrsBlock ? [innerAttrsBlock] : []),
-      indent(bodyCode, "    "),
+      bodyCode,
       "    #[test]",
       ...(panicAttr ? [panicAttr.trimEnd()] : []),
       "    fn doctest() {",
@@ -513,7 +688,7 @@ function renderDoctestModule(modName, dt) {
       `mod ${modName} {`,
       ...(innerAttrsBlock ? [innerAttrsBlock] : []),
       "    fn __doctest_inner() -> Result<(), Box<dyn std::error::Error>> {",
-      indent(bodyCode, "        "),
+      bodyCode,
       "    }",
       "    #[test]",
       "    fn doctest() {",
@@ -530,7 +705,7 @@ function renderDoctestModule(modName, dt) {
     "    #[test]",
     ...(panicAttr ? [panicAttr.trimEnd()] : []),
     "    fn doctest() {",
-    indent(bodyCode, "        "),
+    bodyCode,
     "    }",
     "}",
   ].join("\n");
@@ -609,7 +784,7 @@ path = "tests/doctests.rs"
 function pruneNativeNonCompilingDoctests(crateDir, targetDir, initialDoctests) {
   let active = [...initialDoctests];
   const pruned = [];
-  const maxRounds = 4;
+  const maxRounds = 8;
 
   for (let round = 0; round < maxRounds && active.length > 0; round++) {
     const { manifestPath, lineRanges } = writeSyntheticCrate(crateDir, active);
@@ -722,6 +897,7 @@ function runProfileNativeDiff({
   targetDir,
   profile,
   witness,
+  witnessStrict,
   verbose,
 }) {
   return new Promise((resolve) => {
@@ -746,6 +922,7 @@ function runProfileNativeDiff({
     const env = { ...process.env };
     delete env.CARGO_INCREMENTAL;
     env.MIRES_WITNESS_CHECK = witness;
+    env.MIRES_WITNESS_STRICT = witnessStrict;
 
     const started = Date.now();
     const child = spawn(cargoMires, args, { cwd: REPO_ROOT, env });
@@ -794,6 +971,7 @@ function runProfileWasiDiff({
   targetDir,
   profile,
   witness,
+  witnessStrict,
   verbose,
 }) {
   return new Promise((resolve) => {
@@ -819,6 +997,7 @@ function runProfileWasiDiff({
     const env = { ...process.env };
     delete env.CARGO_INCREMENTAL;
     env.MIRES_WITNESS_CHECK = witness;
+    env.MIRES_WITNESS_STRICT = witnessStrict;
     env.CARGO_TARGET_WASM32_WASIP1_RUNNER = "wasmtime";
 
     const refArgs = [
@@ -911,11 +1090,14 @@ function renderScorecard(receipt) {
   const lines = [];
   lines.push("# Mires `core` / `alloc` / `std` Doctest Differential Scorecard");
   lines.push("");
+  const modeLabel = receipt.tier
+    ? `**Tier**: \`${receipt.tier}\` (${receipt.extraction.moduleBreakdown.length} modules, limit/module=\`${receipt.limit}\`)`
+    : `**Crate**: \`${receipt.crate}\` | **Module**: \`${receipt.module || "*"}\` | **Limit**: \`${receipt.limit}\``;
   lines.push(
-    `- **Crate**: \`${receipt.crate}\` | **Module**: \`${receipt.module || "*"}\` | **Limit**: \`${receipt.limit}\` | **Ref Target**: \`${receipt.refTarget}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Witness**: \`${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
+    `- ${modeLabel} | **Ref Target**: \`${receipt.refTarget}\` | **Profiles**: ${receipt.profiles.map((p) => `\`${p}\``).join(", ")} | **Witness**: \`${receipt.witnessCheck}\` (strict=\`${receipt.witnessStrict}\`) | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
   );
   lines.push(
-    `- **Extracted**: ${receipt.extraction.activeDoctests} active runnable doctests (${receipt.extraction.candidateDoctests} candidates, ${receipt.extraction.skippedBlocks} skipped fences/fragments, ${receipt.extraction.nativePruned} native-compile pruned)`,
+    `- **Extracted**: ${receipt.extraction.activeDoctests} active runnable doctests (${receipt.extraction.candidateDoctests} pre-validated candidates, ${receipt.extraction.skippedBlocks} skipped fences/fragments, ${receipt.extraction.nativePruned} native-compile pruned)`,
   );
   lines.push(
     `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity + stdout)**" : "**FAIL**"} — wall time ${formatDuration(receipt.durationMs)}`,
@@ -929,6 +1111,16 @@ function renderScorecard(receipt) {
     lines.push(
       `| \`${r.profile}\` | \`${r.refTarget}\` | ${r.ok ? "PASS" : "FAIL"} | ${r.passed} | ${r.failed} | ${r.ignored} | ${r.diffMatched ? "OK" : "MISMATCH"} | ${formatDuration(r.durationMs)} |`,
     );
+  }
+  if (receipt.extraction.moduleBreakdown && receipt.extraction.moduleBreakdown.length > 0) {
+    lines.push("");
+    lines.push("## Per-Module Breakdown");
+    lines.push("");
+    lines.push("| Module | Files | Discovered | Active Doctests |");
+    lines.push("|---|---:|---:|---:|");
+    for (const m of receipt.extraction.moduleBreakdown) {
+      lines.push(`| \`${m.module}\` | ${m.files} | ${m.discovered} | ${m.active} |`);
+    }
   }
   if (Object.keys(receipt.extraction.skipBreakdown).length > 0) {
     lines.push("");
@@ -944,6 +1136,62 @@ function renderScorecard(receipt) {
   return lines.join("\n");
 }
 
+function collectTierDoctests(tier, sysroot, perModuleLimit) {
+  const rustLibSrc = path.join(sysroot, "lib", "rustlib", "src", "rust", "library");
+  const preset = TIER_PRESETS[tier];
+  const allRunnable = [];
+  const allSkipped = [];
+  const candidateDoctests = [];
+  const moduleStats = new Map();
+  let scannedFiles = 0;
+
+  // Give native pre-validation extra headroom per module so unstable/internal
+  // snippets pruned by rustc do not starve modules below `perModuleLimit`.
+  const precheckCap = perModuleLimit > 0 ? Math.max(perModuleLimit * 4, 60) : 0;
+
+  for (const modName of preset.modules) {
+    const spec = CURATED_MODULE_SPECS[modName];
+    const modFiles = [];
+    const seen = new Set();
+    for (const relSpecPath of spec.paths) {
+      const fullPath = path.join(rustLibSrc, relSpecPath);
+      if (!fs.existsSync(fullPath)) continue;
+      for (const f of collectRustFiles(fullPath)) {
+        if (!seen.has(f)) {
+          seen.add(f);
+          modFiles.push(f);
+        }
+      }
+    }
+    if (modFiles.length === 0) {
+      throw new Error(
+        `No source files found for curated module '${modName}' under ${rustLibSrc} (checked: ${spec.paths.join(", ")})`,
+      );
+    }
+
+    const modRunnable = [];
+    for (const file of modFiles) {
+      const rel = path.relative(rustLibSrc, file).split(path.sep).join("/");
+      scannedFiles++;
+      const { runnable, skipped } = extractDocBlocksFromFile(file, spec.crate, rel, modName);
+      modRunnable.push(...runnable);
+      allSkipped.push(...skipped);
+    }
+    allRunnable.push(...modRunnable);
+    const modCandidates =
+      precheckCap > 0 ? modRunnable.slice(0, precheckCap) : [...modRunnable];
+    candidateDoctests.push(...modCandidates);
+    moduleStats.set(modName, {
+      module: modName,
+      files: modFiles.length,
+      discovered: modRunnable.length,
+      active: 0,
+    });
+  }
+
+  return { allRunnable, allSkipped, candidateDoctests, scannedFiles, moduleStats };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(opts.cargoMires)) {
@@ -954,48 +1202,69 @@ async function main() {
 
   const started = Date.now();
   const sysroot = getRustcSysroot();
-  const crateRoots = resolveCrateRoots(opts.crateSel, sysroot);
 
-  const allRunnable = [];
-  const allSkipped = [];
+  let allRunnable = [];
+  let allSkipped = [];
+  let candidateDoctests = [];
   let scannedFiles = 0;
+  let moduleStats = new Map();
 
-  for (const { crate, dir } of crateRoots) {
-    const files = collectRustFiles(dir);
-    for (const file of files) {
-      const rel = path.relative(dir, file).split(path.sep).join("/");
-      if (
-        opts.moduleFilter &&
-        !rel.toLowerCase().includes(opts.moduleFilter.toLowerCase())
-      ) {
-        continue;
+  if (opts.tier) {
+    const collected = collectTierDoctests(opts.tier, sysroot, opts.limit);
+    allRunnable = collected.allRunnable;
+    allSkipped = collected.allSkipped;
+    candidateDoctests = collected.candidateDoctests;
+    scannedFiles = collected.scannedFiles;
+    moduleStats = collected.moduleStats;
+  } else {
+    const crateRoots = resolveCrateRoots(opts.crateSel, sysroot);
+    for (const { crate, dir } of crateRoots) {
+      const files = collectRustFiles(dir);
+      for (const file of files) {
+        const rel = path.relative(dir, file).split(path.sep).join("/");
+        if (
+          opts.moduleFilter &&
+          !rel.toLowerCase().includes(opts.moduleFilter.toLowerCase())
+        ) {
+          continue;
+        }
+        scannedFiles++;
+        const { runnable, skipped } = extractDocBlocksFromFile(file, crate, rel);
+        allRunnable.push(...runnable);
+        allSkipped.push(...skipped);
       }
-      scannedFiles++;
-      const { runnable, skipped } = extractDocBlocksFromFile(file, crate, rel);
-      allRunnable.push(...runnable);
-      allSkipped.push(...skipped);
     }
+    candidateDoctests =
+      opts.limit > 0 ? allRunnable.slice(0, opts.limit) : [...allRunnable];
   }
 
-  const candidateDoctests =
-    opts.limit > 0 ? allRunnable.slice(0, opts.limit) : [...allRunnable];
   if (candidateDoctests.length === 0) {
     throw new Error(
-      `No runnable doctests extracted (crate=${opts.crateSel}, module=${opts.moduleFilter || "*"}, scannedFiles=${scannedFiles})`,
+      `No runnable doctests extracted (tier=${opts.tier || "none"}, crate=${opts.crateSel}, module=${opts.moduleFilter || "*"}, scannedFiles=${scannedFiles})`,
     );
   }
 
   fs.mkdirSync(opts.outDir, { recursive: true });
-  const workDir = path.join(opts.outDir, "work");
+  const workDir = path.join(
+    REPO_ROOT,
+    "target",
+    "oracle-work",
+    "doctests",
+    path.basename(opts.outDir),
+  );
+  fs.mkdirSync(workDir, { recursive: true });
   const crateDir = path.join(workDir, "crate");
   const precheckTarget = path.join(workDir, "target-precheck");
   fs.rmSync(crateDir, { recursive: true, force: true });
 
+  const scopeDesc = opts.tier
+    ? `tier=${opts.tier}, modules=${TIER_PRESETS[opts.tier].modules.length}, limit/module=${opts.limit}`
+    : `crate=${opts.crateSel}, module=${opts.moduleFilter || "*"}, limit=${opts.limit}`;
   console.log(
-    `==> Doctest Oracle: extracted ${candidateDoctests.length} candidate doctest(s) from ${scannedFiles} file(s) (crate=${opts.crateSel}, module=${opts.moduleFilter || "*"}, limit=${opts.limit})`,
+    `==> Doctest Oracle: extracted ${candidateDoctests.length} candidate doctest(s) from ${scannedFiles} file(s) (${scopeDesc})`,
   );
 
-  const { active, pruned, manifestPath } = pruneNativeNonCompilingDoctests(
+  let { active, pruned, manifestPath } = pruneNativeNonCompilingDoctests(
     crateDir,
     precheckTarget,
     candidateDoctests,
@@ -1003,6 +1272,39 @@ async function main() {
   if (active.length === 0) {
     throw new Error("All candidate doctests failed native rustc pre-validation.");
   }
+
+  // In tier mode, apply per-module cap AFTER native pre-validation so every module
+  // gets balanced active coverage up to `opts.limit`.
+  if (opts.tier && opts.limit > 0) {
+    const counts = new Map();
+    const capped = [];
+    for (const dt of active) {
+      const cur = counts.get(dt.moduleKey) ?? 0;
+      if (cur < opts.limit) {
+        counts.set(dt.moduleKey, cur + 1);
+        capped.push(dt);
+      }
+    }
+    if (capped.length !== active.length) {
+      active = capped;
+      ({ manifestPath } = writeSyntheticCrate(crateDir, active));
+    }
+  }
+
+  for (const dt of active) {
+    const stat = moduleStats.get(dt.moduleKey) ?? {
+      module: dt.moduleKey,
+      files: 0,
+      discovered: 0,
+      active: 0,
+    };
+    stat.active++;
+    moduleStats.set(dt.moduleKey, stat);
+  }
+  const moduleBreakdown = opts.tier
+    ? TIER_PRESETS[opts.tier].modules.map((m) => moduleStats.get(m))
+    : [...moduleStats.values()].sort((a, b) => a.module.localeCompare(b.module));
+
   console.log(
     `==> Native pre-validation: ${active.length} active doctest(s) compiled cleanly (${pruned.length} pruned)`,
   );
@@ -1050,7 +1352,9 @@ async function main() {
   const worker = async () => {
     while (nextIdx < opts.profiles.length) {
       const profile = opts.profiles[nextIdx++];
-      console.log(`==> Running doctest batch [${profile}] (ref=${opts.refTarget}, witness=${opts.witness})`);
+      console.log(
+        `==> Running doctest batch [${profile}] (ref=${opts.refTarget}, witness=${opts.witness}, strict=${opts.witnessStrict})`,
+      );
       const targetDir = path.join(workDir, `target-${profile}`);
       const r = await runProfileFn({
         cargoMires: opts.cargoMires,
@@ -1058,6 +1362,7 @@ async function main() {
         targetDir,
         profile,
         witness: opts.witness,
+        witnessStrict: opts.witnessStrict,
         verbose: opts.verbose,
       });
       console.log(
@@ -1076,12 +1381,14 @@ async function main() {
   const receipt = {
     schemaVersion: 1,
     timestamp: new Date().toISOString(),
+    tier: opts.tier,
     crate: opts.crateSel,
     module: opts.moduleFilter,
     limit: opts.limit,
     refTarget: opts.refTarget,
     profiles: opts.profiles,
     witnessCheck: opts.witness,
+    witnessStrict: opts.witnessStrict,
     gitSha: execText("git", ["rev-parse", "--short", "HEAD"]) || "unknown",
     rustcVersion: execText("rustc", ["--version"]) || "unknown",
     nodeVersion: process.version,
@@ -1094,6 +1401,7 @@ async function main() {
       activeDoctests: active.length,
       skippedBlocks: allSkipped.length,
       nativePruned: pruned.length,
+      moduleBreakdown,
       skipBreakdown,
     },
     runs,

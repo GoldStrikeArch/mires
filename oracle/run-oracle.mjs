@@ -845,6 +845,585 @@ impl RngCore for XorShiftRng {
   return { randDir, xorshiftDir };
 }
 
+function splitRustCrateAttrs(src, strippedFeatures) {
+  const lines = src.split("\n");
+  const hoisted = [];
+  const body = [];
+  let inAttr = false;
+  let attrBuf = [];
+  let bracketDepth = 0;
+
+  const flushAttr = () => {
+    const joined = attrBuf.join("\n");
+    const trimmed = joined.trim();
+    let skip = false;
+    for (const feat of strippedFeatures) {
+      if (trimmed.includes(`feature(${feat})`)) {
+        skip = true;
+        break;
+      }
+    }
+    if (!skip) {
+      if (
+        /^#!\[(?:feature|cfg_attr|register_tool)\b/.test(trimmed)
+      ) {
+        hoisted.push(joined);
+      } else if (/^#!\[allow\b/.test(trimmed)) {
+        // Keep `#![allow(...)]` inside the module body so deny-by-default lints
+        // like `undropped_manually_drops` stay suppressed.
+        body.push(joined);
+      }
+      // Drop `#![deny(...)]` and `#![expect(...)]` since every generated shard
+      // starts with `#![allow(warnings)]`.
+    }
+    attrBuf = [];
+  };
+
+  for (const line of lines) {
+    if (inAttr) {
+      attrBuf.push(line);
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth <= 0) {
+        inAttr = false;
+        bracketDepth = 0;
+        flushAttr();
+      }
+      continue;
+    }
+    if (/^\s*#!\[/.test(line)) {
+      attrBuf.push(line);
+      bracketDepth = 0;
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth <= 0) {
+        bracketDepth = 0;
+        flushAttr();
+      } else {
+        inAttr = true;
+      }
+      continue;
+    }
+    body.push(line);
+  }
+  if (attrBuf.length > 0) flushAttr();
+  return { hoisted, body: body.join("\n") };
+}
+
+function generateCoretestsHarnessV2(
+  workDir,
+  upstreamTestsDir,
+  skiplist,
+  tier,
+  profile,
+  refTarget = "native",
+) {
+  const isRelease = profile === "release-size" || profile === "release-speed";
+  const isReleaseSpeed = profile === "release-speed";
+  const pkgDir = path.join(workDir, `coretests-${tier}-${profile}`);
+  ensureOracleRandStubs(workDir);
+  fs.rmSync(pkgDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(pkgDir, "tests"), { recursive: true });
+  fs.writeFileSync(
+    path.join(pkgDir, "Cargo.toml"),
+    `[workspace]\n[package]\nname = "mires_oracle_coretests"\nversion = "0.1.0"\nedition = "${skiplist.edition}"\n\n[dev-dependencies]\nrand = { path = "../oracle-rand-stub" }\nrand_xorshift = { path = "../oracle-rand-xorshift-stub" }\n`,
+  );
+  fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
+  if (fs.existsSync(path.join(upstreamTestsDir, "common"))) {
+    fs.symlinkSync(
+      path.join(upstreamTestsDir, "common"),
+      path.join(pkgDir, "tests", "common"),
+    );
+  }
+
+  const stripped = new Set(skiplist.stripped_features.map((f) => f.feature));
+  const compileSkippedTests = {
+    ...(skiplist.compile_skipped_tests ?? {}),
+    ...(isRelease ? (skiplist.release_compile_skipped_tests ?? {}) : {}),
+  };
+  const compileSkippedHelpers = skiplist.compile_skipped_helpers ?? {};
+  const compileSkippedByMod = new Map();
+  const compileSkippedNumFloats = [];
+  const compileSkippedNumFloatsConst = [];
+  const compileSkippedNumFlt2dec = [];
+  for (const entryKey of [
+    ...Object.keys(compileSkippedTests),
+    ...Object.keys(compileSkippedHelpers),
+  ]) {
+    if (entryKey.startsWith("num::floats::")) {
+      const rest = entryKey.slice("num::floats::".length);
+      if (rest.endsWith("::const_")) {
+        compileSkippedNumFloatsConst.push(rest.slice(0, -"::const_".length));
+      } else if (rest !== "test_f16" && rest !== "test_f128") {
+        compileSkippedNumFloats.push(rest);
+      }
+      continue;
+    }
+    if (entryKey.startsWith("num::flt2dec::")) {
+      compileSkippedNumFlt2dec.push(entryKey.slice("num::flt2dec::".length));
+      continue;
+    }
+    const idx = entryKey.indexOf("::");
+    if (idx === -1) continue;
+    const modName = entryKey.slice(0, idx);
+    const itemName = entryKey.slice(idx + 2);
+    if (!compileSkippedByMod.has(modName)) compileSkippedByMod.set(modName, []);
+    compileSkippedByMod.get(modName).push(itemName);
+  }
+
+  function patchNumFloatsSource(raw) {
+    let out = raw;
+    if (compileSkippedHelpers["num::floats::test_f16"]) {
+      out = out.replace(/fn test_f16\(\)/g, "#[cfg(any())]\n            fn test_f16()");
+    }
+    if (compileSkippedHelpers["num::floats::test_f128"]) {
+      out = out.replace(/fn test_f128\(\)/g, "#[cfg(any())]\n            fn test_f128()");
+    }
+    for (const skipName of compileSkippedNumFloats) {
+      out = out.replace(
+        new RegExp(`float_test!\\s*\\{\\s*name:\\s*${skipName},[\\s\\S]*?\\n\\}`),
+        `// compile-skipped: num::floats::${skipName}`,
+      );
+    }
+    for (const constSkipName of compileSkippedNumFloatsConst) {
+      out = out.replace(
+        new RegExp(`(name:\\s*${constSkipName},\\s*attrs:\\s*\\{)`),
+        "$1\n        const: #[cfg(false)],",
+      );
+    }
+    return out;
+  }
+
+  const releaseSkipped = new Set([
+    ...Object.keys(skiplist.release_skipped_modules ?? {}),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_modules ?? {}) : []),
+  ]);
+  const rawTopMods =
+    tier === "fast" ? skiplist.fast_tier_modules : skiplist.enabled_top_level_modules;
+  const resolvedTopMods = [];
+  let movedNonzeroToNum = false;
+  for (const rawMod of rawTopMods) {
+    if (isRelease && releaseSkipped.has(rawMod)) continue;
+    if (rawMod === "bstr" && !fs.existsSync(path.join(upstreamTestsDir, "bstr.rs")) && fs.existsSync(path.join(upstreamTestsDir, "byte_str.rs"))) {
+      resolvedTopMods.push("byte_str");
+      continue;
+    }
+    if (rawMod === "nonzero" && !fs.existsSync(path.join(upstreamTestsDir, "nonzero.rs")) && !fs.existsSync(path.join(upstreamTestsDir, "nonzero"))) {
+      movedNonzeroToNum = true;
+      continue;
+    }
+    const filePath = path.join(upstreamTestsDir, `${rawMod}.rs`);
+    const dirMainPath = path.join(upstreamTestsDir, rawMod, "main.rs");
+    if (fs.existsSync(filePath) || fs.existsSync(dirMainPath)) {
+      resolvedTopMods.push(rawMod);
+    }
+  }
+
+  // `any::dyn_type_name` checks `type_name` against crate name `any`, so keep
+  // `any` as its own standalone integration test `tests/any.rs`.
+  const hasAny = resolvedTopMods.includes("any");
+  const topMods = resolvedTopMods.filter((m) => m !== "any");
+  if (hasAny) {
+    const anyRaw = fs.readFileSync(path.join(upstreamTestsDir, "any.rs"), "utf8");
+    fs.writeFileSync(path.join(pkgDir, "tests", "any.rs"), `#![allow(warnings)]\n${anyRaw}`);
+  }
+
+  function writeModShard(shardName, mods, extraSnippets = []) {
+    const shardDir = path.join(pkgDir, "tests", shardName);
+    fs.mkdirSync(shardDir, { recursive: true });
+    const hoistedSet = new Set();
+    const modDecls = [];
+    for (const m of mods) {
+      const filePath = path.join(upstreamTestsDir, `${m}.rs`);
+      const dirPath = path.join(upstreamTestsDir, m);
+      const dirMainPath = path.join(dirPath, "main.rs");
+      if (fs.existsSync(filePath)) {
+        let raw = fs.readFileSync(filePath, "utf8");
+        const { hoisted, body } = splitRustCrateAttrs(raw, stripped);
+        for (const h of hoisted) hoistedSet.add(h);
+        let patched = compileSkippedByMod.has(m)
+          ? gateCompileSkippedItems(body, compileSkippedByMod.get(m))
+          : body;
+        fs.writeFileSync(path.join(shardDir, `${m}.rs`), patched);
+        if (m === "slice" && fs.existsSync(path.join(upstreamTestsDir, "common"))) {
+          fs.mkdirSync(path.join(shardDir, "slice"), { recursive: true });
+          fs.symlinkSync(
+            path.join(upstreamTestsDir, "common"),
+            path.join(shardDir, "slice", "common"),
+          );
+        }
+        modDecls.push(`mod ${m};`);
+      } else if (fs.existsSync(dirMainPath)) {
+        const dstModDir = path.join(shardDir, m);
+        symlinkUpstreamEntries(dirPath, dstModDir, ["main.rs"]);
+        let raw = fs.readFileSync(dirMainPath, "utf8");
+        const { hoisted, body } = splitRustCrateAttrs(raw, stripped);
+        for (const h of hoisted) hoistedSet.add(h);
+        let patched = compileSkippedByMod.has(m)
+          ? gateCompileSkippedItems(body, compileSkippedByMod.get(m))
+          : body;
+        fs.writeFileSync(path.join(dstModDir, "mod.rs"), patched);
+        modDecls.push(`mod ${m};`);
+      }
+    }
+    for (const extra of extraSnippets) {
+      for (const h of extra.hoisted ?? []) hoistedSet.add(h);
+      modDecls.push(extra.code);
+    }
+    const header = ["#![allow(warnings)]", ...hoistedSet].join("\n");
+    fs.writeFileSync(
+      path.join(shardDir, "main.rs"),
+      `${header}\n\n${modDecls.join("\n")}\n`,
+    );
+  }
+
+  // Prepare `fmt` inline root snippet (and submodules for full tier).
+  const fmtMainRaw = fs.readFileSync(path.join(upstreamTestsDir, "fmt", "main.rs"), "utf8");
+  const fmtSplit = splitRustCrateAttrs(fmtMainRaw, stripped);
+  const fmtInlineBody = gateCompileSkippedItems(
+    fmtSplit.body.replace(/^\s*mod\s+[a-z0-9_]+;\s*$/gm, ""),
+    compileSkippedByMod.get("fmt") ?? [],
+  );
+
+  // Prepare `num` crate-root header, helpers, and inline tests from `tests/num/main.rs`.
+  const upstreamNumDir = path.join(upstreamTestsDir, "num");
+  const numMainRaw = fs.readFileSync(path.join(upstreamNumDir, "main.rs"), "utf8");
+  const numSplit = splitRustCrateAttrs(numMainRaw, stripped);
+  const numHeader = ["#![allow(warnings)]", ...numSplit.hoisted].join("\n");
+  const firstNumTestIdx = numSplit.body.indexOf("#[test]");
+  const numPreambleRaw =
+    firstNumTestIdx >= 0 ? numSplit.body.slice(0, firstNumTestIdx) : numSplit.body;
+  const numInlineTests = gateCompileSkippedItems(
+    firstNumTestIdx >= 0 ? numSplit.body.slice(firstNumTestIdx) : "",
+    compileSkippedByMod.get("num") ?? [],
+  );
+  // Keep `use`s, `mod common`, `int_macros`, `uint_macros`, `macro_rules!`, and
+  // helper fns (`test_num`, `test_parse`), stripping submodule `mod <name>;` lines
+  // and `use floats::{...};` so each num shard declares only its own submodules.
+  const keepNumModDecls = new Set(["common", "int_macros", "uint_macros"]);
+  const numPreambleLines = [];
+  const rawPreambleLines = numPreambleRaw.split("\n");
+  for (let i = 0; i < rawPreambleLines.length; i++) {
+    const line = rawPreambleLines[i];
+    const modMatch = line.match(/^\s*mod\s+([a-z0-9_]+);\s*$/);
+    if (modMatch && !keepNumModDecls.has(modMatch[1])) {
+      // Also drop an immediately preceding `#[cfg(...)]` guard for skipped mods like `ppcf128`.
+      if (numPreambleLines.length > 0 && /^\s*#\[cfg\(/.test(numPreambleLines[numPreambleLines.length - 1])) {
+        numPreambleLines.pop();
+      }
+      continue;
+    }
+    if (/^\s*use\s+floats::\{[^}]*\};\s*$/.test(line)) {
+      continue;
+    }
+    numPreambleLines.push(line);
+  }
+  const numHelpersPreamble = numPreambleLines.join("\n");
+
+  function writeNumShard(shardName, body, options = {}) {
+    const shardDir = path.join(pkgDir, "tests", shardName);
+    const numSkip = ["main.rs"];
+    if (options.patchNumFloats) numSkip.push("floats.rs");
+    if (options.patchNumFlt2dec) numSkip.push("flt2dec");
+    symlinkUpstreamEntries(upstreamNumDir, shardDir, numSkip);
+    if (options.patchNumFloats) {
+      const raw = fs.readFileSync(path.join(upstreamNumDir, "floats.rs"), "utf8");
+      fs.writeFileSync(path.join(shardDir, "floats.rs"), patchNumFloatsSource(raw));
+    }
+    if (options.patchNumFlt2dec) {
+      const upstreamFlt2dec = path.join(upstreamNumDir, "flt2dec");
+      const shardFlt2dec = path.join(shardDir, "flt2dec");
+      symlinkUpstreamEntries(upstreamFlt2dec, shardFlt2dec, ["mod.rs"]);
+      const raw = fs.readFileSync(path.join(upstreamFlt2dec, "mod.rs"), "utf8");
+      const gated = gateCompileSkippedItems(raw, compileSkippedNumFlt2dec);
+      fs.writeFileSync(path.join(shardFlt2dec, "mod.rs"), gated);
+    }
+    fs.writeFileSync(
+      path.join(shardDir, "main.rs"),
+      `${numHeader}\n\n${numHelpersPreamble}\n\n${body}\n`,
+    );
+  }
+
+  function writeNumSubmoduleShards(skipNumBulk) {
+    const numBase = [...(skiplist.enabled_submodules.num ?? [])];
+    if (
+      movedNonzeroToNum &&
+      !numBase.includes("nonzero") &&
+      fs.existsSync(path.join(upstreamNumDir, "nonzero.rs"))
+    ) {
+      numBase.push("nonzero");
+    }
+    const numAll = numBase.filter(
+      (s) =>
+        !(isRelease && releaseSkipped.has(`num::${s}`)) &&
+        (fs.existsSync(path.join(upstreamNumDir, `${s}.rs`)) ||
+          fs.existsSync(path.join(upstreamNumDir, s))),
+    );
+    const floatSpecial = new Set([
+      "floats",
+      "float_ieee754_flt2dec_dec2flt",
+      "clamp_magnitude",
+      "dec2flt",
+      "flt2dec",
+    ]);
+    const uintSubs = numAll.filter((s) => /^u\d+$/.test(s));
+    const intSubs = numAll.filter((s) => /^i\d+$/.test(s));
+    const castSubs = numAll.filter((s) => s === "cast");
+    const hasFloats = numAll.includes("floats");
+    const hasIeee754 = numAll.includes("float_ieee754_flt2dec_dec2flt");
+    const hasClampMag = numAll.includes("clamp_magnitude");
+    const hasDec2flt = numAll.includes("dec2flt");
+    const hasFlt2dec = numAll.includes("flt2dec");
+    const miscSubs = numAll.filter(
+      (s) =>
+        !/^u\d+$/.test(s) &&
+        !/^i\d+$/.test(s) &&
+        s !== "cast" &&
+        !floatSpecial.has(s),
+    );
+
+    if (!skipNumBulk && uintSubs.length) {
+      writeNumShard(
+        "core_num_uint",
+        uintSubs.map((s) => `mod ${s};`).join("\n"),
+      );
+    }
+    if (!skipNumBulk && intSubs.length) {
+      writeNumShard(
+        "core_num_int",
+        intSubs.map((s) => `mod ${s};`).join("\n"),
+      );
+    }
+    if (castSubs.length) {
+      writeNumShard("core_num_cast", castSubs.map((s) => `mod ${s};`).join("\n"));
+    }
+    if (hasFloats || hasIeee754 || hasClampMag) {
+      const lines = ["mod floats;", "use floats::{assert_biteq, float_test};"];
+      if (hasIeee754) lines.push("mod float_ieee754_flt2dec_dec2flt;");
+      if (hasClampMag) lines.push("mod clamp_magnitude;");
+      writeNumShard("core_num_floats", lines.join("\n"), { patchNumFloats: true });
+    }
+    if (hasDec2flt) {
+      writeNumShard("core_num_dec2flt", "mod dec2flt;");
+    }
+    if (hasFlt2dec) {
+      writeNumShard("core_num_flt2dec", "mod flt2dec;", { patchNumFlt2dec: true });
+    }
+    if (!skipNumBulk && miscSubs.length) {
+      writeNumShard("core_num_misc", miscSubs.map((s) => `mod ${s};`).join("\n"));
+    }
+  }
+
+  const includeFmtRootInFast = Boolean(skiplist.fast_tier_include_fmt_root);
+  const includeNumRootInFast = Boolean(skiplist.fast_tier_include_num_root);
+
+  if (tier === "fast") {
+    const extras = includeFmtRootInFast
+      ? [{ hoisted: fmtSplit.hoisted, code: `mod fmt {\n${fmtInlineBody}\n}` }]
+      : [];
+    writeModShard("core_fast", topMods, extras);
+    if (includeNumRootInFast) {
+      const numFastBody = movedNonzeroToNum
+        ? `mod nonzero;\n${numInlineTests}`
+        : numInlineTests;
+      writeNumShard("core_num_root", numFastBody);
+    }
+  } else if (isRelease) {
+    const chunkSize = 4;
+    for (let i = 0; i < topMods.length; i += chunkSize) {
+      const chunk = topMods.slice(i, i + chunkSize);
+      writeModShard(`core_top_${Math.floor(i / chunkSize)}`, chunk);
+    }
+
+    const fmtSubs = (skiplist.enabled_submodules.fmt ?? []).filter(
+      (sub) => !releaseSkipped.has(`fmt::${sub}`),
+    );
+    for (const sub of fmtSubs) {
+      const shardDir = path.join(pkgDir, "tests", `core_fmt_${sub}`);
+      fs.mkdirSync(path.join(shardDir, "fmt"), { recursive: true });
+      fs.symlinkSync(
+        path.join(upstreamTestsDir, "fmt", `${sub}.rs`),
+        path.join(shardDir, "fmt", `${sub}.rs`),
+      );
+      fs.writeFileSync(
+        path.join(shardDir, "main.rs"),
+        `${["#![allow(warnings)]", ...fmtSplit.hoisted].join("\n")}\n\nmod fmt {\n    mod ${sub};\n}\n`,
+      );
+    }
+    if (!releaseSkipped.has("fmt::root")) {
+      writeModShard("core_fmt_root", [], [
+        { hoisted: fmtSplit.hoisted, code: `mod fmt {\n${fmtInlineBody}\n}` },
+      ]);
+    }
+
+    if (!releaseSkipped.has("num::root")) {
+      writeNumShard("core_num_root", numInlineTests);
+    }
+    writeNumSubmoduleShards(releaseSkipped.has("num::int_and_uint_suites"));
+
+    const iterCfg = skiplist.enabled_submodules.iter;
+    if (iterCfg) {
+      const iterMainRaw = fs.readFileSync(
+        path.join(upstreamTestsDir, "iter", "main.rs"),
+        "utf8",
+      );
+      const iterSplit = splitRustCrateAttrs(iterMainRaw, stripped);
+      const iterHeader = ["#![allow(warnings)]", ...iterSplit.hoisted].join("\n");
+      const iterRootAndRange = iterSplit.body
+        .replace(/^\s*mod\s+adapters;\s*$/gm, "")
+        .replace(/^\s*mod\s+traits;\s*$/gm, "");
+      const rangeDir = path.join(pkgDir, "tests", "core_iter_range");
+      symlinkUpstreamEntries(
+        path.join(upstreamTestsDir, "iter"),
+        path.join(rangeDir, "iter"),
+        ["main.rs"],
+      );
+      fs.writeFileSync(
+        path.join(rangeDir, "main.rs"),
+        `${iterHeader}\n\nmod iter {\n${iterRootAndRange}\n}\n`,
+      );
+
+      const traitsDir = path.join(pkgDir, "tests", "core_iter_traits");
+      symlinkUpstreamEntries(
+        path.join(upstreamTestsDir, "iter"),
+        path.join(traitsDir, "iter"),
+        ["main.rs"],
+      );
+      const releaseIterTraits = (iterCfg.enabled_traits ?? [])
+        .map((t) => `mod ${t};`)
+        .join(" ");
+      fs.writeFileSync(
+        path.join(traitsDir, "main.rs"),
+        `${iterHeader}\n\nmod iter {\n    mod traits { ${releaseIterTraits} }\n}\n`,
+      );
+
+      if (!releaseSkipped.has("iter::adapters")) {
+        const adaptersDir = path.join(pkgDir, "tests", "core_iter_adapters");
+        symlinkUpstreamEntries(
+          path.join(upstreamTestsDir, "iter"),
+          path.join(adaptersDir, "iter"),
+          ["main.rs"],
+        );
+        let iterAdaptersSrc = fs.readFileSync(
+          path.join(upstreamTestsDir, "iter", "adapters", "mod.rs"),
+          "utf8",
+        );
+        for (const excl of iterCfg.excluded_adapters ?? []) {
+          iterAdaptersSrc = iterAdaptersSrc.replace(`mod ${excl};`, "");
+        }
+        fs.writeFileSync(
+          path.join(adaptersDir, "main.rs"),
+          `${iterHeader}\n\nmod iter {\n    use core::iter::*;\n    pub fn is_trusted_len<I: TrustedLen>(_: I) {}\n    mod adapters {\n${iterAdaptersSrc}\n    }\n}\n`,
+        );
+      }
+    }
+  } else {
+    // Full dev tier: compile & run ALL enabled top-level + fmt/num/iter modules!
+    const fmtExtras = [];
+    if (skiplist.enabled_submodules.fmt?.length) {
+      fmtExtras.push({
+        hoisted: fmtSplit.hoisted,
+        code:
+          "mod fmt {\n" +
+          skiplist.enabled_submodules.fmt.map((sub) => `    mod ${sub};`).join("\n") +
+          "\n" +
+          fmtInlineBody +
+          "\n}",
+      });
+    }
+    writeModShard("coretests", topMods, fmtExtras);
+    if (skiplist.enabled_submodules.fmt?.length) {
+      symlinkUpstreamEntries(
+        path.join(upstreamTestsDir, "fmt"),
+        path.join(pkgDir, "tests", "coretests", "fmt"),
+        ["main.rs"],
+      );
+    }
+
+    writeNumShard("core_num_root", numInlineTests);
+    writeNumSubmoduleShards(false);
+
+    const iterCfg = skiplist.enabled_submodules.iter;
+    if (iterCfg) {
+      const iterMainRaw = fs.readFileSync(
+        path.join(upstreamTestsDir, "iter", "main.rs"),
+        "utf8",
+      );
+      const iterSplit = splitRustCrateAttrs(iterMainRaw, stripped);
+      const iterHeader = ["#![allow(warnings)]", ...iterSplit.hoisted].join("\n");
+      let iterAdaptersSrc = fs.readFileSync(
+        path.join(upstreamTestsDir, "iter", "adapters", "mod.rs"),
+        "utf8",
+      );
+      for (const excl of iterCfg.excluded_adapters ?? []) {
+        iterAdaptersSrc = iterAdaptersSrc.replace(`mod ${excl};`, "");
+      }
+      const traitMods = (iterCfg.enabled_traits ?? []).map((t) => `mod ${t};`).join(" ");
+      const patchedIter = iterSplit.body
+        .replace(/^\s*mod\s+traits;\s*$/m, `mod traits { ${traitMods} }`)
+        .replace(/^\s*mod\s+adapters;\s*$/m, `mod adapters {\n${iterAdaptersSrc}\n}`);
+      const iterDir = path.join(pkgDir, "tests", "core_iter");
+      symlinkUpstreamEntries(
+        path.join(upstreamTestsDir, "iter"),
+        path.join(iterDir, "iter"),
+        ["main.rs"],
+      );
+      fs.writeFileSync(
+        path.join(iterDir, "main.rs"),
+        `${iterHeader}\n\nmod iter {\n${patchedIter}\n}\n`,
+      );
+    }
+  }
+
+  const activeModPrefixes = new Set(resolvedTopMods);
+  if (tier === "full" || includeFmtRootInFast) activeModPrefixes.add("fmt");
+  if (tier === "full" || includeNumRootInFast) activeModPrefixes.add("num");
+
+  const is32BitRef = refTarget === "wasm32-wasip1" || refTarget === "i686";
+  const baseSkippedTests = Object.entries(skiplist.skipped_tests)
+    .filter(([, reason]) => !(is32BitRef && String(reason).includes("32-bit-only")))
+    .map(([name]) => name);
+  const allSkippedTests = [
+    ...baseSkippedTests,
+    ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
+  ];
+  const matchesFastTier = (t) =>
+    [...activeModPrefixes].some((m) => {
+      if (!t.startsWith(`${m}::`)) return false;
+      if ((m === "fmt" || m === "num") && t.split("::").length > 2) return false;
+      return true;
+    });
+  // `num` shards compile at crate root (matching upstream `tests/num/main.rs`),
+  // so strip the leading `num::` prefix on `num::*` skip patterns while keeping
+  // `<mod>::` intact for all other modules.
+  const normalizeSkip = (t) => (t.startsWith("num::") ? t.slice("num::".length) : t);
+  const skipTests = (
+    tier === "fast" ? allSkippedTests.filter(matchesFastTier) : allSkippedTests
+  ).map(normalizeSkip);
+  const activeCompileSkippedCount = Object.keys(compileSkippedTests).filter((t) =>
+    tier === "full" ? true : matchesFastTier(t),
+  ).length;
+
+  return {
+    manifestPath: path.join(pkgDir, "Cargo.toml"),
+    skipTests,
+    skippedModulesCount:
+      Object.keys(skiplist.skipped_modules).length +
+      (isRelease ? releaseSkipped.size : 0),
+    skippedTestsCount: skipTests.length + activeCompileSkippedCount,
+    enabledModulesSummary:
+      tier === "fast"
+        ? `${resolvedTopMods.length} fast modules`
+        : `${resolvedTopMods.length} top-level + fmt/num/iter submodules + inline root tests`,
+  };
+}
+
 function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "native") {
   const skiplist = JSON.parse(
     fs.readFileSync(path.join(__dirname, "coretests", "skiplist.json"), "utf8"),
@@ -862,6 +1441,16 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile, refTarget = "
   if (!fs.existsSync(upstreamTestsDir)) {
     throw new Error(
       `Upstream rust-src coretests not found at ${upstreamTestsDir}. Install component 'rust-src'.`,
+    );
+  }
+  if (!fs.existsSync(path.join(upstreamTestsDir, "lib.rs"))) {
+    return generateCoretestsHarnessV2(
+      workDir,
+      upstreamTestsDir,
+      skiplist,
+      tier,
+      profile,
+      refTarget,
     );
   }
 

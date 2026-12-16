@@ -477,6 +477,9 @@ function rewriteCargoToml(rawToml, lockPkgs, crateCfg) {
   if (crateCfg.enableGetrandom02Custom) {
     out += `\n[dev-dependencies.mires_getrandom_02_custom]\npackage = "getrandom"\nversion = "0.2"\nfeatures = ["custom"]\n`;
   }
+  if (crateCfg.enableGetrandom03) {
+    out += `\n[dev-dependencies.getrandom]\nversion = "0.3"\n`;
+  }
   for (const t of keepTests) {
     const esc = escapeRegExp(t);
     if (!new RegExp(`\\[\\[test\\]\\][\\s\\S]*?name\\s*=\\s*"${esc}"`).test(out)) {

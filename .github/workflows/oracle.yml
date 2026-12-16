@@ -23,6 +23,7 @@ on:
           - smoke
           - fast
           - full
+          - extended
 
 concurrency:
   group: mires-oracle-${{ github.ref }}-${{ inputs.tier || 'full' }}
@@ -62,6 +63,15 @@ jobs:
         run: |
           unset CARGO_INCREMENTAL
           node oracle/run-oracle.mjs --tier "${{ inputs.tier || 'full' }}"
+
+      - name: Run ThinLTO and shipped-config metamorphic parity oracle
+        run: |
+          unset CARGO_INCREMENTAL
+          tier_flag="--full"
+          if [ "${{ inputs.tier || 'full' }}" = "fast" ]; then
+            tier_flag="--fast"
+          fi
+          bash scripts/metamorphic-test.sh --thin-lto --shipped "$tier_flag" --skip-build -j 4
 
       - name: Publish scorecard to job summary
         if: always()
@@ -314,6 +324,21 @@ jobs:
             --engines node,bun \
             --require-engines node,bun
 
+      - name: Run Chess perft bitboard conformance oracle (all profiles, Node + Bun)
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-chess-perft.mjs \
+            --profiles dev,release-size,release-speed \
+            --engines node,bun \
+            --require-engines node,bun
+
+      - name: Run core/alloc/std doctest differential oracle (broad tier, all profiles)
+        run: |
+          unset CARGO_INCREMENTAL
+          node scripts/doctest-oracle.mjs \
+            --tier broad \
+            --profiles dev,release-size,release-speed
+
       - name: Publish WASI-32 and conformance scorecards to job summary
         if: always()
         run: |
@@ -321,7 +346,9 @@ jobs:
             build/oracle/wasi32/scorecard.md \
             build/oracle/wasi32/adversarial-safe-scorecard.md \
             build/oracle/wasmi-spec-scorecard.md \
-            build/oracle/syn-selfhost-scorecard.md; do
+            build/oracle/syn-selfhost-scorecard.md \
+            build/oracle/chess-perft-scorecard.md \
+            build/oracle/doctests/scorecard.md; do
             if [ -f "$card" ]; then
               cat "$card" >> "$GITHUB_STEP_SUMMARY"
             fi
@@ -341,6 +368,10 @@ jobs:
             build/oracle/wasmi-spec-receipt.json
             build/oracle/syn-selfhost-scorecard.md
             build/oracle/syn-selfhost-receipt.json
+            build/oracle/chess-perft-scorecard.md
+            build/oracle/chess-perft-receipt.json
+            build/oracle/doctests/scorecard.md
+            build/oracle/doctests/receipt.json
           if-no-files-found: warn
           retention-days: 30
 
@@ -367,6 +398,9 @@ jobs:
           rustc --version --verbose
           node --version
 
+      - name: Install wasm32-wasip1 32-bit reference target
+        run: rustup target add wasm32-wasip1
+
       - name: Build Mires compiler backend and cargo-mires
         run: |
           unset CARGO_INCREMENTAL
@@ -378,6 +412,7 @@ jobs:
           node oracle/run-crater.mjs \
             --tier "${{ inputs.crater_tier || 'fast' }}" \
             --profiles dev,release-speed \
+            --ref-target auto \
             --jobs 4 \
             --witness 1
 
