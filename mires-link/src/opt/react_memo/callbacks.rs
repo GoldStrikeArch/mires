@@ -4540,14 +4540,7 @@ pub(super) fn stabilize_event_only_callbacks(
         ) else {
             continue;
         };
-        let types = &interns.types;
-        let DefsAndUses {
-            defs,
-            uses,
-            term_uses,
-        } = build_defs_and_uses(func);
-
-        // Locate all `c(N)` cache allocations in `func`.
+        // Locate all `c(N)` cache allocations in `func` before building def/use maps.
         let mut cache_roots: Vec<ValueId> = Vec::new();
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -4561,6 +4554,12 @@ pub(super) fn stabilize_event_only_callbacks(
         if cache_roots.is_empty() {
             continue;
         }
+        let types = &interns.types;
+        let DefsAndUses {
+            defs,
+            uses,
+            term_uses,
+        } = build_defs_and_uses(func);
 
         let mut fn_edits: Vec<CallbackStabilizeEdit> = Vec::new();
         for arr_root in cache_roots {

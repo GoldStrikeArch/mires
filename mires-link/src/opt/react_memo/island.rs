@@ -54,7 +54,7 @@ use super::eq_synth::{
     emit_branch_bool, emit_prop_get_str, ensure_synth_interns, push_empty_block, SynthIds,
 };
 
-const DISPATCH_MARKER_PROP: &str = "__mires_dom_island_dispatch_v1";
+pub(super) const DISPATCH_MARKER_PROP: &str = "__mires_dom_island_dispatch_v1";
 const BROWSER_ONLY_MARKER_PROP: &str = "__mires_dom_browser_only_v1";
 const PLUGINS_MARKER_STR: &str = "__mires_dom_plugins_v1";
 const PLUGIN_ARRAY_LEN: usize = 9;

@@ -854,17 +854,34 @@ enum AsciiNode {
 fn solve_ascii_fixpoints(
     states: &IndexVec<FuncIdx, FuncState<'_>>,
 ) -> BTreeMap<JsName, BTreeSet<ValueId>> {
-    // Assign each SSA value and each function return summary a dense flat node ID.
-    let mut func_offsets: IndexVec<FuncIdx, usize> = IndexVec::with_capacity(states.len());
-    let mut total_nodes = 0usize;
-    for state in states {
-        func_offsets.push(total_nodes);
-        total_nodes += state.rules.len() + 1;
+    // Assign dense flat node IDs only to non-`Never` SSA values and non-empty function returns
+    // (avoiding O(all_values) worklist/edge allocations for unrelated non-string values).
+    let mut val_nodes: IndexVec<FuncIdx, IndexVec<ValueId, Option<AsciiNodeId>>> =
+        IndexVec::with_capacity(states.len());
+    let mut ret_nodes: IndexVec<FuncIdx, Option<AsciiNodeId>> =
+        IndexVec::with_capacity(states.len());
+    let mut node_kind: IndexVec<AsciiNodeId, AsciiNode> = IndexVec::new();
+    for (f_idx, state) in states.iter_enumerated() {
+        let mut f_nodes = IndexVec::from_elem(None, state.rules.len());
+        for (val, rule) in state.rules.iter_enumerated() {
+            if !matches!(rule, Rule::Never) {
+                let id = node_kind.push(AsciiNode::Value(f_idx, val));
+                f_nodes[val] = Some(id);
+            }
+        }
+        val_nodes.push(f_nodes);
+        if state.returns.is_empty() {
+            ret_nodes.push(None);
+        } else {
+            let id = node_kind.push(AsciiNode::Return(f_idx));
+            ret_nodes.push(Some(id));
+        }
     }
-    let val_node = |f: FuncIdx, v: ValueId| AsciiNodeId::new(func_offsets[f] + v.index());
-    let ret_node = |f: FuncIdx| AsciiNodeId::new(func_offsets[f] + states[f].rules.len());
+    let total_nodes = node_kind.len();
+    if total_nodes == 0 {
+        return BTreeMap::new();
+    }
 
-    let mut node_kind: IndexVec<AsciiNodeId, AsciiNode> = IndexVec::with_capacity(total_nodes);
     let mut rev_deps: IndexVec<AsciiNodeId, Vec<AsciiNodeId>> =
         IndexVec::from_elem(Vec::new(), total_nodes);
     let mut gfp_solver: WorklistSolver<AsciiNodeId, bool> =
@@ -872,22 +889,29 @@ fn solve_ascii_fixpoints(
 
     for (f_idx, state) in states.iter_enumerated() {
         for (val, rule) in state.rules.iter_enumerated() {
-            let u = val_node(f_idx, val);
-            node_kind.push(AsciiNode::Value(f_idx, val));
+            let Some(u) = val_nodes[f_idx][val] else {
+                continue;
+            };
             match rule {
-                Rule::Never => {
-                    gfp_solver.enqueue(u);
-                }
+                Rule::Never => {}
                 Rule::Root => {}
                 Rule::Single(src) => {
-                    rev_deps[val_node(f_idx, *src)].push(u);
+                    if let Some(s) = val_nodes[f_idx][*src] {
+                        rev_deps[s].push(u);
+                    } else {
+                        gfp_solver.enqueue(u);
+                    }
                 }
                 Rule::All(deps) | Rule::BlockParam(deps) => {
                     if deps.is_empty() {
                         gfp_solver.enqueue(u);
                     } else {
                         for &src in deps {
-                            rev_deps[val_node(f_idx, src)].push(u);
+                            if let Some(s) = val_nodes[f_idx][src] {
+                                rev_deps[s].push(u);
+                            } else {
+                                gfp_solver.enqueue(u);
+                            }
                         }
                     }
                 }
@@ -896,23 +920,31 @@ fn solve_ascii_fixpoints(
                         gfp_solver.enqueue(u);
                     } else {
                         for &(c_idx, arg) in callers {
-                            rev_deps[val_node(c_idx, arg)].push(u);
+                            if let Some(s) = val_nodes[c_idx][arg] {
+                                rev_deps[s].push(u);
+                            } else {
+                                gfp_solver.enqueue(u);
+                            }
                         }
                     }
                 }
                 Rule::CallReturn(callee_idx) => {
-                    rev_deps[ret_node(*callee_idx)].push(u);
+                    if let Some(r) = ret_nodes[*callee_idx] {
+                        rev_deps[r].push(u);
+                    } else {
+                        gfp_solver.enqueue(u);
+                    }
                 }
             }
         }
 
-        let r = ret_node(f_idx);
-        node_kind.push(AsciiNode::Return(f_idx));
-        if state.returns.is_empty() {
-            gfp_solver.enqueue(r);
-        } else {
+        if let Some(r) = ret_nodes[f_idx] {
             for &v in &state.returns {
-                rev_deps[val_node(f_idx, v)].push(r);
+                if let Some(s) = val_nodes[f_idx][v] {
+                    rev_deps[s].push(r);
+                } else {
+                    gfp_solver.enqueue(r);
+                }
             }
         }
     }
@@ -936,13 +968,17 @@ fn solve_ascii_fixpoints(
     for (f_idx, state) in states.iter_enumerated() {
         for (val, rule) in state.rules.iter_enumerated() {
             if matches!(rule, Rule::Root) {
-                let u = val_node(f_idx, val);
-                if !non_ascii[u] {
-                    lfp_solver.enqueue(u);
+                if let Some(u) = val_nodes[f_idx][val] {
+                    if !non_ascii[u] {
+                        lfp_solver.enqueue(u);
+                    }
                 }
             }
         }
     }
+    let val_grounded = |f: FuncIdx, v: ValueId, grounded: &IndexVec<AsciiNodeId, bool>| {
+        val_nodes[f][v].is_some_and(|id| grounded[id])
+    };
     lfp_solver.solve(
         |node, grounded| {
             if non_ascii[node] {
@@ -952,22 +988,25 @@ fn solve_ascii_fixpoints(
                 AsciiNode::Value(f_idx, val) => match &states[f_idx].rules[val] {
                     Rule::Never => false,
                     Rule::Root => true,
-                    Rule::Single(src) => grounded[val_node(f_idx, *src)],
+                    Rule::Single(src) => val_grounded(f_idx, *src, grounded),
                     Rule::All(deps) => {
-                        !deps.is_empty() && deps.iter().all(|&src| grounded[val_node(f_idx, src)])
+                        !deps.is_empty()
+                            && deps.iter().all(|&src| val_grounded(f_idx, src, grounded))
                     }
-                    Rule::BlockParam(incoming) => {
-                        incoming.iter().any(|&src| grounded[val_node(f_idx, src)])
-                    }
+                    Rule::BlockParam(incoming) => incoming
+                        .iter()
+                        .any(|&src| val_grounded(f_idx, src, grounded)),
                     Rule::FuncParam(callers) => callers
                         .iter()
-                        .any(|&(c_idx, arg)| grounded[val_node(c_idx, arg)]),
-                    Rule::CallReturn(callee_idx) => grounded[ret_node(*callee_idx)],
+                        .any(|&(c_idx, arg)| val_grounded(c_idx, arg, grounded)),
+                    Rule::CallReturn(callee_idx) => {
+                        ret_nodes[*callee_idx].is_some_and(|id| grounded[id])
+                    }
                 },
                 AsciiNode::Return(f_idx) => states[f_idx]
                     .returns
                     .iter()
-                    .any(|&v| grounded[val_node(f_idx, v)]),
+                    .any(|&v| val_grounded(f_idx, v, grounded)),
             }
         },
         |node, enqueue| {
@@ -985,10 +1024,8 @@ fn solve_ascii_fixpoints(
     for (f_idx, state) in states.iter_enumerated() {
         let mut known = BTreeSet::new();
         for (val, &ty) in state.val_types.iter_enumerated() {
-            let u = val_node(f_idx, val);
             if matches!(ty, AsciiType::SharedStr | AsciiType::HostString)
-                && !non_ascii[u]
-                && grounded[u]
+                && val_nodes[f_idx][val].is_some_and(|u| !non_ascii[u] && grounded[u])
             {
                 known.insert(val);
             }
@@ -1183,6 +1220,9 @@ fn collect_owned_string_ops(func: &Func, val_types: &[AsciiType], state: &mut Ow
 
 /// Transitively propagates mutable `&mut String` reference aliases (`Move`, `Copy`, `&mut *r`).
 fn propagate_mut_string_refs(func: &Func, mut_refs: &mut BTreeMap<ValueId, StringTarget>) {
+    if mut_refs.is_empty() {
+        return;
+    }
     loop {
         let mut changed = false;
         for block in &func.blocks {
@@ -1221,6 +1261,9 @@ struct OwnedStringCx<'a> {
 
 /// Inspects EVERY use of EVERY mutable reference in `state.mut_refs`.
 fn audit_mut_string_ref_uses(cx: &OwnedStringCx<'_>, state: &mut OwnedStringState) {
+    if state.mut_refs.is_empty() {
+        return;
+    }
     let mut use_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
 
     for block in &cx.func.blocks {

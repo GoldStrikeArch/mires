@@ -26,7 +26,7 @@
 //! function call overhead.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use mires_jir_ssa::repr::{
     BlockTarget, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
@@ -41,6 +41,7 @@ use mires_object::jir::types::{
     TypeKind, TypeTable,
 };
 
+use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::link::compile::ReprDecision;
@@ -843,10 +844,10 @@ fn reachable_excluding_active<F: Borrow<Func>>(
             }
         }
 
-        let mut dead_fallbacks: BTreeSet<&str> = BTreeSet::new();
+        let mut dead_fallbacks: Vec<&str> = Vec::new();
+        let mut direct_targets: Vec<&str> = Vec::new();
         if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
             let func: &Func = func.borrow();
-            let mut live_in_func: BTreeSet<&str> = BTreeSet::new();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     match &op.kind {
@@ -859,14 +860,7 @@ fn reachable_excluding_active<F: Borrow<Func>>(
                         ) =>
                         {
                             if let Some(s) = interns.str(d.link_name) {
-                                dead_fallbacks.insert(s);
-                            }
-                        }
-                        OpKind::Intrinsic {
-                            fallback: Some(d), ..
-                        } => {
-                            if let Some(s) = interns.str(d.link_name) {
-                                live_in_func.insert(s);
+                                dead_fallbacks.push(s);
                             }
                         }
                         OpKind::Call {
@@ -874,7 +868,7 @@ fn reachable_excluding_active<F: Borrow<Func>>(
                             ..
                         } => {
                             if let Some(s) = interns.str(*link_name) {
-                                live_in_func.insert(s);
+                                direct_targets.push(s);
                             }
                         }
                         OpKind::Drop {
@@ -882,33 +876,57 @@ fn reachable_excluding_active<F: Borrow<Func>>(
                             ..
                         } => {
                             if let Some(s) = interns.str(target.link_name) {
-                                live_in_func.insert(s);
+                                direct_targets.push(s);
                             }
-                        }
-                        OpKind::Const(tree) => {
-                            collect_const_tree_links(tree, interns, &mut live_in_func);
                         }
                         _ => {}
                     }
-                    if let Some(res) = op.result {
-                        if let Some(ty) = func.values.get(res).map(|v| interns.types.peeled(v.ty)) {
-                            if let Some(TypeKind::FnDef {
-                                instance: Some(r), ..
-                            }) = interns.types.get(ty).map(|d| &d.kind)
+                }
+            }
+            if !dead_fallbacks.is_empty() {
+                let mut live_in_func: BTreeSet<&str> = direct_targets.iter().copied().collect();
+                for block in &func.blocks {
+                    for op in block.all_ops() {
+                        match &op.kind {
+                            OpKind::Intrinsic {
+                                name: iname,
+                                fallback: Some(d),
+                                ..
+                            } if !interns.str(*iname).is_some_and(
+                                mires_object::jir::semantic::intrinsic_never_uses_fallback,
+                            ) =>
                             {
-                                if let Some(s) = interns.str(r.link_name) {
+                                if let Some(s) = interns.str(d.link_name) {
                                     live_in_func.insert(s);
+                                }
+                            }
+                            OpKind::Const(tree) => {
+                                collect_const_tree_links(tree, interns, &mut live_in_func);
+                            }
+                            _ => {}
+                        }
+                        if let Some(res) = op.result {
+                            if let Some(ty) =
+                                func.values.get(res).map(|v| interns.types.peeled(v.ty))
+                            {
+                                if let Some(TypeKind::FnDef {
+                                    instance: Some(r), ..
+                                }) = interns.types.get(ty).map(|d| &d.kind)
+                                {
+                                    if let Some(s) = interns.str(r.link_name) {
+                                        live_in_func.insert(s);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                dead_fallbacks.retain(|s| !live_in_func.contains(s));
             }
-            dead_fallbacks.retain(|s| !live_in_func.contains(s));
         }
 
         for referenced in &item.refs {
-            if dead_fallbacks.contains(referenced.as_str()) {
+            if !dead_fallbacks.is_empty() && dead_fallbacks.contains(&referenced.as_str()) {
                 continue;
             }
             if live.contains(referenced) {
@@ -922,33 +940,15 @@ fn reachable_excluding_active<F: Borrow<Func>>(
                 }
             }
         }
-        if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
-            let func: &Func = func.borrow();
-            for block in &func.blocks {
-                for op in block.all_ops() {
-                    let direct_name = match &op.kind {
-                        OpKind::Call {
-                            callee: RCallee::Direct { link_name, .. },
-                            ..
-                        } => interns.str(*link_name),
-                        OpKind::Drop {
-                            glue: DropGlue::Direct(target),
-                            ..
-                        } => interns.str(target.link_name),
-                        _ => None,
-                    };
-                    if let Some(target_str) = direct_name {
-                        if let Some(target) = live.get(target_str) {
-                            if table.get(target).is_some_and(|callee| {
-                                crate::analysis::heap::is_dead_native_hook_item(heap, callee)
-                            }) {
-                                continue;
-                            }
-                            if seen.insert(target.clone()) {
-                                queue.push_back(target.clone());
-                            }
-                        }
-                    }
+        for target_str in direct_targets {
+            if let Some(target) = live.get(target_str) {
+                if table.get(target).is_some_and(|callee| {
+                    crate::analysis::heap::is_dead_native_hook_item(heap, callee)
+                }) {
+                    continue;
+                }
+                if seen.insert(target.clone()) {
+                    queue.push_back(target.clone());
                 }
             }
         }
@@ -956,90 +956,186 @@ fn reachable_excluding_active<F: Borrow<Func>>(
     seen
 }
 
-/// Walks every type reachable from `root_ty` (including references, pointers, ADTs, and ADT type
-/// args) and records any active `Rc`/`Arc`, `RefCell`, or guard `TypeId` encountered.
-fn collect_mentioned_targets(
-    types: &TypeTable,
-    root_ty: TypeId,
-    active_rc: &BTreeSet<TypeId>,
-    active_cell: &BTreeSet<TypeId>,
-    guard_to_cell: &BTreeMap<TypeId, TypeId>,
-    disq_rc: &mut BTreeSet<TypeId>,
-    disq_cell: &mut BTreeSet<TypeId>,
-) {
-    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
-    let mut stack: Vec<TypeId> = vec![root_ty];
-    while let Some(ty) = stack.pop() {
-        if !visited.insert(ty) {
-            continue;
+/// Per-iteration monotone memo over `(TypeTableKey, TypeId)` preventing repeated full ADT/enum
+/// graph walks across ops and functions in large recursive AST crates.
+#[derive(Default)]
+struct RcCellTypeMemo {
+    mentioned: HashMap<TypeTableKey, HashSet<TypeId>>,
+    sig_guards: HashMap<TypeTableKey, HashSet<TypeId>>,
+}
+
+impl RcCellTypeMemo {
+    /// Walks every type reachable from `root_ty` (including references, pointers, ADTs, and ADT
+    /// type args) and records any active `Rc`/`Arc`, `RefCell`, or guard `TypeId` encountered.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "monotone type walk checks active Rc/RefCell/guard sets into caller disqualification sets"
+    )]
+    fn collect_mentioned_targets(
+        &mut self,
+        types: &TypeTable,
+        root_ty: TypeId,
+        active_rc: &BTreeSet<TypeId>,
+        active_cell: &BTreeSet<TypeId>,
+        guard_to_cell: &BTreeMap<TypeId, TypeId>,
+        disq_rc: &mut BTreeSet<TypeId>,
+        disq_cell: &mut BTreeSet<TypeId>,
+    ) {
+        let visited = self.mentioned.entry(TypeTableKey::of(types)).or_default();
+        if !visited.insert(root_ty) {
+            return;
         }
-        let peeled = types.peeled(ty);
-        if active_rc.contains(&ty) {
-            disq_rc.insert(ty);
-        }
-        if active_rc.contains(&peeled) {
-            disq_rc.insert(peeled);
-        }
-        if active_cell.contains(&peeled) {
-            disq_cell.insert(peeled);
-        }
-        if let Some(&owner) = guard_to_cell.get(&peeled) {
-            if active_cell.contains(&owner) {
-                disq_cell.insert(owner);
+        let mut stack: Vec<TypeId> = vec![root_ty];
+        while let Some(ty) = stack.pop() {
+            let peeled = types.peeled(ty);
+            if active_rc.contains(&ty) {
+                disq_rc.insert(ty);
             }
-        }
-        let Some(desc) = types.get(ty) else {
-            continue;
-        };
-        if let Some(inner) = desc.js.transparent {
-            stack.push(inner.ty);
-        }
-        match &desc.kind {
-            TypeKind::Reference { pointee, .. }
-            | TypeKind::RawPointer { pointee, .. }
-            | TypeKind::Array {
-                element: pointee, ..
+            if active_rc.contains(&peeled) {
+                disq_rc.insert(peeled);
             }
-            | TypeKind::Slice(pointee) => stack.push(*pointee),
-            TypeKind::Tuple(fields) => {
-                for &f in fields {
-                    stack.push(f);
+            if active_cell.contains(&peeled) {
+                disq_cell.insert(peeled);
+            }
+            if let Some(&owner) = guard_to_cell.get(&peeled) {
+                if active_cell.contains(&owner) {
+                    disq_cell.insert(owner);
                 }
             }
-            TypeKind::Adt { args, kind, .. } => {
-                for &a in args {
-                    stack.push(a);
+            let Some(desc) = types.get(ty) else {
+                continue;
+            };
+            if let Some(inner) = desc.js.transparent {
+                if visited.insert(inner.ty) {
+                    stack.push(inner.ty);
                 }
-                match kind {
-                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                        for f in fields {
-                            stack.push(f.ty);
+            }
+            match &desc.kind {
+                TypeKind::Reference { pointee, .. }
+                | TypeKind::RawPointer { pointee, .. }
+                | TypeKind::Array {
+                    element: pointee, ..
+                }
+                | TypeKind::Slice(pointee) => {
+                    if visited.insert(*pointee) {
+                        stack.push(*pointee);
+                    }
+                }
+                TypeKind::Tuple(fields) => {
+                    for &f in fields {
+                        if visited.insert(f) {
+                            stack.push(f);
                         }
                     }
-                    AdtKind::Enum { variants, .. } => {
-                        for v in variants {
-                            for f in &v.fields {
-                                stack.push(f.ty);
+                }
+                TypeKind::Adt { args, kind, .. } => {
+                    for &a in args {
+                        if visited.insert(a) {
+                            stack.push(a);
+                        }
+                    }
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            for f in fields {
+                                if visited.insert(f.ty) {
+                                    stack.push(f.ty);
+                                }
                             }
                         }
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                for f in &v.fields {
+                                    if visited.insert(f.ty) {
+                                        stack.push(f.ty);
+                                    }
+                                }
+                            }
+                        }
+                        AdtKind::Opaque => {}
                     }
-                    AdtKind::Opaque => {}
+                }
+                TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                    for &u in upvars {
+                        if visited.insert(u) {
+                            stack.push(u);
+                        }
+                    }
+                }
+                TypeKind::Coroutine(desc) => {
+                    for &u in &desc.upvars {
+                        if visited.insert(u) {
+                            stack.push(u);
+                        }
+                    }
+                    for saved in &desc.saved_locals {
+                        if visited.insert(saved.ty) {
+                            stack.push(saved.ty);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_sig_guards(
+        &mut self,
+        types: &TypeTable,
+        root_ty: TypeId,
+        active_cell: &BTreeSet<TypeId>,
+        guard_to_cell: &BTreeMap<TypeId, TypeId>,
+        disq_cell: &mut BTreeSet<TypeId>,
+    ) {
+        if active_cell.is_empty() || guard_to_cell.is_empty() {
+            return;
+        }
+        let visited = self.sig_guards.entry(TypeTableKey::of(types)).or_default();
+        if !visited.insert(root_ty) {
+            return;
+        }
+        let mut stack = vec![root_ty];
+        while let Some(ty) = stack.pop() {
+            let peeled = types.peeled(ty);
+            if let Some(&owner) = guard_to_cell.get(&peeled) {
+                if active_cell.contains(&owner) {
+                    disq_cell.insert(owner);
                 }
             }
-            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
-                for &u in upvars {
-                    stack.push(u);
+            let Some(desc) = types.get(ty) else {
+                continue;
+            };
+            if let Some(inner) = desc.js.transparent {
+                if visited.insert(inner.ty) {
+                    stack.push(inner.ty);
                 }
             }
-            TypeKind::Coroutine(desc) => {
-                for &u in &desc.upvars {
-                    stack.push(u);
+            match &desc.kind {
+                TypeKind::Reference { pointee, .. }
+                | TypeKind::RawPointer { pointee, .. }
+                | TypeKind::Array {
+                    element: pointee, ..
                 }
-                for saved in &desc.saved_locals {
-                    stack.push(saved.ty);
+                | TypeKind::Slice(pointee) => {
+                    if visited.insert(*pointee) {
+                        stack.push(*pointee);
+                    }
                 }
+                TypeKind::Tuple(elems) => {
+                    for &e in elems {
+                        if visited.insert(e) {
+                            stack.push(e);
+                        }
+                    }
+                }
+                TypeKind::Adt { args, .. } => {
+                    for &a in args {
+                        if visited.insert(a) {
+                            stack.push(a);
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -1106,6 +1202,9 @@ fn classify_guard_ty(
     active_cell: &BTreeSet<TypeId>,
     guard_to_cell: &BTreeMap<TypeId, TypeId>,
 ) -> GuardValClass {
+    if active_cell.is_empty() || guard_to_cell.is_empty() {
+        return GuardValClass::None;
+    }
     let peeled = types.peeled(ty);
     if let Some(&owner) = guard_to_cell.get(&peeled) {
         if active_cell.contains(&owner) {
@@ -1373,19 +1472,35 @@ fn compute_call_effects<F: Borrow<Func>>(
     active_cell: &BTreeSet<TypeId>,
     cell_drop_is_noop: &BTreeSet<TypeId>,
 ) -> CallEffects {
-    let mut effects = CallEffects::default();
-    let mut rev_callers: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
-    let mut queue: VecDeque<JsName> = VecDeque::new();
-    let mut in_queue: BTreeSet<JsName> = BTreeSet::new();
+    let names: Vec<&JsName> = reachable.iter().collect();
+    let n = names.len();
+    let name_to_idx: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    let mut rev_callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut opaque: Vec<bool> = vec![false; n];
+    let mut shared: Vec<BTreeSet<TypeId>> = vec![BTreeSet::new(); n];
+    let mut exclusive: Vec<BTreeSet<TypeId>> = vec![BTreeSet::new(); n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut in_queue: Vec<bool> = vec![false; n];
     let heap = cx.heap;
 
-    let enqueue = |name: &JsName, queue: &mut VecDeque<JsName>, in_queue: &mut BTreeSet<JsName>| {
-        if in_queue.insert(name.clone()) {
-            queue.push_back(name.clone());
+    let enqueue = |idx: usize, queue: &mut VecDeque<usize>, in_queue: &mut [bool]| {
+        if !in_queue[idx] {
+            in_queue[idx] = true;
+            queue.push_back(idx);
+        }
+    };
+    let add_rev_edge = |callee_idx: usize, caller_idx: usize, rev_callers: &mut [Vec<usize>]| {
+        let edges = &mut rev_callers[callee_idx];
+        if edges.last().copied() != Some(caller_idx) {
+            edges.push(caller_idx);
         }
     };
 
-    for name in reachable {
+    for (idx, &name) in names.iter().enumerate() {
         if let Some(info) = discovery.supported_rc_items.get(name) {
             if active_rc.contains(&info.rc_ty) {
                 continue;
@@ -1395,20 +1510,12 @@ fn compute_call_effects<F: Borrow<Func>>(
             if active_cell.contains(&info.cell_ty) {
                 match info.op {
                     CellOpKind::Borrow => {
-                        effects
-                            .shared
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(info.cell_ty);
-                        enqueue(name, &mut queue, &mut in_queue);
+                        shared[idx].insert(info.cell_ty);
+                        enqueue(idx, &mut queue, &mut in_queue);
                     }
                     CellOpKind::BorrowMut | CellOpKind::Replace => {
-                        effects
-                            .exclusive
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(info.cell_ty);
-                        enqueue(name, &mut queue, &mut in_queue);
+                        exclusive[idx].insert(info.cell_ty);
+                        enqueue(idx, &mut queue, &mut in_queue);
                     }
                     CellOpKind::DropGlue if !cell_drop_is_noop.contains(&info.cell_ty) => {
                         if let Some(glue) = discovery
@@ -1416,14 +1523,11 @@ fn compute_call_effects<F: Borrow<Func>>(
                             .get(&info.cell_ty)
                             .and_then(|c| c.elem_drop_glue.as_ref())
                         {
-                            if reachable.contains(glue) {
-                                rev_callers
-                                    .entry(glue.clone())
-                                    .or_default()
-                                    .push(name.clone());
+                            if let Some(&target_idx) = name_to_idx.get(glue.as_str()) {
+                                add_rev_edge(target_idx, idx, &mut rev_callers);
                             } else {
-                                effects.opaque.insert(name.clone());
-                                enqueue(name, &mut queue, &mut in_queue);
+                                opaque[idx] = true;
+                                enqueue(idx, &mut queue, &mut in_queue);
                             }
                         }
                     }
@@ -1434,18 +1538,15 @@ fn compute_call_effects<F: Borrow<Func>>(
         }
         if let Some(native) = existing_bodies.get(name) {
             for ident in crate::analysis::reach::native_body_idents(native) {
-                if let Some(target) = reachable.get(ident.as_str()) {
-                    rev_callers
-                        .entry(target.clone())
-                        .or_default()
-                        .push(name.clone());
+                if let Some(&target_idx) = name_to_idx.get(ident.as_str()) {
+                    add_rev_edge(target_idx, idx, &mut rev_callers);
                 }
             }
             continue;
         }
         let Some(item) = table.get(name) else {
-            effects.opaque.insert(name.clone());
-            enqueue(name, &mut queue, &mut in_queue);
+            opaque[idx] = true;
+            enqueue(idx, &mut queue, &mut in_queue);
             continue;
         };
         if crate::analysis::heap::is_dead_native_hook_item(heap, item) {
@@ -1453,30 +1554,27 @@ fn compute_call_effects<F: Borrow<Func>>(
         }
         if let Some(elem_ty) = crate::analysis::heap::native_vec_drop_glue_elem(heap, item) {
             if let Some(interns) = item.jir.interns() {
-                if let Some(glue) = cx
+                if let Some(&target_idx) = cx
                     .drop_glue
                     .get(&elem_ty)
                     .or_else(|| cx.drop_glue.get(&interns.types.peeled(elem_ty)))
-                    .and_then(|g| reachable.get(g.as_str()))
+                    .and_then(|g| name_to_idx.get(g.as_str()))
                 {
-                    rev_callers
-                        .entry(glue.clone())
-                        .or_default()
-                        .push(name.clone());
+                    add_rev_edge(target_idx, idx, &mut rev_callers);
                 }
             }
             continue;
         }
         let Some(Ok(func)) = funcs.get(name) else {
             if item.jir.body_ref().and_then(|b| b.fn_signature()).is_some() {
-                effects.opaque.insert(name.clone());
-                enqueue(name, &mut queue, &mut in_queue);
+                opaque[idx] = true;
+                enqueue(idx, &mut queue, &mut in_queue);
             }
             continue;
         };
         let Some(interns) = item.jir.interns() else {
-            effects.opaque.insert(name.clone());
-            enqueue(name, &mut queue, &mut in_queue);
+            opaque[idx] = true;
+            enqueue(idx, &mut queue, &mut in_queue);
             continue;
         };
         let func: &Func = func.borrow();
@@ -1490,11 +1588,8 @@ fn compute_call_effects<F: Borrow<Func>>(
                                 is_opaque = true;
                                 continue;
                             };
-                            if let Some(target) = reachable.get(s) {
-                                rev_callers
-                                    .entry(target.clone())
-                                    .or_default()
-                                    .push(name.clone());
+                            if let Some(&target_idx) = name_to_idx.get(s) {
+                                add_rev_edge(target_idx, idx, &mut rev_callers);
                             } else if !table.get(s).is_some_and(|callee_item| {
                                 crate::analysis::heap::is_dead_native_hook_item(heap, callee_item)
                             }) {
@@ -1515,11 +1610,8 @@ fn compute_call_effects<F: Borrow<Func>>(
                                 is_opaque = true;
                                 continue;
                             };
-                            if let Some(target) = reachable.get(s) {
-                                rev_callers
-                                    .entry(target.clone())
-                                    .or_default()
-                                    .push(name.clone());
+                            if let Some(&target_idx) = name_to_idx.get(s) {
+                                add_rev_edge(target_idx, idx, &mut rev_callers);
                             } else {
                                 is_opaque = true;
                             }
@@ -1541,13 +1633,10 @@ fn compute_call_effects<F: Borrow<Func>>(
                             continue;
                         }
                         if let Some(d) = fallback {
-                            if let Some(target) =
-                                interns.str(d.link_name).and_then(|s| reachable.get(s))
+                            if let Some(&target_idx) =
+                                interns.str(d.link_name).and_then(|s| name_to_idx.get(s))
                             {
-                                rev_callers
-                                    .entry(target.clone())
-                                    .or_default()
-                                    .push(name.clone());
+                                add_rev_edge(target_idx, idx, &mut rev_callers);
                                 continue;
                             }
                         }
@@ -1558,36 +1647,39 @@ fn compute_call_effects<F: Borrow<Func>>(
             }
         }
         if is_opaque {
-            effects.opaque.insert(name.clone());
-            enqueue(name, &mut queue, &mut in_queue);
+            opaque[idx] = true;
+            enqueue(idx, &mut queue, &mut in_queue);
         }
     }
 
-    // Bottom-up propagation over reverse call graph to fixpoint.
+    // Bottom-up propagation over deduplicated reverse call graph to fixpoint.
     while let Some(callee) = queue.pop_front() {
-        in_queue.remove(&callee);
-        let callee_opaque = effects.opaque.contains(&callee);
-        let callee_shared = effects.shared.get(&callee).cloned();
-        let callee_excl = effects.exclusive.get(&callee).cloned();
-        let Some(callers) = rev_callers.get(&callee) else {
-            continue;
-        };
-        for caller in callers {
+        in_queue[callee] = false;
+        let callee_opaque = opaque[callee];
+        let has_shared = !shared[callee].is_empty();
+        let has_excl = !exclusive[callee].is_empty();
+        for &caller in &rev_callers[callee] {
+            if caller == callee {
+                continue;
+            }
             let mut changed = false;
-            if callee_opaque && effects.opaque.insert(caller.clone()) {
+            if callee_opaque && !opaque[caller] {
+                opaque[caller] = true;
                 changed = true;
             }
-            if let Some(ref sset) = callee_shared {
-                let dst = effects.shared.entry(caller.clone()).or_default();
-                for &c in sset {
+            if has_shared {
+                let s_copy: Vec<TypeId> = shared[callee].iter().copied().collect();
+                let dst = &mut shared[caller];
+                for c in s_copy {
                     if dst.insert(c) {
                         changed = true;
                     }
                 }
             }
-            if let Some(ref eset) = callee_excl {
-                let dst = effects.exclusive.entry(caller.clone()).or_default();
-                for &c in eset {
+            if has_excl {
+                let e_copy: Vec<TypeId> = exclusive[callee].iter().copied().collect();
+                let dst = &mut exclusive[caller];
+                for c in e_copy {
                     if dst.insert(c) {
                         changed = true;
                     }
@@ -1599,6 +1691,22 @@ fn compute_call_effects<F: Borrow<Func>>(
         }
     }
 
+    let mut effects = CallEffects::default();
+    for (idx, &name) in names.iter().enumerate() {
+        if opaque[idx] {
+            effects.opaque.insert(name.clone());
+        }
+        if !shared[idx].is_empty() {
+            effects
+                .shared
+                .insert(name.clone(), std::mem::take(&mut shared[idx]));
+        }
+        if !exclusive[idx].is_empty() {
+            effects
+                .exclusive
+                .insert(name.clone(), std::mem::take(&mut exclusive[idx]));
+        }
+    }
     effects
 }
 
@@ -1619,6 +1727,7 @@ fn audit_function(
     active_rc: &BTreeSet<TypeId>,
     active_cell: &BTreeSet<TypeId>,
     effects: &CallEffects,
+    type_memo: &mut RcCellTypeMemo,
     disq_rc: &mut BTreeSet<TypeId>,
     disq_cell: &mut BTreeSet<TypeId>,
 ) {
@@ -1627,50 +1736,30 @@ fn audit_function(
 
     // 1. Signature guard non-escape: guards (`Ref`/`RefMut`) and references to guards may never
     //    cross ordinary function boundaries.
-    for &arg_ty in func
-        .sig
-        .arguments
-        .iter()
-        .chain(std::iter::once(&func.sig.result))
-    {
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![arg_ty];
-        while let Some(ty) = stack.pop() {
-            if !visited.insert(ty) {
-                continue;
-            }
-            let peeled = types.peeled(ty);
-            if let Some(&owner) = guard_to_cell.get(&peeled) {
-                if active_cell.contains(&owner) {
-                    disq_cell.insert(owner);
-                }
-            }
-            let Some(desc) = types.get(ty) else {
-                continue;
-            };
-            if let Some(inner) = desc.js.transparent {
-                stack.push(inner.ty);
-            }
-            match &desc.kind {
-                TypeKind::Reference { pointee, .. }
-                | TypeKind::RawPointer { pointee, .. }
-                | TypeKind::Array {
-                    element: pointee, ..
-                }
-                | TypeKind::Slice(pointee) => stack.push(*pointee),
-                TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
-                TypeKind::Adt { args, .. } => stack.extend(args.iter().copied()),
-                _ => {}
-            }
+    if !active_cell.is_empty() && !guard_to_cell.is_empty() {
+        for &arg_ty in func
+            .sig
+            .arguments
+            .iter()
+            .chain(std::iter::once(&func.sig.result))
+        {
+            type_memo.collect_sig_guards(types, arg_ty, active_cell, guard_to_cell, disq_cell);
         }
     }
 
+    let check_guards = !active_cell.is_empty() && !guard_to_cell.is_empty();
     let val_guard = |v: ValueId| -> GuardValClass {
+        if !check_guards {
+            return GuardValClass::None;
+        }
         func.ty(v).map_or(GuardValClass::None, |ty| {
             classify_guard_ty(types, ty, active_cell, guard_to_cell)
         })
     };
     let cell_guard = |c: CellId| -> GuardValClass {
+        if !check_guards {
+            return GuardValClass::None;
+        }
         func.cells.get(c).map_or(GuardValClass::None, |cell| {
             classify_guard_ty(types, cell.ty, active_cell, guard_to_cell)
         })
@@ -1686,7 +1775,7 @@ fn audit_function(
                     if let Some(res) = op.result {
                         if let Some(res_ty) = func.ty(res) {
                             if !const_tree_is_rc_cell_free(tree) {
-                                collect_mentioned_targets(
+                                type_memo.collect_mentioned_targets(
                                     types,
                                     res_ty,
                                     active_rc,
@@ -1944,7 +2033,7 @@ fn audit_function(
                         | CastKind::PointerExposeProvenance
                         | CastKind::PointerWithExposedProvenance
                         | CastKind::FnPtrToPtr => {
-                            collect_mentioned_targets(
+                            type_memo.collect_mentioned_targets(
                                 types,
                                 *from,
                                 active_rc,
@@ -1953,7 +2042,7 @@ fn audit_function(
                                 disq_rc,
                                 disq_cell,
                             );
-                            collect_mentioned_targets(
+                            type_memo.collect_mentioned_targets(
                                 types,
                                 *to,
                                 active_rc,
@@ -2059,7 +2148,7 @@ fn audit_function(
                     );
                     if !safe_value_intrinsic {
                         for &t in itypes {
-                            collect_mentioned_targets(
+                            type_memo.collect_mentioned_targets(
                                 types,
                                 t,
                                 active_rc,
@@ -2071,7 +2160,7 @@ fn audit_function(
                         }
                         for &a in args {
                             if let Some(at) = func.ty(a) {
-                                collect_mentioned_targets(
+                                type_memo.collect_mentioned_targets(
                                     types,
                                     at,
                                     active_rc,
@@ -2083,7 +2172,7 @@ fn audit_function(
                             }
                         }
                         if let Some(rt) = op.result.and_then(|r| func.ty(r)) {
-                            collect_mentioned_targets(
+                            type_memo.collect_mentioned_targets(
                                 types,
                                 rt,
                                 active_rc,
@@ -2098,7 +2187,7 @@ fn audit_function(
                 OpKind::Host { args, .. } => {
                     for &a in args {
                         if let Some(at) = func.ty(a) {
-                            collect_mentioned_targets(
+                            type_memo.collect_mentioned_targets(
                                 types,
                                 at,
                                 active_rc,
@@ -2110,7 +2199,7 @@ fn audit_function(
                         }
                     }
                     if let Some(rt) = op.result.and_then(|r| func.ty(r)) {
-                        collect_mentioned_targets(
+                        type_memo.collect_mentioned_targets(
                             types,
                             rt,
                             active_rc,
@@ -2844,9 +2933,13 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         // 4. Audit every reachable item.
         let mut disq_rc: BTreeSet<TypeId> = BTreeSet::new();
         let mut disq_cell: BTreeSet<TypeId> = BTreeSet::new();
+        let mut type_memo = RcCellTypeMemo::default();
         let heap = cx.heap;
 
         for name in &reachable {
+            if disq_rc.len() == active_rc.len() && disq_cell.len() == active_cell.len() {
+                break;
+            }
             let Some(item) = table.get(name) else {
                 continue;
             };
@@ -2859,7 +2952,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 if let Some(body) = item.jir.body_ref() {
                     if let Some(sig) = body.fn_signature() {
                         for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
-                            collect_mentioned_targets(
+                            type_memo.collect_mentioned_targets(
                                 types,
                                 ty,
                                 &active_rc,
@@ -2870,7 +2963,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                             );
                         }
                     } else if let Some(st) = body.as_static() {
-                        collect_mentioned_targets(
+                        type_memo.collect_mentioned_targets(
                             types,
                             st.ty,
                             &active_rc,
@@ -2880,7 +2973,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                             &mut disq_cell,
                         );
                     } else if let Some(vt) = body.as_vtable() {
-                        collect_mentioned_targets(
+                        type_memo.collect_mentioned_targets(
                             types,
                             vt.concrete,
                             &active_rc,
@@ -2915,7 +3008,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                         match body {
                             Body::Static(st) => {
                                 if st.mutable || !const_tree_is_rc_cell_free(&st.init) {
-                                    collect_mentioned_targets(
+                                    type_memo.collect_mentioned_targets(
                                         types,
                                         st.ty,
                                         &active_rc,
@@ -2966,7 +3059,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                     }
                                 });
                                 if !all_ok {
-                                    collect_mentioned_targets(
+                                    type_memo.collect_mentioned_targets(
                                         types,
                                         vt.concrete,
                                         &active_rc,
@@ -2985,7 +3078,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                     .chain(std::iter::once(&fn_body.signature.result))
                                     .chain(fn_body.locals.iter().map(|l| &l.ty))
                                 {
-                                    collect_mentioned_targets(
+                                    type_memo.collect_mentioned_targets(
                                         types,
                                         ty,
                                         &active_rc,
@@ -3012,6 +3105,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 &active_rc,
                 &active_cell,
                 &effects,
+                &mut type_memo,
                 &mut disq_rc,
                 &mut disq_cell,
             );

@@ -165,15 +165,75 @@ fn diamond_chain(n: u32) -> Cfg<S, S> {
     }
 }
 
+/// `n` genuinely nested two-armed branches (`if (c) { if (c) { ... } else { s } } else { s }`).
+fn nested_branches(n: u32) -> Cfg<S, S> {
+    // Layout:
+    //   level i in 0..n:
+    //     cond_i = 2 * i            : Cond { then: cond_{i+1} (or inner_leaf), else: else_i }
+    //     else_i = 2 * i + 1        : Goto(join_i)
+    //   inner_leaf = 2 * n          : Goto(join_{n-1})  (or Return when n == 0)
+    //   join_{n-1-k} = 2 * n + 1 + k: Goto(join_{n-2-k}), with join_0 = Return
+    let mut blocks = Vec::with_capacity((3 * n + 1) as usize);
+    let inner_leaf = BlockId(2 * n);
+    let join_of = |i: u32| BlockId(2 * n + 1 + (n - 1 - i));
+    for i in 0..n {
+        let next_then = if i + 1 < n {
+            BlockId(2 * (i + 1))
+        } else {
+            inner_leaf
+        };
+        blocks.push(Block {
+            stmts: "s",
+            term: Term::Cond {
+                on: "c",
+                then_: next_then,
+                else_: BlockId(2 * i + 1),
+            },
+        });
+        blocks.push(Block {
+            stmts: "s",
+            term: Term::Goto(join_of(i)),
+        });
+    }
+    if n == 0 {
+        blocks.push(Block {
+            stmts: "s",
+            term: Term::Return,
+        });
+    } else {
+        blocks.push(Block {
+            stmts: "s",
+            term: Term::Goto(join_of(n - 1)),
+        });
+        for k in 0..n {
+            let level = n - 1 - k;
+            let term = if level == 0 {
+                Term::Return
+            } else {
+                Term::Goto(join_of(level - 1))
+            };
+            blocks.push(Block { stmts: "s", term });
+        }
+    }
+    Cfg {
+        entry: BlockId(0),
+        blocks,
+    }
+}
+
 #[test]
 fn deep_nesting_falls_back_instead_of_overflowing() {
+    // Sequential diamonds have O(1) nesting depth and must stay structured without fallback.
+    let seq = structure(diamond_chain(400), &Options::default()).unwrap();
+    assert_eq!(seq.stats.dispatch, DispatchStats::None);
+
     // Well inside the nesting limit: one region tree, no fallback.
-    let out = structure(diamond_chain(200), &Options::default()).unwrap();
+    let out = structure(nested_branches(100), &Options::default()).unwrap();
     assert_eq!(out.stats.dispatch, DispatchStats::None);
 
     // Past it: the whole body becomes one dispatch loop, whatever its size.
     for n in [400, 1600, 3200] {
-        let out = structure(diamond_chain(n), &Options::default()).unwrap();
+        let out = structure(nested_branches(n), &Options::default()).unwrap();
         assert_eq!(out.stats.dispatch, DispatchStats::WholeBody, "{n} branches");
         assert!(!out.stats.irreducible);
     }
