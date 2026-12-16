@@ -1,7 +1,7 @@
 //! Tier A typed-heap `Global` allocation/deallocation hooks (`StandardOperation::is_typed_heap`).
 
 use mires_jir_ssa::repr::{Op, OpKind, ValueId};
-use mires_jsast::jsast::{self, Expr};
+use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{CastKind, StandardOperation};
@@ -19,12 +19,23 @@ use super::super::{shim_call, soa, value, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
-    fn box_clone_arg(&self, pointee: TypeId) -> Option<Expr> {
+    fn box_clone_arg(&mut self, pointee: TypeId) -> Option<Expr> {
         if self.table.needs_clone(pointee) {
-            Some(jsast::arrow(
-                vec!["$v".to_owned()],
-                self.clone_value(pointee, jsast::id("$v")),
-            ))
+            let arrow = jsast::arrow(
+                vec![value::CLONE_PARAM.to_owned()],
+                self.clone_value(pointee, jsast::id(value::CLONE_PARAM)),
+            );
+            if self.items.is_empty() || !self.opts.is_optimized() {
+                Some(arrow)
+            } else {
+                let key = jsast::expr_to_string(&arrow);
+                let name = super::super::constant::hoisted_name("$cl", &key);
+                self.state
+                    .hoisted_consts
+                    .entry(mires_object::item::JsName::new(name.clone()))
+                    .or_insert(arrow);
+                Some(jsast::id(name))
+            }
         } else if self.table.is_indirect(pointee) {
             Some(Expr::Bool(true))
         } else {
@@ -109,9 +120,21 @@ impl JsCx<'_> {
                 let tracked =
                     heap.needs_box_tracking(table, elem) && value::is_slot_pointee(table, peeled);
                 if blk_registered {
-                    let Some(size) = table.get(peeled).and_then(|d| d.layout.size()) else {
+                    let Some(desc) = table.get(peeled) else {
                         return Ok(None);
                     };
+                    let (Some(size), Some(align)) = (desc.layout.size(), desc.layout.align())
+                    else {
+                        return Ok(None);
+                    };
+                    if align > 16
+                        || table
+                            .get(elem)
+                            .and_then(|d| d.layout.align())
+                            .is_some_and(|a| a > 16)
+                    {
+                        return Ok(None);
+                    }
                     let expr = self.expr_of(*val)?;
                     if size == 0 || table.is_zst(peeled) {
                         return Ok(Some(Lowered::value(ptr::slot(
@@ -121,38 +144,15 @@ impl JsCx<'_> {
                     }
                     let ind1 = size == 1 && table.is_indirect(peeled);
                     let cl = self.box_clone_arg(elem);
-                    let slot = if tracked && table.is_indirect(peeled) {
-                        let mut call_args = vec![expr, jsast::num(size as f64)];
-                        if let Some(cl_expr) = cl {
-                            call_args.push(if ind1 {
-                                Expr::Bool(true)
-                            } else {
-                                jsast::undefined()
-                            });
-                            call_args.push(cl_expr);
-                        } else if ind1 {
-                            call_args.push(Expr::Bool(true));
-                        }
-                        shim_call(ShimHelper::TBoxNewBlkTracked, call_args)
-                    } else {
-                        let mut call_args = vec![expr, jsast::num(size as f64)];
-                        let sk = box_scalar_kind(table, peeled);
-                        if let Some(cl_expr) = cl {
-                            call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
-                            call_args.push(if ind1 {
-                                Expr::Bool(true)
-                            } else {
-                                jsast::undefined()
-                            });
-                            call_args.push(cl_expr);
-                        } else if ind1 {
-                            call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
-                            call_args.push(Expr::Bool(true));
-                        } else if let Some(sk) = sk {
-                            call_args.push(jsast::string(sk));
-                        }
-                        shim_call(ShimHelper::TBoxNewBlk, call_args)
-                    };
+                    let sk = box_scalar_kind(table, peeled);
+                    let slot = blk_box_new_call(
+                        expr,
+                        size,
+                        sk,
+                        ind1,
+                        cl,
+                        tracked && table.is_indirect(peeled),
+                    );
                     return Ok(Some(Lowered::value(slot)));
                 }
                 let expr = self.expr_of(*val)?;
@@ -232,6 +232,14 @@ impl JsCx<'_> {
             if self.const_scalar_u128(*zeroed_v) == Some(0)
                 || crate::analysis::heap::ta_zero_is_numeric_zero(table, self.interns, elem)
             {
+                if blk_registered
+                    && table
+                        .get(elem)
+                        .and_then(|d| d.layout.align())
+                        .is_some_and(|a| a > 16)
+                {
+                    return Ok(None);
+                }
                 let cap = self.expr_of(*cap_v)?;
                 if blk_registered {
                     let mut call_args = vec![cap, jsast::num(f64::from(ta.raw_tag()))];
@@ -260,92 +268,45 @@ impl JsCx<'_> {
             let (Some(size), Some(align)) = (desc.layout.size(), desc.layout.align()) else {
                 return Ok(None);
             };
-            if size == 0 || align == 0 || desc.layout.is_zst() {
+            let eff_align = table
+                .get(elem)
+                .and_then(|d| d.layout.align())
+                .unwrap_or(align)
+                .max(align);
+            if size == 0 || eff_align == 0 || eff_align > 16 || desc.layout.is_zst() {
                 return Ok(None);
             }
             let ind1 = size == 1 && table.is_indirect(peeled);
+            let sk = box_scalar_kind(table, peeled);
+            let const_cap = self.const_scalar_u128(*cap_v);
+            let shell_expr = if needs_shell && !const_cap.is_some_and(|n| n != 1) {
+                uninit_shell(table, self.interns, elem, 0, heap, self.soa, self.pod_flat)
+            } else {
+                None
+            };
             let cl = self.box_clone_arg(elem);
-            if !needs_shell || self.const_scalar_u128(*cap_v).is_some_and(|n| n != 1) {
+            if !needs_shell || const_cap.is_some_and(|n| n != 1) || shell_expr.is_none() {
                 let cap = self.expr_of(*cap_v)?;
-                let mut call_args = vec![cap, jsast::num(size as f64), jsast::num(align as f64)];
-                let sk = box_scalar_kind(table, peeled);
-                if let Some(cl_expr) = cl {
-                    call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
-                    call_args.push(if ind1 {
-                        Expr::Bool(true)
-                    } else {
-                        jsast::undefined()
-                    });
-                    call_args.push(cl_expr);
-                } else if ind1 {
-                    call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
-                    call_args.push(Expr::Bool(true));
-                } else if let Some(sk) = sk {
-                    call_args.push(jsast::string(sk));
-                }
-                return Ok(Some(Lowered::value(shim_call(
-                    ShimHelper::TAllocArrBlk,
-                    call_args,
+                return Ok(Some(Lowered::value(blk_alloc_arr_call(
+                    cap, size, eff_align, sk, ind1, cl,
                 ))));
             }
-            if self.const_scalar_u128(*cap_v) == Some(1) {
-                let shell_expr =
-                    uninit_shell(table, self.interns, elem, 0, heap, self.soa, self.pod_flat);
-                if let Some(shell) = shell_expr {
-                    let slot = if tracked {
-                        let mut call_args = vec![shell, jsast::num(size as f64)];
-                        if let Some(cl_expr) = cl {
-                            call_args.push(if ind1 {
-                                Expr::Bool(true)
-                            } else {
-                                jsast::undefined()
-                            });
-                            call_args.push(cl_expr);
-                        } else if ind1 {
-                            call_args.push(Expr::Bool(true));
-                        }
-                        shim_call(ShimHelper::TBoxNewBlkTracked, call_args)
-                    } else {
-                        let mut call_args = vec![shell, jsast::num(size as f64)];
-                        if let Some(cl_expr) = cl {
-                            call_args.push(jsast::undefined());
-                            call_args.push(if ind1 {
-                                Expr::Bool(true)
-                            } else {
-                                jsast::undefined()
-                            });
-                            call_args.push(cl_expr);
-                        } else if ind1 {
-                            call_args.push(jsast::undefined());
-                            call_args.push(Expr::Bool(true));
-                        }
-                        shim_call(ShimHelper::TBoxNewBlk, call_args)
-                    };
-                    return Ok(Some(Lowered::value(slot)));
-                }
-                let mut call_args = vec![
-                    jsast::num(1),
-                    jsast::num(size as f64),
-                    jsast::num(align as f64),
-                ];
-                if let Some(cl_expr) = cl {
-                    call_args.push(jsast::undefined());
-                    call_args.push(if ind1 {
-                        Expr::Bool(true)
-                    } else {
-                        jsast::undefined()
-                    });
-                    call_args.push(cl_expr);
-                } else if ind1 {
-                    call_args.push(jsast::undefined());
-                    call_args.push(Expr::Bool(true));
-                }
-                return Ok(Some(Lowered::value(shim_call(
-                    ShimHelper::TAllocArrBlk,
-                    call_args,
+            let shell = shell_expr.expect("checked is_some above");
+            if const_cap == Some(1) {
+                return Ok(Some(Lowered::value(blk_box_new_call(
+                    shell, size, sk, ind1, cl, tracked,
                 ))));
             }
-            return Ok(None);
+            let cap = self.expr_of(*cap_v)?;
+            let (cap_setup, cap_ref) = self.reread(cap, &[]);
+            let one_branch = blk_box_new_call(shell, size, sk, ind1, cl.clone(), tracked);
+            let arr_branch = blk_alloc_arr_call(cap_ref.clone(), size, eff_align, sk, ind1, cl);
+            let cond = jsast::cond(
+                jsast::binary(BinOp::StrictEq, cap_ref, jsast::num(1)),
+                one_branch,
+                arr_branch,
+            );
+            return Ok(Some(Lowered::value(sequenced(cap_setup, cond))));
         }
         let cap = self.expr_of(*cap_v)?;
         if self.const_scalar_u128(*zeroed_v) == Some(0) {
@@ -510,6 +471,73 @@ impl JsCx<'_> {
 
 /// Scalar kind string matching `runtime/shim.js`'s `_SCALAR_PARTS` table for wider scalar
 /// elements (`bits >= 16`, floats, `char`, thin pointers/fn pointers).
+fn blk_box_new_call(
+    val: Expr,
+    size: u64,
+    sk: Option<&'static str>,
+    ind1: bool,
+    cl: Option<Expr>,
+    tracked: bool,
+) -> Expr {
+    if tracked {
+        let mut call_args = vec![val, jsast::num(size as f64)];
+        if let Some(cl_expr) = cl {
+            call_args.push(if ind1 {
+                Expr::Bool(true)
+            } else {
+                jsast::undefined()
+            });
+            call_args.push(cl_expr);
+        } else if ind1 {
+            call_args.push(Expr::Bool(true));
+        }
+        shim_call(ShimHelper::TBoxNewBlkTracked, call_args)
+    } else {
+        let mut call_args = vec![val, jsast::num(size as f64)];
+        if let Some(cl_expr) = cl {
+            call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
+            call_args.push(if ind1 {
+                Expr::Bool(true)
+            } else {
+                jsast::undefined()
+            });
+            call_args.push(cl_expr);
+        } else if ind1 {
+            call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
+            call_args.push(Expr::Bool(true));
+        } else if let Some(sk) = sk {
+            call_args.push(jsast::string(sk));
+        }
+        shim_call(ShimHelper::TBoxNewBlk, call_args)
+    }
+}
+
+fn blk_alloc_arr_call(
+    cap: Expr,
+    size: u64,
+    align: u64,
+    sk: Option<&'static str>,
+    ind1: bool,
+    cl: Option<Expr>,
+) -> Expr {
+    let mut call_args = vec![cap, jsast::num(size as f64), jsast::num(align as f64)];
+    if let Some(cl_expr) = cl {
+        call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
+        call_args.push(if ind1 {
+            Expr::Bool(true)
+        } else {
+            jsast::undefined()
+        });
+        call_args.push(cl_expr);
+    } else if ind1 {
+        call_args.push(sk.map_or_else(jsast::undefined, jsast::string));
+        call_args.push(Expr::Bool(true));
+    } else if let Some(sk) = sk {
+        call_args.push(jsast::string(sk));
+    }
+    shim_call(ShimHelper::TAllocArrBlk, call_args)
+}
+
 fn box_scalar_kind(table: &TypeTable, peeled: TypeId) -> Option<&'static str> {
     match value::kind(table, peeled)? {
         TypeKind::Integer {
@@ -629,6 +657,24 @@ fn uninit_shell(
     }
     match &desc.kind {
         TypeKind::Array { element, length } => {
+            if *length > 0 {
+                if let Some(layout) = soa.and_then(|p| p.get(table, *element)) {
+                    let entries = layout
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            (
+                                f.col_name.clone(),
+                                jsast::new(
+                                    jsast::id(f.scalar.ta_ctor()),
+                                    vec![jsast::num(*length as f64)],
+                                ),
+                            )
+                        })
+                        .collect();
+                    return Some(jsast::object(entries));
+                }
+            }
             if depth == 0 {
                 if let Some(ta) =
                     crate::analysis::heap::peeled_typed_array_kind(table, interns, *element)
@@ -670,8 +716,14 @@ fn uninit_shell(
             ..
         } => {
             let mut entries = Vec::with_capacity(fields.len());
-            for field in fields {
+            for (fi, field) in fields.iter().enumerate() {
                 let key = value::key_name(interns, field.key)?;
+                if heap.split_i64_fields.contains(&(peeled, fi as u32)) {
+                    let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
+                    entries.push((k_lo, jsast::num(0)));
+                    entries.push((k_hi, jsast::num(0)));
+                    continue;
+                }
                 entries.push((
                     key,
                     uninit_field_shell(table, interns, field.ty, depth + 1, heap, soa, pod_flat),
@@ -977,12 +1029,14 @@ mod tests {
             raw_field_projected_defs: BTreeSet::new(),
             raw_field_projected_non_adt_keys: BTreeSet::new(),
             smi_u32_fields: BTreeSet::new(),
+            split_i64_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
             identity_free_array_params: std::collections::BTreeMap::new(),
             addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
             observed_zst_fields: BTreeSet::new(),
             all_zst_fields_observed: false,
+            world2_mode: crate::analysis::heap::World2Mode::Off,
         };
 
         let mut values: IndexVec<ValueId, ValueDef> = IndexVec::new();
@@ -1218,8 +1272,9 @@ mod tests {
             "expected u8 TypedAlloc to emit t_alloc_ta_blk without sk:\n{js}"
         );
         assert!(
-            js.contains("std_hook($v4, false)"),
-            "expected dynamic-cap indirect TypedAlloc to decline fail-closed:\n{js}"
+            js.contains("__rt.t_box_new_blk({ x: undefined }, 1, undefined, true,")
+                && js.contains("__rt.t_alloc_arr_blk($v4, 1, 1, undefined, true,"),
+            "expected dynamic-cap 1-byte indirect TypedAlloc under BlkRegistered to dispatch cap===1 shell vs t_alloc_arr_blk:\n{js}"
         );
         assert!(
             js.contains("__rt.t_alloc_arr_blk(4, 1, 1, undefined, true,"),
@@ -1397,5 +1452,247 @@ mod tests {
             "expected no trailing sentinel when nested_clone.map is false:\n{js_no_map}"
         );
         let _ = (unit, v_unused_ins, v_unused_rem);
+    }
+
+    #[test]
+    fn blk_registered_hoists_clone_cb_and_declines_overaligned_allocs() {
+        let mut interns = Interns::new();
+        let hook = interns.intern_str("std_hook");
+        let fx = interns.intern_str("x");
+
+        let u32_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let struct_ty = TypeId(4);
+        let aligned64_ty = TypeId(5);
+        let ptr_struct = TypeId(10);
+        let ptr_aligned64 = TypeId(11);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 201,
+                },
+                args: Vec::new(),
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: fx,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(fx),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            true,
+        ));
+        let mut aligned64 = mk_desc(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 202,
+                },
+                args: Vec::new(),
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: fx,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(fx),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            64,
+            true,
+        );
+        aligned64.layout = LayoutFacts::sized(64, std::num::NonZeroU64::new(64).unwrap());
+        interns.types.insert(aligned64);
+        interns.types.insert(mk_raw_ptr(10, struct_ty));
+        interns.types.insert(mk_raw_ptr(11, aligned64_ty));
+
+        let heap = HeapPlan {
+            typed_heap_enabled: false,
+            typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
+            raw_alloc_reachable: true,
+            non_rc_raw_alloc_reachable: true,
+            ..HeapPlan::default()
+        };
+
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            mk_item(1),
+            host::ItemEntry {
+                name: "std_hook".to_owned(),
+                params: Some(1),
+                result: Some(ptr_struct),
+                arguments: vec![struct_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::BoxNew),
+            },
+        );
+
+        let mut values: IndexVec<ValueId, ValueDef> = IndexVec::new();
+        let v_s = values.push(mk_val(struct_ty));
+        let v_a64 = values.push(mk_val(aligned64_ty));
+        let v_cap = values.push(mk_val(usize_ty));
+        let v_zero = values.push(mk_val(bool_ty));
+        let v_b_s = values.push(mk_val(ptr_struct));
+        let v_b_a64 = values.push(mk_val(ptr_aligned64));
+        let v_ta_a64 = values.push(mk_val(ptr_aligned64));
+
+        let plain_ops = vec![
+            Op {
+                result: Some(v_zero),
+                kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                origin: OriginId(0),
+            },
+            Op {
+                result: Some(v_b_s),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(1),
+                        link_name: hook,
+                    },
+                    args: vec![v_s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                origin: OriginId(0),
+            },
+            Op {
+                result: Some(v_b_a64),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(2),
+                        link_name: hook,
+                    },
+                    args: vec![v_a64],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                origin: OriginId(0),
+            },
+            Op {
+                result: Some(v_ta_a64),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(3),
+                        link_name: hook,
+                    },
+                    args: vec![v_cap, v_zero],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
+                },
+                origin: OriginId(0),
+            },
+        ];
+
+        let func = Func {
+            item: mk_item(0),
+            sig: Signature {
+                arguments: vec![struct_ty, aligned64_ty, usize_ty],
+                result: ptr_struct,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values,
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![v_s, v_a64, v_cap],
+                plain_ops,
+                term: RTerm::Return(Some(v_b_s)),
+            }]),
+        };
+
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
+        let js_name = JsName::new("test_fn".to_owned());
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::BuildOnly,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(&func),
+            )
+            .expect("valid test func");
+        let lowered = crate::lower::lower_func(&input, &verified).expect("lower");
+        let js = jsast::stmt_to_string(&lowered.decl);
+
+        assert!(
+            lowered
+                .hoisted_consts
+                .keys()
+                .any(|k| k.as_str().starts_with("$cl$h")),
+            "expected box_clone_arg to hoist $cl$h... into hoisted_consts: {:?}",
+            lowered.hoisted_consts.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            js.contains("$cl$h"),
+            "expected BoxNew to reference hoisted $cl$h... clone helper:\n{js}"
+        );
+        assert!(
+            js.contains("std_hook($v1)") && js.contains("std_hook($v2, false)"),
+            "expected align > 16 BoxNew and TypedAlloc under BlkRegistered to decline fail-closed:\n{js}"
+        );
+        let _ = (v_b_a64, v_ta_a64);
     }
 }

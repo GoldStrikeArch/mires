@@ -463,6 +463,7 @@ pub struct ProgramPlans<'a> {
     pub has_int_to_ptr: bool,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
@@ -497,6 +498,7 @@ impl Default for ProgramPlans<'_> {
             has_int_to_ptr: true,
             soa: None,
             pod_flat: None,
+            rc_cell_ops: None,
             flat_i64_array: None,
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
@@ -555,6 +557,8 @@ pub struct LowerEnv<'a> {
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     /// Whole-program homogeneous-byte POD flattening plan (`Uint8Array` / `Int8Array` carriers).
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    /// Committed direct call-site inline lowerings for `rcfree` (`Rc`/`Arc`) and `cell_form` (`RefCell`).
+    pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
     /// Whole-program flat interleaved `Int32Array(2 * N)` layout plan for `[u64; N]`/`[i64; N]`.
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
@@ -627,6 +631,10 @@ pub struct LowerEnv<'a> {
     pub(super) has_ptr_to_int_ops: bool,
     /// Whether `scalar_compare_eq` has any skipped cast/length ops in this function.
     pub(super) has_scalar_compare_eq_skipped: bool,
+    /// Cells of an SoA element type `T` whose address is taken via a root `BorrowView`/`RawView`
+    /// (`path.is_empty()`), stored as 1-element `SoaCols` buffers so `&c` / `&mut c` yields
+    /// `{ $b: c, $o: 0 }`.
+    pub(super) soa_boxed_cells: BTreeSet<CellId>,
 }
 
 const VF_ZST: u16 = 1 << 0;
@@ -640,6 +648,7 @@ const VF_BIGINT_NATIVE: u16 = 1 << 7;
 const VF_I128: u16 = 1 << 8;
 const VF_I128_SIGNED: u16 = 1 << 9;
 const VF_I128_LIMBS: u16 = 1 << 10;
+const VF_SOA_BOXED: u16 = 1 << 11;
 
 #[inline]
 fn set_dense_value<T>(vec: &mut IndexVec<ValueId, Option<T>>, v: ValueId, val: T) {
@@ -662,6 +671,49 @@ fn set_value_flag(flags: &mut IndexVec<ValueId, u16>, v: ValueId, bit: u16) {
     flags[v] |= bit;
 }
 
+fn compute_soa_boxed(
+    func: &Func,
+    table: &TypeTable,
+    value_flags: &mut IndexVec<ValueId, u16>,
+    soa_plan: &crate::plan::soa_vec::SoaPlan,
+) -> BTreeSet<CellId> {
+    let mut soa_boxed_cells: BTreeSet<CellId> = BTreeSet::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let (OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }) =
+                &op.kind
+            else {
+                continue;
+            };
+            if !path.is_empty() {
+                continue;
+            }
+            match *root {
+                Root::Value(v) => {
+                    let is_inline = value_flags.get(v).is_some_and(|&f| (f & VF_INLINE) != 0);
+                    if !is_inline
+                        && func
+                            .ty(v)
+                            .is_some_and(|ty| soa_plan.get(table, ty).is_some())
+                    {
+                        set_value_flag(value_flags, v, VF_SOA_BOXED);
+                    }
+                }
+                Root::Cell(c) => {
+                    if func
+                        .cells
+                        .get(c)
+                        .is_some_and(|cell| soa_plan.get(table, cell.ty).is_some())
+                    {
+                        soa_boxed_cells.insert(c);
+                    }
+                }
+            }
+        }
+    }
+    soa_boxed_cells
+}
+
 /// Typed SSA placement of boxed-cell (`let c = [];`) allocations into non-cycle dominating blocks
 /// (e.g., cold panic branches and non-entry `if`/`switch` arms), folding dominating first
 /// `CellStore`s directly to `c = [v];` and eliding prelude `= []` initializers for dead cells.
@@ -673,12 +725,24 @@ pub(super) struct BoxedCellInits {
     pub(super) fold_store: BTreeMap<(RBlockId, u32), CellId>,
 }
 
+/// Scalarized local reference (`BorrowView`/`RawView`) to a `HeapPlan::split_i64_fields`
+/// `(f$lo, f$hi)` struct field whose parent object expression is pinned at view definition.
+#[derive(Clone, Debug)]
+pub(super) struct SplitI64ViewBinding {
+    pub(super) base: Expr,
+    pub(super) key_lo: String,
+    pub(super) key_hi: String,
+    pub(super) signed: bool,
+}
+
 /// Mutable per-function emission state accumulated while lowering a body.
 #[derive(Default)]
 pub(super) struct EmitState {
     /// Scalarized local SoA references (`&T`, `&Sub`, `&bool` and `&mut` siblings), lazily
     /// allocated on first binding.
     soa_bindings: IndexVec<ValueId, Option<SoaBinding>>,
+    /// Scalarized non-inline `BorrowView`/`RawView` bindings to `split_i64_fields` fields.
+    split_i64_views: IndexVec<ValueId, Option<SplitI64ViewBinding>>,
     /// The inline expression of every value the plan inlined, lazily allocated on first binding.
     exprs: IndexVec<ValueId, Option<Expr>>,
     /// Non-default SSA value representation overlays (virtual sentinels, virtual niche products,
@@ -836,6 +900,14 @@ impl EmitState {
     #[inline]
     pub(super) fn bind_soa(&mut self, v: ValueId, binding: SoaBinding) {
         set_dense_value(&mut self.soa_bindings, v, binding);
+    }
+
+    pub(super) fn split_i64_view(&self, v: ValueId) -> Option<&SplitI64ViewBinding> {
+        self.split_i64_views.get(v).and_then(Option::as_ref)
+    }
+
+    pub(super) fn bind_split_i64_view(&mut self, v: ValueId, binding: SplitI64ViewBinding) {
+        set_dense_value(&mut self.split_i64_views, v, binding);
     }
 
     /// Records a carried 64-bit `*WithOverflow` result `(lo, hi, ovf)` for `v`.
@@ -1250,6 +1322,55 @@ impl<'a> LowerEnv<'a> {
             .is_some_and(|pair| fields.contains(&pair))
     }
 
+    pub fn is_split_i64_field(&self, struct_ty: TypeId, field: u32) -> bool {
+        let fields = &self.heap().split_i64_fields;
+        !fields.is_empty() && fields.contains(&(self.table.peeled(struct_ty), field))
+    }
+
+    pub fn struct_has_split_i64_fields(&self, struct_ty: TypeId) -> bool {
+        let fields = &self.heap().split_i64_fields;
+        if fields.is_empty() {
+            return false;
+        }
+        let peeled = self.table.peeled(struct_ty);
+        fields
+            .range((peeled, 0)..=(peeled, u32::MAX))
+            .next()
+            .is_some()
+    }
+
+    pub fn split_i64_field_keys_for(
+        &self,
+        struct_ty: TypeId,
+        field: u32,
+    ) -> Option<(String, String, bool)> {
+        if !self.is_split_i64_field(struct_ty, field) {
+            return None;
+        }
+        let desc = self.table.field(struct_ty, None, field)?;
+        let key = value::key_name(self.interns, desc.key)?;
+        let signed = i64_pair::i64_signedness(self.table, desc.ty)?;
+        let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
+        Some((k_lo, k_hi, signed))
+    }
+
+    pub fn is_split_i64_ptr(&self, ptr: ValueId) -> bool {
+        let fields = &self.heap().split_i64_fields;
+        if fields.is_empty() {
+            return false;
+        }
+        let Some(def) = self.def_of(ptr) else {
+            return false;
+        };
+        let (OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }) =
+            &def.kind
+        else {
+            return false;
+        };
+        crate::analysis::heap::view_final_struct_field(self.func, self.table, root, path)
+            .is_some_and(|pair| fields.contains(&pair))
+    }
+
     #[inline]
     pub fn is_strict_i32_u32(&self, v: ValueId) -> bool {
         self.value_flags
@@ -1402,16 +1523,37 @@ impl<'a> LowerEnv<'a> {
         crate::plan::pod_flat::PodFlatPlan::flat_byte_shape(self.table, self.pod_flat, ty)
     }
 
+    #[inline]
+    pub fn is_soa_boxed_value(&self, v: ValueId) -> bool {
+        self.value_flags
+            .get(v)
+            .is_some_and(|&f| (f & VF_SOA_BOXED) != 0)
+    }
+
+    #[inline]
+    pub fn is_soa_boxed_cell(&self, cell: CellId) -> bool {
+        !self.soa_boxed_cells.is_empty() && self.soa_boxed_cells.contains(&cell)
+    }
+
+    #[inline]
+    fn flat_plans(&self) -> value::FlatPlans<'_> {
+        value::FlatPlans {
+            pod_flat: self.pod_flat,
+            flat_i64_array: self.flat_i64_array,
+            split_i64_fields: Some(&self.heap().split_i64_fields),
+            soa: self.soa,
+        }
+    }
+
     pub(super) fn clone_value(&self, ty: TypeId, val: Expr) -> Expr {
-        value::clone_expr_with_plans(
+        value::clone_expr_with_flat_plans(
             self.table,
             self.interns,
             ty,
             val,
             self.nested_clone,
             value::ClonePolicy::Speed,
-            self.pod_flat,
-            self.flat_i64_array,
+            self.flat_plans(),
         )
     }
 
@@ -1421,30 +1563,28 @@ impl<'a> LowerEnv<'a> {
         val: Expr,
         policy: value::ClonePolicy,
     ) -> Expr {
-        value::clone_expr_with_plans(
+        value::clone_expr_with_flat_plans(
             self.table,
             self.interns,
             ty,
             val,
             self.nested_clone,
             policy,
-            self.pod_flat,
-            self.flat_i64_array,
+            self.flat_plans(),
         )
     }
 
     pub(super) fn uninit_value(&self, ty: TypeId) -> Expr {
-        value::uninit_with_plans(self.table, ty, self.pod_flat, self.flat_i64_array)
+        value::uninit_with_flat_plans(self.table, ty, self.flat_plans())
     }
 
     pub(super) fn fresh_container_value(&self, ty: TypeId, optimized: bool) -> Option<Expr> {
-        value::fresh_container_for_with_plans(
+        value::fresh_container_for_with_flat_plans(
             self.table,
             self.interns,
             ty,
             optimized,
-            self.pod_flat,
-            self.flat_i64_array,
+            self.flat_plans(),
         )
     }
 
@@ -1454,14 +1594,13 @@ impl<'a> LowerEnv<'a> {
         native_string: bool,
         native_vec: bool,
     ) -> Option<Expr> {
-        value::zero_value_for_heap_with_plans(
+        value::zero_value_for_heap_with_flat_plans(
             self.table,
             self.interns,
             ty,
             native_string,
             native_vec,
-            self.pod_flat,
-            self.flat_i64_array,
+            self.flat_plans(),
         )
     }
 
@@ -1470,13 +1609,12 @@ impl<'a> LowerEnv<'a> {
         ty: TypeId,
         heap: &crate::analysis::heap::HeapPlan,
     ) -> Option<Expr> {
-        value::zero_value_for_heap_plan_with_plans(
+        value::zero_value_for_heap_plan_with_flat_plans(
             self.table,
             self.interns,
             ty,
             heap,
-            self.pod_flat,
-            self.flat_i64_array,
+            self.flat_plans(),
         )
     }
 
@@ -3019,6 +3157,7 @@ impl<'a> JsCx<'a> {
                 target_abi,
                 plans.flat_i64_array,
                 has_i128_limbs.then_some(&i128_analysis.limb_values),
+                &effective_heap.split_i64_fields,
             )
         } else {
             i64_pair::I64FuncAnalysis::default()
@@ -3031,6 +3170,11 @@ impl<'a> JsCx<'a> {
         for &v in &plan.inline {
             set_value_flag(&mut value_flags, v, VF_INLINE);
         }
+        let soa_boxed_cells = plans
+            .soa
+            .filter(|s| !s.is_empty())
+            .map(|soa_plan| compute_soa_boxed(func, table, &mut value_flags, soa_plan))
+            .unwrap_or_default();
         let value_names = if let Some((&last, _)) = plan.names.last_key_value() {
             let mut names = IndexVec::from_elem(None, (last.0 as usize + 1).max(func.values.len()));
             for (&v, name) in &plan.names {
@@ -3105,6 +3249,7 @@ impl<'a> JsCx<'a> {
                 has_int_to_ptr: plans.has_int_to_ptr,
                 soa: plans.soa,
                 pod_flat: plans.pod_flat,
+                rc_cell_ops: plans.rc_cell_ops,
                 flat_i64_array: plans.flat_i64_array,
                 nested_clone,
                 ascii: plans.ascii,
@@ -3134,6 +3279,7 @@ impl<'a> JsCx<'a> {
                 has_i128_limbs,
                 has_ptr_to_int_ops,
                 has_scalar_compare_eq_skipped,
+                soa_boxed_cells,
             },
             state: EmitState::default(),
         }
@@ -3190,6 +3336,20 @@ impl<'a> JsCx<'a> {
     #[cfg(test)]
     pub fn with_soa(mut self, soa: Option<&'a crate::plan::soa_vec::SoaPlan>) -> Self {
         self.env.soa = soa;
+        for f in &mut self.env.value_flags {
+            *f &= !VF_SOA_BOXED;
+        }
+        self.env.soa_boxed_cells = soa
+            .filter(|s| !s.is_empty())
+            .map(|soa_plan| {
+                compute_soa_boxed(
+                    self.env.func,
+                    self.env.table,
+                    &mut self.env.value_flags,
+                    soa_plan,
+                )
+            })
+            .unwrap_or_default();
         self
     }
 
@@ -3732,11 +3892,24 @@ impl<'a> JsCx<'a> {
             }
         }
         let flags = self.env.value_flags.get(v).copied().unwrap_or(0);
-        // Fast path: non-ZST, non-i64, non-i128-limbs, non-inline named SSA value.
-        if (flags & (VF_ZST | VF_I64 | VF_I128_LIMBS | VF_INLINE)) == 0 {
+        // Fast path: non-ZST, non-i64, non-i128-limbs, non-inline, non-SoA-boxed named SSA value.
+        if (flags & (VF_ZST | VF_I64 | VF_I128_LIMBS | VF_INLINE | VF_SOA_BOXED)) == 0 {
             if let Some(name) = self.env.name_of(v) {
                 return Ok(jsast::id(name));
             }
+        }
+        if (flags & VF_SOA_BOXED) != 0 {
+            let name = self.env.name_of(v).ok_or_else(|| {
+                decline(
+                    OpClass::Place,
+                    format!("SoA-boxed value {} has no name in the plan", v.0),
+                )
+            })?;
+            let ty = self.ty_of(v)?;
+            let layout = self
+                .soa_layout(ty)
+                .ok_or_else(|| decline(OpClass::Place, "SoA-boxed value missing SoA layout"))?;
+            return Ok(self.soa_read_elem(layout, jsast::id(name), jsast::num(0)));
         }
         if (flags & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64 {
             let signed = (flags & VF_I64_SIGNED) != 0;

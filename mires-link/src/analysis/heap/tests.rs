@@ -510,12 +510,14 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         raw_field_projected_defs: acc.raw_field_projected.boxed_defs,
         raw_field_projected_non_adt_keys: acc.raw_field_projected.boxed_non_adt_keys,
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: World2Mode::Off,
     };
     assert!(plan.needs_box_tracking(&interns.types, boxed_adt));
     assert!(!plan.needs_box_tracking(&interns.types, plain_adt));
@@ -692,12 +694,14 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         raw_field_projected_defs: acc.raw_field_projected.boxed_defs,
         raw_field_projected_non_adt_keys: acc.raw_field_projected.boxed_non_adt_keys,
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: World2Mode::Off,
     };
     assert!(
         !plan.needs_box_tracking(&interns.types, adt_ty),
@@ -3679,6 +3683,20 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
                     none_variant,
                     some_variant,
                     some_field,
+                }),
+            ),
+            EnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            } => (
+                WireEnumRepr::Tag { fieldless: false },
+                Some(SpecializedEnumRepr::ErrBox {
+                    ok_variant,
+                    ok_field,
+                    err_variant,
+                    err_field,
                 }),
             ),
         };
@@ -9073,4 +9091,22 @@ fn is_rc_or_sync_item_recognizes_alloc_rcs_layout() {
         "my_crate$alloc_raw$h4",
         "my_crate::alloc_raw"
     ));
+}
+
+#[test]
+fn world2_mode_activates_when_raw_alloc_reachable_and_respects_pod_only() {
+    assert_eq!(World2Mode::Off, World2Mode::compute(false, false, false));
+    assert_eq!(World2Mode::Off, World2Mode::compute(false, true, true));
+    assert_eq!(World2Mode::Off, World2Mode::compute(true, false, false));
+    assert_eq!(World2Mode::Off, World2Mode::compute(true, true, false));
+    assert_eq!(World2Mode::Off, World2Mode::compute(true, false, true));
+    assert_eq!(
+        World2Mode::Active { all_raw: false },
+        World2Mode::compute(true, true, true)
+    );
+    assert_eq!(World2Mode::Off.tag(), 0);
+    assert_eq!(World2Mode::Active { all_raw: false }.tag(), 1);
+    assert_eq!(World2Mode::Active { all_raw: true }.tag(), 2);
+    assert!(!World2Mode::Active { all_raw: false }.is_all_raw());
+    assert!(World2Mode::Active { all_raw: true }.is_all_raw());
 }

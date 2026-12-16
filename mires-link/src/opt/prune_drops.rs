@@ -33,10 +33,34 @@ pub fn run<S>(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     heap: &HeapPlan,
 ) -> BTreeSet<JsName> {
+    run_with_extra_noops(table, funcs, heap, &BTreeSet::new())
+}
+
+/// Like [`run`], also seeding `extra_noop_drops` (e.g. `rcfree` / `cell_form` no-op drop glues
+/// committed by `plan::rc_cell`) into the coinductive no-op fixpoint.
+pub fn run_with_extra_noops<S>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    heap: &HeapPlan,
+    extra_noop_drops: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
     let pruner = DropPruner::new(table, heap);
     let mut modified = BTreeSet::new();
-    let noop_funcs = if pruner.enabled() {
-        let direct_noop = pruner.clear_direct_noops(funcs, &mut modified);
+    let noop_funcs = if pruner.enabled() || !extra_noop_drops.is_empty() {
+        let mut direct_noop = pruner.clear_direct_noops(funcs, &mut modified);
+        for name in extra_noop_drops {
+            if let Some(Ok(func)) = funcs.get_mut(name) {
+                let interns = table.get(name).and_then(|i| i.jir.interns());
+                if let Some((verified, ())) = verify_mutated_func(func, interns, |candidate| {
+                    clear_to_empty_return(candidate);
+                    Some(())
+                }) {
+                    *func = verified;
+                    modified.insert(name.clone());
+                }
+            }
+            direct_noop.insert(name.clone());
+        }
         let noop_funcs = pruner.solve_coinductive_noops(funcs, direct_noop, &mut modified);
         if !noop_funcs.is_empty() {
             pruner.rewrite_noop_drop_sites(funcs, &noop_funcs, &mut modified);

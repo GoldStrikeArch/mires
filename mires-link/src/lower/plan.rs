@@ -296,6 +296,9 @@ pub struct Plan {
     pub scrutinees: BTreeMap<RBlockId, RScrut>,
     /// `Discriminant` values that read a tagged enum's tag rather than its number.
     pub tag_values: BTreeSet<ValueId>,
+    /// `ErrBox` `Err(e)` `Aggregate` results that reuse an existing `ErrBox` source value directly
+    /// (zero-allocation `?` propagation without re-boxing `new $er(e)`).
+    pub reuse_err_sources: BTreeMap<ValueId, ValueId>,
     /// Cells that hold an entry parameter, with the parameter value: the cell and the parameter
     /// share a name and the entry `CellAlloc`+`CellStore` is the prelude rebinding.
     pub param_cells: BTreeMap<CellId, ValueId>,

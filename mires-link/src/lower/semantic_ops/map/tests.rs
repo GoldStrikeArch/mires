@@ -932,6 +932,20 @@ fn mk_option(interns: &mut Interns, id: u128, payload: TypeId, repr: EnumRepr) -
                 },
             ),
         ),
+        EnumRepr::ErrBox {
+            ok_variant,
+            ok_field,
+            err_variant,
+            err_field,
+        } => (
+            mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+            Some(mires_object::jir::types::SpecializedEnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            }),
+        ),
     };
     opt.js.enum_repr = Some(wire_repr);
     interns.types.insert(opt);

@@ -67,10 +67,11 @@ pub use addr_free::AddrFreeRefParams;
 pub use boxes::direct_ref_copy_one_casts_with_pod_flat;
 pub use containers::{
     drop_targets_native_string, drop_targets_noop_native_vec, filter_smi_u32_fields_post_ssa,
-    global_vec_elem_ty, is_direct_global_vec_ty, is_global_vec_drop_glue, is_global_vec_ty,
-    is_noop_global_vec_drop_glue, is_string_drop_glue, is_unsafe_cell_descriptor, is_vec_len_field,
-    native_vec_drop_glue_elem, native_vec_ta_kind, peeled_typed_array_kind,
-    ta_zero_is_numeric_zero, ty_effectively_needs_drop, view_final_struct_field,
+    filter_split_i64_fields_post_ssa, global_vec_elem_ty, is_direct_global_vec_ty,
+    is_global_vec_drop_glue, is_global_vec_ty, is_noop_global_vec_drop_glue, is_string_drop_glue,
+    is_unsafe_cell_descriptor, is_vec_len_field, native_vec_drop_glue_elem, native_vec_ta_kind,
+    peeled_typed_array_kind, ta_zero_is_numeric_zero, ty_effectively_needs_drop,
+    view_final_struct_field,
 };
 
 use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
@@ -236,6 +237,58 @@ impl TypedHeapMode {
     }
 }
 
+/// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum World2Mode {
+    /// Pure World-1 managed heap (zero `13_world2_heap.js` footprint).
+    #[default]
+    Off,
+    /// World-2 active: `all_raw: false` marks mixed-region / raw-memory workloads;
+    /// `all_raw: true` activates the fixed-length linear `ArrayBuffer` heap via
+    /// `__rt.w2_set_all_raw(true)` at module init.
+    Active { all_raw: bool },
+}
+
+impl World2Mode {
+    pub(crate) fn compute(
+        default_allocator_opt: bool,
+        non_rc_raw_alloc: bool,
+        has_int_to_ptr: bool,
+    ) -> Self {
+        if let Ok(val) = std::env::var("MIRES_WORLD2_RAW") {
+            let trimmed = val.trim();
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                return Self::Active { all_raw: true };
+            }
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                return Self::Off;
+            }
+            if trimmed.eq_ignore_ascii_case("pod") {
+                return Self::Active { all_raw: false };
+            }
+        }
+        if default_allocator_opt && non_rc_raw_alloc && has_int_to_ptr {
+            Self::Active { all_raw: false }
+        } else {
+            Self::Off
+        }
+    }
+
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Active { all_raw: false } => 1,
+            Self::Active { all_raw: true } => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn is_all_raw(self) -> bool {
+        matches!(self, Self::Active { all_raw: true })
+    }
+}
+
 /// Whole-program heap and `_boxes` tracking plan passed into JIR-to-JS lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapPlan {
@@ -244,6 +297,8 @@ pub struct HeapPlan {
     pub typed_heap_enabled: bool,
     /// Whole-program 3-state Tier-A typed-heap mode (`Off` / `BlkRegistered` / `Unregistered`).
     pub typed_heap_mode: TypedHeapMode,
+    /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
+    pub world2_mode: World2Mode,
     /// Whether universal native `{ s, cap }` `String` is active (`opts.is_optimized()` + `js-str=bytes`,
     /// proven zero direct `.vec` / `Aggregate` / `Transmute` access to `String` internals).
     pub native_string_enabled: bool,
@@ -285,6 +340,9 @@ pub struct HeapPlan {
     /// Internal multi-field struct `(peeled_struct_ty, field_idx)` `u32` fields stored as
     /// signed `Int32` (V8 Smi) under `ReleaseSpeed`.
     pub smi_u32_fields: BTreeSet<(TypeId, u32)>,
+    /// Internal struct `(peeled_struct_ty, field_idx)` `i64`/`u64` fields split into `(f$lo, f$hi)`
+    /// signed-`Int32` properties on the JS struct object.
+    pub split_i64_fields: BTreeSet<(TypeId, u32)>,
     /// Global non-ZST, non-TypedArray `Vec<T, Global>` types (`table.peeled(vec_ty)`) whose
     /// `v.buf` is proven to stay a dense `PACKED_ELEMENTS` JS `Array` with `v.buf.length === v.len`
     /// everywhere (never observes `.capacity()`, raw pointers `as_ptr`/`as_mut_ptr`,
@@ -316,6 +374,7 @@ pub struct HeapPlan {
 pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     typed_heap_enabled: false,
     typed_heap_mode: TypedHeapMode::Off,
+    world2_mode: World2Mode::Off,
     native_string_enabled: false,
     string_capacity_observed: true,
     native_vec_enabled: false,
@@ -330,6 +389,7 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     raw_field_projected_defs: BTreeSet::new(),
     raw_field_projected_non_adt_keys: BTreeSet::new(),
     smi_u32_fields: BTreeSet::new(),
+    split_i64_fields: BTreeSet::new(),
     packed_arr_vec_types: BTreeSet::new(),
     fat_str: false,
     identity_free_array_params: BTreeMap::new(),
@@ -886,8 +946,13 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                 } else {
                     (BTreeMap::new(), BTreeMap::new())
                 };
-            let mut analysis =
-                reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec, typed_heap_mode);
+            let mut analysis = reach.finalize_plan(FinalizePlanInput {
+                default_opt,
+                eff_non_rc_raw_alloc,
+                native_string_enabled: next_string,
+                native_vec_enabled: next_vec,
+                typed_heap_mode,
+            });
             analysis.plan.identity_free_array_params = identity_free_array_params;
             analysis.windowed_chunk_slice_params = windowed_chunk_slice_params;
             return analysis;
@@ -1078,14 +1143,23 @@ pub(super) struct ReachOutcome {
     addr_free_ref_params: AddrFreeRefParams,
 }
 
+struct FinalizePlanInput {
+    default_opt: bool,
+    eff_non_rc_raw_alloc: bool,
+    native_string_enabled: bool,
+    native_vec_enabled: bool,
+    typed_heap_mode: TypedHeapMode,
+}
+
 impl ReachOutcome {
-    fn finalize_plan(
-        self,
-        eff_non_rc_raw_alloc: bool,
-        native_string_enabled: bool,
-        native_vec_enabled: bool,
-        typed_heap_mode: TypedHeapMode,
-    ) -> HeapAnalysis {
+    fn finalize_plan(self, input: FinalizePlanInput) -> HeapAnalysis {
+        let FinalizePlanInput {
+            default_opt,
+            eff_non_rc_raw_alloc,
+            native_string_enabled,
+            native_vec_enabled,
+            typed_heap_mode,
+        } = input;
         let effective_raw_alloc =
             RawAllocReach::from_flags(self.raw_alloc_reach.any(), eff_non_rc_raw_alloc);
         let boxes = self.box_acc.finalize(BoxFinalizeCtx {
@@ -1105,11 +1179,15 @@ impl ReachOutcome {
         let (all_adts_boxed, boxed_defs) = boxes.boxed_defs.into_parts();
         let (all_non_adt_boxed, boxed_non_adt_keys) = boxes.boxed_non_adt_keys.into_parts();
         let (all_zst_fields_observed, observed_zst_fields) = boxes.observed_zst_fields.into_parts();
+        let has_int_to_ptr = self.has_int_to_ptr || self.has_fallback_fn;
+        let world2_mode =
+            World2Mode::compute(default_opt, effective_raw_alloc.non_rc(), has_int_to_ptr);
         debug_assert_eq!(self.typed_heap_enabled, typed_heap_mode.is_unregistered());
         HeapAnalysis {
             plan: HeapPlan {
                 typed_heap_enabled: typed_heap_mode.is_unregistered(),
                 typed_heap_mode,
+                world2_mode,
                 native_string_enabled,
                 string_capacity_observed: self.native_str_capacity_reachable
                     || self.native_str_into_bytes_reachable
@@ -1126,6 +1204,7 @@ impl ReachOutcome {
                 raw_field_projected_defs: boxes.raw_field_projected_defs,
                 raw_field_projected_non_adt_keys: boxes.raw_field_projected_non_adt_keys,
                 smi_u32_fields: BTreeSet::new(),
+                split_i64_fields: BTreeSet::new(),
                 packed_arr_vec_types,
                 fat_str: self.fat_str,
                 identity_free_array_params: BTreeMap::new(),
@@ -1136,7 +1215,7 @@ impl ReachOutcome {
             typed_heap_mode,
             plain_box_only: boxes.plain_box_only,
             windowed_chunk_slice_params: BTreeMap::new(),
-            has_int_to_ptr: self.has_int_to_ptr || self.has_fallback_fn,
+            has_int_to_ptr,
         }
     }
 }

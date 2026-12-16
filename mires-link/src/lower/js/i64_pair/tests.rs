@@ -3400,6 +3400,7 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
                 }
             }
             let carried = std::collections::BTreeMap::new();
+            let empty_split = std::collections::BTreeSet::new();
             analyze_i64_function(
                 func,
                 &plan,
@@ -3410,6 +3411,7 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
                 None,
                 None,
                 None,
+                &empty_split,
             )
         };
 
@@ -4893,6 +4895,7 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
                 }
             }
         }
+        let empty_split = std::collections::BTreeSet::new();
         let analysis = analyze_i64_function_with_flat(
             &func,
             &plan,
@@ -4904,6 +4907,7 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
             None,
             Some(&flat_plan),
             None,
+            &empty_split,
         );
         assert!(
             !analysis

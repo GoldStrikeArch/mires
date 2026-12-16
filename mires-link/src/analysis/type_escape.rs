@@ -217,12 +217,10 @@ impl TypeEscapeFlags {
         Self(Self::ENUM_PINNED.0 | Self::STATIC_INIT.0 | Self::TRANSMUTED.0);
 
     /// Whole-program item-boundary flags that disqualify a candidate element type from SoA.
+    /// `VTABLE_CONCRETE` is audited per-vtable by `soa_vec::discover::audit_vtable_items` so
+    /// outer structs containing SoA fields can implement `dyn Trait`.
     pub(crate) const SOA_BOUNDARY_DISQUALIFIED: Self = Self(
-        Self::EXPORTED.0
-            | Self::HOST_BOUNDARY.0
-            | Self::VTABLE_CONCRETE.0
-            | Self::STATIC_INIT.0
-            | Self::UNLOWERED_REF.0,
+        Self::EXPORTED.0 | Self::HOST_BOUNDARY.0 | Self::STATIC_INIT.0 | Self::UNLOWERED_REF.0,
     );
 
     #[inline]
@@ -1124,9 +1122,8 @@ mod tests {
 
         assert!(!TypeEscapeFlags::STATIC_INIT.intersects(TypeEscapeFlags::ENUM_PINNED));
         assert!(TypeEscapeFlags::STATIC_INIT.intersects(TypeEscapeFlags::SMI_DISQUALIFIED));
-        assert!(
-            TypeEscapeFlags::VTABLE_CONCRETE.intersects(TypeEscapeFlags::SOA_BOUNDARY_DISQUALIFIED)
-        );
+        assert!(!TypeEscapeFlags::VTABLE_CONCRETE
+            .intersects(TypeEscapeFlags::SOA_BOUNDARY_DISQUALIFIED));
     }
 
     #[test]

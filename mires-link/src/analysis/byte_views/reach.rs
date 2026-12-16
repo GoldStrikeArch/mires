@@ -305,40 +305,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
     }
 }
 
-/// Intrinsics that `lower::js::intrinsics` unconditionally lowers natively in both dev and
-/// optimized builds without ever emitting a call to their MIR `fallback` body (e.g.
-/// `typed_swap_nonoverlapping` -> `typed_swap()`, whose dead libcore fallback is
-/// `core::ptr::swap_nonoverlapping` -> `swap_nonoverlapping_bytes`).
-pub(crate) fn intrinsic_never_uses_fallback(name: &str) -> bool {
-    matches!(
-        name,
-        "typed_swap_nonoverlapping"
-            | "read_via_copy"
-            | "volatile_load"
-            | "unaligned_volatile_load"
-            | "write_via_move"
-            | "volatile_store"
-            | "unaligned_volatile_store"
-            | "nontemporal_store"
-            | "copy"
-            | "copy_nonoverlapping"
-            | "volatile_copy_memory"
-            | "volatile_copy_nonoverlapping_memory"
-            | "write_bytes"
-            | "volatile_set_memory"
-            | "compare_bytes"
-            | "raw_eq"
-            | "offset"
-            | "arith_offset"
-            | "ptr_offset_from"
-            | "ptr_offset_from_unsigned"
-            | "ptr_metadata"
-            | "aggregate_raw_ptr"
-            | "slice_get_unchecked"
-            | "transmute"
-            | "transmute_unchecked"
-    )
-}
+pub(crate) use mires_object::jir::semantic::intrinsic_never_uses_fallback;
 
 pub(crate) fn collect_reachable_items<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,

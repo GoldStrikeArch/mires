@@ -871,6 +871,7 @@ fn solve_stage1_full_with_mode(
 
     if globals.byte_views.mode() != ByteViewMode::RawByteDerefs {
         globals.heap.smi_u32_fields = enum_repr.smi_u32_fields.clone();
+        globals.heap.split_i64_fields = enum_repr.split_i64_fields.clone();
     }
 
     // Bounded whole-program B1 eligibility (`native_types`, `FatStrRegion`, `SoaPlan`).
@@ -3187,6 +3188,7 @@ fn hash_global_flags(hasher: &mut Hasher128, globals: &GlobalDecisions) {
         u8::from(globals.track_panic_unwind),
         bv_tag,
         typed_mode_tag,
+        heap.world2_mode.tag(),
         u8::from(heap.typed_heap_enabled),
         u8::from(heap.native_vec_enabled),
         u8::from(heap.native_string_enabled),

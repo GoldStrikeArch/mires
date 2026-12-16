@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
-use mires_jir_ssa::repr::{Func, Op, OpKind, RBlockId, RCallee, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
@@ -12,7 +12,7 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
 
-use crate::analysis::dataflow::{solve_ssa_dataflow, DataflowState, ValueTransfer};
+use crate::analysis::dataflow::{solve_ssa_dataflow, DataflowState, SsaFlowGraph, ValueTransfer};
 use crate::analysis::graph::Lattice;
 use crate::analysis::std_index::{visit_const_fn_names, visit_const_tree};
 use crate::item::{JsName, LinkItem};
@@ -263,8 +263,10 @@ fn is_str_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-/// Iterative Tarjan SCC over reachable CFG blocks returning which blocks belong to a cycle.
-fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
+/// Iterative Tarjan SCC over reachable CFG blocks returning per-block loop SCC ids
+/// (`Some(scc_idx)` iff the block belongs to a cycle of size > 1 or has a self-loop) together
+/// with the total number of loop SCCs.
+fn compute_loop_sccs(func: &Func, reached: &[RBlockId]) -> (Vec<Option<u32>>, u32) {
     let n = func.blocks.len();
     let mut is_reached = vec![false; n];
     for &b in reached {
@@ -275,9 +277,11 @@ fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
     let mut index = vec![u32::MAX; n];
     let mut lowlink = vec![0u32; n];
     let mut on_stack = vec![false; n];
+    let mut has_self_loop = vec![false; n];
     let mut tarjan_stack: Vec<usize> = Vec::new();
-    let mut in_loop = vec![false; n];
+    let mut scc_id: Vec<Option<u32>> = vec![None; n];
     let mut next_index = 0u32;
+    let mut next_scc = 0u32;
 
     // Iterative DFS frame: `(block_idx, succs, next_succ_pos)`.
     let mut dfs: Vec<(usize, Vec<usize>, usize)> = Vec::new();
@@ -291,13 +295,13 @@ fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
         next_index += 1;
         tarjan_stack.push(start);
         on_stack[start] = true;
-        let succs: Vec<usize> = func.blocks[start_b]
-            .term
-            .edges()
-            .into_iter()
-            .map(|(t, _)| t.0 as usize)
-            .filter(|&t| t < n && is_reached[t])
-            .collect();
+        let mut succs = Vec::new();
+        func.blocks[start_b].term.for_each_succ(|t| {
+            let ti = t.0 as usize;
+            if ti < n && is_reached[ti] {
+                succs.push(ti);
+            }
+        });
         dfs.push((start, succs, 0));
 
         while let Some((v, succs, pos)) = dfs.last_mut() {
@@ -306,7 +310,7 @@ fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
                 let w = succs[*pos];
                 *pos += 1;
                 if w == v {
-                    in_loop[v] = true;
+                    has_self_loop[v] = true;
                 }
                 if index[w] == u32::MAX {
                     index[w] = next_index;
@@ -314,13 +318,13 @@ fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
                     next_index += 1;
                     tarjan_stack.push(w);
                     on_stack[w] = true;
-                    let w_succs: Vec<usize> = func.blocks[RBlockId(w as u32)]
-                        .term
-                        .edges()
-                        .into_iter()
-                        .map(|(t, _)| t.0 as usize)
-                        .filter(|&t| t < n && is_reached[t])
-                        .collect();
+                    let mut w_succs = Vec::new();
+                    func.blocks[RBlockId(w as u32)].term.for_each_succ(|t| {
+                        let ti = t.0 as usize;
+                        if ti < n && is_reached[ti] {
+                            w_succs.push(ti);
+                        }
+                    });
                     dfs.push((w, w_succs, 0));
                 } else if on_stack[w] {
                     lowlink[v] = lowlink[v].min(index[w]);
@@ -335,9 +339,11 @@ fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
                             break;
                         }
                     }
-                    if scc.len() > 1 {
+                    if scc.len() > 1 || (scc.len() == 1 && has_self_loop[scc[0]]) {
+                        let id = next_scc;
+                        next_scc += 1;
                         for w in scc {
-                            in_loop[w] = true;
+                            scc_id[w] = Some(id);
                         }
                     }
                 }
@@ -349,12 +355,674 @@ fn compute_loop_blocks(func: &Func, reached: &[RBlockId]) -> Vec<bool> {
             }
         }
     }
-    in_loop
+    (scc_id, next_scc)
 }
 
-/// Detects non-stdlib byte-oriented `&str` parsers/scanners that perform both dynamic `&str`
-/// subslicing and `&str -> &[u8]` (`str::as_bytes`) conversions across a loop, where primitive
-/// JS-string `&str` lowering incurs quadratic byte-copying / `SlicedString` comparison overhead.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+enum LoopStrSubslice {
+    #[default]
+    None,
+    /// Derived from a dynamic `&str` subslice produced inside the loop within the current
+    /// iteration.
+    InLoop,
+    /// Carried across a loop back-edge (via a back-edge block parameter or a persistent
+    /// `Cell`/`&mut` write reaching a read across a back-edge) into a subsequent iteration.
+    LoopCarried,
+}
+
+impl LoopStrSubslice {
+    fn join_from(&mut self, incoming: Self) -> bool {
+        if incoming > *self {
+            *self = incoming;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn root_key(root: Root) -> (u8, u32) {
+    match root {
+        Root::Cell(c) => (0, c.0),
+        Root::Value(v) => (1, v.0),
+    }
+}
+
+fn is_str_to_u8_slice_cast(op: &Op, ty_table: &TypeTable) -> Option<ValueId> {
+    match &op.kind {
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr | CastKind::Transmute,
+            v,
+            from,
+            to,
+        } if is_const_str_ref(ty_table, *from) && is_u8_slice_ref_or_ptr(ty_table, *to) => Some(*v),
+        _ => None,
+    }
+}
+
+fn is_dynamic_str_subslice_op(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    ty_table: &TypeTable,
+) -> bool {
+    match &op.kind {
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr | CastKind::Transmute,
+            from,
+            to,
+            ..
+        } => is_u8_slice_ref_or_ptr(ty_table, *from) && is_str_ref_or_ptr(ty_table, *to),
+        OpKind::SliceView { .. } => op
+            .result
+            .and_then(|res| func.ty(res))
+            .is_some_and(|r_ty| is_str_ref_or_ptr(ty_table, r_ty)),
+        OpKind::Call {
+            semantic:
+                CallSemantic::Standard(
+                    StandardOperation::StrIndex
+                    | StandardOperation::StrGet
+                    | StandardOperation::StrSliceUnchecked
+                    | StandardOperation::StrTrim
+                    | StandardOperation::StrTrimStart
+                    | StandardOperation::StrTrimEnd
+                    | StandardOperation::StrStripPrefix
+                    | StandardOperation::StrStripSuffix,
+                ),
+            ..
+        } => true,
+        OpKind::Intrinsic { name, args, .. } => {
+            interns.str(*name) == Some("transmute")
+                && args
+                    .first()
+                    .and_then(|a| func.ty(*a))
+                    .is_some_and(|a_ty| is_u8_slice_ref_or_ptr(ty_table, a_ty))
+                && op
+                    .result
+                    .and_then(|res| func.ty(res))
+                    .is_some_and(|r_ty| is_str_ref_or_ptr(ty_table, r_ty))
+        }
+        _ => false,
+    }
+}
+
+fn ty_carries_str_subslice(
+    table: &TypeTable,
+    ty: TypeId,
+    cache: &mut BTreeMap<TypeId, bool>,
+) -> bool {
+    fn walk(table: &TypeTable, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+        let peeled = table.peeled(ty);
+        if is_str_ref_or_ptr(table, peeled) {
+            return true;
+        }
+        if !seen.insert(peeled) {
+            return false;
+        }
+        let Some(desc) = table.get(peeled) else {
+            return false;
+        };
+        let found = match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                walk(table, *pointee, seen)
+            }
+            TypeKind::Tuple(elems) => elems.iter().any(|&e| walk(table, e, seen)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                walk(table, *element, seen)
+            }
+            TypeKind::Adt { kind, .. } => {
+                if is_owned_string(table, peeled) {
+                    false
+                } else {
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            fields.iter().any(|f| walk(table, f.ty, seen))
+                        }
+                        AdtKind::Enum { variants, .. } => variants
+                            .iter()
+                            .any(|v| v.fields.iter().any(|f| walk(table, f.ty, seen))),
+                        AdtKind::Opaque => false,
+                    }
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                upvars.iter().any(|&u| walk(table, u, seen))
+            }
+            TypeKind::Coroutine(coro) => coro
+                .upvars
+                .iter()
+                .copied()
+                .chain(coro.saved_locals.iter().map(|s| s.ty))
+                .any(|u| walk(table, u, seen)),
+            _ => false,
+        };
+        seen.remove(&peeled);
+        found
+    }
+
+    let peeled = table.peeled(ty);
+    if let Some(&cached) = cache.get(&peeled) {
+        return cached;
+    }
+    let mut seen = BTreeSet::new();
+    let res = walk(table, peeled, &mut seen);
+    cache.insert(peeled, res);
+    res
+}
+
+struct ByteLoopAnalyzer<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    flow: &'a SsaFlowGraph,
+    scc_id: Vec<Option<u32>>,
+    rpo_pos: Vec<u32>,
+    copy_move_origin: Vec<ValueId>,
+    def_cell_load: Vec<Option<CellId>>,
+    whole_root_ptr: Vec<Option<Root>>,
+    param_owner: Vec<Option<(RBlockId, usize)>>,
+    ty_str_cache: BTreeMap<TypeId, bool>,
+    reach_cache: BTreeMap<(RBlockId, usize, u8, u32), bool>,
+}
+
+impl<'a> ByteLoopAnalyzer<'a> {
+    fn new(af: &'a ActiveFunc<'a>, scc_id: Vec<Option<u32>>, rpo_pos: Vec<u32>) -> Self {
+        let func = af.func;
+        let flow = &af.facts.flow;
+        let n_vals = func.values.len();
+        let mut direct_copy: Vec<Option<ValueId>> = vec![None; n_vals];
+        let mut raw_cell_load: Vec<Option<CellId>> = vec![None; n_vals];
+        let mut raw_whole_ptr: Vec<Option<Root>> = vec![None; n_vals];
+        let mut param_owner: Vec<Option<(RBlockId, usize)>> = vec![None; n_vals];
+
+        for &b_idx in flow.reached_blocks() {
+            let block = &func.blocks[b_idx];
+            for (pi, &p) in block.params.iter().enumerate() {
+                if let Some(slot) = param_owner.get_mut(p.0 as usize) {
+                    *slot = Some((b_idx, pi));
+                }
+            }
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                let r_i = res.0 as usize;
+                if r_i >= n_vals {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(v) | OpKind::Move(v) => direct_copy[r_i] = Some(*v),
+                    OpKind::CellLoad(c) => raw_cell_load[r_i] = Some(*c),
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                        if (path.is_empty() && matches!(root, Root::Cell(_)))
+                            || (matches!(root, Root::Value(_))
+                                && path.as_slice() == [Proj::Deref]) =>
+                    {
+                        raw_whole_ptr[r_i] = Some(*root);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut copy_move_origin: Vec<ValueId> = (0..n_vals).map(|i| ValueId(i as u32)).collect();
+        for (i, origin) in copy_move_origin.iter_mut().enumerate() {
+            let mut cur = ValueId(i as u32);
+            for _ in 0..32 {
+                match direct_copy.get(cur.0 as usize).copied().flatten() {
+                    Some(next) if next != cur => cur = next,
+                    _ => break,
+                }
+            }
+            *origin = cur;
+        }
+
+        let mut def_cell_load = vec![None; n_vals];
+        let mut whole_root_ptr = vec![None; n_vals];
+        for i in 0..n_vals {
+            let orig = copy_move_origin[i].0 as usize;
+            def_cell_load[i] = raw_cell_load.get(orig).copied().flatten();
+            whole_root_ptr[i] = raw_whole_ptr.get(orig).copied().flatten().map(|r| match r {
+                Root::Cell(c) => Root::Cell(c),
+                Root::Value(v) => {
+                    Root::Value(copy_move_origin.get(v.0 as usize).copied().unwrap_or(v))
+                }
+            });
+        }
+
+        Self {
+            func,
+            interns: af.interns,
+            flow,
+            scc_id,
+            rpo_pos,
+            copy_move_origin,
+            def_cell_load,
+            whole_root_ptr,
+            param_owner,
+            ty_str_cache: BTreeMap::new(),
+            reach_cache: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn canonical_val(&self, v: ValueId) -> ValueId {
+        self.copy_move_origin
+            .get(v.0 as usize)
+            .copied()
+            .unwrap_or(v)
+    }
+
+    fn resolve_root(&self, mut v: ValueId) -> Root {
+        for _ in 0..32 {
+            v = self.canonical_val(v);
+            if let Some(c) = self.def_cell_load.get(v.0 as usize).copied().flatten() {
+                return Root::Cell(c);
+            }
+            match self.flow.alias(v) {
+                Some(Root::Cell(c)) => return Root::Cell(c),
+                Some(Root::Value(next)) => {
+                    let next = self.canonical_val(next);
+                    if next == v {
+                        return Root::Value(v);
+                    }
+                    v = next;
+                }
+                None => return Root::Value(v),
+            }
+        }
+        Root::Value(v)
+    }
+
+    fn resolve_root_from_root(&self, root: Root) -> Root {
+        match root {
+            Root::Cell(c) => Root::Cell(c),
+            Root::Value(v) => self.resolve_root(v),
+        }
+    }
+
+    fn val_ty_carries_str(&mut self, v: ValueId) -> bool {
+        let Some(ty) = self.func.ty(v) else {
+            return false;
+        };
+        ty_carries_str_subslice(&self.interns.types, ty, &mut self.ty_str_cache)
+    }
+
+    fn ty_carries_str(&mut self, ty: TypeId) -> bool {
+        ty_carries_str_subslice(&self.interns.types, ty, &mut self.ty_str_cache)
+    }
+
+    /// Returns whether a write to `target_root` at `(write_block, write_op_idx)` inside
+    /// `target_scc` can reach a read of `target_root` inside `target_scc` after crossing a DFS
+    /// back-edge (`rpo_pos[succ] <= rpo_pos[b]`) without first being killed by an unconditional
+    /// overwrite or fresh allocation.
+    fn write_reaches_read_across_back_edge(
+        &mut self,
+        target_scc: u32,
+        write_block: RBlockId,
+        write_op_idx: usize,
+        target_root: Root,
+    ) -> bool {
+        let (rk_tag, rk_id) = root_key(target_root);
+        let key = (write_block, write_op_idx, rk_tag, rk_id);
+        if let Some(&cached) = self.reach_cache.get(&key) {
+            return cached;
+        }
+
+        let target_param = match target_root {
+            Root::Value(r) => self.param_owner.get(r.0 as usize).copied().flatten(),
+            Root::Cell(_) => None,
+        };
+        let mut visited_whole = vec![[false; 2]; self.func.blocks.len()];
+        let mut worklist: Vec<(RBlockId, usize, bool)> =
+            vec![(write_block, write_op_idx + 1, false)];
+        let mut reached_read = false;
+
+        while let Some((b, start_op, crossed)) = worklist.pop() {
+            let mut killed = false;
+            for op in self.func.blocks[b].all_ops().skip(start_op) {
+                let is_read = match target_root {
+                    Root::Cell(c) => match &op.kind {
+                        OpKind::CellLoad(cell) => *cell == c,
+                        OpKind::Deref(ptr) => self.resolve_root(*ptr) == Root::Cell(c),
+                        OpKind::Field { base, .. } => {
+                            self.def_cell_load.get(base.0 as usize).copied().flatten() == Some(c)
+                        }
+                        _ => false,
+                    },
+                    Root::Value(r) => match &op.kind {
+                        OpKind::Deref(ptr) => self.resolve_root(*ptr) == Root::Value(r),
+                        OpKind::Field { base, .. } => {
+                            self.canonical_val(*base) == r
+                                || self.resolve_root(*base) == Root::Value(r)
+                        }
+                        _ => false,
+                    },
+                };
+                if is_read && crossed {
+                    reached_read = true;
+                    break;
+                }
+
+                let is_kill = match target_root {
+                    Root::Cell(c) => match &op.kind {
+                        OpKind::CellAlloc(cell) | OpKind::CellStore { cell, .. } => *cell == c,
+                        OpKind::StoreThrough { ptr, .. } => {
+                            self.whole_root_ptr.get(ptr.0 as usize).copied().flatten()
+                                == Some(Root::Cell(c))
+                        }
+                        _ => false,
+                    },
+                    Root::Value(r) => {
+                        op.result == Some(r)
+                            || matches!(
+                                &op.kind,
+                                OpKind::StoreThrough { ptr, .. }
+                                    if self.canonical_val(*ptr) == r
+                                        || self.whole_root_ptr.get(ptr.0 as usize).copied().flatten()
+                                            == Some(Root::Value(r))
+                            )
+                    }
+                };
+                if is_kill {
+                    killed = true;
+                    break;
+                }
+            }
+            if reached_read {
+                break;
+            }
+            if killed {
+                continue;
+            }
+
+            let b_rpo = self.rpo_pos[b.0 as usize];
+            self.func.blocks[b].term.for_each_target(|target| {
+                let succ = target.block;
+                let si = succ.0 as usize;
+                if self.scc_id.get(si).copied().flatten() != Some(target_scc) {
+                    return;
+                }
+                if let (Some((pb, pi)), Root::Value(r)) = (target_param, target_root) {
+                    if succ == pb
+                        && !target
+                            .args
+                            .get(pi)
+                            .is_some_and(|&arg| self.canonical_val(arg) == r)
+                    {
+                        return;
+                    }
+                }
+                let next_crossed = crossed || self.rpo_pos[si] <= b_rpo;
+                let ci = usize::from(next_crossed);
+                if !visited_whole[si][ci] {
+                    visited_whole[si][ci] = true;
+                    worklist.push((succ, 0, next_crossed));
+                }
+            });
+        }
+
+        self.reach_cache.insert(key, reached_read);
+        reached_read
+    }
+
+    fn scc_has_loop_carried_subslice_as_bytes(
+        &mut self,
+        target_scc: u32,
+        blocks: &[RBlockId],
+    ) -> bool {
+        let mut val_state = vec![LoopStrSubslice::None; self.func.values.len()];
+        let mut cell_state = vec![LoopStrSubslice::None; self.func.cells.len()];
+
+        loop {
+            let mut changed = false;
+            for &b_idx in blocks {
+                let block = &self.func.blocks[b_idx];
+                for (o_idx, op) in block.all_ops().enumerate() {
+                    // 1. Propagate writes into cells and external `&mut`/indirect roots.
+                    match &op.kind {
+                        OpKind::CellStore { cell, v } => {
+                            let incoming = val_state[v.0 as usize];
+                            if incoming >= LoopStrSubslice::InLoop {
+                                let next = if incoming == LoopStrSubslice::LoopCarried
+                                    || self.write_reaches_read_across_back_edge(
+                                        target_scc,
+                                        b_idx,
+                                        o_idx,
+                                        Root::Cell(*cell),
+                                    ) {
+                                    LoopStrSubslice::LoopCarried
+                                } else {
+                                    LoopStrSubslice::InLoop
+                                };
+                                changed |= cell_state[cell.0 as usize].join_from(next);
+                            }
+                        }
+                        OpKind::StoreThrough { ptr, v } => {
+                            let incoming = val_state[v.0 as usize];
+                            if incoming >= LoopStrSubslice::InLoop {
+                                let root = self.resolve_root(*ptr);
+                                let next = if incoming == LoopStrSubslice::LoopCarried
+                                    || self.write_reaches_read_across_back_edge(
+                                        target_scc, b_idx, o_idx, root,
+                                    ) {
+                                    LoopStrSubslice::LoopCarried
+                                } else {
+                                    LoopStrSubslice::InLoop
+                                };
+                                match root {
+                                    Root::Cell(c) => {
+                                        changed |= cell_state[c.0 as usize].join_from(next);
+                                    }
+                                    Root::Value(r) => {
+                                        changed |= val_state[r.0 as usize].join_from(next);
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::SetField { base, v, .. } => {
+                            let incoming = val_state[v.0 as usize];
+                            if incoming >= LoopStrSubslice::InLoop && self.val_ty_carries_str(*base)
+                            {
+                                let canon = self.canonical_val(*base);
+                                let val_root = Root::Value(canon);
+                                let next_val = if incoming == LoopStrSubslice::LoopCarried
+                                    || self.write_reaches_read_across_back_edge(
+                                        target_scc, b_idx, o_idx, val_root,
+                                    ) {
+                                    LoopStrSubslice::LoopCarried
+                                } else {
+                                    LoopStrSubslice::InLoop
+                                };
+                                changed |= val_state[canon.0 as usize].join_from(next_val);
+                                if let Some(c) =
+                                    self.def_cell_load.get(base.0 as usize).copied().flatten()
+                                {
+                                    let next_cell = if incoming == LoopStrSubslice::LoopCarried
+                                        || self.write_reaches_read_across_back_edge(
+                                            target_scc,
+                                            b_idx,
+                                            o_idx,
+                                            Root::Cell(c),
+                                        ) {
+                                        LoopStrSubslice::LoopCarried
+                                    } else {
+                                        LoopStrSubslice::InLoop
+                                    };
+                                    changed |= cell_state[c.0 as usize].join_from(next_cell);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    // 2. Compute op result taint.
+                    if let Some(res) = op.result {
+                        let produced = self.transfer_op_result(op, res, &val_state, &cell_state);
+                        changed |= val_state[res.0 as usize].join_from(produced);
+                    }
+
+                    // 3. Sink: `&str -> &[u8]` inside `target_scc` consuming a loop-carried
+                    //    dynamic `&str` subslice.
+                    if let Some(src) = is_str_to_u8_slice_cast(op, &self.interns.types) {
+                        if val_state[src.0 as usize] == LoopStrSubslice::LoopCarried {
+                            return true;
+                        }
+                    }
+                }
+
+                // 4. Propagate block-parameter edges within `target_scc`; ONLY DFS back-edges
+                //    (`rpo_pos[dst] <= rpo_pos[b_idx]`) promote `InLoop -> LoopCarried`.
+                let b_rpo = self.rpo_pos[b_idx.0 as usize];
+                block.term.for_each_target(|target| {
+                    let dst = target.block;
+                    let di = dst.0 as usize;
+                    if self.scc_id.get(di).copied().flatten() != Some(target_scc)
+                        || target.args.is_empty()
+                    {
+                        return;
+                    }
+                    let is_back_edge = self.rpo_pos[di] <= b_rpo;
+                    for (&param, &arg) in
+                        self.func.blocks[dst].params.iter().zip(target.args.iter())
+                    {
+                        let incoming = val_state[arg.0 as usize];
+                        if incoming >= LoopStrSubslice::InLoop {
+                            let next = if is_back_edge {
+                                LoopStrSubslice::LoopCarried
+                            } else {
+                                incoming
+                            };
+                            changed |= val_state[param.0 as usize].join_from(next);
+                        }
+                    }
+                });
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        false
+    }
+
+    fn transfer_op_result(
+        &mut self,
+        op: &Op,
+        res: ValueId,
+        val_state: &[LoopStrSubslice],
+        cell_state: &[LoopStrSubslice],
+    ) -> LoopStrSubslice {
+        let root_state = |root: Root| match root {
+            Root::Cell(c) => cell_state[c.0 as usize],
+            Root::Value(v) => val_state[v.0 as usize],
+        };
+        if is_dynamic_str_subslice_op(op, self.func, self.interns, &self.interns.types) {
+            let mut produced = LoopStrSubslice::InLoop;
+            match &op.kind {
+                OpKind::SliceView { ptr, .. } => {
+                    produced = produced.max(val_state[ptr.0 as usize]);
+                }
+                OpKind::Call { args, .. } => {
+                    for &a in args {
+                        if self.val_ty_carries_str(a) {
+                            produced = produced.max(val_state[a.0 as usize]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return produced;
+        }
+        match &op.kind {
+            OpKind::Copy(v) | OpKind::Move(v) => val_state[v.0 as usize],
+            OpKind::CellLoad(c) => {
+                if self.val_ty_carries_str(res) {
+                    cell_state[c.0 as usize]
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::Deref(v) => {
+                if self.val_ty_carries_str(res) {
+                    let root = self.resolve_root(*v);
+                    val_state[v.0 as usize].max(root_state(root))
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => {
+                if self.val_ty_carries_str(res) {
+                    root_state(self.resolve_root_from_root(*root))
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::Field { base, .. } => {
+                if self.val_ty_carries_str(res) {
+                    let mut st = val_state[base.0 as usize];
+                    let canon = self.canonical_val(*base);
+                    st = st.max(val_state[canon.0 as usize]);
+                    if let Some(c) = self.def_cell_load.get(base.0 as usize).copied().flatten() {
+                        st = st.max(cell_state[c.0 as usize]);
+                    }
+                    st
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::Aggregate { ty, fields, .. } => {
+                if self.ty_carries_str(*ty) {
+                    fields.iter().fold(LoopStrSubslice::None, |acc, &f| {
+                        acc.max(val_state[f.0 as usize])
+                    })
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::Repeat { v, .. } => {
+                if self.val_ty_carries_str(res) {
+                    val_state[v.0 as usize]
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::Cast { v, to, .. } => {
+                if self.ty_carries_str(*to) {
+                    val_state[v.0 as usize]
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::Call { args, .. } => {
+                if self.val_ty_carries_str(res) {
+                    let mut produced = LoopStrSubslice::None;
+                    for &a in args {
+                        if self.val_ty_carries_str(a) {
+                            produced = produced.max(val_state[a.0 as usize]);
+                        }
+                    }
+                    produced
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::Intrinsic { name, args, .. } => {
+                if self.interns.str(*name) == Some("transmute") && self.val_ty_carries_str(res) {
+                    args.first()
+                        .copied()
+                        .map_or(LoopStrSubslice::None, |a| val_state[a.0 as usize])
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            _ => LoopStrSubslice::None,
+        }
+    }
+}
+
+/// Detects non-stdlib byte-oriented `&str` parsers/scanners where a dynamic `&str` subslice
+/// produced inside a loop is loop-carried across a back-edge (via block parameter, persistent
+/// `Cell`, or `&mut` storage) into a `&str -> &[u8]` (`str::as_bytes`) conversion in the same
+/// loop, where primitive JS-string `&str` lowering incurs quadratic byte-copying / `SlicedString`
+/// comparison overhead.
 ///
 /// Emits a strictly monotone `FatDecoupled` hit (`may_observe_string: false`) so universal
 /// `NativeString` remains enabled and `FatStrRegion` scopes fat `&str` to the parser region.
@@ -362,65 +1030,53 @@ fn detect_byte_loop_str_demand(af: &ActiveFunc<'_>) -> Option<DemandHit> {
     let func = af.func;
     let ty_table = &af.interns.types;
     let reached = af.facts.flow.reached_blocks();
-    let in_loop = compute_loop_blocks(func, reached);
-    let mut has_loop_as_bytes = false;
-    let mut has_str_subslice = false;
+    let (scc_id, scc_count) = compute_loop_sccs(func, reached);
+    if scc_count == 0 {
+        return None;
+    }
 
-    for &b_idx in reached {
-        let b_in_loop = in_loop.get(b_idx.0 as usize).copied().unwrap_or(false);
+    let mut rpo_pos = vec![u32::MAX; func.blocks.len()];
+    let mut scc_blocks: Vec<Vec<RBlockId>> = vec![Vec::new(); scc_count as usize];
+    let mut scc_has_as_bytes = vec![false; scc_count as usize];
+    let mut scc_has_subslice = vec![false; scc_count as usize];
+
+    for (pos, &b_idx) in reached.iter().enumerate() {
+        let bi = b_idx.0 as usize;
+        if bi >= rpo_pos.len() {
+            continue;
+        }
+        rpo_pos[bi] = pos as u32;
+        let Some(scc) = scc_id[bi] else { continue };
+        let si = scc as usize;
+        scc_blocks[si].push(b_idx);
         for op in func.blocks[b_idx].all_ops() {
-            match &op.kind {
-                OpKind::Cast {
-                    kind: CastKind::PtrToPtr | CastKind::Transmute,
-                    from,
-                    to,
-                    ..
-                } => {
-                    if b_in_loop
-                        && is_const_str_ref(ty_table, *from)
-                        && is_u8_slice_ref_or_ptr(ty_table, *to)
-                    {
-                        has_loop_as_bytes = true;
-                    }
-                    if is_u8_slice_ref_or_ptr(ty_table, *from) && is_str_ref_or_ptr(ty_table, *to) {
-                        has_str_subslice = true;
-                    }
-                }
-                OpKind::SliceView { .. } => {
-                    if let Some(res) = op.result {
-                        if let Some(r_ty) = func.ty(res) {
-                            if is_str_ref_or_ptr(ty_table, r_ty) {
-                                has_str_subslice = true;
-                            }
-                        }
-                    }
-                }
-                OpKind::Call {
-                    semantic:
-                        CallSemantic::Standard(
-                            StandardOperation::StrIndex
-                            | StandardOperation::StrGet
-                            | StandardOperation::StrSliceUnchecked
-                            | StandardOperation::StrTrim
-                            | StandardOperation::StrTrimStart
-                            | StandardOperation::StrTrimEnd
-                            | StandardOperation::StrStripPrefix
-                            | StandardOperation::StrStripSuffix,
-                        ),
-                    ..
-                } => {
-                    has_str_subslice = true;
-                }
-                _ => {}
+            if is_str_to_u8_slice_cast(op, ty_table).is_some() {
+                scc_has_as_bytes[si] = true;
             }
-            if has_loop_as_bytes && has_str_subslice {
-                return Some(DemandHit {
-                    reason: "loop-carried &str -> &[u8] with dynamic &str subslice".to_owned(),
-                    may_observe_string: false,
-                    monotone: true,
-                    sink_callee: None,
-                });
+            if is_dynamic_str_subslice_op(op, func, af.interns, ty_table) {
+                scc_has_subslice[si] = true;
             }
+        }
+    }
+
+    let candidate_sccs: Vec<u32> = (0..scc_count)
+        .filter(|&s| scc_has_as_bytes[s as usize] && scc_has_subslice[s as usize])
+        .collect();
+    if candidate_sccs.is_empty() {
+        return None;
+    }
+
+    let mut analyzer = ByteLoopAnalyzer::new(af, scc_id, rpo_pos);
+    for target_scc in candidate_sccs {
+        if analyzer
+            .scc_has_loop_carried_subslice_as_bytes(target_scc, &scc_blocks[target_scc as usize])
+        {
+            return Some(DemandHit {
+                reason: "loop-carried &str -> &[u8] with dynamic &str subslice".to_owned(),
+                may_observe_string: false,
+                monotone: true,
+                sink_callee: None,
+            });
         }
     }
     None

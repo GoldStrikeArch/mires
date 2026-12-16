@@ -1181,6 +1181,9 @@ fn specialized_enum_info(
     {
         return None;
     }
+    if matches!(spec, SpecializedEnumRepr::ErrBox { .. }) && table.err_box_ctor().is_none() {
+        return None;
+    }
     let TypeKind::Adt {
         kind: AdtKind::Enum {
             variants,
@@ -1302,6 +1305,9 @@ pub fn materialize_enum_repr_checks(
                         SpecializedEnumRepr::NullNiche { some_variant, .. }
                         | SpecializedEnumRepr::SentinelNiche { some_variant, .. }
                             if *variant == some_variant
+                    ) || matches!(
+                        spec,
+                        SpecializedEnumRepr::ErrBox { ok_variant, .. } if *variant == ok_variant
                     );
                     if !is_niche_some {
                         continue;

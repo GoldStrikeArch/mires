@@ -182,6 +182,15 @@ impl<'a> JsCx<'a> {
                 )
             });
         }
+        if let Some((layout, len)) = self.soa_array_layout(ty) {
+            if let Some(expr) = self.soa_const_array_expr(layout, len, tree)? {
+                return Ok(expr);
+            }
+            return Err(decline(
+                OpClass::Constant,
+                "unsupported constant tree for committed SoA array",
+            ));
+        }
         match tree {
             ConstTree::Unit => {
                 if table.is_zst(ty) {
@@ -523,6 +532,13 @@ impl<'a> JsCx<'a> {
                         ));
                     } else {
                         carried = true;
+                        if self.is_split_i64_field(ty, fi as u32) {
+                            let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
+                            let (lo, hi) = super::i64_pair::literal_pair(bits);
+                            entries.push((k_lo, lo));
+                            entries.push((k_hi, hi));
+                            continue;
+                        }
                         let mut expr = self.scalar_expr_at(bits, field.ty, depth + 1)?;
                         if self.is_smi_u32_field(ty, fi as u32) {
                             expr = JsCx::smi_i32_store(expr);
@@ -625,6 +641,25 @@ impl<'a> JsCx<'a> {
                         continue;
                     }
                     let key = self.field_key_name(field.key)?;
+                    if self.is_split_i64_field(ty, fi as u32) {
+                        let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
+                        let (lo, hi) = if let Some(pair) = self.const_i64_pair(tree, field.ty) {
+                            pair
+                        } else {
+                            let expr = self.const_expr_at(tree, field.ty, depth + 1)?;
+                            if super::i64_pair::is_trivial(&expr) {
+                                super::i64_pair::unpack_bigint_exprs(expr)
+                            } else {
+                                return Err(decline(
+                                    OpClass::Constant,
+                                    "non-scalar constant for split i64 struct field",
+                                ));
+                            }
+                        };
+                        entries.push((k_lo, lo));
+                        entries.push((k_hi, hi));
+                        continue;
+                    }
                     let mut val = self.const_expr_at(tree, field.ty, depth + 1)?;
                     if self.is_smi_u32_field(ty, fi as u32) {
                         val = JsCx::smi_i32_store(val);

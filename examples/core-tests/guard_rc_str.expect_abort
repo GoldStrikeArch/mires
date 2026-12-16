@@ -1,0 +1,1 @@
+the program must abort: Rc::<str>::from_raw on a static literal does not name a live RcInner<str> block

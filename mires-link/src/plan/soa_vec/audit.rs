@@ -17,8 +17,8 @@ use crate::lower::js::value;
 
 use super::discover::{
     call_vec_ty, collect_any_soa_mentions, collect_soa_container_or_ptr_mentions,
-    for_each_func_referenced_type, is_soa_elem, is_soa_elem_ptr, is_soa_slice, is_soa_slice_ptr,
-    is_soa_vec, place_final_ty,
+    for_each_func_referenced_type, is_soa_array, is_soa_array_ptr, is_soa_elem, is_soa_elem_ptr,
+    is_soa_global_boxed_slice, is_soa_slice, is_soa_slice_ptr, is_soa_vec, place_final_ty,
 };
 use super::{soa_debug, CandidateShape, SoaChildKind};
 
@@ -66,6 +66,11 @@ impl SoaFuncAuditor<'_> {
         let mut value_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_vals];
         let mut term_uses: Vec<bool> = vec![false; n_vals];
         let mut const_scalars: Vec<bool> = vec![false; n_vals];
+        let mut soa_boxed_roots: BTreeSet<(bool, u32)> = BTreeSet::new();
+        let root_key = |r: Root| match r {
+            Root::Value(v) => (false, v.0),
+            Root::Cell(c) => (true, c.0),
+        };
         for (bi, block) in self.func.blocks.iter_enumerated() {
             block.term.for_each_use(|v| {
                 if let Some(slot) = term_uses.get_mut(v.0 as usize) {
@@ -82,6 +87,17 @@ impl SoaFuncAuditor<'_> {
                         *slot = true;
                     }
                 }
+                if let OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } =
+                    &op.kind
+                {
+                    if path.is_empty() {
+                        if let Some(rty) = self.func.root_ty(*root) {
+                            if is_soa_elem(self.types, rty, self.candidates).is_some() {
+                                soa_boxed_roots.insert(root_key(*root));
+                            }
+                        }
+                    }
+                }
                 op.kind.for_each_use(|u| {
                     if let Some(slot) = value_uses.get_mut(u.0 as usize) {
                         slot.push((bi, oi));
@@ -92,7 +108,7 @@ impl SoaFuncAuditor<'_> {
 
         // 3a. Discover every local BorrowView/RawView landing on a nested flattened SoA
         //     sub-aggregate (e.g. `&tokens[i].span`), closing over chained projections.
-        let sub_views = self.discover_sub_views(&value_uses);
+        let sub_views = self.discover_sub_views(&value_uses, &soa_boxed_roots);
 
         // 3b. Audit every op in every block (fail-closed).
         let mut bool_views: Vec<(TypeId, Option<ValueId>)> = Vec::new();
@@ -110,6 +126,7 @@ impl SoaFuncAuditor<'_> {
                             *root,
                             path,
                             op.result,
+                            &soa_boxed_roots,
                             &sub_views,
                             &mut to_disqualify,
                             &mut bool_views,
@@ -127,7 +144,9 @@ impl SoaFuncAuditor<'_> {
                         }
                     }
                     OpKind::Aggregate { ty, .. } => {
-                        if let Some(t) = is_soa_vec(self.types, *ty, self.candidates) {
+                        if let Some(t) = is_soa_vec(self.types, *ty, self.candidates)
+                            .or_else(|| is_soa_global_boxed_slice(self.types, *ty, self.candidates))
+                        {
                             to_disqualify.insert(t);
                         }
                     }
@@ -378,10 +397,17 @@ impl SoaFuncAuditor<'_> {
             if desc.candidate() == RepresentationCandidate::Box {
                 if let TypeKind::Adt { args, .. } = &desc.kind {
                     if let Some(&inner) = args.first() {
-                        if let Some(t) = is_soa_elem(self.types, inner, self.candidates)
-                            .or_else(|| is_soa_slice(self.types, inner, self.candidates))
-                        {
-                            bad_types.insert(t);
+                        let global_boxed_slice = desc.allocator() == AllocatorIdentity::Global
+                            && is_soa_slice(self.types, inner, self.candidates).is_some();
+                        if !global_boxed_slice {
+                            if let Some(t) = is_soa_elem(self.types, inner, self.candidates)
+                                .or_else(|| is_soa_slice(self.types, inner, self.candidates))
+                                .or_else(|| {
+                                    is_soa_array(self.types, inner, self.candidates).map(|(t, _)| t)
+                                })
+                            {
+                                bad_types.insert(t);
+                            }
                         }
                     }
                 }
@@ -426,6 +452,7 @@ impl SoaFuncAuditor<'_> {
     pub(super) fn discover_sub_views(
         &self,
         value_uses: &[Vec<(RBlockId, usize)>],
+        soa_boxed_roots: &BTreeSet<(bool, u32)>,
     ) -> BTreeMap<ValueId, (TypeId, Vec<u32>)> {
         let mut sub_views: BTreeMap<ValueId, (TypeId, Vec<u32>)> = BTreeMap::new();
         let has_any_nested = self.candidates.values().any(|s| {
@@ -448,7 +475,9 @@ impl SoaFuncAuditor<'_> {
                 let Some(res) = op.result else {
                     continue;
                 };
-                if let Some((elem_t, sub_path)) = self.walk_view_sub_path(*root, path, &sub_views) {
+                if let Some((elem_t, sub_path)) =
+                    self.walk_view_sub_path(*root, path, soa_boxed_roots, &sub_views)
+                {
                     if !sub_path.is_empty() && sub_views.insert(res, (elem_t, sub_path)).is_none() {
                         worklist.push(res);
                     }
@@ -474,7 +503,9 @@ impl SoaFuncAuditor<'_> {
                 if sub_views.contains_key(&res) {
                     continue;
                 }
-                if let Some((elem_t, sub_path)) = self.walk_view_sub_path(*root, path, &sub_views) {
+                if let Some((elem_t, sub_path)) =
+                    self.walk_view_sub_path(*root, path, soa_boxed_roots, &sub_views)
+                {
                     if !sub_path.is_empty() {
                         sub_views.insert(res, (elem_t, sub_path));
                         worklist.push(res);
@@ -489,10 +520,19 @@ impl SoaFuncAuditor<'_> {
         &self,
         root: Root,
         path: &[Proj],
+        soa_boxed_roots: &BTreeSet<(bool, u32)>,
         sub_views: &BTreeMap<ValueId, (TypeId, Vec<u32>)>,
     ) -> Option<(TypeId, Vec<u32>)> {
         let mut cur_ty = self.func.root_ty(root)?;
-        let mut from_soa_elem: Option<(TypeId, Vec<u32>)> = None;
+        let root_key = match root {
+            Root::Value(v) => (false, v.0),
+            Root::Cell(c) => (true, c.0),
+        };
+        let mut from_soa_elem: Option<(TypeId, Vec<u32>)> = if soa_boxed_roots.contains(&root_key) {
+            is_soa_elem(self.types, cur_ty, self.candidates).map(|t| (t, Vec::new()))
+        } else {
+            None
+        };
         let mut step_iter = path.iter();
         if let Root::Value(r) = root {
             if let Some((elem_t, base_path)) = sub_views.get(&r) {
@@ -515,7 +555,11 @@ impl SoaFuncAuditor<'_> {
                     cur_ty = pointee;
                 }
                 Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                    if let Some(t) = is_soa_slice(self.types, cur_ty, self.candidates) {
+                    if let Some(t) =
+                        is_soa_slice(self.types, cur_ty, self.candidates).or_else(|| {
+                            is_soa_array(self.types, cur_ty, self.candidates).map(|(t, _)| t)
+                        })
+                    {
                         from_soa_elem = Some((t, Vec::new()));
                         cur_ty = t;
                     } else {
@@ -556,11 +600,16 @@ impl SoaFuncAuditor<'_> {
         from_soa_elem
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "place-view audit threads boxed-root set, sub-views, disqualifications, and bool-view output"
+    )]
     pub(super) fn audit_place_view(
         &self,
         root: Root,
         path: &[Proj],
         result: Option<ValueId>,
+        soa_boxed_roots: &BTreeSet<(bool, u32)>,
         sub_views: &BTreeMap<ValueId, (TypeId, Vec<u32>)>,
         to_disqualify: &mut BTreeSet<TypeId>,
         bool_views: &mut Vec<(TypeId, Option<ValueId>)>,
@@ -568,7 +617,16 @@ impl SoaFuncAuditor<'_> {
         let Some(mut cur_ty) = self.func.root_ty(root) else {
             return;
         };
-        let mut from_soa_elem: Option<(TypeId, Vec<u32>)> = None;
+        let root_key = match root {
+            Root::Value(v) => (false, v.0),
+            Root::Cell(c) => (true, c.0),
+        };
+        let mut from_soa_elem: Option<(TypeId, Vec<u32>)> =
+            if !path.is_empty() && soa_boxed_roots.contains(&root_key) {
+                is_soa_elem(self.types, cur_ty, self.candidates).map(|t| (t, Vec::new()))
+            } else {
+                None
+            };
         let mut from_soa_slice: Option<TypeId> = None;
         let mut step_iter = path.iter();
         if let Root::Value(r) = root {
@@ -603,7 +661,11 @@ impl SoaFuncAuditor<'_> {
                     cur_ty = pointee;
                 }
                 Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                    if let Some(t) = is_soa_slice(self.types, cur_ty, self.candidates) {
+                    if let Some(t) =
+                        is_soa_slice(self.types, cur_ty, self.candidates).or_else(|| {
+                            is_soa_array(self.types, cur_ty, self.candidates).map(|(t, _)| t)
+                        })
+                    {
                         from_soa_elem = Some((t, Vec::new()));
                         from_soa_slice = None;
                         cur_ty = t;
@@ -618,7 +680,19 @@ impl SoaFuncAuditor<'_> {
                         };
                     }
                 }
-                Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                Proj::Subslice { from, to, from_end } => {
+                    if let Some((t, len)) = is_soa_array(self.types, cur_ty, self.candidates) {
+                        let end = if *from_end {
+                            len.saturating_sub(*to)
+                        } else {
+                            *to
+                        };
+                        if *from > 0 || end < len {
+                            to_disqualify.insert(t);
+                        }
+                    }
+                }
+                Proj::Downcast { .. } => {}
                 Proj::Field {
                     field,
                     ty: field_ty,
@@ -662,7 +736,7 @@ impl SoaFuncAuditor<'_> {
 
         if let Some(t) = is_soa_elem(self.types, cur_ty, self.candidates) {
             let exact_root = matches!(&from_soa_elem, Some((et, p)) if *et == t && p.is_empty());
-            if !exact_root {
+            if !exact_root && !path.is_empty() {
                 to_disqualify.insert(t);
             }
         }
@@ -733,38 +807,48 @@ impl SoaFuncAuditor<'_> {
                 if same_peeled_pointee {
                     return;
                 }
-                // `&[T; 0] -> &[T]` zero-length array unsizing to an empty SoA slice (e.g.
-                // `alloc::vec::Drain::drop`'s `[].iter()`), lowered directly to
-                // `soa::empty_slice_expr(layout)` in `rvalue.rs::fatten`.
+                // `&[T; N] -> &[T]` and `&mut [T; N] -> &mut [T]` array-to-slice unsizing:
+                // - `N == 0` lowers directly to `soa::empty_slice_expr(layout)`.
+                // - `N > 0` lowers directly to `{ $b: arr, $o: 0, $l: N }` because `[T; N]` uses
+                //   `SoaCols` storage (`{ f0: TA0(N), f1: TA1(N), ... }`).
                 if let (
                     Some(TypeKind::Reference {
                         pointee: src_pt,
-                        mutable: false,
+                        mutable: src_mut,
                     }),
                     Some(TypeKind::Reference {
                         pointee: dst_pt,
-                        mutable: false,
+                        mutable: dst_mut,
                     }),
                 ) = (
                     value::kind(self.types, self.types.peeled(from)),
                     value::kind(self.types, self.types.peeled(to)),
                 ) {
-                    if let (
-                        Some(TypeKind::Array {
-                            element: src_el,
-                            length: 0,
-                        }),
-                        Some(TypeKind::Slice(dst_el)),
-                    ) = (
-                        value::kind(self.types, self.types.peeled(*src_pt)),
-                        value::kind(self.types, self.types.peeled(*dst_pt)),
-                    ) {
-                        if self.types.peeled(*src_el) == self.types.peeled(*dst_el)
-                            && is_soa_elem(self.types, *src_el, self.candidates).is_some()
-                        {
-                            return;
+                    if src_mut == dst_mut {
+                        if let (
+                            Some(TypeKind::Array {
+                                element: src_el, ..
+                            }),
+                            Some(TypeKind::Slice(dst_el)),
+                        ) = (
+                            value::kind(self.types, self.types.peeled(*src_pt)),
+                            value::kind(self.types, self.types.peeled(*dst_pt)),
+                        ) {
+                            if self.types.peeled(*src_el) == self.types.peeled(*dst_el)
+                                && is_soa_elem(self.types, *src_el, self.candidates).is_some()
+                            {
+                                return;
+                            }
                         }
                     }
+                }
+                // Unsizing an outer struct (e.g. `&Radix4<f64>`, `Box<Radix4<f64>>`,
+                // `Arc<Radix4<f64>>`) that merely *contains* SoA fields to `dyn Trait` is sound
+                // because `audit_vtable_items` verifies every live vtable's drop & methods are in
+                // `direct_ok_fns`. Still reject direct unsizing of `T`, `[T]`, `Vec<T>`, `Box<[T]>`,
+                // or raw pointers.
+                if is_safe_outer_unsize_to_dyn(self.types, from, to, self.candidates) {
+                    return;
                 }
                 to_disqualify.extend(from_m);
                 to_disqualify.extend(to_m);
@@ -794,6 +878,33 @@ impl SoaFuncAuditor<'_> {
             CastKind::Transmute => {
                 if same_peeled_pointee {
                     return;
+                }
+                // `NonNull::dangling()` inside std/alloc helpers transmutes a fieldless alignment
+                // enum / integer scalar (`from_m.is_empty()`) into a raw pointer to an outer
+                // struct that merely contains SoA fields (e.g. `ArcInner<Radix4<f64>>`), never
+                // inspecting or aliasing any SoA element buffer.
+                if from_m.is_empty() && value::is_raw(self.types, to) {
+                    let from_is_scalar_or_fieldless_enum =
+                        match value::kind(self.types, self.types.peeled(from)) {
+                            Some(TypeKind::Integer { .. }) => true,
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Enum { variants, .. },
+                                ..
+                            }) => variants.iter().all(|v| v.fields.is_empty()),
+                            _ => false,
+                        };
+                    let to_pointee_non_direct =
+                        value::pointee_of(self.types, to).is_some_and(|pt| {
+                            is_soa_elem(self.types, pt, self.candidates).is_none()
+                                && is_soa_slice(self.types, pt, self.candidates).is_none()
+                                && is_soa_array(self.types, pt, self.candidates).is_none()
+                                && is_soa_vec(self.types, pt, self.candidates).is_none()
+                                && is_soa_global_boxed_slice(self.types, pt, self.candidates)
+                                    .is_none()
+                        });
+                    if from_is_scalar_or_fieldless_enum && to_pointee_non_direct {
+                        return;
+                    }
                 }
                 to_disqualify.extend(from_m);
                 to_disqualify.extend(to_m);
@@ -873,10 +984,13 @@ impl SoaFuncAuditor<'_> {
                 | StandardOperation::NativeVecPush
                 | StandardOperation::NativeVecPushMut
                 | StandardOperation::NativeVecPop
+                | StandardOperation::NativeVecIntoBoxedSlice
                 | StandardOperation::VecAsSlice
                 | StandardOperation::VecResize => {
                     if let Some(vt) = call_vec_ty(self.func, self.types, op, *std_op, args) {
-                        if is_soa_vec(self.types, vt, self.candidates).is_some() {
+                        if is_soa_vec(self.types, vt, self.candidates).is_some()
+                            || crate::analysis::heap::is_direct_global_vec_ty(self.types, vt)
+                        {
                             return;
                         }
                     }
@@ -916,7 +1030,6 @@ impl SoaFuncAuditor<'_> {
                     return;
                 }
                 StandardOperation::NativeVecFromRawParts
-                | StandardOperation::NativeVecIntoBoxedSlice
                 | StandardOperation::SliceSort
                 | StandardOperation::SliceSortCmp
                 | StandardOperation::TypedAlloc
@@ -989,11 +1102,8 @@ impl SoaFuncAuditor<'_> {
                     to_disqualify.extend(touched);
                 }
             }
-            RCallee::Nop => {}
-            RCallee::Runtime { .. }
-            | RCallee::Foreign { .. }
-            | RCallee::Indirect { .. }
-            | RCallee::Virtual { .. } => {
+            RCallee::Nop | RCallee::Virtual { .. } => {}
+            RCallee::Runtime { .. } | RCallee::Foreign { .. } | RCallee::Indirect { .. } => {
                 to_disqualify.extend(touched);
             }
         }
@@ -1033,12 +1143,20 @@ impl SoaFuncAuditor<'_> {
             return;
         };
         match iname {
-            "slice_get_unchecked"
-            | "typed_swap_nonoverlapping"
+            "typed_swap_nonoverlapping"
             | "copy"
             | "copy_nonoverlapping"
             | "volatile_copy_memory"
-            | "volatile_copy_nonoverlapping_memory"
+            | "volatile_copy_nonoverlapping_memory" => {
+                // Element-level SoA pointer copy/swap handles `*mut T` (and `*const T`), not
+                // direct array-typed `*mut [T; N]` bulk copies; fail closed on `[T; N]` here.
+                for &ty in inst_tys {
+                    if let Some((t, _)) = is_soa_array(self.types, ty, self.candidates) {
+                        to_disqualify.insert(t);
+                    }
+                }
+            }
+            "slice_get_unchecked"
             | "read_via_copy"
             | "volatile_load"
             | "unaligned_volatile_load"
@@ -1132,6 +1250,62 @@ impl SoaFuncAuditor<'_> {
             }
         }
     }
+}
+
+/// Returns `true` when `from -> to` is an unsizing coercion of an outer struct/smart-pointer
+/// (`&Outer -> &dyn Trait`, `Box<Outer> -> Box<dyn Trait>`, `Rc<Outer> -> Rc<dyn Trait>`,
+/// `Arc<Outer> -> Arc<dyn Trait>`) whose concrete target is NOT directly an SoA element, slice,
+/// array, `Vec`, `Box<[T]>`, or pointer.
+fn is_safe_outer_unsize_to_dyn(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+) -> bool {
+    let is_direct_soa_ty = |ty: TypeId| {
+        is_soa_elem(types, ty, candidates).is_some()
+            || is_soa_slice(types, ty, candidates).is_some()
+            || is_soa_array(types, ty, candidates).is_some()
+            || is_soa_vec(types, ty, candidates).is_some()
+            || is_soa_global_boxed_slice(types, ty, candidates).is_some()
+            || is_soa_elem_ptr(types, ty, candidates).is_some()
+            || is_soa_slice_ptr(types, ty, candidates).is_some()
+            || is_soa_array_ptr(types, ty, candidates).is_some()
+    };
+    let Some(src_pt) = value::pointee_of(types, from) else {
+        return false;
+    };
+    let Some(dst_pt) = value::pointee_of(types, to) else {
+        return false;
+    };
+    let dst_peeled = types.peeled(dst_pt);
+    let dst_is_dyn = match types.get(dst_peeled) {
+        Some(desc) if matches!(desc.kind, TypeKind::Dynamic { .. }) => true,
+        Some(desc) => desc.js.unsized_tail.is_some_and(|tail| {
+            matches!(
+                value::kind(types, types.peeled(tail.ty)),
+                Some(TypeKind::Dynamic { .. })
+            )
+        }),
+        None => false,
+    };
+    if !dst_is_dyn || is_direct_soa_ty(src_pt) {
+        return false;
+    }
+    // When unsizing through a smart-pointer inner struct (e.g. `ArcInner<Outer>` ->
+    // `ArcInner<dyn Trait>`), also verify the inner tail field itself is not a direct SoA type.
+    if let Some(desc) = types.get(types.peeled(src_pt)) {
+        if let Some(last_field) = desc.js.fields.last() {
+            if types
+                .get(dst_peeled)
+                .is_some_and(|d| d.js.unsized_tail.is_some())
+                && is_direct_soa_ty(last_field.ty)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -1231,7 +1405,24 @@ pub(super) fn audit_const_tree_with(
                     audit_const_tree_with(cx, sub, elem, depth + 1, to_disqualify);
                 }
             }
-            TypeKind::Array { element, .. } => {
+            TypeKind::Array { element, length } => {
+                if *length > 0 {
+                    if let Some(t) = is_soa_elem(types, *element, candidates) {
+                        if fields.len() as u64 != *length
+                            || !fields.iter().all(|sub| {
+                                const_tree_matches_soa_shape(
+                                    types,
+                                    sub,
+                                    &candidates[&t].root,
+                                    &candidates[&t],
+                                )
+                            })
+                        {
+                            to_disqualify.insert(t);
+                            return;
+                        }
+                    }
+                }
                 for sub in fields {
                     audit_const_tree_with(cx, sub, *element, depth + 1, to_disqualify);
                 }
@@ -1300,7 +1491,11 @@ pub(super) fn audit_const_tree_with(
             }
             cx.collect_container_or_ptr_mentions(ty, to_disqualify);
         }
-        ConstTree::StaticField { .. } | ConstTree::StaticSlice { .. } | ConstTree::Dyn { .. } => {
+        ConstTree::Dyn { concrete, .. } => {
+            collect_any_soa_mentions(types, *concrete, candidates, to_disqualify);
+            cx.collect_container_or_ptr_mentions(ty, to_disqualify);
+        }
+        ConstTree::StaticField { .. } | ConstTree::StaticSlice { .. } => {
             cx.collect_container_or_ptr_mentions(ty, to_disqualify);
         }
         ConstTree::Unit
@@ -1309,4 +1504,50 @@ pub(super) fn audit_const_tree_with(
         | ConstTree::Address(_)
         | ConstTree::SliceAddress { .. } => {}
     }
+}
+
+fn const_tree_matches_soa_shape(
+    types: &TypeTable,
+    tree: &ConstTree,
+    agg: &super::SoaAggregate,
+    shape: &CandidateShape,
+) -> bool {
+    let ConstTree::Aggregate(fields) = tree else {
+        return false;
+    };
+    for child in &agg.children {
+        let Some(sub) = fields.get(child.field_idx as usize) else {
+            return false;
+        };
+        match &child.kind {
+            super::SoaChildKind::Leaf { col_idx } => {
+                let mut cur = sub;
+                while let ConstTree::Aggregate(inner) = cur {
+                    let mut found = None;
+                    for item in inner {
+                        if !matches!(item, ConstTree::Unit) {
+                            if found.is_some() {
+                                return false;
+                            }
+                            found = Some(item);
+                        }
+                    }
+                    let Some(next) = found else {
+                        return false;
+                    };
+                    cur = next;
+                }
+                if !matches!(cur, ConstTree::Scalar { .. }) {
+                    let _ = (&shape.fields[*col_idx], types);
+                    return false;
+                }
+            }
+            super::SoaChildKind::Nested(nested) => {
+                if !const_tree_matches_soa_shape(types, sub, nested, shape) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }

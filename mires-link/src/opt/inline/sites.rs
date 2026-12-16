@@ -346,8 +346,18 @@ impl SiteCollector<'_> {
                         || (d.candidate() == mires_object::jir::types::RepresentationCandidate::Vec
                             && d.allocator() == mires_object::jir::types::AllocatorIdentity::Global)
                 });
+        let callee_standard = self
+            .config
+            .items
+            .get(&callee_func.item)
+            .and_then(|e| e.standard);
         let is_pre_repr_map_callee = !self.config.allow_std_post_repr
-            && is_pre_repr_protected_map_callee(callee, callee_func, callee_interns.base_interns());
+            && is_pre_repr_protected_map_callee(
+                callee,
+                callee_func,
+                callee_interns.base_interns(),
+                callee_standard,
+            );
         let is_origin_sensitive_align_to = origins_omitted
             && ((self
                 .config

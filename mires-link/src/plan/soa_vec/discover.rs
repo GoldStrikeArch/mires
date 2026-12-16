@@ -8,18 +8,21 @@ use mires_object::index_vec::IndexVec;
 use crate::analysis::heap::{global_vec_elem_ty, is_direct_global_vec_ty, HeapPlan};
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::type_escape::{
-    audit_post_ssa_boundaries, descriptor_escape_flags, for_each_child_type,
+    audit_post_ssa_boundaries, body_mentioned_types, descriptor_escape_flags, for_each_child_type,
     is_root_or_js_boundary_item, transparent_step, visit_reachable_types, ChildTypeMode,
     InternsKey, PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
 };
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::interns::Interns;
-use crate::jir::repr::{Func, Op, OpKind, Proj, Root, ValueId};
-use crate::jir::semantic::{Body, BodySemantic, ConstTree, GlobalReference, StandardOperation};
+use crate::jir::interns::{Interns, StrId};
+use crate::jir::repr::{Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
+use crate::jir::semantic::{
+    BinaryOp, Body, BodySemantic, CallSemantic, ConstTree, DropGlue, GlobalReference,
+    StandardOperation, VtableMethod,
+};
 use crate::jir::types::{
-    AdtKind, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth, IteratorIdentity, NominalAbi,
-    RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth,
+    IteratorIdentity, NominalAbi, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use crate::lower::js::value;
 use crate::opts::Opts;
@@ -201,9 +204,11 @@ fn audit_static_item(
     let res_ty = static_body.ty;
     if let Some(t) = is_soa_elem(types, res_ty, &state.candidates)
         .or_else(|| is_soa_slice(types, res_ty, &state.candidates))
+        .or_else(|| is_soa_array(types, res_ty, &state.candidates).map(|(t, _)| t))
         .or_else(|| is_soa_vec(types, res_ty, &state.candidates))
         .or_else(|| is_soa_elem_ptr(types, res_ty, &state.candidates))
         .or_else(|| is_soa_slice_ptr(types, res_ty, &state.candidates))
+        .or_else(|| is_soa_array_ptr(types, res_ty, &state.candidates).map(|(t, _)| t))
     {
         to_disqualify.insert(t);
     } else {
@@ -531,7 +536,15 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
         }
     }
 
-    // 2e. Precompute per-universe candidate-mentioning `TypeId` sets once per unique `Interns`,
+    // 2e. Audit live vtables before per-function auditing so `RCallee::Virtual` &
+    //     `DropGlue::Dynamic` only ever dispatch into audited SoA-lowered bodies.
+    let direct_ok_fns: HashSet<&str> = fn_items.iter().map(|&(name, ..)| name.as_str()).collect();
+    audit_vtable_items(table, effective_live, &direct_ok_fns, debug, state);
+    if state.candidates.is_empty() {
+        return;
+    }
+
+    // 2f. Precompute per-universe candidate-mentioning `TypeId` sets once per unique `Interns`,
     //     filter to functions that can actually reference a candidate, and audit them in parallel.
     let candidates_snap = &state.candidates;
     let universe_touching: Vec<HashSet<TypeId>> = if universes.len() >= 4 {
@@ -545,20 +558,31 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
             .collect()
     };
 
+    let mut boxed_slice_drop_fns: BTreeMap<JsName, TypeId> = BTreeMap::new();
+    let fn_lookup: HashMap<&str, (&Func, &Interns)> = fn_items
+        .iter()
+        .map(|&(name, func, interns, _)| (name.as_str(), (func, interns)))
+        .collect();
+    for &(name, func, interns, _) in &fn_items {
+        if let Some(elem_ty) = table.get(name).and_then(|item| {
+            is_soa_boxed_slice_drop_fn(item, func, interns, table, &fn_lookup, candidates_snap)
+        }) {
+            boxed_slice_drop_fns.insert(name.clone(), elem_ty);
+        }
+    }
+
     let to_audit: Vec<(&JsName, &Func, &Interns, usize)> = fn_items
         .iter()
         .copied()
-        .filter(|&(_, func, _, u_idx)| {
-            func_may_touch_soa_candidates(func, &universe_touching[u_idx])
+        .filter(|&(name, func, _, u_idx)| {
+            !boxed_slice_drop_fns.contains_key(name)
+                && func_may_touch_soa_candidates(func, &universe_touching[u_idx])
         })
         .collect();
+    state.noop_drop_fns = boxed_slice_drop_fns;
     if to_audit.is_empty() {
         return;
     }
-
-    // Only functions whose bodies are included in Phase 2 (`fn_items`) are eligible direct-call
-    // targets, guaranteeing every admitted callee body is audited fail-closed.
-    let direct_ok_fns: HashSet<&str> = fn_items.iter().map(|&(name, ..)| name.as_str()).collect();
 
     let audit_one = |&(name, func, interns, u_idx): &(&JsName, &Func, &Interns, usize)| {
         SoaFuncAuditor {
@@ -588,10 +612,120 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
     }
 }
 
+fn audit_vtable_items(
+    table: &BTreeMap<JsName, LinkItem>,
+    effective_live: &BTreeSet<JsName>,
+    direct_ok_fns: &HashSet<&str>,
+    debug: bool,
+    state: &mut CandidateSet,
+) {
+    let mut to_disqualify: BTreeSet<TypeId> = BTreeSet::new();
+    for name in effective_live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Vtable {
+            continue;
+        }
+        let (Some(Body::Vtable(vb)), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+            if debug {
+                eprintln!("[soa] CLEAR ALL: vtable {name} missing Vtable body or interns");
+            }
+            state.candidates.clear();
+            return;
+        };
+        let types = &interns.types;
+        if let Some(t) = is_soa_elem(types, vb.concrete, &state.candidates)
+            .or_else(|| is_soa_slice(types, vb.concrete, &state.candidates))
+            .or_else(|| is_soa_vec(types, vb.concrete, &state.candidates))
+            .or_else(|| is_soa_elem_ptr(types, vb.concrete, &state.candidates))
+            .or_else(|| is_soa_slice_ptr(types, vb.concrete, &state.candidates))
+        {
+            if debug {
+                eprintln!("[soa] disqualify {t:?} (direct vtable concrete in {name})");
+            }
+            to_disqualify.insert(t);
+        }
+        if let Some(desc) = types.get(types.peeled(vb.concrete)) {
+            if desc.candidate() == RepresentationCandidate::Box {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&inner) = args.first() {
+                        if let Some(t) = is_soa_elem(types, inner, &state.candidates)
+                            .or_else(|| is_soa_slice(types, inner, &state.candidates))
+                        {
+                            if debug {
+                                eprintln!(
+                                    "[soa] disqualify {t:?} (direct Box vtable concrete in {name})"
+                                );
+                            }
+                            to_disqualify.insert(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut check_target = |link_name: StrId, slot_desc: &str| -> bool {
+            let Some(target_str) = interns.str(link_name) else {
+                return false;
+            };
+            if direct_ok_fns.contains(target_str) {
+                return true;
+            }
+            if let Some(target_item) = table.get(target_str) {
+                if let (Some(tbody), Some(tinterns)) =
+                    (target_item.jir.body(), target_item.jir.interns())
+                {
+                    let mut bad = BTreeSet::new();
+                    for mty in body_mentioned_types(tbody) {
+                        collect_any_soa_mentions(&tinterns.types, mty, &state.candidates, &mut bad);
+                    }
+                    collect_any_soa_mentions(types, vb.concrete, &state.candidates, &mut bad);
+                    for t in bad {
+                        if debug {
+                            eprintln!(
+                                "[soa] disqualify {t:?} (non-audited vtable {slot_desc} {target_str} in {name})"
+                            );
+                        }
+                        to_disqualify.insert(t);
+                    }
+                    return true;
+                }
+            }
+            false
+        };
+
+        if let Some(drop_ref) = &vb.drop_in_place {
+            if !check_target(drop_ref.link_name, "drop") {
+                if debug {
+                    eprintln!("[soa] CLEAR ALL: opaque vtable drop in {name}");
+                }
+                state.candidates.clear();
+                return;
+            }
+        }
+        for m in &vb.methods {
+            if let VtableMethod::Method(mref) = m {
+                if !check_target(mref.link_name, "method") {
+                    if debug {
+                        eprintln!("[soa] CLEAR ALL: opaque vtable method in {name}");
+                    }
+                    state.candidates.clear();
+                    return;
+                }
+            }
+        }
+    }
+    for t in to_disqualify {
+        state.disqualify(t);
+    }
+}
+
 /// Phase 3: allocate collision-free helper names via [`NamePool`] and build [`SoaPlan`].
 pub(super) fn assign_soa_layouts(
     table: &BTreeMap<JsName, LinkItem>,
     candidates: BTreeMap<TypeId, CandidateShape>,
+    candidate_noop_drops: BTreeMap<JsName, TypeId>,
 ) -> SoaPlan {
     if soa_debug() {
         for (ty, shape) in &candidates {
@@ -637,7 +771,12 @@ pub(super) fn assign_soa_layouts(
         layouts.insert(elem_ty, layout);
     }
 
-    SoaPlan::new(layouts)
+    let noop_drop_fns: BTreeSet<JsName> = candidate_noop_drops
+        .into_iter()
+        .filter(|(_, elem_ty)| layouts.contains_key(elem_ty))
+        .map(|(name, _)| name)
+        .collect();
+    SoaPlan::with_noop_drops(layouts, noop_drop_fns)
 }
 
 pub(super) fn is_known_synthesized_fn(name: &str) -> bool {
@@ -738,8 +877,9 @@ pub(super) fn extract_aggregate(
         || desc.candidate().is_special_repr()
         || desc.iterator() != IteratorIdentity::None
         || desc.boundary_kind() != BoundaryKind::None
-        || desc.abi() != NominalAbi::Rust
-        || !descriptor_escape_flags(desc, interns).is_empty()
+        || !matches!(desc.abi(), NominalAbi::Rust | NominalAbi::C)
+        || descriptor_escape_flags(desc, interns)
+            .intersects(TypeEscapeFlags::HOST_BOUNDARY | TypeEscapeFlags::UNSAFE_CELL)
     {
         visiting.remove(&agg_ty);
         return None;
@@ -1037,6 +1177,281 @@ pub(super) fn is_soa_slice_ptr(
     is_soa_slice(types, pointee, candidates)
 }
 
+pub(super) fn is_soa_array(
+    types: &TypeTable,
+    ty: TypeId,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+) -> Option<(TypeId, u64)> {
+    match value::kind(types, types.peeled(ty)) {
+        Some(TypeKind::Array { element, length }) if *length > 0 => {
+            Some((is_soa_elem(types, *element, candidates)?, *length))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn is_soa_array_ptr(
+    types: &TypeTable,
+    ty: TypeId,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+) -> Option<(TypeId, u64)> {
+    let pointee = value::pointee_of(types, ty)?;
+    is_soa_array(types, pointee, candidates)
+}
+
+pub(super) fn is_soa_global_boxed_slice(
+    types: &TypeTable,
+    ty: TypeId,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+) -> Option<TypeId> {
+    let desc = types.get(ty)?;
+    if desc.candidate() != RepresentationCandidate::Box
+        || desc.allocator() != AllocatorIdentity::Global
+    {
+        return None;
+    }
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    let &inner = args.first()?;
+    is_soa_slice(types, inner, candidates)
+}
+
+/// Returns `Some(elem_ty)` when `item`/`func` is the internal `Drop::drop` or `drop_in_place`
+/// glue for `Box<[T], Global>` on a candidate `T`. Because every SoA element `T` has
+/// `!needs_drop()`, `lower/js/function.rs` lowers this body to an empty no-op function when `T`
+/// is committed, so auditing its internal `dealloc`/`PtrToPtr` implementation is unnecessary.
+pub(super) fn is_soa_boxed_slice_drop_fn(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    fn_lookup: &HashMap<&str, (&Func, &Interns)>,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+) -> Option<TypeId> {
+    let types = &interns.types;
+    if item.linkage.is_exported() || !types.is_zst(func.sig.result) {
+        return None;
+    }
+    match item.jir.semantic() {
+        Some(BodySemantic::DropGlue { ty, .. }) => is_soa_global_boxed_slice(types, ty, candidates),
+        Some(BodySemantic::StdContainerDrop) => {
+            let [arg0] = func.sig.arguments.as_slice() else {
+                return None;
+            };
+            let pt = value::pointee_of(types, *arg0)?;
+            is_soa_global_boxed_slice(types, pt, candidates)
+        }
+        Some(BodySemantic::Ordinary | BodySemantic::Standard(StandardOperation::BoxDrop)) => {
+            let [arg0] = func.sig.arguments.as_slice() else {
+                return None;
+            };
+            let pt = value::pointee_of(types, *arg0)?;
+            let elem_ty = is_soa_global_boxed_slice(types, pt, candidates)?;
+            let mut visiting = BTreeSet::new();
+            let ok = is_pure_dealloc_only_body(
+                func,
+                interns,
+                table,
+                fn_lookup,
+                4,
+                &mut visiting,
+                soa_debug(),
+                item.name.as_str(),
+            );
+            ok.then_some(elem_ty)
+        }
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure dealloc-body check threads lookup maps, recursion depth/cycle set, and debug label"
+)]
+fn is_pure_dealloc_only_body<'a>(
+    func: &Func,
+    interns: &Interns,
+    table: &'a BTreeMap<JsName, LinkItem>,
+    fn_lookup: &HashMap<&str, (&Func, &Interns)>,
+    depth: u8,
+    visiting: &mut BTreeSet<&'a str>,
+    debug: bool,
+    fn_label: &str,
+) -> bool {
+    if func.blocks.len() > 24 || crate::opt::cfg::Cfg::of(func).has_cycle() {
+        if debug {
+            eprintln!(
+                "[soa] box_drop reject {fn_label}: blocks={} or cycle",
+                func.blocks.len()
+            );
+        }
+        return false;
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let ok = match &op.kind {
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Const(_)
+                | OpKind::Discriminant(_)
+                | OpKind::Field { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Unary { .. } => true,
+                OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
+                OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(|m| {
+                    matches!(
+                        m,
+                        "wrapping_add"
+                            | "wrapping_sub"
+                            | "wrapping_mul"
+                            | "integer_min"
+                            | "integer_max"
+                            | "unchecked_add"
+                            | "unchecked_sub"
+                            | "unchecked_mul"
+                            | "arith_offset"
+                            | "offset"
+                            | "ptr_offset_from"
+                            | "ptr_offset_from_unsigned"
+                            | "size_of_val"
+                            | "align_of_val"
+                            | "min_align_of_val"
+                            | "ptr_metadata"
+                            | "ub_checks"
+                            | "is_val_statically_known"
+                            | "contract_checks"
+                            | "likely"
+                            | "unlikely"
+                            | "cold_path"
+                            | "assume"
+                            | "assert_inhabited"
+                            | "assert_zero_valid"
+                            | "assert_mem_uninitialized_valid"
+                    )
+                }),
+                OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    if semantic.is_host() {
+                        false
+                    } else if matches!(
+                        semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::TypedDealloc
+                                | StandardOperation::TypedDeallocRaw
+                                | StandardOperation::BoxDrop
+                        )
+                    ) {
+                        true
+                    } else {
+                        match callee {
+                            RCallee::Nop => true,
+                            RCallee::Foreign { symbol, .. } => interns
+                                .str(*symbol)
+                                .is_some_and(|s| matches!(s, "__rust_dealloc" | "__rdl_dealloc")),
+                            RCallee::Runtime {
+                                member,
+                                sysroot: true,
+                            } => interns.str(*member).is_some_and(|m| {
+                                matches!(
+                                    m,
+                                    "sfp"
+                                        | "slice_from_parts"
+                                        | "offset"
+                                        | "offset_from"
+                                        | "thin"
+                                        | "addr"
+                                        | "unwindow"
+                                        | "unwindow_slice"
+                                        | "prefix"
+                                        | "unproject"
+                                        | "erase"
+                                        | "unref"
+                                        | "dealloc"
+                                        | "t_dealloc"
+                                        | "t_dealloc_maybe"
+                                )
+                            }),
+                            RCallee::Direct { link_name, .. } if depth > 0 => {
+                                interns.str(*link_name).is_some_and(|target| {
+                                    let Some((key, target_item)) = table.get_key_value(target)
+                                    else {
+                                        return false;
+                                    };
+                                    if matches!(
+                                        target_item.jir.semantic(),
+                                        Some(BodySemantic::Standard(
+                                            StandardOperation::TypedDealloc
+                                                | StandardOperation::TypedDeallocRaw
+                                                | StandardOperation::BoxDrop
+                                        ))
+                                    ) {
+                                        return true;
+                                    }
+                                    if !visiting.insert(key.as_str()) {
+                                        return false;
+                                    }
+                                    let nested_ok = fn_lookup.get(target).is_some_and(
+                                        |&(callee_func, callee_interns)| {
+                                            is_pure_dealloc_only_body(
+                                                callee_func,
+                                                callee_interns,
+                                                table,
+                                                fn_lookup,
+                                                depth - 1,
+                                                visiting,
+                                                debug,
+                                                target,
+                                            )
+                                        },
+                                    );
+                                    visiting.remove(key.as_str());
+                                    nested_ok
+                                })
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if !ok {
+                if debug {
+                    eprintln!("[soa] box_drop reject {fn_label}: op={:?}", op.kind);
+                }
+                return false;
+            }
+        }
+        let term_ok = matches!(
+            &block.term,
+            RTerm::Return(_)
+                | RTerm::Goto(_)
+                | RTerm::Switch { .. }
+                | RTerm::Invoke { .. }
+                | RTerm::Unreachable
+                | RTerm::Throw(None)
+        );
+        if !term_ok {
+            if debug {
+                eprintln!("[soa] box_drop reject {fn_label}: term={:?}", block.term);
+            }
+            return false;
+        }
+    }
+    true
+}
+
 /// Collects every candidate `T` reachable anywhere in `ty` (by value, pointer, slice, or container).
 pub(super) fn collect_any_soa_mentions(
     types: &TypeTable,
@@ -1074,8 +1489,10 @@ pub(super) fn collect_soa_container_or_ptr_mentions(
         |cur, desc| {
             if let Some(t) = is_soa_vec(types, cur, candidates)
                 .or_else(|| is_soa_slice(types, cur, candidates))
+                .or_else(|| is_soa_array(types, cur, candidates).map(|(t, _)| t))
                 .or_else(|| is_soa_elem_ptr(types, cur, candidates))
                 .or_else(|| is_soa_slice_ptr(types, cur, candidates))
+                .or_else(|| is_soa_array_ptr(types, cur, candidates).map(|(t, _)| t))
             {
                 out.insert(t);
                 return false;

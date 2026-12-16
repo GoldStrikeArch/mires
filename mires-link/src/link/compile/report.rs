@@ -447,6 +447,11 @@ impl LaneRun {
         self.byte_views.raw_byte_derefs()
     }
 
+    /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
+    pub(crate) fn world2_mode(&self) -> crate::analysis::heap::World2Mode {
+        self.heap.world2_mode
+    }
+
     /// Whether any item the lane printed reaches something other than what its baseline reached.
     ///
     /// The driver accepts a lowering with fewer linkable references than the baseline's — that

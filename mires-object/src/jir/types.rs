@@ -1156,14 +1156,34 @@ pub enum RepresentationCandidate {
     /// ADT enum whose `PartialEq`, `Eq`, and `Hash` impls are `#[automatically_derived]` and
     /// recursively pure structural over all variant fields.
     StructuralEqEnum,
+    /// `alloc::rc::Rc<T, Global>` candidate for whole-program zero-refcount GC lowering (`rcfree`).
+    Rc,
+    /// `alloc::sync::Arc<T, Global>` candidate for single-threaded zero-refcount GC lowering (`rcfree`).
+    Arc,
+    /// `core::cell::RefCell<T>` candidate for non-reentrant borrow-flag elision (`cell_form`).
+    RefCell,
+    /// `core::cell::Ref<'_, T>` shared borrow guard paired with [`Self::RefCell`].
+    RefCellRef,
+    /// `core::cell::RefMut<'_, T>` exclusive borrow guard paired with [`Self::RefCell`].
+    RefCellRefMut,
 }
 
 impl RepresentationCandidate {
     /// Whether this tag marks a container/wrapper whose JS carrier may be replaced by a
-    /// non-canonical native representation. Pure semantic property tags like `StructuralEqEnum`
-    /// preserve ordinary Rust enum layout and return `false`.
+    /// non-canonical native representation (`Box`, `Vec`, `String`, `BTreeMap`). Pure semantic
+    /// tags (`StructuralEqEnum`) and opportunistic Phase-B1 candidates (`Rc`/`Arc`/`RefCell`
+    /// family, which keep ordinary layout, newtype erasure, and ABI flattening unless committed
+    /// by `plan::rc_cell`) return `false`.
     pub const fn is_special_repr(self) -> bool {
-        !matches!(self, Self::None | Self::StructuralEqEnum)
+        matches!(self, Self::Box | Self::Vec | Self::String | Self::BTreeMap)
+    }
+
+    /// Whether this tag belongs to the `rcfree`/`cell_form` candidate family.
+    pub const fn is_rc_cell(self) -> bool {
+        matches!(
+            self,
+            Self::Rc | Self::Arc | Self::RefCell | Self::RefCellRef | Self::RefCellRefMut
+        )
     }
 }
 
@@ -1363,6 +1383,15 @@ pub enum SpecializedEnumRepr {
         some_variant: u32,
         some_field: u32,
     },
+    /// 2-variant unboxed-Ok / boxed-Err representation: `ok_variant` lowers directly to its
+    /// single non-ZST payload field (`ok_field`), while `err_variant` wraps its single non-ZST
+    /// payload (`err_field`, key `_0`) in `new $er(e)` discriminated via `v instanceof $er`.
+    ErrBox {
+        ok_variant: u32,
+        ok_field: u32,
+        err_variant: u32,
+        err_field: u32,
+    },
 }
 
 impl SpecializedEnumRepr {
@@ -1379,7 +1408,21 @@ impl SpecializedEnumRepr {
                 some_variant,
                 some_field,
             } => Some((none_variant, some_variant, some_field)),
-            Self::IntTag { .. } => None,
+            Self::IntTag { .. } | Self::ErrBox { .. } => None,
+        }
+    }
+
+    /// Returns `(ok_variant, ok_field, err_variant, err_field)` for an [`Self::ErrBox`] encoding.
+    #[must_use]
+    pub const fn err_box_variants(self) -> Option<(u32, u32, u32, u32)> {
+        match self {
+            Self::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            } => Some((ok_variant, ok_field, err_variant, err_field)),
+            Self::NullNiche { .. } | Self::IntTag { .. } | Self::SentinelNiche { .. } => None,
         }
     }
 }
@@ -1422,6 +1465,13 @@ pub enum EnumRepr {
         some_variant: u32,
         some_field: u32,
     },
+    /// Link-time specialized 2-variant unboxed-Ok / boxed-Err (`new $er(e)`) representation.
+    ErrBox {
+        ok_variant: u32,
+        ok_field: u32,
+        err_variant: u32,
+        err_field: u32,
+    },
 }
 
 impl From<WireEnumRepr> for EnumRepr {
@@ -1454,6 +1504,17 @@ impl From<SpecializedEnumRepr> for EnumRepr {
                 some_variant,
                 some_field,
             },
+            SpecializedEnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            } => Self::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            },
         }
     }
 }
@@ -1473,7 +1534,30 @@ impl EnumRepr {
                 some_variant,
                 some_field,
             } => Some((none_variant, some_variant, some_field)),
-            Self::Number { .. } | Self::Tag { .. } | Self::State | Self::IntTag { .. } => None,
+            Self::Number { .. }
+            | Self::Tag { .. }
+            | Self::State
+            | Self::IntTag { .. }
+            | Self::ErrBox { .. } => None,
+        }
+    }
+
+    /// Returns `(ok_variant, ok_field, err_variant, err_field)` for an [`Self::ErrBox`] encoding.
+    #[must_use]
+    pub const fn err_box_variants(self) -> Option<(u32, u32, u32, u32)> {
+        match self {
+            Self::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            } => Some((ok_variant, ok_field, err_variant, err_field)),
+            Self::Number { .. }
+            | Self::Tag { .. }
+            | Self::State
+            | Self::NullNiche { .. }
+            | Self::IntTag { .. }
+            | Self::SentinelNiche { .. } => None,
         }
     }
 
@@ -1808,6 +1892,9 @@ pub struct TypeTable {
     /// Link-time private module-scope sentinel binding (`const $sn = {};`) used by
     /// [`SpecializedEnumRepr::SentinelNiche`], never serialized in `.o` files.
     sentinel_none: Option<String>,
+    /// Link-time private module-scope constructor (`function $er(e){this._0=e}`) used by
+    /// [`SpecializedEnumRepr::ErrBox`], never serialized in `.o` files.
+    err_box_ctor: Option<String>,
 }
 
 impl Default for TypeTable {
@@ -1820,6 +1907,7 @@ impl Default for TypeTable {
             overrides: None,
             specialized_enum_reprs: None,
             sentinel_none: None,
+            err_box_ctor: None,
         }
     }
 }
@@ -1839,6 +1927,7 @@ impl Clone for TypeTable {
             overrides: self.overrides.clone(),
             specialized_enum_reprs: self.specialized_enum_reprs.clone(),
             sentinel_none: self.sentinel_none.clone(),
+            err_box_ctor: self.err_box_ctor.clone(),
         }
     }
 }
@@ -1848,6 +1937,7 @@ impl PartialEq for TypeTable {
         if self.len() != other.len()
             || !self.specialized_enum_reprs_eq(other)
             || self.sentinel_none != other.sentinel_none
+            || self.err_box_ctor != other.err_box_ctor
         {
             return false;
         }
@@ -1947,6 +2037,7 @@ impl TypeTable {
             overrides: None,
             specialized_enum_reprs: None,
             sentinel_none: None,
+            err_box_ctor: None,
         }
     }
 
@@ -2094,6 +2185,10 @@ impl TypeTable {
     /// index and `specialized_enum_reprs` overlay, and clearing `sentinel_none` when
     /// `clear_sentinel` is set.
     pub fn truncate(&mut self, len: usize, clear_sentinel: bool) {
+        self.truncate_with_err_box(len, clear_sentinel, false);
+    }
+
+    pub fn truncate_with_err_box(&mut self, len: usize, clear_sentinel: bool, clear_err_box: bool) {
         let base_len = self.base.entries.len();
         if len >= base_len {
             let new_extra_len = len - base_len;
@@ -2114,6 +2209,9 @@ impl TypeTable {
         }
         if clear_sentinel {
             self.sentinel_none = None;
+        }
+        if clear_err_box {
+            self.err_box_ctor = None;
         }
     }
 
@@ -2350,6 +2448,17 @@ impl TypeTable {
         self.sentinel_none = name;
     }
 
+    /// Link-time module-scope constructor identifier for [`SpecializedEnumRepr::ErrBox`], if
+    /// active.
+    pub fn err_box_ctor(&self) -> Option<&str> {
+        self.err_box_ctor.as_deref()
+    }
+
+    /// Sets the link-time module-scope constructor identifier for [`SpecializedEnumRepr::ErrBox`].
+    pub fn set_err_box_ctor(&mut self, name: Option<String>) {
+        self.err_box_ctor = name;
+    }
+
     /// Whether the type is an enum whose JavaScript value is a primitive (a number or a string),
     /// derived from [`Self::enum_repr`] and `!layout.is_zst()`.
     #[inline]
@@ -2581,13 +2690,20 @@ impl TypeTable {
                 }
                 AdtKind::Enum { variants, .. } => {
                     let index = variant.unwrap_or(0);
-                    if let Some((_, some_variant, some_field)) = self
-                        .specialized_enum_repr(id)
-                        .and_then(SpecializedEnumRepr::niche_variants)
-                    {
-                        if index == some_variant && field == some_field {
-                            let ty = variants.get(index as usize)?.fields.get(field as usize)?.ty;
-                            return transparent(ty);
+                    if let Some(spec) = self.specialized_enum_repr(id) {
+                        if let Some((_, some_variant, some_field)) = spec.niche_variants() {
+                            if index == some_variant && field == some_field {
+                                let ty =
+                                    variants.get(index as usize)?.fields.get(field as usize)?.ty;
+                                return transparent(ty);
+                            }
+                        }
+                        if let Some((ok_variant, ok_field, _, _)) = spec.err_box_variants() {
+                            if index == ok_variant && field == ok_field {
+                                let ty =
+                                    variants.get(index as usize)?.fields.get(field as usize)?.ty;
+                                return transparent(ty);
+                            }
                         }
                     }
                     variants
@@ -2918,7 +3034,12 @@ impl TypeTable {
                     RepresentationCandidate::Box
                     | RepresentationCandidate::Vec
                     | RepresentationCandidate::String
-                    | RepresentationCandidate::BTreeMap => {
+                    | RepresentationCandidate::BTreeMap
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+                    | RepresentationCandidate::RefCell
+                    | RepresentationCandidate::RefCellRef
+                    | RepresentationCandidate::RefCellRefMut => {
                         if !matches!(kind, AdtKind::Struct { .. }) {
                             return Err(VerifyError::new(
                                 "late-IR struct representation candidate attached to a non-struct type",

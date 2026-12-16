@@ -72,7 +72,12 @@ fn element_drop_is_trivially_nonthrowing_inner(
                             });
                         }
                         RepresentationCandidate::None
-                        | RepresentationCandidate::StructuralEqEnum => {}
+                        | RepresentationCandidate::StructuralEqEnum
+                        | RepresentationCandidate::Rc
+                        | RepresentationCandidate::Arc
+                        | RepresentationCandidate::RefCell
+                        | RepresentationCandidate::RefCellRef
+                        | RepresentationCandidate::RefCellRefMut => {}
                     }
                 }
                 match desc.boundary_kind() {

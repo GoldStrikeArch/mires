@@ -57,6 +57,12 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
+        if !self.heap().split_i64_fields.is_empty() {
+            if let Some(stmts) = self.try_scalarize_split_i64_view(op)? {
+                out.extend(stmts);
+                return Ok(());
+            }
+        }
         if !self.plan.physical_slices.is_empty() || !self.plan.physical_slots.is_empty() {
             if let Some(stmts) = self.try_physical_lane_op_stmts(op)? {
                 out.extend(stmts);
@@ -186,25 +192,37 @@ impl<'a> JsCx<'a> {
         let expr = self.op_expr(op, result)?;
         self.record_allocation_origin(result, &expr);
         // A zero-sized value reads as `undefined` everywhere (`expr_of`), so its assignment has
-        // nothing to say; a call's effects still run.
+        // nothing to say; a call or an expression carrying an inlined side-effectful operand
+        // (`!jsast::is_droppable(&expr)`) still runs.
         if self.is_zst_value(result)
             && !matches!(
                 op.kind,
                 OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
             )
+            && jsast::is_droppable(&expr)
         {
             return Ok(());
         }
         let Some(name) = self.name_of(result) else {
-            // A value nobody reads and the plan did not name: evaluated for its effects, which for
-            // the ops of this module there are none of, but a call has.
+            // A value nobody reads and the plan did not name: evaluated for its effects, including
+            // any side-effectful call that `fuse.rs` inlined into a `Move`/`Aggregate` wrapper.
             if matches!(
                 op.kind,
                 OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
-            ) {
+            ) || !jsast::is_droppable(&expr)
+            {
                 out.push(jsast::expr_stmt(expr));
             }
             return Ok(());
+        };
+        let expr = if self.is_soa_boxed_value(result) {
+            if let Some(layout) = self.soa_layout(result_ty) {
+                self.soa_box_one_expr(layout, expr, out)
+            } else {
+                expr
+            }
+        } else {
+            expr
         };
         out.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), expr));
         Ok(())
@@ -270,7 +288,7 @@ impl<'a> JsCx<'a> {
                 variant,
                 active_field,
                 fields,
-            } => self.emit_aggregate_op(*ty, *variant, *active_field, fields),
+            } => self.emit_aggregate_op(result, *ty, *variant, *active_field, fields),
             OpKind::Repeat { v, count } => {
                 if let Some(info) = self.flat_i64_array_info(result_ty) {
                     if *count != info.len as u64 {
@@ -283,6 +301,16 @@ impl<'a> JsCx<'a> {
                         ));
                     }
                     return self.lower_flat_i64_array_repeat(info, *v);
+                }
+                if let Some((layout, len)) = self.soa_array_layout(result_ty) {
+                    if *count != len {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            format!("SoA array repeat count mismatch: got {count}, expected {len}"),
+                        ));
+                    }
+                    let elem_expr = self.expr_of(*v)?;
+                    return self.soa_array_repeat_expr(layout, len, elem_expr);
                 }
                 let element_ty = self.ty_of(*v)?;
                 let is_constant = self.is_inline(*v)
@@ -298,7 +326,16 @@ impl<'a> JsCx<'a> {
                 field,
             } => self.emit_field_op(*base, *variant, *field, result, result_ty),
             OpKind::Discriminant(base) => self.emit_discriminant_op(*base, result, result_ty),
-            OpKind::CellLoad(cell) => self.cell_expr(*cell),
+            OpKind::CellLoad(cell) => {
+                if self.is_soa_boxed_cell(*cell) {
+                    let ty = self.cell_ty(*cell)?;
+                    if let Some(layout) = self.soa_layout(ty) {
+                        let name = self.cell_name(*cell)?.to_owned();
+                        return Ok(self.soa_read_elem(layout, jsast::id(name), jsast::num(0)));
+                    }
+                }
+                self.cell_expr(*cell)
+            }
             OpKind::BorrowView {
                 root,
                 path,
@@ -443,11 +480,17 @@ impl<'a> JsCx<'a> {
 
     fn emit_aggregate_op(
         &mut self,
+        result: ValueId,
         ty: TypeId,
         variant: u32,
         active_field: Option<u32>,
         fields: &[ValueId],
     ) -> Res<Expr> {
+        if let Some(&src) = self.plan.reuse_err_sources.get(&result) {
+            if self.state.special_value(src).is_none() {
+                return self.expr_of(src);
+            }
+        }
         if self
             .table
             .get(ty)
@@ -455,6 +498,22 @@ impl<'a> JsCx<'a> {
         {
             if let Some(info) = self.flat_i64_array_info(ty) {
                 return self.lower_flat_i64_array_aggregate(info, fields);
+            }
+            if let Some((layout, len)) = self.soa_array_layout(ty) {
+                let elems = fields
+                    .iter()
+                    .map(|f| self.expr_of(*f))
+                    .collect::<Res<Vec<_>>>()?;
+                return self.soa_array_aggregate_expr(layout, len, elems);
+            }
+            if variant == 0 && active_field.is_none() && self.struct_has_split_i64_fields(ty) {
+                let expr = self.lower_split_i64_struct_aggregate(ty, fields, false)?;
+                return Ok(value::strip_zst_struct_fields(
+                    self.table,
+                    self.interns,
+                    ty,
+                    expr,
+                ));
             }
         }
         let data_ty = fields.first().map(|field| self.ty_of(*field)).transpose()?;
@@ -487,19 +546,16 @@ impl<'a> JsCx<'a> {
         if !self.opts.is_optimized() {
             return expr;
         }
-        let Expr::Object(entries) = expr else {
-            return expr;
-        };
         let peeled = self.table.peeled(ty);
         let Some(desc) = self.table.get(peeled) else {
-            return Expr::Object(entries);
+            return expr;
         };
         if !matches!(
             self.table.enum_repr(peeled),
             Some(EnumRepr::IntTag { fieldless: false })
         ) || desc.tag_key().is_some()
         {
-            return Expr::Object(entries);
+            return expr;
         }
         let is_multi_variant = matches!(
             &desc.kind,
@@ -509,46 +565,54 @@ impl<'a> JsCx<'a> {
             } if variants.len() >= 2
         );
         if !is_multi_variant {
-            return Expr::Object(entries);
-        }
-        let Some((tag_key, tag_val)) = entries.first() else {
-            return Expr::Object(entries);
-        };
-        if tag_key != "TAG" || !matches!(tag_val, Expr::Num(_)) {
-            return Expr::Object(entries);
+            return expr;
         }
 
-        let normalized = value::pad_uniform_int_tag_expr(
-            self.table,
-            self.interns,
-            peeled,
-            Expr::Object(entries),
-        );
+        let normalized = match expr {
+            Expr::Object(entries) => {
+                let Some((tag_key, tag_val)) = entries.first() else {
+                    return Expr::Object(entries);
+                };
+                if tag_key != "TAG" || !matches!(tag_val, Expr::Num(_)) {
+                    return Expr::Object(entries);
+                }
+                value::pad_uniform_int_tag_expr(
+                    self.table,
+                    self.interns,
+                    peeled,
+                    Expr::Object(entries),
+                )
+            }
+            other @ Expr::New(..) => other,
+            other => return other,
+        };
 
         // Shared fieldless singleton hoisting when `plan::enum_repr` proved deep immutability
         // (`!needs_clone`) and we are lowering inside a linked module (`!self.items.is_empty()`).
         if !self.table.needs_clone(peeled) && !self.items.is_empty() {
-            if let Expr::Object(ref final_entries) = normalized {
-                let is_fieldless_const = final_entries
-                    .first()
-                    .is_some_and(|(k, v)| k == "TAG" && matches!(v, Expr::Num(_)))
-                    && final_entries[1..]
-                        .iter()
-                        .all(|(_, v)| matches!(v, Expr::Undefined));
-                if is_fieldless_const {
-                    let key = jsast::expr_to_string(&normalized);
-                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                    for b in key.as_bytes() {
-                        h ^= u64::from(*b);
-                        h = h.wrapping_mul(0x0100_0000_01b3);
-                    }
-                    let name = format!("$es_h{h:016x}");
-                    self.state
-                        .hoisted_consts
-                        .entry(mires_object::item::JsName::new(name.clone()))
-                        .or_insert(normalized);
-                    return jsast::id(name);
+            let is_fieldless_const = matches!(
+                &normalized,
+                Expr::Object(final_entries)
+                    if final_entries
+                        .first()
+                        .is_some_and(|(k, v)| k == "TAG" && matches!(v, Expr::Num(_)))
+                        && final_entries[1..]
+                            .iter()
+                            .all(|(_, v)| matches!(v, Expr::Undefined))
+            );
+            if is_fieldless_const {
+                let key = jsast::expr_to_string(&normalized);
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in key.as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
                 }
+                let name = format!("$es_h{h:016x}");
+                self.state
+                    .hoisted_consts
+                    .entry(mires_object::item::JsName::new(name.clone()))
+                    .or_insert(normalized);
+                return jsast::id(name);
             }
         }
 
@@ -856,6 +920,30 @@ impl<'a> JsCx<'a> {
                     return Ok(());
                 }
                 let value = self.expr_of(*v)?;
+                if self.is_soa_boxed_cell(*cell) {
+                    let cell_ty = self.cell_ty(*cell)?;
+                    if let Some(layout) = self.soa_layout(cell_ty) {
+                        let cell_name = self.cell_name(*cell)?.to_owned();
+                        if self.plan.param_cells.get(cell).is_some_and(|p| p == v)
+                            && self.is_formal_param_name(&cell_name)
+                        {
+                            let boxed = self.soa_box_one_expr(layout, value, out);
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(cell_name),
+                                boxed,
+                            ));
+                        } else {
+                            let stmts = self.soa_write_elem(
+                                layout,
+                                jsast::id(cell_name),
+                                jsast::num(0),
+                                value,
+                            )?;
+                            out.extend(stmts);
+                        }
+                        return Ok(());
+                    }
+                }
                 // A boxed parameter cell is initialized in the prelude (`x = [x];`), so the
                 // parameter's own binding becomes the box — only when the parameter's canonical
                 // name is actually a formal parameter in the JS signature (not expanded into lanes).
@@ -1011,7 +1099,19 @@ impl<'a> JsCx<'a> {
             }
         }
         match named {
-            Some(name) => out.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), value)),
+            Some(name) => {
+                let value = if let Some(result) = op.result.filter(|r| self.is_soa_boxed_value(*r))
+                {
+                    if let Some(layout) = self.soa_layout(self.ty_of(result)?) {
+                        self.soa_box_one_expr(layout, value, out)
+                    } else {
+                        value
+                    }
+                } else {
+                    value
+                };
+                out.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), value));
+            }
             // Evaluated for its effects, which a call has and nothing else reaching here does.
             None => out.push(jsast::expr_stmt(value)),
         }

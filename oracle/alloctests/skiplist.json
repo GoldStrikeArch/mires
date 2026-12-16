@@ -16,13 +16,15 @@
     "const_fns",
     "cow_str",
     "fmt",
+    "heap",
     "linked_list",
     "misc_tests",
     "num",
     "rc",
     "string",
     "sync",
-    "task"
+    "task",
+    "thin_box"
   ],
   "enabled_modules": [
     "alloc_test",
@@ -37,6 +39,7 @@
     "const_fns",
     "cow_str",
     "fmt",
+    "heap",
     "linked_list",
     "misc_tests",
     "num",
@@ -47,25 +50,15 @@
     "string",
     "sync",
     "task",
+    "thin_box",
     "vec",
     "vec_deque"
   ],
-  "skipped_modules": {
-    "heap": "Overaligned allocation requests (32B > 16B JS runtime heap granule) fail alignment check",
-    "thin_box": "Compiles cleanly (4/16 ZST tests pass), but remaining 12/16 pack a 4B vtable header + differently-sized payload in one heap block (mixed-width retype guard) or require 64B alignment (>16B granule)"
-  },
-  "compile_skipped_tests": {
-    "rc::test_into_from_raw_unsized": "Compile-time refusal: Rc::<str>::from_raw casts str ptr to RcInner<str> ptr (`alloc/src/rc.rs:1753`)",
-    "rc::test_into_from_weak_raw_unsized": "Compile-time refusal: Weak::<str>::from_raw casts str ptr to RcInner<str> ptr (`alloc/src/rc.rs:3544`)",
-    "sync::test_into_from_raw_unsized": "Compile-time refusal: Arc::<str>::from_raw casts str ptr to ArcInner<str> ptr (`alloc/src/sync.rs:1916`)",
-    "sync::test_into_from_weak_raw_unsized": "Compile-time refusal: Weak::<str>::from_raw/into_raw casts str ptr to/from ArcInner<str> ptr (`alloc/src/sync.rs:3194,3291,3298`)"
-  },
+  "skipped_modules": {},
+  "compile_skipped_tests": {},
   "release_skipped_modules": {},
   "skipped_tests": {
-    "arc::eq_unsized_slice": "Calls Arc::from_raw on dangling ZST slice pointer with no provenance (`addr` guard; identical to rc::eq_unsized_slice)",
-    "rc::eq_unsized_slice": "Calls Rc::from_raw on dangling ZST slice pointer with no provenance (`addr` guard)",
     "str::utf8_char_counts": "Exceeds timeout under JS execution (exhaustive UTF-8 char count sweep)",
-    "sync::arc_doesnt_leak_allocator": "Arc::new_zeroed_slice_in casts custom Allocator zeroed byte buffer (filled with 0) to ArcInner<[MaybeUninit<usize>]> and writes .strong onto byte 0",
     "sync::arc_drop_dereferenceable_race": "Spawns an OS thread via std::thread::spawn (single-threaded JS target)",
     "sync::into_inner": "Spawns OS threads via std::thread::spawn (single-threaded JS target)",
     "sync::manually_share_arc": "Spawns an OS thread via std::thread::spawn (single-threaded JS target)",

@@ -194,6 +194,14 @@ pub enum JsPlace {
         index: Expr,
         signed: bool,
     },
+    /// One `u64` / `i64` struct field in `HeapPlan::split_i64_fields`, stored directly on `base`
+    /// as signed-`Int32` properties `base.<key_lo>` and `base.<key_hi>`.
+    SplitI64Field {
+        base: Expr,
+        key_lo: String,
+        key_hi: String,
+        signed: bool,
+    },
     /// A place with no storage (`place.rs::JsPlace::Unit`): a zero-sized element of an array or
     /// slice, or anything projected out of a zero-sized array. Reading it is `undefined` and a
     /// write to it stores nothing. The expression is the pointer every reference or raw pointer to
@@ -246,13 +254,52 @@ fn field_descriptors(
 
 impl<'a> JsCx<'a> {
     /// The place a root names, before any projection: an SSA value's storage or a cell.
-    pub fn root_place(&mut self, root: &Root) -> Res<(JsPlace, TypeId)> {
+    pub fn root_place(&mut self, root: &Root, path_is_empty: bool) -> Res<(JsPlace, TypeId)> {
         match root {
             Root::Value(v) => {
+                let ty = self.ty_of(*v)?;
+                if self.is_soa_boxed_value(*v) {
+                    let name = self.name_of(*v).ok_or_else(|| {
+                        decline(
+                            OpClass::Place,
+                            format!("SoA-boxed value {} has no name", v.0),
+                        )
+                    })?;
+                    return Ok((
+                        JsPlace::SoaElem {
+                            buf: jsast::id(name),
+                            off: jsast::num(0),
+                            elem_ty: ty,
+                            sub_path: Vec::new(),
+                        },
+                        ty,
+                    ));
+                }
+                if path_is_empty && self.soa_layout(ty).is_some() {
+                    return Err(decline(
+                        OpClass::Place,
+                        format!("unboxed SoA value {} reached empty-path root_place", v.0),
+                    ));
+                }
                 let expr = self.expr_of(*v)?;
-                Ok((JsPlace::Var(expr), self.ty_of(*v)?))
+                Ok((JsPlace::Var(expr), ty))
             }
-            Root::Cell(cell) => Ok((JsPlace::Var(self.cell_expr(*cell)?), self.cell_ty(*cell)?)),
+            Root::Cell(cell) => {
+                let ty = self.cell_ty(*cell)?;
+                if self.is_soa_boxed_cell(*cell) {
+                    let name = self.cell_name(*cell)?.to_owned();
+                    return Ok((
+                        JsPlace::SoaElem {
+                            buf: jsast::id(name),
+                            off: jsast::num(0),
+                            elem_ty: ty,
+                            sub_path: Vec::new(),
+                        },
+                        ty,
+                    ));
+                }
+                Ok((JsPlace::Var(self.cell_expr(*cell)?), ty))
+            }
         }
     }
 
@@ -403,7 +450,7 @@ impl<'a> JsCx<'a> {
                         0usize,
                     )
                 } else {
-                    let (current, ty) = self.root_place(root)?;
+                    let (current, ty) = self.root_place(root, path.is_empty())?;
                     let meta = if matches!(root, Root::Value(_)) && is_object(self.table, ty) {
                         PlaceMeta::ObjectValue
                     } else {
@@ -413,7 +460,7 @@ impl<'a> JsCx<'a> {
                 }
             }
             _ => {
-                let (current, ty) = self.root_place(root)?;
+                let (current, ty) = self.root_place(root, path.is_empty())?;
                 // An SSA value has no storage of its own: an aggregate one is held as the object.
                 let meta = if matches!(root, Root::Value(_)) && is_object(self.table, ty) {
                     PlaceMeta::ObjectValue
@@ -798,7 +845,7 @@ impl<'a> JsCx<'a> {
             };
             let base = self.read_place(&state.current);
             let (place, tail_carry, tail_meta) =
-                self.tail_place(base, key, field_ty, tail, raw_tail, has_more)?;
+                self.tail_place(base, key, field_ty, field_offset, tail, raw_tail, has_more)?;
             state.current = place;
             state.carry = tail_carry;
             state.meta = tail_meta;
@@ -879,6 +926,7 @@ impl<'a> JsCx<'a> {
                         mires_object::jir::types::EnumRepr::IntTag { fieldless: true }
                             | mires_object::jir::types::EnumRepr::NullNiche { .. }
                             | mires_object::jir::types::EnumRepr::SentinelNiche { .. }
+                            | mires_object::jir::types::EnumRepr::ErrBox { .. }
                     )
                 )
             {
@@ -903,6 +951,27 @@ impl<'a> JsCx<'a> {
         {
             self.step_pod_flat_field(field, field_ty, state)?;
             return Ok(());
+        } else if state.variant.is_none()
+            && !matches!(key, FieldKey::Transparent)
+            && self.is_split_i64_field(state.ty, field)
+        {
+            if let Some((key_lo, key_hi, signed)) = self.split_i64_field_keys_for(state.ty, field) {
+                let base = self.read_place(&state.current);
+                state.current = JsPlace::SplitI64Field {
+                    base,
+                    key_lo,
+                    key_hi,
+                    signed,
+                };
+                state.meta = PlaceMeta::Plain;
+                state.ty = field_ty;
+                state.variant = None;
+                return Ok(());
+            }
+            return Err(decline(
+                OpClass::Place,
+                "split i64 field missing property key metadata",
+            ));
         } else {
             let parent_peeled = table.peeled(state.ty);
             let parent_size = table
@@ -1283,6 +1352,13 @@ impl<'a> JsCx<'a> {
                             elem_ty: element,
                             sub_path: Vec::new(),
                         }
+                    } else if self.soa_array_layout(state.ty).is_some() {
+                        JsPlace::SoaElem {
+                            buf: base,
+                            off: index,
+                            elem_ty: element,
+                            sub_path: Vec::new(),
+                        }
                     } else if let Some(info) = self.flat_i64_array_info(state.ty) {
                         JsPlace::FlatI64Elem {
                             buf: base,
@@ -1366,6 +1442,18 @@ impl<'a> JsCx<'a> {
                             buf: base,
                             index: jsast::num(idx as f64),
                             signed: info.signed,
+                        }
+                    } else if let Some((_, length)) = self.soa_array_layout(state.ty) {
+                        let idx = if from_end {
+                            length.saturating_sub(idx_offset)
+                        } else {
+                            idx_offset
+                        };
+                        JsPlace::SoaElem {
+                            buf: base,
+                            off: jsast::num(idx as f64),
+                            elem_ty: element,
+                            sub_path: Vec::new(),
                         }
                     } else if self.soa_slice_layout(state.ty).is_some() {
                         let (buf, base_off, index) = if from_end {
@@ -1461,6 +1549,47 @@ impl<'a> JsCx<'a> {
                 OpClass::Place,
                 "subslice of committed FlatI64Array",
             ));
+        }
+        if let Some((layout, length)) = self.soa_array_layout(state.ty) {
+            let base = self.read_place(&state.current);
+            let end = if from_end {
+                length.saturating_sub(to)
+            } else {
+                to
+            };
+            let sub = if from == 0 && end == length {
+                base
+            } else {
+                let mut seq = Vec::new();
+                let b = if matches!(base, Expr::Ident(_)) {
+                    base
+                } else {
+                    let name = self.alloc_temp();
+                    seq.push(jsast::assign(
+                        jsast::AssignTarget::ident(name.clone()),
+                        base,
+                    ));
+                    jsast::id(name)
+                };
+                let entries = layout
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.col_name.clone(),
+                            jsast::method_call(
+                                jsast::member(b.clone(), f.col_name.clone()),
+                                "subarray",
+                                vec![jsast::num(from as f64), jsast::num(end as f64)],
+                            ),
+                        )
+                    })
+                    .collect();
+                super::ptr::sequenced_vec(seq, jsast::object(entries))
+            };
+            state.current = JsPlace::Var(sub);
+            state.variant = None;
+            return Ok(());
         }
         let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
         if let JsPlace::FlatSub {
@@ -1563,6 +1692,7 @@ impl<'a> JsCx<'a> {
         &self,
         record: Expr,
         key: FieldKey,
+        field_offset: u64,
         tail: Expr,
         raw_tail: Option<Expr>,
     ) -> (JsPlace, DerefCarry, PlaceMeta) {
@@ -1622,11 +1752,19 @@ impl<'a> JsCx<'a> {
                 ),
             ),
         );
-        let data_ptr = jsast::cond(
-            is_direct,
-            ptr::slot(r_id.clone(), jsast::string(key_name.clone())),
-            v_id,
-        );
+        let direct_slot = if field_offset > 0 {
+            jsast::object_of(vec![
+                (ptr::BUF, r_id.clone()),
+                (ptr::OFF, jsast::string(key_name.clone())),
+                (
+                    ptr::PtrProp::ByteOff.as_str(),
+                    jsast::num(field_offset as f64),
+                ),
+            ])
+        } else {
+            ptr::slot(r_id.clone(), jsast::string(key_name.clone()))
+        };
+        let data_ptr = jsast::cond(is_direct.clone(), direct_slot, v_id.clone());
         let dyn_expr = if let Some(raw_ptr) = raw_tail {
             let rp_id = jsast::id("$rp");
             let s_id = jsast::id("$s");
@@ -1635,23 +1773,66 @@ impl<'a> JsCx<'a> {
                 jsast::index(ptr::slot_buf(s_id.clone()), ptr::slot_off(s_id.clone())),
                 s_id.clone(),
             );
-            jsast::call(
-                jsast::arrow_block(
-                    vec!["$rp".to_owned()],
-                    vec![
-                        jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
-                        jsast::const_("$r", rec),
-                        jsast::if_(
-                            jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
-                            vec![jsast::ret(ptr::fat_dyn(
-                                r_id.clone(),
-                                jsast::member(rp_id.clone(), META),
-                            ))],
-                        ),
-                        jsast::const_("$v", jsast::member(r_id, key_name)),
-                        jsast::ret(ptr::fat_dyn(data_ptr, jsast::member(rp_id, META))),
-                    ],
+            let mut stmts = vec![
+                jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
+                jsast::const_("$r", rec),
+                jsast::if_(
+                    jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
+                    vec![jsast::ret(ptr::fat_dyn(
+                        r_id.clone(),
+                        jsast::member(rp_id.clone(), META),
+                    ))],
                 ),
+            ];
+            if field_offset > 0 {
+                let boxes = jsast::member(jsast::id("__rt"), "_boxes");
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::StrictNe, boxes.clone(), jsast::null()),
+                        is_js_obj(&s_id),
+                    ),
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        boxes,
+                        "set",
+                        vec![r_id.clone(), s_id],
+                    ))],
+                ));
+            }
+            stmts.push(jsast::const_(
+                "$v",
+                jsast::member(r_id.clone(), key_name.clone()),
+            ));
+            if field_offset > 0 {
+                let boxes = jsast::member(jsast::id("__rt"), "_boxes");
+                let fslot = jsast::object_of(vec![
+                    (ptr::BUF, r_id),
+                    (ptr::OFF, jsast::string(key_name)),
+                    (ptr::FIELD_OWNED, jsast::num(1.0)),
+                    (
+                        ptr::PtrProp::ByteOff.as_str(),
+                        jsast::num(field_offset as f64),
+                    ),
+                ]);
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::StrictNe, boxes.clone(), jsast::null()),
+                        jsast::unary(jsast::UnOp::Not, is_direct),
+                    ),
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        boxes,
+                        "set",
+                        vec![v_id, fslot],
+                    ))],
+                ));
+            }
+            stmts.push(jsast::ret(ptr::fat_dyn(
+                data_ptr,
+                jsast::member(rp_id, META),
+            )));
+            jsast::call(
+                jsast::arrow_block(vec!["$rp".to_owned()], stmts),
                 vec![raw_ptr],
             )
         } else {
@@ -1677,11 +1858,17 @@ impl<'a> JsCx<'a> {
     /// and [`PlaceMeta`] the tail's JS representation needs (such as `PlaceMeta::Str(StrPlace::Fat)`
     /// for a live `str` byte-buffer tail, or propagating `DerefCarry::UnsizedTail` across
     /// arbitrarily nested custom DST structs).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "unsized tail projection handles dyn, nested DST, ZST slice, str, and heap-block slice cases together"
+    )]
     fn tail_place(
         &mut self,
         record: Expr,
         key: FieldKey,
         tail_ty: TypeId,
+        field_offset: u64,
         tail: Option<Expr>,
         raw_tail: Option<Expr>,
         has_more: bool,
@@ -1706,7 +1893,7 @@ impl<'a> JsCx<'a> {
         let tail_peeled = self.table.peeled(tail_ty);
         let tail_kind = value::kind(self.table, tail_peeled);
         if matches!(tail_kind, Some(TypeKind::Dynamic { .. })) {
-            return Ok(self.tail_place_dynamic(record, key, tail, raw_tail));
+            return Ok(self.tail_place_dynamic(record, key, field_offset, tail, raw_tail));
         }
         // Nested custom DST struct (e.g. `RcInner<RefCell<[isize]>>`, `Outer<Inner<dyn Trait>>`,
         // `P<P<[u8]>>`): peel one struct layer while carrying `{ ptr, meta }` forward to deeper
@@ -1807,17 +1994,84 @@ impl<'a> JsCx<'a> {
             if self.table.is_zst(*element) {
                 let zst_slice = if let Some(raw_ptr) = raw_tail {
                     let rp_id = jsast::id("$rp");
-                    jsast::call(
-                        jsast::arrow(
-                            vec!["$rp".to_owned()],
-                            ptr::fat_slice(
-                                jsast::member(rp_id.clone(), PTR),
-                                jsast::num(0),
-                                jsast::member(rp_id, META),
+                    if field_offset > 0 {
+                        let p_id = jsast::id("$p");
+                        let off_num = jsast::num(field_offset as f64);
+                        let is_slot = jsast::binary(
+                            BinOp::And,
+                            jsast::binary(
+                                BinOp::And,
+                                is_js_obj(&p_id),
+                                jsast::binary(
+                                    BinOp::StrictNe,
+                                    ptr::slot_buf(p_id.clone()),
+                                    jsast::undefined(),
+                                ),
                             ),
-                        ),
-                        vec![raw_ptr],
-                    )
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::unary(jsast::UnOp::TypeOf, ptr::slot_off(p_id.clone())),
+                                jsast::string("number"),
+                            ),
+                        );
+                        let has_scale = jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(p_id.clone(), ptr::SCALE),
+                            jsast::undefined(),
+                        );
+                        let base_byte_off = jsast::cond(
+                            has_scale.clone(),
+                            ptr::slot_off(p_id.clone()),
+                            jsast::binary(BinOp::Mul, ptr::slot_off(p_id.clone()), off_num.clone()),
+                        );
+                        let scaled_slot = jsast::object_of(vec![
+                            (ptr::BUF, ptr::slot_buf(p_id.clone())),
+                            (
+                                ptr::OFF,
+                                jsast::binary(BinOp::Add, base_byte_off, off_num.clone()),
+                            ),
+                            (
+                                ptr::SCALE,
+                                jsast::cond(
+                                    has_scale,
+                                    jsast::member(p_id.clone(), ptr::SCALE),
+                                    off_num,
+                                ),
+                            ),
+                        ]);
+                        let scaled_slice = ptr::fat_slice(
+                            scaled_slot,
+                            jsast::num(0),
+                            jsast::member(rp_id.clone(), META),
+                        );
+                        jsast::call(
+                            jsast::arrow_block(
+                                vec!["$rp".to_owned()],
+                                vec![
+                                    jsast::const_("$p", jsast::member(rp_id.clone(), PTR)),
+                                    jsast::if_(is_slot, vec![jsast::ret(scaled_slice)]),
+                                    jsast::ret(ptr::fat_slice(
+                                        p_id,
+                                        jsast::num(0),
+                                        jsast::member(rp_id, META),
+                                    )),
+                                ],
+                            ),
+                            vec![raw_ptr],
+                        )
+                    } else {
+                        jsast::call(
+                            jsast::arrow(
+                                vec!["$rp".to_owned()],
+                                ptr::fat_slice(
+                                    jsast::member(rp_id.clone(), PTR),
+                                    jsast::num(0),
+                                    jsast::member(rp_id, META),
+                                ),
+                            ),
+                            vec![raw_ptr],
+                        )
+                    }
                 } else {
                     ptr::fat_slice(record, jsast::num(0), tail)
                 };
@@ -2108,8 +2362,38 @@ impl<'a> JsCx<'a> {
             JsPlace::FlatI64Elem { buf, index, signed } => {
                 self.read_flat_i64_elem(buf.clone(), index.clone(), *signed)
             }
+            JsPlace::SplitI64Field {
+                base,
+                key_lo,
+                key_hi,
+                signed,
+            } => self.read_split_i64_field(base.clone(), key_lo, key_hi, *signed),
             JsPlace::Unit(_) => jsast::undefined(),
         }
+    }
+
+    pub(super) fn read_split_i64_field(
+        &mut self,
+        base: Expr,
+        key_lo: &str,
+        key_hi: &str,
+        signed: bool,
+    ) -> Expr {
+        let mut seq = Vec::new();
+        let base_ref = if matches!(base, Expr::Ident(_)) {
+            base
+        } else {
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(
+                jsast::AssignTarget::ident(name.clone()),
+                base,
+            ));
+            jsast::id(name)
+        };
+        let lo = jsast::member(base_ref.clone(), key_lo.to_owned());
+        let hi = jsast::member(base_ref, key_hi.to_owned());
+        let packed = super::i64_pair::pack_bigint(signed, lo, hi);
+        super::ptr::sequenced_vec(seq, packed)
     }
 
     fn read_flat_i64_elem(&mut self, buf: Expr, index: Expr, signed: bool) -> Expr {
@@ -2319,6 +2603,18 @@ impl<'a> JsCx<'a> {
                 );
                 Ok(stmts)
             }
+            JsPlace::SplitI64Field {
+                base,
+                key_lo,
+                key_hi,
+                ..
+            } => {
+                let mut stmts = Vec::new();
+                let val_ref = super::i64_pair::materialize(self, &mut stmts, value);
+                let pair = super::i64_pair::unpack_bigint_exprs(val_ref);
+                self.emit_assign_split_i64_field_pair(&mut stmts, base, key_lo, key_hi, pair);
+                Ok(stmts)
+            }
             // Nothing to store. A value with effects of its own is still evaluated.
             JsPlace::Unit(_) => Ok(match value {
                 Expr::Undefined => Vec::new(),
@@ -2499,6 +2795,12 @@ impl<'a> JsCx<'a> {
             return Err(decline(
                 OpClass::Place,
                 "escaping borrow of FlatI64Array element",
+            ));
+        }
+        if matches!(walk.place, JsPlace::SplitI64Field { .. }) {
+            return Err(decline(
+                OpClass::Place,
+                "escaping borrow of split i64 struct field",
             ));
         }
         if self.table.is_indirect(walk.ty) {
@@ -3074,6 +3376,10 @@ impl<'a> JsCx<'a> {
             JsPlace::FlatI64Elem { .. } => Err(decline(
                 OpClass::Place,
                 "escaping slot pointer to FlatI64Array element",
+            )),
+            JsPlace::SplitI64Field { .. } => Err(decline(
+                OpClass::Place,
+                "escaping slot pointer to split i64 struct field",
             )),
             // No storage, so no slot either: the pointer is the address the run shares.
             JsPlace::Unit(address) => Ok(address),

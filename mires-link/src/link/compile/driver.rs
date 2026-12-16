@@ -455,6 +455,8 @@ fn install_enum_clone_helpers<'a>(
     clone_referenced: &BTreeSet<JsName>,
     pod_flat: Option<&PodFlatPlan>,
     flat_i64_array: Option<&FlatI64ArrayPlan>,
+    split_i64_fields: Option<&BTreeSet<(mires_object::jir::TypeId, u32)>>,
+    soa: Option<&SoaPlan>,
     mut synthesized_names: Option<&mut BTreeSet<JsName>>,
 ) -> bool {
     if clone_referenced.is_empty() {
@@ -468,6 +470,8 @@ fn install_enum_clone_helpers<'a>(
             clone_referenced,
             pod_flat,
             flat_i64_array,
+            split_i64_fields,
+            soa,
         )
     {
         defined.insert(helper_name.clone());
@@ -1141,7 +1145,7 @@ fn lower_thin_lto_batch(
             live.insert(helper);
         }
     }
-    if let Some(sentinel) = env.sentinel_none {
+    for sentinel in env.enum_repr.synthesized_item_names() {
         defined.insert(sentinel.clone());
         live.insert(sentinel.clone());
     }
@@ -1541,6 +1545,8 @@ fn lower_thin_lto_batch(
                     &clone_referenced,
                     Some(env.pod_flat),
                     Some(env.flat_i64_array),
+                    Some(&env.heap.split_i64_fields),
+                    Some(soa),
                     Some(&mut synthesized_names),
                 );
 
@@ -3132,6 +3138,8 @@ fn lower_partition_miss_batch(
         &clone_referenced,
         Some(&empty_pod_flat),
         Some(&empty_flat_i64_array),
+        None,
+        None,
         Some(&mut synthesized_names),
     );
 
@@ -3915,7 +3923,7 @@ fn install_enum_sentinels(
     live: &mut BTreeSet<JsName>,
     enum_plan: &EnumReprPlan,
 ) {
-    for sentinel in enum_plan.sentinel_items() {
+    for sentinel in enum_plan.synthesized_items() {
         defined.insert(sentinel.name.clone());
         live.insert(sentinel.name.clone());
         table.insert(sentinel.name.clone(), sentinel);
@@ -4295,14 +4303,16 @@ impl<'a> PhaseABuilt<'a> {
                 ReprState::Skipped(ReprOutcome::default())
             };
             let pre_prune_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
+            let pre_noop_drop_glues = repr.outcome().noop_drop_glues.clone();
             let mut had_pre_o_pruned_drops = false;
             let (effects, o_range_asserts, o_range_comparisons) = if passes.o_group() {
                 if allow_pre_o_prune_drops {
                     let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                        crate::opt::prune_drops::run(
+                        crate::opt::prune_drops::run_with_extra_noops(
                             self.core.table,
                             &mut self.funcs,
                             self.core.indexes.heap(),
+                            &repr.outcome().noop_drop_glues,
                         )
                     });
                     had_pre_o_pruned_drops = !pruned_drops.is_empty();
@@ -4427,7 +4437,9 @@ impl<'a> PhaseABuilt<'a> {
                 });
             }
             let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
-            if had_pre_o_pruned_drops && pre_prune_assumptions.downgraded_by(post_repr_assumptions)
+            if had_pre_o_pruned_drops
+                && (pre_prune_assumptions.downgraded_by(post_repr_assumptions)
+                    || !pre_noop_drop_glues.is_subset(&repr.outcome().noop_drop_glues))
             {
                 // A post-repr heap refresh revoked an assumption (`typed_heap_enabled`,
                 // `raw_alloc_reachable`, `native_vec_enabled`, or `native_string_enabled`) that
@@ -4482,10 +4494,11 @@ impl<'a> PhaseABuilt<'a> {
         if passes.o_group() {
             let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
             let post_pruned_drops = crate::profile::time("lane.B1.post_prune_drops", || {
-                crate::opt::prune_drops::run(
+                crate::opt::prune_drops::run_with_extra_noops(
                     self.core.table,
                     &mut self.funcs,
                     self.core.indexes.heap(),
+                    &repr.outcome().noop_drop_glues,
                 )
             });
             if !post_pruned_drops.is_empty() {
@@ -4727,12 +4740,21 @@ impl<'a> PhaseB1Planned<'a> {
         let mut abi_opaque_types;
         let opaque_types = if self.core.indexes.pod_flat.is_empty()
             && self.core.indexes.flat_i64_array.is_empty()
+            && self.core.indexes.heap().split_i64_fields.is_empty()
         {
             Some(&repr_outcome.committed_native_types)
         } else {
             abi_opaque_types = repr_outcome.committed_native_types.clone();
             abi_opaque_types.extend(self.core.indexes.pod_flat.types());
             abi_opaque_types.extend(self.core.indexes.flat_i64_array.types());
+            abi_opaque_types.extend(
+                self.core
+                    .indexes
+                    .heap()
+                    .split_i64_fields
+                    .iter()
+                    .map(|&(ty, _)| ty),
+            );
             Some(&abi_opaque_types)
         };
         let precomputed_effects = self.stage_b1.effects.fresh();
@@ -4964,7 +4986,7 @@ impl<'a> PhaseB2Ready<'a> {
             .stage_a
             .enum_plan
             .as_ref()
-            .is_some_and(|plan| plan.sentinel_none.is_some());
+            .is_some_and(EnumReprPlan::has_synthesized_items);
         drop(self.stage_a);
         let stage_b1 = self.stage_b1.into_committed();
         self.core.indexes.items = ItemIndex::new();
@@ -4995,6 +5017,7 @@ impl<'a> PhaseCLowered<'a> {
             self.has_enum_sentinel,
             &self.stage_b2.abi_clone_names,
             &self.stage_b1.fat_region,
+            &self.result.final_soa_plan,
             self.synth,
         );
         PhaseInstalled {
@@ -5357,6 +5380,7 @@ impl LaneCore<'_> {
         has_enum_sentinel: bool,
         abi_clone_names: &BTreeSet<JsName>,
         fat_region: &InstalledFatRegion,
+        soa: &SoaPlan,
         synth: SyntheticNames,
     ) -> (bool, bool) {
         use crate::link::hoist_consts::{HoistSkippedSummary, SparseLoweredRow};
@@ -5395,6 +5419,8 @@ impl LaneCore<'_> {
                     &clone_referenced,
                     Some(self.indexes.pod_flat()),
                     Some(self.indexes.flat_i64_array()),
+                    Some(&self.indexes.heap().split_i64_fields),
+                    Some(soa),
                 )
             {
                 let inserted = self.try_insert_generated_item(make_generated_link_item(
@@ -5809,6 +5835,17 @@ fn refresh_heap_analyses<F: Borrow<Func> + Sync>(
             table,
             funcs,
             &enum_plan.smi_u32_fields,
+        )
+    } else {
+        BTreeSet::new()
+    };
+    heap.split_i64_fields = if byte_views.mode() == ByteViewMode::RawByteDerefs {
+        BTreeSet::new()
+    } else if let Some(enum_plan) = enum_plan {
+        crate::analysis::heap::filter_split_i64_fields_post_ssa(
+            table,
+            funcs,
+            &enum_plan.split_i64_fields,
         )
     } else {
         BTreeSet::new()
@@ -7016,6 +7053,7 @@ fn lower_one_item(
     input.str_repr = StrWireRepr::from_fat(is_fat);
     input.vtables = lcx.fat_region.vtables_for(is_fat, lcx.ctx.vtables);
     input.nested_clone.map = lcx.repr.has_native_map();
+    input.nested_clone.rc_cell = lcx.repr.has_rc_cell();
     crate::profile::bump(crate::profile::Counter::LowerFinal);
     let mut stats = OptStats::default();
     let mut alloc = None;
@@ -7056,6 +7094,8 @@ fn lower_one_item(
                                 ascii: (!is_fat).then(|| ascii.map(|a| a.for_item(name))).flatten(),
                                 soa: (!skip_soa).then_some(lcx.soa),
                                 pod_flat: Some(lcx.pod_flat),
+                                rc_cell_ops: (!lcx.repr.rc_cell_ops.is_empty())
+                                    .then_some(&lcx.repr.rc_cell_ops),
                                 windowed_chunk_slice_params: Some(
                                     windowed_override.unwrap_or(lcx.windowed_chunk_slice_params),
                                 ),

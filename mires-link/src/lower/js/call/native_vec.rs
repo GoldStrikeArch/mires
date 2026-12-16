@@ -1400,6 +1400,10 @@ impl JsCx<'_> {
         let [v_v] = args else {
             return Ok(None);
         };
+        if let Some(layout) = self.soa_vec_layout(info.vec_ty) {
+            let v_expr = self.expr_of(*v_v)?;
+            return Ok(Some(self.lower_soa_into_boxed_slice(layout, v_expr)));
+        }
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);

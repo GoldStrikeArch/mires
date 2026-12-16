@@ -1105,7 +1105,8 @@ fn screen_type(
                         EnumRepr::State
                         | EnumRepr::IntTag { .. }
                         | EnumRepr::NullNiche { .. }
-                        | EnumRepr::SentinelNiche { .. } => return None,
+                        | EnumRepr::SentinelNiche { .. }
+                        | EnumRepr::ErrBox { .. } => return None,
                     }
                     for v in variants {
                         for f in &v.fields {

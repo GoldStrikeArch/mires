@@ -52,7 +52,7 @@ use crate::plan::names::synthesized_static_item;
 use self::analyze::{select_enum_reprs, select_newtype_erasures};
 use self::apply::{apply_newtype_erasures_to_global, rewrite_shared_interns};
 use self::scan::{
-    apply_global_descriptor_pins, collect_table_map_entry_options,
+    apply_global_descriptor_pins, collect_table_enum_key_shapes, collect_table_map_entry_options,
     exclude_boundary_host_hashmap_entry_options_from_facts, propagate_closure_seeds,
     scan_items_chunk, RawScanOutput, ScanSharedCtx,
 };
@@ -75,11 +75,17 @@ pub struct EnumReprPlan {
     /// Collision-free module-scope sentinel binding (`const $sn = {};`) allocated when
     /// `opts.chunks.is_empty()` and at least one [`EnumRepr::SentinelNiche`] enum is selected.
     pub sentinel_none: Option<JsName>,
+    /// Collision-free module-scope constructor (`function $er(e) { this._0 = e; }`) allocated when
+    /// `opts.chunks.is_empty()` and at least one [`EnumRepr::ErrBox`] enum is selected.
+    pub err_box_ctor: Option<JsName>,
     /// `(peeled_struct_ty, field_idx)` pairs for internal multi-field structs whose plain `u32`
     /// fields never escape by reference/raw-pointer/transmute/static/JS-boundary and can therefore
     /// be stored as signed `Int32` (`-2^31..=2^31-1`) so V8 keeps them as Smi instead of
     /// boxing `u32::MAX` (`4294967295`) into a `HeapNumber` `Double` field.
     pub smi_u32_fields: BTreeSet<(TypeId, u32)>,
+    /// `(peeled_struct_ty, field_idx)` pairs for internal structs whose plain `i64`/`u64` fields
+    /// are split into `(f$lo, f$hi)` signed-`Int32` properties on the JS struct object.
+    pub split_i64_fields: BTreeSet<(TypeId, u32)>,
 }
 
 impl EnumReprPlan {
@@ -88,7 +94,10 @@ impl EnumReprPlan {
         self.decisions.is_empty()
             && self.newtype_erasures.is_empty()
             && self.immutable_int_tag_enums.is_empty()
+            && self.sentinel_none.is_none()
+            && self.err_box_ctor.is_none()
             && self.smi_u32_fields.is_empty()
+            && self.split_i64_fields.is_empty()
     }
 
     /// Number of enums specialized to [`SpecializedEnumRepr::SentinelNiche`].
@@ -97,6 +106,31 @@ impl EnumReprPlan {
             .values()
             .filter(|r| matches!(r, SpecializedEnumRepr::SentinelNiche { .. }))
             .count()
+    }
+
+    /// Number of enums specialized to [`SpecializedEnumRepr::ErrBox`].
+    pub fn err_box_count(&self) -> usize {
+        self.decisions
+            .values()
+            .filter(|r| matches!(r, SpecializedEnumRepr::ErrBox { .. }))
+            .count()
+    }
+
+    /// Whether any synthesized module-scope sentinel or enum constructor item is active.
+    pub fn has_synthesized_items(&self) -> bool {
+        self.sentinel_none.is_some() || self.err_box_ctor.is_some()
+    }
+
+    /// All synthesized module-scope item names (`$sn`, `$er`) currently active.
+    pub fn synthesized_item_names(&self) -> Vec<&JsName> {
+        let mut out = Vec::new();
+        if let Some(name) = self.sentinel_none.as_ref() {
+            out.push(name);
+        }
+        if let Some(name) = self.err_box_ctor.as_ref() {
+            out.push(name);
+        }
+        out
     }
 
     /// Synthesized module-scope sentinel item (`const $sn = {};`) when [`EnumRepr::SentinelNiche`]
@@ -111,6 +145,16 @@ impl EnumReprPlan {
             js,
             "enum SentinelNiche none sentinel",
         )]
+    }
+
+    /// All synthesized module-scope items (`$sn`, `$er`) required by this plan.
+    pub fn synthesized_items(&self) -> Vec<LinkItem> {
+        let mut items = self.sentinel_items();
+        if let Some(name) = self.err_box_ctor.clone() {
+            let js = format!("\nfunction {}(e) {{ this._0 = e; }}\n", name.as_str());
+            items.push(synthesized_static_item(name, js, "enum ErrBox constructor"));
+        }
+        items
     }
 }
 
@@ -127,7 +171,7 @@ pub fn specialize_table(
     }
 
     let mut global_types = build_global_type_map(table);
-    let (audit, cast_pairs, mut smi_u32_fields) = {
+    let (audit, cast_pairs, mut smi_u32_fields, mut split_i64_fields) = {
         let ctx = ScanSharedCtx::new(table, offered, &global_types, opts);
         let live_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
         let live_items: Vec<&LinkItem> = table
@@ -174,7 +218,14 @@ pub fn specialize_table(
             &mut audit,
         );
         let smi_u32_fields = merged.smi.select(&global_types, &audit);
-        (audit, merged.cast_pairs, smi_u32_fields)
+        let split_i64_fields = if crate::opt::pass_config::PassConfig::from_opts(opts)
+            .group_enabled(crate::opt::pass_config::PassGroup::I64Pair)
+        {
+            merged.smi.select_split_i64_fields(&global_types, &audit)
+        } else {
+            BTreeSet::new()
+        };
+        (audit, merged.cast_pairs, smi_u32_fields, split_i64_fields)
     };
 
     // Erase eligible single-non-ZST-field newtypes BEFORE enum niche selection so `Option<Wrap>`
@@ -183,15 +234,19 @@ pub fn specialize_table(
     if !newtype_erasures.is_empty() {
         apply_newtype_erasures_to_global(&mut global_types, &newtype_erasures);
         smi_u32_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
+        split_i64_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
     }
 
-    let mut plan = select_enum_reprs(table, &global_types, &audit, opts);
+    let enum_key_shapes = collect_table_enum_key_shapes(table);
+    let mut plan = select_enum_reprs(table, &global_types, &audit, &enum_key_shapes, opts);
     plan.newtype_erasures = newtype_erasures;
     plan.smi_u32_fields = smi_u32_fields;
+    plan.split_i64_fields = split_i64_fields;
 
     if !plan.decisions.is_empty()
         || !plan.newtype_erasures.is_empty()
         || !plan.immutable_int_tag_enums.is_empty()
+        || plan.has_synthesized_items()
     {
         rewrite_shared_interns(table, reachable, &plan);
     }

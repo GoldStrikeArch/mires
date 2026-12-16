@@ -778,6 +778,66 @@ pub enum StandardOperation {
     TypeIdPartialEq,
     /// `<core::any::TypeId as core::cmp::PartialEq>::ne(&self, &other) -> bool`.
     TypeIdPartialNe,
+    /// `Rc::new(val) -> Rc<T, Global>` or `Arc::new(val) -> Arc<T, Global>`.
+    RcNew,
+    /// `<Rc<T, Global> as Clone>::clone` or `<Arc<T, Global> as Clone>::clone`.
+    RcClone,
+    /// `<Rc<T, Global> as Deref>::deref` / `AsRef::as_ref` / `Borrow::borrow` (and `Arc` equivalents).
+    RcDeref,
+    /// `<Rc<T, Global> as Drop>::drop` or `<Arc<T, Global> as Drop>::drop`.
+    RcDrop,
+    /// `RefCell::new(val) -> RefCell<T>`.
+    RefCellNew,
+    /// `RefCell::borrow(&self) -> Ref<'_, T>`.
+    RefCellBorrow,
+    /// `RefCell::borrow_mut(&self) -> RefMut<'_, T>`.
+    RefCellBorrowMut,
+    /// `RefCell::into_inner(self) -> T`.
+    RefCellIntoInner,
+    /// `RefCell::get_mut(&mut self) -> &mut T`.
+    RefCellGetMut,
+    /// `RefCell::replace(&self, t: T) -> T`.
+    RefCellReplace,
+    /// `<Ref<'_, T> as Deref>::deref(&self) -> &T`.
+    RefCellRefDeref,
+    /// `<RefMut<'_, T> as Deref>::deref(&self) -> &T`.
+    RefCellRefMutDeref,
+    /// `<RefMut<'_, T> as DerefMut>::deref_mut(&mut self) -> &mut T`.
+    RefCellRefMutDerefMut,
+}
+
+/// Intrinsics lowered natively by `mires-link` in every profile without ever calling their
+/// libcore MIR fallback body. Shared between `backend/` (to omit dead fallback references from
+/// object dependency edges) and `mires-link/` reachability analyses.
+pub fn intrinsic_never_uses_fallback(name: &str) -> bool {
+    matches!(
+        name,
+        "typed_swap_nonoverlapping"
+            | "read_via_copy"
+            | "volatile_load"
+            | "unaligned_volatile_load"
+            | "write_via_move"
+            | "volatile_store"
+            | "unaligned_volatile_store"
+            | "nontemporal_store"
+            | "copy"
+            | "copy_nonoverlapping"
+            | "volatile_copy_memory"
+            | "volatile_copy_nonoverlapping_memory"
+            | "write_bytes"
+            | "volatile_set_memory"
+            | "compare_bytes"
+            | "raw_eq"
+            | "offset"
+            | "arith_offset"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
+            | "ptr_metadata"
+            | "aggregate_raw_ptr"
+            | "slice_get_unchecked"
+            | "transmute"
+            | "transmute_unchecked"
+    )
 }
 
 impl StandardOperation {

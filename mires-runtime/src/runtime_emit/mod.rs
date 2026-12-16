@@ -471,6 +471,12 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
         replace_with_null: true,
     },
     ElidableTable {
+        table_member: "_w2",
+        kept_by: &["_w2_enable"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: true,
+    },
+    ElidableTable {
         table_member: "_element_view_of",
         kept_by: &["_element_view", "chunk_slice"],
         rule: TableKeepRule::AnyPresent,
@@ -581,6 +587,36 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
         table_member: "_split_of",
         kept_by: &["_split_init"],
         rule: TableKeepRule::BlocksAndAnyPresent,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_rg",
+        kept_by: &["_retype", "unscale_1_ind", "_bv_enable"],
+        rule: TableKeepRule::BlocksAndAnyPresent,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_region_of",
+        kept_by: &["_retype", "unscale_1_ind", "_bv_enable"],
+        rule: TableKeepRule::BlocksAndAnyPresent,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_op",
+        kept_by: &["scale", "resolve_addr", "_bv_enable"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_opaque_bytes",
+        kept_by: &["_opaque_copy"],
+        rule: TableKeepRule::AnyPresent,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_uninit_owner",
+        kept_by: &["uninit_cast"],
+        rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {

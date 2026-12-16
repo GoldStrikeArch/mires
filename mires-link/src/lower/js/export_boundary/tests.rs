@@ -243,6 +243,20 @@ impl TestTypes {
                     some_field,
                 }),
             ),
+            EnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            } => (
+                WireEnumRepr::Tag { fieldless: false },
+                Some(SpecializedEnumRepr::ErrBox {
+                    ok_variant,
+                    ok_field,
+                    err_variant,
+                    err_field,
+                }),
+            ),
         }
     }
 

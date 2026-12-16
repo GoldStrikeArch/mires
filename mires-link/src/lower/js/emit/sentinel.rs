@@ -286,6 +286,37 @@ impl<'a> JsCx<'a> {
                 self.name_of(result).map(str::to_owned)
             };
             if let Some(dst) = dst {
+                let is_err_box = matches!(
+                    self.table.enum_repr(self.table.peeled(shape.ty)),
+                    Some(mires_object::jir::types::EnumRepr::ErrBox { .. })
+                );
+                if is_err_box {
+                    out.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst.clone()),
+                        call_expr,
+                    ));
+                    let spill_name = shape.err_field.map(|_| spill_name_of(self.spills(), 1));
+                    let err_obj = self.build_canonical_sentinel_variant(
+                        shape,
+                        shape.err_variant,
+                        spill_name.as_deref().map(jsast::id),
+                    )?;
+                    let mut then_stmts = vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst.clone()),
+                        err_obj,
+                    )];
+                    if let Some(spill_name) = spill_name {
+                        then_stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(spill_name),
+                            jsast::undefined(),
+                        ));
+                    }
+                    out.push(jsast::if_(
+                        jsast::binary(BinOp::StrictEq, jsast::id(dst), se),
+                        then_stmts,
+                    ));
+                    return Ok(out);
+                }
                 let (bind, raw_id) = self.temp(call_expr);
                 out.push(bind);
                 let ok_obj = self.build_canonical_sentinel_variant(
@@ -645,13 +676,24 @@ impl<'a> JsCx<'a> {
                         "canonical sentinel return at non-enum type",
                     ));
                 };
-                let Some(err_tag) =
-                    value::variant_tag(self.table, self.interns, shape.ty, shape.err_variant)
-                else {
-                    return Err(decline(
-                        OpClass::Terminator,
-                        "canonical sentinel return err variant tag missing",
-                    ));
+                let (is_err_ctor, err_tag) = if repr.err_box_variants().is_some() {
+                    let Some(ctor) = value::err_box_ctor_expr(self.table) else {
+                        return Err(decline(
+                            OpClass::Terminator,
+                            "canonical sentinel return ErrBox constructor missing",
+                        ));
+                    };
+                    (Some(ctor), None)
+                } else {
+                    let Some(err_tag) =
+                        value::variant_tag(self.table, self.interns, shape.ty, shape.err_variant)
+                    else {
+                        return Err(decline(
+                            OpClass::Terminator,
+                            "canonical sentinel return err variant tag missing",
+                        ));
+                    };
+                    (None, Some(err_tag))
                 };
                 let ok_key = shape
                     .ok_field
@@ -661,7 +703,11 @@ impl<'a> JsCx<'a> {
                     .err_field
                     .and_then(|(f, _)| self.table.field(shape.ty, Some(shape.err_variant), f))
                     .map(|fd| fd.key);
-                let mut read_names = vec![value::TAG.to_owned()];
+                let mut read_names = if is_err_ctor.is_some() {
+                    Vec::new()
+                } else {
+                    vec![value::TAG.to_owned()]
+                };
                 for key in ok_key.into_iter().chain(err_key) {
                     if let mires_object::jir::types::FieldKey::Name(id) = key {
                         if let Some(s) = self.interns.str(id) {
@@ -671,8 +717,13 @@ impl<'a> JsCx<'a> {
                 }
                 let reads: Vec<&str> = read_names.iter().map(String::as_str).collect();
                 let (setup, v) = self.reread(value, &reads);
-                let is_err =
-                    jsast::binary(BinOp::StrictEq, value::tag_expr(repr, v.clone()), err_tag);
+                let is_err = match (is_err_ctor, err_tag) {
+                    (Some(ctor), _) => jsast::binary(BinOp::Instanceof, v.clone(), ctor),
+                    (None, Some(err_tag)) => {
+                        jsast::binary(BinOp::StrictEq, value::tag_expr(repr, v.clone()), err_tag)
+                    }
+                    (None, None) => unreachable!(),
+                };
                 let err_branch = match err_key {
                     Some(key) => {
                         let spill = jsast::AssignTarget::ident(spill_name_of(self.spills(), 1));

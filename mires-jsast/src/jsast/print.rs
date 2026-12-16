@@ -973,7 +973,19 @@ impl<W: PrintSink> Printer<W> {
     fn binary_expr(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) {
         let prec = op.prec();
         self.expr(lhs, prec);
-        self.spaced_around(op.symbol());
+        if matches!(op, BinOp::Instanceof) {
+            if self.compact() {
+                let mark_op = self.begin_glue();
+                self.out.push_str(op.symbol());
+                self.end_glue(mark_op);
+            } else {
+                self.out.push_char(' ');
+                self.out.push_str(op.symbol());
+                self.out.push_char(' ');
+            }
+        } else {
+            self.spaced_around(op.symbol());
+        }
         let mark = self.begin_glue();
         self.expr(rhs, prec + 1);
         self.end_glue(mark);

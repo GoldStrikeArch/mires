@@ -838,6 +838,19 @@ impl<'a> JsCx<'a> {
             (_, CopyOperand::Value(v)) => self.expr_of(v)?,
             (_, CopyOperand::Temp(_)) => jsast::id(self.copy_operand_name(copy.src)?),
         };
+        let src = if let CopyOperand::Value(dst_val) = copy.dst {
+            if self.is_soa_boxed_value(dst_val) {
+                if let Some(layout) = self.soa_layout(self.ty_of(dst_val)?) {
+                    self.soa_box_one_expr(layout, src, out)
+                } else {
+                    src
+                }
+            } else {
+                src
+            }
+        } else {
+            src
+        };
         out.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst), src));
         Ok(())
     }

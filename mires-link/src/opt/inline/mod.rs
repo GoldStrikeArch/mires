@@ -307,16 +307,61 @@ pub(super) struct SiteCapQuery<'a> {
     pub(super) cold_diverging: bool,
 }
 
-/// Protects candidate native map/set/iterator methods and drop glues from being inlined before
-/// Phase B1 (`plan::native_types::plan_and_commit`), keeping collection call boundaries intact.
+/// Protects candidate native map/set/iterator, `Rc`/`Arc`, and `RefCell` methods and drop glues
+/// from being inlined before Phase B1 (`plan::native_types::plan_and_commit`), keeping call
+/// boundaries intact until whole-type legality planning completes.
 pub(super) fn is_pre_repr_protected_map_callee(
     callee: &JsName,
     callee_func: &Func,
     callee_interns: &Interns,
+    callee_standard: Option<mires_object::jir::semantic::StandardOperation>,
 ) -> bool {
+    use mires_object::jir::semantic::StandardOperation;
     use mires_object::jir::types::{BoundaryKind, RepresentationCandidate};
 
+    if matches!(
+        callee_standard,
+        Some(
+            StandardOperation::RcNew
+                | StandardOperation::RcClone
+                | StandardOperation::RcDeref
+                | StandardOperation::RcDrop
+                | StandardOperation::RefCellNew
+                | StandardOperation::RefCellBorrow
+                | StandardOperation::RefCellBorrowMut
+                | StandardOperation::RefCellIntoInner
+                | StandardOperation::RefCellGetMut
+                | StandardOperation::RefCellReplace
+                | StandardOperation::RefCellRefDeref
+                | StandardOperation::RefCellRefMutDeref
+                | StandardOperation::RefCellRefMutDerefMut
+        )
+    ) {
+        return true;
+    }
+
     let table = &callee_interns.types;
+    if callee.as_str().starts_with("core$ptr$drop_glue$") {
+        let drops_rc_cell = callee_func
+            .sig
+            .arguments
+            .first()
+            .and_then(|&arg_ty| table.pointee(arg_ty))
+            .and_then(|pt| table.get(pt))
+            .is_some_and(|d| {
+                matches!(
+                    d.candidate(),
+                    RepresentationCandidate::Rc
+                        | RepresentationCandidate::Arc
+                        | RepresentationCandidate::RefCell
+                        | RepresentationCandidate::RefCellRef
+                        | RepresentationCandidate::RefCellRefMut
+                )
+            });
+        if drops_rc_cell {
+            return true;
+        }
+    }
     let is_candidate_desc = |ty: TypeId| -> Option<u64> {
         let mut target = ty;
         if let Some(d) = table.get(table.peeled(ty)) {

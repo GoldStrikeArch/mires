@@ -344,6 +344,19 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::SliceSort
         | S::SliceSortCmp
         | S::BoxDrop
+        | S::RcNew
+        | S::RcClone
+        | S::RcDeref
+        | S::RcDrop
+        | S::RefCellNew
+        | S::RefCellBorrow
+        | S::RefCellBorrowMut
+        | S::RefCellIntoInner
+        | S::RefCellGetMut
+        | S::RefCellReplace
+        | S::RefCellRefDeref
+        | S::RefCellRefMutDeref
+        | S::RefCellRefMutDerefMut
         | S::TypeIdEq
         | S::TypeIdPartialEq
         | S::TypeIdPartialNe => M::MayObserveOrEscape,

@@ -184,7 +184,7 @@ fn lower_with_pass_plans_and_erased_info(
         .abi()
         .map(|abi| abi.for_target(input.name, func.item));
     let physical = active_abi.and_then(ActiveAbi::target);
-    if let Some(lowered) = try_lower_noop_drop_glue(input, func) {
+    if let Some(lowered) = try_lower_noop_drop_glue(input, func, pass_plans.soa) {
         return Ok(LoweredOutput {
             item: lowered,
             ast_verified: false,
@@ -239,25 +239,74 @@ fn lower_with_pass_plans_and_erased_info(
     })
 }
 
-fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<LoweredItem> {
-    let heap = input.heap?;
-    let Some(BodySemantic::DropGlue { ty, .. }) = input.body.semantic() else {
-        return None;
+fn is_soa_global_boxed_slice_ty(
+    table: &mires_object::jir::types::TypeTable,
+    soa: Option<&crate::plan::soa_vec::SoaPlan>,
+    ty: mires_object::jir::semantic::TypeId,
+) -> bool {
+    let Some(soa) = soa.filter(|s| !s.is_empty()) else {
+        return false;
     };
-    let is_noop_str = heap.native_string_enabled
-        && input.table.get(ty).is_some_and(|d| {
-            d.candidate() == mires_object::jir::types::RepresentationCandidate::String
-        });
-    let is_noop_vec = heap.native_vec_enabled
-        && !heap.non_rc_raw_alloc_reachable
-        && crate::analysis::heap::is_direct_global_vec_ty(input.table, ty)
-        && !crate::analysis::heap::ty_effectively_needs_drop(
-            input.table,
-            ty,
-            heap.native_string_enabled,
-            true,
-        );
-    if !is_noop_str && !is_noop_vec {
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if desc.candidate() != mires_object::jir::types::RepresentationCandidate::Box
+        || desc.allocator() != mires_object::jir::types::AllocatorIdentity::Global
+    {
+        return false;
+    }
+    let mires_object::jir::types::TypeKind::Adt { args, .. } = &desc.kind else {
+        return false;
+    };
+    let Some(&inner) = args.first() else {
+        return false;
+    };
+    matches!(
+        value::kind(table, table.peeled(inner)),
+        Some(mires_object::jir::types::TypeKind::Slice(elem)) if soa.get(table, *elem).is_some()
+    )
+}
+
+fn try_lower_noop_drop_glue(
+    input: &LowerInput<'_>,
+    func: &Func,
+    soa: Option<&crate::plan::soa_vec::SoaPlan>,
+) -> Option<LoweredItem> {
+    let heap = input.heap?;
+    let is_noop_soa_boxed_slice = soa.is_some_and(|s| s.is_noop_drop_fn(input.name))
+        || match input.body.semantic() {
+            Some(BodySemantic::DropGlue { ty, .. }) => {
+                is_soa_global_boxed_slice_ty(input.table, soa, ty)
+            }
+            Some(BodySemantic::StdContainerDrop) if input.table.is_zst(func.sig.result) => {
+                matches!(
+                    func.sig.arguments.as_slice(),
+                    [arg0] if value::pointee_of(input.table, *arg0)
+                        .is_some_and(|pt| is_soa_global_boxed_slice_ty(input.table, soa, pt))
+                )
+            }
+            _ => false,
+        };
+    let is_noop_str_or_vec = if let Some(BodySemantic::DropGlue { ty, .. }) = input.body.semantic()
+    {
+        let is_noop_str = heap.native_string_enabled
+            && input.table.get(ty).is_some_and(|d| {
+                d.candidate() == mires_object::jir::types::RepresentationCandidate::String
+            });
+        let is_noop_vec = heap.native_vec_enabled
+            && !heap.non_rc_raw_alloc_reachable
+            && crate::analysis::heap::is_direct_global_vec_ty(input.table, ty)
+            && !crate::analysis::heap::ty_effectively_needs_drop(
+                input.table,
+                ty,
+                heap.native_string_enabled,
+                true,
+            );
+        is_noop_str || is_noop_vec
+    } else {
+        false
+    };
+    if !is_noop_soa_boxed_slice && !is_noop_str_or_vec {
         return None;
     }
     let params: Vec<String> = (0..func.params().len()).map(|i| format!("$p{i}")).collect();
@@ -439,6 +488,7 @@ fn build_js_cx<'a>(
             has_int_to_ptr: pass_plans.has_int_to_ptr,
             soa: pass_plans.soa,
             pod_flat: pass_plans.pod_flat,
+            rc_cell_ops: pass_plans.rc_cell_ops,
             flat_i64_array,
             nested_clone: input.nested_clone,
             ascii: pass_plans.ascii,
@@ -678,6 +728,28 @@ fn lower_body_regions(
     .then(|| mentioned_names(&body));
     let mut entry_unpacks = Vec::new();
     let mut unpacked_pair_locals = Vec::new();
+    for &param in cx.func.params() {
+        if !cx.is_soa_boxed_value(param) {
+            continue;
+        }
+        let Some(name) = cx.name_of(param) else {
+            continue;
+        };
+        if !formal_param_names.contains(name) {
+            continue;
+        }
+        if let Ok(ty) = cx.ty_of(param) {
+            if let Some(layout) = cx.soa_layout(ty) {
+                let name_owned = name.to_owned();
+                let boxed =
+                    cx.soa_box_one_expr(layout, jsast::id(name_owned.clone()), &mut entry_unpacks);
+                entry_unpacks.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(name_owned),
+                    boxed,
+                ));
+            }
+        }
+    }
     if let Some(mentions) = body_mentions_initial.as_ref() {
         for (canonical, lo, hi) in unpacked_i64_params {
             let uses_lo = mentions.contains(&lo);
@@ -783,6 +855,7 @@ fn lower_body_regions(
             declarations.push((lane, None));
         }
     }
+    let mut soa_cell_inits: Vec<Stmt> = Vec::new();
     for (cell, name) in &plan.cell_names {
         if cx
             .pair_arrays()
@@ -797,10 +870,28 @@ fn lower_body_regions(
         if !declared.insert(name.clone()) {
             continue;
         }
-        let init = (cx.cell_boxed(*cell)
-            && !cx.state.boxed_cell_inits.prelude_elided.contains(cell))
-        .then(|| super::boxed_cell_empty_init(cx.table, cx.func.cells[*cell].ty));
+        let init = if cx.is_soa_boxed_cell(*cell) {
+            if let Some(layout) = cx.soa_layout(cx.func.cells[*cell].ty) {
+                let entries = layout
+                    .fields
+                    .iter()
+                    .map(|f| (f.col_name.clone(), jsast::array(vec![jsast::num(0.0)])))
+                    .collect();
+                soa_cell_inits.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(name.clone()),
+                    jsast::object(entries),
+                ));
+            }
+            None
+        } else {
+            (cx.cell_boxed(*cell) && !cx.state.boxed_cell_inits.prelude_elided.contains(cell))
+                .then(|| super::boxed_cell_empty_init(cx.table, cx.func.cells[*cell].ty))
+        };
         declarations.push((name.clone(), init));
+    }
+    if !soa_cell_inits.is_empty() {
+        soa_cell_inits.append(&mut body);
+        body = soa_cell_inits;
     }
     for info in cx.pair_arrays().arrays.values() {
         match &info.storage {
@@ -2472,6 +2563,37 @@ fn finish(
                 immutable_slices,
                 readonly_callees.map(std::sync::Arc::as_ref),
             );
+        }
+        if post_opt_changed && passes.sroa_ast() {
+            let speed_priority =
+                input.opts.profile == Some(mires_object::opts::Profile::ReleaseSpeed);
+            let (resplit_decl, resplit_changed) = crate::profile::time("finish.sroa_post", || {
+                mires_jsast::sroa::optimize_jir_for_speed_tracked(
+                    decl,
+                    input.opts.optimizer_mode(),
+                    input.opts.ecma_target,
+                    speed_priority,
+                )
+            });
+            decl = resplit_decl;
+            if resplit_changed {
+                decl = crate::profile::time("finish.ast_opt_post", || {
+                    mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode()).0
+                });
+                if passes.post_opt() {
+                    let mode = if is_size_profile {
+                        super::post_opt::PostOptMode::SizeFirst
+                    } else {
+                        super::post_opt::PostOptMode::SpeedFirst
+                    };
+                    post_opt_changed |= super::post_opt::run_speed_post_opts_with_mode(
+                        &mut decl,
+                        mode,
+                        immutable_slices,
+                        readonly_callees.map(std::sync::Arc::as_ref),
+                    );
+                }
+            }
         }
         if input.phase.is_final() && passes.fn_opt() {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {

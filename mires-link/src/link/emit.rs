@@ -320,7 +320,15 @@ pub(super) fn print_units_with_opts(
     units: &[Unit<'_>],
     wide_byte_views: bool,
 ) -> Vec<PrintedUnit> {
-    print_units_with_box_sym_mode(dcx, opts, sources, units, wide_byte_views, None)
+    print_units_with_box_sym_mode(
+        dcx,
+        opts,
+        sources,
+        units,
+        wide_byte_views,
+        crate::analysis::heap::World2Mode::Off,
+        None,
+    )
 }
 
 pub(super) fn print_units_with_box_sym_mode(
@@ -329,6 +337,7 @@ pub(super) fn print_units_with_box_sym_mode(
     sources: &BTreeMap<String, String>,
     units: &[Unit<'_>],
     wide_byte_views: bool,
+    world2_mode: crate::analysis::heap::World2Mode,
     precomputed_box_sym: Option<BoxSymMode>,
 ) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
@@ -360,6 +369,9 @@ pub(super) fn print_units_with_box_sym_mode(
             && !crate::plan::cost::helper_closure(&item_members).contains("_bv_enable")
         {
             wide_bv_js.push_str("__rt._bv_enable;\n");
+        }
+        if world2_mode.is_all_raw() && !item_members.is_empty() {
+            wide_bv_js.push_str("__rt.w2_set_all_raw(true);\n");
         }
         let prologue_str = prologue(&unit.label);
         // Synthesize ES6 wrapper classes for `#[js_export] impl ClassName` groups after all items

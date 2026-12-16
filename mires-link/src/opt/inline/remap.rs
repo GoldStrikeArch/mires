@@ -304,6 +304,7 @@ pub(super) struct InternsDelta {
     extra_types_index: Option<BTreeMap<TypeId, usize>>,
     pub(super) extra_specialized_enum_reprs: Vec<(TypeId, SpecializedEnumRepr)>,
     pub(super) extra_sentinel_none: Option<String>,
+    pub(super) extra_err_box_ctor: Option<String>,
     pub(super) extra_export_schemas: Vec<(TypeId, ExportSchema)>,
 }
 
@@ -346,6 +347,11 @@ impl InternsDelta {
         } else {
             None
         };
+        let extra_err_box_ctor = if mark.err_box_was_none() {
+            interns.types.err_box_ctor().map(str::to_owned)
+        } else {
+            None
+        };
         let mut extra_export_schemas = Vec::new();
         for &id in added_export_schemas {
             if let Some(schema) = interns.export_schema(id) {
@@ -366,6 +372,7 @@ impl InternsDelta {
             extra_types_index,
             extra_specialized_enum_reprs,
             extra_sentinel_none,
+            extra_err_box_ctor,
             extra_export_schemas,
         }
     }
@@ -378,6 +385,7 @@ impl InternsDelta {
             && self.extra_types.is_empty()
             && self.extra_specialized_enum_reprs.is_empty()
             && self.extra_sentinel_none.is_none()
+            && self.extra_err_box_ctor.is_none()
             && self.extra_export_schemas.is_empty()
     }
 
@@ -565,6 +573,24 @@ impl<'a> InternsView<'a> {
                 .extra_sentinel_none
                 .as_deref()
                 .or_else(|| base.types.sentinel_none()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn err_box_ctor(self) -> Option<&'a str> {
+        match self {
+            Self::Full(interns) => interns.types.err_box_ctor(),
+            Self::Delta { base, delta } => delta
+                .extra_err_box_ctor
+                .as_deref()
+                .or_else(|| base.types.err_box_ctor()),
+        }
+    }
+
+    fn enum_synth_owned(self) -> EnumSynthOwned {
+        EnumSynthOwned {
+            sentinel_none: self.sentinel_none().map(str::to_owned),
+            err_box_ctor: self.err_box_ctor().map(str::to_owned),
         }
     }
 
@@ -1036,7 +1062,7 @@ impl ScratchBackend<'_, '_, '_> {
                 base: source_base,
                 delta,
             };
-            let source_sentinel = source.sentinel_none().map(str::to_owned);
+            let source_synth = source.enum_synth_owned();
             let base_graph = self.caller_base_graph.get_or_insert_with(|| {
                 self.graph_cache
                     .get_or_build(self.caller_base_key, self.caller_base)
@@ -1091,7 +1117,7 @@ impl ScratchBackend<'_, '_, '_> {
                         });
                         commit_remap_outputs(
                             co,
-                            source_sentinel.as_deref(),
+                            &source_synth,
                             out.new_types,
                             out.new_specialized_enum_reprs,
                             out.new_export_schemas,
@@ -1129,7 +1155,7 @@ impl ScratchBackend<'_, '_, '_> {
             },
             None => InternsView::Full(source_base),
         };
-        let source_sentinel = source.sentinel_none().map(str::to_owned);
+        let source_synth = source.enum_synth_owned();
         let cache_key = effective_delta.is_none().then(|| {
             let source_uk = if provider.interns_is_borrowed {
                 provider.universe_key()
@@ -1208,7 +1234,7 @@ impl ScratchBackend<'_, '_, '_> {
                     });
                     commit_remap_outputs(
                         co,
-                        source_sentinel.as_deref(),
+                        &source_synth,
                         out.new_types,
                         out.new_specialized_enum_reprs,
                         out.new_export_schemas,
@@ -1254,9 +1280,40 @@ impl ScratchBackend<'_, '_, '_> {
     }
 }
 
+struct EnumSynthOwned {
+    sentinel_none: Option<String>,
+    err_box_ctor: Option<String>,
+}
+
+impl EnumSynthOwned {
+    fn from_interns(interns: &Interns) -> Self {
+        Self {
+            sentinel_none: interns.types.sentinel_none().map(str::to_owned),
+            err_box_ctor: interns.types.err_box_ctor().map(str::to_owned),
+        }
+    }
+
+    fn apply_for_spec(&self, target: &mut Interns, spec: SpecializedEnumRepr) {
+        if matches!(spec, SpecializedEnumRepr::SentinelNiche { .. }) {
+            if let Some(sentinel) = self.sentinel_none.as_deref() {
+                if target.types.sentinel_none().is_none() {
+                    target.types.set_sentinel_none(Some(sentinel.to_owned()));
+                }
+            }
+        }
+        if matches!(spec, SpecializedEnumRepr::ErrBox { .. }) {
+            if let Some(ctor) = self.err_box_ctor.as_deref() {
+                if target.types.err_box_ctor().is_none() {
+                    target.types.set_err_box_ctor(Some(ctor.to_owned()));
+                }
+            }
+        }
+    }
+}
+
 fn commit_remap_outputs(
     co: &mut CheckedOutUniverse<'_>,
-    source_sentinel: Option<&str>,
+    source_synth: &EnumSynthOwned,
     new_types: Vec<TypeDescriptor>,
     new_specialized_enum_reprs: Vec<(TypeId, SpecializedEnumRepr)>,
     new_export_schemas: Vec<(TypeId, ExportSchema)>,
@@ -1266,13 +1323,7 @@ fn commit_remap_outputs(
         target.intern_type(ty);
     }
     for (id, spec) in new_specialized_enum_reprs {
-        if matches!(spec, SpecializedEnumRepr::SentinelNiche { .. }) {
-            if let Some(sentinel) = source_sentinel {
-                if target.types.sentinel_none().is_none() {
-                    target.types.set_sentinel_none(Some(sentinel.to_owned()));
-                }
-            }
-        }
+        source_synth.apply_for_spec(target, spec);
         target.types.set_specialized_enum_repr(id, spec);
     }
     for (id, schema) in new_export_schemas {
@@ -1483,7 +1534,7 @@ impl InternsPool {
         let source_len = TypeTableLen::of(source_interns);
         let cross_key = (caller_uk, source_uk, source_len);
         let skip_verified = source_len.is_under_budget();
-        let source_sentinel = source_interns.types.sentinel_none().map(str::to_owned);
+        let source_synth = EnumSynthOwned::from_interns(source_interns);
         let result = {
             let source = InternsView::Full(Self::interns_from(&self.universes, provider));
             let already_verified = self.cross_univ_verified.get(&cross_key);
@@ -1529,7 +1580,7 @@ impl InternsPool {
             )) => {
                 commit_pool_remap_outputs(
                     &mut target,
-                    source_sentinel.as_deref(),
+                    &source_synth,
                     new_types,
                     new_specialized_enum_reprs,
                     new_export_schemas,
@@ -1637,7 +1688,7 @@ impl InternsPool {
         let source_len = TypeTableLen::of(source_interns);
         let cross_key = (caller_uk, source_uk, source_len);
         let skip_verified = source_len.is_under_budget();
-        let source_sentinel = source_interns.types.sentinel_none().map(str::to_owned);
+        let source_synth = EnumSynthOwned::from_interns(source_interns);
         let result = {
             let source_interns = Self::interns_from_ref(&self.universes, provider);
             let source = InternsView::Full(source_interns);
@@ -1698,7 +1749,7 @@ impl InternsPool {
                         owned_target.get_or_insert_with(|| caller.interns.as_ref().clone());
                     commit_pool_remap_outputs(
                         target,
-                        source_sentinel.as_deref(),
+                        &source_synth,
                         out.new_types,
                         out.new_specialized_enum_reprs,
                         out.new_export_schemas,
@@ -1734,7 +1785,7 @@ impl InternsPool {
 
 fn commit_pool_remap_outputs(
     target: &mut Interns,
-    source_sentinel: Option<&str>,
+    source_synth: &EnumSynthOwned,
     new_types: Vec<TypeDescriptor>,
     new_specialized_enum_reprs: Vec<(TypeId, SpecializedEnumRepr)>,
     new_export_schemas: Vec<(TypeId, ExportSchema)>,
@@ -1743,13 +1794,7 @@ fn commit_pool_remap_outputs(
         target.intern_type(ty);
     }
     for (id, spec) in new_specialized_enum_reprs {
-        if matches!(spec, SpecializedEnumRepr::SentinelNiche { .. }) {
-            if let Some(sentinel) = source_sentinel {
-                if target.types.sentinel_none().is_none() {
-                    target.types.set_sentinel_none(Some(sentinel.to_owned()));
-                }
-            }
-        }
+        source_synth.apply_for_spec(target, spec);
         target.types.set_specialized_enum_repr(id, spec);
     }
     for (id, schema) in new_export_schemas {
@@ -1829,6 +1874,15 @@ fn apply_delta_to_target(
                 _ => {}
             }
         }
+        if matches!(source_spec, Some(SpecializedEnumRepr::ErrBox { .. })) {
+            match (
+                delta.extra_err_box_ctor.as_deref(),
+                target.types.err_box_ctor(),
+            ) {
+                (Some(a), Some(b)) if a != b => return Err(InlineDecline::TypeConflict),
+                _ => {}
+            }
+        }
         if let Some(existing) = target.ty(desc.id) {
             if !type_desc_needs_delta_remap(desc, &mapper)? {
                 let TypeDescriptor {
@@ -1875,14 +1929,12 @@ fn apply_delta_to_target(
     for ty in new_types {
         target.intern_type(ty);
     }
+    let delta_synth = EnumSynthOwned {
+        sentinel_none: delta.extra_sentinel_none.clone(),
+        err_box_ctor: delta.extra_err_box_ctor.clone(),
+    };
     for (id, spec) in new_specs {
-        if matches!(spec, SpecializedEnumRepr::SentinelNiche { .. }) {
-            if let Some(sentinel) = delta.extra_sentinel_none.as_deref() {
-                if target.types.sentinel_none().is_none() {
-                    target.types.set_sentinel_none(Some(sentinel.to_owned()));
-                }
-            }
-        }
+        delta_synth.apply_for_spec(target, spec);
         target.types.set_specialized_enum_repr(id, spec);
     }
     for (id, schema) in new_schemas {
@@ -3131,11 +3183,16 @@ impl<'t, 'a, 'w, 'p> Remap<'t, 'a, 'w, 'p> {
             let source_spec = source.specialized_enum_repr(id);
             let target_ref = self.target.as_ref();
             let sentinel_ok =
-                !matches!(source_spec, Some(SpecializedEnumRepr::SentinelNiche { .. }))
+                (!matches!(source_spec, Some(SpecializedEnumRepr::SentinelNiche { .. }))
                     || !matches!(
                         (source.sentinel_none(), target_ref.types.sentinel_none()),
                         (Some(a), Some(b)) if a != b
-                    );
+                    ))
+                    && (!matches!(source_spec, Some(SpecializedEnumRepr::ErrBox { .. }))
+                        || !matches!(
+                            (source.err_box_ctor(), target_ref.types.err_box_ctor()),
+                            (Some(a), Some(b)) if a != b
+                        ));
             if sentinel_ok
                 && target_ref.ty(id).is_some_and(|existing| {
                     source_spec == target_ref.types.specialized_enum_repr(id)
@@ -3160,6 +3217,15 @@ impl<'t, 'a, 'w, 'p> Remap<'t, 'a, 'w, 'p> {
                 match (
                     self.source.sentinel_none(),
                     self.target.as_ref().types.sentinel_none(),
+                ) {
+                    (Some(a), Some(b)) if a != b => return Err(InlineDecline::TypeConflict),
+                    _ => {}
+                }
+            }
+            if matches!(source_spec, Some(SpecializedEnumRepr::ErrBox { .. })) {
+                match (
+                    self.source.err_box_ctor(),
+                    self.target.as_ref().types.err_box_ctor(),
                 ) {
                     (Some(a), Some(b)) if a != b => return Err(InlineDecline::TypeConflict),
                     _ => {}

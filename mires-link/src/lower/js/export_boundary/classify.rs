@@ -1048,7 +1048,7 @@ fn classify_enum_node<'a>(
     };
     let has_schema = has_export_schema(cx, key_ty);
     match repr {
-        EnumRepr::State => MarshalPlan::Identity,
+        EnumRepr::State | EnumRepr::ErrBox { .. } => MarshalPlan::Identity,
         EnumRepr::Number { .. }
         | EnumRepr::Tag { fieldless: true }
         | EnumRepr::IntTag { fieldless: true } => {

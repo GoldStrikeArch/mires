@@ -55,6 +55,7 @@ define_shim_parts!(
     "10_native_collections.js",
     "11_std_interop.js",
     "12_table_decoders.js",
+    "13_world2_heap.js",
 );
 
 /// SHA-256 hex digest of the bundled `runtime/shim.js` source.
@@ -731,10 +732,25 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
             "_prep_copy",
             "_unwrap_view",
             "_alloc_byte_proxy",
+            "_w2_enable",
+            "w2_alloc",
+            "w2_alloc_zeroed",
+            "w2_realloc",
+            "w2_dealloc",
+            "w2_halloc",
+            "w2_sp_push",
         ] {
             assert!(
                 !closure.contains(forbidden),
                 "plain Vec/Box helper set unexpectedly pulled `{forbidden}`: {closure:?}"
+            );
+        }
+        for w2_trigger in ["w2_alloc", "w2_alloc_zeroed", "w2_load_i32", "w2_sp_push"] {
+            let direct: BTreeSet<String> = [w2_trigger.to_owned()].into_iter().collect();
+            let trigger_closure = helper_closure(&direct);
+            assert!(
+                trigger_closure.contains("_w2_enable"),
+                "`{w2_trigger}` must pull `_w2_enable`: {trigger_closure:?}"
             );
         }
         // Only byte-view creators pull `_bv_enable`; raw byte reads/writes handle
@@ -1468,6 +1484,355 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         assert_eq!(
             part_names, manifest_names,
             "SHIM_PARTS filenames must match runtime/shim/manifest.json in exact order"
+        );
+    }
+
+    #[test]
+    fn region_and_opaque_bytes_elide_without_triggers_and_stay_sound_when_live() {
+        use crate::runtime_emit::{
+            emit_standalone_shim, BoxSymMode, RuntimeBundleOptions, RuntimeFormat,
+        };
+
+        let opts = RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+        };
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|s| (*s).to_owned()).collect()
+        };
+        let region_members = [
+            "_rg",
+            "_region_of",
+            "_region_find_at",
+            "_region_dealloc",
+            "_region_get_or_create",
+            "_region_byte",
+        ];
+        let opaque_members = ["_op", "_opaque_bytes", "_opaque_copy", "_opaque_prop"];
+
+        // 1) `slice_from_parts` alone must prune all region, opaque-byte, refuse-view, and heap-block machinery.
+        let sfp_only = emit_standalone_shim(
+            None,
+            Some(&set(&["slice_from_parts", "sfp"])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit sfp_only");
+        for dead in region_members.iter().chain(opaque_members.iter()).chain(
+            [
+                "_unscale_refuse_of",
+                "_uninit_owner",
+                "_blocks",
+                "_split_of",
+            ]
+            .iter(),
+        ) {
+            assert!(
+                !sfp_only.names.iter().any(|n| n == dead),
+                "slice_from_parts/sfp unexpectedly kept `{dead}`: {:?}",
+                sfp_only.names
+            );
+        }
+
+        // 2) `sha2`/`chacha20poly1305`-like closure (alloc + array/slice/copy/write_bytes, no retype/scale/resolve_addr)
+        //    must elide ALL multi-region, opaque-byte, and uninit-owner machinery.
+        let sha2_like = emit_standalone_shim(
+            None,
+            Some(&set(&[
+                "alloc",
+                "dealloc",
+                "slice_from_parts",
+                "read_array",
+                "array_ref",
+                "write_array",
+                "chunk_slice",
+                "write_bytes",
+                "copy",
+                "copy_nonoverlapping",
+                "read_byte",
+                "write_byte",
+                "ptr_eq",
+                "addr",
+                "t_dealloc_maybe",
+            ])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit sha2_like");
+        for dead in region_members
+            .iter()
+            .chain(opaque_members.iter())
+            .chain(["_uninit_owner"].iter())
+        {
+            assert!(
+                !sha2_like.names.iter().any(|n| n == dead),
+                "sha2-like closure unexpectedly kept `{dead}`: {:?}",
+                sha2_like.names
+            );
+        }
+
+        // 3) `rustfft`-like closure (`scale` without `copy`/`_retype`) must elide both region and opaque-byte machinery.
+        let rustfft_like = emit_standalone_shim(
+            None,
+            Some(&set(&[
+                "alloc",
+                "dealloc",
+                "slice_from_parts",
+                "scale",
+                "addr",
+                "ptr_eq",
+            ])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit rustfft_like");
+        for dead in region_members
+            .iter()
+            .chain(opaque_members.iter())
+            .chain(["_uninit_owner"].iter())
+        {
+            assert!(
+                !rustfft_like.names.iter().any(|n| n == dead),
+                "rustfft-like closure unexpectedly kept `{dead}`: {:?}",
+                rustfft_like.names
+            );
+        }
+
+        // 4) `serde_json`-like closure (`alloc` + `unscale` + `copy_nonoverlapping`, no `scale`/`resolve_addr`/`_bv_enable`)
+        //    must elide `_opaque_bytes` and `_uninit_owner` while retaining `_region_*` for mixed-width raw unscale.
+        let serde_like = emit_standalone_shim(
+            None,
+            Some(&set(&[
+                "alloc",
+                "dealloc",
+                "unscale",
+                "thin",
+                "copy",
+                "copy_nonoverlapping",
+                "slice_from_parts",
+                "addr",
+                "ptr_eq",
+            ])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit serde_like");
+        for dead in opaque_members.iter().chain(["_uninit_owner"].iter()) {
+            assert!(
+                !serde_like.names.iter().any(|n| n == dead),
+                "serde_json-like closure unexpectedly kept `{dead}`: {:?}",
+                serde_like.names
+            );
+        }
+        assert!(serde_like
+            .names
+            .iter()
+            .any(|n| n == "_region_get_or_create"));
+
+        // 5) `dyn_from_raw` without `alloc` must prune `_blocks` and all `_region_*` helpers.
+        let dyn_only = emit_standalone_shim(
+            None,
+            Some(&set(&["dyn_from_raw", "box"])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit dyn_only");
+        for dead in region_members.iter().chain(["_blocks"].iter()) {
+            assert!(
+                !dyn_only.names.iter().any(|n| n == dead),
+                "dyn_from_raw without alloc unexpectedly kept `{dead}`: {:?}",
+                dyn_only.names
+            );
+        }
+
+        assert!(
+            !dyn_only.names.iter().any(|n| n == "_blocks"),
+            "dyn_from_raw without alloc unexpectedly kept `_blocks`"
+        );
+    }
+
+    #[test]
+    fn bytes_hot_fast_paths_stay_tiny_and_live_region_opaque_esm_runs_in_node() {
+        use crate::runtime_emit::{
+            emit_inline_direct_prelude_with_box_sym, emit_standalone_shim, BoxSymMode,
+            RuntimeBundleOptions, RuntimeFormat,
+        };
+        let opts = RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+        };
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|s| (*s).to_owned()).collect()
+        };
+
+        // `bytes`-like direct prelude must prune `_uninit_owner`, keep `slice_from_parts` tiny
+        // (no `_blk_get` or `.regions` inside its fast path), and keep `thin`/`unscale`/`dealloc`/
+        // `t_dealloc_maybe`/`ptr_eq` fast paths split out of slow paths.
+        let bytes_direct = set(&[
+            "bstr_bytes_const",
+            "hex_u8",
+            "unscale",
+            "abort_error",
+            "alloc",
+            "dealloc",
+            "byte_slice_ref",
+            "slice_from_parts",
+            "bstr_of",
+            "alloc_zeroed",
+            "alloc_error",
+            "ptr_is_null",
+            "unproject_field_or",
+            "t_realloc_ta_checked",
+            "t_alloc_ta_blk",
+            "t_realloc_arr_checked",
+            "t_dealloc_maybe",
+            "_put",
+            "_view_sym",
+            "_blk_get",
+            "_freed",
+            "_retyped",
+            "copy_nonoverlapping",
+            "ptr_align_mask",
+            "pod_elem_view",
+            "addr",
+            "t_box_new_blk",
+            "unwindow",
+            "offset",
+            "_track_field",
+            "erase",
+            "thin",
+            "offset_from",
+            "resolve_addr",
+            "copy",
+            "ptr_eq",
+            "_track_elem",
+            "js_abort",
+            "bstr_out",
+            "unref",
+        ]);
+        let bytes_esm =
+            emit_standalone_shim(None, Some(&bytes_direct), RuntimeFormat::EsmModule, opts)
+                .expect("emit bytes_esm");
+        assert!(
+            !bytes_esm.names.iter().any(|n| n == "_uninit_owner"),
+            "bytes closure without uninit_cast must prune _uninit_owner"
+        );
+        let bytes_direct_prelude = emit_inline_direct_prelude_with_box_sym(
+            &bytes_direct,
+            &BTreeSet::new(),
+            BoxSymMode::FastDirect,
+        )
+        .expect("emit bytes inline direct prelude");
+        let fn_body = |name: &str| {
+            let src = bytes_direct_prelude.source.as_str();
+            let id = &bytes_direct_prelude.member_idents[name];
+            let decl = format!("function {id}(");
+            let st = src
+                .find(&decl)
+                .unwrap_or_else(|| panic!("missing `{name}` decl `{decl}`"));
+            let en = src[st + decl.len()..]
+                .find("\nfunction ")
+                .map(|off| st + decl.len() + off)
+                .unwrap_or(src.len());
+            &src[st..en]
+        };
+        let sfp_body = fn_body("slice_from_parts");
+        assert!(
+            !sfp_body.contains(".regions") && !sfp_body.contains(".has("),
+            "slice_from_parts fast path must not check .regions or WeakMap .has():\n{sfp_body}"
+        );
+        assert!(
+            sfp_body.len() < 260,
+            "slice_from_parts fast path must stay tiny for V8 TurboFan inlining ({} B):\n{sfp_body}",
+            sfp_body.len()
+        );
+        for (helper, max_bytes) in [
+            ("thin", 400usize),
+            ("unscale", 450),
+            ("t_dealloc_maybe", 260),
+            ("dealloc", 850),
+            ("ptr_eq", 1050),
+        ] {
+            let body = fn_body(helper);
+            assert!(
+                body.len() < max_bytes,
+                "`{helper}` fast path regressed past {max_bytes} B ({} B):\n{body}",
+                body.len()
+            );
+        }
+
+        // 7) Live multi-region + opaque-byte ESM bundle executes soundly in Node after elision & mangling.
+        let live_esm = emit_standalone_shim(
+            None,
+            Some(&set(&[
+                "alloc",
+                "dealloc",
+                "t_dealloc_maybe",
+                "unscale",
+                "unscale_scalar",
+                "thin",
+                "slice_from_parts",
+                "sfp",
+                "read_byte",
+                "write_byte",
+                "addr",
+                "ptr_align_mask",
+                "ptr_eq",
+                "scale",
+                "box",
+                "copy_nonoverlapping",
+                "uninit_cast",
+            ])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit live_esm");
+        for needed in [
+            "_rg",
+            "_region_of",
+            "_region_get_or_create",
+            "_op",
+            "_opaque_bytes",
+            "_opaque_copy",
+            "_uninit_owner",
+        ] {
+            assert!(
+                live_esm.names.iter().any(|n| n == needed),
+                "live multi-region/opaque closure must keep `{needed}`"
+            );
+        }
+        let script = format!(
+            r#"const mod = await import("data:text/javascript;base64," + Buffer.from({src:?}).toString("base64"));
+const arena = mod.alloc(64, 16);
+mod.write_byte({{ $b: arena.$b, $o: 0 }}, 0x5a);
+const r4 = mod.unscale({{ $b: arena.$b, $o: 4 }}, 4, () => ({{ v: 0 }}));
+r4.$b[0] = {{ v: 42 }};
+const sl = mod.slice_from_parts({{ $b: arena.$b, $o: 16 }}, 4, 1);
+sl.$b[sl.$o] = 0x7e;
+if (mod.read_byte({{ $b: arena.$b, $o: 16 }}, false) !== 0x7e) throw new Error("region byte mismatch");
+if (mod.addr(r4, 4) !== ((mod.addr(arena, 1) + 4) >>> 0)) throw new Error("region addr mismatch");
+if (mod.ptr_align_mask(r4, 4, 7) !== 4) throw new Error("region align mismatch");
+if (!mod.ptr_eq(r4, {{ $b: arena.$b, $o: 4 }})) throw new Error("region ptr_eq mismatch");
+if (mod.thin(r4, 4) !== r4) throw new Error("region thin mismatch");
+mod.t_dealloc_maybe(r4);
+const obj = {{ k: "live" }};
+const raw1 = new Uint8Array(16), raw2 = new Uint8Array(16), dst = [undefined];
+mod.copy_nonoverlapping({{ $b: raw1, $o: 0 }}, mod.scale(mod.box(obj), 16), 16);
+mod.copy_nonoverlapping({{ $b: raw2, $o: 0 }}, {{ $b: raw1, $o: 0 }}, 16);
+mod.copy_nonoverlapping(mod.uninit_cast({{ $b: dst, $o: 0 }}, 16, 1), {{ $b: raw2, $o: 0 }}, 16);
+if (dst[0]?.k !== "live") throw new Error("opaque copy mismatch");
+"#,
+            src = live_esm.source
+        );
+        let out = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", &script])
+            .output()
+            .expect("spawn node for live multi-region/opaque ESM test");
+        assert!(
+            out.status.success(),
+            "minified live ESM failed in Node:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

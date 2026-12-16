@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{
-    BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RCallee, RTerm, ValueDef, ValueId,
+    BlockTarget, Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee,
+    RTerm, Root, SwitchCase, ValueDef, ValueId,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::item::{
@@ -2887,8 +2888,8 @@ fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() 
     let mut fb = FixtureBuilder::new();
     let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
 
-    // 1. Non-stdlib function with a CFG loop performing `&str -> &[u8]` AND a dynamic `&str`
-    //    subslice -> must trigger `FatDecoupled` (keeping `NativeString` enabled!).
+    // 1. Non-stdlib function with a loop-carried `&str` subslice feeding `&str -> &[u8]` across
+    //    the loop back-edge -> must trigger `FatDecoupled` (keeping `NativeString` enabled!).
     let loop_fn = Func {
         item: ItemId {
             definition: DefinitionId {
@@ -2903,9 +2904,10 @@ fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() 
             result: fb.ref_str_ty,
         },
         values: IndexVec::from(vec![
-            val_def(fb.ref_str_ty),
-            val_def(fb.ref_slice_u8_ty),
-            val_def(fb.ref_str_ty),
+            val_def(fb.ref_str_ty),      // v0: entry param
+            val_def(fb.ref_str_ty),      // v1: loop header block param
+            val_def(fb.ref_slice_u8_ty), // v2: v1.as_bytes()
+            val_def(fb.ref_str_ty),      // v3: &[u8] -> &str subslice fed back to v1
         ]),
         cells: IndexVec::new(),
         blocks: IndexVec::from(vec![
@@ -2914,26 +2916,26 @@ fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() 
                 plain_ops: Vec::new(),
                 term: RTerm::Goto(BlockTarget {
                     block: RBlockId(1),
-                    args: Vec::new(),
+                    args: vec![ValueId(0)],
                 }),
             },
             RBlock {
-                params: Vec::new(),
+                params: vec![ValueId(1)],
                 plain_ops: vec![
-                    op(
-                        Some(1),
-                        OpKind::Cast {
-                            kind: CastKind::Transmute,
-                            v: ValueId(0),
-                            from: fb.ref_str_ty,
-                            to: fb.ref_slice_u8_ty,
-                        },
-                    ),
                     op(
                         Some(2),
                         OpKind::Cast {
                             kind: CastKind::Transmute,
                             v: ValueId(1),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(2),
                             from: fb.ref_slice_u8_ty,
                             to: fb.ref_str_ty,
                         },
@@ -2941,7 +2943,7 @@ fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() 
                 ],
                 term: RTerm::Goto(BlockTarget {
                     block: RBlockId(1),
-                    args: Vec::new(),
+                    args: vec![ValueId(3)],
                 }),
             },
         ]),
@@ -3011,4 +3013,794 @@ fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() 
     );
     let plan_acyclic = run_plan(vec![acyclic_item]);
     assert_eq!(plan_acyclic, StrProvenancePlan::Primitive);
+}
+
+#[test]
+fn non_loop_carried_str_subslice_loops_stay_primitive() {
+    let fb = FixtureBuilder::new();
+
+    // Loop-invariant `&str` with `as_bytes()` + same-iteration `&[u8] -> &str` subslice
+    // (even calling `as_bytes()` on that non-loop-carried fragment, as in
+    // `format_escaped_str_contents` / `parse_line_col`) must stay `Primitive`.
+    let non_carried_fn = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 10,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![fb.ref_str_ty],
+            result: fb.unit_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(fb.ref_str_ty),      // v0: loop-invariant input &str
+            val_def(fb.ref_slice_u8_ty), // v1: v0.as_bytes()
+            val_def(fb.ref_str_ty),      // v2: same-iteration subslice (&[u8] -> &str)
+            val_def(fb.ref_slice_u8_ty), // v3: v2.as_bytes() (same iteration only!)
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    op(
+                        Some(1),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(0),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(1),
+                            from: fb.ref_slice_u8_ty,
+                            to: fb.ref_str_ty,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(2),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+    let item1 = fb.make_item(
+        "non_carried_loop",
+        "user",
+        99,
+        10,
+        Linkage::exported(JsName::from("non_carried_loop")),
+        &[],
+        non_carried_fn,
+    );
+    assert_eq!(
+        run_plan(vec![item1]),
+        StrProvenancePlan::Primitive,
+        "loop-invariant &str + same-iteration subslice->as_bytes must stay Primitive"
+    );
+}
+
+#[test]
+fn lines_like_diamond_merge_and_same_iter_cell_stay_primitive() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+    let str_strip_name = fb.interns.intern_str("str_strip_suffix");
+
+    // `lines()` / `emit_literal_block` shape: loop-invariant `haystack` with `as_bytes()`,
+    // loop-produced `line` subslice stored in a same-iteration temporary `Cell`, merged across
+    // an intra-loop `if/else` diamond phi (`line.strip_suffix('\r').unwrap_or(line)`), then
+    // passed to `as_bytes()` without crossing the loop back-edge -> must stay `Primitive`.
+    let lines_like_fn = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 11,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![fb.ref_str_ty, fb.bool_ty],
+            result: fb.unit_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(fb.ref_str_ty),      // v0: loop-invariant haystack
+            val_def(fb.bool_ty),         // v1: branch condition
+            val_def(fb.ref_slice_u8_ty), // v2: haystack.as_bytes()
+            val_def(fb.ref_str_ty),      // v3: line = &haystack[start..end]
+            val_def(fb.ref_str_ty),      // v4: CellLoad(c0) in same iteration
+            val_def(fb.ref_str_ty),      // v5: stripped = line.strip_suffix(...)
+            val_def(fb.ref_str_ty),      // v6: bb_merge forward diamond block param
+            val_def(fb.ref_slice_u8_ty), // v7: final_line.as_bytes()
+        ]),
+        cells: IndexVec::from(vec![CellDef {
+            ty: fb.ref_str_ty,
+            boxed: false,
+            origin: OriginId(0),
+        }]),
+        blocks: IndexVec::from(vec![
+            // bb0: entry
+            RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![op(None, OpKind::CellAlloc(CellId(0)))],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+            // bb1: loop header
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(0),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 99,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: str_slice_name,
+                            },
+                            args: vec![ValueId(0)],
+                            semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    // Same-iteration temporary Cell: overwritten BEFORE read each iteration.
+                    op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(3),
+                        },
+                    ),
+                    op(Some(4), OpKind::CellLoad(CellId(0))),
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId(1),
+                    scrut_ty: fb.bool_ty,
+                    cases: vec![SwitchCase::new(
+                        1,
+                        BlockTarget {
+                            block: RBlockId(2),
+                            args: Vec::new(),
+                        },
+                    )],
+                    default: BlockTarget {
+                        block: RBlockId(3),
+                        args: Vec::new(),
+                    },
+                },
+            },
+            // bb2: then-branch strips suffix and merges forward to bb4
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![op(
+                    Some(5),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 100,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: str_strip_name,
+                        },
+                        args: vec![ValueId(4)],
+                        semantic: CallSemantic::Standard(StandardOperation::StrStripSuffix),
+                        track_caller: CallerLocation::None,
+                    },
+                )],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(4),
+                    args: vec![ValueId(5)],
+                }),
+            },
+            // bb3: else-branch passes unstripped line forward to bb4
+            RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(4),
+                    args: vec![ValueId(4)],
+                }),
+            },
+            // bb4: forward diamond merge -> as_bytes(), then back-edge to bb1 with no &str args
+            RBlock {
+                params: vec![ValueId(6)],
+                plain_ops: vec![op(
+                    Some(7),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(6),
+                        from: fb.ref_str_ty,
+                        to: fb.ref_slice_u8_ty,
+                    },
+                )],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+    let item2 = fb.make_item(
+        "lines_like_loop",
+        "user",
+        99,
+        11,
+        Linkage::exported(JsName::from("lines_like_loop")),
+        &[],
+        lines_like_fn,
+    );
+    assert_eq!(
+        run_plan(vec![item2]),
+        StrProvenancePlan::Primitive,
+        "lines()-like diamond merge + same-iteration cell must stay Primitive"
+    );
+}
+
+#[test]
+fn disjoint_subslice_and_as_bytes_loops_stay_primitive() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+
+    // Two disjoint sequential loops: loop 1 advances a loop-carried `&str` without
+    // `as_bytes()`, then loop 2 calls `as_bytes()` on that post-loop-1 invariant `&str` ->
+    // must stay `Primitive`.
+    let disjoint_loops_fn = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 12,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![fb.ref_str_ty, fb.bool_ty],
+            result: fb.unit_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(fb.ref_str_ty),      // v0: input
+            val_def(fb.bool_ty),         // v1: loop1 cond
+            val_def(fb.ref_str_ty),      // v2: loop1 header param
+            val_def(fb.ref_str_ty),      // v3: loop1 subslice
+            val_def(fb.ref_slice_u8_ty), // v4: loop2 invariant as_bytes(v2)
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: vec![ValueId(0)],
+                }),
+            },
+            // bb1: loop 1 (subslice only, no as_bytes)
+            RBlock {
+                params: vec![ValueId(2)],
+                plain_ops: vec![op(
+                    Some(3),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 99,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: str_slice_name,
+                        },
+                        args: vec![ValueId(2)],
+                        semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                        track_caller: CallerLocation::None,
+                    },
+                )],
+                term: RTerm::Switch {
+                    scrut: ValueId(1),
+                    scrut_ty: fb.bool_ty,
+                    cases: vec![SwitchCase::new(
+                        1,
+                        BlockTarget {
+                            block: RBlockId(1),
+                            args: vec![ValueId(3)],
+                        },
+                    )],
+                    default: BlockTarget {
+                        block: RBlockId(2),
+                        args: Vec::new(),
+                    },
+                },
+            },
+            // bb2: loop 2 (invariant v2.as_bytes(), no subslice)
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(2),
+                        from: fb.ref_str_ty,
+                        to: fb.ref_slice_u8_ty,
+                    },
+                )],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(2),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+    let item3 = fb.make_item(
+        "disjoint_loops",
+        "user",
+        99,
+        12,
+        Linkage::exported(JsName::from("disjoint_loops")),
+        &[],
+        disjoint_loops_fn,
+    );
+    assert_eq!(
+        run_plan(vec![item3]),
+        StrProvenancePlan::Primitive,
+        "separate subslice loop followed by invariant as_bytes loop must stay Primitive"
+    );
+}
+
+#[test]
+fn loop_carried_cell_and_mut_ref_str_subslice_trigger_fat_decoupled() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+
+    let mut_ref_str_ty = TypeId(20);
+    fb.interns.types.insert(make_desc(
+        20,
+        TypeKind::Reference {
+            pointee: fb.ref_str_ty,
+            mutable: true,
+        },
+        Some(4),
+        None,
+        Some(PointerForm::Slot),
+        false,
+    ));
+
+    // 1. Local `Cell<&str>` mutated at end of loop and read at top of loop -> FatDecoupled.
+    let cell_loop_fn = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 20,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![fb.ref_str_ty],
+            result: fb.unit_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(fb.ref_str_ty),      // v0: input
+            val_def(fb.ref_str_ty),      // v1: CellLoad(c0)
+            val_def(fb.ref_slice_u8_ty), // v2: v1.as_bytes()
+            val_def(fb.ref_str_ty),      // v3: &v1[1..]
+        ]),
+        cells: IndexVec::from(vec![CellDef {
+            ty: fb.ref_str_ty,
+            boxed: false,
+            origin: OriginId(0),
+        }]),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    op(None, OpKind::CellAlloc(CellId(0))),
+                    op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(0),
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    op(Some(1), OpKind::CellLoad(CellId(0))),
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(1),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 99,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: str_slice_name,
+                            },
+                            args: vec![ValueId(1)],
+                            semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(3),
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+    let cell_item = fb.make_item(
+        "cell_loop",
+        "user",
+        99,
+        20,
+        Linkage::exported(JsName::from("cell_loop")),
+        &[],
+        cell_loop_fn,
+    );
+    let cell_plan = run_plan(vec![cell_item]);
+    assert!(
+        matches!(cell_plan, StrProvenancePlan::FatDecoupled { .. }),
+        "loop-carried Cell<&str> subslice must trigger FatDecoupled, got {cell_plan:?}"
+    );
+    assert!(!cell_plan.string_provenance_observed());
+
+    // 2. `&mut &str` parameter mutated via `StoreThrough` and read via `Deref` -> FatDecoupled.
+    let mut_ref_loop_fn = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 21,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![mut_ref_str_ty],
+            result: fb.unit_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(mut_ref_str_ty),     // v0: &mut &str param
+            val_def(fb.ref_str_ty),      // v1: *v0
+            val_def(fb.ref_slice_u8_ty), // v2: v1.as_bytes()
+            val_def(fb.ref_str_ty),      // v3: &v1[1..]
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    op(Some(1), OpKind::Deref(ValueId(0))),
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(1),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 99,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: str_slice_name,
+                            },
+                            args: vec![ValueId(1)],
+                            semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(0),
+                            v: ValueId(3),
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+    let mut_ref_item = fb.make_item(
+        "mut_ref_loop",
+        "user",
+        99,
+        21,
+        Linkage::exported(JsName::from("mut_ref_loop")),
+        &[],
+        mut_ref_loop_fn,
+    );
+    let mut_ref_plan = run_plan(vec![mut_ref_item]);
+    assert!(
+        matches!(mut_ref_plan, StrProvenancePlan::FatDecoupled { .. }),
+        "loop-carried &mut &str subslice must trigger FatDecoupled, got {mut_ref_plan:?}"
+    );
+    assert!(!mut_ref_plan.string_provenance_observed());
+}
+
+#[test]
+fn loop_carried_mut_parser_field_str_subslice_triggers_fat_decoupled() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+    let rest_field_name = fb.interns.intern_str("rest");
+    let parser_name = fb.interns.intern_str("Parser");
+
+    let mut_ref_str_ty = TypeId(20);
+    let parser_ty = TypeId(21);
+    let mut_ref_parser_ty = TypeId(22);
+    let ref_ref_str_ty = TypeId(23);
+    fb.interns.types.insert(make_desc(
+        20,
+        TypeKind::Reference {
+            pointee: fb.ref_str_ty,
+            mutable: true,
+        },
+        Some(4),
+        None,
+        Some(PointerForm::Slot),
+        false,
+    ));
+    fb.interns.types.insert(make_desc(
+        21,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 99,
+                local_hash: 21,
+            },
+            args: Vec::new(),
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: parser_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(rest_field_name),
+                    ty: fb.ref_str_ty,
+                    offset: 0,
+                }],
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        Some(8),
+        None,
+        None,
+        true,
+    ));
+    fb.interns.types.insert(make_desc(
+        22,
+        TypeKind::Reference {
+            pointee: parser_ty,
+            mutable: true,
+        },
+        Some(4),
+        None,
+        Some(PointerForm::Slot),
+        false,
+    ));
+    fb.interns.types.insert(make_desc(
+        23,
+        TypeKind::Reference {
+            pointee: fb.ref_str_ty,
+            mutable: false,
+        },
+        Some(4),
+        None,
+        Some(PointerForm::Slot),
+        false,
+    ));
+
+    // `&mut Parser { rest: &str }` mutated through field BorrowView + StoreThrough -> FatDecoupled.
+    let parser_loop_fn = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 22,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![mut_ref_parser_ty],
+            result: fb.unit_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(mut_ref_parser_ty),  // v0: &mut Parser
+            val_def(ref_ref_str_ty),     // v1: &p.rest
+            val_def(fb.ref_str_ty),      // v2: p.rest
+            val_def(fb.ref_slice_u8_ty), // v3: p.rest.as_bytes()
+            val_def(fb.ref_str_ty),      // v4: &p.rest[1..]
+            val_def(mut_ref_str_ty),     // v5: &mut p.rest
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    op(
+                        Some(1),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: fb.ref_str_ty,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                    ),
+                    op(Some(2), OpKind::Deref(ValueId(1))),
+                    op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(2),
+                            from: fb.ref_str_ty,
+                            to: fb.ref_slice_u8_ty,
+                        },
+                    ),
+                    op(
+                        Some(4),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 99,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: str_slice_name,
+                            },
+                            args: vec![ValueId(2)],
+                            semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    op(
+                        Some(5),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: fb.ref_str_ty,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                    ),
+                    op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(5),
+                            v: ValueId(4),
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+    let parser_item = fb.make_item(
+        "parser_loop",
+        "user",
+        99,
+        22,
+        Linkage::exported(JsName::from("parser_loop")),
+        &[],
+        parser_loop_fn,
+    );
+    let parser_plan = run_plan(vec![parser_item]);
+    assert!(
+        matches!(parser_plan, StrProvenancePlan::FatDecoupled { .. }),
+        "loop-carried &mut Parser.rest subslice must trigger FatDecoupled, got {parser_plan:?}"
+    );
+    assert!(!parser_plan.string_provenance_observed());
 }

@@ -72,10 +72,17 @@ pub(crate) struct ReprOutcome {
     /// Committed collection `TypeId`s paired with their [`NativeCollectionKind`] (single source
     /// of truth for [`Self::has_native_map`]).
     committed_collections: BTreeMap<TypeId, NativeCollectionKind>,
-    /// Every collection and iterator `TypeId` whose runtime representation was committed to a
-    /// native JS carrier (e.g. `Map`, `Set`, `{ a, i, e }`), so Phase B2 `abi_flat` never expands
+    /// Every collection, iterator, `Rc`/`Arc`, and `RefCell`/`Ref`/`RefMut` `TypeId` whose runtime
+    /// representation was committed to a native JS carrier, so Phase B2 `abi_flat` never expands
     /// their baseline Rust struct fields.
     pub committed_native_types: BTreeSet<TypeId>,
+    /// Committed `Rc`/`Arc` (`rcfree`) and `RefCell`/`Ref`/`RefMut` (`cell_form`) `TypeId`s.
+    pub committed_rc_cell_types: BTreeSet<TypeId>,
+    /// Committed no-op drop glues (`DropGlue(Rc/Arc)`, `RcDrop`, `DropGlue(Ref/RefMut)`, and
+    /// drop-free `DropGlue(RefCell)`) seeded into `opt::prune_drops`.
+    pub noop_drop_glues: BTreeSet<JsName>,
+    /// Direct call-site inline lowering metadata for committed `rcfree` / `cell_form` operations.
+    pub rc_cell_ops: BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>,
 }
 
 impl ReprOutcome {
@@ -91,6 +98,11 @@ impl ReprOutcome {
                     | NativeCollectionKind::StdHashSet
             )
         })
+    }
+
+    /// True when at least one `Rc`/`Arc` or `RefCell` type committed to `rcfree`/`cell_form`.
+    pub(crate) fn has_rc_cell(&self) -> bool {
+        !self.committed_rc_cell_types.is_empty()
     }
 
     /// What a lane retry falls back to: accounting kept, commit disowned.
@@ -111,6 +123,9 @@ impl ReprOutcome {
             bodies: BTreeMap::new(),
             committed_collections: BTreeMap::new(),
             committed_native_types: BTreeSet::new(),
+            committed_rc_cell_types: BTreeSet::new(),
+            noop_drop_glues: BTreeSet::new(),
+            rc_cell_ops: BTreeMap::new(),
         }
     }
 }
@@ -387,7 +402,7 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
 
     let mut outcome = ReprOutcome::default();
     outcome.block.emits = cx.opts.is_optimized();
-    outcome.block.families = 2;
+    outcome.block.families = 4;
 
     // 1. Index every reachable supported collection method, `BTreeMap` iterator, and `DropGlue`.
     let mut index = index_collection_items(table, live);
@@ -544,6 +559,9 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
         validated_rewrites,
         &mut outcome,
     );
+
+    // 5. Plan and commit whole-type `rcfree` (`Rc`/`Arc`) and `cell_form` (`RefCell`).
+    crate::plan::rc_cell::plan_and_commit(table, funcs, live, cx, default_allocator, &mut outcome);
 
     outcome.block.applied = outcome.block.committed;
     outcome
@@ -3218,6 +3236,7 @@ fn is_inlined_non_transparent_member_store(
                     Some(
                         mires_object::jir::types::EnumRepr::NullNiche { .. }
                             | mires_object::jir::types::EnumRepr::SentinelNiche { .. }
+                            | mires_object::jir::types::EnumRepr::ErrBox { .. }
                             | mires_object::jir::types::EnumRepr::Number { .. }
                     )
                 ),

@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jsast::{
-    self, walk_assign_target, walk_expr, walk_stmt, ArgOrElem, ArrowBody, AssignTarget, Expr,
-    ImportSpecifiers, Stmt, Visit,
+    self, walk_assign_target, walk_expr, walk_stmt, ArgOrElem, ArrowBody, AssignTarget, BinOp,
+    Expr, ImportSpecifiers, Stmt, UnOp, Visit,
 };
 
 #[inline]
@@ -313,24 +313,207 @@ pub(super) fn walk_expr_ref<'a, V: VisitRef<'a>>(visitor: &mut V, expr: &'a Expr
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TypedArrayElem {
+    F64,
+    F32,
+    I32,
+    U32,
+    I16,
+    U16,
+    I8,
+    U8,
+}
+
+const SHADOWED_MATH_BIT: u16 = 1 << 8;
+
+impl TypedArrayElem {
+    pub(super) fn from_ctor(name: &str) -> Option<Self> {
+        match name {
+            "Float64Array" => Some(Self::F64),
+            "Float32Array" => Some(Self::F32),
+            "Int32Array" => Some(Self::I32),
+            "Uint32Array" => Some(Self::U32),
+            "Int16Array" => Some(Self::I16),
+            "Uint16Array" => Some(Self::U16),
+            "Int8Array" => Some(Self::I8),
+            "Uint8Array" => Some(Self::U8),
+            _ => None,
+        }
+    }
+
+    pub(super) const fn shadow_mask(self) -> u16 {
+        match self {
+            Self::F64 => 1 << 0,
+            Self::F32 => (1 << 1) | SHADOWED_MATH_BIT,
+            Self::I32 => 1 << 2,
+            Self::U32 => 1 << 3,
+            Self::I16 => 1 << 4,
+            Self::U16 => 1 << 5,
+            Self::I8 => 1 << 6,
+            Self::U8 => 1 << 7,
+        }
+    }
+
+    pub(super) fn coerce(self, expr: Expr) -> Expr {
+        match self {
+            Self::F64 => {
+                if is_guaranteed_f64_expr(&expr) {
+                    expr
+                } else {
+                    jsast::unary(UnOp::Pos, expr)
+                }
+            }
+            Self::F32 => jsast::method_call(jsast::id("Math"), "fround", vec![expr]),
+            Self::I32 => jsast::i32_wrap(expr),
+            Self::U32 => jsast::u32_wrap(expr),
+            Self::I16 => jsast::binary(
+                BinOp::Shr,
+                jsast::binary(BinOp::Shl, expr, jsast::num(16.0)),
+                jsast::num(16.0),
+            ),
+            Self::U16 => jsast::binary(BinOp::BitAnd, expr, jsast::num(65535.0)),
+            Self::I8 => jsast::binary(
+                BinOp::Shr,
+                jsast::binary(BinOp::Shl, expr, jsast::num(24.0)),
+                jsast::num(24.0),
+            ),
+            Self::U8 => jsast::binary(BinOp::BitAnd, expr, jsast::num(255.0)),
+        }
+    }
+}
+
+fn is_guaranteed_f64_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Num(_)
+            | Expr::Unary(UnOp::Neg | UnOp::Pos | UnOp::BitNot, _)
+            | Expr::Binary(
+                BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::BitOr
+                    | BinOp::BitAnd
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::UShr,
+                _,
+                _,
+            )
+    )
+}
+
+pub(super) enum TypedArrayInit<'a> {
+    Elems(&'a [ArgOrElem]),
+    Zeroed(usize),
+}
+
+pub(super) fn match_typed_array_new(expr: &Expr) -> Option<(TypedArrayElem, TypedArrayInit<'_>)> {
+    let Expr::New(callee, args) = expr else {
+        return None;
+    };
+    let Expr::Ident(ctor) = callee.as_ref() else {
+        return None;
+    };
+    let elem = TypedArrayElem::from_ctor(ctor)?;
+    let [ArgOrElem::Value(arg)] = args.as_slice() else {
+        return None;
+    };
+    match arg {
+        Expr::Array(elems)
+            if !elems.is_empty()
+                && elems.len() <= MAX_ARRAY_LEN
+                && !elems.iter().any(ArgOrElem::is_spread) =>
+        {
+            Some((elem, TypedArrayInit::Elems(elems)))
+        }
+        Expr::Num(n)
+            if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && *n <= MAX_ARRAY_LEN as f64 =>
+        {
+            Some((elem, TypedArrayInit::Zeroed(*n as usize)))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn unwrap_seq_tail(expr: &Expr) -> (&[Expr], &Expr) {
+    if let Expr::Seq(items) = expr {
+        if let Some((last, prefix)) = items.split_last() {
+            if !prefix.is_empty() {
+                return (prefix, last);
+            }
+        }
+    }
+    (&[], expr)
+}
+
+pub(super) fn collect_shadowed_typed_ctors(params: &[String], body: &[Stmt]) -> u16 {
+    fn bit_for(name: &str) -> u16 {
+        if name == "Math" {
+            SHADOWED_MATH_BIT
+        } else {
+            TypedArrayElem::from_ctor(name).map_or(0, |e| e.shadow_mask() & !SHADOWED_MATH_BIT)
+        }
+    }
+    struct ShadowScan(u16);
+    impl Visit for ShadowScan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => self.0 |= bit_for(n),
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.0 |= bit_for(n);
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => self.0 |= bit_for(binding),
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.0 |= bit_for(name);
+                    for p in params {
+                        self.0 |= bit_for(p);
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Arrow(params, _) = expr {
+                for p in params {
+                    self.0 |= bit_for(p);
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = ShadowScan(0);
+    for p in params {
+        scan.0 |= bit_for(p);
+    }
+    scan.visit_stmts(body);
+    scan.0
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum RawShape<'a> {
     Object(Vec<&'a str>),
     Array(usize),
+    TypedArray { elem: TypedArrayElem, len: usize },
 }
 
 impl RawShape<'_> {
     pub(super) fn is_empty(&self) -> bool {
         match self {
             Self::Object(fields) => fields.is_empty(),
-            Self::Array(len) => *len == 0,
+            Self::Array(len) | Self::TypedArray { len, .. } => *len == 0,
         }
     }
 
     pub(super) fn lane_count(&self) -> usize {
         match self {
             Self::Object(fields) => fields.len(),
-            Self::Array(len) => *len,
+            Self::Array(len) | Self::TypedArray { len, .. } => *len,
         }
     }
 }
@@ -434,7 +617,7 @@ impl<'a> ObjectLocalUse<'a> {
     }
 }
 
-/// Usage facts for a local classified as a fixed-length array aggregate.
+/// Usage facts for a local classified as a fixed-length array (or TypedArray) aggregate.
 #[derive(Default)]
 struct ArrayLocalUse {
     /// The lengths of each whole-value fixed-length array assignment.
@@ -445,6 +628,10 @@ struct ArrayLocalUse {
     self_update: bool,
     /// Whether an element of the local is assigned in place (`local[k] = ...`).
     stores_elem: bool,
+    /// `None` = no literal writes yet, `Some(None)` = plain JS array, `Some(Some(e))` = TypedArray.
+    typed_elem: Option<Option<TypedArrayElem>>,
+    /// Whether a compound assignment (`local[k] += ...`) targets an element of this local.
+    has_compound_store: bool,
 }
 
 /// Exclusive aggregate classification of a function-scoped local during SROA collection.
@@ -725,10 +912,20 @@ fn classify_component<'a>(
     }
     if has_array {
         let mut agreed_len: Option<usize> = None;
+        let mut agreed_typed: Option<Option<TypedArrayElem>> = None;
+        let mut has_compound = false;
         for &id in component {
             let Some(arr) = uses[id as usize].as_array() else {
                 continue;
             };
+            has_compound |= arr.has_compound_store;
+            if let Some(te) = arr.typed_elem {
+                match agreed_typed {
+                    None => agreed_typed = Some(te),
+                    Some(prev) if prev == te => {}
+                    Some(_) => return None,
+                }
+            }
             for &len in &arr.written_lens {
                 match agreed_len {
                     None => agreed_len = Some(len),
@@ -738,6 +935,10 @@ fn classify_component<'a>(
             }
         }
         let len = agreed_len?;
+        let typed_elem = agreed_typed.flatten();
+        if typed_elem.is_some() && has_compound {
+            return None;
+        }
         if len == 0 || len > MAX_ARRAY_LEN {
             return None;
         }
@@ -759,7 +960,10 @@ fn classify_component<'a>(
         if !historical && !extended_ok {
             return None;
         }
-        return Some(RawShape::Array(len));
+        return Some(match typed_elem {
+            Some(elem) => RawShape::TypedArray { elem, len },
+            None => RawShape::Array(len),
+        });
     }
     if !component.iter().any(|&id| {
         uses[id as usize]
@@ -1787,6 +1991,7 @@ fn walk_try_catch_block<'a>(
 struct UseCollector<'a, 'b> {
     index: &'b LocalIndex<'a>,
     uses: &'b mut [LocalUse<'a>],
+    shadowed_typed_ctors: u16,
 }
 
 impl<'a> VisitRef<'a> for UseCollector<'a, '_> {
@@ -1862,14 +2067,20 @@ impl<'a> VisitRef<'a> for UseCollector<'a, '_> {
             // whole-local assignment too, so a JIR-only bounded retry can peel the next product
             // layer without changing the one-round policy used while building the sysroot.
             Expr::Assign(target, value) => {
-                if collect_whole_assignment(target, value, self.index, self.uses) {
+                if collect_whole_assignment(
+                    target,
+                    value,
+                    self.index,
+                    self.uses,
+                    self.shadowed_typed_ctors,
+                ) {
                     return;
                 }
-                note_field_store(target, self.index, self.uses);
+                note_field_store(target, self.index, self.uses, false);
                 walk_expr_ref(self, expr);
             }
             Expr::CompoundAssign(_, target, _) => {
-                note_field_store(target, self.index, self.uses);
+                note_field_store(target, self.index, self.uses, true);
                 walk_expr_ref(self, expr);
             }
             Expr::Arrow(params, _) => {
@@ -1926,12 +2137,19 @@ impl<'a> VisitRef<'a> for UseCollector<'a, '_> {
 }
 
 pub(super) fn collect_stmts_with_try_opaque<'a>(
+    params: &[String],
     stmts: &'a [Stmt],
     index: &LocalIndex<'a>,
     uses: &mut [LocalUse<'a>],
     try_opaque: &BTreeSet<String>,
 ) {
-    UseCollector { index, uses }.visit_stmts(stmts);
+    let shadowed_typed_ctors = collect_shadowed_typed_ctors(params, stmts);
+    UseCollector {
+        index,
+        uses,
+        shadowed_typed_ctors,
+    }
+    .visit_stmts(stmts);
     for name in try_opaque {
         if let Some(id) = index.get(name.as_str()) {
             uses[id as usize].mark_opaque();
@@ -1939,8 +2157,18 @@ pub(super) fn collect_stmts_with_try_opaque<'a>(
     }
 }
 
-fn collect_expr<'a>(expr: &'a Expr, index: &LocalIndex<'a>, uses: &mut [LocalUse<'a>]) {
-    UseCollector { index, uses }.visit_expr(expr);
+fn collect_expr<'a>(
+    expr: &'a Expr,
+    index: &LocalIndex<'a>,
+    uses: &mut [LocalUse<'a>],
+    shadowed_typed_ctors: u16,
+) {
+    UseCollector {
+        index,
+        uses,
+        shadowed_typed_ctors,
+    }
+    .visit_expr(expr);
 }
 
 /// Records that `target`, the left-hand side of an assignment, changes one field/element of a
@@ -1950,6 +2178,7 @@ fn note_field_store<'a>(
     target: &'a AssignTarget,
     index: &LocalIndex<'a>,
     uses: &mut [LocalUse<'a>],
+    is_compound: bool,
 ) {
     match target {
         AssignTarget::Member(object, prop) => {
@@ -1967,6 +2196,9 @@ fn note_field_store<'a>(
                     if const_array_index(idx).is_some() {
                         if let Some(arr) = uses[id as usize].as_array_mut() {
                             arr.stores_elem = true;
+                            if is_compound {
+                                arr.has_compound_store = true;
+                            }
                         }
                     } else {
                         uses[id as usize].mark_opaque();
@@ -1978,12 +2210,13 @@ fn note_field_store<'a>(
     }
 }
 
-/// Records an object/array construction or whole-local copy that a split can rewrite.
+/// Records an object/array/TypedArray construction or whole-local copy that a split can rewrite.
 fn collect_whole_assignment<'a>(
     target: &'a AssignTarget,
     value: &'a Expr,
     index: &LocalIndex<'a>,
     uses: &mut [LocalUse<'a>],
+    shadowed_typed_ctors: u16,
 ) -> bool {
     let AssignTarget::Ident(name) = target else {
         return false;
@@ -1992,7 +2225,11 @@ fn collect_whole_assignment<'a>(
     let Some(id) = index.get(name) else {
         return false;
     };
-    match value {
+    let (prefix, tail) = unwrap_seq_tail(value);
+    if !prefix.is_empty() && prefix.iter().any(|e| mentions(e, name)) {
+        return false;
+    }
+    match tail {
         Expr::Object(entries) => {
             let use_ = &mut uses[id as usize];
             if !use_.is_opaque() {
@@ -2014,8 +2251,11 @@ fn collect_whole_assignment<'a>(
                     }
                 }
             }
+            for e in prefix {
+                collect_expr(e, index, uses, shadowed_typed_ctors);
+            }
             for (_, value) in entries {
-                collect_expr(value, index, uses);
+                collect_expr(value, index, uses, shadowed_typed_ctors);
             }
             true
         }
@@ -2035,16 +2275,69 @@ fn collect_whole_assignment<'a>(
                 {
                     use_.mark_opaque();
                 } else if let Some(arr) = use_.as_array_mut() {
-                    arr.self_update |= mentions_self;
-                    arr.written_lens.push(elems.len());
+                    if matches!(arr.typed_elem, Some(Some(_))) {
+                        use_.mark_opaque();
+                    } else {
+                        arr.typed_elem = Some(None);
+                        arr.self_update |= mentions_self;
+                        arr.written_lens.push(elems.len());
+                    }
                 }
             }
+            for e in prefix {
+                collect_expr(e, index, uses, shadowed_typed_ctors);
+            }
             for elem in elems {
-                collect_expr(elem.expr(), index, uses);
+                collect_expr(elem.expr(), index, uses, shadowed_typed_ctors);
             }
             true
         }
-        Expr::Ident(source) => {
+        _ if match_typed_array_new(tail)
+            .is_some_and(|(elem, _)| (shadowed_typed_ctors & elem.shadow_mask()) == 0) =>
+        {
+            let (elem, init) = match_typed_array_new(tail).expect("checked above");
+            let use_ = &mut uses[id as usize];
+            if !use_.is_opaque() {
+                let (len, mentions_self, self_ok) = match init {
+                    TypedArrayInit::Elems(elems) => {
+                        let m = elems.iter().any(|e| mentions(e.expr(), name));
+                        let ok = !m
+                            || elems
+                                .iter()
+                                .enumerate()
+                                .all(|(idx, e)| reads_only_own_index(e.expr(), name, idx));
+                        (elems.len(), m, ok)
+                    }
+                    TypedArrayInit::Zeroed(len) => (len, false, true),
+                };
+                if !self_ok {
+                    use_.mark_opaque();
+                } else if let Some(arr) = use_.as_array_mut() {
+                    if let Some(prev) = arr.typed_elem {
+                        if prev != Some(elem) {
+                            use_.mark_opaque();
+                        } else {
+                            arr.self_update |= mentions_self;
+                            arr.written_lens.push(len);
+                        }
+                    } else {
+                        arr.typed_elem = Some(Some(elem));
+                        arr.self_update |= mentions_self;
+                        arr.written_lens.push(len);
+                    }
+                }
+            }
+            for e in prefix {
+                collect_expr(e, index, uses, shadowed_typed_ctors);
+            }
+            if let TypedArrayInit::Elems(elems) = init {
+                for elem in elems {
+                    collect_expr(elem.expr(), index, uses, shadowed_typed_ctors);
+                }
+            }
+            true
+        }
+        Expr::Ident(source) if prefix.is_empty() => {
             if let Some(src_id) = index.get(source.as_str()) {
                 uses[id as usize].add_copy(src_id);
                 true

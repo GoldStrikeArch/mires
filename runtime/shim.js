@@ -366,16 +366,33 @@ globalThis.__rt.prefix = (p, key, size) => {
 
 // The inverse of `prefix`. Checking the retained field key keeps a standalone
 // value from being treated as a larger containing aggregate.
-globalThis.__rt.unproject = (p, key) => {
+globalThis.__rt.unproject = (p, key, fromSize, toSize) => {
   if (
-    p === null || typeof p !== "object" || p.$s !== undefined || p.$w !== undefined ||
-    p.$o !== key || p.$pr === undefined
+    p !== null && typeof p === "object" && p.$s === undefined && p.$w === undefined &&
+    p.$o === key && p.$pr !== undefined
   ) {
-    throw __rt.abort_error(new Error(
-      "mires: this pointer does not name the required zero-offset aggregate field",
-    ));
+    return p.$pr;
   }
-  return p.$pr;
+  if (
+    fromSize > 0 && toSize > 0 &&
+    p !== null && typeof p === "object" && p.$s === undefined && p.$w === undefined &&
+    p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number"
+  ) {
+    return {
+      $b: globalThis.__rt._unscale_refuse_view(
+        p.$b,
+        p.$o * fromSize,
+        toSize,
+        fromSize,
+        false,
+        "mires: this pointer does not name the required zero-offset aggregate field",
+      ),
+      $o: 0,
+    };
+  }
+  throw __rt.abort_error(new Error(
+    "mires: this pointer does not name the required zero-offset aggregate field",
+  ));
 };
 
 // A record with a `buf` key whose value is undefined: what the *strict* offset
@@ -455,6 +472,7 @@ globalThis.__rt._dangling = (align) => {
 // hot memory/pointer paths to stay fast for plain buffers even when views exist.
 globalThis.__rt._view_sym = Symbol("mires.view");
 let _has_views = false;
+let _has_exotic_blocks = false;
 function _tag_view(v) {
   _has_views = true;
   Object.defineProperty(v, globalThis.__rt._view_sym, { value: 1 });
@@ -466,6 +484,11 @@ function _tag_view(v) {
 // folded away in lexical ESM mode) for programs that never form wide byte views.
 globalThis.__rt._bv = null;
 
+// Optional lazy World-2 fixed-length linear ArrayBuffer heap dispatch table
+// installed by `_w2_enable`. Stays `null` (and is constant-folded away in
+// lexical ESM mode) for pure World-1 programs.
+globalThis.__rt._w2 = null;
+
 // Raw slice metadata can describe an allocator's uninitialized byte block, or a
 // byte slice over wider storage (`byte` is 1 for u8, -1 for i8).
 // Kept tiny so V8 TurboFan inlines the common object-buffer fast path and can
@@ -474,7 +497,7 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   if (p !== null && typeof p === "object") {
     const b = p.$b;
     if (b !== null && typeof b === "object" && typeof p.$o === "number" && p.$s === undefined) {
-      if (globalThis.__rt._unscale_refuse_of !== null) return _slice_from_parts_slow(p, len, byte);
+      if (_has_exotic_blocks) return _slice_from_parts_slow(p, len, byte);
       if (
         globalThis.__rt._bv !== null &&
         byte !== undefined &&
@@ -492,6 +515,9 @@ function _slice_from_parts_slow(p, len, byte) {
     return { $b: Object.freeze([]), $o: 0, $l: 0 };
   }
   if (typeof p === "number") {
+    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && (p | 0) < 0) {
+      return globalThis.__rt._w2.slice(p, len, byte);
+    }
     if (p > 0 && p < 4096) {
       if (globalThis.__rt._bv !== null && byte !== undefined) {
         p = globalThis.__rt._dangling(p);
@@ -527,6 +553,11 @@ function _slice_from_parts_slow(p, len, byte) {
     const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
     if (ur !== undefined) {
       if (len > 0) {
+        if (ur.msg !== undefined) {
+          // Allow constructing a non-empty raw slice over an unprojected/misaligned pointer so
+          // untyped `swap_nonoverlapping` can read `.len` before scaling back to raw bytes.
+          return { $b: p.$b, $o: p.$o, $l: len };
+        }
         throw __rt.abort_error(new Error(
           ur.origScale !== undefined
             ? "mires: this pointer is a byte view of " + ur.origScale +
@@ -536,6 +567,18 @@ function _slice_from_parts_slow(p, len, byte) {
         ));
       }
       return { $b: p.$b, $o: p.$o, $l: 0 };
+    }
+  }
+  if (globalThis.__rt._region_of !== null && byte !== undefined && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const rBlk = globalThis.__rt._blk_get(p.$b);
+    if (rBlk !== undefined && rBlk.regions !== undefined && (p.$b === rBlk.raw || (rBlk.typed === undefined && rBlk.es === 1))) {
+      const rb = globalThis.__rt._region_byte(rBlk, p.$o, len, len > 0);
+      if (rb !== undefined) {
+        const s = { $b: rb.buf, $o: p.$o - rb.byteBase, $l: len };
+        return byte === -1 && globalThis.__rt._bv !== null && globalThis.__rt._bv.sign_slice !== undefined
+          ? globalThis.__rt._bv.sign_slice(s)
+          : s;
+      }
     }
   }
   if (byte !== undefined && globalThis.__rt._bv !== null && (p.$es !== undefined || (_has_views && typeof p.$b === "object" && p.$b !== null && p.$b[globalThis.__rt._view_sym] !== undefined))) {
@@ -550,8 +593,8 @@ function _slice_from_parts_slow(p, len, byte) {
 // Tiny V8-inlinable fast path for `slice_from_parts` when wide byte views and scaled pointers are
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
 globalThis.__rt.sfp = (p, len) =>
-  p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number"
-    && (len === 0 || globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b))
+  p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number" &&
+    !(_has_exotic_blocks)
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);
 
@@ -958,6 +1001,16 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           continue;
         }
       }
+      if (globalThis.__rt._region_of !== null) {
+        const reg = globalThis.__rt._region_of.get(buf);
+        if (reg !== undefined) {
+          off = reg.byteBase + (inBytes ? off : off * reg.es);
+          inBytes = true;
+          es = 1;
+          buf = reg.addrBuf;
+          continue;
+        }
+      }
       const blk = globalThis.__rt._blk_get(buf);
       if (blk !== undefined && blk.typed !== undefined && buf !== blk.typed && blk.hdr === undefined) {
         inBytes = true;
@@ -1200,6 +1253,9 @@ globalThis.__rt.resolve_addr = (() => {
   globalThis.__rt._need_live_addrs = true;
   _has_resolve_addr = true;
   return (addr, elemSize) => {
+    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof addr === "number" && (addr | 0) < 0) {
+      return addr >>> 0;
+    }
     if (typeof addr !== "number" || globalThis.__rt._live_addrs === null || addr < 4096 || (addr >>> 0) !== addr) {
       return addr;
     }
@@ -1442,34 +1498,44 @@ globalThis.__rt._addr_mint = (key, es) => {
   const elemSize = block !== undefined ? block.es : (es > 0 ? es : 1);
   const bytes = block !== undefined ? block.bytes
     : (typeof key.length === "number" ? key.length : 1) * elemSize;
+  const reqAlign = block !== undefined && block.align > 16 ? block.align : 16;
+  const addrTop = globalThis.__rt._w2 !== null && globalThis.__rt._w2.active ? 2147483648 : 4294967296;
   let k = 4;
   let span;
   let base;
-  if (bytes > 4096) {
-    span = Math.ceil(bytes / 4096) * 4096;
-    base = _addr_alloc_large(span);
+  if (bytes > 4096 || reqAlign > 4096) {
+    const gran = reqAlign > 4096 ? reqAlign : 4096;
+    span = Math.ceil((bytes > 0 ? bytes : 1) / gran) * gran;
+    base = gran === 4096 ? _addr_alloc_large(span) : undefined;
     if (base === undefined) {
       base = globalThis.__rt._addrNext;
-      while (base % 4096 !== 0) {
+      while (base % gran !== 0) {
         let j = 4;
         while (j + 1 < 12 && base % (1 << (j + 1)) === 0) j++;
-        free[j].push(base);
-        base += 1 << j;
+        const step = 1 << j;
+        if (base + step <= Math.ceil(base / gran) * gran) {
+          free[j].push(base);
+          base += step;
+        } else {
+          const rem = Math.ceil(base / gran) * gran - base;
+          if (rem > 4096) _addr_free_large(base, rem);
+          base += rem;
+        }
       }
       const zst = globalThis.__rt._zst_addr;
       if (base <= zst && base + span > zst) {
         const gap = zst - base;
         if (gap === 4096) free[12].push(base);
         else if (gap > 4096) _addr_free_large(base, gap);
-        base = zst + 4096;
+        base = Math.ceil((zst + 4096) / gran) * gran;
       }
-      if (base + span > 4294967296) {
+      if (base + span > addrTop) {
         throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
       }
       globalThis.__rt._addrNext = base + span;
     }
   } else {
-    while (k < 12 && (1 << k) < bytes) k++;
+    while (k < 12 && ((1 << k) < bytes || (1 << k) < reqAlign)) k++;
     span = 1 << k;
     base = free[k].pop();
     if (base === undefined) {
@@ -1482,7 +1548,7 @@ globalThis.__rt._addr_mint = (key, es) => {
       }
       // Never hand out the shared zero-sized address (see `addr`).
       if (base === globalThis.__rt._zst_addr) base += 4096;
-      if (base + span > 4294967296) {
+      if (base + span > addrTop) {
         throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
       }
       globalThis.__rt._addrNext = base + span;
@@ -1813,6 +1879,9 @@ globalThis.__rt.ptr_eq = (a, b) => {
     }
     if (a.$pr === b.$pr && a.$o === b.$o) return true;
   }
+  return _ptr_eq_slow(a, b);
+};
+function _ptr_eq_slow(a, b) {
   if (typeof a === "number" && globalThis.__rt._live_addrs !== null && a >= 4096) {
     a = globalThis.__rt.resolve_addr(a);
   }
@@ -1892,6 +1961,10 @@ globalThis.__rt.ptr_eq = (a, b) => {
     if (globalThis.__rt._scalar_view_of !== null && typeof pb === "object" && pb !== null) {
       const psv = globalThis.__rt._scalar_view_of.get(pb);
       if (psv !== undefined) { po = po * psv.size + psv.phase; ps = 1; inBytes = true; pb = psv.buf; }
+    }
+    if (globalThis.__rt._region_of !== null && typeof pb === "object" && pb !== null) {
+      const reg = globalThis.__rt._region_of.get(pb);
+      if (reg !== undefined) { po = reg.byteBase + (inBytes ? po : po * reg.es); ps = 1; inBytes = true; pb = reg.addrBuf; }
     }
     if (_has_boxed && typeof pb === "object" && pb !== null && globalThis.__rt._boxed.has(pb)) {
       const held = pb[0];
@@ -2126,6 +2199,16 @@ globalThis.__rt.ptr_eq = (a, b) => {
         continue;
       }
     }
+    if (globalThis.__rt._region_of !== null) {
+      const reg = globalThis.__rt._region_of.get(lb);
+      if (reg !== undefined) {
+        lo = reg.byteBase + (lInB ? lo : lo * reg.es);
+        lInB = true;
+        lEs = 1;
+        lb = reg.addrBuf;
+        continue;
+      }
+    }
     const blk = globalThis.__rt._blk_get(lb);
     if (blk !== undefined && blk.typed !== undefined && lb !== blk.typed && blk.hdr === undefined) {
       lInB = true;
@@ -2260,6 +2343,16 @@ globalThis.__rt.ptr_eq = (a, b) => {
         continue;
       }
     }
+    if (globalThis.__rt._region_of !== null) {
+      const reg = globalThis.__rt._region_of.get(rb);
+      if (reg !== undefined) {
+        ro = reg.byteBase + (rInB ? ro : ro * reg.es);
+        rInB = true;
+        rEs = 1;
+        rb = reg.addrBuf;
+        continue;
+      }
+    }
     const blk = globalThis.__rt._blk_get(rb);
     if (blk !== undefined && blk.typed !== undefined && rb !== blk.typed && blk.hdr === undefined) {
       rInB = true;
@@ -2372,7 +2465,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
     }
   }
   return false;
-};
+}
 
 // Metadata participates in equality of two pointers to the same unsized type.
 globalThis.__rt.slice_ptr_eq = (a, b) =>
@@ -2462,6 +2555,7 @@ globalThis.__rt.offset = (p, count, size) => {
   if (typeof p === "number") {
     const u = p >>> 0;
     const next = (u + Math.imul(count, size)) >>> 0;
+    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && (u | 0) < 0) return next;
     return u >= 4096 && globalThis.__rt._live_addrs !== null && next >= 4096
       ? globalThis.__rt.resolve_addr(next, size)
       : next;
@@ -2581,8 +2675,118 @@ globalThis.__rt._scales = (a, b, op) => {
 // and handles the overlap itself. Otherwise the loop runs away from the
 // overlap: upwards when the destination is below the source, downwards when it
 // is above. Which store each element gets is `_rebinds`.
+// Lazy side map storing opaque object tokens for byte-copied pointer-containing
+// aggregates (`ptr::copy_nonoverlapping(&val as *const u8, raw_bytes, size)`).
+// `_op` collapses to `null` (pruning `_opaque_copy`, `_opaque_bytes`, `_opaque_prop`)
+// whenever no scaled-pointer creator (`scale`, `resolve_addr`, `_bv_enable`) is reachable.
+globalThis.__rt._op = 1;
+globalThis.__rt._opaque_bytes = null;
+globalThis.__rt._opaque_copy = (dst, src, count, effCl, plain) => {
+  if (
+    dst === null || src === null ||
+    typeof dst !== "object" || typeof src !== "object" ||
+    dst.$b === undefined || src.$b === undefined ||
+    typeof dst.$o !== "number" || typeof src.$o !== "number"
+  ) {
+    return false;
+  }
+  const dSc = dst.$s;
+  const sSc = src.$s;
+  const bv = globalThis.__rt._bv;
+  if (sSc !== undefined && dSc === undefined) {
+    if (src.$o % sSc !== 0 || count % sSc !== 0) return false;
+    const sBuf = bv !== null ? bv.unwrap_buf(src.$b) : src.$b;
+    const dBuf = bv !== null ? bv.unwrap_buf(dst.$b) : dst.$b;
+    const n = count / sSc;
+    const sBase = src.$o / sSc;
+    if (globalThis.__rt._opaque_bytes === null) globalThis.__rt._opaque_bytes = new WeakMap();
+    let dMap = globalThis.__rt._opaque_bytes.get(dBuf);
+    if (dMap === undefined) {
+      dMap = new Map();
+      globalThis.__rt._opaque_bytes.set(dBuf, dMap);
+    }
+    const each = typeof effCl === "function" ? effCl : null;
+    for (let i = 0; i < n; i++) {
+      const val = each !== null ? each(sBuf[sBase + i]) : sBuf[sBase + i];
+      dMap.set(dst.$o + i * sSc, { val, es: sSc, cl: effCl });
+      if (i === 0 && dst.$o === 0 && globalThis.__rt._uninit_owner !== null) {
+        const own = globalThis.__rt._uninit_owner.get(dBuf);
+        if (own !== undefined && own.size === sSc) {
+          if (plain || globalThis.__rt._boxes === null) own.buf[own.off] = val;
+          else globalThis.__rt._put(own.buf, own.off, val, globalThis.__rt._blk_get(own.buf) !== undefined);
+        }
+      }
+    }
+    const dBlk = globalThis.__rt._blk_get(dBuf);
+    if (dBlk !== undefined && dBlk.es === 1 && dBlk.fresh) dBlk.fresh = false;
+    return true;
+  }
+  if (dSc !== undefined && sSc === undefined && globalThis.__rt._opaque_bytes !== null) {
+    if (dst.$o % dSc !== 0 || count % dSc !== 0) return false;
+    const sBuf = bv !== null ? bv.unwrap_buf(src.$b) : src.$b;
+    const sMap = globalThis.__rt._opaque_bytes.get(sBuf);
+    if (sMap === undefined) return false;
+    const n = count / dSc;
+    for (let i = 0; i < n; i++) {
+      const tok = sMap.get(src.$o + i * dSc);
+      if (tok === undefined || tok.es !== dSc) return false;
+    }
+    const dBuf = bv !== null ? bv.unwrap_buf(dst.$b) : dst.$b;
+    const dBase = dst.$o / dSc;
+    const put = globalThis.__rt._put;
+    const dIsHeap = globalThis.__rt._blk_get(dBuf) !== undefined;
+    for (let i = 0; i < n; i++) {
+      const tok = sMap.get(src.$o + i * dSc);
+      const cl = typeof effCl === "function" ? effCl : (typeof tok.cl === "function" ? tok.cl : null);
+      const v = cl !== null ? cl(tok.val) : tok.val;
+      if (plain || globalThis.__rt._boxes === null) dBuf[dBase + i] = v;
+      else put(dBuf, dBase + i, v, dIsHeap);
+    }
+    return true;
+  }
+  return false;
+};
+globalThis.__rt._opaque_prop = (dBuf, dOff, sBuf, sOff, count) => {
+  const sMap = globalThis.__rt._opaque_bytes.get(sBuf);
+  if (sMap === undefined || sMap.size === 0) return;
+  const moved = [];
+  for (const [k, tok] of sMap) {
+    if (k >= sOff && k + tok.es <= sOff + count) moved.push([dOff + (k - sOff), tok]);
+  }
+  if (moved.length === 0) return;
+  let dMap = globalThis.__rt._opaque_bytes.get(dBuf);
+  if (dMap === undefined) {
+    dMap = new Map();
+    globalThis.__rt._opaque_bytes.set(dBuf, dMap);
+  }
+  for (let i = 0; i < moved.length; i++) {
+    const at = moved[i][0];
+    const tok = moved[i][1];
+    dMap.set(at, tok);
+    if (at === 0 && globalThis.__rt._uninit_owner !== null) {
+      const own = globalThis.__rt._uninit_owner.get(dBuf);
+      if (own !== undefined && own.size === tok.es) {
+        const v = typeof tok.cl === "function" ? tok.cl(tok.val) : tok.val;
+        if (globalThis.__rt._boxes === null) own.buf[own.off] = v;
+        else globalThis.__rt._put(own.buf, own.off, v, globalThis.__rt._blk_get(own.buf) !== undefined);
+      }
+    }
+  }
+};
+
 globalThis.__rt.copy = (dst, src, count, clone, plain) => {
   if (count === 0) return;
+  if (
+    globalThis.__rt._w2 !== null && globalThis.__rt._w2.active &&
+    ((typeof dst === "number" && (dst | 0) < 0) || (typeof src === "number" && (src | 0) < 0))
+  ) {
+    globalThis.__rt._w2.copy(dst, src, count, clone, plain);
+    return;
+  }
+  if (globalThis.__rt._opaque_bytes !== null) {
+    _copy_slow(dst, src, count, clone, plain);
+    return;
+  }
   if (
     clone === undefined &&
     typeof dst === "object" && dst !== null &&
@@ -2696,10 +2900,14 @@ function _copy_slow(dst, src, count, clone, plain) {
     const r = globalThis.__rt._bv.prep_copy_pair(dst, src, count);
     dst = r.dst; src = r.src; fromNs = r.fromNs; effCl = r.cl;
   }
+  if (globalThis.__rt._op !== null && dst.$s !== src.$s && globalThis.__rt._opaque_copy(dst, src, count, effCl, plain)) return;
   globalThis.__rt._scales(dst, src, "copy");
   const d = globalThis.__rt._run(dst, count, "copy");
   const s = globalThis.__rt._run(src, count, "copy");
   if (!fromNs && effCl === undefined && dst.$s === undefined && src.$s === undefined) {
+    if (globalThis.__rt._opaque_bytes !== null && typeof d.off === "number" && typeof s.off === "number") {
+      globalThis.__rt._opaque_prop(d.buf, d.off, s.buf, s.off, s.n);
+    }
     const dBlk = globalThis.__rt._blk_get(d.buf);
     if (dBlk !== undefined && dBlk.es === 1 && dBlk.fresh) dBlk.fresh = false;
   }
@@ -2887,25 +3095,103 @@ globalThis.__rt._put_tracked = (buf, off, value) => {
 // an indirect value in a `__rt.box` slot `{ $b: [obj], $o: 0 }` or heap slot. Unwrap back
 // to the concrete indirect object when `data` is a boxed or heap-tracked indirect slot.
 globalThis.__rt.dyn_from_raw = (data, meta) => {
+  if (data !== null && typeof data === "object" && typeof data.$o === "number" && data.$o < 0) {
+    const fb = globalThis.__rt._extract_field_back(data);
+    if (fb !== undefined && fb.$fp !== null && typeof fb.$fp === "object") {
+      const fv = globalThis.__rt._field_view_of !== null ? globalThis.__rt._field_view_of.get(data.$b) : undefined;
+      let match = fv !== undefined && fv.bo !== undefined && fv.bo === -fb.$bo;
+      if (!match && globalThis.__rt._boxes !== null && globalThis.__rt._boxed.has(data.$b)) {
+        const held = data.$b[0];
+        if (held !== null && typeof held === "object") {
+          const hs = globalThis.__rt._boxes.get(held);
+          if (hs !== undefined && hs.$f === 1 && hs.$bo !== undefined && hs.$bo === -fb.$bo) {
+            match = true;
+          }
+        }
+      }
+      if (match) {
+        const parentSlot = globalThis.__rt._boxes !== null ? globalThis.__rt._boxes.get(fb.$fp) : undefined;
+        if (parentSlot !== undefined && parentSlot.$b[parentSlot.$o] === fb.$fp) {
+          return { $p: parentSlot, $m: meta };
+        }
+        return { $p: globalThis.__rt.box(fb.$fp), $m: meta };
+      }
+    }
+  }
   if (
     data !== null && typeof data === "object" &&
     "$b" in data && "$o" in data &&
-    data.$s === undefined && data.$w === undefined &&
+    data.$w === undefined &&
     data.$f === undefined && data.$pr === undefined
   ) {
-    if (globalThis.__rt._boxed.has(data.$b)) {
-      return { $p: data.$b[data.$o], $m: meta };
+    const targetSize = Array.isArray(meta) && typeof meta[1] === "number" ? meta[1] : undefined;
+    if (globalThis.__rt._blocks !== null && typeof data.$o === "number" && data.$b !== null && typeof data.$b === "object") {
+      const rawBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(data.$b) : data.$b;
+      const blk = globalThis.__rt._blk_get(rawBuf);
+      if (blk !== undefined && !blk.fresh && blk.hdr === undefined) {
+        const isRaw = blk.typed !== undefined && rawBuf !== blk.typed;
+        const byteOff = (isRaw || data.$s !== undefined || rawBuf !== data.$b) ? data.$o : data.$o * blk.es;
+        let resolvedSlot = null;
+        if (globalThis.__rt._region_of !== null && blk.regions !== undefined) {
+          const reg = globalThis.__rt._region_find_at(blk, byteOff);
+          if (reg !== undefined) {
+            if (reg.es === 1 && targetSize !== undefined && targetSize > 1 && byteOff + targetSize <= reg.end) {
+              const evOff = byteOff - reg.byteBase;
+              const ev = globalThis.__rt._element_view(reg.buf, evOff, targetSize, 1);
+              if (globalThis.__rt._boxes !== null) {
+                globalThis.__rt._boxes.set(ev, { $b: reg.buf, $o: evOff });
+              }
+              return { $p: ev, $m: meta };
+            }
+            if ((byteOff - reg.byteBase) % reg.es === 0) {
+              resolvedSlot = { $b: reg.buf, $o: (byteOff - reg.byteBase) / reg.es };
+            }
+          }
+        } else if (globalThis.__rt._split_of !== null && blk.split !== undefined && blk.split.tail === true) {
+          const sp = blk.split;
+          if (byteOff >= sp.pad && byteOff < sp.end && (byteOff - sp.pad) % sp.es === 0) {
+            resolvedSlot = { $b: sp.buf, $o: (byteOff - sp.pad) / sp.es };
+          }
+        } else if ((isRaw || data.$s !== undefined) && blk.es > 0 && byteOff % blk.es === 0) {
+          const active = blk.typed !== undefined ? blk.typed : rawBuf;
+          if (targetSize === undefined || targetSize === blk.es || targetSize === 0) {
+            resolvedSlot = { $b: active, $o: byteOff / blk.es };
+          }
+        }
+        if (resolvedSlot !== null) {
+          if (targetSize === 0) {
+            return { $p: data, $m: meta };
+          }
+          const held = resolvedSlot.$b[resolvedSlot.$o];
+          if (
+            held !== null && held !== undefined && typeof held === "object" &&
+            !("$b" in held && "$o" in held) &&
+            !("$p" in held && "$m" in held)
+          ) {
+            if (globalThis.__rt._boxes !== null) {
+              globalThis.__rt._boxes.set(held, resolvedSlot);
+            }
+            return { $p: held, $m: meta };
+          }
+          return { $p: resolvedSlot, $m: meta };
+        }
+      }
     }
-    const held = data.$b[data.$o];
-    if (
-      held !== null && typeof held === "object" &&
-      !("$b" in held && "$o" in held) &&
-      !("$p" in held && "$m" in held) &&
-      globalThis.__rt._boxes !== null
-    ) {
-      const slot = globalThis.__rt._boxes.get(held);
-      if (slot !== undefined && slot.$b === data.$b) {
-        return { $p: held, $m: meta };
+    if (data.$s === undefined) {
+      if (globalThis.__rt._boxed.has(data.$b)) {
+        return { $p: data.$b[data.$o], $m: meta };
+      }
+      const held = data.$b[data.$o];
+      if (
+        held !== null && typeof held === "object" &&
+        !("$b" in held && "$o" in held) &&
+        !("$p" in held && "$m" in held) &&
+        globalThis.__rt._boxes !== null
+      ) {
+        const slot = globalThis.__rt._boxes.get(held);
+        if (slot !== undefined && slot.$b === data.$b) {
+          return { $p: held, $m: meta };
+        }
       }
     }
   }
@@ -2916,6 +3202,17 @@ globalThis.__rt.dyn_from_raw = (data, meta) => {
 // the direction never matters.
 globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
   if (count === 0) return;
+  if (
+    globalThis.__rt._w2 !== null && globalThis.__rt._w2.active &&
+    ((typeof dst === "number" && (dst | 0) < 0) || (typeof src === "number" && (src | 0) < 0))
+  ) {
+    globalThis.__rt._w2.copy(dst, src, count, clone, plain);
+    return;
+  }
+  if (globalThis.__rt._opaque_bytes !== null) {
+    _copy_no_slow(dst, src, count, clone, plain);
+    return;
+  }
   if (
     clone === undefined &&
     typeof dst === "object" && dst !== null &&
@@ -2999,7 +3296,12 @@ function _copy_no_slow(dst, src, count, clone, plain) {
     typeof dst === "object" && dst !== null && typeof src === "object" && src !== null &&
     dst.$s === undefined && src.$s === undefined && dst.$w === undefined && src.$w === undefined
   ) {
-    const db = dst.$b, sb = src.$b, doff = dst.$o, soff = src.$o;
+    let db = dst.$b, doff = dst.$o;
+    const sb = src.$b, soff = src.$o;
+    if (doff === 0 && db !== null && typeof db === "object" && globalThis.__rt._field_view_of !== null) {
+      const fv = globalThis.__rt._field_view_of.get(db);
+      if (fv !== undefined) { db = fv.obj; doff = fv.key; }
+    }
     if (
       typeof doff === "string" && typeof soff === "number" &&
       db !== null && typeof db === "object" &&
@@ -3022,10 +3324,14 @@ function _copy_no_slow(dst, src, count, clone, plain) {
     const r = globalThis.__rt._bv.prep_copy_pair(dst, src, count);
     dst = r.dst; src = r.src; fromNs = r.fromNs; effCl = r.cl;
   }
+  if (globalThis.__rt._op !== null && dst.$s !== src.$s && globalThis.__rt._opaque_copy(dst, src, count, effCl, plain)) return;
   globalThis.__rt._scales(dst, src, "copy_nonoverlapping");
   const d = globalThis.__rt._run(dst, count, "copy_nonoverlapping");
   const s = globalThis.__rt._run(src, count, "copy_nonoverlapping");
   if (!fromNs && effCl === undefined && dst.$s === undefined && src.$s === undefined) {
+    if (globalThis.__rt._opaque_bytes !== null && typeof d.off === "number" && typeof s.off === "number") {
+      globalThis.__rt._opaque_prop(d.buf, d.off, s.buf, s.off, s.n);
+    }
     const dBlk = globalThis.__rt._blk_get(d.buf);
     if (dBlk !== undefined && dBlk.es === 1 && dBlk.fresh) dBlk.fresh = false;
   }
@@ -3131,6 +3437,10 @@ globalThis.__rt._copy_window = (dst, src, count, clone, plain, overlapping) => {
 // model does not have.
 globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
   if (count === 0) return;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof dst === "number" && (dst | 0) < 0) {
+    globalThis.__rt._w2.fill(dst, byte, count);
+    return;
+  }
   if (typeof dst === "number" && globalThis.__rt._live_addrs !== null && dst >= 4096) {
     dst = globalThis.__rt.resolve_addr(dst, zero === undefined ? 1 : undefined);
   }
@@ -3156,9 +3466,25 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
         globalThis.__rt.write_array({ $b: dst.$b, $o: dst.$o + i * w, $w: w }, value);
       }
     } else {
-      const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(dst.$b) : dst.$b;
       const total = count * w;
-      _write_bytes_fill(buf, dst.$o, total, value);
+      let fillBuf = dst.$b;
+      let fillOff = dst.$o;
+      let regHit = false;
+      if (globalThis.__rt._rg !== null && _has_typed_blocks && fillBuf !== null && typeof fillBuf === "object" && typeof fillOff === "number") {
+        const blk = globalThis.__rt._heap_block(fillBuf);
+        if (blk !== undefined && blk.typed !== undefined && fillBuf !== blk.typed && blk.hdr === undefined) {
+          const rb = globalThis.__rt._region_byte(blk, fillOff, total, total > 0);
+          if (rb !== undefined) {
+            fillBuf = rb.buf;
+            fillOff -= rb.byteBase;
+            regHit = true;
+          }
+        }
+      }
+      if (!regHit && globalThis.__rt._bv !== null) {
+        fillBuf = globalThis.__rt._bv.raw_buf(fillBuf);
+      }
+      _write_bytes_fill(fillBuf, fillOff, total, value);
     }
     return;
   }
@@ -3178,7 +3504,10 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
           ? (Array.isArray(db) || ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true)))
           : ((zero !== undefined || blk.es === 1) && (blk.typed === undefined || blk.typed === db))
       ) {
-        if (zero === undefined && blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
+        if (zero === undefined && blk !== undefined && blk.es === 1 && blk.fresh) {
+          if (value === 0 && doff === 0 && count === blk.bytes) blk.zfill = true;
+          blk.fresh = false;
+        }
         _write_bytes_fill(db, doff, count, value);
         return;
       }
@@ -3271,6 +3600,12 @@ globalThis.__rt._bytes = (p) => {
 // allocated as rather than a byte view of it (`_bytes`).
 globalThis.__rt.compare_bytes = (a, b, count) => {
   if (count === 0) return 0;
+  if (
+    globalThis.__rt._w2 !== null && globalThis.__rt._w2.active &&
+    ((typeof a === "number" && (a | 0) < 0) || (typeof b === "number" && (b | 0) < 0))
+  ) {
+    return globalThis.__rt._w2.cmp(a, b, count);
+  }
   if (typeof a === "number" && globalThis.__rt._live_addrs !== null && a >= 4096) {
     a = globalThis.__rt.resolve_addr(a, 1);
   }
@@ -3495,6 +3830,9 @@ globalThis.__rt.compare_bytes = (a, b, count) => {
 
 // strlen(p): C `strlen` for `core::ffi::CStr::from_ptr` (returns byte count up to first NUL).
 globalThis.__rt.strlen = (p) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
+    return globalThis.__rt._w2.strlen(p);
+  }
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, 1);
   }
@@ -3530,6 +3868,105 @@ globalThis.__rt.strlen = (p) => {
     if ((v & 255) === 0) return i;
   }
 };
+
+// ptr_bitop(op, p, mask, stride): single-threaded pointer bitwise & byte-offset
+// arithmetic (`0 = and`, `1 = or`, `2 = xor`, `3 = nand`, `4 = byte_add`,
+// `5 = byte_sub`) preserving allocation provenance on both World-2 linear
+// integer pointers and World-1 aligned/scaled slots.
+globalThis.__rt.ptr_bitop = (op, p, mask, stride) => {
+  const apply = (a) => {
+    if (op === 0) return (a & mask) >>> 0;
+    if (op === 1) return (a | mask) >>> 0;
+    if (op === 2) return (a ^ mask) >>> 0;
+    if (op === 3) return (~(a & mask)) >>> 0;
+    if (op === 4) return (a + mask) >>> 0;
+    return (a - mask) >>> 0;
+  };
+  if (typeof p === "number") return apply(p >>> 0);
+  if (p === undefined) {
+    const a = globalThis.__rt._zst_addr;
+    const m = apply(a);
+    return m === a ? p : m;
+  }
+  const s = stride > 0 ? stride : 1;
+  const a = globalThis.__rt.addr(p, s);
+  const m = apply(a);
+  const d = (m - a) | 0;
+  if (d === 0) return p;
+  if (p === null || typeof p !== "object" || p.$b === undefined) {
+    p = globalThis.__rt.box(p);
+  }
+  if (typeof p.$b === "number") return m;
+  if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
+    if (ur !== undefined) {
+      const noff = ur.off + p.$o * ur.size + d;
+      if (noff % s === 0) {
+        if (ur.isBv && globalThis.__rt._bv !== null) {
+          const baseBuf = globalThis.__rt._bv.unwrap_buf(ur.buf);
+          return { $b: baseBuf, $o: noff / s };
+        }
+        return { $b: ur.buf, $o: noff / s };
+      }
+      return {
+        $b: globalThis.__rt._unscale_refuse_view(
+          ur.buf,
+          noff,
+          s,
+          ur.origScale,
+          ur.isBv,
+          "mires: byte offset " + noff + " is not a multiple of " + s + ", so it does not name an element",
+        ),
+        $o: 0,
+      };
+    }
+  }
+  if (p.$s !== undefined) {
+    const noff = p.$o + d;
+    if (p.$pv === undefined && noff % p.$s === 0) {
+      return { $b: p.$b, $o: noff / p.$s };
+    }
+    if (p.$pv === undefined && s === p.$s) {
+      return {
+        $b: globalThis.__rt._unscale_refuse_view(
+          p.$b,
+          noff,
+          s,
+          p.$s,
+          false,
+          "mires: byte offset " + noff + " is not a multiple of " + s + ", so it does not name an element",
+        ),
+        $o: 0,
+      };
+    }
+    const next = { $b: p.$b, $o: noff, $s: p.$s };
+    if (p.$pv !== undefined) {
+      next.$pv = p.$pv;
+      next.$po = p.$po;
+    }
+    return next;
+  }
+  if (typeof p.$o === "number") {
+    if (d % s === 0) return { $b: p.$b, $o: p.$o + d / s };
+    const noff = p.$o * s + d;
+    return {
+      $b: globalThis.__rt._unscale_refuse_view(
+        p.$b,
+        noff,
+        s,
+        s,
+        false,
+        "mires: byte offset " + noff + " is not a multiple of " + s + ", so it does not name an element",
+      ),
+      $o: 0,
+    };
+  }
+  return m;
+};
+
+// ptr_mask(p, mask, stride): `core::intrinsics::ptr_mask` preserving provenance.
+globalThis.__rt.ptr_mask = (p, mask, stride) => globalThis.__rt.ptr_bitop(0, p, mask, stride);
+
 
 // read_array(p, n): the `n` elements at `p` as a JavaScript array, which is
 // what a read through a window slot (`*const [E; N]`) produces.
@@ -3569,8 +4006,20 @@ globalThis.__rt.read_array = (p, n) => {
         return out;
       }
     }
-    buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
-    o = p.$o;
+    if (globalThis.__rt._region_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+      const rBlk = globalThis.__rt._heap_block(p.$b);
+      if (rBlk !== undefined && rBlk.typed !== undefined && p.$b !== rBlk.typed && rBlk.hdr === undefined) {
+        const rb = globalThis.__rt._region_byte(rBlk, p.$o, n, false);
+        if (rb !== undefined) {
+          buf = rb.buf;
+          o = p.$o - rb.byteBase;
+        }
+      }
+    }
+    if (buf === undefined) {
+      buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
+      o = p.$o;
+    }
     if (globalThis.__rt._element_view_of !== null && buf !== null && typeof buf === "object") {
       const ev = globalThis.__rt._element_view_of.get(buf);
       if (ev !== undefined && o >= 0 && o + n <= ev.n) {
@@ -3644,6 +4093,15 @@ globalThis.__rt.array_ref = (p, n, es) => {
         }
       }
       return held;
+    }
+  }
+  if (globalThis.__rt._region_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const rBlk = globalThis.__rt._heap_block(p.$b);
+    if (rBlk !== undefined && rBlk.typed !== undefined && p.$b !== rBlk.typed && rBlk.hdr === undefined) {
+      const rb = globalThis.__rt._region_byte(rBlk, p.$o, n, false);
+      if (rb !== undefined) {
+        return globalThis.__rt._element_view(rb.buf, p.$o - rb.byteBase, n, es);
+      }
     }
   }
   const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
@@ -3880,24 +4338,38 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
       return;
     }
   }
-  const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
+  let buf;
+  let wOff = p.$o;
+  if (globalThis.__rt._rg !== null && _has_typed_blocks && p.$b !== null && typeof p.$b === "object" && typeof wOff === "number") {
+    const rBlk = globalThis.__rt._heap_block(p.$b);
+    if (rBlk !== undefined && rBlk.typed !== undefined && p.$b !== rBlk.typed && rBlk.hdr === undefined) {
+      const rb = globalThis.__rt._region_byte(rBlk, wOff, values.length, true);
+      if (rb !== undefined) {
+        buf = rb.buf;
+        wOff -= rb.byteBase;
+      }
+    }
+  }
+  if (buf === undefined) {
+    buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
+  }
   if (indirect && !plain) {
     const put = globalThis.__rt._put;
     const heap = globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined;
-    for (let i = 0; i < values.length; i++) put(buf, p.$o + i, values[i], heap);
+    for (let i = 0; i < values.length; i++) put(buf, wOff + i, values[i], heap);
     return;
   }
   if (
     ArrayBuffer.isView(buf) &&
     !(buf instanceof DataView) &&
-    typeof p.$o === "number" &&
-    p.$o >= 0 &&
-    p.$o + values.length <= buf.length
+    typeof wOff === "number" &&
+    wOff >= 0 &&
+    wOff + values.length <= buf.length
   ) {
-    buf.set(values, p.$o);
+    buf.set(values, wOff);
     return;
   }
-  for (let i = 0; i < values.length; i++) buf[p.$o + i] = values[i];
+  for (let i = 0; i < values.length; i++) buf[wOff + i] = values[i];
 };
 
 // unref(p): the raw pointer a reference denotes, where the type does not say
@@ -3911,7 +4383,13 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
 // `Box<dyn Trait>` be freed.
 globalThis.__rt.unref = (p) => {
   if (p === null || typeof p !== "object") return p;
-  if ("$b" in p || "$p" in p) return p;
+  if ("$b" in p) {
+    if (typeof p.$o === "string" || p.$f === 1) {
+      return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
+    }
+    return p;
+  }
+  if ("$p" in p) return p;
   return globalThis.__rt.box(p);
 };
 
@@ -3971,8 +4449,21 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
     return { $b: p.$b, $o: p.$o, $l: len };
   }
   if (p.$s === undefined && width > 0 && (p.$w === width || p.$w === undefined)) {
-    let srcBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
+    let srcBuf;
     let baseOff = p.$o;
+    if (globalThis.__rt._rg !== null && _has_typed_blocks && p.$b !== null && typeof p.$b === "object" && typeof baseOff === "number") {
+      const rBlk = globalThis.__rt._heap_block(p.$b);
+      if (rBlk !== undefined && rBlk.typed !== undefined && p.$b !== rBlk.typed && rBlk.hdr === undefined) {
+        const rb = globalThis.__rt._region_byte(rBlk, baseOff, len * width, len > 0);
+        if (rb !== undefined) {
+          srcBuf = rb.buf;
+          baseOff -= rb.byteBase;
+        }
+      }
+    }
+    if (srcBuf === undefined) {
+      srcBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
+    }
     if (globalThis.__rt._element_view_of !== null && srcBuf !== null && typeof srcBuf === "object") {
       const ev = globalThis.__rt._element_view_of.get(srcBuf);
       if (ev !== undefined && typeof baseOff === "number") {
@@ -4359,6 +4850,16 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
         return { $b: sp.raw, $o: sp.pad + p.$o * sp.es, $s: sp.block.es };
       }
       return { $b: sp.raw, $o: sp.pad + p.$o * sp.es };
+    }
+  }
+  if (globalThis.__rt._region_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const reg = globalThis.__rt._region_of.get(p.$b);
+    if (reg !== undefined && reg.es === size) {
+      const byteOff = reg.byteBase + p.$o * reg.es;
+      if (reg.block.raw !== undefined) {
+        return { $b: reg.block.raw, $o: byteOff };
+      }
+      return { $b: reg.addrBuf, $o: byteOff, $s: reg.block.es };
     }
   }
   if (globalThis.__rt._scalar_view_of !== null) {
@@ -4817,6 +5318,16 @@ globalThis.__rt._unwrap_view = (p, elemSize) => {
         continue;
       }
     }
+    if (globalThis.__rt._region_of !== null) {
+      const reg = globalThis.__rt._region_of.get(buf);
+      if (reg !== undefined) {
+        off = reg.byteBase + (inBytes ? off : off * reg.es);
+        inBytes = true;
+        es = 1;
+        buf = reg.addrBuf;
+        continue;
+      }
+    }
     const blk = globalThis.__rt._blk_get(buf);
     if (blk !== undefined && blk.typed !== undefined && buf !== blk.typed && blk.hdr === undefined) {
       inBytes = true;
@@ -4861,6 +5372,23 @@ globalThis.__rt._prep_copy = (p, otherSc, otherCl, count) => {
         if (tail !== undefined) {
           return { p: { $b: tail.buf, $o: p.$o - tail.pad }, cl: undefined, ns: false };
         }
+        if (globalThis.__rt._region_of !== null && block.regions !== undefined) {
+          const rb = globalThis.__rt._region_byte(block, p.$o, count, false);
+          if (rb !== undefined) {
+            return { p: { $b: rb.buf, $o: p.$o - rb.byteBase }, cl: undefined, ns: false };
+          }
+          const rf = globalThis.__rt._region_find_at(block, p.$o);
+          if (rf !== undefined) {
+            if (rf.sk !== undefined) {
+              return {
+                p: { $b: globalThis.__rt._byte_view(rf.buf, rf.es, rf.sk, false), $o: p.$o - rf.byteBase },
+                cl: undefined,
+                ns: false,
+              };
+            }
+            return { p: { $b: rf.buf, $o: p.$o - rf.byteBase, $s: rf.es }, cl: rf.cl, ns: true };
+          }
+        }
         if (block.sk !== undefined) {
           return {
             p: { $b: globalThis.__rt._byte_view(block.typed, block.es, block.sk, false), $o: p.$o },
@@ -4882,6 +5410,7 @@ globalThis.__rt._prep_copy = (p, otherSc, otherCl, count) => {
         else { p.$b[globalThis.__rt._retyped] = true; _has_retyped = true; }
         block.raw = p.$b;
         block.typed = typed;
+        _has_typed_blocks = true;
         block.es = otherSc;
         block.fresh = false;
         block.zeroed = false;
@@ -4937,6 +5466,14 @@ globalThis.__rt._bv_read = (buf, off, sc, signed) => {
           if (b === undefined) return undefined;
           return signed ? (b << 24) >> 24 : (b & 255);
         }
+        if (globalThis.__rt._region_of !== null) {
+          const rb = globalThis.__rt._region_byte(block, off, 1, false);
+          if (rb !== undefined) {
+            const b = rb.buf[off - rb.byteBase];
+            if (b === undefined) return undefined;
+            return signed ? (b << 24) >> 24 : (b & 255);
+          }
+        }
       }
       if (block.sk === undefined) {
         throw __rt.abort_error(new Error(
@@ -4978,6 +5515,13 @@ globalThis.__rt._bv_write = (buf, off, sc, value) => {
         if (tail !== undefined) {
           tail.buf[off - tail.pad] = value;
           return;
+        }
+        if (globalThis.__rt._rg !== null) {
+          const rb = globalThis.__rt._region_byte(block, off, 1, true);
+          if (rb !== undefined) {
+            rb.buf[off - rb.byteBase] = value;
+            return;
+          }
         }
       }
       if (block.sk === undefined) {
@@ -5039,8 +5583,26 @@ globalThis.__rt._bv_enable = (() => {
     field_back(p) {
       if (_has_byte_views) {
         const bv = globalThis.__rt._byte_view_of.get(p.$b);
-        if (bv !== undefined && bv.key !== undefined && bv.pr === undefined) {
-          return { $b: undefined, $fp: bv.buf, $fk: bv.key, $bo: p.$o };
+        if (bv !== undefined) {
+          if (bv.key !== undefined && bv.pr === undefined) {
+            return { $b: undefined, $fp: bv.buf, $fk: bv.key, $bo: p.$o };
+          }
+          const buf = bv.buf;
+          if (buf !== null && typeof buf === "object" && globalThis.__rt._boxes !== null) {
+            const slot = globalThis.__rt._boxes.get(buf);
+            if (slot !== undefined && slot.$f === 1) {
+              return { $b: undefined, $fp: slot.$b, $fk: slot.$o, $bo: p.$o };
+            }
+            if (globalThis.__rt._boxed.has(buf)) {
+              const held = buf[0];
+              if (held !== null && typeof held === "object") {
+                const hslot = globalThis.__rt._boxes.get(held);
+                if (hslot !== undefined && hslot.$f === 1) {
+                  return { $b: undefined, $fp: hslot.$b, $fk: hslot.$o, $bo: p.$o };
+                }
+              }
+            }
+          }
         }
       }
       return undefined;
@@ -5170,6 +5732,13 @@ globalThis.__rt._bv_enable = (() => {
           if (tail !== undefined) {
             const slice = { $b: tail.buf, $o: p.$o - tail.pad, $l: p.$l };
             return signed ? globalThis.__rt.byte_sign(slice, true) : slice;
+          }
+          if (globalThis.__rt._rg !== null) {
+            const rb = globalThis.__rt._region_byte(block, p.$o, p.$l, p.$l > 0);
+            if (rb !== undefined) {
+              const slice = { $b: rb.buf, $o: p.$o - rb.byteBase, $l: p.$l };
+              return signed ? globalThis.__rt.byte_sign(slice, true) : slice;
+            }
           }
           if (block.sk === undefined) {
             if (p.$l > 0) {
@@ -5518,6 +6087,10 @@ globalThis.__rt._bv_enable = (() => {
           }
           const tail = globalThis.__rt._split_tail_byte(block, dst.$o, count, true);
           if (tail !== undefined) return { $b: tail.buf, $o: dst.$o - tail.pad };
+          if (globalThis.__rt._rg !== null) {
+            const rb = globalThis.__rt._region_byte(block, dst.$o, count, true);
+            if (rb !== undefined) return { $b: rb.buf, $o: dst.$o - rb.byteBase };
+          }
           if (block.sk === undefined) {
             throw __rt.abort_error(new Error(
               "mires: `write_bytes` of the byte " + byte + " over the byte view of " +
@@ -5568,6 +6141,20 @@ globalThis.__rt._bv_enable = (() => {
       }
       return buf;
     },
+    sign_slice(s) {
+      return globalThis.__rt.byte_sign(s, true);
+    },
+    region_scalar(r, byteOff, size, kind) {
+      if (ArrayBuffer.isView(r.buf) && !(r.buf instanceof DataView)) {
+        const u8 = new Uint8Array(r.buf.buffer, r.buf.byteOffset, r.buf.byteLength);
+        return globalThis.__rt._scalar_view({ $b: u8, $o: byteOff - r.byteBase }, size, kind);
+      }
+      return globalThis.__rt._scalar_view(
+        { $b: globalThis.__rt._byte_view(r.buf, r.es, r.sk, false), $o: byteOff - r.byteBase },
+        size,
+        kind,
+      );
+    },
     unscale_scalar(p, size, mk, kind) {
       const bv = _has_byte_views ? globalThis.__rt._byte_view_of.get(p.$b) : undefined;
       if (bv !== undefined) {
@@ -5594,8 +6181,12 @@ globalThis.__rt._bv_enable = (() => {
       }
       const block = globalThis.__rt._heap_block(p.$b);
       if (block !== undefined && block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined) {
+        if (globalThis.__rt._region_of !== null && block.regions !== undefined && typeof p.$o === "number") {
+          const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size, kind);
+          if (regSlot !== undefined) return regSlot;
+        }
         if (block.sk === undefined) {
-          if (typeof p.$o === "number" && p.$o >= block.es) {
+          if (typeof p.$o === "number" && p.$o >= block.es && block.regions === undefined) {
             if (block.split !== undefined && block.split.tail === true) {
               const sp = block.split;
               if (sp.es === 1 && p.$o >= sp.pad && p.$o <= sp.end) {
@@ -5608,6 +6199,10 @@ globalThis.__rt._bv_enable = (() => {
               const sp = globalThis.__rt._split_init(block.typed, block, p.$o, size, undefined, 0);
               if (sp !== undefined) return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
             }
+          }
+          if (globalThis.__rt._rg !== null && typeof p.$o === "number") {
+            const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size, kind);
+            if (regSlot !== undefined) return regSlot;
           }
           if (block.es !== size) {
             throw __rt.abort_error(new Error(
@@ -5626,6 +6221,10 @@ globalThis.__rt._bv_enable = (() => {
               size,
               kind,
             );
+          }
+          if (globalThis.__rt._rg !== null && typeof p.$o === "number") {
+            const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size, kind);
+            if (regSlot !== undefined) return regSlot;
           }
           throw __rt.abort_error(new Error(
             "mires: this heap block already holds " + block.es +
@@ -5707,6 +6306,19 @@ globalThis.__rt._bv_enable = (() => {
           return out;
         }
         if (p.$o % size !== 0) {
+          if (refuseView !== undefined && typeof p.$o === "number") {
+            return {
+              $b: refuseView(
+                p.$b,
+                p.$o,
+                size,
+                bv.size,
+                true,
+                "mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element",
+              ),
+              $o: 0,
+            };
+          }
           throw __rt.abort_error(new Error(
             "mires: byte offset " + p.$o + " is not a multiple of " +
               size + ", so it does not name an element",
@@ -5765,6 +6377,10 @@ globalThis.__rt._bv_enable = (() => {
             return { $b: block.typed, $o: p.$o, $s: block.es };
           }
           if (p.$es === undefined) {
+            if (globalThis.__rt._rg !== null && typeof p.$o === "number" && (block.regions !== undefined || (block.es !== size && block.split === undefined))) {
+              const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size);
+              if (regSlot !== undefined) return regSlot;
+            }
             if (block.es !== size) {
               throw __rt.abort_error(new Error(
                 "mires: this heap block already holds " + block.es +
@@ -5772,6 +6388,19 @@ globalThis.__rt._bv_enable = (() => {
               ));
             }
             if (p.$o % size !== 0) {
+              if (refuseView !== undefined && typeof p.$o === "number") {
+                return {
+                  $b: refuseView(
+                    block.typed,
+                    p.$o,
+                    size,
+                    block.es,
+                    false,
+                    "mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element",
+                  ),
+                  $o: 0,
+                };
+              }
               throw __rt.abort_error(new Error(
                 "mires: byte offset " + p.$o + " is not a multiple of " +
                   size + ", so it does not name an element",
@@ -5789,6 +6418,9 @@ globalThis.__rt._bv_enable = (() => {
 })();
 
 globalThis.__rt.read_byte = (p, signed) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
+    return globalThis.__rt._w2.load_byte(p, !!signed);
+  }
   if (p.$s === undefined) {
     const b = p.$b;
     if (b instanceof Uint8Array && !_has_retyped && !_has_freed_ta) {
@@ -5819,7 +6451,15 @@ function _read_byte_slow(p, signed) {
 }
 
 globalThis.__rt.write_byte = (p, value) => {
-  if (p.$s === undefined && p.$b.length !== 0 && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
+    globalThis.__rt._w2.store_byte(p, value);
+    return;
+  }
+  if (
+    p.$s === undefined && p.$b.length !== 0 &&
+    !(_has_retyped && p.$b[globalThis.__rt._retyped] === true) &&
+    !(_has_freed_ta && p.$b[globalThis.__rt._freed] === true)
+  ) {
     const blk = globalThis.__rt._blk_get(p.$b);
     if (blk === undefined || blk.es === 1) {
       if (blk !== undefined && blk.fresh) blk.fresh = false;
@@ -5827,6 +6467,9 @@ globalThis.__rt.write_byte = (p, value) => {
       return;
     }
   }
+  _write_byte_slow(p, value);
+};
+function _write_byte_slow(p, value) {
   if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
     const hit = globalThis.__rt._resolve_fm(p, 1);
     if (hit !== undefined) {
@@ -5835,7 +6478,7 @@ globalThis.__rt.write_byte = (p, value) => {
     }
   }
   globalThis.__rt._bv_write(p.$b, p.$o, p.$s, value);
-};
+}
 
 globalThis.__rt.read_byte_at = (buf, off, signed) => {
   if (buf instanceof Uint8Array && !_has_retyped && !_has_freed_ta) {
@@ -5855,7 +6498,11 @@ globalThis.__rt.read_byte_at = (buf, off, signed) => {
 };
 
 globalThis.__rt.write_byte_at = (buf, off, value) => {
-  if (buf.length !== 0 && buf[globalThis.__rt._retyped] !== true && buf[globalThis.__rt._freed] !== true) {
+  if (
+    buf.length !== 0 &&
+    !(_has_retyped && buf[globalThis.__rt._retyped] === true) &&
+    !(_has_freed_ta && buf[globalThis.__rt._freed] === true)
+  ) {
     const blk = globalThis.__rt._blk_get(buf);
     if (blk === undefined || blk.es === 1) {
       if (blk !== undefined && blk.fresh) blk.fresh = false;
@@ -5874,6 +6521,26 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
     const da = globalThis.__rt._dangling_of.get(p.$b);
     if (da !== undefined) return (da + (typeof p.$o === "number" ? (p.$s !== undefined ? p.$o : p.$o * size) : 0)) >>> 0;
+  }
+  if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
+    if (ur !== undefined) {
+      if (ur.isBv) {
+        const slot = { $b: ur.buf, $o: ur.off + p.$o * size };
+        return signed ? globalThis.__rt.byte_sign(slot, true) : slot;
+      }
+      if (ur.origScale !== undefined && ur.origScale === size) {
+        return { $b: globalThis.__rt._byte_view(ur.buf, size, kind, !!signed), $o: ur.off + p.$o * size };
+      }
+      return { $b: ur.buf, $o: ur.off + p.$o * size, $s: ur.origScale };
+    }
+  }
+  if (globalThis.__rt._region_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const reg = globalThis.__rt._region_of.get(p.$b);
+    if (reg !== undefined && reg.es === size && reg.sk === undefined) {
+      const byteOff = reg.byteBase + p.$o * reg.es;
+      if (reg.block.raw !== undefined) return { $b: reg.block.raw, $o: byteOff };
+    }
   }
   if (globalThis.__rt._element_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
     const ev = globalThis.__rt._element_view_of.get(p.$b);
@@ -5940,6 +6607,7 @@ globalThis.__rt.byte_sign = (p, signed) => {
           const next = new (signed ? Int8Array : Uint8Array)(p.$b.buffer, p.$b.byteOffset, p.$b.byteLength);
           block.raw = p.$b;
           block.typed = next;
+          _has_typed_blocks = true;
           block.fresh = false;
           next[_blk] = block;
           if (_has_minted_addrs) {
@@ -7444,6 +8112,16 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
     const da = globalThis.__rt._dangling_of.get(p.$b);
     if (da !== undefined) return (da + (typeof p.$o === "number" ? (p.$s !== undefined ? p.$o : p.$o * size) : 0)) >>> 0;
   }
+  if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
+    if (ur !== undefined) {
+      if (ur.isBv) {
+        const slot = { $b: ur.buf, $o: ur.off + p.$o * size };
+        return signed ? globalThis.__rt.byte_sign(slot, true) : slot;
+      }
+      return { $b: globalThis.__rt._pod_byte_view(ur.buf, size, dag, !!signed), $o: ur.off + p.$o * size };
+    }
+  }
   if (globalThis.__rt._element_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
     const ev = globalThis.__rt._element_view_of.get(p.$b);
     if (ev !== undefined) p = { $b: ev.buf, $o: ev.off + p.$o };
@@ -7477,6 +8155,8 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     const addr = (p.$b + (typeof p.$o === "number" ? p.$o : 0)) >>> 0;
     return addr > 0 && addr < 4096 ? globalThis.__rt._dangling(addr) : addr;
   }
+  const fb = globalThis.__rt._extract_field_back(p);
+  if (fb !== undefined) return fb;
   const root = dag.length - 1;
   if (p === null || typeof p !== "object" || p.$s !== undefined || p.$b === undefined) {
     return globalThis.__rt.unscale(
@@ -8679,6 +9359,7 @@ globalThis.__rt.pod_unelem_ref = (arr, count, dag) => {
 // Lazily allocates and memoizes a typed scratch buffer when the underlying slot is uninitialized,
 // and falls back to the normal initialized cast (or refuses) if the slot holds a real value.
 globalThis.__rt._uninit_scratch = null;
+globalThis.__rt._uninit_owner = null;
 globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
   if (p !== null && typeof p === "object" && p.$b !== undefined) {
     const held = p.$b[p.$o];
@@ -8702,6 +9383,10 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
         const cap = toSize > 0 ? Math.floor(fromSize / toSize) : 0;
         scratch = new Array(cap);
         byOff.set(key, scratch);
+        if (toSize === 1 && fromSize > 1) {
+          if (globalThis.__rt._uninit_owner === null) globalThis.__rt._uninit_owner = new WeakMap();
+          globalThis.__rt._uninit_owner.set(scratch, { buf: p.$b, off: p.$o, size: fromSize });
+        }
       }
       return { $b: scratch, $o: 0 };
     }
@@ -8738,15 +9423,18 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
 // factory for one (`alloc_support::zero_factory`), or `null` when it cannot
 // spell one.
 globalThis.__rt._unscale_refuse_of = null;
-globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv) => {
+globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv, msg) => {
   if (globalThis.__rt._unscale_refuse_of === null) {
     globalThis.__rt._unscale_refuse_of = new WeakMap();
   }
   const vs = globalThis.__rt._view_sym;
   _has_views = true;
+  _has_exotic_blocks = true;
   const refuse = () => {
     throw __rt.abort_error(new Error(
-      origScale !== undefined
+      msg !== undefined
+        ? msg
+        : origScale !== undefined
         ? "mires: this pointer is a byte view of " + origScale +
             "-byte elements, not of " + size + "-byte ones"
         : "mires: this pointer is not a byte view of " + size +
@@ -8770,11 +9458,33 @@ globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv) => {
       return Reflect.set(_t, prop, value, receiver);
     },
   });
-  globalThis.__rt._unscale_refuse_of.set(view, { buf, off, size, origScale, isBv });
+  globalThis.__rt._unscale_refuse_of.set(view, { buf, off, size, origScale, isBv, msg });
   return view;
 };
 
 globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
+  if (globalThis.__rt._bv !== null) return _unscale_slow(p, size, mk, cl, tfp);
+  if (
+    p !== null && typeof p === "object" &&
+    p.$s === undefined && p.$fp === undefined &&
+    typeof p.$o === "number" && p.$o >= 0 &&
+    p.$b !== null && typeof p.$b === "object"
+  ) {
+    const block = globalThis.__rt._heap_block(p.$b);
+    if (block !== undefined) {
+      if (
+        block.es === size && !block.fresh && block.typed === undefined && p.$o === 0 &&
+        (cl === undefined || block.cl !== undefined) &&
+        !(globalThis.__rt._region_of !== null && block.regions !== undefined)
+      ) {
+        return p;
+      }
+      return globalThis.__rt._retype(p, block, size, mk, undefined, cl);
+    }
+  }
+  return _unscale_slow(p, size, mk, cl, tfp);
+};
+function _unscale_slow(p, size, mk, cl, tfp) {
   if (typeof p === "function") return p;
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);
@@ -8814,7 +9524,7 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
       if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
         const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
         const blk = globalThis.__rt._heap_block(buf);
-        if (blk !== undefined && !blk.fresh && blk.es === p.$s && blk.es > 1 && p.$o >= blk.es) {
+        if (blk !== undefined && !blk.fresh && blk.es === p.$s && blk.es > 1 && p.$o >= blk.es && blk.regions === undefined) {
           if (blk.split !== undefined && blk.split.tail === true) {
             const sp = blk.split;
             if (sp.es === size && p.$o >= sp.pad && p.$o <= sp.end && (p.$o - sp.pad) % size === 0) {
@@ -8827,6 +9537,10 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
             if (sp !== undefined) return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
           }
         }
+        if (globalThis.__rt._rg !== null && blk !== undefined && !blk.fresh) {
+          const regSlot = globalThis.__rt._region_get_or_create(blk, buf, p.$o, size, undefined, cl);
+          if (regSlot !== undefined) return regSlot;
+        }
         return { $b: globalThis.__rt._unscale_refuse_view(buf, p.$o, size, p.$s), $o: 0 };
       }
       throw __rt.abort_error(new Error(
@@ -8835,6 +9549,20 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
       ));
     }
     if (p.$o % size !== 0) {
+      const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
+      if (buf !== null && typeof buf === "object" && typeof p.$o === "number") {
+        return {
+          $b: globalThis.__rt._unscale_refuse_view(
+            buf,
+            p.$o,
+            size,
+            p.$s,
+            false,
+            "mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element",
+          ),
+          $o: 0,
+        };
+      }
       throw __rt.abort_error(new Error(
         "mires: byte offset " + p.$o + " is not a multiple of " +
           size + ", so it does not name an element",
@@ -8854,7 +9582,11 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
   if (globalThis.__rt._bv === null) {
     const block = globalThis.__rt._heap_block(p.$b);
     if (block !== undefined) {
-      if (block.es === size && !block.fresh && block.typed === undefined && p.$o === 0 && (cl === undefined || block.cl !== undefined)) {
+      if (
+        block.es === size && !block.fresh && block.typed === undefined && p.$o === 0 &&
+        (cl === undefined || block.cl !== undefined) &&
+        !(globalThis.__rt._region_of !== null && block.regions !== undefined)
+      ) {
         return p;
       }
       return globalThis.__rt._retype(p, block, size, mk, undefined, cl);
@@ -8865,20 +9597,54 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
     if (block !== undefined) return globalThis.__rt._retype(p, block, size, mk, undefined, cl);
   }
   if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    if (globalThis.__rt._opaque_bytes !== null) {
+      const oBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
+      const oMap = globalThis.__rt._opaque_bytes.get(oBuf);
+      if (oMap !== undefined) {
+        const tok = oMap.get(p.$o);
+        if (tok !== undefined && tok.es === size) {
+          return { $b: [tok.val], $o: 0 };
+        }
+      }
+    }
     return { $b: globalThis.__rt._unscale_refuse_view(p.$b, p.$o, size), $o: 0 };
   }
   throw __rt.abort_error(new Error(
     "mires: this pointer is not a byte view of " + size +
       "-byte elements, so it cannot be cast back to one",
   ));
-};
+}
 
 // The scalar-only extension of `unscale`. Keeping this as a separate runtime member means an
 // ordinary allocation cast does not pull the byte-decoding/accessor implementation into a
 // minimal shim. Fresh heap blocks retain allocation retyping; initialized byte storage gets
 // an aliasing view, including when its capacity is not a multiple of the word size.
 globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
+  if (globalThis.__rt._bv !== null) return _unscale_scalar_slow(p, size, mk, kind, tfp);
+  if (
+    p !== null && typeof p === "object" &&
+    p.$s === undefined && p.$fp === undefined &&
+    typeof p.$o === "number" && p.$o >= 0 &&
+    p.$b !== null && typeof p.$b === "object"
+  ) {
+    const block = globalThis.__rt._heap_block(p.$b);
+    if (block !== undefined) {
+      if (globalThis.__rt._region_of !== null && block.regions !== undefined) {
+        return _unscale_scalar_slow(p, size, mk, kind, tfp);
+      }
+      if (block.es === 1 && !block.fresh && block.svk === kind && p.$o % size === 0) {
+        return { $b: block.sv, $o: p.$o / size };
+      }
+      if (block.es === size && !block.fresh && block.typed === undefined && p.$o === 0) {
+        return p;
+      }
+    }
+  }
+  return _unscale_scalar_slow(p, size, mk, kind, tfp);
+};
+function _unscale_scalar_slow(p, size, mk, kind, tfp) {
   if (typeof p === "function") return p;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) return p >>> 0;
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);
   }
@@ -8910,6 +9676,10 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
       if (hit !== undefined) return hit;
     }
     const block = globalThis.__rt._heap_block(p.$b);
+    if (globalThis.__rt._region_of !== null && block !== undefined && block.regions !== undefined && typeof p.$o === "number") {
+      const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size, kind);
+      if (regSlot !== undefined) return regSlot;
+    }
     if (block !== undefined && block.es === 1 && !block.fresh) {
       if (block.svk === kind && typeof p.$o === "number" && p.$o >= 0 && p.$o % size === 0) {
         return { $b: block.sv, $o: p.$o / size };
@@ -8933,7 +9703,7 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
     return globalThis.__rt._retype(p, block, size, mk, kind);
   }
   return globalThis.__rt.unscale(p, size, mk, undefined, tfp);
-};
+}
 
 // Byte-pointer cast (`*const/mut u8|i8 -> *const/mut To`) where `To` is a single-scalar-field
 // zero-padding indirect aggregate (e.g. `hashbrown::control::Group(u64)` under dev-mode
@@ -8943,6 +9713,7 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
 // (such as `hashbrown` control bytes or `&[u8]`) gets an aliasing `pod_unelem_view` over
 // `_scalar_view` without enabling `_bv_enable` or touching `block.split`.
 globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) return p >>> 0;
   const size = elemSize * count;
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);
@@ -8978,6 +9749,27 @@ globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
 // Only the record knows which, so it is asked rather than guessed from the type,
 // the same way `unwindow` is.
 globalThis.__rt.thin = (p, size, signed) => {
+  if (p !== null && typeof p === "object") {
+    const b = p.$b;
+    if (
+      b !== null && typeof b === "object" &&
+      typeof p.$o === "number" && p.$o >= 0 &&
+      p.$s === undefined && p.$es === undefined &&
+      p.$fp === undefined && p.$f === undefined &&
+      (p.$l === undefined || p.$o !== 0 || !("$b" in b))
+    ) {
+      if (globalThis.__rt._bv !== null && _has_views && b[globalThis.__rt._view_sym] !== undefined) {
+        return _thin_slow(p, size, signed);
+      }
+      const block = globalThis.__rt._blk_get(b);
+      if (block === undefined || block.typed === undefined || b === block.typed) {
+        return p;
+      }
+    }
+  }
+  return _thin_slow(p, size, signed);
+};
+function _thin_slow(p, size, signed) {
   if (p === undefined) {
     const a = size > 0 ? (size & -size) : 1;
     return a < 4096 ? a : 16;
@@ -8986,6 +9778,9 @@ globalThis.__rt.thin = (p, size, signed) => {
     p = globalThis.__rt.resolve_addr(p, size);
   }
   if (p === null || typeof p !== "object") return p;
+  while (p !== null && typeof p === "object" && p.$l !== undefined && p.$o === 0 && p.$s === undefined && p.$b !== null && typeof p.$b === "object" && "$b" in p.$b) {
+    p = p.$b;
+  }
   const fb = globalThis.__rt._extract_field_back(p);
   if (fb !== undefined) return fb;
   if (typeof p.$b === "number" && p.$pr === undefined) {
@@ -9014,6 +9809,10 @@ globalThis.__rt.thin = (p, size, signed) => {
     if (p.$b !== undefined && p.$b !== null && p.$es === undefined) {
       const block = globalThis.__rt._blk_get(p.$b);
       if (block !== undefined && block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined) {
+        if (globalThis.__rt._rg !== null && (block.regions !== undefined || block.es !== size) && typeof p.$o === "number") {
+          const regSlot = globalThis.__rt._region_get_or_create(block, p.$b, p.$o, size);
+          if (regSlot !== undefined) return regSlot;
+        }
         if (block.es !== size) {
           throw __rt.abort_error(new Error(
             "mires: this heap block already holds " + block.es +
@@ -9021,10 +9820,17 @@ globalThis.__rt.thin = (p, size, signed) => {
           ));
         }
         if (p.$o % size !== 0) {
-          throw __rt.abort_error(new Error(
-            "mires: byte offset " + p.$o + " is not a multiple of " +
-              size + ", so it does not name an element",
-          ));
+          return {
+            $b: globalThis.__rt._unscale_refuse_view(
+              block.typed,
+              p.$o,
+              size,
+              block.es,
+              false,
+              "mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element",
+            ),
+            $o: 0,
+          };
         }
         return { $b: block.typed, $o: p.$o / size };
       }
@@ -9055,7 +9861,7 @@ globalThis.__rt.thin = (p, size, signed) => {
     return { $b: globalThis.__rt._field_view(boxed.$b, boxed.$o, boxed.$bo, boxed.$f === 1, boxed.$ps), $o: 0 };
   }
   return boxed;
-};
+}
 
 // unwindow(p): a pointer to `[E; N]`, as a pointer to its first element.
 //
@@ -11589,6 +12395,7 @@ globalThis.__rt._freed = Symbol("mires.freed");
 let _has_freed_ta = false;
 globalThis.__rt._retyped = Symbol("mires.retyped");
 let _has_retyped = false;
+let _has_typed_blocks = false;
 // Stack arrays reached through `MaybeUninit<u8>` need the same one-time scale
 // bookkeeping without becoming heap blocks. In particular, `_put` must not
 // attach heap ownership metadata to values stored in sort scratch space.
@@ -11625,6 +12432,188 @@ globalThis.__rt._heap_block = (buf) => {
 // Only activates when `[0 .. splitEnd)` is provably unwritten (`undefined`) and
 // `[splitEnd .. raw.length)` already holds written byte metadata, preserving
 // fail-closed refusal on ordinary retypes (`guard_heap_retype`, `367`, `370`).
+globalThis.__rt._rg = 1;
+globalThis.__rt._region_of = null;
+globalThis.__rt._region_find_at = (block, byteOff) => {
+  const regs = block.regions;
+  if (regs === undefined) return undefined;
+  for (let i = 0; i < regs.length; i++) {
+    const r = regs[i];
+    if (byteOff >= r.start && byteOff < r.end) return r;
+  }
+  return undefined;
+};
+globalThis.__rt._region_dealloc = (block, active) => {
+  const regs = block.regions;
+  for (let i = 0; i < regs.length; i++) {
+    const rb = regs[i].buf;
+    if (rb !== active && rb !== block.raw) {
+      if (Array.isArray(rb)) rb.length = 0;
+      else _has_freed_ta = true;
+      rb[globalThis.__rt._freed] = true;
+      if (_has_minted_addrs) globalThis.__rt._addr_release(rb);
+    }
+  }
+  block.regions = undefined;
+};
+
+// _region_get_or_create(block, raw, byteOff, size, kind, cl, ind1, minBytes):
+// Multi-region mixed-width heap block allocator & lookup (supports `ThinBox`,
+// upward/downward bump arenas like `bumpalo`, `ThinVec`, `RawTable`, emptied
+// buffer reuse, and fully-initialized POD scalar reinterpretation).
+globalThis.__rt._region_get_or_create = (block, raw, byteOff, size, kind, cl, ind1, minBytes) => {
+  if (
+    block.fresh || block.zeroed || block.uninit || block.hdr !== undefined ||
+    typeof byteOff !== "number" || byteOff < 0 || byteOff > block.bytes || size < 1
+  ) {
+    return undefined;
+  }
+  const reqMin = minBytes !== undefined ? minBytes : size;
+  if (byteOff + reqMin > block.bytes) return undefined;
+  const active = block.typed !== undefined ? block.typed : raw;
+  const mkReg = (start, end, byteBase, es, buf, rCl, rSk, rInd1) =>
+    ({ start, end, byteBase, es, buf, addrBuf: active, block, cl: rCl, sk: rSk, ind1: rInd1 });
+  let regs = block.regions;
+  let splitReg = null;
+  if (regs === undefined) {
+    const es = block.es;
+    regs = [];
+    if (Array.isArray(active)) {
+      const len = active.length;
+      for (let i = 0; i < len;) {
+        while (i < len && active[i] === undefined) i++;
+        if (i >= len) break;
+        const s = i;
+        while (i < len && active[i] !== undefined) i++;
+        regs.push(mkReg(s * es, i * es, 0, es, active, block.cl, block.sk, !!block.ind1));
+      }
+    } else if (ArrayBuffer.isView(active)) {
+      regs.push(mkReg(0, active.length * es, 0, es, active, block.cl, block.sk, false));
+    }
+    if (block.split !== undefined) {
+      const sp = block.split;
+      splitReg = mkReg(sp.pad, sp.end, sp.pad, sp.es, sp.buf, sp.cl, undefined, false);
+      let ins = regs.length;
+      for (let k = 0; k < regs.length; k++) {
+        if (regs[k].start >= splitReg.start) { ins = k; break; }
+      }
+      regs.splice(ins, 0, splitReg);
+    }
+  }
+  if (regs.length === 0 && byteOff < block.es) return undefined;
+  const reqEnd = byteOff + (reqMin > 0 ? reqMin : size);
+  for (let i = 0; i < regs.length; i++) {
+    const r = regs[i];
+    if (byteOff >= r.start && (byteOff < r.end || (byteOff === r.end && reqMin === 0))) {
+      if (
+        r.es === size &&
+        (byteOff - r.byteBase) % size === 0 &&
+        (kind === undefined || r.sk === undefined || r.sk === kind) &&
+        (!ind1 || r.ind1 || r.es === 1)
+      ) {
+        if (cl !== undefined && r.cl === undefined) {
+          r.cl = cl;
+          if (r === splitReg && block.split.cl === undefined) block.split.cl = cl;
+        }
+        if (kind !== undefined && r.sk === undefined) r.sk = kind;
+        if (ind1) r.ind1 = true;
+        return { $b: r.buf, $o: (byteOff - r.byteBase) / size };
+      }
+    }
+    if (r.end <= byteOff || r.start >= reqEnd) continue;
+    // Overlap between existing region `r` and `[byteOff, reqEnd)`:
+    // 1. Check whether every overlapping slot in `r` is unwritten (`undefined`).
+    if (Array.isArray(r.buf)) {
+      const ovLo = Math.max(0, Math.floor((Math.max(byteOff, r.start) - r.byteBase) / r.es));
+      const ovHi = Math.min(r.buf.length, Math.ceil((Math.min(reqEnd, r.end) - r.byteBase) / r.es));
+      let anyWritten = false;
+      for (let k = ovLo; k < ovHi; k++) {
+        if (r.buf[k] !== undefined) { anyWritten = true; break; }
+      }
+      if (!anyWritten) {
+        const rStartIdx = Math.floor((r.start - r.byteBase) / r.es);
+        const rEndIdx = Math.ceil((r.end - r.byteBase) / r.es);
+        let leftHi = ovLo;
+        while (leftHi > rStartIdx && r.buf[leftHi - 1] === undefined) leftHi--;
+        let rightLo = ovHi;
+        while (rightLo < rEndIdx && r.buf[rightLo] === undefined) rightLo++;
+        const hasLeft = leftHi > rStartIdx;
+        const hasRight = rightLo < rEndIdx;
+        if (!hasLeft && !hasRight) { regs.splice(i--, 1); continue; }
+        if (hasLeft && !hasRight) { r.end = r.byteBase + leftHi * r.es; continue; }
+        if (!hasLeft) { r.start = r.byteBase + rightLo * r.es; continue; }
+        const rightReg = mkReg(r.byteBase + rightLo * r.es, r.end, r.byteBase, r.es, r.buf, r.cl, r.sk, r.ind1);
+        r.end = r.byteBase + leftHi * r.es;
+        regs.splice(i + 1, 0, rightReg);
+        continue;
+      }
+    }
+    // 2. Written overlap: allow POD scalar byte reinterpretation when backed by a
+    //    fixed-length ArrayBuffer (zero-copy TypedArray/DataView) or explicit World-2
+    //    POD mode, and ONLY when every overlapping byte is initialized.
+    if (
+      size > 1 && kind !== undefined && r.sk !== undefined &&
+      byteOff >= r.start && reqEnd <= r.end &&
+      globalThis.__rt._bv !== null && globalThis.__rt._bv.region_scalar !== undefined &&
+      (ArrayBuffer.isView(r.buf) || (globalThis.__rt._w2 !== null && globalThis.__rt._w2.pod_reinterpret))
+    ) {
+      let allDefined = true;
+      if (Array.isArray(r.buf)) {
+        const sIdx = Math.floor((byteOff - r.byteBase) / r.es);
+        const eIdx = Math.ceil((reqEnd - r.byteBase) / r.es);
+        for (let k = sIdx; k < eIdx; k++) {
+          if (r.buf[k] === undefined) { allDefined = false; break; }
+        }
+      }
+      if (allDefined) return globalThis.__rt._bv.region_scalar(r, byteOff, size, kind);
+    }
+    return undefined;
+  }
+  // No written overlap! Carve a new disjoint region up to the next region's start.
+  let maxEnd = block.bytes;
+  let insertAt = regs.length;
+  for (let i = 0; i < regs.length; i++) {
+    if (regs[i].start >= byteOff) { maxEnd = regs[i].start; insertAt = i; break; }
+  }
+  if (byteOff + reqMin > maxEnd) return undefined;
+  const count = Math.floor((maxEnd - byteOff) / size);
+  if (count <= 0 && reqMin > 0) return undefined;
+  if (globalThis.__rt._region_of === null) globalThis.__rt._region_of = new WeakMap();
+  if (splitReg !== null) {
+    globalThis.__rt._region_of.set(splitReg.buf, splitReg);
+    if (globalThis.__rt._split_of !== null) globalThis.__rt._split_of.delete(splitReg.buf);
+    block.split = undefined;
+  }
+  if (block.regions === undefined) block.regions = regs;
+  const buf = _tag_view(new Array(count));
+  const reg = mkReg(byteOff, byteOff + count * size, byteOff, size, buf, cl, kind, !!ind1);
+  regs.splice(insertAt, 0, reg);
+  globalThis.__rt._region_of.set(buf, reg);
+  _has_exotic_blocks = true;
+  return { $b: buf, $o: 0 };
+};
+
+globalThis.__rt._region_byte = (block, off, len, create) => {
+  if (
+    block.fresh || block.zeroed || block.uninit || block.hdr !== undefined ||
+    typeof off !== "number" || off < 0 || off + len > block.bytes
+  ) {
+    return undefined;
+  }
+  const regs = block.regions;
+  if (regs !== undefined) {
+    for (let i = 0; i < regs.length; i++) {
+      const r = regs[i];
+      if (r.es === 1 && !r.ind1 && off >= r.start && off + len <= r.end) return r;
+    }
+  }
+  if (!create) return undefined;
+  const active = block.typed !== undefined ? block.typed : block.raw;
+  if (active === undefined) return undefined;
+  const slot = globalThis.__rt._region_get_or_create(block, active, off, 1, undefined, undefined, false, len);
+  return slot !== undefined ? globalThis.__rt._region_find_at(block, off) : undefined;
+};
+
 globalThis.__rt._split_of = null;
 globalThis.__rt._split_init = (raw, block, off, size, cl, minSpan) => {
   // Header + typed tail split (e.g. `thin_vec::ThinVec<T>`):
@@ -11769,12 +12758,24 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
   const fromBv = raw !== p.$b;
   const isRaw = block.typed !== undefined && raw !== block.typed;
   const active = block.typed !== undefined ? block.typed : raw;
-  const same = block.es === size;
+  const same = block.es === size && block.regions === undefined;
   if (same && !(block.fresh && block.zeroed)) {
     if (cl !== undefined && block.cl === undefined) block.cl = cl;
     if (isRaw || fromBv || (bv === null && size > 1 && p.$o !== 0)) {
       if (size > 1 && p.$o !== 0) {
-        if (p.$o % size !== 0) throw __rt.abort_error(new Error("mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element"));
+        if (p.$o % size !== 0) {
+          return {
+            $b: globalThis.__rt._unscale_refuse_view(
+              active,
+              p.$o,
+              size,
+              size,
+              false,
+              "mires: byte offset " + p.$o + " is not a multiple of " + size + ", so it does not name an element",
+            ),
+            $o: 0,
+          };
+        }
         return { $b: active, $o: p.$o / size };
       }
       return { $b: active, $o: p.$o };
@@ -11783,7 +12784,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
   }
   if (!same) {
     if (!block.fresh) {
-      if (!fromBv && block.es === 1 && size > 1 && typeof p.$o === "number") {
+      if (!fromBv && block.es === 1 && size > 1 && typeof p.$o === "number" && block.regions === undefined) {
         if (block.split !== undefined) {
           const sp = block.split;
           if (sp.es === size && p.$o >= sp.pad && p.$o <= sp.end && (p.$o - sp.pad) % size === 0) {
@@ -11797,7 +12798,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
           }
         }
       }
-      if (block.es > 1 && size >= 1 && typeof p.$o === "number") {
+      if (block.es > 1 && size >= 1 && typeof p.$o === "number" && block.regions === undefined) {
         const byteOff = (fromBv || isRaw || p.$s !== undefined) ? p.$o : p.$o * block.es;
         if (block.split !== undefined && block.split.tail === true) {
           const sp = block.split;
@@ -11811,6 +12812,11 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
             return { $b: sp.buf, $o: (byteOff - sp.pad) / size };
           }
         }
+      }
+      if (globalThis.__rt._rg !== null && typeof p.$o === "number") {
+        const byteOff = (fromBv || isRaw || p.$s !== undefined) ? p.$o : p.$o * block.es;
+        const regSlot = globalThis.__rt._region_get_or_create(block, raw, byteOff, size, kind, cl);
+        if (regSlot !== undefined) return regSlot;
       }
       throw __rt.abort_error(new Error("mires: this heap block already holds " + block.es + "-byte elements, so it cannot be read as " + size + "-byte ones"));
     }
@@ -11842,6 +12848,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
     if (Ctor !== null) {
       const typed = new Ctor(raw.buffer, raw.byteOffset, length);
       block.raw = raw; block.typed = typed; block.es = size;
+      _has_typed_blocks = true;
       block.sk = kind;
       if (cl !== undefined) block.cl = cl;
       block.fresh = false;
@@ -11865,6 +12872,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
     raw[globalThis.__rt._retyped] = true;
     _has_retyped = true;
     block.raw = raw; block.typed = typed; block.es = size;
+    _has_typed_blocks = true;
     if (kind !== undefined) block.sk = kind;
     if (cl !== undefined) block.cl = cl;
     if (block.uninit) {
@@ -11915,6 +12923,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
       const typed = new Array(length);
       raw.length = 0;
       block.raw = raw; block.typed = typed; block.es = size;
+      _has_typed_blocks = true;
       if (kind !== undefined) block.sk = kind;
       if (cl !== undefined) block.cl = cl;
       if (block.uninit) {
@@ -12035,6 +13044,9 @@ globalThis.__rt.retype = (p, size, mk) => {
 // while provably unwritten", and "provably unwritten" here means every element
 // really is `undefined`.
 globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
+    return { $p: p >>> 0, $m: len };
+  }
   if (p !== null && typeof p === "object" && p.$b !== null && typeof p.$b === "object" && "$b" in p.$b) {
     p = p.$b;
   }
@@ -12050,10 +13062,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   }
   const block = globalThis.__rt._heap_block(buf);
   if (block === undefined) {
-    throw __rt.abort_error(new Error(
-      "mires: this pointer does not name a live heap block, so it " +
-        "cannot be reshaped into a header plus an unsized tail",
-    ));
+    return { $p: p, $m: len };
   }
   const active = block.typed !== undefined ? block.typed : buf;
   // Already reshaped. `RcInner` is cast back out of its `*mut u8` more than
@@ -12075,21 +13084,50 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
         "an unsized tail, so its block cannot be reshaped",
     ));
   }
-  for (let i = 0; i < active.length; i++) {
-    if (active[i] !== undefined) {
-      throw __rt.abort_error(new Error(
-        "mires: this heap block has already been written, so it " +
-          "cannot be reshaped into a header plus an unsized tail",
-      ));
+  let target = active;
+  if (
+    ((block.zeroed && block.fresh) ||
+      (block.zfill && block.es === 1 && Array.isArray(active) && active.every((e) => e === 0))) &&
+    (active instanceof Uint8Array || Array.isArray(active))
+  ) {
+    // Fresh `alloc_zeroed` byte buffer (or default `Allocator::allocate_zeroed` `alloc` +
+    // full-block `write_bytes(0)`): convert to `[header, 0, ..., 0]` without rejecting the
+    // zeroed bytes as user writes.
+    block.zfill = false;
+    const nextLen = tail_es === 0 ? 1 : 1 + len;
+    target = new Array(nextLen);
+    for (let i = 1; i < nextLen; i++) target[i] = 0;
+    if (active !== target) {
+      if (active instanceof Uint8Array) {
+        active[globalThis.__rt._retyped] = true;
+        _has_retyped = true;
+      } else {
+        active.length = 0;
+      }
+      target[_blk] = block;
+      block.raw = active;
+      block.typed = target;
+      if (globalThis.__rt._addr_on_transfer !== null) {
+        globalThis.__rt._addr_on_transfer(active, target, tail_es);
+      }
     }
+  } else {
+    for (let i = 0; i < active.length; i++) {
+      if (active[i] !== undefined) {
+        throw __rt.abort_error(new Error(
+          "mires: this heap block has already been written, so it " +
+            "cannot be reshaped into a header plus an unsized tail",
+        ));
+      }
+    }
+    target.length = tail_es === 0 ? 1 : 1 + len;
   }
-  active.length = tail_es === 0 ? 1 : 1 + len;
   const hdr = header_mk();
-  active[0] = hdr;
+  target[0] = hdr;
   block.es = tail_es;
   block.hdr = 1;
   block.fresh = false;
-  const slot = { $b: active, $o: 0 };
+  const slot = { $b: target, $o: 0 };
   if (hdr !== null && typeof hdr === "object" && globalThis.__rt._boxes !== null) {
     globalThis.__rt._boxes.set(hdr, slot);
   }
@@ -12166,7 +13204,7 @@ globalThis.__rt.tail_slice_raw = (p, key) => {
 // _register(buf, bytes, zeroed, es, sk, ind1, cl): a new block, and the pointer to its start.
 // Always initializes every metadata property unconditionally in one fixed order so all block
 // records share a single monomorphic hidden class even after `_retype`/`realloc` mutations.
-globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl) => {
+globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl, align) => {
   const hasEs = es !== undefined;
   buf[_blk] = {
     bytes: bytes,
@@ -12179,9 +13217,12 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl) => {
     typed: undefined,
     raw: undefined,
     split: undefined,
+    regions: undefined,
     hdr: undefined,
     sv: undefined,
     svk: undefined,
+    zfill: false,
+    align: align > 16 ? align : 16,
   };
   return { $b: buf, $o: 0 };
 };
@@ -12192,16 +13233,24 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl) => {
 //
 // A zero sized allocation never reaches here: `Layout` of a ZST is handled in
 // `alloc` itself, which hands back a dangling pointer.
-globalThis.__rt.alloc = (size, align) =>
-  globalThis.__rt._register(new Array(size), size, false);
+globalThis.__rt.alloc = (size, align) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
+    return globalThis.__rt._w2.alloc(size, align);
+  }
+  return globalThis.__rt._register(new Array(size), size, false, undefined, undefined, undefined, undefined, align);
+};
 
 // alloc_zeroed(size, align): `__rust_alloc_zeroed`. Allocates an OS-zeroed
 // `Uint8Array(size)` (O(1) zeroing, 1 byte/elem, avoiding V8's 2^27 JSArray cap
 // and double-zeroing); `_retype` creates a zero-copy TypedArray over the same
 // `ArrayBuffer` for POD scalar buffers >= 64 bytes or materializes a JS Array
 // for non-TypedArray types (`bool`, structs, refs).
-globalThis.__rt.alloc_zeroed = (size, align) =>
-  globalThis.__rt._register(new Uint8Array(size), size, true);
+globalThis.__rt.alloc_zeroed = (size, align) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
+    return globalThis.__rt._w2.alloc_zeroed(size, align);
+  }
+  return globalThis.__rt._register(new Uint8Array(size), size, true, undefined, undefined, undefined, undefined, align);
+};
 
 // dealloc(ptr, size, align): `__rust_dealloc`. The block is unregistered and
 // poisoned: emptying the array makes every stale pointer into it read
@@ -12209,6 +13258,10 @@ globalThis.__rt.alloc_zeroed = (size, align) =>
 // a later cast through that pointer into a refusal that says so. Its synthetic
 // address, if it was ever asked for, goes back to the free list (`addr`).
 globalThis.__rt.dealloc = (p, size, align) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
+    globalThis.__rt._w2.dealloc(p, size, align);
+    return;
+  }
   let buf = null;
   let block;
   if (
@@ -12220,77 +13273,27 @@ globalThis.__rt.dealloc = (p, size, align) => {
     block = globalThis.__rt._blk_get(buf);
   }
   if (block === undefined) {
-    if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
-      p = globalThis.__rt.resolve_addr(p);
-    }
-    while (p !== null && typeof p === "object" && (p.$pr !== undefined || p.$pv !== undefined)) {
-      p = p.$pv !== undefined ? p.$pv : p.$pr;
-    }
-    buf = p === null || typeof p !== "object" ? null : p.$b;
-    while (buf != null && typeof buf === "object") {
-      if (globalThis.__rt._bv !== null) {
-        const u = globalThis.__rt._bv.unwrap_buf(buf);
-        if (u !== buf) { buf = u; continue; }
-      }
-      if (globalThis.__rt._chunk_view_of !== null) {
-        const cv = globalThis.__rt._chunk_view_of.get(buf);
-        if (cv !== undefined) { buf = cv.buf; continue; }
-      }
-      if (globalThis.__rt._pod_elem_view_of !== null) {
-        const pev = globalThis.__rt._pod_elem_view_of.get(buf);
-        if (pev !== undefined) { buf = pev.buf; continue; }
-      }
-      if (globalThis.__rt._pod_unelem_of !== null) {
-        const pub = globalThis.__rt._pod_unelem_of.get(buf);
-        if (pub !== undefined) { buf = pub.buf; continue; }
-      }
-      if (globalThis.__rt._pod_unbyte_of !== null) {
-        const ub = globalThis.__rt._pod_unbyte_of.get(buf);
-        if (ub !== undefined) { buf = ub.buf; continue; }
-      }
-      if (globalThis.__rt._flatten_view_of !== null) {
-        const fv = globalThis.__rt._flatten_view_of.get(buf);
-        if (fv !== undefined) { buf = fv.buf; continue; }
-      }
-      if (globalThis.__rt._element_view_of !== null) {
-        const ev = globalThis.__rt._element_view_of.get(buf);
-        if (ev !== undefined) { buf = ev.buf; continue; }
-      }
-      if (globalThis.__rt._pod_view_of !== null) {
-        const pv = globalThis.__rt._pod_view_of.get(buf);
-        if (pv !== undefined) { buf = pv.buf; continue; }
-      }
-      if (globalThis.__rt._sign_view_of !== null) {
-        const sv = globalThis.__rt._sign_view_of.get(buf);
-        if (sv !== undefined) { buf = sv; continue; }
-      }
-      if (globalThis.__rt._scalar_view_of !== null) {
-        const sc = globalThis.__rt._scalar_view_of.get(buf);
-        if (sc !== undefined) { buf = sc.buf; continue; }
-      }
-      if (globalThis.__rt._split_of !== null) {
-        const sp = globalThis.__rt._split_of.get(buf);
-        if (sp !== undefined) { buf = sp.raw; continue; }
-      }
-      break;
-    }
+    buf = _dealloc_unwrap(p);
     block = buf === null ? undefined : globalThis.__rt._blk_get(buf);
-  }
-  if (block === undefined) {
-    throw __rt.abort_error(new Error("mires: this pointer does not name a live heap block, so it cannot be deallocated"));
+    if (block === undefined) {
+      throw __rt.abort_error(new Error("mires: this pointer does not name a live heap block, so it cannot be deallocated"));
+    }
   }
   const active = block.typed !== undefined ? block.typed : buf;
-  if (buf != null) buf[_blk] = undefined;
+  buf[_blk] = undefined;
   if (block.raw !== undefined) {
     block.raw[_blk] = undefined;
     if (Array.isArray(block.raw)) block.raw.length = 0;
     else _has_freed_ta = true;
     block.raw[globalThis.__rt._freed] = true;
   }
-  if (block.split !== undefined) {
+  if (globalThis.__rt._split_of !== null && block.split !== undefined) {
     block.split.buf.length = 0;
     block.split.buf[globalThis.__rt._freed] = true;
     if (_has_minted_addrs) globalThis.__rt._addr_release(block.split.buf);
+  }
+  if (globalThis.__rt._region_of !== null && block.regions !== undefined) {
+    globalThis.__rt._region_dealloc(block, active);
   }
   block.sv = undefined;
   block.svk = undefined;
@@ -12300,8 +13303,72 @@ globalThis.__rt.dealloc = (p, size, align) => {
   else _has_freed_ta = true;
   active[globalThis.__rt._freed] = true;
 };
+function _dealloc_unwrap(p) {
+  if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
+    p = globalThis.__rt.resolve_addr(p);
+  }
+  while (p !== null && typeof p === "object" && (p.$pr !== undefined || p.$pv !== undefined)) {
+    p = p.$pv !== undefined ? p.$pv : p.$pr;
+  }
+  let buf = p === null || typeof p !== "object" ? null : p.$b;
+  while (buf != null && typeof buf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(buf);
+      if (u !== buf) { buf = u; continue; }
+    }
+    if (globalThis.__rt._chunk_view_of !== null) {
+      const cv = globalThis.__rt._chunk_view_of.get(buf);
+      if (cv !== undefined) { buf = cv.buf; continue; }
+    }
+    if (globalThis.__rt._pod_elem_view_of !== null) {
+      const pev = globalThis.__rt._pod_elem_view_of.get(buf);
+      if (pev !== undefined) { buf = pev.buf; continue; }
+    }
+    if (globalThis.__rt._pod_unelem_of !== null) {
+      const pub = globalThis.__rt._pod_unelem_of.get(buf);
+      if (pub !== undefined) { buf = pub.buf; continue; }
+    }
+    if (globalThis.__rt._pod_unbyte_of !== null) {
+      const ub = globalThis.__rt._pod_unbyte_of.get(buf);
+      if (ub !== undefined) { buf = ub.buf; continue; }
+    }
+    if (globalThis.__rt._flatten_view_of !== null) {
+      const fv = globalThis.__rt._flatten_view_of.get(buf);
+      if (fv !== undefined) { buf = fv.buf; continue; }
+    }
+    if (globalThis.__rt._element_view_of !== null) {
+      const ev = globalThis.__rt._element_view_of.get(buf);
+      if (ev !== undefined) { buf = ev.buf; continue; }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(buf);
+      if (pv !== undefined) { buf = pv.buf; continue; }
+    }
+    if (globalThis.__rt._sign_view_of !== null) {
+      const sv = globalThis.__rt._sign_view_of.get(buf);
+      if (sv !== undefined) { buf = sv; continue; }
+    }
+    if (globalThis.__rt._scalar_view_of !== null) {
+      const sc = globalThis.__rt._scalar_view_of.get(buf);
+      if (sc !== undefined) { buf = sc.buf; continue; }
+    }
+    if (globalThis.__rt._split_of !== null) {
+      const sp = globalThis.__rt._split_of.get(buf);
+      if (sp !== undefined) { buf = sp.raw; continue; }
+    }
+    if (globalThis.__rt._region_of !== null) {
+      const reg = globalThis.__rt._region_of.get(buf);
+      if (reg !== undefined) { buf = reg.addrBuf; continue; }
+    }
+    break;
+  }
+  return buf;
+}
 
 globalThis.__rt.realloc = (p, size, align, new_size) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
+    return globalThis.__rt._w2.realloc(p, size, align, new_size);
+  }
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p);
   }
@@ -12385,6 +13452,7 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
         raw = [];
         block.raw = raw;
         block.typed = nextActive;
+        _has_typed_blocks = true;
         raw[_blk] = block;
       }
       return { $b: raw, $o: p.$o };
@@ -12410,6 +13478,7 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
       raw = [];
       block.raw = raw;
       block.typed = active;
+      _has_typed_blocks = true;
       raw[_blk] = block;
     }
     return { $b: raw, $o: p.$o };
@@ -12444,6 +13513,13 @@ globalThis.__rt.unscale_1_ind = (p, mk, rd, wr) => {
     const block = rawBuf !== null && typeof rawBuf === "object"
       ? globalThis.__rt._heap_block(rawBuf)
       : undefined;
+    if (globalThis.__rt._rg !== null && block !== undefined && !block.fresh && typeof p.$o === "number" && (block.regions !== undefined || block.es > 1)) {
+      const byteOff = (block.typed !== undefined && rawBuf !== block.typed) || p.$s !== undefined || rawBuf !== p.$b
+        ? p.$o
+        : p.$o * block.es;
+      const regSlot = globalThis.__rt._region_get_or_create(block, rawBuf, byteOff, 1, undefined, undefined, true);
+      if (regSlot !== undefined) return regSlot;
+    }
     if (block !== undefined && block.es === 1) {
       if (block.fresh) {
         if (block.zeroed) {
@@ -12609,76 +13685,83 @@ globalThis.__rt.t_realloc_arr_checked = (p, old_cap, new_cap, es) => {
 };
 
 globalThis.__rt.t_dealloc_maybe = (p) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
+    globalThis.__rt._w2.dealloc(p, 0, 1);
+    return;
+  }
   if (p !== null && typeof p === "object" && p.$pr === undefined && p.$pv === undefined) {
     const b = p.$b;
     if (b != null && (!_has_views || b[globalThis.__rt._view_sym] === undefined)) {
-      if (globalThis.__rt._blk_get(b) !== undefined) {
-        globalThis.__rt.dealloc(p, 0, 1);
-        return;
-      }
-      if (globalThis.__rt._split_of === null) return;
-      if (globalThis.__rt._split_of.get(b) === undefined) return;
+      if (globalThis.__rt._blk_get(b) !== undefined) globalThis.__rt.dealloc(p, 0, 1);
+      return;
     }
   }
-  if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
-    p = globalThis.__rt.resolve_addr(p);
-  }
-  if (p === null || typeof p !== "object") return;
-  while (p !== null && typeof p === "object" && (p.$pr !== undefined || p.$pv !== undefined)) {
-    p = p.$pv !== undefined ? p.$pv : p.$pr;
-  }
-  let buf = p.$b;
-  while (buf != null && typeof buf === "object") {
-    if (globalThis.__rt._bv !== null) {
-      const u = globalThis.__rt._bv.unwrap_buf(buf);
-      if (u !== buf) { buf = u; continue; }
-    }
-    if (globalThis.__rt._chunk_view_of !== null) {
-      const cv = globalThis.__rt._chunk_view_of.get(buf);
-      if (cv !== undefined) { buf = cv.buf; continue; }
-    }
-    if (globalThis.__rt._pod_elem_view_of !== null) {
-      const pev = globalThis.__rt._pod_elem_view_of.get(buf);
-      if (pev !== undefined) { buf = pev.buf; continue; }
-    }
-    if (globalThis.__rt._pod_unelem_of !== null) {
-      const pub = globalThis.__rt._pod_unelem_of.get(buf);
-      if (pub !== undefined) { buf = pub.buf; continue; }
-    }
-    if (globalThis.__rt._pod_unbyte_of !== null) {
-      const ub = globalThis.__rt._pod_unbyte_of.get(buf);
-      if (ub !== undefined) { buf = ub.buf; continue; }
-    }
-    if (globalThis.__rt._flatten_view_of !== null) {
-      const fv = globalThis.__rt._flatten_view_of.get(buf);
-      if (fv !== undefined) { buf = fv.buf; continue; }
-    }
-    if (globalThis.__rt._element_view_of !== null) {
-      const ev = globalThis.__rt._element_view_of.get(buf);
-      if (ev !== undefined) { buf = ev.buf; continue; }
-    }
-    if (globalThis.__rt._pod_view_of !== null) {
-      const pv = globalThis.__rt._pod_view_of.get(buf);
-      if (pv !== undefined) { buf = pv.buf; continue; }
-    }
-    if (globalThis.__rt._sign_view_of !== null) {
-      const sv = globalThis.__rt._sign_view_of.get(buf);
-      if (sv !== undefined) { buf = sv; continue; }
-    }
-    if (globalThis.__rt._scalar_view_of !== null) {
-      const sc = globalThis.__rt._scalar_view_of.get(buf);
-      if (sc !== undefined) { buf = sc.buf; continue; }
-    }
-    if (globalThis.__rt._split_of !== null) {
-      const sp = globalThis.__rt._split_of.get(buf);
-      if (sp !== undefined) { buf = sp.raw; continue; }
-    }
-    break;
-  }
+  _t_dealloc_maybe_slow(p);
+};
+function _t_dealloc_maybe_slow(p) {
+  const buf = _dealloc_unwrap(p);
   if (buf != null && globalThis.__rt._blk_get(buf) !== undefined) {
     globalThis.__rt.dealloc({ $b: buf, $o: 0 }, 0, 1);
   }
+}
+
+// rc_str_from_raw(p): recovers `{ $p, $m }` pointing at `RcInner<str>` or
+// `ArcInner<str>` from a fat `*const str` / `*mut str` slice pointer (after
+// `Rc::from_raw` / `Weak::from_raw` has already applied `byte_sub(offset)`).
+globalThis.__rt.rc_str_from_raw = (p) => {
+  if (p !== null && typeof p === "object" && p.$b !== undefined) {
+    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && p.$b === globalThis.__rt._w2.u8) {
+      return { $p: (2147483648 + p.$o) >>> 0, $m: p.$l };
+    }
+    let buf = p.$b;
+    if (globalThis.__rt._bv !== null && buf !== null && buf !== undefined) {
+      buf = globalThis.__rt._bv.unwrap_buf(buf);
+    }
+    if (buf !== null && typeof buf === "object") {
+      const blk = globalThis.__rt._heap_block(buf);
+      if (blk !== undefined && blk.hdr !== undefined) {
+        const active = blk.typed !== undefined ? blk.typed : buf;
+        return { $p: { $b: active, $o: 0 }, $m: p.$l };
+      }
+      if (p.$l === 0 && globalThis.__rt._dangling_of.has(buf)) {
+        return { $p: { $b: buf, $o: 0 }, $m: 0 };
+      }
+    }
+    if (typeof buf === "number") {
+      return { $p: buf, $m: p.$l };
+    }
+  }
+  throw globalThis.__rt.abort_error(new Error(
+    "mires: `Rc::<str>::from_raw` / `Arc::<str>::from_raw` pointer does not name a live RcInner<str> block",
+  ));
 };
+
+// rc_str_to_raw(p): casts a fat `*const RcInner<str>` / `*mut RcInner<str>`
+// pointer (including dangling `Weak::<str>::new()` sentinels) to a fat
+// `*const str` slice `{ $b, $o, $l }`.
+globalThis.__rt.rc_str_to_raw = (p) => {
+  if (p !== null && typeof p === "object" && p.$p !== undefined) {
+    const inner = p.$p;
+    if (typeof inner === "number") {
+      if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && (inner | 0) < 0) {
+        return globalThis.__rt._w2.slice(inner, p.$m);
+      }
+      return { $b: inner, $o: 0, $l: p.$m };
+    }
+    if (inner !== null && typeof inner === "object" && inner.$b !== undefined) {
+      const blk = globalThis.__rt._blk_get(inner.$b);
+      if (blk !== undefined && blk.hdr !== undefined) {
+        const active = blk.typed !== undefined ? blk.typed : inner.$b;
+        return { $b: active, $o: 1, $l: p.$m };
+      }
+      return { $b: inner.$b, $o: inner.$o, $l: p.$m };
+    }
+  }
+  throw globalThis.__rt.abort_error(new Error(
+    "mires: cannot cast `RcInner<str>` / `ArcInner<str>` pointer to `*const str`",
+  ));
+};
+
 
 // ---------------------------------------------------------------------------
 // Host collections
@@ -14884,4 +15967,450 @@ globalThis.__rt.av46_pairs = (s) => {
     out.push([lo, hi]);
   }
   return out;
+};
+// World-2 Fixed-Length Linear ArrayBuffer Heap (`[0x80000000, 0xFFFFFFFF]`).
+//
+// Strictly uses fixed-length `new ArrayBuffer(cap)` (NEVER ES2024 Resizable
+// ArrayBuffer) so V8 TurboFan and JSC FTL stay on fixed-length TypedArray fast
+// paths and World-1/World-2 `(Uint8Array, off, len)` slice boundaries stay 100%
+// monomorphic with zero overhead.
+//
+// Installed lazily into `globalThis.__rt._w2` ONLY when `_w2_enable` (or any
+// `w2_*` helper) is reachable; completely tree-shaken out of pure World-1 bundles.
+globalThis.__rt._w2_enable = (() => {
+  const W2_BASE = 2147483648; // 0x80000000
+  const W2_MASK = 2147483647; // 0x7FFFFFFF
+  const W2_MAX_BYTES = 1073741824; // 1 GiB linear cap (fits safely below 2 GiB)
+  const STACK_TOP = 65536; // 64 KiB shadow stack at [64, 65536)
+  const STACK_MIN = 64;
+
+  let ab = null;
+  let u8 = null;
+  let i8 = null;
+  let i16 = null;
+  let u16 = null;
+  let i32 = null;
+  let u32 = null;
+  let f32 = null;
+  let f64 = null;
+  let dv = null;
+
+  let top = STACK_TOP;
+  let sp = STACK_TOP;
+  const live = new Map(); // off -> size
+  const free = []; // sorted disjoint [off, size]
+  const handles = [undefined];
+  const hfree = [];
+
+  const bindBuffer = (nextAb) => {
+    ab = nextAb;
+    u8 = new Uint8Array(nextAb);
+    i8 = new Int8Array(nextAb);
+    i16 = new Int16Array(nextAb);
+    u16 = new Uint16Array(nextAb);
+    i32 = new Int32Array(nextAb);
+    u32 = new Uint32Array(nextAb);
+    f32 = new Float32Array(nextAb);
+    f64 = new Float64Array(nextAb);
+    dv = new DataView(nextAb);
+    w2.u8 = u8;
+    w2.i32 = i32;
+    w2.u32 = u32;
+    w2.f64 = f64;
+    w2.dv = dv;
+  };
+
+  const ensureInit = () => {
+    if (ab === null) {
+      bindBuffer(new ArrayBuffer(131072)); // 128 KiB initial fixed-length ArrayBuffer
+      w2.active = true;
+    }
+  };
+
+  const grow = (minBytes) => {
+    ensureInit();
+    if (minBytes <= ab.byteLength) return;
+    let next = ab.byteLength;
+    while (next < minBytes) {
+      next *= 2;
+      if (next > W2_MAX_BYTES) {
+        if (minBytes <= W2_MAX_BYTES) {
+          next = W2_MAX_BYTES;
+          break;
+        }
+        throw globalThis.__rt.abort_error(
+          new Error("mires: World-2 linear ArrayBuffer heap exhausted"),
+        );
+      }
+    }
+    const nextAb = new ArrayBuffer(next);
+    new Uint8Array(nextAb).set(u8);
+    bindBuffer(nextAb);
+  };
+
+  const insertFree = (off, size) => {
+    if (size <= 0) return;
+    let lo = 0;
+    let hi = free.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (free[mid][0] < off) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && free[lo - 1][0] + free[lo - 1][1] === off) {
+      free[lo - 1][1] += size;
+      if (lo < free.length && free[lo - 1][0] + free[lo - 1][1] === free[lo][0]) {
+        free[lo - 1][1] += free[lo][1];
+        free.splice(lo, 1);
+      }
+      if (free[free.length - 1][0] + free[free.length - 1][1] === top) {
+        top = free.pop()[0];
+      }
+      return;
+    }
+    if (lo < free.length && off + size === free[lo][0]) {
+      free[lo][0] = off;
+      free[lo][1] += size;
+      if (free[free.length - 1][0] + free[free.length - 1][1] === top) {
+        top = free.pop()[0];
+      }
+      return;
+    }
+    if (off + size === top) {
+      top = off;
+      return;
+    }
+    free.splice(lo, 0, [off, size]);
+  };
+
+  const allocRaw = (size, align, zeroed) => {
+    ensureInit();
+    const a = align > 1 ? align : 1;
+    if ((a & (a - 1)) !== 0 || a > 268435456) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 allocation alignment must be a power of two <= 256 MiB"),
+      );
+    }
+    const sz = size > 0 ? size : 1;
+    const mask = a - 1;
+    for (let idx = 0; idx < free.length; idx++) {
+      const ext = free[idx];
+      const extStart = ext[0];
+      const extEnd = extStart + ext[1];
+      const aligned = (extStart + mask) & ~mask;
+      if (aligned >= extStart && aligned + sz <= extEnd) {
+        const lead = aligned - extStart;
+        const trail = extEnd - (aligned + sz);
+        if (lead > 0 && trail > 0) {
+          ext[1] = lead;
+          free.splice(idx + 1, 0, [aligned + sz, trail]);
+        } else if (lead > 0) {
+          ext[1] = lead;
+        } else if (trail > 0) {
+          ext[0] = aligned + sz;
+          ext[1] = trail;
+        } else {
+          free.splice(idx, 1);
+        }
+        if (zeroed) u8.fill(0, aligned, aligned + sz);
+        live.set(aligned, sz);
+        return (W2_BASE + aligned) >>> 0;
+      }
+    }
+    const aligned = (top + mask) & ~mask;
+    const lead = aligned - top;
+    const end = aligned + sz;
+    grow(end);
+    if (lead > 0) insertFree(top, lead);
+    top = end;
+    // Virgin high-water bytes in a fresh fixed ArrayBuffer are already 0-filled.
+    live.set(aligned, sz);
+    return (W2_BASE + aligned) >>> 0;
+  };
+
+  const deallocRaw = (addr, _size, _align) => {
+    const off = addr & W2_MASK;
+    const recSize = live.get(off);
+    if (recSize === undefined) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 dealloc of a pointer that does not name a live allocation"),
+      );
+    }
+    live.delete(off);
+    insertFree(off, recSize);
+  };
+
+  const reallocRaw = (addr, oldSize, align, newSize) => {
+    const off = addr & W2_MASK;
+    const recSize = live.get(off);
+    if (recSize === undefined) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 realloc of a pointer that does not name a live allocation"),
+      );
+    }
+    const req = newSize > 0 ? newSize : 1;
+    if (req <= recSize) {
+      live.set(off, req);
+      if (recSize > req) insertFree(off + req, recSize - req);
+      return addr >>> 0;
+    }
+    if (off + recSize === top) {
+      const nextEnd = off + req;
+      grow(nextEnd);
+      top = nextEnd;
+      live.set(off, req);
+      return addr >>> 0;
+    }
+    const nextAddr = allocRaw(req, align, false);
+    const nextOff = nextAddr & W2_MASK;
+    const copyLen = oldSize < req ? oldSize : req;
+    const bounded = copyLen < recSize ? copyLen : recSize;
+    if (bounded > 0) u8.copyWithin(nextOff, off, off + bounded);
+    live.delete(off);
+    insertFree(off, recSize);
+    return nextAddr;
+  };
+
+  const copyRaw = (dst, src, count, _clone, _plain) => {
+    if (count === 0) return;
+    const dW2 = typeof dst === "number" && (dst | 0) < 0;
+    const sW2 = typeof src === "number" && (src | 0) < 0;
+    if (dW2 && sW2) {
+      const doff = dst & W2_MASK;
+      const soff = src & W2_MASK;
+      if (doff !== soff) u8.copyWithin(doff, soff, soff + count);
+      return;
+    }
+    if (dW2 && src !== null && typeof src === "object" && src.$b !== undefined) {
+      const doff = dst & W2_MASK;
+      const sb = src.$b;
+      const soff = src.$o;
+      if (sb instanceof Uint8Array && src.$s === undefined) {
+        u8.set(sb.subarray(soff, soff + count), doff);
+        return;
+      }
+      for (let i = 0; i < count; i++) {
+        u8[doff + i] = sb[soff + i] & 255;
+      }
+      return;
+    }
+    if (sW2 && dst !== null && typeof dst === "object" && dst.$b !== undefined) {
+      const soff = src & W2_MASK;
+      const db = dst.$b;
+      const doff = dst.$o;
+      if (db instanceof Uint8Array && dst.$s === undefined) {
+        db.set(u8.subarray(soff, soff + count), doff);
+        return;
+      }
+      for (let i = 0; i < count; i++) {
+        db[doff + i] = u8[soff + i];
+      }
+      return;
+    }
+    throw globalThis.__rt.abort_error(
+      new Error("mires: World-2 copy received an unsupported pointer form"),
+    );
+  };
+
+  const fillRaw = (dst, byte, count) => {
+    if (count === 0) return;
+    const off = dst & W2_MASK;
+    u8.fill(byte & 255, off, off + count);
+  };
+
+  const cmpRaw = (a, b, count) => {
+    if (count === 0) return 0;
+    const aW2 = typeof a === "number" && (a | 0) < 0;
+    const bW2 = typeof b === "number" && (b | 0) < 0;
+    const aOff = aW2 ? (a & W2_MASK) : a.$o;
+    const bOff = bW2 ? (b & W2_MASK) : b.$o;
+    const aBuf = aW2 ? u8 : a.$b;
+    const bBuf = bW2 ? u8 : b.$b;
+    for (let i = 0; i < count; i++) {
+      const d = (aBuf[aOff + i] & 255) - (bBuf[bOff + i] & 255);
+      if (d !== 0) return d < 0 ? -1 : 1;
+    }
+    return 0;
+  };
+
+  const strlenRaw = (p) => {
+    let off = p & W2_MASK;
+    const start = off;
+    const limit = u8.length;
+    while (off < limit && u8[off] !== 0) off++;
+    return off - start;
+  };
+
+  const sliceRaw = (p, len, byte) => {
+    const off = p & W2_MASK;
+    if (byte === -1) return { $b: i8, $o: off, $l: len };
+    return { $b: u8, $o: off, $l: len };
+  };
+
+  const loadI64 = (addr, signed) => {
+    const off = addr & W2_MASK;
+    const lo = (off & 3) === 0 ? u32[off >>> 2] : dv.getUint32(off, true);
+    const hi = (off & 3) === 0
+      ? (signed ? i32[(off >>> 2) + 1] : u32[(off >>> 2) + 1])
+      : (signed ? dv.getInt32(off + 4, true) : dv.getUint32(off + 4, true));
+    return BigInt(hi) * BigInt(4294967296) + BigInt(lo);
+  };
+
+  const storeI64 = (addr, val) => {
+    const off = addr & W2_MASK;
+    const u = BigInt.asUintN(64, val);
+    const lo = Number(BigInt.asUintN(32, u));
+    const hi = Number(BigInt.asUintN(32, u >> BigInt(32)));
+    if ((off & 3) === 0) {
+      u32[off >>> 2] = lo;
+      u32[(off >>> 2) + 1] = hi;
+    } else {
+      dv.setUint32(off, lo, true);
+      dv.setUint32(off + 4, hi, true);
+    }
+  };
+
+  const w2 = {
+    active: false,
+    all_raw: false,
+    u8: null,
+    i32: null,
+    u32: null,
+    f64: null,
+    dv: null,
+    alloc: (size, align) => allocRaw(size, align, false),
+    alloc_zeroed: (size, align) => allocRaw(size, align, true),
+    realloc: reallocRaw,
+    dealloc: deallocRaw,
+    copy: copyRaw,
+    fill: fillRaw,
+    cmp: cmpRaw,
+    strlen: strlenRaw,
+    slice: sliceRaw,
+    load_byte: (addr, signed) => {
+      const off = addr & W2_MASK;
+      return signed ? i8[off] : u8[off];
+    },
+    store_byte: (addr, val) => {
+      u8[addr & W2_MASK] = val & 255;
+    },
+    load_i16: (addr) => {
+      const off = addr & W2_MASK;
+      return (off & 1) === 0 ? i16[off >>> 1] : dv.getInt16(off, true);
+    },
+    load_u16: (addr) => {
+      const off = addr & W2_MASK;
+      return (off & 1) === 0 ? u16[off >>> 1] : dv.getUint16(off, true);
+    },
+    load_i32: (addr) => {
+      const off = addr & W2_MASK;
+      return (off & 3) === 0 ? i32[off >>> 2] : dv.getInt32(off, true);
+    },
+    load_u32: (addr) => {
+      const off = addr & W2_MASK;
+      return (off & 3) === 0 ? u32[off >>> 2] : dv.getUint32(off, true);
+    },
+    load_f32: (addr) => {
+      const off = addr & W2_MASK;
+      return (off & 3) === 0 ? f32[off >>> 2] : dv.getFloat32(off, true);
+    },
+    load_f64: (addr) => {
+      const off = addr & W2_MASK;
+      return (off & 7) === 0 ? f64[off >>> 3] : dv.getFloat64(off, true);
+    },
+    load_i64: (addr) => loadI64(addr, true),
+    load_u64: (addr) => loadI64(addr, false),
+    store_i16: (addr, val) => {
+      const off = addr & W2_MASK;
+      if ((off & 1) === 0) i16[off >>> 1] = val;
+      else dv.setInt16(off, val, true);
+    },
+    store_i32: (addr, val) => {
+      const off = addr & W2_MASK;
+      if ((off & 3) === 0) i32[off >>> 2] = val;
+      else dv.setInt32(off, val, true);
+    },
+    store_f32: (addr, val) => {
+      const off = addr & W2_MASK;
+      if ((off & 3) === 0) f32[off >>> 2] = val;
+      else dv.setFloat32(off, val, true);
+    },
+    store_f64: (addr, val) => {
+      const off = addr & W2_MASK;
+      if ((off & 7) === 0) f64[off >>> 3] = val;
+      else dv.setFloat64(off, val, true);
+    },
+    store_i64: storeI64,
+    halloc: (v) => {
+      const id = hfree.length > 0 ? hfree.pop() : handles.length;
+      handles[id] = v;
+      return id | 0;
+    },
+    hget: (id) => handles[id],
+    hset: (id, v) => {
+      handles[id] = v;
+    },
+    hdrop: (id) => {
+      if (id > 0 && id < handles.length) {
+        handles[id] = undefined;
+        hfree.push(id);
+      }
+    },
+    sp_push: (size, align) => {
+      ensureInit();
+      const a = align > 1 ? align : 1;
+      const next = (sp - size) & ~(a - 1);
+      if (next < STACK_MIN) {
+        throw globalThis.__rt.abort_error(
+          new Error("mires: World-2 shadow stack overflow"),
+        );
+      }
+      sp = next;
+      return (W2_BASE + next) >>> 0;
+    },
+    sp_pop: (saved) => {
+      sp = saved & W2_MASK;
+    },
+    sp_mark: () => (W2_BASE + sp) >>> 0,
+  };
+  globalThis.__rt._w2 = w2;
+  return w2;
+})();
+
+globalThis.__rt.w2_alloc = (size, align) => globalThis.__rt._w2_enable.alloc(size, align);
+globalThis.__rt.w2_alloc_zeroed = (size, align) => globalThis.__rt._w2_enable.alloc_zeroed(size, align);
+globalThis.__rt.w2_realloc = (p, oldSize, align, newSize) =>
+  globalThis.__rt._w2_enable.realloc(p, oldSize, align, newSize);
+globalThis.__rt.w2_dealloc = (p, size, align) => globalThis.__rt._w2_enable.dealloc(p, size, align);
+globalThis.__rt.w2_load_i8 = (p) => globalThis.__rt._w2_enable.load_byte(p, true);
+globalThis.__rt.w2_load_u8 = (p) => globalThis.__rt._w2_enable.load_byte(p, false);
+globalThis.__rt.w2_load_i16 = (p) => globalThis.__rt._w2_enable.load_i16(p);
+globalThis.__rt.w2_load_u16 = (p) => globalThis.__rt._w2_enable.load_u16(p);
+globalThis.__rt.w2_load_i32 = (p) => globalThis.__rt._w2_enable.load_i32(p);
+globalThis.__rt.w2_load_u32 = (p) => globalThis.__rt._w2_enable.load_u32(p);
+globalThis.__rt.w2_load_f32 = (p) => globalThis.__rt._w2_enable.load_f32(p);
+globalThis.__rt.w2_load_f64 = (p) => globalThis.__rt._w2_enable.load_f64(p);
+globalThis.__rt.w2_load_i64 = (p) => globalThis.__rt._w2_enable.load_i64(p);
+globalThis.__rt.w2_load_u64 = (p) => globalThis.__rt._w2_enable.load_u64(p);
+globalThis.__rt.w2_store_i8 = (p, v) => globalThis.__rt._w2_enable.store_byte(p, v);
+globalThis.__rt.w2_store_i16 = (p, v) => globalThis.__rt._w2_enable.store_i16(p, v);
+globalThis.__rt.w2_store_i32 = (p, v) => globalThis.__rt._w2_enable.store_i32(p, v);
+globalThis.__rt.w2_store_f32 = (p, v) => globalThis.__rt._w2_enable.store_f32(p, v);
+globalThis.__rt.w2_store_f64 = (p, v) => globalThis.__rt._w2_enable.store_f64(p, v);
+globalThis.__rt.w2_store_i64 = (p, v) => globalThis.__rt._w2_enable.store_i64(p, v);
+globalThis.__rt.w2_halloc = (v) => globalThis.__rt._w2_enable.halloc(v);
+globalThis.__rt.w2_hget = (id) => globalThis.__rt._w2_enable.hget(id);
+globalThis.__rt.w2_hset = (id, v) => globalThis.__rt._w2_enable.hset(id, v);
+globalThis.__rt.w2_hdrop = (id) => globalThis.__rt._w2_enable.hdrop(id);
+globalThis.__rt.w2_slice = (p, len, byte) => globalThis.__rt._w2_enable.slice(p, len, byte);
+globalThis.__rt.w2_sp_push = (size, align) => globalThis.__rt._w2_enable.sp_push(size, align);
+globalThis.__rt.w2_sp_pop = (saved) => globalThis.__rt._w2_enable.sp_pop(saved);
+globalThis.__rt.w2_sp_mark = () => globalThis.__rt._w2_enable.sp_mark();
+globalThis.__rt.w2_set_all_raw = (flag) => {
+  const w2 = globalThis.__rt._w2_enable;
+  w2.all_raw = !!flag;
+  if (flag && !w2.active) {
+    const p = w2.alloc(8, 8);
+    w2.dealloc(p, 8, 8);
+  }
 };

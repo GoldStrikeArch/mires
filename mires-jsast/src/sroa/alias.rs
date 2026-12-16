@@ -284,6 +284,7 @@ fn compose_alias_target<'a>(
 
 /// O(A) path-compressed resolution over single-write alias chains (out-degree <= 1).
 fn resolve_single_write_aliases<'a>(
+    params: &[String],
     body: &'a [Stmt],
     facts: &AliasFacts<'a, '_>,
     stable_roots: &[bool],
@@ -392,7 +393,13 @@ fn resolve_single_write_aliases<'a>(
                     let mut uses: Vec<LocalUse<'a>> = (0..local_index.len())
                         .map(|_| LocalUse::default())
                         .collect();
-                    collect_stmts_with_try_opaque(body, &local_index, &mut uses, try_opaque);
+                    collect_stmts_with_try_opaque(
+                        params,
+                        body,
+                        &local_index,
+                        &mut uses,
+                        try_opaque,
+                    );
                     let shapes = split_shapes(body, &local_index, &uses, true);
                     FieldShapes {
                         local_index,
@@ -519,6 +526,7 @@ fn compute_alias_plan(
     }
 
     let (forwarded_ref, forwarded_count, field_shapes) = resolve_single_write_aliases(
+        params,
         body,
         &facts,
         &stable_roots,

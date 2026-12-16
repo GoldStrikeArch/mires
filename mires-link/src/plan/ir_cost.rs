@@ -1536,7 +1536,11 @@ impl EstimateCx<'_> {
                 let base_ty = self.func.values.get(*base).map(|d| d.ty);
                 match base_ty.and_then(|ty| table.enum_repr(ty)) {
                     Some(EnumRepr::Number { .. } | EnumRepr::IntTag { fieldless: true }) => 0,
-                    Some(EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. }) => 10,
+                    Some(
+                        EnumRepr::NullNiche { .. }
+                        | EnumRepr::SentinelNiche { .. }
+                        | EnumRepr::ErrBox { .. },
+                    ) => 10,
                     _ => 5,
                 }
             }

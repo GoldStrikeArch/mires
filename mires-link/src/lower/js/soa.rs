@@ -16,6 +16,7 @@ use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, OFF};
+use mires_object::index_vec::Idx;
 use mires_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use mires_object::jir::interns::StrId;
 use mires_object::jir::semantic::{ConstTree, DropGlue, StandardOperation};
@@ -241,6 +242,370 @@ impl<'a> JsCx<'a> {
             Some(TypeKind::Slice(elem)) => self.soa_layout(*elem),
             _ => None,
         }
+    }
+
+    /// Returns `(layout, len)` if `arr_ty` is a non-empty `[T; N]` array whose element `T` uses SoA.
+    pub fn soa_array_layout(&self, arr_ty: TypeId) -> Option<(&'a SoaLayout, u64)> {
+        match value::kind(self.table, self.table.peeled(arr_ty)) {
+            Some(TypeKind::Array { element, length }) if *length > 0 => {
+                Some((self.soa_layout(*element)?, *length))
+            }
+            _ => None,
+        }
+    }
+
+    /// Allocates a fresh zero-initialized `SoaCols` buffer of capacity `len` (`len > 0`).
+    pub fn soa_alloc_cols_expr(
+        &mut self,
+        layout: &SoaLayout,
+        len: u64,
+        stmts: &mut Vec<Stmt>,
+    ) -> Expr {
+        if len <= 16 {
+            inline_alloc_cols_with_prelude(self, layout, len, stmts)
+        } else {
+            jsast::call(
+                jsast::id(layout.alloc_name.as_str()),
+                vec![jsast::num(len as f64)],
+            )
+        }
+    }
+
+    /// Boxes a single by-value `T` expression into a 1-element `SoaCols` buffer (`{ f0: [v0], ... }`),
+    /// using plain 1-element JS arrays so V8/JSC can escape-analyze them across inlined calls and
+    /// `mires-jsast::sroa` can scalarize non-escaping locals with zero TypedArray allocation.
+    pub fn soa_box_one_expr(
+        &mut self,
+        layout: &SoaLayout,
+        value: Expr,
+        stmts: &mut Vec<Stmt>,
+    ) -> Expr {
+        let mut leaves = Vec::with_capacity(layout.fields.len());
+        self.collect_agg_leaf_exprs(layout, &layout.root, value, false, stmts, &mut leaves);
+        leaves.sort_by_key(|(col_idx, _)| *col_idx);
+        let entries = leaves
+            .into_iter()
+            .map(|(col_idx, rhs)| {
+                let f = &layout.fields[col_idx];
+                (f.col_name.clone(), jsast::array(vec![rhs]))
+            })
+            .collect();
+        jsast::object(entries)
+    }
+
+    /// Lowers `OpKind::Aggregate` for `[T; N]` (`N > 0`) directly into `SoaCols` with zero
+    /// intermediate per-element `{ ... }` object allocations when elements are inline literals.
+    /// Small stack arrays (`N <= 32`) use plain JS arrays (`PACKED_DOUBLE_ELEMENTS` /
+    /// `PACKED_SMI_ELEMENTS`) so V8/JSC avoid C++ `TypedArrayConstructByArrayLike` overhead and
+    /// can escape-analyze them across inlined helpers; larger arrays use packed `TypedArray`s.
+    pub fn soa_array_aggregate_expr(
+        &mut self,
+        layout: &SoaLayout,
+        len: u64,
+        elems: Vec<Expr>,
+    ) -> Res<Expr> {
+        let n = elems.len();
+        if n as u64 != len {
+            return Err(decline(
+                OpClass::Rvalue,
+                format!("SoA array aggregate length mismatch: got {n}, expected {len}"),
+            ));
+        }
+        let mut stmts = Vec::new();
+        let mut per_col: Vec<Vec<Expr>> = (0..layout.fields.len())
+            .map(|_| Vec::with_capacity(n))
+            .collect();
+        for elem in elems {
+            let mut leaves = Vec::with_capacity(layout.fields.len());
+            self.collect_agg_leaf_exprs(layout, &layout.root, elem, false, &mut stmts, &mut leaves);
+            leaves.sort_by_key(|(col_idx, _)| *col_idx);
+            if leaves.len() != layout.fields.len() {
+                return Err(decline(
+                    OpClass::Rvalue,
+                    "SoA array element leaf count mismatch",
+                ));
+            }
+            for (col_idx, rhs) in leaves {
+                per_col[col_idx.index()].push(rhs);
+            }
+        }
+        let buf_expr = if n <= 32 {
+            let entries = layout
+                .fields
+                .iter()
+                .zip(per_col)
+                .map(|(f, vals)| (f.col_name.clone(), jsast::array(vals)))
+                .collect();
+            jsast::object(entries)
+        } else {
+            let alloc = self.soa_alloc_cols_expr(layout, len, &mut stmts);
+            let (bind_b, b) = self.temp(alloc);
+            stmts.push(bind_b);
+            for (f, vals) in layout.fields.iter().zip(per_col) {
+                for (i, rhs) in vals.into_iter().enumerate() {
+                    if is_zero_num(&rhs) {
+                        continue;
+                    }
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::index(
+                            jsast::member(b.clone(), f.col_name.clone()),
+                            jsast::num(i as f64),
+                        ),
+                        rhs,
+                    ));
+                }
+            }
+            b
+        };
+        if stmts.is_empty() {
+            return Ok(buf_expr);
+        }
+        let mut seq = Vec::with_capacity(stmts.len() + 1);
+        for stmt in stmts {
+            match stmt {
+                Stmt::ExprStmt(e) => seq.push(e),
+                _ => {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "unexpected non-expr statement in SoA array aggregate",
+                    ));
+                }
+            }
+        }
+        Ok(sequenced_vec(seq, buf_expr))
+    }
+
+    /// Lowers `OpKind::Repeat` for `[T; N]` (`N > 0`) directly into `SoaCols`.
+    pub fn soa_array_repeat_expr(&mut self, layout: &SoaLayout, len: u64, elem: Expr) -> Res<Expr> {
+        let mut stmts = Vec::new();
+        let mut leaves = Vec::with_capacity(layout.fields.len());
+        self.collect_agg_leaf_exprs(layout, &layout.root, elem, false, &mut stmts, &mut leaves);
+        leaves.sort_by_key(|(col_idx, _)| *col_idx);
+        let result = if len <= 32 {
+            let entries = leaves
+                .into_iter()
+                .map(|(col_idx, rhs)| {
+                    let f = &layout.fields[col_idx];
+                    let col_expr = if len <= 8 {
+                        let v = if jsast::is_droppable(&rhs) {
+                            rhs
+                        } else {
+                            let (bind, id) = self.temp(rhs);
+                            stmts.push(bind);
+                            id
+                        };
+                        jsast::array((0..len).map(|_| v.clone()).collect())
+                    } else {
+                        jsast::method_call(
+                            jsast::new(jsast::id("Array"), vec![jsast::num(len as f64)]),
+                            "fill",
+                            vec![rhs],
+                        )
+                    };
+                    (f.col_name.clone(), col_expr)
+                })
+                .collect();
+            jsast::object(entries)
+        } else {
+            let all_zero = leaves.iter().all(|(_, rhs)| is_zero_num(rhs));
+            let alloc = self.soa_alloc_cols_expr(layout, len, &mut stmts);
+            if all_zero {
+                alloc
+            } else {
+                let (bind_b, b) = self.temp(alloc);
+                stmts.push(bind_b);
+                for (col_idx, rhs) in leaves {
+                    if is_zero_num(&rhs) {
+                        continue;
+                    }
+                    let f = &layout.fields[col_idx];
+                    stmts.push(jsast::expr_stmt(jsast::method_call(
+                        jsast::member(b.clone(), f.col_name.clone()),
+                        "fill",
+                        vec![rhs],
+                    )));
+                }
+                b
+            }
+        };
+        if stmts.is_empty() {
+            return Ok(result);
+        }
+        let mut seq = Vec::with_capacity(stmts.len() + 1);
+        for stmt in stmts {
+            match stmt {
+                Stmt::ExprStmt(e) => seq.push(e),
+                _ => {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "unexpected non-expr statement in SoA array repeat",
+                    ));
+                }
+            }
+        }
+        Ok(sequenced_vec(seq, result))
+    }
+
+    /// Lowers `NativeVecIntoBoxedSlice` for an SoA `Vec<T, Global>` directly into a fat slice
+    /// `{ $b: SoaCols, $o: 0, $l: len }`, shrinking in-place only when `len < cap`.
+    pub fn lower_soa_into_boxed_slice(&mut self, layout: &SoaLayout, vec_expr: Expr) -> Lowered {
+        let mut setup = Vec::new();
+        let v = self.bind_temp_if_needed(vec_expr, &mut setup);
+        let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
+        setup.push(bl);
+        let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+        let cap_expr = jsast::member(
+            jsast::member(jsast::member(v.clone(), "buf"), first_col),
+            "length",
+        );
+        setup.push(jsast::if_(
+            jsast::binary(BinOp::Lt, l.clone(), cap_expr),
+            vec![jsast::expr_stmt(jsast::call(
+                jsast::id(layout.shrink_name.as_str()),
+                vec![v.clone(), l.clone()],
+            ))],
+        ));
+        Lowered::Value(
+            setup,
+            ptr::fat_slice(jsast::member(v, "buf"), jsast::num(0), l),
+        )
+    }
+
+    /// Emits `dst.fK.set(src.fK)` for every column of an SoA `[T; N]` array overwrite.
+    pub fn soa_overwrite_cols_stmts(
+        &mut self,
+        layout: &SoaLayout,
+        len: u64,
+        dst: Expr,
+        src: Expr,
+    ) -> Vec<Stmt> {
+        let mut stmts = Vec::new();
+        let d = self.bind_temp_if_needed(dst, &mut stmts);
+        let s = self.bind_temp_if_needed(src, &mut stmts);
+        if len <= 8 {
+            for f in &layout.fields {
+                for i in 0..len {
+                    let idx = jsast::num(i as f64);
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::index(
+                            jsast::member(d.clone(), f.col_name.clone()),
+                            idx.clone(),
+                        ),
+                        jsast::index(jsast::member(s.clone(), f.col_name.clone()), idx),
+                    ));
+                }
+            }
+        } else if len <= 32 {
+            let idx_name = self.alloc_temp();
+            let idx = jsast::id(idx_name.clone());
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(idx_name.clone()),
+                jsast::num(0.0),
+            ));
+            let mut body = Vec::with_capacity(layout.fields.len() + 1);
+            for f in &layout.fields {
+                body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(
+                        jsast::member(d.clone(), f.col_name.clone()),
+                        idx.clone(),
+                    ),
+                    jsast::index(jsast::member(s.clone(), f.col_name.clone()), idx.clone()),
+                ));
+            }
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(idx_name),
+                jsast::binary(BinOp::Add, idx.clone(), jsast::num(1.0)),
+            ));
+            stmts.push(jsast::while_(
+                jsast::binary(BinOp::Lt, idx, jsast::num(len as f64)),
+                body,
+            ));
+        } else {
+            for f in &layout.fields {
+                stmts.push(jsast::expr_stmt(jsast::method_call(
+                    jsast::member(d.clone(), f.col_name.clone()),
+                    "set",
+                    vec![jsast::member(s.clone(), f.col_name.clone())],
+                )));
+            }
+        }
+        stmts
+    }
+
+    /// Lowers a constant `ConstTree::Aggregate` of `[T; N]` (`N > 0`) into `SoaCols`.
+    pub fn soa_const_array_expr(
+        &mut self,
+        layout: &SoaLayout,
+        len: u64,
+        tree: &ConstTree,
+    ) -> Res<Option<Expr>> {
+        let ConstTree::Aggregate(elems) = tree else {
+            return Ok(None);
+        };
+        if elems.len() as u64 != len {
+            return Ok(None);
+        }
+        let mut per_col: Vec<Vec<Expr>> = (0..layout.fields.len())
+            .map(|_| Vec::with_capacity(elems.len()))
+            .collect();
+        for elem in elems {
+            if !self.extract_const_soa_agg(layout, &layout.root, elem, &mut per_col)? {
+                return Ok(None);
+            }
+        }
+        let entries = layout
+            .fields
+            .iter()
+            .zip(per_col)
+            .map(|(f, vals)| {
+                let all_zero = vals.iter().all(is_zero_num);
+                let init = if all_zero {
+                    vec![jsast::num(len as f64)]
+                } else {
+                    vec![jsast::array(vals)]
+                };
+                (
+                    f.col_name.clone(),
+                    jsast::new(jsast::id(f.scalar.ta_ctor()), init),
+                )
+            })
+            .collect();
+        Ok(Some(jsast::object(entries)))
+    }
+
+    fn extract_const_soa_agg(
+        &mut self,
+        layout: &SoaLayout,
+        agg: &SoaAggregate,
+        tree: &ConstTree,
+        per_col: &mut [Vec<Expr>],
+    ) -> Res<bool> {
+        let ConstTree::Aggregate(fields) = tree else {
+            return Ok(false);
+        };
+        for child in &agg.children {
+            let Some(sub) = fields.get(child.field_idx as usize) else {
+                return Ok(false);
+            };
+            match &child.kind {
+                &SoaChildKind::Leaf { col_idx } => {
+                    let f = &layout.fields[col_idx];
+                    let raw = self.const_expr(sub, f.ty)?;
+                    let encoded = if f.scalar.is_bool() {
+                        encode_bool(raw)
+                    } else {
+                        raw
+                    };
+                    per_col[col_idx.index()].push(encoded);
+                }
+                SoaChildKind::Nested(nested) => {
+                    if !self.extract_const_soa_agg(layout, nested, sub, per_col)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Whether `ptr` is a reference or raw pointer directly targeting an SoA element type `T`.
@@ -1045,6 +1410,13 @@ impl<'a> JsCx<'a> {
             | StandardOperation::NativeVecPop => {
                 self.lower_soa_vec_push_pop(op, layout, operation, args)
             }
+            StandardOperation::NativeVecIntoBoxedSlice => {
+                let [vec_v] = args else {
+                    return Ok(None);
+                };
+                let vec_expr = self.expr_of(*vec_v)?;
+                Ok(Some(self.lower_soa_into_boxed_slice(layout, vec_expr)))
+            }
             _ => Err(decline(
                 OpClass::Call,
                 format!("unsupported NativeVec operation `{operation:?}` on SoA Vec"),
@@ -1193,6 +1565,21 @@ impl<'a> JsCx<'a> {
                         jsast::num(i as f64),
                         item.into_expr(),
                     )?);
+                }
+            }
+            other
+                if self.soa_array_layout(arr_ty).is_some() && !matches!(other, Expr::Array(_)) =>
+            {
+                // Non-empty `[T; N]` values for committed SoA element types already use the
+                // `SoaCols` object layout `{ f0: col0, f1: col1, ... }` (from `soa_const_array_expr`,
+                // `Aggregate`, or `Repeat`), so copy columns directly instead of AoS indexing.
+                let arr_id = self.bind_temp_if_needed(other, &mut setup);
+                for f in &layout.fields {
+                    setup.push(jsast::expr_stmt(jsast::method_call(
+                        jsast::member(b.clone(), f.col_name.clone()),
+                        "set",
+                        vec![jsast::member(arr_id.clone(), f.col_name.clone())],
+                    )));
                 }
             }
             other => {
@@ -2049,7 +2436,8 @@ fn emit_soa_copy_helper(
         return;
     }
     let mut same_buf = String::new();
-    let mut diff_buf = String::new();
+    let mut diff_ta = String::new();
+    let mut diff_arr = String::new();
     for f in &layout.fields {
         let _ = writeln!(
             same_buf,
@@ -2057,11 +2445,17 @@ fn emit_soa_copy_helper(
             c = f.col_name
         );
         let _ = writeln!(
-            diff_buf,
-            "    db.{c}.set(sb.{c}.subarray(soff, end), doff);",
+            diff_ta,
+            "      db.{c}.set(sb.{c}.subarray(soff, end), doff);",
+            c = f.col_name
+        );
+        let _ = writeln!(
+            diff_arr,
+            "      db.{c}[doff + i] = sb.{c}[soff + i];",
             c = f.col_name
         );
     }
+    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
     out.push(synth_soa_helper(
         &layout.copy_name,
         ItemKind::Fn,
@@ -2074,8 +2468,12 @@ fn emit_soa_copy_helper(
              if (db === sb) {{\n    \
                if (doff === soff) return;\n\
              {same_buf}  \
+             }} else if (Array.isArray(db.{first_col}) || Array.isArray(sb.{first_col})) {{\n    \
+               for (let i = 0; i < count; i++) {{\n\
+             {diff_arr}    \
+               }}\n  \
              }} else {{\n\
-             {diff_buf}  \
+             {diff_ta}  \
              }}\n\
              }}\n",
             layout.copy_name.as_str(),

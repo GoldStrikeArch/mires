@@ -357,6 +357,8 @@ fn associated_item_op<'tcx>(
         .or_else(|| string_op(&call, name))
         .or_else(|| btree_map_op(&call, name))
         .or_else(|| btree_map_iter_op(&call, name))
+        .or_else(|| rc_op(&call, name))
+        .or_else(|| refcell_op(&call, name))
 }
 
 /// Whether `ty` is the compiler's `#[lang = "type_id"]` (`core::any::TypeId`) struct.
@@ -429,7 +431,8 @@ pub(crate) fn is_std_container_drop<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<
     {
         return false;
     }
-    top_level_mod_name(tcx, def_id).is_some_and(|name| matches!(name.as_str(), "vec" | "raw_vec"))
+    top_level_mod_name(tcx, def_id)
+        .is_some_and(|name| matches!(name.as_str(), "vec" | "raw_vec" | "boxed"))
 }
 
 /// Classifies whether a compiler-generated `DropGlue` for `ty` targets a bounded standard
@@ -763,6 +766,196 @@ fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
             || (call.has_trait_diag("Default") && name == "default"))
         && btree_map_key_ty(tcx, call.result_ty).is_some_and(|k| is_native_map_key_ty(tcx, k)))
     .then_some(StandardOperation::BTreeMapNew)
+}
+
+fn rc_global_payload<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(_, args) = ty.kind() else {
+        return None;
+    };
+    if allocator_matches_global(tcx, args, 1) != Some(true) {
+        return None;
+    }
+    let payload = args.types().next()?;
+    payload.is_sized(tcx, typing_env()).then_some(payload)
+}
+
+fn rc_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    let tcx = call.tcx;
+    let lang = tcx.lang_items();
+    let is_rc_or_arc = |c: Option<RepresentationCandidate>| {
+        matches!(
+            c,
+            Some(RepresentationCandidate::Rc | RepresentationCandidate::Arc)
+        )
+    };
+    let in_alloc_krate = |cand: RepresentationCandidate| -> bool {
+        let diag = match cand {
+            RepresentationCandidate::Rc => "Rc",
+            RepresentationCandidate::Arc => "Arc",
+            _ => return false,
+        };
+        tcx.get_diagnostic_item(Symbol::intern(diag))
+            .is_some_and(|did| did.krate == call.definition.krate)
+    };
+
+    if is_rc_or_arc(call.receiver) {
+        let cand = call.receiver?;
+        if !in_alloc_krate(cand) {
+            return None;
+        }
+        let recv_ty = call.receiver_ty?;
+        let payload = rc_global_payload(tcx, recv_ty)?;
+        let inputs = call.signature.inputs();
+        if inputs.len() != 1 {
+            return None;
+        }
+        if lang.drop_trait() == call.trait_id() && name == "drop" {
+            return Some(StandardOperation::RcDrop);
+        }
+        if matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty) {
+            if call.has_trait_diag("Clone") && name == "clone" && call.signature.output() == recv_ty
+            {
+                return Some(StandardOperation::RcClone);
+            }
+            if matches!(
+                call.signature.output().kind(),
+                ty::Ref(_, out, Mutability::Not) if out == payload
+            ) && ((lang.deref_trait() == call.trait_id() && name == "deref")
+                || (call.has_trait_diag("AsRef") && name == "as_ref")
+                || (call.has_trait_diag("Borrow") && name == "borrow"))
+            {
+                return Some(StandardOperation::RcDeref);
+            }
+        }
+        return None;
+    }
+
+    if is_rc_or_arc(call.result_owner) {
+        let cand = call.result_owner?;
+        if !in_alloc_krate(cand) || call.standard_impl() != Some(cand) || name != "new" {
+            return None;
+        }
+        let payload = rc_global_payload(tcx, call.result_ty)?;
+        if matches!(call.signature.inputs(), [arg] if *arg == payload) {
+            return Some(StandardOperation::RcNew);
+        }
+    }
+    None
+}
+
+fn refcell_sized_payload<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(_, args) = ty.kind() else {
+        return None;
+    };
+    let payload = args.types().next()?;
+    payload.is_sized(tcx, typing_env()).then_some(payload)
+}
+
+fn refcell_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    let tcx = call.tcx;
+    let refcell_did = tcx.get_diagnostic_item(Symbol::intern("RefCell"))?;
+    if call.definition.krate != refcell_did.krate {
+        return None;
+    }
+    let lang = tcx.lang_items();
+    let inputs = call.signature.inputs();
+
+    if call.receiver == Some(RepresentationCandidate::RefCell) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if call.standard_impl() != Some(RepresentationCandidate::RefCell) {
+            return None;
+        }
+        return match name {
+            "borrow"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && call.result_owner == Some(RepresentationCandidate::RefCellRef)
+                    && refcell_sized_payload(tcx, call.result_ty) == Some(payload) =>
+            {
+                Some(StandardOperation::RefCellBorrow)
+            }
+            "borrow_mut"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && call.result_owner == Some(RepresentationCandidate::RefCellRefMut)
+                    && refcell_sized_payload(tcx, call.result_ty) == Some(payload) =>
+            {
+                Some(StandardOperation::RefCellBorrowMut)
+            }
+            "into_inner"
+                if inputs.len() == 1
+                    && inputs[0] == recv_ty
+                    && call.signature.output() == payload =>
+            {
+                Some(StandardOperation::RefCellIntoInner)
+            }
+            "get_mut"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Mut) if inner == recv_ty)
+                    && matches!(call.signature.output().kind(), ty::Ref(_, out, Mutability::Mut) if out == payload) =>
+            {
+                Some(StandardOperation::RefCellGetMut)
+            }
+            "replace"
+                if inputs.len() == 2
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && inputs[1] == payload
+                    && call.signature.output() == payload =>
+            {
+                Some(StandardOperation::RefCellReplace)
+            }
+            _ => None,
+        };
+    }
+
+    if call.receiver == Some(RepresentationCandidate::RefCellRef) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if lang.deref_trait() == call.trait_id()
+            && name == "deref"
+            && inputs.len() == 1
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+            && matches!(call.signature.output().kind(), ty::Ref(_, out, Mutability::Not) if out == payload)
+        {
+            return Some(StandardOperation::RefCellRefDeref);
+        }
+        return None;
+    }
+
+    if call.receiver == Some(RepresentationCandidate::RefCellRefMut) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if inputs.len() != 1 {
+            return None;
+        }
+        if lang.deref_trait() == call.trait_id()
+            && name == "deref"
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+            && matches!(call.signature.output().kind(), ty::Ref(_, out, Mutability::Not) if out == payload)
+        {
+            return Some(StandardOperation::RefCellRefMutDeref);
+        }
+        if lang.deref_mut_trait() == call.trait_id()
+            && name == "deref_mut"
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Mut) if inner == recv_ty)
+            && matches!(call.signature.output().kind(), ty::Ref(_, out, Mutability::Mut) if out == payload)
+        {
+            return Some(StandardOperation::RefCellRefMutDerefMut);
+        }
+        return None;
+    }
+
+    if call.result_owner == Some(RepresentationCandidate::RefCell)
+        && call.standard_impl() == Some(RepresentationCandidate::RefCell)
+        && name == "new"
+    {
+        let payload = refcell_sized_payload(tcx, call.result_ty)?;
+        if matches!(inputs, [arg] if *arg == payload) {
+            return Some(StandardOperation::RefCellNew);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1268,6 +1461,11 @@ pub(crate) enum KnownType {
     StdHashSet,
     BTreeMap,
     BTreeSet,
+    Rc,
+    Arc,
+    RefCell,
+    RefCellRef,
+    RefCellRefMut,
     MiresJs(BoundaryKind),
 }
 
@@ -1287,7 +1485,7 @@ fn classify_known_path_parts(
     crate_name: &str,
     item_name: &str,
 ) -> Option<KnownType> {
-    if !matches!(crate_name, "alloc" | "mires_std" | "std") {
+    if !matches!(crate_name, "core" | "alloc" | "mires_std" | "std") {
         return None;
     }
     let parent = tcx.opt_parent(did);
@@ -1305,6 +1503,11 @@ fn classify_known_path_parts(
         {
             Some(KnownType::BTreeMap)
         }
+        ("alloc", Some("rc"), "Rc") => Some(KnownType::Rc),
+        ("alloc", Some("arc" | "sync"), "Arc") => Some(KnownType::Arc),
+        ("core", Some("cell"), "RefCell") => Some(KnownType::RefCell),
+        ("core", Some("cell"), "Ref") => Some(KnownType::RefCellRef),
+        ("core", Some("cell"), "RefMut") => Some(KnownType::RefCellRefMut),
         _ => None,
     }
 }
@@ -1396,6 +1599,11 @@ pub(crate) fn classify_known_type(tcx: TyCtxt<'_>, did: DefId) -> Option<KnownTy
             "BTreeMap" => return Some(KnownType::BTreeMap),
             "HashSet" => return Some(KnownType::StdHashSet),
             "BTreeSet" => return Some(KnownType::BTreeSet),
+            "Rc" => return Some(KnownType::Rc),
+            "Arc" => return Some(KnownType::Arc),
+            "RefCell" => return Some(KnownType::RefCell),
+            "RefCellRef" => return Some(KnownType::RefCellRef),
+            "RefCellRefMut" => return Some(KnownType::RefCellRefMut),
             _ => {}
         }
     }
@@ -1424,6 +1632,11 @@ fn standard_owner(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<RepresentationCandidate
         Some(KnownType::String) => Some(RepresentationCandidate::String),
         Some(KnownType::Vec) => Some(RepresentationCandidate::Vec),
         Some(KnownType::BTreeMap) => Some(RepresentationCandidate::BTreeMap),
+        Some(KnownType::Rc) => Some(RepresentationCandidate::Rc),
+        Some(KnownType::Arc) => Some(RepresentationCandidate::Arc),
+        Some(KnownType::RefCell) => Some(RepresentationCandidate::RefCell),
+        Some(KnownType::RefCellRef) => Some(RepresentationCandidate::RefCellRef),
+        Some(KnownType::RefCellRefMut) => Some(RepresentationCandidate::RefCellRefMut),
         _ => None,
     }
 }
@@ -1445,7 +1658,14 @@ pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
         Some(KnownType::BTreeMap) => return BoundaryKind::BTreeMap,
         Some(KnownType::StdHashSet) => return BoundaryKind::StdHashSet,
         Some(KnownType::BTreeSet) => return BoundaryKind::BTreeSet,
-        None => {}
+        Some(
+            KnownType::Rc
+            | KnownType::Arc
+            | KnownType::RefCell
+            | KnownType::RefCellRef
+            | KnownType::RefCellRefMut,
+        )
+        | None => {}
     }
 
     // User/framework `#[js_opaque]` / `#[js_opaque(ts = "...")]` handles: check inherent impls
@@ -1558,9 +1778,10 @@ pub(crate) fn adt_meta<'tcx>(
         PinnedBoundary::None
     };
     let matches_default = match candidate {
-        RepresentationCandidate::Box | RepresentationCandidate::Vec => {
-            allocator_matches_global(tcx, arguments, 1)
-        }
+        RepresentationCandidate::Box
+        | RepresentationCandidate::Vec
+        | RepresentationCandidate::Rc
+        | RepresentationCandidate::Arc => allocator_matches_global(tcx, arguments, 1),
         RepresentationCandidate::BTreeMap => allocator_matches_global(tcx, arguments, 2),
         _ => None,
     };
@@ -1587,6 +1808,11 @@ fn classify_representation_candidate<'tcx>(
         Some(KnownType::String) => return RepresentationCandidate::String,
         Some(KnownType::Vec) => return RepresentationCandidate::Vec,
         Some(KnownType::BTreeMap) => return RepresentationCandidate::BTreeMap,
+        Some(KnownType::Rc) => return RepresentationCandidate::Rc,
+        Some(KnownType::Arc) => return RepresentationCandidate::Arc,
+        Some(KnownType::RefCell) => return RepresentationCandidate::RefCell,
+        Some(KnownType::RefCellRef) => return RepresentationCandidate::RefCellRef,
+        Some(KnownType::RefCellRefMut) => return RepresentationCandidate::RefCellRefMut,
         _ => {}
     }
     if definition.is_enum() && is_structural_eq_enum(tcx, ty, definition) {
@@ -1780,13 +2006,17 @@ fn allocator_identity(
     matches_global: Option<bool>,
 ) -> AllocatorIdentity {
     match candidate {
-        RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => {
-            AllocatorIdentity::NotApplicable
-        }
+        RepresentationCandidate::None
+        | RepresentationCandidate::StructuralEqEnum
+        | RepresentationCandidate::RefCell
+        | RepresentationCandidate::RefCellRef
+        | RepresentationCandidate::RefCellRefMut => AllocatorIdentity::NotApplicable,
         RepresentationCandidate::String => AllocatorIdentity::Global,
         RepresentationCandidate::Box
         | RepresentationCandidate::Vec
-        | RepresentationCandidate::BTreeMap => match matches_global {
+        | RepresentationCandidate::BTreeMap
+        | RepresentationCandidate::Rc
+        | RepresentationCandidate::Arc => match matches_global {
             Some(true) => AllocatorIdentity::Global,
             Some(false) => AllocatorIdentity::Custom,
             None => AllocatorIdentity::Unknown,

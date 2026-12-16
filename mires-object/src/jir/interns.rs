@@ -625,6 +625,7 @@ pub struct FullInternsCheckpoint {
     source_facts: usize,
     types: usize,
     sentinel_was_none: bool,
+    err_box_was_none: bool,
 }
 
 impl FullInternsCheckpoint {
@@ -656,6 +657,11 @@ impl FullInternsCheckpoint {
     #[must_use]
     pub const fn sentinel_was_none(self) -> bool {
         self.sentinel_was_none
+    }
+
+    #[must_use]
+    pub const fn err_box_was_none(self) -> bool {
+        self.err_box_was_none
     }
 }
 
@@ -715,17 +721,19 @@ impl Interns {
             source_facts: self.source_facts.len(),
             types: self.types.len(),
             sentinel_was_none: self.types.sentinel_none().is_none(),
+            err_box_was_none: self.types.err_box_ctor().is_none(),
         }
     }
 
     /// Rolls back all pools, appended [`TypeTable`] entries and specialized enum overlays,
-    /// `sentinel_none`, and `added_export_schemas` to `mark` in O(delta) time.
+    /// `sentinel_none`, `err_box_ctor`, and `added_export_schemas` to `mark` in O(delta) time.
     pub fn rollback_full(&mut self, mark: FullInternsCheckpoint, added_export_schemas: &[TypeId]) {
         self.strings.truncate(mark.strings);
         self.bytes.truncate(mark.bytes);
         self.sigs.truncate(mark.sigs);
         self.source_facts.truncate(mark.source_facts);
-        self.types.truncate(mark.types, mark.sentinel_was_none);
+        self.types
+            .truncate_with_err_box(mark.types, mark.sentinel_was_none, mark.err_box_was_none);
         for id in added_export_schemas {
             self.export_schemas.remove(id);
         }

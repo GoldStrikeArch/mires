@@ -189,6 +189,7 @@ pub(super) fn analyze_i64_function_with_flat(
     target_abi: Option<&crate::plan::abi_flat::FlatSig>,
     flat_i64_array: Option<&FlatI64ArrayPlan>,
     i128_limb_values: Option<&IndexVec<ValueId, bool>>,
+    split_i64_fields: &BTreeSet<(TypeId, u32)>,
 ) -> I64FuncAnalysis {
     let mut analysis = analyze_i64_function(
         func,
@@ -200,6 +201,7 @@ pub(super) fn analyze_i64_function_with_flat(
         abi,
         target_abi,
         i128_limb_values,
+        split_i64_fields,
     );
     let Some(flat_plan) = flat_i64_array.filter(|fp| !fp.is_empty()) else {
         return analysis;

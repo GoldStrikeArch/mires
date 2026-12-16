@@ -148,6 +148,7 @@ pub(super) fn rewrite_subset_interns(
     if plan.decisions.is_empty()
         && plan.newtype_erasures.is_empty()
         && plan.immutable_int_tag_enums.is_empty()
+        && !plan.has_synthesized_items()
     {
         return;
     }
@@ -161,6 +162,7 @@ fn rewrite_shared_interns_inner(
     cascade_all_table: bool,
 ) {
     let sentinel_str = plan.sentinel_none.as_ref().map(JsName::as_str);
+    let err_box_str = plan.err_box_ctor.as_ref().map(JsName::as_str);
 
     // Phase 1: immutably borrow `table` to collect unique `Interns` referenced by `names`, then
     // clone and specialize them in parallel before mutating `table`.
@@ -191,6 +193,7 @@ fn rewrite_shared_interns_inner(
                 &plan.decisions,
                 &plan.immutable_int_tag_enums,
                 sentinel_str,
+                err_box_str,
             );
             cloned.types.compact_base();
             (key, Arc::new(cloned))
@@ -543,6 +546,7 @@ struct TableDecisionBuckets {
     fieldless_int_tags: Vec<(TypeId, SpecializedEnumRepr)>,
     null_niches: Vec<(TypeId, SpecializedEnumRepr, TypeId)>,
     sentinel_niches: Vec<(TypeId, SpecializedEnumRepr, TypeId)>,
+    err_boxes: Vec<(TypeId, SpecializedEnumRepr, TypeId, TypeId)>,
     payload_int_tags: Vec<(TypeId, SpecializedEnumRepr)>,
 }
 
@@ -591,6 +595,31 @@ impl TableDecisionBuckets {
                     }
                 }
             }
+            SpecializedEnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                err_variant,
+                err_field,
+            } => {
+                if let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                {
+                    if let (Some(ok_ty), Some(err_ty)) = (
+                        variants
+                            .get(ok_variant as usize)
+                            .and_then(|v| v.fields.get(ok_field as usize))
+                            .map(|f| f.ty),
+                        variants
+                            .get(err_variant as usize)
+                            .and_then(|v| v.fields.get(err_field as usize))
+                            .map(|f| f.ty),
+                    ) {
+                        out.err_boxes.push((id, repr, ok_ty, err_ty));
+                    }
+                }
+            }
             SpecializedEnumRepr::IntTag { fieldless: false } => {
                 out.payload_int_tags.push((id, repr));
             }
@@ -621,6 +650,7 @@ fn apply_decisions_to_table(
     decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
     immutable_int_tag_enums: &BTreeSet<TypeId>,
     sentinel_none: Option<&str>,
+    err_box_ctor: Option<&str>,
 ) {
     // Pass 0: Erase single-non-ZST-field newtypes in ascending wrapper depth order, then cascade
     // `peeled` and JS facts onto any pre-existing outer transparent / `Pattern` wrappers.
@@ -693,36 +723,29 @@ fn apply_decisions_to_table(
         }
     }
 
-    // Pass 1b: `NullNiche` before `SentinelNiche`, so `Option<Option<T>>` (`SentinelNiche`)
-    // reads the updated `needs_clone` of its inner `NullNiche` `Option<T>`.
-    let null_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = buckets
-        .null_niches
-        .into_iter()
-        .map(|(id, repr, payload_ty)| {
-            let payload_needs_clone = table.needs_clone(table.peeled(payload_ty));
-            (id, repr, payload_needs_clone)
-        })
-        .collect();
-    for (id, repr, payload_needs_clone) in null_niche_updates {
+    // Pass 1b: Install `NullNiche`, `SentinelNiche`, and `ErrBox` (`is_indirect = false`) and
+    // propagate `needs_clone` to a least fixed point across mutually nested `Option`/`Result`
+    // combinations (`Option<Result<T, E>>`, `Result<Option<T>, E>`, `Option<Option<T>>`).
+    for &(id, repr, _) in &buckets.null_niches {
         table.set_specialized_enum_repr(id, repr);
         if let Some(desc) = table.get_mut(id) {
             desc.js.is_indirect = false;
-            desc.js.needs_clone = payload_needs_clone;
+            desc.js.needs_clone = false;
         }
     }
-    let sentinel_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = buckets
-        .sentinel_niches
-        .into_iter()
-        .map(|(id, repr, payload_ty)| {
-            let payload_needs_clone = table.needs_clone(table.peeled(payload_ty));
-            (id, repr, payload_needs_clone)
-        })
-        .collect();
-    for (id, repr, payload_needs_clone) in sentinel_niche_updates {
+    for &(id, repr, _) in &buckets.sentinel_niches {
         table.set_specialized_enum_repr(id, repr);
         if let Some(desc) = table.get_mut(id) {
             desc.js.is_indirect = false;
-            desc.js.needs_clone = payload_needs_clone;
+            desc.js.needs_clone = false;
+        }
+    }
+    for &(id, repr, _, _) in &buckets.err_boxes {
+        table.set_specialized_enum_repr(id, repr);
+        let init_clone = !immutable_int_tag_enums.contains(&id);
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.is_indirect = false;
+            desc.js.needs_clone = init_clone;
         }
     }
     for (id, repr) in buckets.payload_int_tags {
@@ -733,7 +756,31 @@ fn apply_decisions_to_table(
             }
         }
     }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(id, _, payload_ty) in buckets.null_niches.iter().chain(&buckets.sentinel_niches) {
+            if !table.needs_clone(id) && table.needs_clone(table.peeled(payload_ty)) {
+                if let Some(desc) = table.get_mut(id) {
+                    desc.js.needs_clone = true;
+                    changed = true;
+                }
+            }
+        }
+        for &(id, _, ok_ty, err_ty) in &buckets.err_boxes {
+            if !table.needs_clone(id)
+                && (table.needs_clone(table.peeled(ok_ty))
+                    || table.needs_clone(table.peeled(err_ty)))
+            {
+                if let Some(desc) = table.get_mut(id) {
+                    desc.js.needs_clone = true;
+                    changed = true;
+                }
+            }
+        }
+    }
     table.set_sentinel_none(sentinel_none.map(str::to_owned));
+    table.set_err_box_ctor(err_box_ctor.map(str::to_owned));
 
     // Pass 2: Cascade enum facts to transparent and `Pattern` wrappers whose `peeled` changed.
     let wrapper_updates: Vec<(TypeId, Option<SpecializedEnumRepr>, bool, bool)> = table

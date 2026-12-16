@@ -49,13 +49,14 @@ use crate::plan::smi_fields::{
 use super::analyze::single_non_zst_field_local;
 use super::apply::rewrite_subset_interns;
 use super::scan::{
-    bits_to_flags, collect_interns_map_entry_options, flags_to_bits,
-    is_representation_opaque_runtime, reachable_mir_blocks,
+    bits_to_flags, collect_interns_enum_key_shapes, collect_interns_map_entry_options,
+    flags_to_bits, is_representation_opaque_runtime, reachable_mir_blocks,
+    ENUM_SHAPE_V0_SINGLE_IS_0, ENUM_SHAPE_V1_SINGLE_IS_0,
 };
 use super::EnumReprPlan;
 
 /// Wire schema version embedded in [`PartitionReprFacts::to_wire_bytes`].
-pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 2;
+pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 3;
 
 const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -260,8 +261,10 @@ pub struct PartitionReprFacts {
     pub pod_flat_reinterp_ops: Vec<(PodReinterpKind, TypeId, TypeId)>,
     /// True if any item in this partition carries an attribute-discovered chunk linkage.
     pub has_discovered_chunk: bool,
-    /// Item names or `refs` in this partition colliding with `$sn` / `$sn$*`.
+    /// Item names or `refs` in this partition colliding with `$sn` or `$er`.
     pub taken_sentinel_names: Vec<String>,
+    /// `(enum_ty, shape_bits)` tuple-field JS key shapes for eligible enums in this partition.
+    pub enum_key_shapes: Vec<(TypeId, u8)>,
 }
 
 // Tuple wire shapes serialized via `postcard` without requiring `serde` directly in `mires-link`.
@@ -305,7 +308,7 @@ type WireCrossBlock = (
     Vec<WireDeferredOpaque>,
 );
 type WirePodBlock = (bool, Vec<u32>, Vec<u32>, Vec<(u8, u32, u32)>);
-type WireMetaBlock = (bool, Vec<String>);
+type WireMetaBlock = (bool, Vec<String>, Vec<(u32, u8)>);
 type WirePartitionReprFacts = (
     u32,
     WireTypesBlock,
@@ -335,7 +338,7 @@ type WireCrossBlockRef<'a> = (
     Vec<WireDeferredSig>,
     Vec<WireDeferredOpaqueRef<'a>>,
 );
-type WireMetaBlockRef<'a> = (bool, &'a [String]);
+type WireMetaBlockRef<'a> = (bool, &'a [String], Vec<(u32, u8)>);
 type WirePartitionReprFactsRef<'a> = (
     u32,
     WireTypesBlockRef<'a>,
@@ -578,6 +581,12 @@ impl PartitionReprFacts {
             .map(|&(k, a, b)| (k.to_u8(), pool.intern(a), pool.intern(b)))
             .collect();
 
+        let enum_key_shapes: Vec<(u32, u8)> = self
+            .enum_key_shapes
+            .iter()
+            .map(|&(ty, bits)| (pool.intern(ty), bits))
+            .collect();
+
         let wire: WirePartitionReprFactsRef<'_> = (
             PARTITION_REPR_FACTS_SCHEMA,
             (self.descriptors.as_slice(), pool.extra, referenced),
@@ -613,6 +622,7 @@ impl PartitionReprFacts {
             (
                 self.has_discovered_chunk,
                 self.taken_sentinel_names.as_slice(),
+                enum_key_shapes,
             ),
         );
         postcard::to_allocvec(&wire)
@@ -641,7 +651,7 @@ impl PartitionReprFacts {
                     deferred_opaque_raw,
                 ),
                 (conservative_pod_flat, pod_disq_raw, pod_boundary_raw, pod_reinterp_raw),
-                (has_discovered_chunk, taken_sentinel_names),
+                (has_discovered_chunk, taken_sentinel_names, enum_key_shapes_raw),
             ),
             rest,
         ) = postcard::take_from_bytes::<WirePartitionReprFacts>(bytes).ok()?;
@@ -730,6 +740,10 @@ impl PartitionReprFacts {
             ))
         })?;
 
+        let enum_key_shapes = try_map_vec(enum_key_shapes_raw, |(i, bits)| {
+            Some((resolver.resolve(i)?, bits))
+        })?;
+
         Some(Self {
             referenced_types,
             descriptors,
@@ -756,6 +770,7 @@ impl PartitionReprFacts {
             pod_flat_reinterp_ops,
             has_discovered_chunk,
             taken_sentinel_names,
+            enum_key_shapes,
         })
     }
 }
@@ -825,7 +840,16 @@ fn name_hash(name: &str) -> Hash128 {
 }
 
 fn is_sentinel_collision_name(name: &str) -> bool {
-    name == "$sn" || name.starts_with("$sn$")
+    for prefix in ["$sn", "$er"] {
+        if name == prefix
+            || name
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('$'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn peel_local_complete(mut ty: TypeId, local: &TypeTable) -> (TypeId, bool) {
@@ -2657,8 +2681,10 @@ where
     fn finish(mut self, smi: SmiScanState) -> PartitionReprFacts {
         let (smi_high_bit_structs, smi_bad_fields) = smi.into_parts();
         let mut all_map_entry_options: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
+        let mut all_enum_key_shapes: BTreeMap<TypeId, u8> = BTreeMap::new();
         for &interns in &self.interns_list {
             collect_interns_map_entry_options(interns, &mut all_map_entry_options);
+            collect_interns_enum_key_shapes(interns, &mut all_enum_key_shapes);
         }
         let needed_types = self.collect_needed_types(
             &smi_high_bit_structs,
@@ -2670,6 +2696,7 @@ where
                 self.map_entry_options.insert((val_ty, opt_ty));
             }
         }
+        all_enum_key_shapes.retain(|ty, v| *v != 0 && needed_types.contains(ty));
         self.extract_needed_descriptor_facts(&needed_types);
 
         PartitionReprFacts {
@@ -2725,6 +2752,7 @@ where
             pod_flat_reinterp_ops: self.pod_flat_reinterp_ops.into_iter().collect(),
             has_discovered_chunk: self.has_discovered_chunk,
             taken_sentinel_names: self.taken_sentinel_names.into_iter().collect(),
+            enum_key_shapes: all_enum_key_shapes.into_iter().collect(),
         }
     }
 }
@@ -2905,6 +2933,7 @@ const BIT_NEWTYPE_PINNED: u16 = 1 << 10;
 const BITS_ALL_VALID: u16 = (1 << 11) - 1;
 const BITS_ENUM_PINNED: u16 = BIT_EXPORTED | BIT_HOST_BOUNDARY | BIT_REPR_C | BIT_UNLOWERED_REF;
 const BITS_BOUNDARY_WALK: u16 = BIT_EXPORTED | BIT_HOST_BOUNDARY | BIT_UNLOWERED_REF;
+const BITS_SMI_DISQUALIFIED: u16 = BITS_ENUM_PINNED | BIT_STATIC_INIT | BIT_TRANSMUTED;
 
 #[inline]
 const fn wire_bits_to_u16(bits: u32) -> u16 {
@@ -3363,6 +3392,7 @@ struct MergedReprFacts<'a> {
     pod_reinterp_ops: FastSet<(u8, TypeId, TypeId)>,
     any_discovered_chunk: bool,
     taken_sentinel_names: BTreeSet<&'a str>,
+    enum_key_shapes: FastMap<TypeId, u8>,
     any_deferred_sig: bool,
     any_static_paths: bool,
 }
@@ -3404,6 +3434,7 @@ impl<'a> MergedReprFacts<'a> {
             pod_reinterp_ops: FastSet::default(),
             any_discovered_chunk: false,
             taken_sentinel_names: BTreeSet::new(),
+            enum_key_shapes: FastMap::default(),
             any_deferred_sig: false,
             any_static_paths: false,
         }
@@ -3479,6 +3510,16 @@ impl<'a> MergedReprFacts<'a> {
         self.any_discovered_chunk |= part.has_discovered_chunk;
         self.taken_sentinel_names
             .extend(part.taken_sentinel_names.iter().map(String::as_str));
+        for &(ty, shape) in &part.enum_key_shapes {
+            self.enum_key_shapes
+                .entry(ty)
+                .and_modify(|prev| {
+                    if *prev != shape {
+                        *prev = 0;
+                    }
+                })
+                .or_insert(shape);
+        }
         self.any_deferred_sig |=
             !part.deferred_sig_queries.is_empty() || !part.deferred_opaque_markers.is_empty();
         self.any_static_paths |= !part.static_path_refs.is_empty();
@@ -3548,6 +3589,16 @@ impl<'a> MergedReprFacts<'a> {
         }
         self.any_discovered_chunk |= other.any_discovered_chunk;
         self.taken_sentinel_names.extend(other.taken_sentinel_names);
+        for (ty, shape) in other.enum_key_shapes {
+            self.enum_key_shapes
+                .entry(ty)
+                .and_modify(|prev| {
+                    if *prev != shape {
+                        *prev = 0;
+                    }
+                })
+                .or_insert(shape);
+        }
         self.any_deferred_sig |= other.any_deferred_sig;
         self.any_static_paths |= other.any_static_paths;
     }
@@ -3852,6 +3903,73 @@ fn select_smi_fields_via_subset(
     }
     let smi = SmiScanState::from_parts_peeled(high_bit_structs, bad_fields, &subset_types);
     smi.select(&subset_types, &subset_audit)
+}
+
+fn select_split_i64_fields_dense(
+    graph: &DenseTypeGraph<'_>,
+    audit: &DenseAudit,
+    bad_fields: &FastSet<(TypeId, u32)>,
+) -> BTreeSet<(TypeId, u32)> {
+    let peeled_bad: FastSet<(TypeId, u32)> = bad_fields
+        .iter()
+        .map(|&(ty, field)| (graph.peel(ty), field))
+        .collect();
+    let mut out = BTreeSet::new();
+    for idx in 0..graph.len() {
+        let id = graph.ids[idx];
+        let desc = graph.desc(idx as u32);
+        if desc.js.peeled != id
+            || audit.intersects_idx(idx as u32, BITS_SMI_DISQUALIFIED)
+            || desc.abi() == NominalAbi::C
+            || desc.boundary() != PinnedBoundary::None
+            || desc.boundary_kind() != BoundaryKind::None
+            || desc.candidate().is_special_repr()
+            || desc.js.transparent.is_some()
+            || desc.js.crosses_transparent_union
+            || desc.js.unsized_tail.is_some()
+            || !desc.layout.is_sized()
+            || desc.layout.is_zst()
+        {
+            continue;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        if fields.is_empty() {
+            continue;
+        }
+        let mut candidates: Vec<u32> = Vec::new();
+        for (fi, field) in fields.iter().enumerate() {
+            if matches!(field.key, FieldKey::Transparent) {
+                continue;
+            }
+            let Some(fdesc) = graph.get(field.ty) else {
+                continue;
+            };
+            if matches!(
+                fdesc.kind,
+                TypeKind::Integer {
+                    width: mires_object::jir::types::IntWidth::W64,
+                    ..
+                }
+            ) && !peeled_bad.contains(&(id, fi as u32))
+            {
+                candidates.push(fi as u32);
+            }
+        }
+        if !candidates.is_empty()
+            && fields.len() + candidates.len() <= crate::plan::smi_fields::SPLIT_I64_MAX_KEYS
+        {
+            for fi in candidates {
+                out.insert((id, fi));
+            }
+        }
+    }
+    out
 }
 
 fn select_newtype_erasures_dense(
@@ -4179,14 +4297,33 @@ fn apply_newtype_erasures_dense(
     }
 }
 
-struct DenseNicheCandidate {
-    depth: u32,
-    idx: u32,
-    none_variant: u32,
-    some_variant: u32,
-    some_field: u32,
-    payload_ty: TypeId,
-    single_inhabited_untagged: bool,
+enum DensePassBCandidate {
+    Niche {
+        depth: u32,
+        idx: u32,
+        none_variant: u32,
+        some_variant: u32,
+        some_field: u32,
+        payload_ty: TypeId,
+        single_inhabited_untagged: bool,
+    },
+    ErrBox {
+        depth: u32,
+        idx: u32,
+        ok_variant: u32,
+        ok_field: u32,
+        ok_ty: TypeId,
+        err_variant: u32,
+        err_field: u32,
+    },
+}
+
+impl DensePassBCandidate {
+    const fn sort_key(&self) -> (u32, u32) {
+        match *self {
+            Self::Niche { depth, idx, .. } | Self::ErrBox { depth, idx, .. } => (depth, idx),
+        }
+    }
 }
 
 fn transparent_enum_depth_dense(mut ty: TypeId, graph: &DenseTypeGraph<'_>) -> u32 {
@@ -4258,11 +4395,33 @@ fn may_inhabit_null_dense(
         ) {
             return true;
         }
-        if matches!(
-            decisions[idx as usize],
-            Some(SpecializedEnumRepr::NullNiche { .. } | SpecializedEnumRepr::SentinelNiche { .. })
-        ) {
-            return true;
+        match decisions[idx as usize] {
+            Some(
+                SpecializedEnumRepr::NullNiche { .. } | SpecializedEnumRepr::SentinelNiche { .. },
+            ) => return true,
+            Some(SpecializedEnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                ..
+            }) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                else {
+                    return true;
+                };
+                let Some(ok_ty) = variants
+                    .get(ok_variant as usize)
+                    .and_then(|v| v.fields.get(ok_field as usize))
+                    .map(|f| f.ty)
+                else {
+                    return true;
+                };
+                ty = ok_ty;
+                continue;
+            }
+            _ => {}
         }
         if let Some(next) = transparent_step(desc) {
             ty = next;
@@ -4350,6 +4509,28 @@ fn may_inhabit_sentinel_none_dense(
                 ty = payload_ty;
                 continue;
             }
+            Some(EnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                ..
+            }) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                else {
+                    return true;
+                };
+                let Some(ok_ty) = variants
+                    .get(ok_variant as usize)
+                    .and_then(|v| v.fields.get(ok_field as usize))
+                    .map(|f| f.ty)
+                else {
+                    return true;
+                };
+                ty = ok_ty;
+                continue;
+            }
             _ => {}
         }
         if let Some(next) = transparent_step(desc) {
@@ -4359,6 +4540,217 @@ fn may_inhabit_sentinel_none_dense(
         return false;
     }
     true
+}
+
+fn may_inhabit_err_box_dense(
+    mut ty: TypeId,
+    graph: &DenseTypeGraph<'_>,
+    audit: &DenseAudit,
+    decisions: &[Option<SpecializedEnumRepr>],
+) -> bool {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
+        let Some(idx) = graph.idx_of(ty) else {
+            return true;
+        };
+        let desc = graph.desc(idx);
+        if desc.boundary() != PinnedBoundary::None {
+            return true;
+        }
+        if desc.js.transparent.is_some() && audit.has_idx(idx, BIT_HOST_BOUNDARY) {
+            return true;
+        }
+        if desc.js.crosses_transparent_union
+            || matches!(
+                desc.kind,
+                TypeKind::Opaque
+                    | TypeKind::Foreign(_)
+                    | TypeKind::Never
+                    | TypeKind::Adt {
+                        kind: AdtKind::Union { .. },
+                        ..
+                    }
+            )
+        {
+            return true;
+        }
+        match effective_repr_dense(idx, desc, decisions) {
+            Some(EnumRepr::ErrBox { .. }) => return true,
+            Some(EnumRepr::NullNiche { some_variant, .. }) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                else {
+                    return true;
+                };
+                let Some(payload_ty) = variants
+                    .get(some_variant as usize)
+                    .and_then(|v| v.fields.first())
+                    .map(|f| f.ty)
+                else {
+                    return true;
+                };
+                ty = payload_ty;
+                continue;
+            }
+            Some(EnumRepr::SentinelNiche {
+                some_variant,
+                some_field,
+                ..
+            }) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                else {
+                    return true;
+                };
+                let Some(payload_ty) = variants
+                    .get(some_variant as usize)
+                    .and_then(|v| v.fields.get(some_field as usize))
+                    .map(|f| f.ty)
+                else {
+                    return true;
+                };
+                ty = payload_ty;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(next) = transparent_step(desc) {
+            ty = next;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn ok_payload_is_monomorphic_for_err_box_dense(
+    mut ty: TypeId,
+    graph: &DenseTypeGraph<'_>,
+    decisions: &[Option<SpecializedEnumRepr>],
+) -> bool {
+    const MAX_DEPTH: usize = 32;
+    let mut seen = TypeCycleGuard::default();
+    let mut depth = 0usize;
+    while depth < MAX_DEPTH && seen.insert(ty) {
+        depth += 1;
+        let Some(idx) = graph.idx_of(ty) else {
+            return false;
+        };
+        let desc = graph.desc(idx);
+        if let Some(next) = transparent_step(desc) {
+            ty = next;
+            continue;
+        }
+        if desc.js.peeled != ty {
+            ty = desc.js.peeled;
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Opaque
+            | TypeKind::Foreign(_)
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            } => return false,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Tuple(_)
+            | TypeKind::Closure { .. }
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            } => return true,
+            TypeKind::Pattern(base) => {
+                ty = *base;
+                continue;
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if desc.layout.is_zst() {
+                    return true;
+                }
+                match effective_repr_dense(idx, desc, decisions) {
+                    Some(
+                        EnumRepr::Number { .. }
+                        | EnumRepr::Tag { fieldless: true }
+                        | EnumRepr::IntTag { fieldless: true },
+                    ) => return true,
+                    Some(EnumRepr::NullNiche { some_variant, .. }) => {
+                        let Some(payload_ty) = variants
+                            .get(some_variant as usize)
+                            .and_then(|v| v.fields.first())
+                            .map(|f| f.ty)
+                        else {
+                            return false;
+                        };
+                        ty = payload_ty;
+                        continue;
+                    }
+                    Some(EnumRepr::SentinelNiche {
+                        some_variant,
+                        some_field,
+                        ..
+                    }) => {
+                        let Some(payload_ty) = variants
+                            .get(some_variant as usize)
+                            .and_then(|v| v.fields.get(some_field as usize))
+                            .map(|f| f.ty)
+                        else {
+                            return false;
+                        };
+                        ty = payload_ty;
+                        continue;
+                    }
+                    Some(EnumRepr::ErrBox {
+                        ok_variant,
+                        ok_field,
+                        ..
+                    }) => {
+                        let Some(ok_ty) = variants
+                            .get(ok_variant as usize)
+                            .and_then(|v| v.fields.get(ok_field as usize))
+                            .map(|f| f.ty)
+                        else {
+                            return false;
+                        };
+                        ty = ok_ty;
+                        continue;
+                    }
+                    Some(EnumRepr::State) => return false,
+                    Some(
+                        EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false },
+                    )
+                    | None => {
+                        let inhabited_count = variants
+                            .iter()
+                            .filter(|v| !v.fields.iter().any(|f| graph.is_uninhabited(f.ty)))
+                            .count();
+                        return inhabited_count <= 1;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn effective_direct_immutable_dense(
@@ -4445,15 +4837,21 @@ fn effective_direct_immutable_dense(
     false
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dense bottom-up Pass A/B enum selection mirrors select_enum_reprs_with_synthesized"
+)]
 fn select_enum_reprs_dense(
     sentinel_candidate: Option<JsName>,
+    err_box_candidate: Option<JsName>,
+    enum_key_shapes: &FastMap<TypeId, u8>,
     graph: &DenseTypeGraph<'_>,
     audit: &DenseAudit,
 ) -> EnumReprPlan {
     let n = graph.len();
     let mut decisions: Vec<Option<SpecializedEnumRepr>> = vec![None; n];
     let mut candidates: Vec<u32> = Vec::new();
-    let mut niche_candidates: Vec<DenseNicheCandidate> = Vec::new();
+    let mut pass_b_candidates: Vec<DensePassBCandidate> = Vec::new();
 
     for idx_usize in 0..n {
         let idx = idx_usize as u32;
@@ -4502,7 +4900,7 @@ fn select_enum_reprs_dense(
                     graph.single_non_zst_field(&variants[some_idx].fields)
                 {
                     if !graph.is_zst(payload_ty) && !graph.is_uninhabited(payload_ty) {
-                        niche_candidates.push(DenseNicheCandidate {
+                        pass_b_candidates.push(DensePassBCandidate::Niche {
                             depth: transparent_enum_depth_dense(payload_ty, graph),
                             idx,
                             none_variant: none_idx as u32,
@@ -4529,7 +4927,12 @@ fn select_enum_reprs_dense(
             continue;
         };
         let TypeKind::Adt {
-            kind: AdtKind::Enum { variants, .. },
+            kind:
+                AdtKind::Enum {
+                    variants,
+                    result_ok_variant,
+                    ..
+                },
             ..
         } = &desc.kind
         else {
@@ -4549,7 +4952,7 @@ fn select_enum_reprs_dense(
             let niche = if v0_zst {
                 graph
                     .single_non_zst_field(&variants[1].fields)
-                    .map(|(some_field, payload_ty)| DenseNicheCandidate {
+                    .map(|(some_field, payload_ty)| DensePassBCandidate::Niche {
                         depth: transparent_enum_depth_dense(payload_ty, graph),
                         idx,
                         none_variant: 0,
@@ -4561,7 +4964,7 @@ fn select_enum_reprs_dense(
             } else if v1_zst {
                 graph
                     .single_non_zst_field(&variants[0].fields)
-                    .map(|(some_field, payload_ty)| DenseNicheCandidate {
+                    .map(|(some_field, payload_ty)| DensePassBCandidate::Niche {
                         depth: transparent_enum_depth_dense(payload_ty, graph),
                         idx,
                         none_variant: 1,
@@ -4573,10 +4976,48 @@ fn select_enum_reprs_dense(
             } else {
                 None
             };
-            if let Some(cand) = niche {
-                if !graph.is_zst(cand.payload_ty) && !graph.is_uninhabited(cand.payload_ty) {
-                    niche_candidates.push(cand);
+            if let Some(cand @ DensePassBCandidate::Niche { payload_ty, .. }) = niche {
+                if !graph.is_zst(payload_ty) && !graph.is_uninhabited(payload_ty) {
+                    pass_b_candidates.push(cand);
                     continue;
+                }
+            }
+            if !v0_zst && !v1_zst && desc.tag_key().is_none() {
+                if let Some(ok_idx) = result_ok_variant.filter(|&v| v < 2) {
+                    let ok_i = ok_idx as usize;
+                    let err_i = 1 - ok_i;
+                    let err_key_bit = if err_i == 0 {
+                        ENUM_SHAPE_V0_SINGLE_IS_0
+                    } else {
+                        ENUM_SHAPE_V1_SINGLE_IS_0
+                    };
+                    let shape = enum_key_shapes
+                        .get(&graph.ids[idx as usize])
+                        .copied()
+                        .unwrap_or(0);
+                    if (shape & err_key_bit) != 0 {
+                        if let (Some((ok_field, ok_ty)), Some((err_field, err_ty))) = (
+                            graph.single_non_zst_field(&variants[ok_i].fields),
+                            graph.single_non_zst_field(&variants[err_i].fields),
+                        ) {
+                            if !graph.is_zst(ok_ty)
+                                && !graph.is_uninhabited(ok_ty)
+                                && !graph.is_zst(err_ty)
+                                && !graph.is_uninhabited(err_ty)
+                            {
+                                pass_b_candidates.push(DensePassBCandidate::ErrBox {
+                                    depth: transparent_enum_depth_dense(ok_ty, graph),
+                                    idx,
+                                    ok_variant: ok_idx,
+                                    ok_field,
+                                    ok_ty,
+                                    err_variant: err_i as u32,
+                                    err_field,
+                                });
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4584,31 +5025,70 @@ fn select_enum_reprs_dense(
     }
 
     // `idx` is monotonic with `TypeId`, so `(depth, idx)` matches `(depth, id)` identically.
-    niche_candidates.sort_by_key(|c| (c.depth, c.idx));
+    pass_b_candidates.sort_by_key(DensePassBCandidate::sort_key);
     let mut sentinel_count = 0usize;
-    for cand in niche_candidates {
-        let is_vtable_concrete = audit.has_idx(cand.idx, BIT_VTABLE_CONCRETE);
-        if cand.some_field == 0
-            && !may_inhabit_null_dense(cand.payload_ty, graph, audit, &decisions)
-            && (!is_vtable_concrete
-                || payload_is_non_object_primitive_dense(cand.payload_ty, graph, &decisions))
-        {
-            decisions[cand.idx as usize] = Some(SpecializedEnumRepr::NullNiche {
-                none_variant: cand.none_variant,
-                some_variant: cand.some_variant,
-            });
-        } else if !is_vtable_concrete
-            && sentinel_candidate.is_some()
-            && !may_inhabit_sentinel_none_dense(cand.payload_ty, graph, &decisions)
-        {
-            decisions[cand.idx as usize] = Some(SpecializedEnumRepr::SentinelNiche {
-                none_variant: cand.none_variant,
-                some_variant: cand.some_variant,
-                some_field: cand.some_field,
-            });
-            sentinel_count += 1;
-        } else if !cand.single_inhabited_untagged {
-            remaining_tag_enums.push((cand.idx, false));
+    let mut err_box_count = 0usize;
+    for cand in pass_b_candidates {
+        match cand {
+            DensePassBCandidate::Niche {
+                idx,
+                none_variant,
+                some_variant,
+                some_field,
+                payload_ty,
+                single_inhabited_untagged,
+                ..
+            } => {
+                let is_vtable_concrete = audit.has_idx(idx, BIT_VTABLE_CONCRETE);
+                if some_field == 0
+                    && !may_inhabit_null_dense(payload_ty, graph, audit, &decisions)
+                    && (!is_vtable_concrete
+                        || payload_is_non_object_primitive_dense(payload_ty, graph, &decisions))
+                {
+                    decisions[idx as usize] = Some(SpecializedEnumRepr::NullNiche {
+                        none_variant,
+                        some_variant,
+                    });
+                } else if !is_vtable_concrete
+                    && sentinel_candidate.is_some()
+                    && !may_inhabit_sentinel_none_dense(payload_ty, graph, &decisions)
+                {
+                    decisions[idx as usize] = Some(SpecializedEnumRepr::SentinelNiche {
+                        none_variant,
+                        some_variant,
+                        some_field,
+                    });
+                    sentinel_count += 1;
+                } else if !single_inhabited_untagged {
+                    remaining_tag_enums.push((idx, false));
+                }
+            }
+            DensePassBCandidate::ErrBox {
+                idx,
+                ok_variant,
+                ok_field,
+                ok_ty,
+                err_variant,
+                err_field,
+                ..
+            } => {
+                let is_vtable_concrete = audit.has_idx(idx, BIT_VTABLE_CONCRETE);
+                if !is_vtable_concrete
+                    && err_box_candidate.is_some()
+                    && !may_inhabit_err_box_dense(ok_ty, graph, audit, &decisions)
+                    && ok_payload_is_monomorphic_for_err_box_dense(ok_ty, graph, &decisions)
+                {
+                    decisions[idx as usize] = Some(SpecializedEnumRepr::ErrBox {
+                        ok_variant,
+                        ok_field,
+                        err_variant,
+                        err_field,
+                    });
+                    err_box_count += 1;
+                } else {
+                    remaining_tag_enums.push((idx, false));
+                }
+            }
         }
     }
 
@@ -4620,14 +5100,19 @@ fn select_enum_reprs_dense(
     if sentinel_count > 0 {
         plan.sentinel_none = sentinel_candidate;
     }
+    if err_box_count > 0 {
+        plan.err_box_ctor = err_box_candidate;
+    }
     for (idx_usize, &repr_opt) in decisions.iter().enumerate() {
         let Some(repr) = repr_opt else {
             continue;
         };
         let id = graph.ids[idx_usize];
         plan.decisions.insert(id, repr);
-        if matches!(repr, SpecializedEnumRepr::IntTag { fieldless: false })
-            && !audit.has_idx(idx_usize as u32, BIT_MUTATED)
+        if matches!(
+            repr,
+            SpecializedEnumRepr::IntTag { fieldless: false } | SpecializedEnumRepr::ErrBox { .. }
+        ) && !audit.has_idx(idx_usize as u32, BIT_MUTATED)
         {
             let desc = graph.desc(idx_usize as u32);
             if !desc.layout.needs_drop() && desc.tag_key().is_none() {
@@ -4691,6 +5176,7 @@ pub fn solve_repr_plans_from_partition_facts(
         pod_reinterp_ops,
         any_discovered_chunk,
         taken_sentinel_names,
+        enum_key_shapes,
         any_deferred_sig,
         any_static_paths,
     ) = crate::profile::time("repr_solve.merge", || {
@@ -4721,6 +5207,7 @@ pub fn solve_repr_plans_from_partition_facts(
             merged.pod_reinterp_ops,
             merged.any_discovered_chunk,
             taken_sentinel_names,
+            merged.enum_key_shapes,
             merged.any_deferred_sig,
             merged.any_static_paths,
         )
@@ -4849,7 +5336,14 @@ pub fn solve_repr_plans_from_partition_facts(
 
     // Phase ordering matches monolithic `specialize_table` verbatim.
     let enum_plan = crate::profile::time("repr_solve.select", || {
-        // 1. Smi selection (pre-newtype-erasure).
+        // 1. Smi & split-i64 field selection (pre-newtype-erasure).
+        let mut split_i64_fields = if crate::opt::pass_config::PassConfig::from_opts(opts)
+            .group_enabled(crate::opt::pass_config::PassGroup::I64Pair)
+        {
+            select_split_i64_fields_dense(&graph, &audit, &smi_bad_fields)
+        } else {
+            BTreeSet::new()
+        };
         let mut smi_u32_fields =
             select_smi_fields_via_subset(&graph, &audit, smi_high_bit_structs, smi_bad_fields);
 
@@ -4858,18 +5352,29 @@ pub fn solve_repr_plans_from_partition_facts(
         if !newtype_erasures.is_empty() {
             apply_newtype_erasures_dense(&mut graph, &newtype_erasures);
             smi_u32_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
+            split_i64_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
         }
 
-        // 3. Bottom-up enum representation selection with deterministic sentinel allocation.
+        // 3. Bottom-up enum representation selection with deterministic sentinel/ctor allocation.
         let is_chunked = !opts.chunks().is_empty()
             || (!matches!(opts.module.discover_chunks, DiscoverChunks::Off)
                 && any_discovered_chunk);
         let sentinel_candidate = (!is_chunked)
             .then(|| find_suffixed("$sn", &taken_sentinel_names))
             .flatten();
-        let mut enum_plan = select_enum_reprs_dense(sentinel_candidate, &graph, &audit);
+        let err_box_candidate = (!is_chunked)
+            .then(|| find_suffixed("$er", &taken_sentinel_names))
+            .flatten();
+        let mut enum_plan = select_enum_reprs_dense(
+            sentinel_candidate,
+            err_box_candidate,
+            &enum_key_shapes,
+            &graph,
+            &audit,
+        );
         enum_plan.newtype_erasures = newtype_erasures;
         enum_plan.smi_u32_fields = smi_u32_fields;
+        enum_plan.split_i64_fields = split_i64_fields;
         enum_plan
     });
 
@@ -5448,6 +5953,11 @@ pub fn hash_partition_repr_slice(
         .first()
         .zip(enum_plan.smi_u32_fields.last())
         .map(|(&(lo, _), &(hi, _))| (lo, hi));
+    let split_i64_bounds = enum_plan
+        .split_i64_fields
+        .first()
+        .zip(enum_plan.split_i64_fields.last())
+        .map(|(&(lo, _), &(hi, _))| (lo, hi));
     let pod_bounds = pod_layouts
         .first_key_value()
         .zip(pod_layouts.last_key_value())
@@ -5457,9 +5967,10 @@ pub fn hash_partition_repr_slice(
         && nt_bounds.is_none()
         && imm_bounds.is_none()
         && smi_bounds.is_none()
+        && split_i64_bounds.is_none()
         && pod_bounds.is_none()
     {
-        hasher.write(&[6, 0]);
+        hasher.write(&[6, 0, 8, 0, 9, 0]);
         return;
     }
 
@@ -5476,6 +5987,7 @@ pub fn hash_partition_repr_slice(
     };
 
     let mut uses_sentinel = false;
+    let mut uses_err_box = false;
 
     for &ty in ref_types {
         if let Some((lo, hi)) = dec_bounds {
@@ -5506,6 +6018,19 @@ pub fn hash_partition_repr_slice(
                             hasher.write(&some_variant.to_le_bytes());
                             hasher.write(&some_field.to_le_bytes());
                         }
+                        SpecializedEnumRepr::ErrBox {
+                            ok_variant,
+                            ok_field,
+                            err_variant,
+                            err_field,
+                        } => {
+                            uses_err_box = true;
+                            hasher.write(&[4]);
+                            hasher.write(&ok_variant.to_le_bytes());
+                            hasher.write(&ok_field.to_le_bytes());
+                            hasher.write(&err_variant.to_le_bytes());
+                            hasher.write(&err_field.to_le_bytes());
+                        }
                     }
                 }
             }
@@ -5533,6 +6058,16 @@ pub fn hash_partition_repr_slice(
             if ty >= lo && ty <= hi {
                 for &(_, field_idx) in enum_plan.smi_u32_fields.range((ty, 0)..=(ty, u32::MAX)) {
                     hasher.write(&[4]);
+                    hasher.write(&ty.0.to_le_bytes());
+                    hasher.write(&field_idx.to_le_bytes());
+                }
+            }
+        }
+
+        if let Some((lo, hi)) = split_i64_bounds {
+            if ty >= lo && ty <= hi {
+                for &(_, field_idx) in enum_plan.split_i64_fields.range((ty, 0)..=(ty, u32::MAX)) {
+                    hasher.write(&[7]);
                     hasher.write(&ty.0.to_le_bytes());
                     hasher.write(&field_idx.to_le_bytes());
                 }
@@ -5578,6 +6113,21 @@ pub fn hash_partition_repr_slice(
     hasher.write(&[6]);
     if uses_sentinel {
         match &enum_plan.sentinel_none {
+            Some(name) => {
+                hasher.write(&[1]);
+                let bytes = name.as_str().as_bytes();
+                hasher.write(&(bytes.len() as u32).to_le_bytes());
+                hasher.write(bytes);
+            }
+            None => hasher.write(&[0]),
+        }
+    } else {
+        hasher.write(&[0]);
+    }
+
+    hasher.write(&[8]);
+    if uses_err_box {
+        match &enum_plan.err_box_ctor {
             Some(name) => {
                 hasher.write(&[1]);
                 let bytes = name.as_str().as_bytes();
@@ -7171,6 +7721,7 @@ mod tests {
             ],
             has_discovered_chunk: true,
             taken_sentinel_names: vec!["$sn".to_owned()],
+            enum_key_shapes: vec![(TypeId(2), ENUM_SHAPE_V1_SINGLE_IS_0)],
         };
 
         let bytes = facts.to_wire_bytes();

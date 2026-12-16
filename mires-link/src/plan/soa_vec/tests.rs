@@ -820,7 +820,7 @@ fn rejects_needs_drop_and_interior_mutability_and_pinned_boundary() {
 fn rejects_stack_ref_escape_and_unsizing_and_raw_parts_and_export_and_escaping_bool() {
     let heap = enabled_heap(None);
 
-    // 1. Stack `&Node` borrow (non-SoA `&T`)
+    // 1a. Standalone stack `&Node` / `&mut Node` borrow on a local cell IS accepted (1-elem SoaCols).
     {
         let mut f = build_node_fixture();
         let mut func = build_clean_func(&mut f);
@@ -845,10 +845,71 @@ fn rejects_stack_ref_escape_and_unsizing_and_raw_parts_and_export_and_escaping_b
             },
             origin: OriginId(0),
         });
+        assert!(!run_plan(func, f.interns, &speed_opts(), &heap, true).is_empty());
+    }
+
+    // 1b. Non-empty field-projected `&outer.node` (taking `&T` into a field of an outer struct)
+    //     is STILL rejected because `outer` keeps plain JS object layout.
+    {
+        let mut f = build_node_fixture();
+        let s_outer = f.interns.intern_str("Outer");
+        let s_n = f.interns.intern_str("n");
+        let t_outer = TypeId(100);
+        let outer_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_n),
+            ty: f.t_node,
+            offset: 0,
+        }];
+        let mut outer_d = TypeDescriptor {
+            id: t_outer,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 777,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_outer,
+                    fields: outer_fields.clone(),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
+            js: base_facts(t_outer),
+        };
+        outer_d.js.is_indirect = true;
+        outer_d.js.fields = outer_fields;
+        f.interns.types.insert(outer_d);
+        let mut func = build_clean_func(&mut f);
+        let c = crate::jir::repr::CellId(func.cells.len() as u32);
+        func.cells.push(crate::jir::repr::CellDef {
+            ty: t_outer,
+            boxed: false,
+            origin: OriginId(0),
+        });
+        let res = ValueId(func.values.len() as u32);
+        func.values.push(crate::jir::repr::ValueDef {
+            ty: f.t_ref_node,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        func.blocks[RBlockId(0)].plain_ops.push(Op {
+            result: Some(res),
+            kind: OpKind::BorrowView {
+                root: Root::Cell(c),
+                path: vec![Proj::Field {
+                    field: 0,
+                    ty: f.t_node,
+                }],
+                mutable: false,
+            },
+            origin: OriginId(0),
+        });
         assert!(run_plan(func, f.interns, &speed_opts(), &heap, true).is_empty());
     }
 
-    // 2. Array-to-slice unsizing `[Node; 2] -> &[Node]`
+    // 2a. Array-to-slice unsizing `&[Node; 2] -> &[Node]` IS accepted (`[T; N]` uses SoaCols).
     {
         let mut f = build_node_fixture();
         let mut func = build_clean_func(&mut f);
@@ -871,6 +932,59 @@ fn rejects_stack_ref_escape_and_unsizing_and_raw_parts_and_export_and_escaping_b
                 v: arr_v,
                 from: f.t_ref_arr2_node,
                 to: f.t_ref_slice,
+            },
+            origin: OriginId(0),
+        });
+        assert!(!run_plan(func, f.interns, &speed_opts(), &heap, true).is_empty());
+    }
+
+    // 2b. Direct trait-object unsizing `&Node -> &dyn Trait` is STILL rejected.
+    {
+        let mut f = build_node_fixture();
+        let t_dyn = TypeId(101);
+        let t_ref_dyn = TypeId(102);
+        f.interns.types.insert(TypeDescriptor {
+            id: t_dyn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: None,
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: base_facts(t_dyn),
+        });
+        let mut ref_dyn_d = TypeDescriptor {
+            id: t_ref_dyn,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_dyn,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_ref_dyn),
+        };
+        ref_dyn_d.js.pointer_form = Some(PointerForm::FatTail);
+        f.interns.types.insert(ref_dyn_d);
+        let mut func = build_clean_func(&mut f);
+        let node_ref_v = ValueId(func.values.len() as u32);
+        func.values.push(crate::jir::repr::ValueDef {
+            ty: f.t_ref_node,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        let res = ValueId(func.values.len() as u32);
+        func.values.push(crate::jir::repr::ValueDef {
+            ty: t_ref_dyn,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        func.blocks[RBlockId(0)].plain_ops.push(Op {
+            result: Some(res),
+            kind: OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: node_ref_v,
+                from: f.t_ref_node,
+                to: t_ref_dyn,
             },
             origin: OriginId(0),
         });
@@ -3466,4 +3580,121 @@ fn non_intercepted_standard_vec_call_delegates_to_audited_callee_body() {
         soa_missing.get(&f.interns.types, f.t_node).is_none(),
         "callee missing from effective_live must disqualify fail-closed"
     );
+}
+
+#[test]
+fn soa_v2_accepts_internal_repr_c_boxed_slice_and_rejects_box_t_custom_alloc_and_subslice() {
+    let heap = enabled_heap(None);
+    let opts = speed_opts();
+
+    // 1. Internal `#[repr(C)]` flat struct (not host-boundary/UnsafeCell) is accepted.
+    {
+        let mut f = build_node_fixture();
+        if let Some(d) = f.interns.types.get_mut(f.t_node) {
+            if let TypeKind::Adt { meta, .. } = &mut d.kind {
+                meta.abi = NominalAbi::C;
+            }
+        }
+        let func = build_clean_func(&mut f);
+        let soa = run_plan(func, f.interns, &opts, &heap, true);
+        assert!(
+            !soa.is_empty(),
+            "internal #[repr(C)] struct must be SoA-eligible"
+        );
+    }
+
+    // 2. `Box<[Node], Global>` is accepted, while `Box<Node, Global>` and `Box<[Node], Custom>`
+    //    are rejected fail-closed.
+    for (label, inner_is_slice, alloc, expect_selected) in [
+        ("Box<[Node], Global>", true, AllocatorIdentity::Global, true),
+        ("Box<Node, Global>", false, AllocatorIdentity::Global, false),
+        (
+            "Box<[Node], Custom>",
+            true,
+            AllocatorIdentity::Custom,
+            false,
+        ),
+    ] {
+        let mut f = build_node_fixture();
+        let s_box = f.interns.intern_str("Box");
+        let t_box = TypeId(200);
+        let mut box_d = TypeDescriptor {
+            id: t_box,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 901,
+                },
+                args: vec![if inner_is_slice { f.t_slice } else { f.t_node }],
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: Vec::new(),
+                },
+                meta: mires_object::jir::types::AdtMeta {
+                    candidate: RepresentationCandidate::Box,
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    allocator: alloc,
+                    iterator: IteratorIdentity::None,
+                    ..mires_object::jir::types::AdtMeta::default()
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_box),
+        };
+        box_d.js.pointer_form = Some(if inner_is_slice {
+            PointerForm::FatSlice
+        } else {
+            PointerForm::Thin
+        });
+        f.interns.types.insert(box_d);
+        let mut func = build_clean_func(&mut f);
+        func.values.push(crate::jir::repr::ValueDef {
+            ty: t_box,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        let soa = run_plan(func, f.interns, &opts, &heap, true);
+        assert_eq!(
+            !soa.is_empty(),
+            expect_selected,
+            "{label}: expected selected={expect_selected}"
+        );
+    }
+
+    // 3. Non-full `Proj::Subslice` on `[Node; 2]` (`arr[1..2]`) must disqualify fail-closed.
+    {
+        let mut f = build_node_fixture();
+        let mut func = build_clean_func(&mut f);
+        let c = crate::jir::repr::CellId(func.cells.len() as u32);
+        func.cells.push(crate::jir::repr::CellDef {
+            ty: f.t_arr2_node,
+            boxed: false,
+            origin: OriginId(0),
+        });
+        let res = ValueId(func.values.len() as u32);
+        func.values.push(crate::jir::repr::ValueDef {
+            ty: f.t_ref_arr2_node,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        func.blocks[RBlockId(0)].plain_ops.push(Op {
+            result: Some(res),
+            kind: OpKind::BorrowView {
+                root: Root::Cell(c),
+                path: vec![Proj::Subslice {
+                    from: 1,
+                    to: 2,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            origin: OriginId(0),
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true).is_empty(),
+            "non-full Subslice on SoA [T; N] must disqualify fail-closed"
+        );
+    }
 }

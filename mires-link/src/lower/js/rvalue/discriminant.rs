@@ -175,6 +175,15 @@ impl<'a> JsCx<'a> {
                 "SetDiscriminant of an out-of-range niche enum variant",
             ));
         }
+        if let Some((ok_variant, _, err_variant, _)) = repr.err_box_variants() {
+            if variant == ok_variant || variant == err_variant {
+                return Ok(Vec::new());
+            }
+            return Err(decline(
+                OpClass::Statement,
+                "SetDiscriminant of an out-of-range ErrBox enum variant",
+            ));
+        }
         let Some(tag) = value::variant_tag(table, self.interns, ty, variant) else {
             return Err(decline(
                 OpClass::Statement,
@@ -191,7 +200,9 @@ impl<'a> JsCx<'a> {
             EnumRepr::Number { .. }
             | EnumRepr::Tag { fieldless: true }
             | EnumRepr::IntTag { fieldless: true } => self.write_place(place, ty, tag),
-            EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. } => unreachable!(),
+            EnumRepr::NullNiche { .. }
+            | EnumRepr::SentinelNiche { .. }
+            | EnumRepr::ErrBox { .. } => unreachable!(),
         }
     }
 

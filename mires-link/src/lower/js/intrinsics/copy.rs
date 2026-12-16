@@ -672,10 +672,21 @@ impl Intrinsic<'_, '_> {
             (src_ep.buf, src_ep.off, src_ep.fallback, Some(src_ep.guard))
         };
 
-        let fast_cond = match src_guard {
+        let mut fast_cond = match src_guard {
             Some(sg) => jsast::binary(BinOp::And, dst_ep.guard, sg),
             None => dst_ep.guard,
         };
+        if self.cx.byte_views.raw_byte_derefs() {
+            fast_cond = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(jsast::id("__rt"), "_opaque_bytes"),
+                    jsast::null(),
+                ),
+                fast_cond,
+            );
+        }
 
         let db = dst_ep.buf;
         let doff = dst_ep.off;

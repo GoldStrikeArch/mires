@@ -1715,3 +1715,107 @@ fn pointer_eq_sroa_blocks_across_calls_closures_and_dynamic_index_writes() {
         )),
     );
 }
+
+#[test]
+fn typed_array_and_seq_tail_sroa_preserve_truncation_and_shadowing() {
+    // 1. Sequence-tail object literal `p = (i = off + k, { re: a[i], im: b[i] })` splits cleanly.
+    let seq_fn = jsast::function(
+        "seq_tail",
+        vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "off".to_owned(),
+            "k".to_owned(),
+        ],
+        vec![
+            Stmt::Lets(vec![("i".to_owned(), None), ("p".to_owned(), None)]),
+            jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                Expr::Seq(vec![
+                    jsast::assign(
+                        AssignTarget::ident("i"),
+                        jsast::binary(BinOp::Add, jsast::id("off"), jsast::id("k")),
+                    ),
+                    jsast::object(vec![
+                        (
+                            "re".to_owned(),
+                            jsast::index(jsast::id("a"), jsast::id("i")),
+                        ),
+                        (
+                            "im".to_owned(),
+                            jsast::index(jsast::id("b"), jsast::id("i")),
+                        ),
+                    ]),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::member(jsast::id("p"), "re"),
+                jsast::member(jsast::id("p"), "im"),
+            ))),
+        ],
+    );
+    let seq_out = split_locals(seq_fn, true).to_string();
+    assert!(
+        !seq_out.contains("{ re:"),
+        "seq-tail object should split:\n{seq_out}"
+    );
+    assert!(seq_out.contains("p$re"), "{seq_out}");
+    assert!(seq_out.contains("p$im"), "{seq_out}");
+
+    // 2. Fixed-length `new Int32Array([x, y])` splits and wraps stores with `| 0`.
+    let ta_fn = jsast::function(
+        "ta_split",
+        vec!["x".to_owned(), "y".to_owned(), "z".to_owned()],
+        vec![
+            Stmt::Let("arr".to_owned(), None),
+            jsast::assign_stmt(
+                AssignTarget::ident("arr"),
+                jsast::new(
+                    jsast::id("Int32Array"),
+                    vec![jsast::array(vec![jsast::id("x"), jsast::id("y")])],
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("arr"), jsast::num(0.0)),
+                jsast::id("z"),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::index(jsast::id("arr"), jsast::num(0.0)),
+                jsast::index(jsast::id("arr"), jsast::num(1.0)),
+            ))),
+        ],
+    );
+    let ta_out = split_locals(ta_fn, true).to_string();
+    assert!(
+        !ta_out.contains("Int32Array"),
+        "Int32Array should split:\n{ta_out}"
+    );
+    assert!(
+        ta_out.contains("z | 0"),
+        "Int32Array store must keep | 0 truncation:\n{ta_out}"
+    );
+
+    // 3. Shadowed `Float64Array` parameter blocks TypedArray scalarization fail-closed.
+    let shadowed_fn = jsast::function(
+        "ta_shadowed",
+        vec!["Float64Array".to_owned(), "x".to_owned()],
+        vec![
+            Stmt::Let("arr".to_owned(), None),
+            jsast::assign_stmt(
+                AssignTarget::ident("arr"),
+                jsast::new(
+                    jsast::id("Float64Array"),
+                    vec![jsast::array(vec![jsast::id("x")])],
+                ),
+            ),
+            Stmt::Return(Some(jsast::index(jsast::id("arr"), jsast::num(0.0)))),
+        ],
+    );
+    let shadowed_out = split_locals(shadowed_fn, true).to_string();
+    assert!(
+        shadowed_out.contains("new Float64Array"),
+        "shadowed Float64Array ctor must not split:\n{shadowed_out}"
+    );
+}

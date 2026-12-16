@@ -111,7 +111,7 @@ pub(crate) struct ThinLtoLowerEnv<'a> {
     pub(crate) pod_flat: &'a PodFlatPlan,
     pub(crate) flat_i64_array: &'a FlatI64ArrayPlan,
     pub(crate) erased_cast_facts: Option<&'a ErasedCastFacts>,
-    pub(crate) sentinel_none: Option<&'a JsName>,
+    pub(crate) enum_repr: &'a EnumReprPlan,
     pub(crate) fat_str: bool,
     pub(crate) track_panic_unwind: bool,
 }
@@ -683,6 +683,17 @@ impl EffectiveHeapState {
                 &plan.enum_repr.smi_u32_fields,
             )
         };
+        self.heap.split_i64_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
+            || plan.enum_repr.split_i64_fields.is_empty()
+        {
+            BTreeSet::new()
+        } else {
+            crate::analysis::heap::filter_split_i64_fields_post_ssa(
+                table,
+                funcs,
+                &plan.enum_repr.split_i64_fields,
+            )
+        };
         self.plain_box_only = solved.analysis.plain_box_only;
         self.has_int_to_ptr = solved.analysis.has_int_to_ptr;
     }
@@ -738,6 +749,17 @@ impl EffectiveHeapState {
                 table,
                 funcs,
                 &plan.enum_repr.smi_u32_fields,
+            )
+        };
+        self.heap.split_i64_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
+            || plan.enum_repr.split_i64_fields.is_empty()
+        {
+            BTreeSet::new()
+        } else {
+            crate::analysis::heap::filter_split_i64_fields_post_ssa(
+                table,
+                funcs,
+                &plan.enum_repr.split_i64_fields,
             )
         };
         self.plain_box_only = analysis.plain_box_only;
@@ -880,7 +902,7 @@ fn run_thin_lto_misses(
             pod_flat: &plan.pod_flat,
             flat_i64_array: &empty_flat_i64_array,
             erased_cast_facts: plan.erased_cast_facts.as_ref(),
-            sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
+            enum_repr: &plan.enum_repr,
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
         };
@@ -942,6 +964,16 @@ fn run_thin_lto_misses(
             &plan.enum_repr.smi_u32_fields,
         );
     }
+    if eff_heap.byte_views.mode() != ByteViewMode::RawByteDerefs
+        && !plan.enum_repr.split_i64_fields.is_empty()
+        && !built_funcs.is_empty()
+    {
+        eff_heap.heap.split_i64_fields = crate::analysis::heap::filter_split_i64_fields_post_ssa(
+            table,
+            &built_funcs,
+            &plan.enum_repr.split_i64_fields,
+        );
+    }
 
     // Whole-program B1 #1: `plan::native_types` (`Box`/`BTreeMap`/`HashMap`) before Phase O so
     // committed `repr.bodies` are excluded from Phase O inlining and refresh `HeapPlan` before
@@ -994,7 +1026,7 @@ fn run_thin_lto_misses(
             pod_flat: &plan.pod_flat,
             flat_i64_array: &empty_flat_i64_array,
             erased_cast_facts: plan.erased_cast_facts.as_ref(),
-            sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
+            enum_repr: &plan.enum_repr,
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
         };
@@ -1155,6 +1187,14 @@ fn run_thin_lto_misses(
                         &plan.enum_repr.smi_u32_fields,
                     );
             }
+            if fat_region.has_added_items() && !plan.enum_repr.split_i64_fields.is_empty() {
+                eff_heap.heap.split_i64_fields =
+                    crate::analysis::heap::filter_split_i64_fields_post_ssa(
+                        table,
+                        &all_refs,
+                        &plan.enum_repr.split_i64_fields,
+                    );
+            }
         } else if !part_pre_abi.is_empty() {
             let compute_one = |entry: &PartitionPreAbi| {
                 let scope: BTreeSet<JsName> = entry.funcs.keys().cloned().collect();
@@ -1174,15 +1214,26 @@ fn run_thin_lto_misses(
     }
     if !run_whole_program_b1
         && eff_heap.byte_views.mode() != ByteViewMode::RawByteDerefs
-        && !plan.enum_repr.smi_u32_fields.is_empty()
+        && (!plan.enum_repr.smi_u32_fields.is_empty()
+            || !plan.enum_repr.split_i64_fields.is_empty())
         && (!part_pre_abi.is_empty() || !extra_pre_abi.is_empty())
     {
         let all_refs = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
-        eff_heap.heap.smi_u32_fields = crate::analysis::heap::filter_smi_u32_fields_post_ssa(
-            table,
-            &all_refs,
-            &plan.enum_repr.smi_u32_fields,
-        );
+        if !plan.enum_repr.smi_u32_fields.is_empty() {
+            eff_heap.heap.smi_u32_fields = crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+                table,
+                &all_refs,
+                &plan.enum_repr.smi_u32_fields,
+            );
+        }
+        if !plan.enum_repr.split_i64_fields.is_empty() {
+            eff_heap.heap.split_i64_fields =
+                crate::analysis::heap::filter_split_i64_fields_post_ssa(
+                    table,
+                    &all_refs,
+                    &plan.enum_repr.split_i64_fields,
+                );
+        }
     }
 
     let passes = PassConfig::from_opts(opts);
@@ -1223,7 +1274,7 @@ fn run_thin_lto_misses(
             pod_flat: &plan.pod_flat,
             flat_i64_array: &flat_i64_array,
             erased_cast_facts: plan.erased_cast_facts.as_ref(),
-            sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
+            enum_repr: &plan.enum_repr,
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
         };
@@ -1344,6 +1395,7 @@ fn run_thin_lto_misses(
     // diverged on link-facade-observable flags from Stage 1's warm-hit plan.
     let post_o_facade_changed = eff_heap.byte_views.mode() != plan.byte_views.mode()
         || eff_heap.heap.typed_heap_mode != plan.heap.typed_heap_mode
+        || eff_heap.heap.world2_mode != plan.heap.world2_mode
         || eff_heap.heap.native_vec_enabled != plan.heap.native_vec_enabled
         || eff_heap.heap.native_string_enabled != plan.heap.native_string_enabled
         || eff_heap.heap.string_capacity_observed != plan.heap.string_capacity_observed
@@ -1356,6 +1408,7 @@ fn run_thin_lto_misses(
         || eff_heap.heap.boxed_non_adt_keys != plan.heap.boxed_non_adt_keys
         || eff_heap.heap.packed_arr_vec_types != plan.heap.packed_arr_vec_types
         || eff_heap.heap.smi_u32_fields != plan.heap.smi_u32_fields
+        || eff_heap.heap.split_i64_fields != plan.heap.split_i64_fields
         || eff_heap.heap.addr_free_ref_params != plan.heap.addr_free_ref_params
         || eff_heap.plain_box_only != plan.plain_box_only
         || eff_heap.has_int_to_ptr != plan.has_int_to_ptr
@@ -1384,7 +1437,7 @@ fn run_thin_lto_misses(
                 pod_flat: &plan.pod_flat,
                 flat_i64_array: &flat_i64_array,
                 erased_cast_facts: effective_erased_cast_facts,
-                sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
+                enum_repr: &plan.enum_repr,
                 fat_str: plan.fat_str,
                 track_panic_unwind: plan.track_panic_unwind,
             },
@@ -1678,7 +1731,12 @@ fn run_whole_program_post_o_refresh(
     }
 
     let post_pruned_drops = crate::profile::time("thin_lto.b1_post_prune_drops", || {
-        crate::opt::prune_drops::run(table, &mut all_funcs, &eff_heap.heap)
+        crate::opt::prune_drops::run_with_extra_noops(
+            table,
+            &mut all_funcs,
+            &eff_heap.heap,
+            &repr.noop_drop_glues,
+        )
     });
     let mut witnesses_failed = 0u32;
     if !post_pruned_drops.is_empty() {
@@ -3812,12 +3870,14 @@ fn plan_and_screen_miss_partitions(
     let opaque_types: Option<BTreeSet<TypeId>> = if committed_native_types.is_empty()
         && plan.pod_flat.is_empty()
         && env.flat_i64_array.is_empty()
+        && env.heap.split_i64_fields.is_empty()
     {
         None
     } else {
         let mut set = committed_native_types.clone();
         set.extend(plan.pod_flat.types());
         set.extend(env.flat_i64_array.types());
+        set.extend(env.heap.split_i64_fields.iter().map(|&(ty, _)| ty));
         Some(set)
     };
 
@@ -4391,8 +4451,8 @@ fn splice_stage3(
     all_bigints: &BTreeSet<String>,
     added_items: &mut bool,
 ) {
-    if enum_repr.sentinel_none.is_some() {
-        for sentinel in enum_repr.sentinel_items() {
+    if enum_repr.has_synthesized_items() {
+        for sentinel in enum_repr.synthesized_items() {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 table.entry(sentinel.name.clone())
             {

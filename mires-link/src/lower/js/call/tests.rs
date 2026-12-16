@@ -266,12 +266,14 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         raw_field_projected_defs: BTreeSet::new(),
         raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::from([vec_obj]),
         fat_str: false,
         identity_free_array_params: std::collections::BTreeMap::new(),
         addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: crate::analysis::heap::World2Mode::Off,
     };
 
     let std_call = |res, op, args, name| Op {

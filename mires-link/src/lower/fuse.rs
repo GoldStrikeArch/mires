@@ -590,6 +590,9 @@ pub fn plan(
     if planner.has_switch {
         planner.scrutinees();
     }
+    if opts.is_optimized() && table.err_box_ctor().is_some() {
+        planner.detect_reuse_err();
+    }
     planner.finish()
 }
 
@@ -2139,6 +2142,25 @@ impl<'a> Planner<'a> {
         {
             return false;
         }
+        // Do not inline an effectful producer into a dead (zero-use) or ZST value-producing
+        // consumer (`let _ = ManuallyDrop::new(arc.clone())`): the consumer may be unnamed/omitted
+        // at emission time, and keeping the effectful producer standalone avoids allocating a dead
+        // wrapper object solely to execute the side effect.
+        if purity == Purity::Effect {
+            if let Some(use_op) = use_
+                .site
+                .op_index()
+                .and_then(|pos| self.func.blocks[use_.block].op(pos))
+            {
+                if let Some(u_res) = use_op.result {
+                    if self.uses[u_res.0 as usize].is_empty()
+                        || self.table.is_zst(self.func.values[u_res].ty)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         if self.requires_captured_operand(result, &use_, purity) {
             return false;
         }
@@ -2698,6 +2720,7 @@ impl<'a> Planner<'a> {
                         | EnumRepr::IntTag { .. }
                         | EnumRepr::NullNiche { .. }
                         | EnumRepr::SentinelNiche { .. }
+                        | EnumRepr::ErrBox { .. }
                 )
             ) {
                 continue;
@@ -2748,6 +2771,190 @@ impl<'a> Planner<'a> {
                     tag_enum,
                 },
             );
+        }
+    }
+
+    /// Identifies `ErrBox` `Err(e)` constructions (`Aggregate(Result<B, E>, err_variant, [e])`)
+    /// whose payload was extracted directly from another `ErrBox` (`Field(src, Some(src_err), 0)`)
+    /// so JS lowering can reuse `src` directly without allocating a fresh `new $er(e)` on `?`.
+    fn detect_reuse_err(&mut self) {
+        for block in &self.func.blocks {
+            for op in &block.plain_ops {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                let OpKind::Aggregate {
+                    ty,
+                    variant,
+                    active_field: None,
+                    fields,
+                } = &op.kind
+                else {
+                    continue;
+                };
+                if fields.len() != 1 {
+                    continue;
+                }
+                if self
+                    .table
+                    .get(*ty)
+                    .is_none_or(|d| d.js.transparent.is_some())
+                {
+                    continue;
+                }
+                let Some(EnumRepr::ErrBox {
+                    err_variant,
+                    err_field: 0,
+                    ..
+                }) = self.table.enum_repr(*ty)
+                else {
+                    continue;
+                };
+                if *variant != err_variant {
+                    continue;
+                }
+                let payload = fields[0];
+                let mut cur = payload;
+                let mut chain_single_use = true;
+                for _ in 0..8 {
+                    if self.uses[cur.0 as usize].len() != 1 {
+                        chain_single_use = false;
+                    }
+                    let Some(Def::Op(b, idx)) = self.defs.get(cur.0 as usize).copied().flatten()
+                    else {
+                        break;
+                    };
+                    match self.func.blocks[b].op(idx as usize).map(|o| &o.kind) {
+                        Some(OpKind::Move(inner) | OpKind::Copy(inner)) => cur = *inner,
+                        Some(OpKind::Aggregate {
+                            ty: agg_ty,
+                            variant: agg_v,
+                            active_field: None,
+                            fields: agg_fields,
+                        }) => {
+                            let agg_peeled = self.table.peeled(*agg_ty);
+                            if let Some((_, some_v, some_f)) = self
+                                .table
+                                .enum_repr(agg_peeled)
+                                .and_then(EnumRepr::niche_variants)
+                            {
+                                if *agg_v == some_v {
+                                    if let Some(&inner) = agg_fields.get(some_f as usize) {
+                                        cur = inner;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(tf) = self.table.transparent_field(*agg_ty) {
+                                if let Some(&inner) = agg_fields.get(tf.field as usize) {
+                                    cur = inner;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        Some(OpKind::Field {
+                            base,
+                            variant: fv,
+                            field: ff,
+                        }) => {
+                            let base_ty = self.func.values[*base].ty;
+                            if self
+                                .table
+                                .field(base_ty, *fv, *ff)
+                                .is_some_and(|fd| fd.key == FieldKey::Transparent)
+                            {
+                                cur = *base;
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                let extracted = cur;
+                let Some(Def::Op(ext_block, ext_idx)) =
+                    self.defs.get(extracted.0 as usize).copied().flatten()
+                else {
+                    continue;
+                };
+                let Some(OpKind::Field {
+                    base: src,
+                    variant: Some(src_v),
+                    field: src_f,
+                }) = self.func.blocks[ext_block]
+                    .op(ext_idx as usize)
+                    .map(|o| &o.kind)
+                else {
+                    continue;
+                };
+                let src = *src;
+                if self.is_inline(src) || self.func.values[src].carrier != Carrier::Baseline {
+                    continue;
+                }
+                let src_peeled = self.table.peeled(self.func.values[src].ty);
+                let Some(EnumRepr::ErrBox {
+                    ok_variant: src_ok_v,
+                    err_variant: src_err_v,
+                    err_field: src_err_f,
+                    ..
+                }) = self.table.enum_repr(src_peeled)
+                else {
+                    continue;
+                };
+                if *src_v != src_err_v || *src_f != src_err_f {
+                    continue;
+                }
+                if self.table.peeled(self.func.values[extracted].ty)
+                    != self.table.peeled(self.func.values[payload].ty)
+                {
+                    continue;
+                }
+                let both_immutable =
+                    !self.table.needs_clone(src_peeled) && !self.table.needs_clone(*ty);
+                if !both_immutable {
+                    if !chain_single_use || self.uses[extracted.0 as usize].len() != 1 {
+                        continue;
+                    }
+                    let src_uniquely_owned = self.table.needs_clone(src_peeled)
+                        || match self.defs.get(src.0 as usize).copied().flatten() {
+                            Some(Def::Op(sb, si)) => matches!(
+                                self.func.blocks[sb].op(si as usize).map(|o| &o.kind),
+                                Some(OpKind::Call { .. } | OpKind::Aggregate { .. })
+                            ),
+                            _ => false,
+                        };
+                    if !src_uniquely_owned {
+                        continue;
+                    }
+                    let all_uses_non_conflicting = self.uses[src.0 as usize].iter().all(|u| {
+                        let UseSite::Op(op_i) = u.site else {
+                            return false;
+                        };
+                        if u.block == ext_block && op_i == ext_idx {
+                            return true;
+                        }
+                        match self.func.blocks[u.block].op(op_i as usize).map(|o| &o.kind) {
+                            Some(OpKind::Discriminant(b)) if *b == src => true,
+                            Some(OpKind::Field {
+                                base: b,
+                                variant: Some(v),
+                                ..
+                            }) if *b == src && *v == src_ok_v => true,
+                            Some(OpKind::Drop {
+                                root: Root::Value(b),
+                                glue: crate::jir::semantic::DropGlue::None,
+                                ..
+                            }) if *b == src => true,
+                            _ => false,
+                        }
+                    });
+                    if !all_uses_non_conflicting {
+                        continue;
+                    }
+                }
+                self.plan.reuse_err_sources.insert(res, src);
+            }
         }
     }
 

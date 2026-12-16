@@ -42,6 +42,8 @@ enum OpInterception {
     SliceSort,
     /// Default-allocator `Box<T>` drop glue (`BoxDrop`).
     BoxDrop,
+    /// Whole-type `Rc`/`Arc` (`rcfree`) and `RefCell`/`Ref`/`RefMut` (`cell_form`) operations.
+    RcCellOp,
     /// Ordinary standard-library operations not intercepted by any policy mode.
     Ordinary,
 }
@@ -289,6 +291,20 @@ impl InterceptedOpPolicy {
             | S::TypeIdEq
             | S::TypeIdPartialEq
             | S::TypeIdPartialNe => OpInterception::Ordinary,
+
+            S::RcNew
+            | S::RcClone
+            | S::RcDeref
+            | S::RcDrop
+            | S::RefCellNew
+            | S::RefCellBorrow
+            | S::RefCellBorrowMut
+            | S::RefCellIntoInner
+            | S::RefCellGetMut
+            | S::RefCellReplace
+            | S::RefCellRefDeref
+            | S::RefCellRefMutDeref
+            | S::RefCellRefMutDerefMut => OpInterception::RcCellOp,
         }
     }
 
@@ -315,7 +331,7 @@ impl InterceptedOpPolicy {
             }
             OpInterception::NativeVecHook | OpInterception::NativeVecCallSite => self.native_vec,
             OpInterception::FastStrHook => !self.fat_str,
-            OpInterception::Ordinary => false,
+            OpInterception::RcCellOp | OpInterception::Ordinary => false,
         }
     }
 
@@ -336,6 +352,7 @@ impl InterceptedOpPolicy {
             | OpInterception::FormatMachinery
             | OpInterception::SliceSort
             | OpInterception::BoxDrop
+            | OpInterception::RcCellOp
             | OpInterception::Ordinary => false,
         }
     }
@@ -357,6 +374,7 @@ impl InterceptedOpPolicy {
             | OpInterception::FormatMachinery
             | OpInterception::SliceSort
             | OpInterception::BoxDrop
+            | OpInterception::RcCellOp
             | OpInterception::Ordinary => false,
         }
     }

@@ -1954,11 +1954,99 @@ impl<'a> Builder<'a> {
         false
     }
 
+    /// Resolves the type reached after stepping `projections` from `local`'s type.
+    fn projection_prefix_ty(&self, local: LocalId, projections: &[Projection]) -> Option<TypeId> {
+        let mut cur_ty = self.local_ty(local);
+        for proj in projections {
+            match proj {
+                Projection::Field { ty, .. }
+                | Projection::OpaqueCast(ty)
+                | Projection::UnwrapUnsafeBinder(ty) => cur_ty = *ty,
+                Projection::Deref => cur_ty = self.table.pointee(cur_ty)?,
+                Projection::Index(_) | Projection::ConstantIndex { .. } => {
+                    let peeled = self.table.peeled(cur_ty);
+                    cur_ty = match self.table.get(peeled)?.kind {
+                        TypeKind::Array { element, .. } | TypeKind::Slice(element) => element,
+                        _ => return None,
+                    };
+                }
+                Projection::Downcast { .. } => {}
+                Projection::Subslice { .. } => return None,
+            }
+        }
+        Some(cur_ty)
+    }
+
     /// Writes `value` to a place.
     fn write_place(&mut self, place: &Place, value: ValueId) -> Result<(), Decline> {
         if place.projection.is_empty() {
             self.write_bare_local(place.local, value);
             return Ok(());
+        }
+        // Writing the sole non-ZST payload field of an `ErrBox` enum (`((p as Ok).ok_f) = v` or
+        // `((p as Err).err_f) = v`, e.g. from `Result::clone` or MIR enum assembly) replaces the
+        // whole `ErrBox` parent place with the constructed variant (`v` or `new $er(v)`).
+        if place.projection.len() >= 2 {
+            let n = place.projection.len();
+            if let (Projection::Downcast { variant: dv }, Projection::Field { field: df, .. }) =
+                (&place.projection[n - 2], &place.projection[n - 1])
+            {
+                let prefix = &place.projection[..n - 2];
+                if let Some(parent_ty) = self.projection_prefix_ty(place.local, prefix) {
+                    let parent_peeled = self.table.peeled(parent_ty);
+                    if let Some(EnumRepr::ErrBox {
+                        ok_variant,
+                        ok_field,
+                        err_variant,
+                        err_field,
+                    }) = self.table.enum_repr(parent_peeled)
+                    {
+                        let target_field = if *dv == ok_variant && *df == ok_field {
+                            Some(ok_field)
+                        } else if *dv == err_variant && *df == err_field {
+                            Some(err_field)
+                        } else {
+                            None
+                        };
+                        if let Some(target_field) = target_field {
+                            let variant_fields: Vec<TypeId> = self
+                                .table
+                                .variants(parent_peeled)
+                                .get(*dv as usize)
+                                .map(|v| v.fields.iter().map(|f| f.ty).collect())
+                                .unwrap_or_default();
+                            if (target_field as usize) < variant_fields.len() {
+                                let fields: Vec<ValueId> = variant_fields
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, fty)| {
+                                        if i == target_field as usize {
+                                            value
+                                        } else {
+                                            self.op(OpKind::Const(ConstTree::Unit), fty)
+                                        }
+                                    })
+                                    .collect();
+                                let whole = self.op(
+                                    OpKind::Aggregate {
+                                        ty: parent_ty,
+                                        variant: *dv,
+                                        active_field: None,
+                                        fields,
+                                    },
+                                    parent_ty,
+                                );
+                                let parent_place = Place {
+                                    local: place.local,
+                                    projection: prefix.to_vec(),
+                                    ty: parent_ty,
+                                };
+                                return self.write_place(&parent_place, whole);
+                            }
+                        }
+                    }
+                }
+            }
         }
         // A single field write on a value: `SetField` on the reaching value's storage.
         let value_root = matches!(self.kinds[place.local.0 as usize], LocalKind::Value);
@@ -2459,6 +2547,13 @@ impl<'a> Builder<'a> {
                     place.ty,
                 );
                 return self.write_place(place, tag);
+            }
+        }
+        if let Some((ok_variant, _, err_variant, _)) = repr.err_box_variants() {
+            if variant == ok_variant || variant == err_variant {
+                // Writing `((res as Ok).ok_field)` or `((res as Err).err_field)` already wrote the
+                // complete `ErrBox` value (`v` or `new $er(e)`) to `place`.
+                return Ok(());
             }
         }
         let object_form = matches!(

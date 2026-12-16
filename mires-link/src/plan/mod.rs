@@ -16,5 +16,6 @@ pub(crate) mod names;
 pub mod native_types;
 pub mod physical_cost;
 pub mod pod_flat;
+pub mod rc_cell;
 pub(crate) mod smi_fields;
 pub mod soa_vec;

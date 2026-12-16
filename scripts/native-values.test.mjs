@@ -225,7 +225,9 @@ test("wider scalar byte views alias little-endian bytes and non-scalar storage r
   const thinBack = rt.thin({ $b: bytes.$b, $o: 2 }, 2);
   assert.equal(thinBack.$b, words);
   assert.equal(thinBack.$o, 1);
-  assert.throws(() => rt.thin({ $b: bytes.$b, $o: 1 }, 2), /not a multiple of 2/);
+  const thinMisaligned = rt.thin({ $b: bytes.$b, $o: 1 }, 2);
+  assert.equal(rt.addr(thinMisaligned, 2), (rt.addr({ $b: words, $o: 0 }, 2) + 1) >>> 0);
+  assert.throws(() => thinMisaligned.$b[thinMisaligned.$o], /not a multiple of 2/);
 
   // BigInt (i64) and float (f64) read/write.
   const big = [0n];
@@ -380,8 +382,10 @@ test("retyped alloc byte arithmetic, compiler-typed non-scalar copy/abort, and p
   assert.equal(p1.$o, 1);
   assert.equal(rt.ptr_eq(a1, p.$b[1]), true);
   assert.equal(rt.addr(p.$b[1], 1), rt.addr(a1, 1));
+  const misalignedUnscale = rt.unscale({ $b: a.$b, $o: 4 }, 8, () => ({ a: 0, b: 0 }), clonePair);
+  assert.equal(rt.addr(misalignedUnscale, 8), (rt.addr(p, 8) + 4) >>> 0);
   assert.throws(
-    () => rt.unscale({ $b: a.$b, $o: 4 }, 8, () => ({ a: 0, b: 0 }), clonePair),
+    () => misalignedUnscale.$b[misalignedUnscale.$o],
     (err) => rt.is_abort(err) && /not a multiple of 8/.test(err.message),
   );
 
@@ -3478,4 +3482,236 @@ test("Proxy _scalar_view + block.sv inline cache preserves exact LE byte aliasin
   localRt.js_set_unwind_depth(2);
   assert.equal(localRt.js_unwind_depth(), 2);
   localRt.js_set_unwind_depth(0);
+});
+
+test("World-2 fixed-length linear ArrayBuffer heap, >16B align, ptr_mask, ptr_bitop, rc_str_from_raw, and elision", async () => {
+  // 1. Minimal-shim tree-shaking: plain World-1 alloc/Vec elides `_w2` and pulls zero `w2_*` code.
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const minW1 = minimalShim([], shimSrc, {
+    module: true,
+    direct: ["alloc", "alloc_zeroed", "realloc", "dealloc", "copy", "offset", "addr"],
+  });
+  assert.equal(minW1.source.includes("_w2_enable"), false);
+  assert.equal(minW1.source.includes("w2_alloc"), false);
+  assert.equal(minW1.source.includes("const $rt__w2 = null;"), true);
+
+  // 2. World-1 over-aligned >16B alloc honors 64B and 4096B synthetic alignment.
+  const a64 = rt.alloc(32, 64);
+  assert.equal(rt.addr(a64, 1) % 64, 0);
+  rt.dealloc(a64, 32, 64);
+  const a8k = rt.alloc(16, 8192);
+  assert.equal(rt.addr(a8k, 1) % 8192, 0);
+  rt.dealloc(a8k, 16, 8192);
+
+  // 3. World-2 Fixed-Length Linear ArrayBuffer: ThinBox 64B align, bumpalo mixed-width, realloc, grow, handles, UAF abort.
+  const pThin = rt.w2_alloc(80, 64);
+  assert.equal((pThin | 0) < 0, true);
+  assert.equal(pThin % 64, 0);
+  rt.w2_store_i32(pThin, 0x12345678); // 4B vtable header
+  rt.w2_store_f64(rt.offset(pThin, 64, 1), Math.PI); // 64B-aligned payload in same block
+  assert.equal(rt.w2_load_i32(pThin), 0x12345678);
+  assert.equal(rt.w2_load_f64(rt.offset(pThin, 64, 1)), Math.PI);
+
+  // Unaligned reads/writes & 64-bit load/store (ES2018-safe)
+  const pMixed = rt.w2_alloc_zeroed(64, 16);
+  assert.equal(rt.w2_load_u32(pMixed), 0);
+  rt.w2_store_i32(rt.offset(pMixed, 3, 1), -0x1234567); // unaligned i32!
+  assert.equal(rt.w2_load_i32(rt.offset(pMixed, 3, 1)), -0x1234567);
+  const bigVal = BigInt("0x1122334455667788");
+  rt.w2_store_i64(rt.offset(pMixed, 8, 1), bigVal);
+  assert.equal(rt.w2_load_u64(rt.offset(pMixed, 8, 1)), bigVal);
+
+  // Fixed-length ArrayBuffer growth (>128 KiB) preserves data & stays fixed-length (never RAB)
+  const pGrow = rt.w2_alloc(200000, 4096);
+  assert.equal(pGrow % 4096, 0);
+  rt.w2_store_i32(rt.offset(pGrow, 199996, 1), 0x55aa55aa);
+  assert.equal(rt.w2_load_i32(rt.offset(pGrow, 199996, 1)), 0x55aa55aa);
+  assert.equal(rt._w2.u8.buffer.resizable, false);
+
+  // Zero-copy World-1/World-2 fixed Uint8Array slice boundary + copy + write_bytes + compare_bytes
+  rt.write_bytes(pMixed, 0x41, 8);
+  const sl = rt.slice_from_parts(pMixed, 8, 1);
+  assert.equal(sl.$b instanceof Uint8Array, true);
+  assert.equal(sl.$b[sl.$o], 0x41);
+  assert.equal(rt.compare_bytes(pMixed, { $b: new Uint8Array([0x41, 0x41, 0x41, 0x41]), $o: 0 }, 4), 0);
+
+  // GC Handle slab & Shadow stack
+  const hid = rt.w2_halloc({ msg: "ok" });
+  assert.equal(rt.w2_hget(hid).msg, "ok");
+  rt.w2_hdrop(hid);
+  const mark = rt.w2_sp_mark();
+  const spPtr = rt.w2_sp_push(32, 16);
+  assert.equal(spPtr % 16, 0);
+  rt.w2_store_i32(spPtr, 987654);
+  assert.equal(rt.w2_load_i32(spPtr), 987654);
+  rt.w2_sp_pop(mark);
+  assert.equal(rt.w2_sp_mark(), mark);
+
+  // Realloc + Dealloc + Fail-closed double-free abort
+  const pRe = rt.w2_realloc(pMixed, 64, 16, 128);
+  assert.equal(rt.w2_load_u8(pRe), 0x41);
+  rt.w2_dealloc(pRe, 128, 16);
+  assert.throws(() => rt.w2_dealloc(pRe, 128, 16), /does not name a live allocation/);
+  rt.w2_dealloc(pThin, 80, 64);
+  rt.w2_dealloc(pGrow, 200000, 4096);
+
+  // 4. ptr_mask & ptr_bitop provenance preservation on BOTH World-2 and World-1 slots
+  const pTagW2 = rt.w2_alloc(16, 16);
+  rt.w2_store_i32(pTagW2, 4242);
+  const taggedW2 = rt.ptr_bitop(1, pTagW2, 3, 4); // OR 3
+  assert.equal(taggedW2 & 3, 3);
+  const maskedW2 = rt.ptr_mask(taggedW2, ~3, 4);
+  assert.equal(maskedW2, pTagW2);
+  assert.equal(rt.w2_load_i32(maskedW2), 4242);
+  rt.w2_dealloc(pTagW2, 16, 16);
+
+  const slotW1 = { $b: [777, 888], $o: 0 };
+  const taggedW1 = rt.ptr_bitop(1, slotW1, 3, 4); // OR 3 on aligned 4B slot
+  assert.equal(rt.addr(taggedW1, 4) & 3, 3);
+  const restoredW1 = rt.ptr_mask(taggedW1, ~3, 4);
+  assert.equal(restoredW1.$b, slotW1.$b);
+  assert.equal(restoredW1.$o, 0);
+  assert.equal(restoredW1.$s, undefined);
+  assert.equal(restoredW1.$b[restoredW1.$o], 777);
+  // Byte add/sub (op 4 / op 5) for AtomicPtr::fetch_ptr_add / fetch_byte_add
+  const steppedW1 = rt.ptr_bitop(4, slotW1, 4, 4);
+  assert.equal(steppedW1.$b, slotW1.$b);
+  assert.equal(steppedW1.$o, 1);
+  assert.equal(steppedW1.$b[steppedW1.$o], 888);
+
+  // 5. rc_str_from_raw / rc_str_to_raw round-trip & fresh-zeroed retype_rc (arc_doesnt_leak_allocator)
+  const rcZeroed = rt.alloc_zeroed(16, 4);
+  const reshaped = rt.retype_rc(rcZeroed, () => ({ strong: 1, weak: 1 }), 1, 5);
+  assert.equal(reshaped.$p.$b[0].strong, 1);
+  assert.equal(reshaped.$p.$b[1], 0);
+  const rawStr = rt.rc_str_to_raw(reshaped);
+  assert.equal(rawStr.$o, 1);
+  assert.equal(rawStr.$l, 5);
+  const recovered = rt.rc_str_from_raw({ $b: rawStr.$b, $o: rawStr.$o - 8, $l: rawStr.$l });
+  assert.equal(recovered.$p.$b, reshaped.$p.$b);
+  assert.equal(recovered.$p.$o, 0);
+  assert.equal(recovered.$m, 5);
+  assert.throws(() => rt.rc_str_from_raw({ $b: new Uint8Array(4), $o: 0, $l: 4 }), /RcInner<str>/);
+  rt.dealloc(reshaped.$p, 16, 4);
+
+  // 6. Multi-region mixed-width heap blocks (upward/downward bump arenas + split->region upgrade),
+  //    opaque object-byte copy propagation, write_bytes(0)->retype_rc, and dyn_from_raw backtracking.
+  const arena = rt.alloc(256, 16);
+  rt.write_byte({ $b: arena.$b, $o: 255 }, 0xab);
+  const s32 = rt.unscale_scalar({ $b: arena.$b, $o: 240 }, 4, () => 0, "u32");
+  s32.$b[s32.$o] = 0x11223344;
+  const s12 = rt.unscale({ $b: arena.$b, $o: 228 }, 12, () => ({ v: 0 }));
+  s12.$b[s12.$o] = { v: "str-slot" };
+  const s8 = rt.unscale({ $b: arena.$b, $o: 220 }, 8, () => ({ x: 0 }));
+  s8.$b[s8.$o] = { x: 99n };
+  assert.equal(rt.read_byte({ $b: arena.$b, $o: 255 }, false), 0xab);
+  assert.equal(s32.$b[s32.$o], 0x11223344);
+  assert.equal(s12.$b[s12.$o].v, "str-slot");
+  assert.equal(s8.$b[s8.$o].x, 99n);
+  assert.equal(rt.addr(s12, 12), rt.addr(arena, 1) + 228);
+  assert.equal(rt.addr(s8, 8), rt.addr(arena, 1) + 220);
+  rt.dealloc(arena, 256, 16);
+
+  const gcObj = { tag: 7, payload: { inner: "alive" } };
+  const raw1 = new Uint8Array(16);
+  const raw2 = new Uint8Array(16);
+  const dstSlot = [undefined];
+  rt.copy_nonoverlapping({ $b: raw1, $o: 0 }, rt.scale(rt.box(gcObj), 16), 16);
+  rt.copy_nonoverlapping({ $b: raw2, $o: 0 }, { $b: raw1, $o: 0 }, 16);
+  const dstUninit = rt.uninit_cast({ $b: dstSlot, $o: 0 }, 16, 1);
+  rt.copy_nonoverlapping(dstUninit, { $b: raw2, $o: 0 }, 16);
+  assert.equal(dstSlot[0].tag, 7);
+  assert.equal(dstSlot[0].payload.inner, "alive");
+
+  const zfill = rt.alloc(24, 4);
+  rt.write_bytes(zfill, 0, 24);
+  const zrc = rt.retype_rc(zfill, () => ({ strong: 1, weak: 1 }), 4, 4);
+  assert.equal(zrc.$p.$b[0].strong, 1);
+  assert.equal(zrc.$p.$b[1], 0);
+  rt.dealloc(zrc.$p, 24, 4);
+
+  const innerHeap = rt.alloc(12, 4);
+  const innerTyped = rt.unscale(innerHeap, 12, () => ({ strong: 0, weak: 0, value: 0 }));
+  rt._put(innerTyped.$b, innerTyped.$o, { strong: 2, weak: 1, value: 123 }, true);
+  const innerRec = innerTyped.$b[innerTyped.$o];
+  const fv = rt.unref({ $b: innerRec, $o: "value", $bo: 8 });
+  const back = rt.dyn_from_raw({ $b: fv.$b, $o: fv.$o - 8 }, [null, 4, 4]);
+  assert.equal(back.$p.$b[back.$p.$o], innerRec);
+  assert.equal(rt.ptr_eq(back.$p, innerTyped), true);
+  rt.dealloc(back.$p, 12, 4);
+});
+
+test("exotic-block fast-path gating: lazy _region_of/_opaque_bytes stay null until triggered and remain sound once active", () => {
+  const shimSource = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = vm.createContext({ TextEncoder, TextDecoder, console });
+  vm.runInContext(shimSource, ctx);
+  const r = ctx.__rt;
+
+  assert.equal(r._region_of, null);
+  assert.equal(r._opaque_bytes, null);
+
+  // 1) Plain World-1 fast paths keep `_region_of` and `_opaque_bytes` null.
+  const b1 = r.alloc(32, 8);
+  const u4 = r.unscale(b1, 4, () => 0);
+  u4.$b[0] = 11;
+  u4.$b[1] = 22;
+  const s1 = r.slice_from_parts(u4, 2);
+  assert.equal(s1.$b, u4.$b);
+  assert.equal(s1.$o, 0);
+  assert.equal(s1.$l, 2);
+  const s2 = r.sfp(u4, 2);
+  assert.equal(s2.$b, u4.$b);
+  assert.equal(r.thin(u4, 4), u4);
+  assert.equal(r.ptr_eq(u4, { $b: u4.$b, $o: 0 }), true);
+  assert.equal(r.ptr_eq(u4, { $b: u4.$b, $o: 1 }), false);
+  const b2 = r.alloc(32, 8);
+  const u4b = r.unscale(b2, 4, () => 0);
+  r.copy_nonoverlapping(u4b, u4, 2);
+  assert.equal(u4b.$b[0], 11);
+  assert.equal(u4b.$b[1], 22);
+  assert.equal(r._region_of, null);
+  assert.equal(r._opaque_bytes, null);
+
+  // 2) Rejected mismatched-width cast over written overlap must NOT dirty `_region_of` or `block.regions`.
+  assert.throws(() => r.unscale(b1, 8, () => ({ a: 0, b: 0 })), /already holds 4-byte elements/);
+  assert.equal(r._region_of, null);
+  assert.equal(r._blk_get(u4.$b).regions, undefined);
+
+  r.t_dealloc_maybe(u4b);
+  assert.throws(() => r.dealloc(u4b, 32, 8), /does not name a live heap block/);
+  r.dealloc(u4, 32, 8);
+
+  // 3) Activate multi-region on a fresh block: verify `slice_from_parts`, `sfp`, `thin`, `addr`,
+  //    `ptr_align_mask`, `ptr_eq`, and `t_dealloc_maybe` through secondary region buffers.
+  const arena = r.alloc(64, 16);
+  r.write_byte({ $b: arena.$b, $o: 0 }, 0x5a);
+  const r4 = r.unscale({ $b: arena.$b, $o: 4 }, 4, () => ({ v: 0 }));
+  assert.notEqual(r._region_of, null);
+  r4.$b[0] = { v: 123 };
+  const r8 = r.unscale({ $b: arena.$b, $o: 16 }, 8, () => ({ x: 0 }));
+  r8.$b[0] = { x: 456 };
+  assert.equal(r.addr(r4, 4), (r.addr(arena, 1) + 4) >>> 0);
+  assert.equal(r.ptr_align_mask(r4, 4, 7), 4);
+  assert.equal(r.addr(r8, 8), (r.addr(arena, 1) + 16) >>> 0);
+  assert.equal(r.ptr_align_mask(r8, 8, 15), 0);
+  assert.equal(r.ptr_eq(r4, { $b: arena.$b, $o: 4 }), true);
+  assert.equal(r.ptr_eq(r4, { $b: arena.$b, $o: 8 }), false);
+  assert.equal(r.thin(r4, 4), r4);
+  const byteTail = r.slice_from_parts({ $b: arena.$b, $o: 32 }, 8, 1);
+  byteTail.$b[byteTail.$o] = 0x77;
+  assert.equal(r.read_byte({ $b: arena.$b, $o: 32 }, false), 0x77);
+  // Deallocate via secondary region buffer using `t_dealloc_maybe`.
+  r.t_dealloc_maybe(r8);
+  assert.throws(() => r.dealloc(arena, 64, 16), /does not name a live heap block/);
+
+  // 4) `_unscale_refuse_view` activates `_has_exotic_blocks` and keeps `sfp`/`slice_from_parts` fail-closed.
+  const ctx2 = vm.createContext({ TextEncoder, TextDecoder, console });
+  vm.runInContext(shimSource, ctx2);
+  const r2 = ctx2.__rt;
+  const plain = { $b: [1, 2, 3], $o: 0 };
+  const refused = r2.unscale(plain, 8, null);
+  assert.equal(r2.sfp(refused, 0).$l, 0);
+  assert.throws(() => r2.sfp(refused, 1), /not a byte view/);
+  assert.throws(() => r2.slice_from_parts(refused, 1), /not a byte view/);
+  assert.equal(r2.sfp(plain, 3).$b, plain.$b);
 });

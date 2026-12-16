@@ -531,6 +531,7 @@ impl<'a> JsCx<'a> {
                     EnumRepr::IntTag { fieldless: true }
                         | EnumRepr::NullNiche { .. }
                         | EnumRepr::SentinelNiche { .. }
+                        | EnumRepr::ErrBox { .. }
                 )
             )
         {
@@ -543,6 +544,37 @@ impl<'a> JsCx<'a> {
             ));
         };
         if variant.is_none() && !table.is_zst(result_ty) {
+            if self.is_soa_boxed_value(base) {
+                if let Some(layout) = self.soa_layout(base_ty) {
+                    if let Some(child) = layout.root.child(field) {
+                        let name = self.name_of(base).ok_or_else(|| {
+                            decline(OpClass::Place, "SoA-boxed base missing name")
+                        })?;
+                        match &child.kind {
+                            &crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                                let col = &layout.fields[col_idx];
+                                let raw = jsast::index(
+                                    jsast::member(jsast::id(name), col.col_name.clone()),
+                                    jsast::num(0),
+                                );
+                                return Ok(if col.scalar.is_bool() {
+                                    super::super::soa::decode_bool(raw)
+                                } else {
+                                    raw
+                                });
+                            }
+                            crate::plan::soa_vec::SoaChildKind::Nested(sub) => {
+                                return Ok(self.soa_read_agg(
+                                    layout,
+                                    sub,
+                                    jsast::id(name),
+                                    jsast::num(0),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(soa_expr) = self.try_emit_soa_field_proj(base, field, result, result_ty)? {
                 return Ok(soa_expr);
             }
@@ -609,6 +641,12 @@ impl<'a> JsCx<'a> {
                         }
                     }
                 });
+            }
+        }
+        if variant.is_none() {
+            if let Some((key_lo, key_hi, signed)) = self.split_i64_field_keys_for(base_ty, field) {
+                let base_expr = self.expr_of(base)?;
+                return Ok(self.read_split_i64_field(base_expr, &key_lo, &key_hi, signed));
             }
         }
         let base_expr = self.expr_of(base)?;
@@ -1028,6 +1066,7 @@ impl<'a> JsCx<'a> {
                     EnumRepr::IntTag { fieldless: true }
                         | EnumRepr::NullNiche { .. }
                         | EnumRepr::SentinelNiche { .. }
+                        | EnumRepr::ErrBox { .. }
                 )
             )
         {
@@ -1066,6 +1105,42 @@ impl<'a> JsCx<'a> {
             return Ok(stmts);
         }
         if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
+            if self.is_soa_boxed_value(base) {
+                if let Some(layout) = self.soa_layout(base_ty) {
+                    if let Some(child) = layout.root.child(field) {
+                        let name = self.name_of(base).ok_or_else(|| {
+                            decline(OpClass::Place, "SoA-boxed SetField base missing name")
+                        })?;
+                        let val = self.expr_of(v)?;
+                        match &child.kind {
+                            &crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                                let col = &layout.fields[col_idx];
+                                let rhs = if col.scalar.is_bool() {
+                                    super::super::soa::encode_bool(val)
+                                } else {
+                                    val
+                                };
+                                return Ok(vec![jsast::assign_stmt(
+                                    jsast::AssignTarget::index(
+                                        jsast::member(jsast::id(name), col.col_name.clone()),
+                                        jsast::num(0),
+                                    ),
+                                    rhs,
+                                )]);
+                            }
+                            crate::plan::soa_vec::SoaChildKind::Nested(sub) => {
+                                return self.soa_write_agg(
+                                    layout,
+                                    sub,
+                                    jsast::id(name),
+                                    jsast::num(0),
+                                    val,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(layout) = self.pod_flat_layout(base_ty) {
                 let Some(field_kind) = layout.fields.get(field as usize).cloned() else {
                     return Err(decline(
@@ -1142,6 +1217,15 @@ impl<'a> JsCx<'a> {
                 };
             }
         }
+        if variant.is_none() {
+            if let Some((key_lo, key_hi, _)) = self.split_i64_field_keys_for(base_ty, field) {
+                let mut stmts = Vec::new();
+                let pair = self.split_i64_operand_pair_stmts(&mut stmts, v)?;
+                let base_expr = self.expr_of(base)?;
+                self.emit_assign_split_i64_field_pair(&mut stmts, base_expr, key_lo, key_hi, pair);
+                return Ok(stmts);
+            }
+        }
         let value = self.expr_of(v)?;
         let value = if variant.is_none()
             && self.is_smi_u32_field(base_ty, field)
@@ -1205,6 +1289,18 @@ impl<'a> JsCx<'a> {
                 }) if path.is_empty()
             );
         let walk = self.pointee_place(pointer)?;
+        if let super::super::place::JsPlace::SplitI64Field {
+            base,
+            key_lo,
+            key_hi,
+            ..
+        } = walk.place
+        {
+            let mut stmts = Vec::new();
+            let pair = self.split_i64_operand_pair_stmts(&mut stmts, v)?;
+            self.emit_assign_split_i64_field_pair(&mut stmts, base, key_lo, key_hi, pair);
+            return Ok(stmts);
+        }
         let value = self.expr_of(v)?;
         let value =
             if (walk.is_smi_u32() || self.is_smi_u32_ptr(pointer)) && !self.is_strict_i32_u32(v) {
@@ -1416,11 +1512,74 @@ impl<'a> JsCx<'a> {
         false
     }
 
+    /// Scalarizes a non-inline `BorrowView`/`RawView` targeting a `HeapPlan::split_i64_fields`
+    /// struct field by pinning its parent object expression once in `EmitState::split_i64_views`.
+    pub(super) fn try_scalarize_split_i64_view(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        let Some(result) = op.result else {
+            return Ok(None);
+        };
+        if self.is_inline(result) {
+            return Ok(None);
+        }
+        let (OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }) = &op.kind
+        else {
+            return Ok(None);
+        };
+        if !crate::analysis::heap::view_final_struct_field(self.func, self.table, root, path)
+            .is_some_and(|pair| self.heap().split_i64_fields.contains(&pair))
+        {
+            return Ok(None);
+        }
+        let walk = self.walk_place(root, path)?;
+        let super::super::place::JsPlace::SplitI64Field {
+            base,
+            key_lo,
+            key_hi,
+            signed,
+        } = walk.place
+        else {
+            return Ok(None);
+        };
+        let mut stmts = Vec::new();
+        let base_ref = match base {
+            Expr::Ident(ref name) if self.is_formal_param_name(name) => base,
+            other => {
+                let (bind, tmp) = self.temp(other);
+                stmts.push(bind);
+                tmp
+            }
+        };
+        self.state.bind_split_i64_view(
+            result,
+            super::super::SplitI64ViewBinding {
+                base: base_ref,
+                key_lo,
+                key_hi,
+                signed,
+            },
+        );
+        Ok(Some(stmts))
+    }
+
     /// The place a pointer value points at: the walked place itself for an inline synthetic view
     /// (`plan.rs`, "Synthetic views": a `BorrowView` consumed by exactly one `Deref`/`StoreThrough`
     /// is spelled as a direct read/write of the place, never as a pointer record), and the `Deref`
     /// of the pointer expression otherwise.
     pub(crate) fn pointee_place(&mut self, pointer: ValueId) -> Res<super::super::place::Walk> {
+        if let Some(binding) = self.state.split_i64_view(pointer).cloned() {
+            let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
+                .ok_or_else(|| decline(OpClass::Place, "split i64 view without pointee"))?;
+            return Ok(super::super::place::Walk {
+                place: super::super::place::JsPlace::SplitI64Field {
+                    base: binding.base,
+                    key_lo: binding.key_lo,
+                    key_hi: binding.key_hi,
+                    signed: binding.signed,
+                },
+                ty,
+                meta: super::super::place::PlaceMeta::Plain,
+            });
+        }
         if let Some(binding) = self.state.soa_binding(pointer).cloned() {
             let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
                 .ok_or_else(|| decline(OpClass::Place, "SoA view without pointee"))?;

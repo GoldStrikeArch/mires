@@ -14,9 +14,18 @@ use mires_object::jir::semantic::{
     Projection, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, FieldKey, IntWidth, NominalAbi, PinnedBoundary, TypeDescriptor, TypeKind, TypeTable,
-    WireEnumRepr,
+    AdtKind, BoundaryKind, FieldKey, IntWidth, NominalAbi, PinnedBoundary, TypeDescriptor,
+    TypeKind, TypeTable, WireEnumRepr,
 };
+
+/// Maximum JS object own properties allowed on a struct after splitting `i64`/`u64` fields into
+/// `(f$lo, f$hi)` `Int32` lanes (matches `UNIFORM_INT_TAG_MAX_KEYS` / V8 in-object property cap).
+pub(crate) const SPLIT_I64_MAX_KEYS: usize = 12;
+
+/// Canonical `(lo, hi)` signed-`Int32` JS property names for a split `i64`/`u64` struct field.
+pub(crate) fn split_i64_field_keys(key: &str) -> (String, String) {
+    (format!("{key}$lo"), format!("{key}$hi"))
+}
 
 use crate::analysis::type_escape::{
     lookup_desc, peel_global, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
@@ -305,6 +314,67 @@ impl SmiScanState {
                 ) && !self.bad_fields.contains(&(id, fi as u32))
                 {
                     out.insert((id, fi as u32));
+                }
+            }
+        }
+        out
+    }
+
+    /// Selects internal struct `i64`/`u64` fields eligible to be stored as `(f$lo, f$hi)`
+    /// signed-`Int32` pairs directly on the JS struct object instead of boxed `BigInt`s.
+    pub(crate) fn select_split_i64_fields(
+        &self,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+        audit: &TypeEscapeAudit,
+    ) -> BTreeSet<(TypeId, u32)> {
+        let mut out = BTreeSet::new();
+        for (&id, desc) in global_types {
+            if desc.js.peeled != id
+                || audit.is_smi_disqualified(id)
+                || desc.abi() == NominalAbi::C
+                || desc.boundary() != PinnedBoundary::None
+                || desc.boundary_kind() != BoundaryKind::None
+                || desc.candidate().is_special_repr()
+                || desc.js.transparent.is_some()
+                || desc.js.crosses_transparent_union
+                || desc.js.unsized_tail.is_some()
+                || !desc.layout.is_sized()
+                || desc.layout.is_zst()
+            {
+                continue;
+            }
+            let TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } = &desc.kind
+            else {
+                continue;
+            };
+            if fields.is_empty() {
+                continue;
+            }
+            let mut candidates: Vec<u32> = Vec::new();
+            for (fi, field) in fields.iter().enumerate() {
+                if matches!(field.key, FieldKey::Transparent) {
+                    continue;
+                }
+                let Some(fdesc) = global_types.get(&field.ty) else {
+                    continue;
+                };
+                if matches!(
+                    fdesc.kind,
+                    TypeKind::Integer {
+                        width: IntWidth::W64,
+                        ..
+                    }
+                ) && !self.bad_fields.contains(&(id, fi as u32))
+                {
+                    candidates.push(fi as u32);
+                }
+            }
+            if !candidates.is_empty() && fields.len() + candidates.len() <= SPLIT_I64_MAX_KEYS {
+                for fi in candidates {
+                    out.insert((id, fi));
                 }
             }
         }

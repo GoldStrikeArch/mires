@@ -13,7 +13,7 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, FieldKey, IteratorIdentity, PinnedBoundary, TypeDescriptor, TypeKind,
-    TypeTable,
+    TypeTable, WireEnumRepr,
 };
 use mires_object::object::ItemKind;
 
@@ -153,6 +153,104 @@ pub(super) fn collect_interns_map_entry_options(
             out.insert((val_ty, field.ty));
         }
     }
+}
+
+/// Bitmask summarizing single-payload `"_0"` JS key shape for a 2-variant
+/// `WireEnumRepr::Tag { fieldless: false }` enum, computed while `Interns` strings are in hand:
+/// - `ENUM_SHAPE_V0_SINGLE_IS_0` (`1 << 0`): variant 0's sole non-ZST field has JS key `"_0"`.
+/// - `ENUM_SHAPE_V1_SINGLE_IS_0` (`1 << 1`): variant 1's sole non-ZST field has JS key `"_0"`.
+pub(super) const ENUM_SHAPE_V0_SINGLE_IS_0: u8 = 1 << 0;
+pub(super) const ENUM_SHAPE_V1_SINGLE_IS_0: u8 = 1 << 1;
+
+/// Extracts the single-payload `"_0"` JS key shape of `desc` using `interns`, returning `None`
+/// if any variant field descriptor is absent from `interns.types`.
+pub(super) fn compute_enum_key_shape(desc: &TypeDescriptor, interns: &Interns) -> Option<u8> {
+    if !matches!(
+        desc.js.enum_repr,
+        Some(WireEnumRepr::Tag { fieldless: false })
+    ) || desc.tag_key().is_some()
+    {
+        return Some(0);
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return Some(0);
+    };
+    if variants.len() != 2 {
+        return Some(0);
+    }
+    for v in variants {
+        for f in &v.fields {
+            interns.types.get(f.ty)?;
+        }
+    }
+    let mut shape = 0u8;
+    for (vi, bit) in [
+        (0usize, ENUM_SHAPE_V0_SINGLE_IS_0),
+        (1usize, ENUM_SHAPE_V1_SINGLE_IS_0),
+    ] {
+        let mut single: Option<FieldKey> = None;
+        let mut multi = false;
+        for f in &variants[vi].fields {
+            if interns.types.is_zst(f.ty) {
+                continue;
+            }
+            if single.is_some() {
+                multi = true;
+                break;
+            }
+            single = Some(f.key);
+        }
+        if !multi {
+            if let Some(FieldKey::Name(str_id)) = single {
+                if interns.str(str_id) == Some("_0") {
+                    shape |= bit;
+                }
+            }
+        }
+    }
+    Some(shape)
+}
+
+/// Collects tuple-field JS key shapes for all eligible enums in `interns` (`0` conflicts fail
+/// closed).
+pub(super) fn collect_interns_enum_key_shapes(interns: &Interns, out: &mut BTreeMap<TypeId, u8>) {
+    for desc in interns.types.iter() {
+        let Some(shape) = compute_enum_key_shape(desc, interns) else {
+            continue;
+        };
+        if shape == 0 {
+            continue;
+        }
+        out.entry(desc.id)
+            .and_modify(|prev| {
+                if *prev != shape {
+                    *prev = 0;
+                }
+            })
+            .or_insert(shape);
+    }
+}
+
+/// Collects tuple-field JS key shapes across all unique `Interns` in `table`.
+pub(super) fn collect_table_enum_key_shapes(
+    table: &BTreeMap<JsName, LinkItem>,
+) -> BTreeMap<TypeId, u8> {
+    let mut seen_interns: BTreeSet<InternsKey> = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for item in table.values() {
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        if seen_interns.insert(InternsKey::of(interns)) {
+            collect_interns_enum_key_shapes(interns, &mut out);
+        }
+    }
+    out.retain(|_, v| *v != 0);
+    out
 }
 
 /// Collects all `(val_ty, option_ty)` `MapEntry<V>` pairs across unique `Interns` in `table`.

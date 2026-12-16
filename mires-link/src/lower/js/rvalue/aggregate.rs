@@ -552,7 +552,11 @@ impl<'a> JsCx<'a> {
         })
     }
 
-    fn flat_i64_operand_pair(&mut self, seq: &mut Vec<Expr>, v: ValueId) -> Res<(Expr, Expr)> {
+    pub(in super::super) fn flat_i64_operand_pair(
+        &mut self,
+        seq: &mut Vec<Expr>,
+        v: ValueId,
+    ) -> Res<(Expr, Expr)> {
         if let Some((lo, hi)) = self.state.i64_pair(v) {
             return Ok((lo.clone(), hi.clone()));
         }

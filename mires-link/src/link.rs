@@ -1976,6 +1976,7 @@ impl FinalizedProgram<'_> {
             test_main: unit_test_main,
         };
         let wide_byte_views = self.lane_run.wide_byte_views();
+        let world2_mode = self.lane_run.world2_mode();
         let mut printed = crate::profile::time("link.print", || {
             print_units_with_box_sym_mode(
                 dcx,
@@ -1983,6 +1984,7 @@ impl FinalizedProgram<'_> {
                 sources,
                 std::slice::from_ref(&unit),
                 wide_byte_views,
+                world2_mode,
                 precomputed_box_sym,
             )
         });

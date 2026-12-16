@@ -157,6 +157,136 @@ pub fn filter_smi_u32_fields_post_ssa<F: std::borrow::Borrow<Func>>(
     surviving
 }
 
+/// Post-SSA defense-in-depth filter for `split_i64_fields`: removes any `(struct_ty, field)`
+/// whose `BorrowView`/`RawView` escapes beyond direct `Deref`/`StoreThrough`/no-op `Drop`, and
+/// disqualifies every split field on any struct that participates in a field `RawView` (which
+/// could enter `classify_pod_elem_dag`) or a `raw_eq`/`compare_bytes` intrinsic by value.
+pub fn filter_split_i64_fields_post_ssa<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    candidates: &BTreeSet<(TypeId, u32)>,
+) -> BTreeSet<(TypeId, u32)> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let candidate_structs: BTreeSet<TypeId> = candidates.iter().map(|&(ty, _)| ty).collect();
+    let work: Vec<(&Func, &Interns)> = funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            let func = res.as_ref().ok()?.borrow();
+            let interns = table.get(name)?.jir.interns()?;
+            Some((func, interns))
+        })
+        .collect();
+    if work.is_empty() {
+        return candidates.clone();
+    }
+    let n_chunks = (crate::par::num_threads() * 4).clamp(1, work.len().max(1));
+    let chunk_size = work.len().div_ceil(n_chunks);
+    let chunks: Vec<std::ops::Range<usize>> = (0..work.len())
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(work.len()))
+        .collect();
+    let work_ref = &work;
+    let disqualified = crate::par::map(&chunks, |range| {
+        let mut dropped_fields = Vec::new();
+        let mut dropped_structs = Vec::new();
+        for &(func, interns) in &work_ref[range.clone()] {
+            let types = &interns.types;
+            let mut field_views: Vec<Option<(TypeId, u32)>> = Vec::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::BorrowView { root, path, .. }
+                        | OpKind::RawView { root, path, .. } => {
+                            let Some(pair) = view_final_struct_field(func, types, root, path)
+                            else {
+                                continue;
+                            };
+                            if matches!(op.kind, OpKind::RawView { .. })
+                                && candidate_structs.contains(&pair.0)
+                            {
+                                dropped_structs.push(pair.0);
+                            }
+                            if let Some(res_v) = op.result {
+                                if candidates.contains(&pair) {
+                                    if field_views.is_empty() {
+                                        field_views.resize(func.values.len(), None);
+                                    }
+                                    field_views[res_v.0 as usize] = Some(pair);
+                                }
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(interns.str(*name), Some("raw_eq" | "compare_bytes")) =>
+                        {
+                            for &arg in args {
+                                if let Some(arg_ty) = func.values.get(arg).map(|v| v.ty) {
+                                    if let Some(pt) = value::pointee_of(types, arg_ty) {
+                                        types.visit_types(
+                                            pt,
+                                            mires_object::jir::types::TypeWalk::ByValue,
+                                            &mut |cur| {
+                                                let p = types.peeled(cur);
+                                                if candidate_structs.contains(&p) {
+                                                    dropped_structs.push(p);
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if field_views.is_empty() {
+                continue;
+            }
+            for block in &func.blocks {
+                block.term.for_each_use(|u| {
+                    if let Some(pair) = field_views[u.0 as usize] {
+                        dropped_fields.push(pair);
+                    }
+                });
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        let Some(pair) = field_views[u.0 as usize] else {
+                            return;
+                        };
+                        let ok = match &op.kind {
+                            OpKind::Deref(ptr) => *ptr == u,
+                            OpKind::StoreThrough { ptr, v } => *ptr == u && *v != u,
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => true,
+                            _ => false,
+                        };
+                        if !ok {
+                            dropped_fields.push(pair);
+                        }
+                    });
+                }
+            }
+        }
+        (dropped_fields, dropped_structs)
+    });
+    let mut surviving = candidates.clone();
+    let mut bad_structs = BTreeSet::new();
+    for (fields, structs) in disqualified {
+        for pair in fields {
+            surviving.remove(&pair);
+        }
+        bad_structs.extend(structs);
+    }
+    if !bad_structs.is_empty() {
+        surviving.retain(|(ty, _)| !bad_structs.contains(ty));
+    }
+    surviving
+}
+
 fn is_string_ty(table: &TypeTable, ty: TypeId) -> bool {
     table
         .get(table.peeled(ty))

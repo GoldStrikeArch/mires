@@ -417,7 +417,10 @@ impl<'a> JsCx<'a> {
                 "mutating a `&mut str` is not supported by mires".to_owned(),
             ))]);
         }
-        if self.opts.is_optimized() || self.flat_i64_array_info(pointee).is_some() {
+        if self.opts.is_optimized()
+            || self.flat_i64_array_info(pointee).is_some()
+            || self.soa_array_layout(pointee).is_some()
+        {
             match self.try_inline_overwrite(pointee, target, value) {
                 Ok(stmts) => Ok(stmts),
                 Err((target, value)) => Ok(vec![jsast::expr_stmt(shim_call(
@@ -499,7 +502,10 @@ impl<'a> JsCx<'a> {
                 shim_call(put_helper, vec![*base, jsast::string(name), value])
             }
             target => {
-                if self.opts.is_optimized() || self.flat_i64_array_info(pointee).is_some() {
+                if self.opts.is_optimized()
+                    || self.flat_i64_array_info(pointee).is_some()
+                    || self.soa_array_layout(pointee).is_some()
+                {
                     match self.try_inline_overwrite(pointee, target, value) {
                         Ok(stmts) => return Ok(stmts),
                         Err((target, value)) => {
@@ -550,14 +556,23 @@ impl<'a> JsCx<'a> {
             return Err(Box::new((base, key, value)));
         }
         let mut keys = Vec::with_capacity(fields.len());
-        for field in fields {
+        for (fi, field) in fields.iter().enumerate() {
             let Some(k) = value::key_name(self.interns, field.key) else {
                 return Err(Box::new((base, key, value)));
             };
-            if k == "__proto__" {
-                return Err(Box::new((base, key, value)));
+            if self.is_split_i64_field(peeled, fi as u32) {
+                let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&k);
+                keys.push(k_lo);
+                keys.push(k_hi);
+            } else {
+                if k == "__proto__" {
+                    return Err(Box::new((base, key, value)));
+                }
+                keys.push(k);
             }
-            keys.push(k);
+        }
+        if keys.len() > 12 {
+            return Err(Box::new((base, key, value)));
         }
         let Expr::Object(ref entries) = value else {
             return Err(Box::new((base, key, value)));
@@ -647,6 +662,9 @@ impl<'a> JsCx<'a> {
                 vec![value],
             ))]);
         }
+        if let Some((layout, length)) = self.soa_array_layout(peeled) {
+            return Ok(self.soa_overwrite_cols_stmts(layout, length, target, value));
+        }
         if let Some((element, length)) = self.flat_array_shape(peeled) {
             let max_len = if self.pod_flat_layout(peeled).is_some() {
                 65_536
@@ -699,19 +717,35 @@ impl<'a> JsCx<'a> {
                     RepresentationCandidate::BTreeMap => {
                         !self.nested_clone.map && self.all_baseline_carriers()
                     }
+                    RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+                    | RepresentationCandidate::RefCell
+                    | RepresentationCandidate::RefCellRef
+                    | RepresentationCandidate::RefCellRefMut => {
+                        !self.nested_clone.rc_cell && self.all_baseline_carriers()
+                    }
                 };
                 if !candidate_safe || fields.is_empty() || fields.len() > 12 {
                     return Err((target, value));
                 }
                 let mut keys = Vec::with_capacity(fields.len());
-                for field in fields {
+                for (fi, field) in fields.iter().enumerate() {
                     let Some(k) = value::key_name(self.interns, field.key) else {
                         return Err((target, value));
                     };
-                    if k == "__proto__" {
-                        return Err((target, value));
+                    if self.is_split_i64_field(peeled, fi as u32) {
+                        let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&k);
+                        keys.push(k_lo);
+                        keys.push(k_hi);
+                    } else {
+                        if k == "__proto__" {
+                            return Err((target, value));
+                        }
+                        keys.push(k);
                     }
-                    keys.push(k);
+                }
+                if keys.len() > 12 {
+                    return Err((target, value));
                 }
                 self.emit_overwrite_struct_keys(target, value, keys, &mut stmts);
                 Ok(stmts)

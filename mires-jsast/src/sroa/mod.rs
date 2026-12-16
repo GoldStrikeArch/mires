@@ -36,7 +36,9 @@ use crate::jsast::{
 use mires_object::opts::{EcmaTarget, OptimizerMode};
 
 use self::alias::{forward_stable_aliases_in_place, AliasPassOutcome, FreshAllocations};
-use self::analyze::{TryCatchOpaqueCache, MAX_ARRAY_LEN};
+use self::analyze::{
+    match_typed_array_new, unwrap_seq_tail, TryCatchOpaqueCache, TypedArrayInit, MAX_ARRAY_LEN,
+};
 use self::pod_slot::{is_single_slot_array_init, scalarize_pod_init_slots_in_place};
 use self::rewrite::{split_locals_in_place, SplitOutcome};
 
@@ -320,14 +322,18 @@ pub(super) fn is_fixed_path(mut expr: &Expr) -> bool {
 
 #[inline]
 pub(super) fn is_split_literal_rhs(expr: &Expr) -> bool {
-    match expr {
+    let (_, tail) = unwrap_seq_tail(expr);
+    match tail {
         Expr::Object(_) => true,
         Expr::Array(elems) => {
             !elems.is_empty()
                 && elems.len() <= MAX_ARRAY_LEN
                 && !elems.iter().any(ArgOrElem::is_spread)
         }
-        _ => false,
+        _ => matches!(
+            match_typed_array_new(tail),
+            Some((_, TypedArrayInit::Elems(_)))
+        ),
     }
 }
 

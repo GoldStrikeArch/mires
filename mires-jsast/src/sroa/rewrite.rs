@@ -9,8 +9,8 @@ use crate::jsast::{
 
 use super::analyze::{
     collect_borrowed_identifiers, collect_stmts_with_try_opaque, const_array_index,
-    declared_local_names, pointer_eq_args, split_shapes, LocalIndex, LocalUse, OwnedStrMap,
-    RawShape, TryCatchOpaqueCache,
+    declared_local_names, match_typed_array_new, pointer_eq_args, split_shapes, unwrap_seq_tail,
+    LocalIndex, LocalUse, OwnedStrMap, RawShape, TryCatchOpaqueCache, TypedArrayElem,
 };
 use super::{is_split_literal_rhs, SnapshotSink};
 
@@ -69,7 +69,7 @@ pub(super) fn split_locals_in_place(
         }
         let index = LocalIndex::from_unsorted(local_names);
         let mut uses: Vec<LocalUse<'_>> = (0..index.len()).map(|_| LocalUse::default()).collect();
-        collect_stmts_with_try_opaque(body, &index, &mut uses, try_cache.get(body));
+        collect_stmts_with_try_opaque(params, body, &index, &mut uses, try_cache.get(body));
 
         let shapes = split_shapes(body, &index, &uses, allow_extended);
         let shape_allowed = |shape: &RawShape<'_>| {
@@ -125,6 +125,27 @@ pub(super) fn split_locals_in_place(
                         .collect();
                     entries.push((local.to_owned(), SplitShape::Array(names)));
                 }
+                RawShape::TypedArray { elem, len } => {
+                    let names = (0..len)
+                        .map(|idx| {
+                            let mut candidate = format!("{local}${idx}");
+                            while existing_idents.contains(&candidate)
+                                || minted.contains(&candidate)
+                            {
+                                candidate.push('$');
+                            }
+                            minted.insert(candidate.clone());
+                            candidate
+                        })
+                        .collect();
+                    entries.push((
+                        local.to_owned(),
+                        SplitShape::TypedArray {
+                            scalars: names,
+                            elem,
+                        },
+                    ));
+                }
             }
         }
         (OwnedStrMap::from_entries(entries), had_unsplit_literal)
@@ -148,6 +169,10 @@ pub(super) fn split_locals_in_place(
 enum SplitShape {
     Object(Vec<(String, String)>),
     Array(Vec<String>),
+    TypedArray {
+        scalars: Vec<String>,
+        elem: TypedArrayElem,
+    },
 }
 
 impl SplitShape {
@@ -157,7 +182,7 @@ impl SplitShape {
                 .iter()
                 .map(|(_, scalar)| (scalar.clone(), None))
                 .collect(),
-            Self::Array(scalars) => scalars
+            Self::Array(scalars) | Self::TypedArray { scalars, .. } => scalars
                 .iter()
                 .map(|scalar| (scalar.clone(), None))
                 .collect(),
@@ -184,17 +209,43 @@ impl SplitApplier<'_> {
             return None;
         };
         let shape = self.split.get(name)?;
-        let matches_shape = matches!(
-            (shape, &*value),
-            (SplitShape::Object(_), Expr::Object(_) | Expr::Ident(_))
-                | (SplitShape::Array(_), Expr::Array(_) | Expr::Ident(_))
-        );
+        let (prefix_ref, tail_ref) = unwrap_seq_tail(value);
+        let matches_shape = match (shape, tail_ref) {
+            (SplitShape::Object(_), Expr::Object(_)) => true,
+            (SplitShape::Object(_), Expr::Ident(_)) => prefix_ref.is_empty(),
+            (SplitShape::Array(_), Expr::Array(_)) => true,
+            (SplitShape::Array(_), Expr::Ident(_)) => prefix_ref.is_empty(),
+            (SplitShape::TypedArray { elem, .. }, Expr::New(..)) => {
+                match_typed_array_new(tail_ref).is_some_and(|(e, _)| e == *elem)
+            }
+            (SplitShape::TypedArray { .. }, Expr::Ident(_)) => prefix_ref.is_empty(),
+            _ => false,
+        };
         if !matches_shape {
             return None;
         }
         let owned_value = std::mem::replace(value, Expr::Undefined);
-        let mut writes = Vec::new();
-        match (shape, owned_value) {
+        let (prefix, owned_tail) = match owned_value {
+            Expr::Seq(mut items) if items.len() >= 2 => {
+                let tail = items.pop().expect("len >= 2");
+                (items, tail)
+            }
+            other => (Vec::new(), other),
+        };
+        let mut writes = Vec::with_capacity(prefix.len() + 4);
+        for mut pre in prefix {
+            self.apply_expr_in_place(&mut pre);
+            writes.push(pre);
+        }
+        let note_exposed = |exposed: &mut bool, expr: &Expr| {
+            if !*exposed {
+                let (_, tail) = unwrap_seq_tail(expr);
+                if is_split_literal_rhs(expr) || match_typed_array_new(tail).is_some() {
+                    *exposed = true;
+                }
+            }
+        };
+        match (shape, owned_tail) {
             (SplitShape::Object(fields), Expr::Object(entries)) => {
                 writes.reserve(fields.len());
                 let mut written_mask: u64 = 0;
@@ -209,9 +260,7 @@ impl SplitApplier<'_> {
                         written_mask |= 1u64 << idx;
                     }
                     self.apply_expr_in_place(&mut entry_val);
-                    if !self.exposed_literal && is_split_literal_rhs(&entry_val) {
-                        self.exposed_literal = true;
-                    }
+                    note_exposed(&mut self.exposed_literal, &entry_val);
                     writes.push(jsast::assign(
                         AssignTarget::ident(scalar.clone()),
                         entry_val,
@@ -259,9 +308,7 @@ impl SplitApplier<'_> {
                 for (scalar, elem) in scalars.iter().zip(elems) {
                     let (ArgOrElem::Value(mut elem_expr) | ArgOrElem::Spread(mut elem_expr)) = elem;
                     self.apply_expr_in_place(&mut elem_expr);
-                    if !self.exposed_literal && is_split_literal_rhs(&elem_expr) {
-                        self.exposed_literal = true;
-                    }
+                    note_exposed(&mut self.exposed_literal, &elem_expr);
                     writes.push(jsast::assign(
                         AssignTarget::ident(scalar.clone()),
                         elem_expr,
@@ -278,6 +325,49 @@ impl SplitApplier<'_> {
                     let rhs = match src_scalars {
                         Some(src) => jsast::id(src[idx].clone()),
                         None => jsast::index(jsast::id(source.clone()), jsast::num(idx as f64)),
+                    };
+                    writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), rhs));
+                }
+            }
+            (SplitShape::TypedArray { scalars, elem }, Expr::New(_, mut args)) => {
+                writes.reserve(scalars.len());
+                match args.pop() {
+                    Some(ArgOrElem::Value(Expr::Array(elems))) => {
+                        debug_assert_eq!(scalars.len(), elems.len());
+                        for (scalar, item) in scalars.iter().zip(elems) {
+                            let (ArgOrElem::Value(mut elem_expr)
+                            | ArgOrElem::Spread(mut elem_expr)) = item;
+                            self.apply_expr_in_place(&mut elem_expr);
+                            writes.push(jsast::assign(
+                                AssignTarget::ident(scalar.clone()),
+                                elem.coerce(elem_expr),
+                            ));
+                        }
+                    }
+                    Some(ArgOrElem::Value(Expr::Num(_))) => {
+                        for scalar in scalars {
+                            writes.push(jsast::assign(
+                                AssignTarget::ident(scalar.clone()),
+                                jsast::num(0.0),
+                            ));
+                        }
+                    }
+                    _ => unreachable!("match_typed_array_new checked above"),
+                }
+            }
+            (SplitShape::TypedArray { scalars, elem }, Expr::Ident(source)) => {
+                writes.reserve(scalars.len());
+                let src_scalars = match self.split.get(&source) {
+                    Some(SplitShape::TypedArray { scalars: s, .. }) => Some(s),
+                    _ => None,
+                };
+                for (idx, scalar) in scalars.iter().enumerate() {
+                    let rhs = match src_scalars {
+                        Some(src) => jsast::id(src[idx].clone()),
+                        None => elem.coerce(jsast::index(
+                            jsast::id(source.clone()),
+                            jsast::num(idx as f64),
+                        )),
                     };
                     writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), rhs));
                 }
@@ -339,7 +429,10 @@ impl VisitMut for SplitApplier<'_> {
             }
             Expr::Index(obj, idx) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(SplitShape::Array(scalars)) = self.split.get(name) {
+                    if let Some(
+                        SplitShape::Array(scalars) | SplitShape::TypedArray { scalars, .. },
+                    ) = self.split.get(name)
+                    {
                         let k = const_array_index(idx)
                             .expect("every array index read was validated in split_shapes");
                         *expr = jsast::id(scalars[k].clone());
@@ -373,6 +466,22 @@ impl VisitMut for SplitApplier<'_> {
                 if let Some(writes) = self.split_assignment(target, value) {
                     *expr = writes;
                     return;
+                }
+                if let AssignTarget::Index(obj, idx) = target {
+                    if let Expr::Ident(name) = obj.as_ref() {
+                        if let Some(SplitShape::TypedArray { scalars, elem }) = self.split.get(name)
+                        {
+                            let k = const_array_index(idx)
+                                .expect("every array index write was validated in split_shapes");
+                            let scalar = scalars[k].clone();
+                            let elem = *elem;
+                            self.visit_expr_mut(value);
+                            let owned = std::mem::replace(value.as_mut(), Expr::Undefined);
+                            *target = AssignTarget::ident(scalar);
+                            *value.as_mut() = elem.coerce(owned);
+                            return;
+                        }
+                    }
                 }
                 walk_expr_mut(self, expr);
             }

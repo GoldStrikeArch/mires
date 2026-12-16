@@ -243,6 +243,10 @@ impl JsCx<'_> {
             return host::lower_call_lowered(self, op).map(Some);
         }
 
+        if let Some(lowered) = self.try_lower_rc_cell_call(callee, args)? {
+            return Ok(Some(lowered));
+        }
+
         if let Some(lowered) =
             self.try_lower_standard_semantic_call(op, callee, args, track_caller, semantic)?
         {
@@ -365,6 +369,173 @@ impl JsCx<'_> {
                 _ => args.iter().copied().any(chase_marked),
             },
             _ => false,
+        }
+    }
+
+    fn try_lower_rc_cell_call(
+        &mut self,
+        callee: &RCallee,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let Some(rc_cell_ops) = self.rc_cell_ops else {
+            return Ok(None);
+        };
+        let RCallee::Direct { link_name, .. } = callee else {
+            return Ok(None);
+        };
+        let Some(name) = self.interns.str(*link_name) else {
+            return Ok(None);
+        };
+        let Some(&inline) = rc_cell_ops.get(name) else {
+            return Ok(None);
+        };
+        match inline.op {
+            StandardOperation::RcNew => {
+                let [val] = args else {
+                    return Ok(None);
+                };
+                let target = if inline.payload_indirect {
+                    self.expr_of(*val)?
+                } else if inline.payload_zst {
+                    ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0))
+                } else {
+                    ptr::slot(jsast::array(vec![self.expr_of(*val)?]), jsast::num(0))
+                };
+                let out = if inline.rc_direct {
+                    target
+                } else {
+                    jsast::object_of(vec![("ptr", target)])
+                };
+                Ok(Some(Lowered::value(out)))
+            }
+            StandardOperation::RcClone => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                if inline.rc_direct {
+                    if matches!(&r, Expr::Ident(_)) {
+                        Ok(Some(Lowered::value(jsast::index(
+                            ptr::slot_buf(r.clone()),
+                            ptr::slot_off(r),
+                        ))))
+                    } else {
+                        let (stmt, id) = self.temp(r);
+                        Ok(Some(Lowered::Value(
+                            vec![stmt],
+                            jsast::index(ptr::slot_buf(id.clone()), ptr::slot_off(id)),
+                        )))
+                    }
+                } else {
+                    Ok(Some(Lowered::value(jsast::object_of(vec![(
+                        "ptr",
+                        jsast::member(r, "ptr"),
+                    )]))))
+                }
+            }
+            StandardOperation::RcDeref => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                if inline.rc_direct {
+                    if matches!(&r, Expr::Ident(_)) {
+                        Ok(Some(Lowered::value(jsast::index(
+                            ptr::slot_buf(r.clone()),
+                            ptr::slot_off(r),
+                        ))))
+                    } else {
+                        let (stmt, id) = self.temp(r);
+                        Ok(Some(Lowered::Value(
+                            vec![stmt],
+                            jsast::index(ptr::slot_buf(id.clone()), ptr::slot_off(id)),
+                        )))
+                    }
+                } else {
+                    Ok(Some(Lowered::value(jsast::member(r, "ptr"))))
+                }
+            }
+            StandardOperation::RcDrop => Ok(Some(Lowered::Done(Vec::new()))),
+            StandardOperation::RefCellNew => {
+                let [val] = args else {
+                    return Ok(None);
+                };
+                let inner = if inline.payload_zst {
+                    jsast::undefined()
+                } else {
+                    self.expr_of(*val)?
+                };
+                Ok(Some(Lowered::value(jsast::object_of(vec![(
+                    "value", inner,
+                )]))))
+            }
+            StandardOperation::RefCellBorrow | StandardOperation::RefCellBorrowMut => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                Ok(Some(Lowered::value(self.expr_of(*recv)?)))
+            }
+            StandardOperation::RefCellIntoInner => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                Ok(Some(Lowered::value(jsast::member(
+                    self.expr_of(*recv)?,
+                    "value",
+                ))))
+            }
+            StandardOperation::RefCellGetMut
+            | StandardOperation::RefCellRefDeref
+            | StandardOperation::RefCellRefMutDeref
+            | StandardOperation::RefCellRefMutDerefMut => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let expr = if inline.payload_indirect {
+                    jsast::member(r, "value")
+                } else {
+                    ptr::slot(r, jsast::string("value"))
+                };
+                Ok(Some(Lowered::value(expr)))
+            }
+            StandardOperation::RefCellReplace => {
+                let [recv, val] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let new_v = if inline.payload_zst {
+                    jsast::undefined()
+                } else {
+                    self.expr_of(*val)?
+                };
+                let mut prelude = Vec::with_capacity(3);
+                let cell_id = if matches!(&r, Expr::Ident(_)) {
+                    r
+                } else {
+                    let (stmt, id) = self.temp(r);
+                    prelude.push(stmt);
+                    id
+                };
+                let val_id = if matches!(
+                    &new_v,
+                    Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
+                ) {
+                    new_v
+                } else {
+                    let (stmt, id) = self.temp(new_v);
+                    prelude.push(stmt);
+                    id
+                };
+                let (old_stmt, old_id) = self.temp(jsast::member(cell_id.clone(), "value"));
+                prelude.push(old_stmt);
+                prelude.push(jsast::expr_stmt(jsast::assign(
+                    jsast::AssignTarget::member(cell_id, "value"),
+                    val_id,
+                )));
+                Ok(Some(Lowered::Value(prelude, old_id)))
+            }
+            _ => Ok(None),
         }
     }
 

@@ -161,6 +161,7 @@ pub(in super::super) fn analyze_i64_function(
     abi: Option<&crate::plan::abi_flat::AbiPlan>,
     target_abi: Option<&crate::plan::abi_flat::FlatSig>,
     i128_limb_values: Option<&IndexVec<ValueId, bool>>,
+    split_i64_fields: &BTreeSet<(TypeId, u32)>,
 ) -> I64FuncAnalysis {
     let has_i64 = !carried_pairs.is_empty()
         || func
@@ -197,6 +198,7 @@ pub(in super::super) fn analyze_i64_function(
             pair_arrays: &pair_arrays,
             null_niche_i64: &null_niche_i64,
             i128_limb_values,
+            split_i64_fields,
         });
         let fused_divrem = compute_fused_divrem(func, plan, table, defs, carried_pairs, &uses);
         (pair_arrays, null_niche_i64, bigint_native, fused_divrem)
@@ -234,6 +236,35 @@ struct BigIntNativeCx<'a> {
     pair_arrays: &'a PairArrayAnalysis,
     null_niche_i64: &'a NullNicheI64Analysis,
     i128_limb_values: Option<&'a IndexVec<ValueId, bool>>,
+    split_i64_fields: &'a BTreeSet<(TypeId, u32)>,
+}
+
+fn is_split_i64_view_ptr(
+    func: &Func,
+    table: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    split_i64_fields: &BTreeSet<(TypeId, u32)>,
+    ptr: ValueId,
+) -> bool {
+    if split_i64_fields.is_empty() {
+        return false;
+    }
+    let Some((bi, oi)) = defs.get(ptr).copied().flatten() else {
+        return false;
+    };
+    let Some(op) = func
+        .blocks
+        .get(RBlockId(bi))
+        .and_then(|b| b.op(oi as usize))
+    else {
+        return false;
+    };
+    let (OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }) = &op.kind
+    else {
+        return false;
+    };
+    crate::analysis::heap::view_final_struct_field(func, table, root, path)
+        .is_some_and(|pair| split_i64_fields.contains(&pair))
 }
 
 fn is_carried_overflow_root(
@@ -345,11 +376,23 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
                 | OpKind::CellLoad(_)
                 | OpKind::Host { .. }
                 | OpKind::SpillRead(_) => true,
-                OpKind::Deref(ptr) => !pair_arrays.elem_ptrs.contains_key(ptr),
+                OpKind::Deref(ptr) => {
+                    !pair_arrays.elem_ptrs.contains_key(ptr)
+                        && !is_split_i64_view_ptr(func, table, defs, cx.split_i64_fields, *ptr)
+                }
                 OpKind::Call { .. } => !call_returns_i64_pair(op),
-                OpKind::Field { base, .. } => {
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } => {
                     !is_carried_overflow_root(func, defs, carried_pairs, *base)
                         && !cx.null_niche_i64.values.contains_key(base)
+                        && !(variant.is_none()
+                            && !cx.split_i64_fields.is_empty()
+                            && cx
+                                .split_i64_fields
+                                .contains(&(table.peeled(func.values[*base].ty), *field)))
                 }
                 OpKind::Copy(_) | OpKind::Move(_) => true,
                 OpKind::Cast {
@@ -552,7 +595,12 @@ fn bigint_native_op_consumer_ok(
             })
         }
         OpKind::Field { base, .. } if *base == u => op.result.is_some_and(in_set),
-        OpKind::Aggregate { ty, .. } => {
+        OpKind::Aggregate {
+            ty,
+            variant,
+            active_field,
+            fields,
+        } => {
             if let Some(res) = op.result {
                 if pair_arrays.arrays.contains_key(&PairArrayRoot::Value(res))
                     || pair_arrays.virtual_inits.contains(&res)
@@ -564,18 +612,43 @@ fn bigint_native_op_consumer_ok(
                     return in_set(res);
                 }
             }
+            if *variant == 0 && active_field.is_none() && !cx.split_i64_fields.is_empty() {
+                let peeled = table.peeled(*ty);
+                if fields
+                    .iter()
+                    .enumerate()
+                    .any(|(fi, &fv)| fv == u && cx.split_i64_fields.contains(&(peeled, fi as u32)))
+                {
+                    return false;
+                }
+            }
             true
         }
         OpKind::Repeat { .. } => !op.result.is_some_and(|res| {
             pair_arrays.arrays.contains_key(&PairArrayRoot::Value(res))
                 || pair_arrays.virtual_inits.contains(&res)
         }),
-        OpKind::SetField { base, v, .. } => {
-            *v == u && *base != u && !is_i64(table, func.values[*base].ty)
+        OpKind::SetField {
+            base,
+            variant,
+            field,
+            v,
+        } => {
+            *v == u
+                && *base != u
+                && !is_i64(table, func.values[*base].ty)
+                && !(variant.is_none()
+                    && !cx.split_i64_fields.is_empty()
+                    && cx
+                        .split_i64_fields
+                        .contains(&(table.peeled(func.values[*base].ty), *field)))
         }
         OpKind::CellStore { v, .. } => *v == u,
         OpKind::StoreThrough { ptr, v } => {
-            *v == u && *ptr != u && !pair_arrays.elem_ptrs.contains_key(ptr)
+            *v == u
+                && *ptr != u
+                && !pair_arrays.elem_ptrs.contains_key(ptr)
+                && !is_split_i64_view_ptr(func, table, cx.defs, cx.split_i64_fields, *ptr)
         }
         OpKind::SpillWrite { v, .. } => *v == u,
         OpKind::BorrowView {

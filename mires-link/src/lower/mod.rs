@@ -64,6 +64,7 @@ pub struct NestedClone {
     pub map: bool,
     pub native_string: bool,
     pub native_vec: bool,
+    pub rc_cell: bool,
 }
 
 /// Link-time call-target overrides for one native-version caller.
@@ -425,6 +426,7 @@ pub struct LowerPassPlans<'a> {
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
     pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
     pub has_int_to_ptr: bool,
     pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
@@ -440,6 +442,7 @@ impl Default for LowerPassPlans<'_> {
             ascii: None,
             soa: None,
             pod_flat: None,
+            rc_cell_ops: None,
             windowed_chunk_slice_params: None,
             has_int_to_ptr: true,
             readonly_callees: None,

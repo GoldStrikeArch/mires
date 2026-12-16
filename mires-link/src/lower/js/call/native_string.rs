@@ -751,6 +751,7 @@ mod tests {
             all_non_adt_boxed: false,
             all_adts_boxed: false,
             all_zst_fields_observed: false,
+            world2_mode: crate::analysis::heap::World2Mode::Off,
             ..HeapPlan::default()
         };
 
@@ -1021,6 +1022,7 @@ mod tests {
             all_non_adt_boxed: false,
             all_adts_boxed: false,
             all_zst_fields_observed: false,
+            world2_mode: crate::analysis::heap::World2Mode::Off,
             ..HeapPlan::default()
         };
 

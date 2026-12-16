@@ -500,6 +500,12 @@ impl<'a> JsCx<'a> {
         active_field: Option<u32>,
         fields: &[ValueId],
     ) -> Res<Vec<Stmt>> {
+        if variant == 0 && active_field.is_none() && self.struct_has_split_i64_fields(ty) {
+            let expr = self.lower_split_i64_struct_aggregate(ty, fields, true)?;
+            let expr =
+                super::super::value::strip_zst_struct_fields(self.table, self.interns, ty, expr);
+            return self.bind_scalar_result(res, Vec::new(), expr, false);
+        }
         let data_ty = fields.first().map(|field| self.ty_of(*field)).transpose()?;
         let mut values = Vec::with_capacity(fields.len());
         for (fi, &field) in fields.iter().enumerate() {
@@ -2008,6 +2014,50 @@ impl<'a> JsCx<'a> {
             {
                 self.pair_of(*base)?
             }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } if self
+                .ty_of(*base)
+                .ok()
+                .is_some_and(|base_ty| self.is_split_i64_field(base_ty, *field)) =>
+            {
+                let base_ty = self.ty_of(*base)?;
+                let Some((key_lo, key_hi, _)) = self.split_i64_field_keys_for(base_ty, *field)
+                else {
+                    return Err(decline(
+                        OpClass::Place,
+                        "split i64 field missing property key metadata",
+                    ));
+                };
+                let raw_base = self.expr_of(*base)?;
+                let base_expr = super::super::i64_pair::materialize(self, &mut stmts, raw_base);
+                (
+                    jsast::member(base_expr.clone(), key_lo),
+                    jsast::member(base_expr, key_hi),
+                )
+            }
+            OpKind::Deref(ptr) if self.is_split_i64_ptr(*ptr) => {
+                let walk = self.pointee_place(*ptr)?;
+                if let super::super::place::JsPlace::SplitI64Field {
+                    base,
+                    key_lo,
+                    key_hi,
+                    ..
+                } = walk.place
+                {
+                    let base_expr = super::super::i64_pair::materialize(self, &mut stmts, base);
+                    (
+                        jsast::member(base_expr.clone(), key_lo),
+                        jsast::member(base_expr, key_hi),
+                    )
+                } else {
+                    let op_expr = self.op_expr(op, result)?;
+                    let expr = super::super::i64_pair::materialize(self, &mut stmts, op_expr);
+                    super::super::i64_pair::unpack_bigint_exprs(expr)
+                }
+            }
             OpKind::Deref(ptr) if self.opts.is_optimized() => {
                 if let Some(pair) = super::super::intrinsics::try_lower_unscale_scalar_read_pair(
                     self, &mut stmts, result_ty, *ptr,
@@ -2052,6 +2102,115 @@ impl<'a> JsCx<'a> {
         let (dst_lo, dst_hi) = super::super::i64_pair::pair_names(name);
         super::super::i64_pair::emit_assign_pair(self, &mut stmts, &dst_lo, &dst_hi, (lo, hi));
         Ok(stmts)
+    }
+
+    pub(in super::super) fn split_i64_operand_pair_stmts(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        v: ValueId,
+    ) -> Res<(Expr, Expr)> {
+        let mut seq = Vec::new();
+        let pair = self.flat_i64_operand_pair(&mut seq, v)?;
+        for expr in seq {
+            stmts.push(jsast::expr_stmt(expr));
+        }
+        Ok(pair)
+    }
+
+    pub(in super::super) fn emit_assign_split_i64_field_pair(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        base: Expr,
+        key_lo: String,
+        key_hi: String,
+        (lo, hi): (Expr, Expr),
+    ) {
+        let base_ref = super::super::i64_pair::materialize(self, stmts, base);
+        let (lo_val, hi_val) = if expr_reads_heap(&hi) {
+            let lo_val = if super::super::i64_pair::is_trivial(&lo) {
+                lo
+            } else {
+                let (bind, tmp) = self.temp(lo);
+                stmts.push(bind);
+                tmp
+            };
+            let (bind_hi, tmp_hi) = self.temp(hi);
+            stmts.push(bind_hi);
+            (lo_val, tmp_hi)
+        } else {
+            (lo, hi)
+        };
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(base_ref.clone(), key_lo),
+            lo_val,
+        ));
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(base_ref, key_hi),
+            hi_val,
+        ));
+    }
+
+    pub(super) fn lower_split_i64_struct_aggregate(
+        &mut self,
+        ty: TypeId,
+        fields: &[ValueId],
+        mask_dead_pair_arrays: bool,
+    ) -> Res<Expr> {
+        let peeled = self.table.peeled(ty);
+        let Some(desc) = self.table.get(peeled) else {
+            return Err(decline(
+                OpClass::Rvalue,
+                "split i64 struct aggregate missing type descriptor",
+            ));
+        };
+        let TypeKind::Adt {
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
+            ..
+        } = &desc.kind
+        else {
+            return Err(decline(
+                OpClass::Rvalue,
+                "split i64 aggregate on non-struct type",
+            ));
+        };
+        let mut seq = Vec::new();
+        let mut entries = Vec::with_capacity(fields.len() + 2);
+        for (fi, (sfield, &fv)) in sfields.iter().zip(fields).enumerate() {
+            if matches!(sfield.key, FieldKey::Transparent) {
+                continue;
+            }
+            let key = super::super::value::key_name(self.interns, sfield.key).ok_or_else(|| {
+                decline(OpClass::Rvalue, "split i64 struct field missing key name")
+            })?;
+            if mask_dead_pair_arrays {
+                let pa = self.pair_arrays();
+                if pa.whole_ptrs.contains_key(&fv) || pa.flat_meta_slices.contains_key(&fv) {
+                    entries.push((key, jsast::undefined()));
+                    continue;
+                }
+            }
+            if self.is_split_i64_field(peeled, fi as u32) {
+                let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
+                let (lo, hi) = self.flat_i64_operand_pair(&mut seq, fv)?;
+                entries.push((k_lo, lo));
+                entries.push((k_hi, hi));
+            } else {
+                let mut expr = self.expr_of(fv)?;
+                if self.is_smi_u32_field(peeled, fi as u32) && !self.is_strict_i32_u32(fv) {
+                    expr = JsCx::smi_i32_store(expr);
+                }
+                entries.push((key, expr));
+            }
+        }
+        let obj = jsast::object(entries);
+        Ok(if seq.is_empty() {
+            obj
+        } else {
+            seq.push(obj);
+            jsast::seq(seq)
+        })
     }
 }
 

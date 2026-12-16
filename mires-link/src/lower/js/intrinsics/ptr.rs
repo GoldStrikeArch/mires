@@ -2,7 +2,7 @@
 
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{OpKind, ValueId};
-use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::CastKind;
@@ -247,12 +247,90 @@ impl Intrinsic<'_, '_> {
                     Outcome::Value(self.cx.ptr_offset_from(pointee, lhs, rhs))
                 }
             },
-            "ptr_mask" => self.unsupported(
-                "`ptr_mask` is not supported by mires: masking the bits of a pointer                  has no meaning in a model where a pointer is a buffer and a key rather than an                  address"
-                    .to_owned(),
-            ),
+            "ptr_mask" => match self.pointee_of(0)? {
+                None => self.not_a_pointer(name),
+                Some(pointee) => {
+                    let stride = self
+                        .cx
+                        .table
+                        .get(pointee)
+                        .and_then(|d| d.layout.size())
+                        .unwrap_or(1);
+                    let mask_const = self.constant_u32(1);
+                    let ptr = self.arg(0)?;
+                    if mask_const == Some(u32::MAX) {
+                        Outcome::Value(ptr)
+                    } else {
+                        let mask = self.arg(1)?;
+                        Outcome::Value(self.lower_ptr_mask(ptr, mask, mask_const, stride))
+                    }
+                }
+            },
             _ => return Ok(None),
         }))
+    }
+
+    /// Lowers `ptr_mask(ptr, mask)` with an inline fast path for numeric (including World-2
+    /// linear-address) pointers and aligned World-1 pointers under low-bit untagging masks
+    /// (`~1`, `~3`, `~7`, `~15`), avoiding `_addr_mint` / `_live_addrs` when low bits are zero.
+    fn lower_ptr_mask(
+        &mut self,
+        ptr: Expr,
+        mask: Expr,
+        mask_const: Option<u32>,
+        stride: u64,
+    ) -> Expr {
+        if !self.cx.opts.is_optimized() {
+            return shim_call(
+                ShimHelper::PtrMask,
+                vec![ptr, mask, jsast::num(stride as f64)],
+            );
+        }
+        let p = if matches!(ptr, Expr::Ident(_)) {
+            ptr
+        } else {
+            self.temp(ptr)
+        };
+        let m = if matches!(mask, Expr::Ident(_) | Expr::Num(_)) {
+            mask
+        } else {
+            self.temp(mask)
+        };
+        let is_num = jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, p.clone()),
+            jsast::string("number"),
+        );
+        let fast_num = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::BitAnd, p.clone(), m.clone()),
+            jsast::num(0),
+        );
+        let fallback = shim_call(
+            ShimHelper::PtrMask,
+            vec![p.clone(), m, jsast::num(stride as f64)],
+        );
+        let non_num = if let Some(low) = mask_const
+            .map(|mc| !mc)
+            .filter(|&l| matches!(l, 1 | 3 | 7 | 15))
+        {
+            let aligned = jsast::binary(
+                BinOp::StrictEq,
+                shim_call(
+                    ShimHelper::PtrAlignMask,
+                    vec![
+                        p.clone(),
+                        jsast::num(stride as f64),
+                        jsast::num(f64::from(low)),
+                    ],
+                ),
+                jsast::num(0),
+            );
+            jsast::cond(aligned, p, fallback)
+        } else {
+            fallback
+        };
+        jsast::cond(is_num, fast_num, non_num)
     }
 
     /// `aggregate_raw_ptr(data, meta)`: a pointer built from its two halves.
@@ -407,6 +485,21 @@ impl Intrinsic<'_, '_> {
         let table = self.cx.table;
         let operand = self.arg(1)?;
         if matches!(name, "max" | "min" | "umax" | "umin") {
+            if value::is_raw(table, pointee) {
+                let elem_size = value::pointee_of(table, pointee)
+                    .and_then(|pt| table.get(pt).and_then(|d| d.layout.size()))
+                    .unwrap_or(1);
+                let cmp = shim_call(
+                    ShimHelper::PtrCmp,
+                    vec![operand.clone(), old.clone(), jsast::num(elem_size as f64)],
+                );
+                let take_operand = if name.ends_with("max") {
+                    jsast::binary(BinOp::Gt, cmp, jsast::num(0))
+                } else {
+                    jsast::binary(BinOp::Lt, cmp, jsast::num(0))
+                };
+                return Ok(Ok(jsast::cond(take_operand, operand, old)));
+            }
             if !value::compares_by_value(table, pointee) {
                 return Ok(Err(self.unsupported(format!(
                     "an atomic `{name}` on this type is not supported by mires"
@@ -418,6 +511,70 @@ impl Intrinsic<'_, '_> {
                 jsast::binary(BinOp::Lt, operand.clone(), old.clone())
             };
             return Ok(Ok(jsast::cond(take_operand, operand, old)));
+        }
+        if value::is_raw(table, pointee) {
+            let elem_size = value::pointee_of(table, pointee)
+                .and_then(|pt| table.get(pt).and_then(|d| d.layout.size()))
+                .unwrap_or(1);
+            let operand_const = self.constant_u32(1);
+            if (name == "and" && operand_const == Some(u32::MAX))
+                || (matches!(name, "or" | "xor" | "xadd" | "xsub") && operand_const == Some(0))
+            {
+                return Ok(Ok(old));
+            }
+            let op_code = match name {
+                "and" => 0,
+                "or" => 1,
+                "xor" => 2,
+                "nand" => 3,
+                "xadd" => 4,
+                "xsub" => 5,
+                _ => {
+                    return Ok(Err(self.unsupported(format!(
+                        "an atomic `{name}` on this type is not supported by mires"
+                    ))));
+                }
+            };
+            if self.cx.opts.is_optimized() {
+                let op_arg = if matches!(operand, Expr::Ident(_) | Expr::Num(_)) {
+                    operand
+                } else {
+                    self.temp(operand)
+                };
+                let is_num = jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, old.clone()),
+                    jsast::string("number"),
+                );
+                let raw_num = match op_code {
+                    0 => jsast::binary(BinOp::BitAnd, old.clone(), op_arg.clone()),
+                    1 => jsast::binary(BinOp::BitOr, old.clone(), op_arg.clone()),
+                    2 => jsast::binary(BinOp::BitXor, old.clone(), op_arg.clone()),
+                    3 => jsast::bit_not(jsast::binary(BinOp::BitAnd, old.clone(), op_arg.clone())),
+                    4 => jsast::binary(BinOp::Add, old.clone(), op_arg.clone()),
+                    _ => jsast::binary(BinOp::Sub, old.clone(), op_arg.clone()),
+                };
+                let fast_num = jsast::binary(BinOp::UShr, raw_num, jsast::num(0));
+                let slow = shim_call(
+                    ShimHelper::PtrBitop,
+                    vec![
+                        jsast::num(op_code),
+                        old,
+                        op_arg,
+                        jsast::num(elem_size as f64),
+                    ],
+                );
+                return Ok(Ok(jsast::cond(is_num, fast_num, slow)));
+            }
+            return Ok(Ok(shim_call(
+                ShimHelper::PtrBitop,
+                vec![
+                    jsast::num(op_code),
+                    old,
+                    operand,
+                    jsast::num(elem_size as f64),
+                ],
+            )));
         }
         let Some((signed, bits)) = table.int_info(pointee) else {
             return Ok(Err(self.unsupported(format!(
@@ -880,7 +1037,8 @@ mod tests {
     use mires_object::jir::interns::Interns;
     use mires_object::jir::origin::{OriginId, SourceFact};
     use mires_object::jir::semantic::{
-        AbiSignature, Body, BodySemantic, DefinitionId, DirectItemRef, FnBody, ItemId, Signature,
+        AbiSignature, Body, BodySemantic, ConstTree, DefinitionId, DirectItemRef, FnBody, ItemId,
+        Signature,
     };
     use mires_object::jir::types::{
         AdtMeta, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm,
@@ -2038,7 +2196,8 @@ mod tests {
             false,
         )
         .expect("ptr_mask");
-        assert!(z_mask >= 1 && js_mask.contains("ptr_mask"), "{js_mask}");
+        assert_eq!(z_mask, 0, "ptr_mask must lower cleanly:\n{js_mask}");
+        assert!(js_mask.contains("__rt.ptr_mask("), "{js_mask}");
 
         // Atomic intrinsics: fences, load/store/xchg, cxchg(weak) on int/ptr/struct, and all RMWs.
         for fence in ["atomic_fence_seqcst", "atomic_singlethreadfence_acquire"] {
@@ -2154,6 +2313,30 @@ mod tests {
             )
             .expect(rmw);
             assert_eq!(z, 0, "{rmw}");
+        }
+        // Raw pointer RMWs (AtomicPtr fetch_ptr_add/sub/and/or/xor/nand/max/min) lower cleanly.
+        for ptr_rmw in [
+            "atomic_xadd_seqcst",
+            "atomic_xsub_relaxed",
+            "atomic_and_acquire",
+            "atomic_or_acqrel",
+            "atomic_xor_relaxed",
+            "atomic_nand_release",
+            "atomic_max_seqcst",
+            "atomic_min_seqcst",
+        ] {
+            let (js, z) = run_intr(
+                &mut interns,
+                ptr_rmw,
+                vec![PTR_CONST_U8],
+                vec![PTR_PTR_U8, U32],
+                Some(PTR_CONST_U8),
+                CallerLocation::None,
+                false,
+                false,
+            )
+            .expect(ptr_rmw);
+            assert_eq!(z, 0, "{ptr_rmw} on ptr:\n{js}");
         }
         // RMW on unsupported struct (both min/max and xadd branches) produce zombies.
         for bad_rmw in ["atomic_max_seqcst", "atomic_xadd_seqcst"] {
@@ -2338,6 +2521,223 @@ mod tests {
             assert!(
                 !js.contains("instanceof Uint8Array"),
                 "u16->u32 cast must not emit byte-buffer unscale guard:\n{js}"
+            );
+        }
+    }
+
+    #[test]
+    fn optimized_ptr_mask_and_atomic_ptr_bitop_fold_identities_and_inline_numeric_fast_paths() {
+        let mut interns = ptr_interns();
+        let s_mask = interns.intern_str("ptr_mask");
+        let s_and = interns.intern_str("atomic_and_seqcst");
+        let s_or = interns.intern_str("atomic_or_relaxed");
+
+        // 1. ptr_mask with identity mask u32::MAX elides __rt.ptr_mask completely.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(610),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_CONST_U8],
+                    result: PTR_CONST_U8,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(PTR_CONST_U8, O);
+            let m = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(u32::MAX),
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+            let res = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_mask,
+                    types: vec![],
+                    fallback: None,
+                    args: vec![p, m],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                PTR_CONST_U8,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let (js, z) = lower_func_with(&interns, &func, true).expect("ptr_mask identity");
+            assert_eq!(z, 0);
+            assert!(
+                !js.contains("__rt.ptr_mask("),
+                "identity u32::MAX mask must fold without __rt.ptr_mask:\n{js}"
+            );
+        }
+
+        // 2. ptr_mask with low-bit untagging mask (!1 = 0xFFFF_FFFE) emits inline numeric fast
+        //    path and non-minting ptr_align_mask guard before __rt.ptr_mask fallback.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(611),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_CONST_U32],
+                    result: PTR_CONST_U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(PTR_CONST_U32, O);
+            let m = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(!1u32),
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+            let res = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_mask,
+                    types: vec![],
+                    fallback: None,
+                    args: vec![p, m],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                PTR_CONST_U32,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let (js, z) = lower_func_with(&interns, &func, true).expect("ptr_mask low-bit");
+            assert_eq!(z, 0);
+            assert!(
+                js.contains("typeof $v0 === \"number\"")
+                    && js.contains("__rt.ptr_align_mask($v0, 4, 1) === 0")
+                    && js.contains("__rt.ptr_mask($v0,"),
+                "expected numeric + ptr_align_mask fast paths for ptr_mask(!1):\n{js}"
+            );
+        }
+
+        // 3. Optimized raw-pointer atomic_and(u32::MAX) / atomic_or(0) elide __rt.ptr_bitop, while
+        //    non-identity atomic_or(1) emits inline numeric fast path + __rt.ptr_bitop fallback.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(612),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_PTR_U8],
+                    result: PTR_CONST_U8,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let slot = b.param(PTR_PTR_U8, O);
+            let all_ones = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(u32::MAX),
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let _a = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_and,
+                    types: vec![PTR_CONST_U8],
+                    fallback: None,
+                    args: vec![slot, all_ones],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                PTR_CONST_U8,
+                O,
+            );
+            let res = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_or,
+                    types: vec![PTR_CONST_U8],
+                    fallback: None,
+                    args: vec![slot, zero],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                PTR_CONST_U8,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let (js, z) = lower_func_with(&interns, &func, true).expect("atomic ptr identity");
+            assert_eq!(z, 0);
+            assert!(
+                !js.contains("__rt.ptr_bitop("),
+                "identity atomic_and(u32::MAX) and atomic_or(0) must fold out __rt.ptr_bitop:\n{js}"
+            );
+        }
+
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def(613),
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_PTR_U8, U32],
+                    result: PTR_CONST_U8,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let slot = b.param(PTR_PTR_U8, O);
+            let bits = b.param(U32, O);
+            let res = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: s_or,
+                    types: vec![PTR_CONST_U8],
+                    fallback: None,
+                    args: vec![slot, bits],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                PTR_CONST_U8,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(res)));
+            let func = b.finish();
+            let (js, z) = lower_func_with(&interns, &func, true).expect("atomic ptr fast path");
+            assert_eq!(z, 0);
+            assert!(
+                js.contains("=== \"number\"") && js.contains("__rt.ptr_bitop(1,"),
+                "expected inline numeric fast path + __rt.ptr_bitop fallback:\n{js}"
             );
         }
     }

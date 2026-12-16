@@ -61,7 +61,7 @@ use super::{
     dead_inline_intrinsic_fallbacks, debug_enabled, is_global_alloc_impl_item,
     is_raw_alloc_shim_name, is_rc_or_sync_item, item_std_op, non_adt_box_key,
     scan_func_for_int_to_ptr, AddrFreeRefParams, HeapAnalysis, HeapPlan, NonAdtBoxKey,
-    NonAdtElemKey, RawAllocReach, TypedHeapMode, ZstKey,
+    NonAdtElemKey, RawAllocReach, TypedHeapMode, World2Mode, ZstKey,
 };
 
 const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -209,7 +209,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 4;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 5;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -1795,7 +1795,11 @@ fn collect_partition_referenced_types(
     for desc in ty_table.iter() {
         if matches!(
             desc.candidate(),
-            RepresentationCandidate::Box | RepresentationCandidate::BTreeMap
+            RepresentationCandidate::Box
+                | RepresentationCandidate::BTreeMap
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+                | RepresentationCandidate::RefCell
         ) || matches!(
             desc.boundary_kind(),
             BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
@@ -3441,10 +3445,14 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                 } else {
                     BTreeSet::new()
                 };
+                let has_int_to_ptr = reach.has_int_to_ptr || reach.has_fallback_fn;
+                let world2_mode =
+                    World2Mode::compute(default_opt, effective_raw_alloc.non_rc(), has_int_to_ptr);
                 let analysis = HeapAnalysis {
                     plan: HeapPlan {
                         typed_heap_enabled: typed_heap_mode.is_unregistered(),
                         typed_heap_mode,
+                        world2_mode,
                         native_string_enabled: next_string,
                         string_capacity_observed: reach.native_str_capacity_reachable
                             || reach.native_str_into_bytes_reachable
@@ -3461,6 +3469,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                         raw_field_projected_defs: boxes.raw_field_projected_defs,
                         raw_field_projected_non_adt_keys: boxes.raw_field_projected_non_adt_keys,
                         smi_u32_fields: BTreeSet::new(),
+                        split_i64_fields: BTreeSet::new(),
                         packed_arr_vec_types,
                         fat_str,
                         identity_free_array_params: BTreeMap::new(),
@@ -3471,7 +3480,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                     typed_heap_mode,
                     plain_box_only: boxes.plain_box_only,
                     windowed_chunk_slice_params: BTreeMap::new(),
-                    has_int_to_ptr: reach.has_int_to_ptr || reach.has_fallback_fn,
+                    has_int_to_ptr,
                 };
                 PartitionHeapSolveResult {
                     byte_views,
@@ -3582,6 +3591,10 @@ fn hash_zst_key(hasher: &mut Hasher128, key: ZstKey) {
 /// Hashes ONLY the global heap/byte-view flags and the partition-relevant slices of [`HeapPlan`]
 /// referenced by `facts` into `hasher`, so adding an unrelated boxed ADT, raw-projected ADT, ZST
 /// marker, or packed `Vec` in another crate never invalidates this partition's Stage 2 cache key.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustively hashes every HeapPlan section to keep Stage 2 cache keys sound"
+)]
 pub(crate) fn hash_partition_heap_slice(
     hasher: &mut Hasher128,
     facts: &PartitionHeapFacts,
@@ -3596,6 +3609,7 @@ pub(crate) fn hash_partition_heap_slice(
     let HeapPlan {
         typed_heap_enabled,
         typed_heap_mode: _,
+        world2_mode,
         native_string_enabled,
         string_capacity_observed,
         native_vec_enabled,
@@ -3610,6 +3624,7 @@ pub(crate) fn hash_partition_heap_slice(
         raw_field_projected_defs,
         raw_field_projected_non_adt_keys,
         smi_u32_fields,
+        split_i64_fields,
         packed_arr_vec_types,
         fat_str,
         identity_free_array_params,
@@ -3634,6 +3649,7 @@ pub(crate) fn hash_partition_heap_slice(
         u8::from(has_int_to_ptr),
         u8::from(*typed_heap_enabled),
         mode_tag,
+        world2_mode.tag(),
         u8::from(*native_string_enabled),
         u8::from(*string_capacity_observed),
         u8::from(*native_vec_enabled),
@@ -3770,6 +3786,18 @@ pub(crate) fn hash_partition_heap_slice(
     if !smi_u32_fields.is_empty() {
         for &ty in dedup_sorted(&facts.referenced_adt_types).as_ref() {
             for &(_, field_idx) in smi_u32_fields.range((ty, 0)..=(ty, u32::MAX)) {
+                hasher.write(&[1]);
+                hasher.write(&ty.0.to_le_bytes());
+                hasher.write(&field_idx.to_le_bytes());
+            }
+        }
+    }
+
+    // Section 10: Partition-referenced `split_i64_fields`.
+    hasher.write(&[10]);
+    if !split_i64_fields.is_empty() {
+        for &ty in dedup_sorted(&facts.referenced_adt_types).as_ref() {
+            for &(_, field_idx) in split_i64_fields.range((ty, 0)..=(ty, u32::MAX)) {
                 hasher.write(&[1]);
                 hasher.write(&ty.0.to_le_bytes());
                 hasher.write(&field_idx.to_le_bytes());

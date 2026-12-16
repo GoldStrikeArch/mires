@@ -321,12 +321,31 @@ fn simplify_expr_in_place(expr: &mut Expr, ctx: &mut SimplifyCtx) {
                     }
                 }
                 Expr::Unary(UnOp::Pos, operand) => {
-                    if let Expr::Num(value) = &**operand {
-                        if value.is_finite() {
-                            let folded = *value;
-                            self.0.structural_changed = true;
-                            *expr = Expr::Num(folded);
-                        }
+                    let guaranteed_num = matches!(
+                        operand.as_ref(),
+                        Expr::Num(_)
+                            | Expr::Unary(UnOp::Pos | UnOp::Neg | UnOp::BitNot, _)
+                            | Expr::Binary(
+                                BinOp::Sub
+                                    | BinOp::Mul
+                                    | BinOp::Div
+                                    | BinOp::Rem
+                                    | BinOp::BitOr
+                                    | BinOp::BitAnd
+                                    | BinOp::BitXor
+                                    | BinOp::Shl
+                                    | BinOp::Shr
+                                    | BinOp::UShr,
+                                _,
+                                _,
+                            )
+                    );
+                    if guaranteed_num {
+                        let Expr::Unary(_, inner) = std::mem::replace(expr, Expr::Undefined) else {
+                            unreachable!()
+                        };
+                        self.0.structural_changed = true;
+                        *expr = *inner;
                     }
                 }
                 Expr::Binary(op @ (BinOp::And | BinOp::Or), lhs, _) => {

@@ -278,6 +278,10 @@ impl<'a> JsCx<'a> {
                         .into_data_slot(self)
                         .into_expr())
                 }
+                _ if has_str_unsized_tail(table, to_pointee) => Ok(shim_call(
+                    ShimHelper::RcStrFromRaw,
+                    vec![detach_if_const_to_mut(FatSliceExpr::from_expr(value)).into_expr()],
+                )),
                 _ => unsupported(self),
             },
             (true, false) => match value::kind(table, to_pointee) {
@@ -295,6 +299,10 @@ impl<'a> JsCx<'a> {
                 } else {
                     self.str_to_byte_ptr(value)
                 }),
+                _ if has_str_unsized_tail(table, to_pointee) => {
+                    let fat = self.str_to_bytes_slice(value).into_expr();
+                    Ok(shim_call(ShimHelper::RcStrFromRaw, vec![fat]))
+                }
                 _ => unsupported(self),
             },
             (false, true) => match value::kind(table, from_pointee) {
@@ -304,6 +312,14 @@ impl<'a> JsCx<'a> {
                         detach_if_const_to_mut(slice).into_expr()
                     } else {
                         slice.into_str(self)
+                    })
+                }
+                _ if has_str_unsized_tail(table, from_pointee) => {
+                    let fat = shim_call(ShimHelper::RcStrToRaw, vec![value]);
+                    Ok(if to_repr.is_fat() {
+                        fat
+                    } else {
+                        FatSliceExpr::from_expr(fat).into_str(self)
                     })
                 }
                 _ => unsupported(self),
@@ -394,6 +410,23 @@ fn bstr_bytes_operand(expr: Expr) -> Result<Expr, Expr> {
         }
         other => Err(other),
     }
+}
+
+/// Whether `ty` is an unsized-tail struct (possibly nested, e.g. `RcInner<str>`, `ArcInner<str>`)
+/// whose leaf unsized tail is `str`.
+fn has_str_unsized_tail(table: &mires_object::jir::TypeTable, ty: TypeId) -> bool {
+    let mut cur = table.peeled(ty);
+    for _ in 0..8 {
+        let Some(tail) = table.unsized_tail(cur) else {
+            return false;
+        };
+        let next = table.peeled(tail.ty);
+        if value::is_str(table, next) {
+            return true;
+        }
+        cur = next;
+    }
+    false
 }
 
 #[cfg(test)]

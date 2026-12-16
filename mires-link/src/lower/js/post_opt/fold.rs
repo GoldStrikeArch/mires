@@ -103,6 +103,7 @@ fn is_bool_expr(expr: &Expr) -> bool {
             | BinOp::Le
             | BinOp::Gt
             | BinOp::Ge
+            | BinOp::Instanceof
             | BinOp::StrictEq
             | BinOp::StrictNe
             | BinOp::Eq

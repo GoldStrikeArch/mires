@@ -201,6 +201,11 @@ pub(super) fn sync_interns_tail(scratch: &mut Interns, base: &Interns) {
             .types
             .set_sentinel_none(base.types.sentinel_none().map(str::to_owned));
     }
+    if scratch.types.err_box_ctor() != base.types.err_box_ctor() {
+        scratch
+            .types
+            .set_err_box_ctor(base.types.err_box_ctor().map(str::to_owned));
+    }
 
     if old_schemas < new_schemas {
         for (&id, schema) in &base.export_schemas {

@@ -88,17 +88,36 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                 RepresentationCandidate::BTreeMap => {
                     !cx.nested_clone.map && cx.all_baseline_carriers()
                 }
+                RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+                | RepresentationCandidate::RefCell
+                | RepresentationCandidate::RefCellRef
+                | RepresentationCandidate::RefCellRefMut => {
+                    !cx.nested_clone.rc_cell && cx.all_baseline_carriers()
+                }
             };
             if !candidate_safe || fields.is_empty() || fields.len() > 12 {
                 return None;
             }
             let mut keys = Vec::with_capacity(fields.len());
-            for field in fields {
+            for (fi, field) in fields.iter().enumerate() {
                 let k = value::key_name(cx.interns, field.key)?;
-                if k == "__proto__" || keys.contains(&k) {
-                    return None;
+                if cx.is_split_i64_field(peeled, fi as u32) {
+                    let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&k);
+                    if keys.contains(&k_lo) || keys.contains(&k_hi) {
+                        return None;
+                    }
+                    keys.push(k_lo);
+                    keys.push(k_hi);
+                } else {
+                    if k == "__proto__" || keys.contains(&k) {
+                        return None;
+                    }
+                    keys.push(k);
                 }
-                keys.push(k);
+            }
+            if keys.len() > 12 {
+                return None;
             }
             Some(BareSwapAccess::Props(keys))
         }

@@ -425,7 +425,11 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                                     if tcx.sess.replaced_rustc_intrinsics.contains(&sym_name)
                             ))
                 });
-                let fallback = if !is_replaced && tcx.is_mir_available(def_id) {
+                let name = tcx.item_name(def_id);
+                let fallback = if !is_replaced
+                    && !mires_object::jir::semantic::intrinsic_never_uses_fallback(name.as_str())
+                    && tcx.is_mir_available(def_id)
+                {
                     let fallback = Instance::new_raw(def_id, instance.args);
                     Some(self.core.direct_item(fallback))
                 } else {
@@ -440,7 +444,6 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     .iter()
                     .map(|argument| self.type_id(*argument))
                     .collect::<Result<_, _>>()?;
-                let name = tcx.item_name(def_id);
                 if name.as_str() == "caller_location" {
                     self.describe_caller_location_type()?;
                     tracks_caller = true;

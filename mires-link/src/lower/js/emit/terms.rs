@@ -456,13 +456,27 @@ impl Emitter<'_, '_> {
                     exhaustive_tail = Some(body);
                     break;
                 }
-                let op = if eff_none {
-                    BinOp::StrictEq
-                } else {
-                    BinOp::StrictNe
+                let cond = match &none_expr {
+                    NicheTestKind::StrictEq(sentinel) => jsast::binary(
+                        if eff_none {
+                            BinOp::StrictEq
+                        } else {
+                            BinOp::StrictNe
+                        },
+                        value.clone(),
+                        sentinel.clone(),
+                    ),
+                    NicheTestKind::Instanceof(ctor) => {
+                        let test = jsast::binary(BinOp::Instanceof, value.clone(), ctor.clone());
+                        if eff_none {
+                            test
+                        } else {
+                            jsast::not(test)
+                        }
+                    }
                 };
                 used_value = true;
-                compiled_arms.push((jsast::binary(op, value.clone(), none_expr.clone()), body));
+                compiled_arms.push((cond, body));
             }
             if !used_value && !jsast::is_droppable(&value) {
                 out.push(jsast::expr_stmt(value));
@@ -663,10 +677,13 @@ impl Emitter<'_, '_> {
             })
     }
 
-    /// Returns `(enum_ty, sentinel_variant, payload_variant, sentinel_expr)` when `scrut`
-    /// tests a 2-variant `NullNiche`, `SentinelNiche`, virtual `SentinelResult`, or virtual
+    /// Returns `(enum_ty, tested_variant, other_variant, test_kind)` when `scrut` tests a
+    /// 2-variant `NullNiche`, `SentinelNiche`, `ErrBox`, virtual `SentinelResult`, or virtual
     /// `NicheProduct` scrutinee.
-    fn two_variant_niche_info(&self, scrut: ScrutRepr) -> Option<(TypeId, u32, u32, Expr)> {
+    fn two_variant_niche_info(
+        &self,
+        scrut: ScrutRepr,
+    ) -> Option<(TypeId, u32, u32, NicheTestKind)> {
         match scrut {
             ScrutRepr::SentinelNiche {
                 enum_ty,
@@ -675,19 +692,45 @@ impl Emitter<'_, '_> {
                 ..
             } => {
                 let se = self.cx.sentinel_err_expr()?;
-                Some((enum_ty, sentinel_variant, payload_variant, se))
+                Some((
+                    enum_ty,
+                    sentinel_variant,
+                    payload_variant,
+                    NicheTestKind::StrictEq(se),
+                ))
             }
             ScrutRepr::NullNicheI64 {
                 enum_ty,
                 none_variant,
                 some_variant,
                 ..
-            } => Some((enum_ty, none_variant, some_variant, jsast::num(0.0))),
+            } => Some((
+                enum_ty,
+                none_variant,
+                some_variant,
+                NicheTestKind::StrictEq(jsast::num(0.0)),
+            )),
             ScrutRepr::EnumTag { enum_ty, .. } => {
                 let repr = self.cx.table.enum_repr(self.cx.table.peeled(enum_ty))?;
-                let (none_variant, some_variant, _) = repr.niche_variants()?;
-                let none_expr = value::niche_none_expr(self.cx.table, repr)?;
-                Some((enum_ty, none_variant, some_variant, none_expr))
+                if let Some((none_variant, some_variant, _)) = repr.niche_variants() {
+                    let none_expr = value::niche_none_expr(self.cx.table, repr)?;
+                    return Some((
+                        enum_ty,
+                        none_variant,
+                        some_variant,
+                        NicheTestKind::StrictEq(none_expr),
+                    ));
+                }
+                if let Some((ok_variant, _, err_variant, _)) = repr.err_box_variants() {
+                    let ctor = value::err_box_ctor_expr(self.cx.table)?;
+                    return Some((
+                        enum_ty,
+                        err_variant,
+                        ok_variant,
+                        NicheTestKind::Instanceof(ctor),
+                    ));
+                }
+                None
             }
             ScrutRepr::Scalar { .. }
             | ScrutRepr::StrictI32 { .. }
@@ -784,7 +827,7 @@ impl Emitter<'_, '_> {
     /// How a test on a scrutinee reads in JavaScript, or its exact negation (`emit.rs::test`).
     fn test(&self, value: Expr, scrut: ScrutRepr, test: Test, negated: bool) -> Expr {
         let ty = scrut.ty();
-        if let Some((enum_ty, none_variant, some_variant, none_expr)) =
+        if let Some((enum_ty, none_variant, some_variant, test_kind)) =
             self.two_variant_niche_info(scrut)
         {
             if !matches!(test, Test::IsTrue) {
@@ -824,8 +867,22 @@ impl Emitter<'_, '_> {
                             jsast::seq(vec![value, jsast::boolean(false)])
                         }
                     }
-                    (true, false) => jsast::binary(BinOp::StrictEq, value, none_expr),
-                    (false, true) => jsast::binary(BinOp::StrictNe, value, none_expr),
+                    (true, false) => match test_kind {
+                        NicheTestKind::StrictEq(none_expr) => {
+                            jsast::binary(BinOp::StrictEq, value, none_expr)
+                        }
+                        NicheTestKind::Instanceof(ctor) => {
+                            jsast::binary(BinOp::Instanceof, value, ctor)
+                        }
+                    },
+                    (false, true) => match test_kind {
+                        NicheTestKind::StrictEq(none_expr) => {
+                            jsast::binary(BinOp::StrictNe, value, none_expr)
+                        }
+                        NicheTestKind::Instanceof(ctor) => {
+                            jsast::not(jsast::binary(BinOp::Instanceof, value, ctor))
+                        }
+                    },
                 };
             }
         }
@@ -911,6 +968,11 @@ impl Emitter<'_, '_> {
             },
         }
     }
+}
+
+enum NicheTestKind {
+    StrictEq(Expr),
+    Instanceof(Expr),
 }
 
 fn rewrite_unlabeled_breaks(stmts: &mut [Stmt], label: &str) -> bool {

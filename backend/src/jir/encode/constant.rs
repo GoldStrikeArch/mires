@@ -319,6 +319,34 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 return Ok(None);
             }
             end
+        } else if alloc_len.is_multiple_of(stride)
+            && offset.bytes() > 0
+            && offset.bytes() + stride == alloc_len
+            && allocation
+                .init_mask()
+                .is_range_initialized(alloc_range(offset, layout.size))
+                .is_ok()
+            && (0..offset.bytes()).all(|b| !allocation.init_mask().get(Size::from_bytes(b)))
+            && allocation
+                .provenance()
+                .range_empty(alloc_range(Size::ZERO, offset), &tcx)
+        {
+            // Leading-padding over-aligned const allocation (e.g. `ThinBox::new_unsize_zst`'s
+            // `const_allocate(64, 64)` storing `DynMetadata` at offset 60 so `ptr.add(1)` lands on
+            // a 64-byte-aligned address): pad leading slots with `Unit` to preserve full byte span.
+            let count = alloc_len / stride;
+            if count <= 1 || count > MAX_CONST_MEMORY_BYTES {
+                return Ok(None);
+            }
+            let Ok(index) = u32::try_from(offset.bytes() / stride) else {
+                return Ok(None);
+            };
+            let Ok(elem) = self.const_tree(allocation, offset, pointee, depth) else {
+                return Ok(None);
+            };
+            let mut elements = vec![ConstTree::Unit; index as usize];
+            elements.push(elem);
+            return Ok(Some(ConstTree::ConstSlot { index, elements }));
         } else {
             return Ok(None);
         };

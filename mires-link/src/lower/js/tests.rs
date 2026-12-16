@@ -9944,12 +9944,14 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
         raw_field_projected_defs: BTreeSet::new(),
         raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: crate::analysis::heap::World2Mode::Off,
     };
     let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
@@ -10246,12 +10248,14 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
         raw_field_projected_defs: BTreeSet::new(),
         raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: crate::analysis::heap::World2Mode::Off,
     };
     let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
@@ -10587,6 +10591,219 @@ fn smi_u32_struct_fields_store_and_compare_signed_i32_and_cast_back_to_u32() {
     assert!(
         js.contains("next_z >>> 0"),
         "expected `u32 as usize` to canonicalize signed Smi field back via `>>> 0`: {js}"
+    );
+}
+
+#[test]
+fn split_i64_struct_fields_lower_bigint_free_with_clone_and_zero_init() {
+    let mut interns = world();
+    let acc_k = interns.intern_str("acc");
+    let tag_k = interns.intern_str("tag");
+    let state_name = interns.intern_str("AccState");
+    let state_ty = TypeId(502);
+    let state_fields = vec![
+        field(FieldKey::Name(acc_k), I64),
+        field(FieldKey::Name(tag_k), U32),
+    ];
+    let mut state_desc = descriptor(
+        state_ty,
+        TypeKind::Adt {
+            def: def(502),
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: state_name,
+                fields: state_fields.clone(),
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+    );
+    state_desc.js.is_indirect = true;
+    state_desc.js.needs_clone = true;
+    state_desc.js.fields = state_fields;
+    interns.types.insert(state_desc);
+
+    let mut_ref_state = TypeId(503);
+    interns
+        .types
+        .insert(pointer(mut_ref_state, state_ty, PointerForm::Thin, false));
+
+    let mut heap = crate::analysis::heap::HeapPlan::default();
+    heap.split_i64_fields.insert((state_ty, 0));
+
+    // Verify `clone_expr_with_plans`, `fresh_container_for_with_plans`, and `zero_value_for_heap_plan_with_plans`.
+    let cloned = jsast::expr_to_string(&super::value::clone_expr_with_plans(
+        &interns.types,
+        &interns,
+        state_ty,
+        jsast::id("s"),
+        crate::lower::NestedClone::default(),
+        super::value::ClonePolicy::Speed,
+        None,
+        None,
+        Some(&heap.split_i64_fields),
+    ));
+    assert!(
+        cloned.contains("acc$lo: s.acc$lo") && cloned.contains("acc$hi: s.acc$hi"),
+        "expected split i64 struct clone keys: {cloned}"
+    );
+    let zero = jsast::expr_to_string(
+        &super::value::zero_value_for_heap_plan_with_plans(
+            &interns.types,
+            &interns,
+            state_ty,
+            &heap,
+            None,
+            None,
+        )
+        .expect("zero value"),
+    );
+    assert!(
+        zero.contains("acc$lo: 0") && zero.contains("acc$hi: 0") && !zero.contains("0n"),
+        "expected Int32 zero init for split i64 struct: {zero}"
+    );
+    let fresh = jsast::expr_to_string(
+        &super::value::fresh_container_for_with_plans(
+            &interns.types,
+            &interns,
+            state_ty,
+            true,
+            None,
+            None,
+            Some(&heap.split_i64_fields),
+        )
+        .expect("fresh container"),
+    );
+    assert!(
+        fresh.contains("acc$lo:") && fresh.contains("acc$hi:"),
+        "expected split i64 fresh container keys: {fresh}"
+    );
+
+    // Function: `(s: &mut AccState, delta: u32) -> u32` computing
+    // `s.acc = s.acc.wrapping_add(delta as u64); ((s.acc >> 32) ^ s.acc) as u32`.
+    let mut b = FuncBuilder::new(item(502), signature(vec![mut_ref_state, U32], U32));
+    let e = RBlockId(0);
+    let s = b.param(mut_ref_state, NO_ORIGIN);
+    let delta = b.param(U32, NO_ORIGIN);
+    let view = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(s),
+            path: vec![Proj::Deref, Proj::Field { field: 0, ty: I64 }],
+            mutable: true,
+        },
+        TypeId(504),
+        NO_ORIGIN,
+    );
+    interns
+        .types
+        .insert(pointer(TypeId(504), I64, PointerForm::Slot, false));
+    let cur = b.op(e, OpKind::Deref(view), I64, NO_ORIGIN);
+    let delta64 = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: delta,
+            from: U32,
+            to: I64,
+        },
+        I64,
+        NO_ORIGIN,
+    );
+    let next = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: cur,
+            r: delta64,
+            ty: I64,
+        },
+        I64,
+        NO_ORIGIN,
+    );
+    b.effect(e, OpKind::StoreThrough { ptr: view, v: next }, NO_ORIGIN);
+    let c32 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+        U32,
+        NO_ORIGIN,
+    );
+    let hi = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Shr,
+            l: next,
+            r: c32,
+            ty: I64,
+        },
+        I64,
+        NO_ORIGIN,
+    );
+    let xored = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitXor,
+            l: hi,
+            r: next,
+            ty: I64,
+        },
+        I64,
+        NO_ORIGIN,
+    );
+    let out = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: xored,
+            from: I64,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(e, RTerm::Return(Some(out)));
+
+    let f = b.finish();
+    let opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..crate::opts::Opts::default()
+    };
+    let fuse_plan = crate::lower::fuse::plan(&f, None, &interns.types, &interns, &opts);
+    let structured = crate::lower::structure::structure(&f, &fuse_plan, &interns.types).unwrap();
+    let sum = summary(&[]);
+    let body = body_of(fn_body_kind(), f.sig.clone());
+    let js_name = JsName::new("split_i64_test".to_owned());
+    let items = super::host::ItemIndex::new();
+    let vtables = super::unsize::VtableIndex::new();
+    let input = LowerInput {
+        name: &js_name,
+        summary: &sum,
+        body: crate::item::BodyRef::Decoded(&body),
+        origins: None,
+        interns: &interns,
+        table: &interns.types,
+        opts: &opts,
+        items: &items,
+        drop_glue: super::host::EMPTY_DROP_GLUE,
+        vtables: &vtables,
+        phase: crate::lower::LoweringPhase::BuildOnly,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        heap: Some(&heap),
+        nested_clone: crate::lower::NestedClone::default(),
+        str_repr: crate::lower::StrWireRepr::default(),
+        track_panic_unwind: false,
+    };
+    let lowered = super::function::lower(&input, &f, &fuse_plan, structured.region).unwrap();
+    let js = jsast::stmt_to_string(&lowered.decl);
+    assert!(
+        js.contains("acc$lo") && js.contains("acc$hi"),
+        "expected split acc$lo / acc$hi field accesses: {js}"
+    );
+    assert!(
+        !js.contains("BigInt"),
+        "expected zero BigInt allocations for split i64 struct update: {js}"
     );
 }
 
@@ -11518,12 +11735,14 @@ fn inline_read_array_window_folds_from_le_bytes_when_clean() {
         raw_field_projected_defs: BTreeSet::new(),
         raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: crate::analysis::heap::World2Mode::Off,
     };
     let dirty_heap = crate::analysis::heap::HeapPlan::default();
     let speed_opts = crate::opts::Opts {
@@ -11816,12 +12035,14 @@ fn direct_plain_store_under_raw_alloc_respects_box_tracking_and_proto_guard() {
         raw_field_projected_defs: BTreeSet::new(),
         raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: crate::analysis::heap::World2Mode::Off,
     };
     let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
@@ -12131,12 +12352,14 @@ fn deref_through_double_mut_ref_overwrites_pointee_in_place() {
         raw_field_projected_defs: BTreeSet::new(),
         raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
+        split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: crate::analysis::heap::AddrFreeRefParams::default(),
         observed_zst_fields: BTreeSet::new(),
         all_zst_fields_observed: false,
+        world2_mode: crate::analysis::heap::World2Mode::Off,
     };
     let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),

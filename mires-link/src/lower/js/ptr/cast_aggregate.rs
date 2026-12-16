@@ -516,7 +516,12 @@ impl<'a> JsCx<'a> {
             }
             return Some(shim_call(
                 ShimHelper::Unproject,
-                vec![value, self.field_key_expr(key)],
+                vec![
+                    value,
+                    self.field_key_expr(key),
+                    jsast::num(from_size as f64),
+                    jsast::num(to_size as f64),
+                ],
             ));
         }
         // Multi-level offset-0 layout-prefix cast (structs/tuples and nested arrays) for non-byte
@@ -613,6 +618,12 @@ impl<'a> JsCx<'a> {
                 to_size,
                 ScaledSlotExpr::from_expr(value),
             ));
+        }
+        // C-style `#[repr(C)]` flattened struct-prefix narrowing cast: both types are `#[repr(C)]`
+        // structs, `to_size <= from_size`, and every non-ZST field of `to` matches a field of
+        // `from` at the exact same byte offset, property key, and compatible value representation.
+        if to_size <= from_size && is_repr_c_layout_prefix_struct(table, from, to) {
+            return Some(value);
         }
         // Container-of / `Arc::from_raw` / `Rc::from_raw` / `Weak::from_raw`: casting a pointer
         // backed off by `byte_sub(offset_of!(To, field))` from `*const Field` to `*mut To`.
@@ -1044,6 +1055,10 @@ impl<'a> JsCx<'a> {
     }
 
     /// The reshape of a heap block into a header plus an unsized tail (`ptr.rs::reshape_to_tail`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reshaping heap blocks into unsized tails handles byte-str, typed-heap, and split-region cases together"
+    )]
     pub(super) fn reshape_to_tail(&mut self, from: TypeId, to: TypeId, value: Expr) -> Res<Expr> {
         let table = self.table;
         let leaf_unsized_tail = |ty: TypeId| -> Option<TypeId> {
@@ -1229,15 +1244,27 @@ impl<'a> JsCx<'a> {
                 ),
             ),
             jsast::binary(
-                BinOp::And,
-                jsast::method_call(jsast::id("Array"), "isArray", vec![a_id.clone()]),
-                jsast::method_call(
-                    a_id,
-                    "every",
-                    vec![jsast::arrow(
-                        vec!["$e".to_owned()],
-                        jsast::binary(BinOp::StrictEq, jsast::id("$e"), jsast::undefined()),
-                    )],
+                BinOp::Or,
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::member(blk_id.clone(), "zeroed"),
+                        jsast::member(blk_id.clone(), "fresh"),
+                    ),
+                    jsast::member(blk_id.clone(), "zfill"),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::method_call(jsast::id("Array"), "isArray", vec![a_id.clone()]),
+                    jsast::method_call(
+                        a_id,
+                        "every",
+                        vec![jsast::arrow(
+                            vec!["$e".to_owned()],
+                            jsast::binary(BinOp::StrictEq, jsast::id("$e"), jsast::undefined()),
+                        )],
+                    ),
                 ),
             ),
         );
@@ -1250,6 +1277,57 @@ impl<'a> JsCx<'a> {
             ),
             is_unwritten,
         );
+        let unscale_raw = {
+            let is_scaled_aligned = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    raw_id.clone(),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(jsast::UnOp::TypeOf, raw_id.clone()),
+                        jsast::string("object"),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(raw_id.clone(), ptr::SCALE),
+                        jsast::undefined(),
+                    ),
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(jsast::UnOp::TypeOf, ptr::slot_off(raw_id.clone())),
+                            jsast::string("number"),
+                        ),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::binary(
+                                BinOp::Rem,
+                                ptr::slot_off(raw_id.clone()),
+                                jsast::member(raw_id.clone(), ptr::SCALE),
+                            ),
+                            jsast::num(0),
+                        ),
+                    ),
+                ),
+            );
+            jsast::cond(
+                is_scaled_aligned,
+                ptr::slot(
+                    ptr::slot_buf(raw_id.clone()),
+                    jsast::binary(
+                        BinOp::Div,
+                        ptr::slot_off(raw_id.clone()),
+                        jsast::member(raw_id.clone(), ptr::SCALE),
+                    ),
+                ),
+                raw_id.clone(),
+            )
+        };
         let stmts = vec![
             jsast::if_(
                 jsast::binary(
@@ -1280,7 +1358,7 @@ impl<'a> JsCx<'a> {
                     ),
                 ],
             ),
-            jsast::ret(ptr::fat_dyn(p_id.clone(), ptr::slot_len(p_id))),
+            jsast::ret(ptr::fat_dyn(unscale_raw, ptr::slot_len(p_id))),
         ];
         Ok(jsast::call(
             jsast::arrow_block(vec!["$p".to_owned()], stmts),
@@ -1902,4 +1980,69 @@ pub(super) fn is_distinct_homogeneous_bytes_pair(
             ),
             Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, _))
         )
+}
+
+/// Whether `from` and `to` are both `#[repr(C)]` structs where every non-ZST field of `to`
+/// matches a field of `from` at the exact same byte offset, identical JS property key, and
+/// compatible value representation (C-style flattened struct-prefix inheritance).
+fn is_repr_c_layout_prefix_struct(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    use mires_object::jir::types::NominalAbi;
+
+    let (Some(from_desc), Some(to_desc)) = (table.get(from), table.get(to)) else {
+        return false;
+    };
+    if from_desc.abi() != NominalAbi::C || to_desc.abi() != NominalAbi::C {
+        return false;
+    }
+    let (
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields: from_f, .. },
+            ..
+        },
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields: to_f, .. },
+            ..
+        },
+    ) = (&from_desc.kind, &to_desc.kind)
+    else {
+        return false;
+    };
+    let mut matched = 0usize;
+    for tf in to_f {
+        if table.is_zst(tf.ty) {
+            continue;
+        }
+        let tf_peeled = table.peeled(tf.ty);
+        let found = from_f.iter().any(|ff| {
+            if table.is_zst(ff.ty) || ff.offset != tf.offset || ff.key != tf.key {
+                return false;
+            }
+            let ff_peeled = table.peeled(ff.ty);
+            if ff_peeled == tf_peeled {
+                return true;
+            }
+            match (
+                table.get(ff_peeled).map(|d| &d.kind),
+                table.get(tf_peeled).map(|d| &d.kind),
+            ) {
+                (Some(TypeKind::RawPointer { .. }), Some(TypeKind::RawPointer { .. })) => true,
+                (
+                    Some(TypeKind::Integer {
+                        signed: s1,
+                        width: w1,
+                    }),
+                    Some(TypeKind::Integer {
+                        signed: s2,
+                        width: w2,
+                    }),
+                ) => s1 == s2 && w1 == w2,
+                _ => false,
+            }
+        });
+        if !found {
+            return false;
+        }
+        matched += 1;
+    }
+    matched > 0
 }

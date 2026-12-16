@@ -334,11 +334,16 @@ pub struct SoaPlan {
     pub(super) layouts: BTreeMap<TypeId, SoaLayout>,
     /// Peeled `TypeId`s of every nested flat struct/tuple flattened inside any selected layout.
     pub(super) sub_agg_types: BTreeSet<TypeId>,
+    /// Internal `Box<[T], Global>` drop-glue and pure dealloc-only `Drop::drop` functions for
+    /// committed SoA element types, lowered to empty no-op functions.
+    pub(super) noop_drop_fns: BTreeSet<JsName>,
 }
 
 impl SoaPlan {
-    /// Constructs a validated [`SoaPlan`], deriving `sub_agg_types` from `layouts`.
-    pub fn new(layouts: BTreeMap<TypeId, SoaLayout>) -> Self {
+    pub(super) fn with_noop_drops(
+        layouts: BTreeMap<TypeId, SoaLayout>,
+        noop_drop_fns: BTreeSet<JsName>,
+    ) -> Self {
         let mut sub_agg_types = BTreeSet::new();
         for layout in layouts.values() {
             layout.root.collect_nested_types(&mut sub_agg_types);
@@ -346,7 +351,12 @@ impl SoaPlan {
         Self {
             layouts,
             sub_agg_types,
+            noop_drop_fns,
         }
+    }
+
+    pub fn is_noop_drop_fn(&self, name: &JsName) -> bool {
+        !self.noop_drop_fns.is_empty() && self.noop_drop_fns.contains(name)
     }
 
     pub fn layouts(&self) -> &BTreeMap<TypeId, SoaLayout> {
@@ -385,6 +395,9 @@ impl SoaPlan {
     pub fn item_may_touch_soa(&self, item: &LinkItem) -> bool {
         if self.layouts.is_empty() {
             return false;
+        }
+        if self.is_noop_drop_fn(&item.name) {
+            return true;
         }
         let Some(interns) = item.jir.interns() else {
             return true;
@@ -426,6 +439,7 @@ pub(super) struct CandidateShape {
 pub(super) struct CandidateSet {
     pub(super) candidates: BTreeMap<TypeId, CandidateShape>,
     pub(super) disqualified: BTreeSet<TypeId>,
+    pub(super) noop_drop_fns: BTreeMap<JsName, TypeId>,
 }
 
 impl CandidateSet {
@@ -542,5 +556,5 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
         return SoaPlan::default();
     }
 
-    assign_soa_layouts(table, state.candidates)
+    assign_soa_layouts(table, state.candidates, state.noop_drop_fns)
 }

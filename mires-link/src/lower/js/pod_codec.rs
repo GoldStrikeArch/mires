@@ -521,6 +521,9 @@ fn classify_pod_enum(
         return None;
     };
     let repr = enum_repr?;
+    if matches!(repr, EnumRepr::ErrBox { .. }) {
+        return None;
+    }
     let (niche_offset, niche_bits) = niche_field_offset_and_width(table, variants, niche)?;
     if niche_offset.checked_add(u64::from(niche_bits / 8))? > total_size {
         return None;

@@ -374,6 +374,16 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
           continue;
         }
       }
+      if (globalThis.__rt._region_of !== null) {
+        const reg = globalThis.__rt._region_of.get(buf);
+        if (reg !== undefined) {
+          off = reg.byteBase + (inBytes ? off : off * reg.es);
+          inBytes = true;
+          es = 1;
+          buf = reg.addrBuf;
+          continue;
+        }
+      }
       const blk = globalThis.__rt._blk_get(buf);
       if (blk !== undefined && blk.typed !== undefined && buf !== blk.typed && blk.hdr === undefined) {
         inBytes = true;
@@ -616,6 +626,9 @@ globalThis.__rt.resolve_addr = (() => {
   globalThis.__rt._need_live_addrs = true;
   _has_resolve_addr = true;
   return (addr, elemSize) => {
+    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof addr === "number" && (addr | 0) < 0) {
+      return addr >>> 0;
+    }
     if (typeof addr !== "number" || globalThis.__rt._live_addrs === null || addr < 4096 || (addr >>> 0) !== addr) {
       return addr;
     }
@@ -858,34 +871,44 @@ globalThis.__rt._addr_mint = (key, es) => {
   const elemSize = block !== undefined ? block.es : (es > 0 ? es : 1);
   const bytes = block !== undefined ? block.bytes
     : (typeof key.length === "number" ? key.length : 1) * elemSize;
+  const reqAlign = block !== undefined && block.align > 16 ? block.align : 16;
+  const addrTop = globalThis.__rt._w2 !== null && globalThis.__rt._w2.active ? 2147483648 : 4294967296;
   let k = 4;
   let span;
   let base;
-  if (bytes > 4096) {
-    span = Math.ceil(bytes / 4096) * 4096;
-    base = _addr_alloc_large(span);
+  if (bytes > 4096 || reqAlign > 4096) {
+    const gran = reqAlign > 4096 ? reqAlign : 4096;
+    span = Math.ceil((bytes > 0 ? bytes : 1) / gran) * gran;
+    base = gran === 4096 ? _addr_alloc_large(span) : undefined;
     if (base === undefined) {
       base = globalThis.__rt._addrNext;
-      while (base % 4096 !== 0) {
+      while (base % gran !== 0) {
         let j = 4;
         while (j + 1 < 12 && base % (1 << (j + 1)) === 0) j++;
-        free[j].push(base);
-        base += 1 << j;
+        const step = 1 << j;
+        if (base + step <= Math.ceil(base / gran) * gran) {
+          free[j].push(base);
+          base += step;
+        } else {
+          const rem = Math.ceil(base / gran) * gran - base;
+          if (rem > 4096) _addr_free_large(base, rem);
+          base += rem;
+        }
       }
       const zst = globalThis.__rt._zst_addr;
       if (base <= zst && base + span > zst) {
         const gap = zst - base;
         if (gap === 4096) free[12].push(base);
         else if (gap > 4096) _addr_free_large(base, gap);
-        base = zst + 4096;
+        base = Math.ceil((zst + 4096) / gran) * gran;
       }
-      if (base + span > 4294967296) {
+      if (base + span > addrTop) {
         throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
       }
       globalThis.__rt._addrNext = base + span;
     }
   } else {
-    while (k < 12 && (1 << k) < bytes) k++;
+    while (k < 12 && ((1 << k) < bytes || (1 << k) < reqAlign)) k++;
     span = 1 << k;
     base = free[k].pop();
     if (base === undefined) {
@@ -898,7 +921,7 @@ globalThis.__rt._addr_mint = (key, es) => {
       }
       // Never hand out the shared zero-sized address (see `addr`).
       if (base === globalThis.__rt._zst_addr) base += 4096;
-      if (base + span > 4294967296) {
+      if (base + span > addrTop) {
         throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
       }
       globalThis.__rt._addrNext = base + span;

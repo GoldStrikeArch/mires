@@ -187,16 +187,33 @@ globalThis.__rt.prefix = (p, key, size) => {
 
 // The inverse of `prefix`. Checking the retained field key keeps a standalone
 // value from being treated as a larger containing aggregate.
-globalThis.__rt.unproject = (p, key) => {
+globalThis.__rt.unproject = (p, key, fromSize, toSize) => {
   if (
-    p === null || typeof p !== "object" || p.$s !== undefined || p.$w !== undefined ||
-    p.$o !== key || p.$pr === undefined
+    p !== null && typeof p === "object" && p.$s === undefined && p.$w === undefined &&
+    p.$o === key && p.$pr !== undefined
   ) {
-    throw __rt.abort_error(new Error(
-      "mires: this pointer does not name the required zero-offset aggregate field",
-    ));
+    return p.$pr;
   }
-  return p.$pr;
+  if (
+    fromSize > 0 && toSize > 0 &&
+    p !== null && typeof p === "object" && p.$s === undefined && p.$w === undefined &&
+    p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number"
+  ) {
+    return {
+      $b: globalThis.__rt._unscale_refuse_view(
+        p.$b,
+        p.$o * fromSize,
+        toSize,
+        fromSize,
+        false,
+        "mires: this pointer does not name the required zero-offset aggregate field",
+      ),
+      $o: 0,
+    };
+  }
+  throw __rt.abort_error(new Error(
+    "mires: this pointer does not name the required zero-offset aggregate field",
+  ));
 };
 
 // A record with a `buf` key whose value is undefined: what the *strict* offset
@@ -276,6 +293,7 @@ globalThis.__rt._dangling = (align) => {
 // hot memory/pointer paths to stay fast for plain buffers even when views exist.
 globalThis.__rt._view_sym = Symbol("mires.view");
 let _has_views = false;
+let _has_exotic_blocks = false;
 function _tag_view(v) {
   _has_views = true;
   Object.defineProperty(v, globalThis.__rt._view_sym, { value: 1 });
@@ -287,6 +305,11 @@ function _tag_view(v) {
 // folded away in lexical ESM mode) for programs that never form wide byte views.
 globalThis.__rt._bv = null;
 
+// Optional lazy World-2 fixed-length linear ArrayBuffer heap dispatch table
+// installed by `_w2_enable`. Stays `null` (and is constant-folded away in
+// lexical ESM mode) for pure World-1 programs.
+globalThis.__rt._w2 = null;
+
 // Raw slice metadata can describe an allocator's uninitialized byte block, or a
 // byte slice over wider storage (`byte` is 1 for u8, -1 for i8).
 // Kept tiny so V8 TurboFan inlines the common object-buffer fast path and can
@@ -295,7 +318,7 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   if (p !== null && typeof p === "object") {
     const b = p.$b;
     if (b !== null && typeof b === "object" && typeof p.$o === "number" && p.$s === undefined) {
-      if (globalThis.__rt._unscale_refuse_of !== null) return _slice_from_parts_slow(p, len, byte);
+      if (_has_exotic_blocks) return _slice_from_parts_slow(p, len, byte);
       if (
         globalThis.__rt._bv !== null &&
         byte !== undefined &&
@@ -313,6 +336,9 @@ function _slice_from_parts_slow(p, len, byte) {
     return { $b: Object.freeze([]), $o: 0, $l: 0 };
   }
   if (typeof p === "number") {
+    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && (p | 0) < 0) {
+      return globalThis.__rt._w2.slice(p, len, byte);
+    }
     if (p > 0 && p < 4096) {
       if (globalThis.__rt._bv !== null && byte !== undefined) {
         p = globalThis.__rt._dangling(p);
@@ -348,6 +374,11 @@ function _slice_from_parts_slow(p, len, byte) {
     const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
     if (ur !== undefined) {
       if (len > 0) {
+        if (ur.msg !== undefined) {
+          // Allow constructing a non-empty raw slice over an unprojected/misaligned pointer so
+          // untyped `swap_nonoverlapping` can read `.len` before scaling back to raw bytes.
+          return { $b: p.$b, $o: p.$o, $l: len };
+        }
         throw __rt.abort_error(new Error(
           ur.origScale !== undefined
             ? "mires: this pointer is a byte view of " + ur.origScale +
@@ -357,6 +388,18 @@ function _slice_from_parts_slow(p, len, byte) {
         ));
       }
       return { $b: p.$b, $o: p.$o, $l: 0 };
+    }
+  }
+  if (globalThis.__rt._region_of !== null && byte !== undefined && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+    const rBlk = globalThis.__rt._blk_get(p.$b);
+    if (rBlk !== undefined && rBlk.regions !== undefined && (p.$b === rBlk.raw || (rBlk.typed === undefined && rBlk.es === 1))) {
+      const rb = globalThis.__rt._region_byte(rBlk, p.$o, len, len > 0);
+      if (rb !== undefined) {
+        const s = { $b: rb.buf, $o: p.$o - rb.byteBase, $l: len };
+        return byte === -1 && globalThis.__rt._bv !== null && globalThis.__rt._bv.sign_slice !== undefined
+          ? globalThis.__rt._bv.sign_slice(s)
+          : s;
+      }
     }
   }
   if (byte !== undefined && globalThis.__rt._bv !== null && (p.$es !== undefined || (_has_views && typeof p.$b === "object" && p.$b !== null && p.$b[globalThis.__rt._view_sym] !== undefined))) {
@@ -371,8 +414,8 @@ function _slice_from_parts_slow(p, len, byte) {
 // Tiny V8-inlinable fast path for `slice_from_parts` when wide byte views and scaled pointers are
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
 globalThis.__rt.sfp = (p, len) =>
-  p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number"
-    && (len === 0 || globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b))
+  p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number" &&
+    !(_has_exotic_blocks)
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);
 

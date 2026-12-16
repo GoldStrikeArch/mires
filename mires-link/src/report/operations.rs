@@ -270,7 +270,7 @@ mod tests {
         write_registry(&mut registry, &crate::opts::Opts::default());
         let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
         let rows = registry.as_array().unwrap();
-        assert_eq!(rows.len(), 181);
+        assert_eq!(rows.len(), 194);
         assert_eq!(
             rows.iter()
                 .filter(|row| row["native_lowering"] == true)

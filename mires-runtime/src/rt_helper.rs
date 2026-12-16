@@ -450,7 +450,7 @@ define_runtime_registry! {
         // Pointer, slot, view, projection, scaling, POD, and address helpers
         // -----------------------------------------------------------------------------------------
         Prefix => ("prefix", READ_ALLOC_DIVERGE, true, arity!(3)),
-        Unproject => ("unproject", READ_DIVERGE, true, arity!(2)),
+        Unproject => ("unproject", READ_ALLOC_DIVERGE, true, arity!(2..=4)),
         NotePrefix => ("note_prefix", READ_WRITE_ALLOC, true, arity!(2)),
         PodUnprojectOr => ("pod_unproject_or", READ_ALLOC_DIVERGE, false, arity!(3)),
         FieldPtr => ("field_ptr", READ_ALLOC_DIVERGE, false, arity!(2..=4)),
@@ -723,6 +723,43 @@ define_runtime_registry! {
         NvToArr => ("nv_to_arr", READ_WRITE_ALLOC_THROW, false, arity!(1)),
 
         // -----------------------------------------------------------------------------------------
+        // Pointer bitops, Rc<str> recovery, and World-2 fixed-length linear ArrayBuffer heap
+        // -----------------------------------------------------------------------------------------
+        PtrMask => ("ptr_mask", READ_WRITE_ALLOC, true, arity!(3)),
+        PtrBitop => ("ptr_bitop", READ_WRITE_ALLOC, true, arity!(4)),
+        RcStrFromRaw => ("rc_str_from_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
+        RcStrToRaw => ("rc_str_to_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
+        W2Alloc => ("w2_alloc", WRITE_ALLOC_DIVERGE, true, arity!(2)),
+        W2AllocZeroed => ("w2_alloc_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
+        W2Realloc => ("w2_realloc", READ_WRITE_ALLOC_DIVERGE, true, arity!(4)),
+        W2Dealloc => ("w2_dealloc", READ_WRITE_DIVERGE, true, arity!(3)),
+        W2LoadI8 => ("w2_load_i8", READ, true, arity!(1)),
+        W2LoadU8 => ("w2_load_u8", READ, true, arity!(1)),
+        W2LoadI16 => ("w2_load_i16", READ, true, arity!(1)),
+        W2LoadU16 => ("w2_load_u16", READ, true, arity!(1)),
+        W2LoadI32 => ("w2_load_i32", READ, true, arity!(1)),
+        W2LoadU32 => ("w2_load_u32", READ, true, arity!(1)),
+        W2LoadF32 => ("w2_load_f32", READ, true, arity!(1)),
+        W2LoadF64 => ("w2_load_f64", READ, true, arity!(1)),
+        W2LoadI64 => ("w2_load_i64", READ, true, arity!(1)),
+        W2LoadU64 => ("w2_load_u64", READ, true, arity!(1)),
+        W2StoreI8 => ("w2_store_i8", WRITE, true, arity!(2)),
+        W2StoreI16 => ("w2_store_i16", WRITE, true, arity!(2)),
+        W2StoreI32 => ("w2_store_i32", WRITE, true, arity!(2)),
+        W2StoreF32 => ("w2_store_f32", WRITE, true, arity!(2)),
+        W2StoreF64 => ("w2_store_f64", WRITE, true, arity!(2)),
+        W2StoreI64 => ("w2_store_i64", WRITE, true, arity!(2)),
+        W2Halloc => ("w2_halloc", WRITE_ALLOC, true, arity!(1)),
+        W2Hget => ("w2_hget", READ, true, arity!(1)),
+        W2Hset => ("w2_hset", WRITE, true, arity!(2)),
+        W2Hdrop => ("w2_hdrop", WRITE, true, arity!(1)),
+        W2Slice => ("w2_slice", READ_ALLOC, true, arity!(2..=3)),
+        W2SpPush => ("w2_sp_push", READ_WRITE_DIVERGE, true, arity!(2)),
+        W2SpPop => ("w2_sp_pop", WRITE, true, arity!(1)),
+        W2SpMark => ("w2_sp_mark", READ, true, arity!(0)),
+        W2SetAllRaw => ("w2_set_all_raw", WRITE, true, arity!(1)),
+
+        // -----------------------------------------------------------------------------------------
         // Compiler-referenced internal (`_*`) callable helpers in `runtime/shim.js`
         // -----------------------------------------------------------------------------------------
         BlkGet => ("_blk_get", READ, true, arity!(1)),
@@ -732,7 +769,7 @@ define_runtime_registry! {
         HeapBlock => ("_heap_block", READ_DIVERGE, true, arity!(1)),
         NvEa => ("_nv_ea", READ_WRITE_ALLOC, true, arity!(1)),
         NvEt => ("_nv_et", READ_WRITE_ALLOC, true, arity!(1)),
-        Register => ("_register", WRITE_ALLOC, true, arity!(3..=7)),
+        Register => ("_register", WRITE_ALLOC, true, arity!(3..=8)),
 
         // -----------------------------------------------------------------------------------------
         // Compiler-referenced internal (`_*`) non-callable tables/scratch buffers in `runtime/shim.js`
@@ -747,6 +784,7 @@ define_runtime_registry! {
         BvEnable => ("_bv_enable", READ_WRITE_ALLOC, false, arity!(none)),
         PodDv => ("_pod_dv", READ_WRITE, false, arity!(none)),
         PodElemViewOf => ("_pod_elem_view_of", READ, false, arity!(none)),
+        W2Enable => ("_w2_enable", READ_WRITE_ALLOC, false, arity!(none)),
     }
 
     math {

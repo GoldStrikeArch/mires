@@ -1696,7 +1696,11 @@ pub(crate) fn sentinel_result_shape(table: &TypeTable, ty: TypeId) -> Option<Sen
         || descriptor.js.unsized_tail.is_some()
         || !matches!(
             table.enum_repr(ty),
-            Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
+            Some(
+                EnumRepr::Tag { fieldless: false }
+                    | EnumRepr::IntTag { fieldless: false }
+                    | EnumRepr::ErrBox { .. }
+            )
         )
     {
         return None;

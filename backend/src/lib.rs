@@ -84,7 +84,7 @@ static DEFAULT_EXTERN_CODEGEN_FN_ATTRS: OnceLock<
 pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let crate_sym = tcx.crate_name(def_id.krate);
     let crate_name = crate_sym.as_str();
-    if !matches!(crate_name, "alloc" | "mires_std" | "std") {
+    if !matches!(crate_name, "core" | "alloc" | "mires_std" | "std") {
         return false;
     }
     if tcx.def_kind(def_id) != DefKind::AssocFn {
@@ -166,6 +166,18 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                     | "len"
                     | "is_empty"
             ),
+            jir::classify::KnownType::Rc | jir::classify::KnownType::Arc => {
+                matches!(
+                    method,
+                    "new" | "clone" | "deref" | "as_ref" | "borrow" | "drop"
+                )
+            }
+            jir::classify::KnownType::RefCell => matches!(
+                method,
+                "new" | "borrow" | "borrow_mut" | "into_inner" | "get_mut" | "replace"
+            ),
+            jir::classify::KnownType::RefCellRef => method == "deref",
+            jir::classify::KnownType::RefCellRefMut => matches!(method, "deref" | "deref_mut"),
             _ => false,
         };
     }

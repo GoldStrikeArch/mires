@@ -11,5 +11,6 @@
   "09_host_async.js",
   "10_native_collections.js",
   "11_std_interop.js",
-  "12_table_decoders.js"
+  "12_table_decoders.js",
+  "13_world2_heap.js"
 ]
