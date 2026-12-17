@@ -3804,3 +3804,209 @@ fn loop_carried_mut_parser_field_str_subslice_triggers_fat_decoupled() {
     );
     assert!(!parser_plan.string_provenance_observed());
 }
+
+#[test]
+fn unbounded_range_from_in_loop_interprocedural_as_bytes_triggers_fat_decoupled() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let str_index_name = fb.interns.intern_str("str_index");
+    let helper_name = fb.interns.intern_str("scan_bytes");
+    let start_field = fb.interns.intern_str("start");
+    let end_field = fb.interns.intern_str("end");
+    let range_from_name = fb.interns.intern_str("RangeFrom");
+    let range_name = fb.interns.intern_str("Range");
+
+    let range_from_ty = TypeId(30);
+    let range_ty = TypeId(31);
+    fb.interns.types.insert(make_desc(
+        30,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 30,
+            },
+            args: vec![fb.usize_ty],
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: range_from_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(start_field),
+                    ty: fb.usize_ty,
+                    offset: 0,
+                }],
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        Some(4),
+        None,
+        None,
+        false,
+    ));
+    fb.interns.types.insert(make_desc(
+        31,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 31,
+            },
+            args: vec![fb.usize_ty],
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: range_name,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(start_field),
+                        ty: fb.usize_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(end_field),
+                        ty: fb.usize_ty,
+                        offset: 4,
+                    },
+                ],
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        Some(8),
+        None,
+        None,
+        false,
+    ));
+
+    let make_helper = || {
+        make_func(
+            99,
+            30,
+            vec![fb.ref_str_ty],
+            fb.unit_ty,
+            vec![fb.ref_slice_u8_ty],
+            vec![op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            )],
+            RTerm::Return(None),
+        )
+    };
+
+    let make_loop = |local_hash: u64, rng_ty: TypeId| Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![fb.ref_str_ty, rng_ty],
+            result: fb.unit_ty,
+        },
+        values: IndexVec::from(vec![
+            val_def(fb.ref_str_ty), // v0: input &str
+            val_def(rng_ty),        // v1: RangeFrom or Range
+            val_def(fb.ref_str_ty), // v2: &v0[v1]
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    op(
+                        Some(2),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 99,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: str_index_name,
+                            },
+                            args: vec![ValueId(0), ValueId(1)],
+                            semantic: CallSemantic::Standard(StandardOperation::StrIndex),
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    op(
+                        None,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 99,
+                                        local_hash: 30,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: helper_name,
+                            },
+                            args: vec![ValueId(2)],
+                            semantic: CallSemantic::Ordinary,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: Vec::new(),
+                }),
+            },
+        ]),
+    };
+
+    let helper_item = fb.make_item(
+        "scan_bytes",
+        "user",
+        99,
+        30,
+        Linkage::internal(),
+        &[],
+        make_helper(),
+    );
+    let range_from_item = fb.make_item(
+        "suffix_loop",
+        "user",
+        99,
+        31,
+        Linkage::exported(JsName::from("suffix_loop")),
+        &["scan_bytes"],
+        make_loop(31, range_from_ty),
+    );
+    let suffix_plan = run_plan(vec![range_from_item, helper_item.clone()]);
+    assert!(
+        matches!(suffix_plan, StrProvenancePlan::FatDecoupled { .. }),
+        "unbounded RangeFrom &s[ix..] into callee as_bytes must trigger FatDecoupled, got {suffix_plan:?}"
+    );
+    assert!(!suffix_plan.string_provenance_observed());
+
+    let bounded_item = fb.make_item(
+        "bounded_loop",
+        "user",
+        99,
+        32,
+        Linkage::exported(JsName::from("bounded_loop")),
+        &["scan_bytes"],
+        make_loop(32, range_ty),
+    );
+    let bounded_plan = run_plan(vec![bounded_item, helper_item]);
+    assert_eq!(
+        bounded_plan,
+        StrProvenancePlan::Primitive,
+        "bounded Range &s[a..b] into callee as_bytes must stay Primitive"
+    );
+}

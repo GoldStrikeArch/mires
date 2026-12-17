@@ -30,12 +30,14 @@ ${dependency ? `${dependency.name} = { path = ${JSON.stringify(dependency.path)}
     cli: hash(bin('cargo-mires')),
   })
   const before = compiler()
+  const settings = { panic: 'abort', ecma: profile === 'release-size' ? 2018 : 2020, profile, runtime: 'inline' }
   const args = ['build', '--manifest-path', manifest, '--mires-root', root, '--profile', profile,
+    '--panic', settings.panic, '--ecma-target', String(settings.ecma), '--runtime', settings.runtime,
     '--out-dir', dir, '--no-dts', '--no-source-map',
     '--target-dir', resolve(root, 'build/experiment-target'), ...cfg.flatMap(c => ['--cfg', c])]
   const env = { ...process.env }
   delete env.CARGO_INCREMENTAL
   execFileSync(bin('cargo-mires'), args, { env, cwd: root, stdio: 'inherit' })
   if (JSON.stringify(before) !== JSON.stringify(compiler())) throw Error('Mires binaries changed during compilation')
-  return { program: resolve(dir, name + '.mjs'), compiler: before, args }
+  return { program: resolve(dir, name + '.mjs'), compiler: before, args, settings }
 }

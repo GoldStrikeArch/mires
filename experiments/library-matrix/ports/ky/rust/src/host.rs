@@ -5,7 +5,7 @@
 //! facade is a `Copy` handle on the host object; a call that can throw returns the thrown value as
 //! `Err`.
 
-use mires::{JsValue, await_promise, callback, js_bindings, try_host};
+use mires::{await_promise, callback, js_bindings, try_host, JsValue};
 
 js_bindings! {
     #[js(call = "Reflect.get")] pub fn property(target: JsValue, key: JsValue) -> JsValue;
@@ -105,14 +105,21 @@ pub fn present(target: JsValue, key: &str) -> Option<JsValue> {
 /// Ky's `isError`: an Error of this realm, or one of another realm by its internal brand
 /// (`Object.prototype.toString`).
 pub fn is_error(value: JsValue) -> bool {
-    let to_string = field(field(field(global_object(), "Object"), "prototype"), "toString");
+    let to_string = field(
+        field(field(global_object(), "Object"), "prototype"),
+        "toString",
+    );
     value.is_error() || text(reflect_apply(to_string, value, array())) == "[object Error]"
 }
 
 /// The `name` of a thrown value: an Error's own name, as the adapter reads `error.name`.
 pub fn error_name(value: JsValue) -> &'static str {
     let name = field(value, "name");
-    if name.is_string() { text(name) } else { "Error" }
+    if name.is_string() {
+        text(name)
+    } else {
+        "Error"
+    }
 }
 
 pub fn new_error(message: &str) -> JsValue {
@@ -137,10 +144,12 @@ pub fn json_parse(text: &str) -> Result<JsValue, JsValue> {
 }
 
 pub async fn sleep(milliseconds: f64) {
-    let wait = promise(callback(move |resolve: mires::JsValue, _: mires::JsValue| {
-        set_timeout(resolve, milliseconds);
-        JsValue::undefined()
-    }));
+    let wait = promise(callback(
+        move |resolve: mires::JsValue, _: mires::JsValue| {
+            set_timeout(resolve, milliseconds);
+            JsValue::undefined()
+        },
+    ));
     // A timer never rejects.
     let _ = await_promise(wait).await;
 }

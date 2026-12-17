@@ -291,13 +291,28 @@ impl MarshalEmitter<'_, '_> {
             }
             let out_name = this.fresh("out");
             let out_id = jsast::id(out_name.clone());
-            stmts.push(jsast::const_(out_name, jsast::array(Vec::new())));
-            this.emit_buf_index_loop(&mut stmts, buf_expr, off_expr, n_id, |s, elem_expr| {
+            stmts.push(jsast::const_(
+                out_name,
+                jsast::new(jsast::id("Array"), vec![n_id.clone()]),
+            ));
+            let b_name = this.fresh("b");
+            let b_id = jsast::id(b_name.clone());
+            stmts.push(jsast::const_(b_name, buf_expr));
+            let off_id = off_expr.map(|off| {
+                let o_name = this.fresh("off");
+                stmts.push(jsast::const_(o_name.clone(), off));
+                jsast::id(o_name)
+            });
+            this.emit_index_loop(&mut stmts, jsast::num(0), n_id, |s, i_id| {
+                let idx_expr = match &off_id {
+                    Some(off) => jsast::binary(BinOp::Add, off.clone(), i_id.clone()),
+                    None => i_id.clone(),
+                };
                 let e_name = s.fresh("e");
                 let converted = s.rust_to_js(jsast::id(e_name.clone()), elem_ty);
                 vec![
-                    jsast::const_(e_name, elem_expr),
-                    jsast::expr_stmt(jsast::method_call(out_id.clone(), "push", vec![converted])),
+                    jsast::const_(e_name, jsast::index(b_id, idx_expr)),
+                    jsast::assign_stmt(jsast::AssignTarget::index(out_id.clone(), i_id), converted),
                 ]
             });
             stmts.push(jsast::ret(out_id));
@@ -314,22 +329,22 @@ impl MarshalEmitter<'_, '_> {
     ) -> Expr {
         self.iife_block("b", buf_expr, |this, b_id| {
             let mut stmts = Vec::new();
-            let (start, end) = match off_expr {
-                Some(off) => {
-                    let off_name = this.fresh("off");
-                    let off_id = jsast::id(off_name.clone());
-                    let end_name = this.fresh("end");
-                    let end_id = jsast::id(end_name.clone());
-                    stmts.push(jsast::const_(off_name, off));
-                    stmts.push(jsast::const_(
-                        end_name,
-                        jsast::binary(BinOp::Add, off_id.clone(), len_expr),
-                    ));
-                    (off_id, end_id)
-                }
-                None => (jsast::num(0), len_expr),
-            };
+            let len_name = this.fresh("len");
+            let len_id = jsast::id(len_name.clone());
+            stmts.push(jsast::const_(len_name, len_expr));
+            let off_id = off_expr.map(|off| {
+                let off_name = this.fresh("off");
+                stmts.push(jsast::const_(off_name.clone(), off));
+                jsast::id(off_name)
+            });
             if !known_typed_array {
+                let (start, end) = match &off_id {
+                    Some(off) => (
+                        off.clone(),
+                        jsast::binary(BinOp::Add, off.clone(), len_id.clone()),
+                    ),
+                    None => (jsast::num(0), len_id.clone()),
+                };
                 stmts.push(jsast::if_(
                     jsast::not(jsast::method_call(
                         jsast::id("ArrayBuffer"),
@@ -339,19 +354,25 @@ impl MarshalEmitter<'_, '_> {
                     vec![jsast::ret(jsast::method_call(
                         b_id.clone(),
                         "slice",
-                        vec![start.clone(), end.clone()],
+                        vec![start, end],
                     ))],
                 ));
             }
             let out_name = this.fresh("out");
             let out_id = jsast::id(out_name.clone());
-            stmts.push(jsast::const_(out_name, jsast::array(Vec::new())));
-            this.emit_index_loop(&mut stmts, start, end, |_, i_id| {
-                vec![jsast::expr_stmt(jsast::method_call(
-                    out_id.clone(),
-                    "push",
-                    vec![jsast::index(b_id, i_id)],
-                ))]
+            stmts.push(jsast::const_(
+                out_name,
+                jsast::new(jsast::id("Array"), vec![len_id.clone()]),
+            ));
+            this.emit_index_loop(&mut stmts, jsast::num(0), len_id, |_, i_id| {
+                let src_idx = match &off_id {
+                    Some(off) => jsast::binary(BinOp::Add, off.clone(), i_id.clone()),
+                    None => i_id.clone(),
+                };
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::index(out_id.clone(), i_id),
+                    jsast::index(b_id, src_idx),
+                )]
             });
             stmts.push(jsast::ret(out_id));
             stmts
@@ -528,24 +549,27 @@ impl MarshalEmitter<'_, '_> {
         })
     }
 
-    fn emit_std_slots_rust_to_js(
+    fn emit_std_dense_rust_to_js(
         &mut self,
         prefix: &str,
         expr: Expr,
         map: &StdHashMapInfo,
         is_set: bool,
-        get_slots: impl FnOnce(&Self, Expr) -> Expr,
+        get_map: impl FnOnce(&Self, Expr) -> Expr,
     ) -> Expr {
         let string_key = !is_set && is_string_key_ty(self.cx.table, map.key_ty);
         let key_is_zst = self.cx.table.is_zst(map.key_ty);
         let key_is_bstr_str = is_str_ref_ty(self.cx.table, map.key_ty);
-        let native = self.cx.heap.native_vec_enabled && map.slots_is_global;
+        let val_is_zst = is_set || self.cx.table.is_zst(map.val_ty);
+        let keys_native = self.cx.heap.native_vec_enabled && map.keys_is_global;
+        let vals_native = self.cx.heap.native_vec_enabled && map.vals_is_global;
 
         self.iife_block(prefix, expr, |this, root_id| {
             let out_name = this.fresh("out");
             let out_id = jsast::id(out_name.clone());
-            let v_name = this.fresh("sv");
-            let v_id = jsast::id(v_name.clone());
+            let map_expr = get_map(this, root_id);
+            let kv_name = this.fresh("kv");
+            let kv_id = jsast::id(kv_name.clone());
             let n_name = this.fresh("n");
             let n_id = jsast::id(n_name.clone());
             let init_out = if is_set {
@@ -555,61 +579,88 @@ impl MarshalEmitter<'_, '_> {
             } else {
                 jsast::new(jsast::id("Map"), Vec::new())
             };
-            let slots_expr = get_slots(this, root_id);
-            let (len_expr, ptr_expr) = this.vec_len_and_ptr(&v_id, map.slots_vec_ty, native);
+            let keys_expr =
+                value::field_expr(this.cx.interns, map_expr.clone(), map.keys_field_key);
+            let (len_expr, keys_ptr_expr) =
+                this.vec_len_and_ptr(&kv_id, map.keys_vec_ty, keys_native);
             let mut stmts = vec![
                 jsast::const_(out_name, init_out),
-                jsast::const_(v_name, slots_expr),
+                jsast::const_(kv_name, keys_expr),
                 jsast::const_(n_name, len_expr),
                 jsast::if_(
                     jsast::binary(BinOp::StrictEq, n_id.clone(), jsast::num(0)),
                     vec![jsast::ret(out_id.clone())],
                 ),
             ];
-            let (buf_expr, off_expr) = this.emit_vec_buf_expr(&mut stmts, v_id, ptr_expr);
-            this.emit_buf_index_loop(&mut stmts, buf_expr, off_expr, n_id, |s, slot_expr| {
-                let s_name = s.fresh("sl");
-                let s_id = jsast::id(s_name.clone());
-                let mut body = vec![jsast::const_(s_name, slot_expr)];
-                if let Some(is_occupied) =
-                    s.enum_variant_test(map.slot_ty, map.slot_repr, map.occupied_idx, s_id.clone())
-                {
-                    let raw_key = s.extract_variant_field(
-                        map.slot_repr,
-                        map.occupied_idx,
-                        map.key_field_key,
-                        map.key_ty,
-                        s_id.clone(),
-                    );
-                    let js_key = if key_is_zst {
-                        jsast::undefined()
-                    } else if key_is_bstr_str {
-                        s.cx.str_ref_out(raw_key)
-                    } else {
-                        s.rust_to_js(raw_key, map.key_ty)
+            let key_buf = if key_is_zst {
+                None
+            } else {
+                let (kb_expr, koff_expr) = this.emit_vec_buf_expr(&mut stmts, kv_id, keys_ptr_expr);
+                let kb_name = this.fresh("kb");
+                stmts.push(jsast::const_(kb_name.clone(), kb_expr));
+                let koff_id = koff_expr.map(|off| {
+                    let o_name = this.fresh("koff");
+                    stmts.push(jsast::const_(o_name.clone(), off));
+                    jsast::id(o_name)
+                });
+                Some((jsast::id(kb_name), koff_id))
+            };
+            let val_buf = if val_is_zst {
+                None
+            } else {
+                let vv_name = this.fresh("vv");
+                let vv_id = jsast::id(vv_name.clone());
+                let vals_expr = value::field_expr(this.cx.interns, map_expr, map.vals_field_key);
+                stmts.push(jsast::const_(vv_name, vals_expr));
+                let (_, vals_ptr_expr) = this.vec_len_and_ptr(&vv_id, map.vals_vec_ty, vals_native);
+                let (vb_expr, voff_expr) = this.emit_vec_buf_expr(&mut stmts, vv_id, vals_ptr_expr);
+                let vb_name = this.fresh("vb");
+                stmts.push(jsast::const_(vb_name.clone(), vb_expr));
+                let voff_id = voff_expr.map(|off| {
+                    let o_name = this.fresh("voff");
+                    stmts.push(jsast::const_(o_name.clone(), off));
+                    jsast::id(o_name)
+                });
+                Some((jsast::id(vb_name), voff_id))
+            };
+            this.emit_index_loop(&mut stmts, jsast::num(0), n_id, |s, i_id| {
+                let mut body = Vec::new();
+                let js_key = if let Some((kb_id, koff_id)) = &key_buf {
+                    let k_idx = match koff_id {
+                        Some(off) => jsast::binary(BinOp::Add, off.clone(), i_id.clone()),
+                        None => i_id.clone(),
                     };
-                    let store_stmts = if is_set {
-                        vec![jsast::expr_stmt(jsast::method_call(
-                            out_id.clone(),
-                            "add",
-                            vec![js_key],
-                        ))]
+                    let rk_name = s.fresh("rk");
+                    let rk_id = jsast::id(rk_name.clone());
+                    body.push(jsast::const_(rk_name, jsast::index(kb_id.clone(), k_idx)));
+                    if key_is_bstr_str {
+                        s.cx.str_ref_out(rk_id)
                     } else {
-                        let raw_val = s.extract_variant_field(
-                            map.slot_repr,
-                            map.occupied_idx,
-                            map.val_field_key,
-                            map.val_ty,
-                            s_id,
-                        );
-                        let js_val = if s.cx.table.is_zst(map.val_ty) {
-                            jsast::undefined()
-                        } else {
-                            s.rust_to_js(raw_val, map.val_ty)
+                        s.rust_to_js(rk_id, map.key_ty)
+                    }
+                } else {
+                    jsast::undefined()
+                };
+                if is_set {
+                    body.push(jsast::expr_stmt(jsast::method_call(
+                        out_id.clone(),
+                        "add",
+                        vec![js_key],
+                    )));
+                } else {
+                    let js_val = if let Some((vb_id, voff_id)) = &val_buf {
+                        let v_idx = match voff_id {
+                            Some(off) => jsast::binary(BinOp::Add, off.clone(), i_id),
+                            None => i_id,
                         };
-                        s.store_map_entry(out_id.clone(), js_key, js_val, string_key)
+                        let rv_name = s.fresh("rv");
+                        let rv_id = jsast::id(rv_name.clone());
+                        body.push(jsast::const_(rv_name, jsast::index(vb_id.clone(), v_idx)));
+                        s.rust_to_js(rv_id, map.val_ty)
+                    } else {
+                        jsast::undefined()
                     };
-                    body.push(jsast::if_(is_occupied, store_stmts));
+                    body.extend(s.store_map_entry(out_id.clone(), js_key, js_val, string_key));
                 }
                 body
             });
@@ -619,15 +670,12 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn std_hashmap_rust_to_js(&mut self, expr: Expr, info: &StdHashMapInfo) -> Expr {
-        self.emit_std_slots_rust_to_js("hm", expr, info, false, |this, m_id| {
-            value::field_expr(this.cx.interns, m_id, info.slots_field_key)
-        })
+        self.emit_std_dense_rust_to_js("hm", expr, info, false, |_, m_id| m_id)
     }
 
     fn std_hashset_rust_to_js(&mut self, expr: Expr, info: &StdHashSetInfo) -> Expr {
-        self.emit_std_slots_rust_to_js("hs", expr, &info.map, true, |this, hs_id| {
-            let map_expr = value::field_expr(this.cx.interns, hs_id, info.map_field_key);
-            value::field_expr(this.cx.interns, map_expr, info.map.slots_field_key)
+        self.emit_std_dense_rust_to_js("hs", expr, &info.map, true, |this, hs_id| {
+            value::field_expr(this.cx.interns, hs_id, info.map_field_key)
         })
     }
 
@@ -830,13 +878,28 @@ impl MarshalEmitter<'_, '_> {
             }
             let out_name = this.fresh("out");
             let out_id = jsast::id(out_name.clone());
-            stmts.push(jsast::const_(out_name, jsast::array(Vec::new())));
-            this.emit_buf_index_loop(&mut stmts, buf_expr, off_expr, n_id, |s, elem_expr| {
+            stmts.push(jsast::const_(
+                out_name,
+                jsast::new(jsast::id("Array"), vec![n_id.clone()]),
+            ));
+            let b_name = this.fresh("b");
+            let b_id = jsast::id(b_name.clone());
+            stmts.push(jsast::const_(b_name, buf_expr));
+            let off_id = off_expr.map(|off| {
+                let o_name = this.fresh("off");
+                stmts.push(jsast::const_(o_name.clone(), off));
+                jsast::id(o_name)
+            });
+            this.emit_index_loop(&mut stmts, jsast::num(0), n_id, |s, i_id| {
+                let idx_expr = match &off_id {
+                    Some(off) => jsast::binary(BinOp::Add, off.clone(), i_id.clone()),
+                    None => i_id.clone(),
+                };
                 let e_name = s.fresh("e");
                 let converted = s.rust_to_js(jsast::id(e_name.clone()), elem_ty);
                 vec![
-                    jsast::const_(e_name, elem_expr),
-                    jsast::expr_stmt(jsast::method_call(out_id.clone(), "push", vec![converted])),
+                    jsast::const_(e_name, jsast::index(b_id, idx_expr)),
+                    jsast::assign_stmt(jsast::AssignTarget::index(out_id.clone(), i_id), converted),
                 ]
             });
             stmts.push(jsast::ret(out_id));

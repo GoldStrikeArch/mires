@@ -1100,6 +1100,18 @@ pub(super) fn o_group_with_cache(
         group.devirt.applied += pre_devirt.applied;
         group.devirt.items.extend(pre_devirt.items);
     }
+    if allow_std_post_repr && ocx.run_inline && ctx.opts.is_optimized() {
+        let drop_inlined = crate::profile::time("o.pre_drop_inline", || {
+            crate::opt::drop_inline::run(
+                table,
+                funcs,
+                live,
+                matches!(ctx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed)),
+            )
+        });
+        pre_dirty.extend(drop_inlined.iter().cloned());
+        group.dce_items.extend(drop_inlined);
+    }
     let mut graph = {
         let interns_map = collect_interns_map(table);
         let graph =

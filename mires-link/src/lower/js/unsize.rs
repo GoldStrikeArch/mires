@@ -48,6 +48,25 @@ pub type VtableIndex = BTreeMap<(TypeId, Option<DefinitionId>), String>;
 /// The empty index, for a context with no driver behind it (the unit tests).
 pub static EMPTY_VTABLES: VtableIndex = BTreeMap::new();
 
+/// Maximum live vtables dispatched via a guarded inline cache in `ReleaseSpeed`.
+pub const MAX_VIRTUAL_PIC_TARGETS: usize = 4;
+
+/// One vtable entry in a principal trait's guarded polymorphic inline cache.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VtablePicEntry {
+    pub vtable: String,
+    /// Absolute vtable method slots (`>= 3`, matching `RCallee::Virtual { slot }`) that resolve
+    /// to a live direct JavaScript function name.
+    pub methods: BTreeMap<u32, String>,
+}
+
+/// Live vtables grouped by `dyn` principal trait `DefinitionId`, capped at
+/// [`MAX_VIRTUAL_PIC_TARGETS`] entries per principal.
+pub type VtablePicIndex = BTreeMap<DefinitionId, Vec<VtablePicEntry>>;
+
+/// Empty guarded PIC index used when PIC dispatch is inactive or in unit tests.
+pub static EMPTY_VTABLE_PICS: VtablePicIndex = BTreeMap::new();
+
 impl JsCx<'_> {
     /// The JavaScript name of the vtable of `concrete as dyn trait_ref` (`vtable.rs`).
     pub fn vtable_name(&self, concrete: TypeId, trait_ref: Option<DefinitionId>) -> Res<String> {

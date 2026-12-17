@@ -976,6 +976,8 @@ fn classify_collection_item(
         "new" if args.is_empty() => sig.result,
         "default" if args.is_empty() && path.contains("Default>::default") => sig.result,
         "with_capacity" if args.len() == 1 => sig.result,
+        "with_hasher" if args.len() == 1 => sig.result,
+        "with_capacity_and_hasher" if args.len() == 2 => sig.result,
         _ => *args.first()?,
     };
 
@@ -999,6 +1001,9 @@ fn classify_collection_item(
                 "new" if args.is_empty() => MapOp::New,
                 "default" if args.is_empty() && path.contains("Default>::default") => MapOp::New,
                 "with_capacity" if args.len() == 1 => MapOp::WithCapacity,
+                "with_hasher" if args.len() == 1 => MapOp::WithHasher,
+                "with_capacity_and_hasher" if args.len() == 2 => MapOp::WithCapacityAndHasher,
+                "clone" if args.len() == 1 && path.contains("Clone>::clone") => MapOp::Clone,
                 "len" if args.len() == 1 => MapOp::Len,
                 "is_empty" if args.len() == 1 => MapOp::IsEmpty,
                 "clear" if args.len() == 1 => MapOp::Clear,
@@ -1037,6 +1042,9 @@ fn classify_collection_item(
                         && !matches!(
                             op,
                             MapOp::WithCapacity
+                                | MapOp::WithHasher
+                                | MapOp::WithCapacityAndHasher
+                                | MapOp::Clone
                                 | MapOp::Reserve
                                 | MapOp::ShrinkToFit
                                 | MapOp::ShrinkTo

@@ -37,8 +37,8 @@ use super::shapes::{
     flat_param_with_opaque, flat_result_with_opaque, has_store_view_ty, niche_payload_needs_clone,
     niche_product_result_shape_with_opaque, recursive_shape_with_opaque, scalar_leaf_op,
     scalar_leaf_result, sentinel_result_shape, shape_agrees_with_ref_check, signature_shape,
-    slice_param_with_u32, slice_result_shape, tagged_shape_with_opaque, ClosureNode, FlatParam,
-    FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent,
+    slice_param_with_u32, slice_result_shape, tagged_result_shape_with_opaque, ClosureNode,
+    FlatParam, FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent,
     NicheProductResultShape, ParamAccess, ProductNode, SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
@@ -87,7 +87,6 @@ impl AbiReason {
     }
 
     /// Returns the exact sidecar/report string for this reason.
-    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         match self {
             Self::NoPhysicalShape => "not-considered.no-physical-shape",
@@ -1198,6 +1197,16 @@ impl AbiPlan {
     #[cfg(test)]
     pub(crate) fn decision(&self, name: &JsName) -> Option<&AbiDecision> {
         self.decisions.get(name).map(|record| &record.decision)
+    }
+
+    pub(crate) fn drop_reason_counts(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for record in self.decisions.values() {
+            if let AbiDecision::Rejected { reason, .. } = &record.decision {
+                *counts.entry(reason.as_str()).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     #[cfg(test)]
@@ -4561,7 +4570,7 @@ fn caller_result_shape_agrees(
         }
         FlatResultKind::Slice { .. } => slice_result_shape(types, result.ty).is_some(),
         FlatResultKind::Tagged(tagged) => {
-            tagged_shape_with_opaque(types, result.ty, opaque_types).as_ref() == Some(tagged)
+            tagged_result_shape_with_opaque(types, result.ty, opaque_types).as_ref() == Some(tagged)
         }
         FlatResultKind::Recursive(recursive) => {
             recursive_shape_with_opaque(types, result.ty, opaque_types).as_ref() == Some(recursive)
@@ -5070,6 +5079,10 @@ fn field_only_value_indexed(
                     use_.read = true;
                 }
                 OpKind::Move(source) | OpKind::Copy(source) if aliases.contains(source) => {}
+                OpKind::Drop {
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                    ..
+                } => {}
                 OpKind::Call {
                     callee: RCallee::Direct { item, .. },
                     args,

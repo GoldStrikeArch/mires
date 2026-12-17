@@ -3,11 +3,14 @@
 use crate::cell::{Cell, UnsafeCell};
 use crate::fmt;
 use crate::ops::{Deref, DerefMut};
-use crate::sync::{LockResult, PoisonError, TryLockError, TryLockResult};
+#[cfg(not(panic = "abort"))]
+use crate::sync::PoisonError;
+use crate::sync::{LockResult, TryLockError, TryLockResult};
 
 /// A mutual exclusion primitive useful for protecting shared data.
 pub struct Mutex<T: ?Sized> {
     locked: Cell<bool>,
+    #[cfg(not(panic = "abort"))]
     poisoned: Cell<bool>,
     data: UnsafeCell<T>,
 }
@@ -22,6 +25,7 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 #[must_use = "if unused the Mutex will immediately unlock"]
 pub struct MutexGuard<'a, T: ?Sized + 'a> {
     lock: &'a Mutex<T>,
+    #[cfg(not(panic = "abort"))]
     was_panicking: bool,
     // Marks `MutexGuard` as `!Send` (matching upstream `std`), while `Sync` is
     // explicitly implemented below when `T: Sync`.
@@ -37,6 +41,7 @@ impl<T> Mutex<T> {
     pub const fn new(t: T) -> Mutex<T> {
         Mutex {
             locked: Cell::new(false),
+            #[cfg(not(panic = "abort"))]
             poisoned: Cell::new(false),
             data: UnsafeCell::new(t),
         }
@@ -45,12 +50,19 @@ impl<T> Mutex<T> {
     /// Consumes this mutex, returning the underlying data.
     #[inline]
     pub fn into_inner(self) -> LockResult<T> {
-        let poisoned = self.poisoned.get();
-        let data = self.data.into_inner();
-        if poisoned {
-            Err(PoisonError::new(data))
-        } else {
-            Ok(data)
+        #[cfg(panic = "abort")]
+        {
+            Ok(self.data.into_inner())
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            let poisoned = self.poisoned.get();
+            let data = self.data.into_inner();
+            if poisoned {
+                Err(PoisonError::new(data))
+            } else {
+                Ok(data)
+            }
         }
     }
 }
@@ -65,13 +77,21 @@ impl<T: ?Sized> Mutex<T> {
         self.locked.set(true);
         let guard = MutexGuard {
             lock: self,
+            #[cfg(not(panic = "abort"))]
             was_panicking: crate::panicking::panicking(),
             _not_send: crate::marker::PhantomData,
         };
-        if self.poisoned.get() {
-            Err(PoisonError::new(guard))
-        } else {
+        #[cfg(panic = "abort")]
+        {
             Ok(guard)
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            if self.poisoned.get() {
+                Err(PoisonError::new(guard))
+            } else {
+                Ok(guard)
+            }
         }
     }
 
@@ -84,37 +104,60 @@ impl<T: ?Sized> Mutex<T> {
         self.locked.set(true);
         let guard = MutexGuard {
             lock: self,
+            #[cfg(not(panic = "abort"))]
             was_panicking: crate::panicking::panicking(),
             _not_send: crate::marker::PhantomData,
         };
-        if self.poisoned.get() {
-            Err(TryLockError::Poisoned(PoisonError::new(guard)))
-        } else {
+        #[cfg(panic = "abort")]
+        {
             Ok(guard)
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            if self.poisoned.get() {
+                Err(TryLockError::Poisoned(PoisonError::new(guard)))
+            } else {
+                Ok(guard)
+            }
         }
     }
 
     /// Determines whether the mutex is poisoned.
     #[inline]
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.get()
+        #[cfg(panic = "abort")]
+        {
+            false
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            self.poisoned.get()
+        }
     }
 
     /// Clears the poisoned state from a mutex.
     #[inline]
     pub fn clear_poison(&self) {
+        #[cfg(not(panic = "abort"))]
         self.poisoned.set(false);
     }
 
     /// Returns a mutable reference to the underlying data.
     #[inline]
     pub fn get_mut(&mut self) -> LockResult<&mut T> {
-        let poisoned = self.poisoned.get();
-        let data = self.data.get_mut();
-        if poisoned {
-            Err(PoisonError::new(data))
-        } else {
-            Ok(data)
+        #[cfg(panic = "abort")]
+        {
+            Ok(self.data.get_mut())
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            let poisoned = self.poisoned.get();
+            let data = self.data.get_mut();
+            if poisoned {
+                Err(PoisonError::new(data))
+            } else {
+                Ok(data)
+            }
         }
     }
 }
@@ -173,6 +216,7 @@ impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
 impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(not(panic = "abort"))]
         if !self.was_panicking && crate::panicking::panicking() {
             self.lock.poisoned.set(true);
         }

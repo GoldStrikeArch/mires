@@ -359,9 +359,12 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
             return candidate.clone();
         }
         let screener = LocalAbiScreener::new(table, funcs, env.opts, candidate);
-        crate::plan::physical_cost::evaluate_groups_local(candidate, |group_plan| {
-            screener.screen_local(group_plan)
-        })
+        let is_release_speed = env.opts.profile == Some(mires_object::opts::Profile::ReleaseSpeed);
+        crate::plan::physical_cost::evaluate_groups_local_for_profile(
+            candidate,
+            is_release_speed,
+            |group_plan| screener.screen_local(group_plan),
+        )
     }
 
     fn lower_miss_batch(
@@ -1223,6 +1226,9 @@ fn lower_thin_lto_batch(
             });
             let readonly_callees =
                 build_thin_lto_readonly_callees(effects.as_ref(), repr, &miss_groups);
+            let vtable_pics = (whole_program_b1_active
+                && matches!(opts.profile, Some(mires_object::opts::Profile::ReleaseSpeed)))
+            .then(|| build_vtable_pic_index(table, live));
             let lcx = LowerAllCx {
                 table,
                 names: &all_work_names,
@@ -1240,6 +1246,7 @@ fn lower_thin_lto_batch(
                 live,
                 fault: None,
                 bigints: bigint_names,
+                vtable_pics: vtable_pics.as_ref(),
             };
             let opt_cx = OptFuncCx {
                 opts,
@@ -1409,6 +1416,7 @@ fn lower_thin_lto_batch(
                     live,
                     fault: None,
                     bigints: bigint_names,
+                    vtable_pics: None,
                 };
                 let opt_cx = OptFuncCx {
                     opts,
@@ -2071,6 +2079,7 @@ fn lower_thin_lto_batch(
                             live,
                             fault: None,
                             bigints: bigint_names,
+                            vtable_pics: None,
                         };
                         let opt_cx = OptFuncCx {
                             opts,
@@ -3091,6 +3100,7 @@ fn lower_partition_miss_batch(
             live,
             fault: None,
             bigints: bigint_names,
+            vtable_pics: None,
         };
         lower_all(&lcx, rewritten_funcs)
     };
@@ -4777,9 +4787,13 @@ impl<'a> PhaseB1Planned<'a> {
             let _scope = crate::profile::scope("lane.B2.physical");
             let screener =
                 LocalAbiScreener::new(self.core.table, &self.funcs, self.core.opts, &plan);
-            plan = crate::plan::physical_cost::evaluate_groups_local(&plan, |candidate| {
-                screener.screen_local(candidate)
-            });
+            let is_release_speed =
+                self.core.opts.profile == Some(mires_object::opts::Profile::ReleaseSpeed);
+            plan = crate::plan::physical_cost::evaluate_groups_local_for_profile(
+                &plan,
+                is_release_speed,
+                |candidate| screener.screen_local(candidate),
+            );
         }
         let abi_clone_names: BTreeSet<JsName> = plan.clones().keys().cloned().collect();
         if self.core.opts.is_optimized() {
@@ -4887,6 +4901,11 @@ impl<'a> PhaseB2Ready<'a> {
                     let windowed = post_abi_windowed
                         .as_ref()
                         .unwrap_or_else(|| self.core.indexes.windowed_chunk_slice_params());
+                    let vtable_pics = matches!(
+                        self.core.opts.profile,
+                        Some(mires_object::opts::Profile::ReleaseSpeed)
+                    )
+                    .then(|| build_vtable_pic_index(self.core.table, &self.core.live));
                     let lcx = LowerAllCx {
                         table: self.core.table,
                         names: &self.core.names,
@@ -4904,6 +4923,7 @@ impl<'a> PhaseB2Ready<'a> {
                         live: &self.core.live,
                         fault: self.core.fault,
                         bigints: self.synth.bigint_names.as_ref(),
+                        vtable_pics: vtable_pics.as_ref(),
                     };
                     lower_all_streaming(
                         &lcx,
@@ -4934,7 +4954,34 @@ impl<'a> PhaseB2Ready<'a> {
             };
 
             match outcome {
-                LowerAttemptOutcome::Done(result) => break result,
+                LowerAttemptOutcome::Done(result) => {
+                    if std::env::var_os("MIRES_EXPLAIN_REPR").is_some() {
+                        let hp = &self.core.indexes.heap_state.heap;
+                        let abi_drops = self.stage_b2.plan.drop_reason_counts();
+                        eprintln!(
+                            "[repr] heap: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={}",
+                            hp.typed_heap_mode,
+                            hp.native_vec_enabled,
+                            hp.native_string_enabled,
+                            hp.world2_mode,
+                            hp.boxed_defs.len(),
+                            hp.packed_arr_vec_types.len(),
+                            hp.smi_u32_fields.len(),
+                            hp.split_i64_fields.len(),
+                            hp.fat_str,
+                        );
+                        eprintln!(
+                            "[repr] plans: repr_touched={} soa_types={} pod_flat_active={} flat_i64_arr_active={} abi_accepted={} abi_drops={:?}",
+                            self.stage_b1.repr.outcome().touched.len(),
+                            result.final_soa_plan.layouts().len(),
+                            !self.core.indexes.pod_flat.is_empty(),
+                            !self.core.indexes.flat_i64_array.is_empty(),
+                            self.stage_b2.plan.flat_map().len(),
+                            abi_drops,
+                        );
+                    }
+                    break result;
+                }
                 LowerAttemptOutcome::Retry { disable_soa } => {
                     if disable_soa {
                         soa_allowed = false;
@@ -6830,6 +6877,67 @@ struct LowerAllCx<'a> {
     live: &'a BTreeSet<JsName>,
     fault: Option<&'a str>,
     bigints: Option<&'a crate::lower::bigint::BigIntNames>,
+    vtable_pics: Option<&'a crate::lower::js::unsize::VtablePicIndex>,
+}
+
+/// Builds a deterministic 1..=4 target guarded polymorphic inline cache index from live decoded
+/// `ItemKind::Vtable` items.
+fn build_vtable_pic_index(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+) -> crate::lower::js::unsize::VtablePicIndex {
+    use crate::lower::js::unsize::{VtablePicEntry, VtablePicIndex, MAX_VIRTUAL_PIC_TARGETS};
+    use mires_object::jir::semantic::{DefinitionId, VtableMethod};
+
+    let mut pics: VtablePicIndex = BTreeMap::new();
+    let mut disqualified: BTreeSet<DefinitionId> = BTreeSet::new();
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Vtable {
+            continue;
+        }
+        let (Some(vtable), Some(interns)) = (
+            item.jir.body().and_then(|b| b.as_vtable()),
+            item.jir.interns(),
+        ) else {
+            continue;
+        };
+        let Some(principal) = vtable.trait_ref else {
+            continue;
+        };
+        if disqualified.contains(&principal) {
+            continue;
+        }
+        let entry = pics.entry(principal).or_default();
+        if entry.len() >= MAX_VIRTUAL_PIC_TARGETS {
+            pics.remove(&principal);
+            disqualified.insert(principal);
+            continue;
+        }
+        let mut methods = BTreeMap::new();
+        for (idx, method) in vtable.methods.iter().enumerate() {
+            if let VtableMethod::Method(direct_ref) = method {
+                let Some(fn_name) = interns.str(direct_ref.link_name) else {
+                    continue;
+                };
+                if live.contains(fn_name)
+                    && table
+                        .get(fn_name)
+                        .is_some_and(|f| f.kind == ItemKind::Fn && f.zombies.is_empty())
+                {
+                    methods.insert(3u32 + idx as u32, fn_name.to_owned());
+                }
+            }
+        }
+        entry.push(VtablePicEntry {
+            vtable: name.as_str().to_owned(),
+            methods,
+        });
+    }
+    pics.retain(|_, entries| entries.iter().any(|e| !e.methods.is_empty()));
+    pics
 }
 
 /// Runs the per-function optimizer and (when lane telemetry is requested) alloc-site counter for
@@ -7101,6 +7209,7 @@ fn lower_one_item(
                                 ),
                                 has_int_to_ptr: lcx.has_int_to_ptr,
                                 readonly_callees,
+                                vtable_pics: (!is_fat).then_some(lcx.vtable_pics).flatten(),
                                 origin_object: item.jir.object().map(Arc::as_ref),
                             },
                             Some(lcx.flat_i64_array),
@@ -12200,6 +12309,7 @@ mod phase_state_tests {
                 live: &batch_live,
                 fault: None,
                 bigints: None,
+                vtable_pics: None,
             };
             super::lower_all(&lcx, rewritten_batch)
         };
@@ -12262,6 +12372,7 @@ mod phase_state_tests {
                 live: &stream_live,
                 fault: None,
                 bigints: None,
+                vtable_pics: None,
             };
             super::lower_all_streaming(&lcx, &fat_str_opt, false, rewritten_stream)
         };

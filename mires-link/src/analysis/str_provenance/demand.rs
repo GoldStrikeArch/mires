@@ -165,7 +165,7 @@ pub(super) fn detect_func_demands<'a>(
     }
 
     if hits.is_empty() {
-        if let Some(hit) = detect_byte_loop_str_demand(af) {
+        if let Some(hit) = detect_byte_loop_str_demand(af, summaries) {
             hits.push(hit);
         }
     }
@@ -223,7 +223,7 @@ pub(super) fn detect_func_monotone_demands<'a>(
         }
     }
     if hits.is_empty() {
-        if let Some(hit) = detect_byte_loop_str_demand(af) {
+        if let Some(hit) = detect_byte_loop_str_demand(af, summaries) {
             hits.push(hit);
         }
     }
@@ -365,6 +365,10 @@ enum LoopStrSubslice {
     /// Derived from a dynamic `&str` subslice produced inside the loop within the current
     /// iteration.
     InLoop,
+    /// Derived from an unbounded one-sided `&str` subslice (`&s[ix..]` / `&s[..ix]`) produced
+    /// inside the loop, where converting to `&[u8]` in the same loop is quadratic (`O(N^2)`) on
+    /// primitive JS strings.
+    UnboundedInLoop,
     /// Carried across a loop back-edge (via a back-edge block parameter or a persistent
     /// `Cell`/`&mut` write reaching a read across a back-edge) into a subsequent iteration.
     LoopCarried,
@@ -398,6 +402,77 @@ fn is_str_to_u8_slice_cast(op: &Op, ty_table: &TypeTable) -> Option<ValueId> {
         } if is_const_str_ref(ty_table, *from) && is_u8_slice_ref_or_ptr(ty_table, *to) => Some(*v),
         _ => None,
     }
+}
+
+fn for_each_str_to_u8_sink<'a>(
+    op: &Op,
+    func: &Func,
+    interns: &'a Interns,
+    ty_table: &TypeTable,
+    summaries: &SummaryTable<'_>,
+    mut f: impl FnMut(ValueId, Option<&'a str>),
+) {
+    if let Some(v) = is_str_to_u8_slice_cast(op, ty_table) {
+        f(v, None);
+        return;
+    }
+    if let OpKind::Call {
+        callee: RCallee::Direct { link_name, .. },
+        args,
+        ..
+    } = &op.kind
+    {
+        if let Some(callee_name) = interns.str(*link_name) {
+            if let Some(csum) = summaries.get(callee_name) {
+                let ret_mask = csum.param_ret_str_bytes;
+                let use_mask = csum.param_uses_str_bytes;
+                if (ret_mask | use_mask) != 0 {
+                    for (i, &a) in args.iter().enumerate().take(64) {
+                        let bit = 1u64 << i;
+                        if (use_mask & bit) != 0
+                            || ((ret_mask & bit) != 0
+                                && func.ty(a).is_some_and(|ty| is_const_str_ref(ty_table, ty)))
+                        {
+                            f(a, Some(callee_name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn is_unbounded_one_sided_str_range(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    ty_table: &TypeTable,
+) -> bool {
+    let OpKind::Call {
+        args,
+        semantic: CallSemantic::Standard(StandardOperation::StrIndex | StandardOperation::StrGet),
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    let Some(&range_arg) = args.get(1) else {
+        return false;
+    };
+    let Some(range_ty) = func.ty(range_arg) else {
+        return false;
+    };
+    let range_ty = ty_table.peeled(range_ty);
+    let Some(fields) = ty_table.struct_fields(range_ty) else {
+        return false;
+    };
+    let [field] = fields else {
+        return false;
+    };
+    matches!(
+        value::key_name(interns, field.key).as_deref(),
+        Some("start" | "end")
+    )
 }
 
 fn is_dynamic_str_subslice_op(
@@ -767,7 +842,8 @@ impl<'a> ByteLoopAnalyzer<'a> {
         &mut self,
         target_scc: u32,
         blocks: &[RBlockId],
-    ) -> bool {
+        summaries: &SummaryTable<'_>,
+    ) -> Option<Option<String>> {
         let mut val_state = vec![LoopStrSubslice::None; self.func.values.len()];
         let mut cell_state = vec![LoopStrSubslice::None; self.func.cells.len()];
 
@@ -790,7 +866,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                                     ) {
                                     LoopStrSubslice::LoopCarried
                                 } else {
-                                    LoopStrSubslice::InLoop
+                                    incoming
                                 };
                                 changed |= cell_state[cell.0 as usize].join_from(next);
                             }
@@ -805,7 +881,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                                     ) {
                                     LoopStrSubslice::LoopCarried
                                 } else {
-                                    LoopStrSubslice::InLoop
+                                    incoming
                                 };
                                 match root {
                                     Root::Cell(c) => {
@@ -829,7 +905,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                                     ) {
                                     LoopStrSubslice::LoopCarried
                                 } else {
-                                    LoopStrSubslice::InLoop
+                                    incoming
                                 };
                                 changed |= val_state[canon.0 as usize].join_from(next_val);
                                 if let Some(c) =
@@ -844,7 +920,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                                         ) {
                                         LoopStrSubslice::LoopCarried
                                     } else {
-                                        LoopStrSubslice::InLoop
+                                        incoming
                                     };
                                     changed |= cell_state[c.0 as usize].join_from(next_cell);
                                 }
@@ -859,12 +935,25 @@ impl<'a> ByteLoopAnalyzer<'a> {
                         changed |= val_state[res.0 as usize].join_from(produced);
                     }
 
-                    // 3. Sink: `&str -> &[u8]` inside `target_scc` consuming a loop-carried
-                    //    dynamic `&str` subslice.
-                    if let Some(src) = is_str_to_u8_slice_cast(op, &self.interns.types) {
-                        if val_state[src.0 as usize] == LoopStrSubslice::LoopCarried {
-                            return true;
-                        }
+                    // 3. Sink: `&str -> &[u8]` (inline or interprocedural) inside `target_scc`
+                    //    consuming a loop-carried or unbounded one-sided dynamic `&str` subslice.
+                    let mut hit_sink: Option<Option<String>> = None;
+                    for_each_str_to_u8_sink(
+                        op,
+                        self.func,
+                        self.interns,
+                        &self.interns.types,
+                        summaries,
+                        |src, sink_callee| {
+                            if hit_sink.is_none()
+                                && val_state[src.0 as usize] >= LoopStrSubslice::UnboundedInLoop
+                            {
+                                hit_sink = Some(sink_callee.map(str::to_owned));
+                            }
+                        },
+                    );
+                    if let Some(sink_callee) = hit_sink {
+                        return Some(sink_callee);
                     }
                 }
 
@@ -900,7 +989,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
             }
         }
 
-        false
+        None
     }
 
     fn transfer_op_result(
@@ -915,7 +1004,16 @@ impl<'a> ByteLoopAnalyzer<'a> {
             Root::Value(v) => val_state[v.0 as usize],
         };
         if is_dynamic_str_subslice_op(op, self.func, self.interns, &self.interns.types) {
-            let mut produced = LoopStrSubslice::InLoop;
+            let mut produced = if is_unbounded_one_sided_str_range(
+                op,
+                self.func,
+                self.interns,
+                &self.interns.types,
+            ) {
+                LoopStrSubslice::UnboundedInLoop
+            } else {
+                LoopStrSubslice::InLoop
+            };
             match &op.kind {
                 OpKind::SliceView { ptr, .. } => {
                     produced = produced.max(val_state[ptr.0 as usize]);
@@ -1026,7 +1124,10 @@ impl<'a> ByteLoopAnalyzer<'a> {
 ///
 /// Emits a strictly monotone `FatDecoupled` hit (`may_observe_string: false`) so universal
 /// `NativeString` remains enabled and `FatStrRegion` scopes fat `&str` to the parser region.
-fn detect_byte_loop_str_demand(af: &ActiveFunc<'_>) -> Option<DemandHit> {
+fn detect_byte_loop_str_demand(
+    af: &ActiveFunc<'_>,
+    summaries: &SummaryTable<'_>,
+) -> Option<DemandHit> {
     let func = af.func;
     let ty_table = &af.interns.types;
     let reached = af.facts.flow.reached_blocks();
@@ -1050,9 +1151,29 @@ fn detect_byte_loop_str_demand(af: &ActiveFunc<'_>) -> Option<DemandHit> {
         let si = scc as usize;
         scc_blocks[si].push(b_idx);
         for op in func.blocks[b_idx].all_ops() {
-            if is_str_to_u8_slice_cast(op, ty_table).is_some() {
-                scc_has_as_bytes[si] = true;
+            if let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                ..
+            } = &op.kind
+            {
+                if let Some(callee_name) = af.interns.str(*link_name) {
+                    if summaries
+                        .get(callee_name)
+                        .is_some_and(|s| s.has_unbounded_subslice_as_bytes)
+                    {
+                        return Some(DemandHit {
+                            reason: "loop calling unbounded &str subslice -> &[u8] helper"
+                                .to_owned(),
+                            may_observe_string: false,
+                            monotone: true,
+                            sink_callee: Some(callee_name.to_owned()),
+                        });
+                    }
+                }
             }
+            for_each_str_to_u8_sink(op, func, af.interns, ty_table, summaries, |_, _| {
+                scc_has_as_bytes[si] = true;
+            });
             if is_dynamic_str_subslice_op(op, func, af.interns, ty_table) {
                 scc_has_subslice[si] = true;
             }
@@ -1068,14 +1189,16 @@ fn detect_byte_loop_str_demand(af: &ActiveFunc<'_>) -> Option<DemandHit> {
 
     let mut analyzer = ByteLoopAnalyzer::new(af, scc_id, rpo_pos);
     for target_scc in candidate_sccs {
-        if analyzer
-            .scc_has_loop_carried_subslice_as_bytes(target_scc, &scc_blocks[target_scc as usize])
-        {
+        if let Some(sink_callee) = analyzer.scc_has_loop_carried_subslice_as_bytes(
+            target_scc,
+            &scc_blocks[target_scc as usize],
+            summaries,
+        ) {
             return Some(DemandHit {
-                reason: "loop-carried &str -> &[u8] with dynamic &str subslice".to_owned(),
+                reason: "loop &str -> &[u8] with dynamic &str subslice".to_owned(),
                 may_observe_string: false,
                 monotone: true,
-                sink_callee: None,
+                sink_callee,
             });
         }
     }

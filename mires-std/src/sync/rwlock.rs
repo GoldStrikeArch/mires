@@ -3,7 +3,9 @@
 use crate::cell::{Cell, UnsafeCell};
 use crate::fmt;
 use crate::ops::{Deref, DerefMut};
-use crate::sync::{LockResult, PoisonError, TryLockError, TryLockResult};
+#[cfg(not(panic = "abort"))]
+use crate::sync::PoisonError;
+use crate::sync::{LockResult, TryLockError, TryLockResult};
 
 const UNLOCKED: isize = 0;
 const WRITING: isize = -1;
@@ -12,6 +14,7 @@ const WRITING: isize = -1;
 pub struct RwLock<T: ?Sized> {
     /// `0` = unlocked, `> 0` = active reader count, `-1` = write-locked.
     state: Cell<isize>,
+    #[cfg(not(panic = "abort"))]
     poisoned: Cell<bool>,
     data: UnsafeCell<T>,
 }
@@ -33,6 +36,7 @@ pub struct RwLockReadGuard<'a, T: ?Sized + 'a> {
 #[must_use = "if unused the RwLock will immediately unlock"]
 pub struct RwLockWriteGuard<'a, T: ?Sized + 'a> {
     lock: &'a RwLock<T>,
+    #[cfg(not(panic = "abort"))]
     was_panicking: bool,
     _not_send: crate::marker::PhantomData<*const ()>,
 }
@@ -48,6 +52,7 @@ impl<T> RwLock<T> {
     pub const fn new(t: T) -> RwLock<T> {
         RwLock {
             state: Cell::new(UNLOCKED),
+            #[cfg(not(panic = "abort"))]
             poisoned: Cell::new(false),
             data: UnsafeCell::new(t),
         }
@@ -56,12 +61,19 @@ impl<T> RwLock<T> {
     /// Consumes this `RwLock`, returning the underlying data.
     #[inline]
     pub fn into_inner(self) -> LockResult<T> {
-        let poisoned = self.poisoned.get();
-        let data = self.data.into_inner();
-        if poisoned {
-            Err(PoisonError::new(data))
-        } else {
-            Ok(data)
+        #[cfg(panic = "abort")]
+        {
+            Ok(self.data.into_inner())
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            let poisoned = self.poisoned.get();
+            let data = self.data.into_inner();
+            if poisoned {
+                Err(PoisonError::new(data))
+            } else {
+                Ok(data)
+            }
         }
     }
 }
@@ -82,10 +94,17 @@ impl<T: ?Sized> RwLock<T> {
             lock: self,
             _not_send: crate::marker::PhantomData,
         };
-        if self.poisoned.get() {
-            Err(PoisonError::new(guard))
-        } else {
+        #[cfg(panic = "abort")]
+        {
             Ok(guard)
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            if self.poisoned.get() {
+                Err(PoisonError::new(guard))
+            } else {
+                Ok(guard)
+            }
         }
     }
 
@@ -102,10 +121,17 @@ impl<T: ?Sized> RwLock<T> {
             lock: self,
             _not_send: crate::marker::PhantomData,
         };
-        if self.poisoned.get() {
-            Err(TryLockError::Poisoned(PoisonError::new(guard)))
-        } else {
+        #[cfg(panic = "abort")]
+        {
             Ok(guard)
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            if self.poisoned.get() {
+                Err(TryLockError::Poisoned(PoisonError::new(guard)))
+            } else {
+                Ok(guard)
+            }
         }
     }
 
@@ -120,13 +146,21 @@ impl<T: ?Sized> RwLock<T> {
         self.state.set(WRITING);
         let guard = RwLockWriteGuard {
             lock: self,
+            #[cfg(not(panic = "abort"))]
             was_panicking: crate::panicking::panicking(),
             _not_send: crate::marker::PhantomData,
         };
-        if self.poisoned.get() {
-            Err(PoisonError::new(guard))
-        } else {
+        #[cfg(panic = "abort")]
+        {
             Ok(guard)
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            if self.poisoned.get() {
+                Err(PoisonError::new(guard))
+            } else {
+                Ok(guard)
+            }
         }
     }
 
@@ -139,37 +173,60 @@ impl<T: ?Sized> RwLock<T> {
         self.state.set(WRITING);
         let guard = RwLockWriteGuard {
             lock: self,
+            #[cfg(not(panic = "abort"))]
             was_panicking: crate::panicking::panicking(),
             _not_send: crate::marker::PhantomData,
         };
-        if self.poisoned.get() {
-            Err(TryLockError::Poisoned(PoisonError::new(guard)))
-        } else {
+        #[cfg(panic = "abort")]
+        {
             Ok(guard)
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            if self.poisoned.get() {
+                Err(TryLockError::Poisoned(PoisonError::new(guard)))
+            } else {
+                Ok(guard)
+            }
         }
     }
 
     /// Determines whether the lock is poisoned.
     #[inline]
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.get()
+        #[cfg(panic = "abort")]
+        {
+            false
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            self.poisoned.get()
+        }
     }
 
     /// Clears the poisoned state from a lock.
     #[inline]
     pub fn clear_poison(&self) {
+        #[cfg(not(panic = "abort"))]
         self.poisoned.set(false);
     }
 
     /// Returns a mutable reference to the underlying data.
     #[inline]
     pub fn get_mut(&mut self) -> LockResult<&mut T> {
-        let poisoned = self.poisoned.get();
-        let data = self.data.get_mut();
-        if poisoned {
-            Err(PoisonError::new(data))
-        } else {
-            Ok(data)
+        #[cfg(panic = "abort")]
+        {
+            Ok(self.data.get_mut())
+        }
+        #[cfg(not(panic = "abort"))]
+        {
+            let poisoned = self.poisoned.get();
+            let data = self.data.get_mut();
+            if poisoned {
+                Err(PoisonError::new(data))
+            } else {
+                Ok(data)
+            }
         }
     }
 }
@@ -261,6 +318,7 @@ impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
 impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(not(panic = "abort"))]
         if !self.was_panicking && crate::panicking::panicking() {
             self.lock.poisoned.set(true);
         }

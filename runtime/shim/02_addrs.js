@@ -492,25 +492,59 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
 // synthetic address or touching `_addrs`/`_live_addrs`/`FinalizationRegistry`.
 globalThis.__rt.ptr_align_mask = (p, size, mask) => {
   if (typeof p === "number") return p & mask;
-  if (
-    typeof p === "object" && p !== null &&
-    p.$pr === undefined && p.$f === undefined &&
-    p.$bo === undefined && p.$ps === undefined &&
-    p.$s === undefined && p.$es === undefined && p.$w === undefined
-  ) {
-    const buf = p.$b, off = p.$o;
+  if (typeof p === "object" && p !== null) {
     if (
-      typeof off === "number" &&
-      typeof buf === "object" && buf !== null &&
-      (!_has_views || buf[globalThis.__rt._view_sym] === undefined) &&
-      (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined) &&
-      (!Array.isArray(buf) ||
-        (!(_has_dangling && buf.length === 0) &&
-          !(_has_boxed && buf.length === 1 && globalThis.__rt._boxed.has(buf))))
+      p.$pr === undefined && p.$f === undefined &&
+      p.$bo === undefined && p.$ps === undefined &&
+      p.$s === undefined && p.$es === undefined && p.$w === undefined
     ) {
-      const blk = globalThis.__rt._blk_get(buf);
-      if (blk === undefined || blk.typed === undefined || buf === blk.typed || blk.hdr !== undefined) {
-        return (off * size) & mask;
+      const buf = p.$b, off = p.$o;
+      if (
+        typeof off === "number" &&
+        typeof buf === "object" && buf !== null &&
+        (!_has_views || buf[globalThis.__rt._view_sym] === undefined) &&
+        (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined) &&
+        (!Array.isArray(buf) ||
+          (!(_has_dangling && buf.length === 0) &&
+            !(_has_boxed && buf.length === 1 && globalThis.__rt._boxed.has(buf))))
+      ) {
+        const blk = globalThis.__rt._blk_get(buf);
+        if (blk === undefined || blk.typed === undefined || buf === blk.typed || blk.hdr !== undefined) {
+          return (off * size) & mask;
+        }
+      } else if (
+        buf === undefined && off === undefined &&
+        (!_has_views || p[globalThis.__rt._view_sym] === undefined) &&
+        (globalThis.__rt._element_view_of === null || !globalThis.__rt._element_view_of.has(p)) &&
+        (!_has_dangling || !Array.isArray(p) || p.length !== 0) &&
+        globalThis.__rt._boxes !== null
+      ) {
+        // Live bare JS object (e.g. `ArcInner` in `Weak::is_dangling`): resolve its single
+        // enclosing slot directly instead of recursing through `_addr_resolve`.
+        const slot = globalThis.__rt._boxes.get(p);
+        if (
+          slot !== undefined &&
+          slot.$pr === undefined && slot.$f === undefined &&
+          slot.$bo === undefined && slot.$ps === undefined &&
+          slot.$s === undefined && slot.$es === undefined && slot.$w === undefined &&
+          typeof slot.$o === "number" &&
+          typeof slot.$b === "object" && slot.$b !== null &&
+          (!_has_views || slot.$b[globalThis.__rt._view_sym] === undefined) &&
+          (!_has_dangling || !Array.isArray(slot.$b) || slot.$b.length !== 0)
+        ) {
+          const sbuf = slot.$b;
+          const isBoxed = _has_boxed && Array.isArray(sbuf) && sbuf.length === 1 && globalThis.__rt._boxed.has(sbuf);
+          if (isBoxed && slot.$o === 0) {
+            return 0;
+          }
+          if (!isBoxed && globalThis.__rt._boxes.get(sbuf) === undefined) {
+            const blk = globalThis.__rt._blk_get(sbuf);
+            if (blk === undefined || blk.typed === undefined || sbuf === blk.typed || blk.hdr !== undefined) {
+              const step = blk !== undefined ? blk.es : size;
+              return (slot.$o * step) & mask;
+            }
+          }
+        }
       }
     }
   }

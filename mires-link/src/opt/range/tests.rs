@@ -4570,3 +4570,134 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         "a <= b must not imply a < b"
     );
 }
+
+#[test]
+fn smi_intervals_bounds_unit_stepped_zero_eq_loop_and_rejects_step_two() {
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(99);
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: BOOL,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let interns = Interns::new();
+    let build = |step: u128| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 920,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_SLICE],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let sl = b.param(REF_SLICE, NO_ORIGIN);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: sl,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
+
+        let eq = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: i,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: eq,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(exit),
+                }],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let k = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: step,
+                bytes: 4,
+            }),
+            U32,
+            NO_ORIGIN,
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: k,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+        (finished(b), i, next)
+    };
+
+    let (f1, i1, next1) = build(1);
+    let smi1 = nonneg_i31_u32_values(&f1, &tbl, &interns);
+    assert!(
+        smi1.contains(&i1) && smi1.contains(&next1),
+        "0..len unit-stepped Eq/Ne loop must prove i and i+1 <= i32::MAX: {smi1:?}"
+    );
+
+    let (f2, _i2, next2) = build(2);
+    let smi2 = nonneg_i31_u32_values(&f2, &tbl, &interns);
+    assert!(
+        !smi2.contains(&next2),
+        "step-2 Eq/Ne loop can skip past len and wrap, so i+2 must NOT be proven <= i32::MAX"
+    );
+}

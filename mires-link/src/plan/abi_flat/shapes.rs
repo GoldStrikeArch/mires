@@ -1660,7 +1660,7 @@ pub(super) fn flat_result_with_opaque(
                     return Some(FlatResult::niche_product_result(ty, niche_product));
                 }
             }
-            let tagged = tagged_shape_with_opaque(table, ty, opaque_types)?;
+            let tagged = tagged_result_shape_with_opaque(table, ty, opaque_types)?;
             Some(FlatResult::tagged_result(ty, tagged))
         }
         TypeKind::Reference { .. } => slice_result_shape(table, ty),
@@ -2089,6 +2089,27 @@ pub(super) fn tagged_shape_with_opaque(
         false,
         true,
         MAX_TAGGED_VARIANTS,
+        MAX_TAGGED_LANES,
+        opaque_types,
+    )
+}
+
+/// Unboxed multi-lane enum return shape (`Result<T, E>`, `Option<Struct>`, `Poll<T>`, lexer
+/// tokens) supporting up to 8 variants and `needs_drop` payloads (spill registers holding heap
+/// objects are cleared to `undefined` after unpacking at the call site).
+pub(super) fn tagged_result_shape_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<TaggedShape> {
+    const MAX_TAGGED_RESULT_VARIANTS: usize = 8;
+    const MAX_TAGGED_LANES: u32 = 12;
+    tagged_shape_inner(
+        table,
+        ty,
+        true,
+        true,
+        MAX_TAGGED_RESULT_VARIANTS,
         MAX_TAGGED_LANES,
         opaque_types,
     )

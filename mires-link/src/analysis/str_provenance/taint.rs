@@ -14,7 +14,7 @@ use crate::analysis::dataflow::{solve_ssa_dataflow, DataflowState, ValueTransfer
 use crate::analysis::graph::Lattice;
 use crate::lower::js::value;
 
-use super::demand::{DemandTaint, StrOrigin};
+use super::demand::{is_unbounded_one_sided_str_range, DemandTaint, StrOrigin};
 use super::summary::{
     classify_exposed_addr_uses, ActiveFunc, AddrUseOutcome, FuncFacts, FuncSummary, SummaryTable,
 };
@@ -92,6 +92,18 @@ fn is_byte_slice_ref(table: &TypeTable, ty: TypeId) -> bool {
             value::kind(table, table.peeled(*pointee)),
             Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
         ),
+        _ => false,
+    }
+}
+
+fn is_byte_slice_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    match value::kind(table, table.peeled(ty)) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+            matches!(
+                value::kind(table, table.peeled(*pointee)),
+                Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+            )
+        }
         _ => false,
     }
 }
@@ -1177,6 +1189,48 @@ pub(super) fn collect_summary_obs(
         for (o_idx, op) in block.all_ops().enumerate() {
             let prev_solo = sink.out.param_solo_obs;
             let _ = dispatch_op_sinks(interns, ty_table, summaries, op, &mut sink);
+            if collect_obs && !is_std {
+                match &op.kind {
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::Transmute,
+                        v,
+                        from,
+                        to,
+                    } if is_const_str_ref(ty_table, *from)
+                        && is_byte_slice_ref_or_ptr(ty_table, *to) =>
+                    {
+                        sink.out.param_uses_str_bytes |= val_taint[v.0 as usize].param_mask();
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } => {
+                        if let Some(csum) =
+                            summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
+                        {
+                            let ret_mask = csum.param_ret_str_bytes;
+                            let use_mask = csum.param_uses_str_bytes;
+                            if (ret_mask | use_mask) != 0 {
+                                for (i, &a) in args.iter().enumerate().take(64) {
+                                    let bit = 1u64 << i;
+                                    if (use_mask & bit) != 0
+                                        || ((ret_mask & bit) != 0
+                                            && is_const_str_ref(ty_table, func.values[a].ty))
+                                    {
+                                        sink.out.param_uses_str_bytes |=
+                                            val_taint[a.0 as usize].param_mask();
+                                    }
+                                }
+                            }
+                            if csum.has_unbounded_subslice_as_bytes {
+                                sink.out.has_unbounded_subslice_as_bytes = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if verbose
                 && prev_solo == 0
                 && sink.out.param_solo_obs != 0
@@ -1246,6 +1300,14 @@ pub(super) fn collect_summary_obs(
         }
     }
 
+    if collect_obs
+        && !is_std
+        && !sink.out.has_unbounded_subslice_as_bytes
+        && func_has_unbounded_subslice_to_bytes(func, interns, ty_table, facts, summaries)
+    {
+        sink.out.has_unbounded_subslice_as_bytes = true;
+    }
+
     let mut out = sink.out;
     // Never let internal `core`/`alloc` single-`&str` helpers (like `str::is_ascii`, `count_chars`,
     // `str::len`, `fmt::Display`) claim `param_solo_obs` on a `&str` parameter. Provenance-observing
@@ -1273,4 +1335,121 @@ pub(super) fn collect_summary_obs(
     };
 
     (out, debug_line)
+}
+
+fn func_has_unbounded_subslice_to_bytes(
+    func: &Func,
+    interns: &Interns,
+    ty_table: &TypeTable,
+    facts: &FuncFacts,
+    summaries: Option<&SummaryTable<'_>>,
+) -> bool {
+    let mut seeds: Vec<ValueId> = Vec::new();
+    for &b_idx in facts.flow.reached_blocks() {
+        for op in func.blocks[b_idx].all_ops() {
+            if let Some(res) = op.result {
+                if is_unbounded_one_sided_str_range(op, func, interns, ty_table) {
+                    seeds.push(res);
+                }
+            }
+        }
+    }
+    if seeds.is_empty() {
+        return false;
+    }
+    let mut val_t = vec![false; func.values.len()];
+    let mut cell_t = vec![false; func.cells.len()];
+    for v in seeds {
+        val_t[v.0 as usize] = true;
+    }
+    loop {
+        let mut changed = false;
+        for &b_idx in facts.flow.reached_blocks() {
+            let block = &func.blocks[b_idx];
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellStore { cell, v } if val_t[v.0 as usize] => {
+                        if !cell_t[cell.0 as usize] {
+                            cell_t[cell.0 as usize] = true;
+                            changed = true;
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::Transmute,
+                        v,
+                        from,
+                        to,
+                    } if val_t[v.0 as usize]
+                        && is_const_str_ref(ty_table, *from)
+                        && is_byte_slice_ref_or_ptr(ty_table, *to) =>
+                    {
+                        return true;
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } => {
+                        if let Some(csum) =
+                            summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
+                        {
+                            let ret_mask = csum.param_ret_str_bytes;
+                            let use_mask = csum.param_uses_str_bytes;
+                            if (ret_mask | use_mask) != 0 {
+                                for (i, &a) in args.iter().enumerate().take(64) {
+                                    let bit = 1u64 << i;
+                                    if val_t[a.0 as usize]
+                                        && ((use_mask & bit) != 0
+                                            || ((ret_mask & bit) != 0
+                                                && is_const_str_ref(ty_table, func.values[a].ty)))
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(res) = op.result {
+                    let next = match &op.kind {
+                        OpKind::Copy(v) | OpKind::Move(v) | OpKind::Deref(v) => val_t[v.0 as usize],
+                        OpKind::CellLoad(c) => cell_t[c.0 as usize],
+                        OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => {
+                            match root {
+                                Root::Cell(c) => cell_t[c.0 as usize],
+                                Root::Value(v) => val_t[v.0 as usize],
+                            }
+                        }
+                        OpKind::Field { base, .. } => val_t[base.0 as usize],
+                        OpKind::Aggregate { fields, .. } => {
+                            fields.iter().any(|f| val_t[f.0 as usize])
+                        }
+                        OpKind::Cast { v, .. } => val_t[v.0 as usize],
+                        _ => false,
+                    };
+                    if next && !val_t[res.0 as usize] {
+                        val_t[res.0 as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+            block.term.for_each_target(|target| {
+                for (&param, &arg) in func.blocks[target.block]
+                    .params
+                    .iter()
+                    .zip(target.args.iter())
+                {
+                    if val_t[arg.0 as usize] && !val_t[param.0 as usize] {
+                        val_t[param.0 as usize] = true;
+                        changed = true;
+                    }
+                }
+            });
+        }
+        if !changed {
+            break;
+        }
+    }
+    false
 }

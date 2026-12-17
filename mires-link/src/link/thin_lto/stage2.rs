@@ -2729,6 +2729,7 @@ fn run_miss_partitions_phase_o(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "runs isolated per-partition Phase O with repr-body exclusions and optional partition-local fmt_kernel"
 )]
 fn run_one_partition_phase_o(
@@ -2834,6 +2835,16 @@ fn run_one_partition_phase_o(
                 dce_items.insert(name);
             }
         }
+    }
+    if run_inline && env.opts.is_optimized() {
+        let drop_inlined = crate::opt::drop_inline::run_with_interns(
+            table,
+            &mut part_interns,
+            &mut part_funcs,
+            Some(&own_fn_set),
+            matches!(env.opts.profile, Some(crate::opts::Profile::ReleaseSpeed)),
+        );
+        dce_items.extend(drop_inlined);
     }
 
     // 3. Pre-inline `prune_invoke` with conservative open-world sentinels.

@@ -454,6 +454,7 @@ pub struct ProgramPlans<'a> {
     pub items: &'a host::ItemIndex,
     pub drop_glue: &'a host::DropGlueIndex,
     pub vtables: &'a unsize::VtableIndex,
+    pub vtable_pics: &'a unsize::VtablePicIndex,
     pub active_abi: Option<crate::lower::ActiveAbi<'a>>,
     pub call_retargets: &'a crate::lower::CallRetargets,
     pub hoists_bigints: bool,
@@ -489,6 +490,7 @@ impl Default for ProgramPlans<'_> {
             items: host::EMPTY_ITEMS,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &unsize::EMPTY_VTABLES,
+            vtable_pics: &unsize::EMPTY_VTABLE_PICS,
             active_abi: None,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             hoists_bigints: false,
@@ -534,6 +536,8 @@ pub struct LowerEnv<'a> {
     /// which is what an unsizing coercion to `dyn` names (`unsize.rs`). Empty unless the driver
     /// supplied one.
     pub vtables: &'a unsize::VtableIndex,
+    /// Guarded 1..=4 target polymorphic inline caches by `dyn` principal trait (`ReleaseSpeed`).
+    pub vtable_pics: &'a unsize::VtablePicIndex,
     /// Active whole-program flat direct-call ABI, coupled with its spill register names and this
     /// body's optional physical target signature.
     pub active_abi: Option<crate::lower::ActiveAbi<'a>>,
@@ -3046,7 +3050,13 @@ impl<'a> JsCx<'a> {
             BTreeMap::new()
         };
         if has_u32_value {
-            let int32_only = rvalue::int32_only_values(func, table, interns, &carried_pairs);
+            let int32_only = rvalue::int32_only_values(
+                func,
+                table,
+                interns,
+                &carried_pairs,
+                opts.is_optimized(),
+            );
             for (v, &bit) in int32_only.iter_enumerated() {
                 if bit {
                     set_value_flag(&mut value_flags, v, VF_INT32_ONLY);
@@ -3240,6 +3250,7 @@ impl<'a> JsCx<'a> {
                 items: plans.items,
                 drop_glue: plans.drop_glue,
                 vtables: plans.vtables,
+                vtable_pics: plans.vtable_pics,
                 active_abi: plans.active_abi,
                 call_retargets: plans.call_retargets,
                 hoists_bigints: plans.hoists_bigints,

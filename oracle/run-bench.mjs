@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Reproducible Real-Crate Benchmark & Bundle-Size Harness for Mires (Rust -> JS).
 //
-// Measures 15 real-world Rust & full-stack ecosystem workloads spanning every major Mires path:
+// Measures 17 real-world Rust & full-stack ecosystem workloads spanning every major Mires path:
 //   1. serde_json       (fat_str = false, JSON parse + serialize)
 //   2. pulldown-cmark   (fat_str = false, Markdown -> HTML)
 //   3. regex            (fat_str = false, Unicode NFA/DFA search + captures)
@@ -15,8 +15,10 @@
 //  11. rustfft          (Complex<f64> radix-2 / mixed-radix / Bluestein DSP)
 //  12. sqlparser        (Large recursive AST/enum SQL parser + round-trip formatter)
 //  13. chacha20poly1305 (ChaCha20/XChaCha20 ARX + Poly1305 130-bit AEAD)
-//  14. ffi-core         (#[js_export] FFI throughput: structs, Box<T> tree, Map, Set, JsFn)
-//  15. eco-fullstack    (mires-react SSR/hooks + mires-web DOM/Storage + mires-bindgen)
+//  14. dioxus           (dioxus-core VDOM mount + dirty text rerenders)
+//  15. leptos           (reactive_graph signals + memos + owner cleanup)
+//  16. ffi-core         (#[js_export] FFI throughput: structs, Box<T> tree, Map, Set, JsFn)
+//  17. eco-fullstack    (mires-react SSR/hooks + mires-web DOM/Storage + mires-bindgen)
 //
 // For each workload, measures:
 //   - Bundle sizes (raw, gzip-9, brotli-11) across Mires release profiles (default:
@@ -167,6 +169,26 @@ const WORKLOADS = [
     expectedFatStr: false,
     defaultBatch: 5,
     isFfi: false,
+  },
+  {
+    name: "dioxus",
+    pkg: "bench_dioxus",
+    manifest: BENCH_MANIFEST,
+    archPath: "dioxus-core VDOM mount + dirty text rerenders",
+    expectedFatStr: false,
+    defaultBatch: 5,
+    isFfi: false,
+    hasWasm: false,
+  },
+  {
+    name: "leptos",
+    pkg: "bench_leptos",
+    manifest: BENCH_MANIFEST,
+    archPath: "reactive_graph signals + memos + owner cleanup",
+    expectedFatStr: false,
+    defaultBatch: 5,
+    isFfi: false,
+    hasWasm: false,
   },
   {
     name: "ffi-core",
@@ -900,7 +922,15 @@ function renderScorecard(receipt) {
     `- **Engines**: ${receipt.engines.map((e) => `\`${e.name} ${e.version}\``).join(", ")}`,
   );
   lines.push(`- **Sampling**: ${receipt.sampling.warmup} warmup + ${receipt.sampling.samples} measured batches per run`);
-  lines.push(`- **Parity**: ${receipt.parityPassed ? "PASS (100% checksum match across Native, LLVM wasm32, and all Mires profiles/engines)" : "FAIL"}`);
+  const verified = receipt.verifiedTargets ?? [];
+  const parityText = !receipt.parityPassed
+    ? "FAIL"
+    : verified.length >= 2
+      ? `PASS (100% checksum match across ${verified.join(", ")})`
+      : verified.length === 1
+        ? `SINGLE-TARGET (${verified[0]} only; no cross-target parity run)`
+        : "NOT RUN (no timed targets executed)";
+  lines.push(`- **Parity**: ${parityText}`);
   lines.push("");
 
   const profiles = receipt.profiles?.length ? receipt.profiles : DEFAULT_PROFILES;
@@ -928,8 +958,13 @@ function renderScorecard(receipt) {
       }
     }
     const profileCells = profiles.map((p) => fmtTriple(w.mires[p]?.sizes));
+    const wasmSizeCell = w.isFfi
+      ? "n/a (JS FFI)"
+      : w.hasWasm === false
+        ? "n/a (wasm-bindgen)"
+        : fmtTriple(sWasm);
     lines.push(
-      `| \`${w.name}\` | \`${fatStrVal}\` | ${profileCells.join(" | ")} | ${w.isFfi ? "n/a (JS FFI)" : fmtTriple(sWasm)} |`,
+      `| \`${w.name}\` | \`${fatStrVal}\` | ${profileCells.join(" | ")} | ${wasmSizeCell} |`,
     );
   }
   lines.push("");
@@ -961,9 +996,14 @@ function renderScorecard(receipt) {
       engineCols.map((e) => fmtCell(w.mires[p]?.timings?.[e])),
     );
     const nodePrimary = w.mires[primaryProfile]?.timings?.node?.median_ms;
-    const ratio = w.isFfi ? "n/a" : fmtRatio(nodePrimary, wasm?.median_ms);
+    const ratio = w.isFfi || w.hasWasm === false ? "n/a" : fmtRatio(nodePrimary, wasm?.median_ms);
+    const wasmTimingCell = w.isFfi
+      ? "n/a (JS FFI)"
+      : w.hasWasm === false
+        ? "n/a (wasm-bindgen)"
+        : fmtCell(wasm);
     lines.push(
-      `| \`${w.name}\` | ${fmtCell(nat)} | ${w.isFfi ? "n/a (JS FFI)" : fmtCell(wasm)} | ${miresCells.join(" | ")} | ${ratio} |`,
+      `| \`${w.name}\` | ${fmtCell(nat)} | ${wasmTimingCell} | ${miresCells.join(" | ")} | ${ratio} |`,
     );
   }
   lines.push("");
@@ -1001,6 +1041,7 @@ function main() {
 
   const results = [];
   let parityPassed = true;
+  const verifiedTargets = new Set();
 
   for (const w of cfg.workloads) {
     const batch = cfg.itersOverride ?? w.defaultBatch;
@@ -1011,6 +1052,7 @@ function main() {
       archPath: w.archPath,
       expectedFatStr: w.expectedFatStr,
       isFfi: w.isFfi,
+      hasWasm: w.hasWasm !== false,
       batchIters: batch,
       native: null,
       wasm32: null,
@@ -1025,12 +1067,13 @@ function main() {
       entry.native = nat;
       entry.checksum = nat.checksum;
       entry.batchChecksum = nat.batch_checksum;
+      verifiedTargets.add("Native");
       console.log(
         `  native:  ${fmtMs(nat.median_ms)} (p95 ${fmtMs(nat.p95_ms)}, ${Math.round(nat.ops_per_sec)} ops/s) checksum=${nat.checksum}`,
       );
     }
 
-    if (cfg.includeWasm && !w.isFfi) {
+    if (cfg.includeWasm && !w.isFfi && w.hasWasm !== false) {
       const builtWasm = buildWasm(w, cfg.verbose);
       const timing = runSubprocessJson(
         nodeEngine.bin,
@@ -1053,6 +1096,7 @@ function main() {
       }
       entry.checksum ??= timing.checksum;
       entry.batchChecksum ??= timing.batch_checksum;
+      verifiedTargets.add("LLVM wasm32");
       entry.wasm32 = {
         buildMs: builtWasm.buildMs,
         sizes: builtWasm.sizes,
@@ -1131,6 +1175,7 @@ function main() {
           }
           entry.checksum ??= timing.checksum;
           entry.batchChecksum ??= timing.batch_checksum;
+          verifiedTargets.add(`Mires[${profile}/${eng.name}]`);
           profRecord.timings[eng.name] = timing;
           console.log(
             `    ${eng.name.padEnd(4)}: ${fmtMs(timing.median_ms)} (p95 ${fmtMs(timing.p95_ms)}, ${Math.round(timing.ops_per_sec)} ops/s)`,
@@ -1163,6 +1208,7 @@ function main() {
       itersOverride: cfg.itersOverride,
     },
     parityPassed,
+    verifiedTargets: Array.from(verifiedTargets),
     results,
   };
 

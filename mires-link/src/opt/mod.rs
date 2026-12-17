@@ -17,6 +17,7 @@ pub(crate) mod copy_elide;
 pub mod dce;
 pub(crate) mod dead_static_once;
 pub mod devirtualize;
+pub(crate) mod drop_inline;
 pub mod dynamic_witness;
 pub mod gvn;
 pub mod host_args;

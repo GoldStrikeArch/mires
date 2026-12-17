@@ -6684,3 +6684,89 @@ fn pre_abi_param_index_maps_unsplit_and_by_value_lanes_and_fails_closed_on_by_re
     assert_eq!(sig.pre_abi_param_index(11), None);
     assert_eq!(sig.pre_abi_param_index(12), None);
 }
+
+#[test]
+fn tagged_result_shape_accepts_needs_drop_up_to_eight_variants_and_rejects_nine() {
+    use crate::jir::types::VariantDescriptor;
+
+    let mut interns = interns();
+    let mk_enum = |interns: &mut Interns, id: TypeId, variant_count: usize, needs_drop: bool| {
+        let mut variants = Vec::with_capacity(variant_count);
+        for i in 0..variant_count {
+            let vname = interns.intern_str(&format!("R{i}"));
+            let kname = interns.intern_str(&format!("p{i}"));
+            let fields = if i < 6 {
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(kname),
+                    ty: U32,
+                    offset: 4,
+                }]
+            } else {
+                Vec::new()
+            };
+            variants.push(VariantDescriptor {
+                name: vname,
+                fields,
+                logical_discr: i as i128,
+            });
+        }
+        let layout =
+            LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()).with_drop(if needs_drop {
+                crate::jir::types::DropKind::Structural
+            } else {
+                crate::jir::types::DropKind::None
+            });
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout,
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns
+            .types
+            .set_specialized_enum_repr(id, SpecializedEnumRepr::IntTag { fieldless: false });
+    };
+
+    let t_drop8 = TypeId(95);
+    let t_drop9 = TypeId(96);
+    mk_enum(&mut interns, t_drop8, 8, true);
+    mk_enum(&mut interns, t_drop9, 9, true);
+
+    assert!(
+        super::shapes::tagged_shape(&interns.types, t_drop8).is_none(),
+        "parameter tagged_shape must keep rejecting needs_drop / >6 variants"
+    );
+    let res8 = super::shapes::tagged_result_shape_with_opaque(&interns.types, t_drop8, None)
+        .expect("8-variant needs_drop result enum should produce TaggedShape");
+    assert_eq!(res8.payload_lanes, 1);
+    assert!(
+        super::shapes::tagged_result_shape_with_opaque(&interns.types, t_drop9, None).is_none(),
+        "9-variant result enum must remain rejected"
+    );
+}

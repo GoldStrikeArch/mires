@@ -571,17 +571,15 @@ pub(super) struct BoxInfo {
     pub(super) array_len: Option<u64>,
 }
 
-/// Structural info for `mires-std`'s open-addressing `HashMap<K, V, S>`.
+/// Structural info for `mires-std`'s dense-SoA open-addressing `HashMap<K, V, S>`.
 pub(super) struct StdHashMapInfo {
-    pub(super) slots_field_key: FieldKey,
-    pub(super) slots_vec_ty: TypeId,
-    pub(super) slots_is_global: bool,
-    pub(super) slot_ty: TypeId,
-    pub(super) slot_repr: EnumRepr,
-    pub(super) occupied_idx: u32,
-    pub(super) key_field_key: FieldKey,
+    pub(super) keys_field_key: FieldKey,
+    pub(super) keys_vec_ty: TypeId,
+    pub(super) keys_is_global: bool,
     pub(super) key_ty: TypeId,
-    pub(super) val_field_key: FieldKey,
+    pub(super) vals_field_key: FieldKey,
+    pub(super) vals_vec_ty: TypeId,
+    pub(super) vals_is_global: bool,
     pub(super) val_ty: TypeId,
 }
 
@@ -1336,28 +1334,21 @@ fn std_hashmap_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<
         return None;
     }
     let fields = struct_fields(table, peeled)?;
-    let slots = find_field_by_name(interns, fields, "slots")?;
-    find_field_by_name(interns, fields, "len")?;
+    let keys = find_field_by_name(interns, fields, "keys")?;
+    let vals = find_field_by_name(interns, fields, "vals")?;
+    find_field_by_name(interns, fields, "ctrl")?;
     find_field_by_name(interns, fields, "tombstones")?;
-    let (slot_ty_raw, slots_is_global) = vec_elem_and_global(table, slots.ty)?;
-    let (slot_ty, _, slot_variants, slot_repr) = enum_variants_and_repr(table, slot_ty_raw)?;
-    let (occupied_idx, occupied_variant) = slot_variants
-        .iter()
-        .enumerate()
-        .find(|(_, v)| interns.str(v.name) == Some("Occupied"))?;
-    let key_field = find_field_by_name(interns, &occupied_variant.fields, "key")?;
-    let val_field = find_field_by_name(interns, &occupied_variant.fields, "value")?;
+    let (key_ty, keys_is_global) = vec_elem_and_global(table, keys.ty)?;
+    let (val_ty, vals_is_global) = vec_elem_and_global(table, vals.ty)?;
     Some(StdHashMapInfo {
-        slots_field_key: slots.key,
-        slots_vec_ty: slots.ty,
-        slots_is_global,
-        slot_ty,
-        slot_repr,
-        occupied_idx: occupied_idx as u32,
-        key_field_key: key_field.key,
-        key_ty: key_field.ty,
-        val_field_key: val_field.key,
-        val_ty: val_field.ty,
+        keys_field_key: keys.key,
+        keys_vec_ty: keys.ty,
+        keys_is_global,
+        key_ty,
+        vals_field_key: vals.key,
+        vals_vec_ty: vals.ty,
+        vals_is_global,
+        val_ty,
     })
 }
 

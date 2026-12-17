@@ -636,6 +636,43 @@ fn stmts_clobber_before_known_last(
                     stmts_clobber_before_last_use(eb, target, deps, dep_props, forbid_calls, in_try)
                 })
         }
+        Stmt::Switch(disc, cases) => {
+            if expr_clobbers_slot(disc, deps, dep_props, forbid_calls, in_try) {
+                return true;
+            }
+            let any_case_mentions = cases.iter().any(|case| {
+                case.tests()
+                    .any(|t| ast_util::expr_mentions_ident(t, target))
+                    || case.body().iter().any(|s| stmt_mentions_local(s, target))
+            });
+            if !any_case_mentions {
+                return false;
+            }
+            let may_fallthrough = cases
+                .iter()
+                .take(cases.len().saturating_sub(1))
+                .any(|case| {
+                    !matches!(
+                        case.body().last(),
+                        Some(Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Throw(_))
+                    )
+                });
+            if may_fallthrough {
+                return stmt_clobbers_slot(&stmts[last_idx], deps, dep_props, forbid_calls, in_try);
+            }
+            cases.iter().any(|case| {
+                case.tests()
+                    .any(|t| expr_clobbers_slot(t, deps, dep_props, forbid_calls, in_try))
+                    || stmts_clobber_before_last_use(
+                        case.body(),
+                        target,
+                        deps,
+                        dep_props,
+                        forbid_calls,
+                        in_try,
+                    )
+            })
+        }
         Stmt::Block(b) => {
             stmts_clobber_before_last_use(b, target, deps, dep_props, forbid_calls, in_try)
         }

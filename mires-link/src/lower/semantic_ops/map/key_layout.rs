@@ -17,8 +17,8 @@ use crate::lower::semantic_ops::{
 use crate::ptr;
 
 use super::classify::{
-    classify_key, native_vec_string_field, validate_kv, BaselineStringLayout, CloneValKind,
-    IterFamily, IterReceiver, KeyKind, KeyLowering,
+    classify_key, is_u16_ty, is_u8_ty, native_vec_string_field, validate_kv, BaselineStringLayout,
+    CloneValKind, IterFamily, IterReceiver, KeyKind, KeyLowering,
 };
 use super::{emit_rt_call, MapLowerConfig};
 
@@ -170,6 +170,9 @@ pub(super) fn check_ordered_config(
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
         }
+        KeyKind::U16SliceRef | KeyKind::OwnedU16Vec | KeyKind::U8SliceRef | KeyKind::OwnedU8Vec => {
+            return Err(SemanticDecline::WrongArgumentType(0));
+        }
     }
     if k_kind == KeyKind::OwnedString && family != IterFamily::Values && !cfg.preserve_key {
         return Err(SemanticDecline::WrongArgumentType(0));
@@ -204,22 +207,31 @@ pub(super) fn owned_key_lowering(
     cx: &LowerCx<'_>,
     k_desc: &TypeDescriptor,
 ) -> Result<KeyLowering, SemanticDecline> {
+    let k_kind = classify_key(cx.table, k_desc).ok_or(SemanticDecline::WrongArgumentType(1))?;
+    owned_key_lowering_for(cx, k_desc, k_kind)
+}
+
+pub(super) fn owned_key_lowering_for(
+    cx: &LowerCx<'_>,
+    k_desc: &TypeDescriptor,
+    k_kind: KeyKind,
+) -> Result<KeyLowering, SemanticDecline> {
     let arg_ty = cx
         .table
         .peeled(slot_type(cx.sig, SignatureSlot::Argument(1))?);
     if arg_ty != k_desc.id {
         return Err(SemanticDecline::WrongArgumentType(1));
     }
-    match classify_key(cx.table, k_desc) {
-        Some(KeyKind::Primitive) => Ok(KeyLowering::Direct),
-        Some(KeyKind::StrRef) => {
+    match k_kind {
+        KeyKind::Primitive => Ok(KeyLowering::Direct),
+        KeyKind::StrRef => {
             if cx.fat_str {
                 Ok(KeyLowering::FatStrRef)
             } else {
                 Ok(KeyLowering::Direct)
             }
         }
-        Some(KeyKind::OwnedString) => {
+        KeyKind::OwnedString => {
             if cx.native_string_enabled {
                 Ok(KeyLowering::NativeString)
             } else if cx.native_vec_enabled {
@@ -232,13 +244,43 @@ pub(super) fn owned_key_lowering(
                 Ok(KeyLowering::BaselineString(layout))
             }
         }
-        None => Err(SemanticDecline::WrongArgumentType(1)),
+        KeyKind::U16SliceRef => Ok(KeyLowering::U16SliceRef),
+        KeyKind::OwnedU16Vec => {
+            if cx.native_vec_enabled {
+                Ok(KeyLowering::NativeVecU16)
+            } else {
+                let layout =
+                    BaselineStringLayout::of_vec(cx.table, cx.interns, k_desc.id, is_u16_ty)
+                        .ok_or(SemanticDecline::UnknownLayout)?;
+                Ok(KeyLowering::BaselineVecU16(layout))
+            }
+        }
+        KeyKind::U8SliceRef => Ok(KeyLowering::U8SliceRef),
+        KeyKind::OwnedU8Vec => {
+            if cx.native_vec_enabled {
+                Ok(KeyLowering::NativeVecU8)
+            } else {
+                let layout =
+                    BaselineStringLayout::of_vec(cx.table, cx.interns, k_desc.id, is_u8_ty)
+                        .ok_or(SemanticDecline::UnknownLayout)?;
+                Ok(KeyLowering::BaselineVecU8(layout))
+            }
+        }
     }
 }
 
 pub(super) fn lookup_key_lowering(
     cx: &LowerCx<'_>,
     k_desc: &TypeDescriptor,
+) -> Result<KeyLowering, SemanticDecline> {
+    let k_kind = classify_key(cx.table, k_desc).ok_or(SemanticDecline::WrongArgumentType(1))?;
+    lookup_key_lowering_for(cx, k_desc, k_kind)
+}
+
+pub(super) fn lookup_key_lowering_for(
+    cx: &LowerCx<'_>,
+    k_desc: &TypeDescriptor,
+    k_kind: KeyKind,
 ) -> Result<KeyLowering, SemanticDecline> {
     let arg_ty = cx
         .table
@@ -252,14 +294,14 @@ pub(super) fn lookup_key_lowering(
     };
     let q_ty = cx.table.peeled(pointee);
     let q_desc = type_get(cx.table, q_ty)?;
-    match classify_key(cx.table, k_desc) {
-        Some(KeyKind::Primitive) => {
+    match k_kind {
+        KeyKind::Primitive => {
             if q_ty != k_desc.id {
                 return Err(SemanticDecline::WrongArgumentType(1));
             }
             Ok(KeyLowering::SlotDeref)
         }
-        Some(KeyKind::StrRef) => {
+        KeyKind::StrRef => {
             if q_desc.kind == TypeKind::Str {
                 if cx.fat_str {
                     Ok(KeyLowering::FatStrRef)
@@ -280,7 +322,7 @@ pub(super) fn lookup_key_lowering(
                 Err(SemanticDecline::WrongArgumentType(1))
             }
         }
-        Some(KeyKind::OwnedString) => {
+        KeyKind::OwnedString => {
             if q_desc.kind == TypeKind::Str {
                 if cx.fat_str {
                     Ok(KeyLowering::FatStrRef)
@@ -303,7 +345,70 @@ pub(super) fn lookup_key_lowering(
                 Err(SemanticDecline::WrongArgumentType(1))
             }
         }
-        None => Err(SemanticDecline::WrongArgumentType(1)),
+        KeyKind::U16SliceRef => {
+            if matches!(q_desc.kind, TypeKind::Slice(e) if is_u16_ty(cx.table, e)) {
+                Ok(KeyLowering::U16SliceRef)
+            } else if matches!(
+                q_desc.kind,
+                TypeKind::Reference { pointee: p, mutable: false }
+                    if matches!(
+                        cx.table.get(cx.table.peeled(p)).map(|d| &d.kind),
+                        Some(TypeKind::Slice(e)) if is_u16_ty(cx.table, *e)
+                    )
+            ) {
+                Ok(KeyLowering::U16SliceSlotDeref)
+            } else {
+                Err(SemanticDecline::WrongArgumentType(1))
+            }
+        }
+        KeyKind::OwnedU16Vec => {
+            if matches!(q_desc.kind, TypeKind::Slice(e) if is_u16_ty(cx.table, e)) {
+                Ok(KeyLowering::U16SliceRef)
+            } else if q_ty == k_desc.id {
+                if cx.native_vec_enabled {
+                    Ok(KeyLowering::NativeVecU16)
+                } else {
+                    let layout =
+                        BaselineStringLayout::of_vec(cx.table, cx.interns, k_desc.id, is_u16_ty)
+                            .ok_or(SemanticDecline::UnknownLayout)?;
+                    Ok(KeyLowering::BaselineVecU16(layout))
+                }
+            } else {
+                Err(SemanticDecline::WrongArgumentType(1))
+            }
+        }
+        KeyKind::U8SliceRef => {
+            if matches!(q_desc.kind, TypeKind::Slice(e) if is_u8_ty(cx.table, e)) {
+                Ok(KeyLowering::U8SliceRef)
+            } else if matches!(
+                q_desc.kind,
+                TypeKind::Reference { pointee: p, mutable: false }
+                    if matches!(
+                        cx.table.get(cx.table.peeled(p)).map(|d| &d.kind),
+                        Some(TypeKind::Slice(e)) if is_u8_ty(cx.table, *e)
+                    )
+            ) {
+                Ok(KeyLowering::U8SliceSlotDeref)
+            } else {
+                Err(SemanticDecline::WrongArgumentType(1))
+            }
+        }
+        KeyKind::OwnedU8Vec => {
+            if matches!(q_desc.kind, TypeKind::Slice(e) if is_u8_ty(cx.table, e)) {
+                Ok(KeyLowering::U8SliceRef)
+            } else if q_ty == k_desc.id {
+                if cx.native_vec_enabled {
+                    Ok(KeyLowering::NativeVecU8)
+                } else {
+                    let layout =
+                        BaselineStringLayout::of_vec(cx.table, cx.interns, k_desc.id, is_u8_ty)
+                            .ok_or(SemanticDecline::UnknownLayout)?;
+                    Ok(KeyLowering::BaselineVecU8(layout))
+                }
+            } else {
+                Err(SemanticDecline::WrongArgumentType(1))
+            }
+        }
     }
 }
 
@@ -357,7 +462,7 @@ pub(super) fn emit_key(
                 ),
             )
         }
-        KeyLowering::BaselineString(layout) => {
+        KeyLowering::BaselineString(layout) | KeyLowering::BaselineVecU8(layout) => {
             let ptr_expr = layout.member(arg.clone(), &layout.ptr);
             let len_expr = layout.member(arg, &layout.len);
             (
@@ -373,6 +478,98 @@ pub(super) fn emit_key(
                 ),
             )
         }
+        KeyLowering::U16SliceRef => (
+            None,
+            emit_rt_call(
+                helpers,
+                ShimHelper::U16Key,
+                vec![
+                    ptr::slot_buf(arg.clone()),
+                    ptr::slot_off(arg.clone()),
+                    ptr::slot_len(arg),
+                ],
+            ),
+        ),
+        KeyLowering::U16SliceSlotDeref => {
+            let setup = jsast::const_("$nms", ptr::slot_element(arg));
+            let s = jsast::id("$nms");
+            let expr = emit_rt_call(
+                helpers,
+                ShimHelper::U16Key,
+                vec![
+                    ptr::slot_buf(s.clone()),
+                    ptr::slot_off(s.clone()),
+                    ptr::slot_len(s),
+                ],
+            );
+            (Some(setup), expr)
+        }
+        KeyLowering::NativeVecU16 => (
+            None,
+            emit_rt_call(
+                helpers,
+                ShimHelper::U16Key,
+                vec![
+                    jsast::member(arg.clone(), "buf"),
+                    jsast::num(0),
+                    jsast::member(arg, "len"),
+                ],
+            ),
+        ),
+        KeyLowering::BaselineVecU16(layout) => {
+            let ptr_expr = layout.member(arg.clone(), &layout.ptr);
+            let len_expr = layout.member(arg, &layout.len);
+            (
+                None,
+                emit_rt_call(
+                    helpers,
+                    ShimHelper::U16Key,
+                    vec![
+                        ptr::slot_buf(ptr_expr.clone()),
+                        ptr::slot_off(ptr_expr),
+                        len_expr,
+                    ],
+                ),
+            )
+        }
+        KeyLowering::U8SliceRef => (
+            None,
+            emit_rt_call(
+                helpers,
+                ShimHelper::BstrOf,
+                vec![
+                    ptr::slot_buf(arg.clone()),
+                    ptr::slot_off(arg.clone()),
+                    ptr::slot_len(arg),
+                ],
+            ),
+        ),
+        KeyLowering::U8SliceSlotDeref => {
+            let setup = jsast::const_("$nms", ptr::slot_element(arg));
+            let s = jsast::id("$nms");
+            let expr = emit_rt_call(
+                helpers,
+                ShimHelper::BstrOf,
+                vec![
+                    ptr::slot_buf(s.clone()),
+                    ptr::slot_off(s.clone()),
+                    ptr::slot_len(s),
+                ],
+            );
+            (Some(setup), expr)
+        }
+        KeyLowering::NativeVecU8 => (
+            None,
+            emit_rt_call(
+                helpers,
+                ShimHelper::BstrOf,
+                vec![
+                    jsast::member(arg.clone(), "buf"),
+                    jsast::num(0),
+                    jsast::member(arg, "len"),
+                ],
+            ),
+        ),
     }
 }
 

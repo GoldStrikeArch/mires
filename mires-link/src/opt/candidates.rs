@@ -51,6 +51,21 @@ pub struct ScalarShape {
 /// The scalarization shape of `ty`, or `None` when a value of it may not be scalarized — asked of
 /// a type alone, so a multi-variant enum has no answer.
 pub fn scalar_shape(table: &TypeTable, ty: TypeId) -> Option<ScalarShape> {
+    scalar_shape_inner(table, ty, false)
+}
+
+/// Like [`scalar_shape`], also admitting aggregates with static `layout.needs_drop()` so PEA can
+/// scalarize non-dropping uses (e.g. `Option<String>`, `(String, Vec<T>)`) while any live
+/// non-`DropGlue::None` `OpKind::Drop` still escapes the node.
+pub fn scalar_shape_allow_drop(table: &TypeTable, ty: TypeId) -> Option<ScalarShape> {
+    scalar_shape_inner(table, ty, true)
+}
+
+fn scalar_shape_inner(
+    table: &TypeTable,
+    ty: TypeId,
+    allow_needs_drop: bool,
+) -> Option<ScalarShape> {
     if let Some(TypeKind::Adt {
         kind: AdtKind::Enum { variants, .. },
         ..
@@ -60,8 +75,9 @@ pub fn scalar_shape(table: &TypeTable, ty: TypeId) -> Option<ScalarShape> {
             return None;
         }
     }
-    let fields = variant_shape(table, ty, 0)?;
-    let survives_copy = shape_survives_copy(table, &fields);
+    let fields = variant_shape_inner(table, ty, 0, allow_needs_drop)?;
+    let needs_drop = table.get(ty).is_some_and(|d| d.layout.needs_drop());
+    let survives_copy = !needs_drop && shape_survives_copy(table, &fields);
     Some(ScalarShape {
         fields,
         survives_copy,
@@ -71,9 +87,27 @@ pub fn scalar_shape(table: &TypeTable, ty: TypeId) -> Option<ScalarShape> {
 /// The field types of `ty`'s `variant`, in field order, or `None` when a value of that shape may
 /// not be scalarized.
 pub fn variant_shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<TypeId>> {
+    variant_shape_inner(table, ty, variant, false)
+}
+
+/// Like [`variant_shape`], also admitting static `layout.needs_drop()` aggregates.
+pub fn variant_shape_allow_drop(
+    table: &TypeTable,
+    ty: TypeId,
+    variant: u32,
+) -> Option<Vec<TypeId>> {
+    variant_shape_inner(table, ty, variant, true)
+}
+
+fn variant_shape_inner(
+    table: &TypeTable,
+    ty: TypeId,
+    variant: u32,
+    allow_needs_drop: bool,
+) -> Option<Vec<TypeId>> {
     let descriptor = table.get(ty)?;
     let layout = descriptor.layout;
-    if !layout.is_sized() || layout.is_zst() || layout.needs_drop() {
+    if !layout.is_sized() || layout.is_zst() || (!allow_needs_drop && layout.needs_drop()) {
         return None;
     }
     if descriptor.abi() == NominalAbi::C

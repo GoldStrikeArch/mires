@@ -550,6 +550,93 @@ impl Analysis {
     /// Recomputes guard facts, intervals, and downward-loop bounds while excluding any scheduled
     /// `Assert` deletions in `excluded`, guaranteeing non-circular proofs grounded solely in
     /// surviving asserts and branch edges.
+    /// Checks whether `p` is a `0..limit` unit-stepped unsigned loop induction parameter guarded
+    /// against `limit` by `site` (`p != limit` on entry to `guard_blk`):
+    /// - `p` is a non-entry block parameter of `header`,
+    /// - `limit` is defined in a block strictly dominating `header`,
+    /// - every non-back-edge into `header` initializes `p` to `0`, and
+    /// - every back-edge into `header` is dominated by `guard_blk` and advances `p` by `+1`.
+    ///
+    /// By induction (`0 <= limit`, and `p <= limit && p != limit => p < limit => p + 1 <= limit`),
+    /// `p < limit` holds at `guard_blk` without overflow.
+    fn is_unit_stepped_zero_loop_bound(
+        &self,
+        func: &Func,
+        p_raw: ValueId,
+        limit_raw: ValueId,
+        site: Site,
+        const_val: &impl Fn(ValueId) -> Option<u128>,
+    ) -> bool {
+        let Site::Edge {
+            target: guard_blk, ..
+        } = site
+        else {
+            return false;
+        };
+        let p = self.canon(p_raw);
+        let limit = self.canon(limit_raw);
+        if self.defs[p].is_some() {
+            return false;
+        }
+        let header = self.def_blocks[p];
+        if header.0 == 0 {
+            return false;
+        }
+        let Some(param_pos) = func.blocks[header].params.iter().position(|&v| v == p) else {
+            return false;
+        };
+        let limit_blk = self.def_blocks[limit];
+        if limit_blk == header || !self.doms.dominates(limit_blk, header) {
+            return false;
+        }
+
+        let mut saw_entry = false;
+        let mut saw_back = false;
+        for &pred in &self.doms.preds[header] {
+            let is_back = self.doms.dominates(header, pred);
+            let mut matched_edge = false;
+            for (target, args) in func.blocks[pred].term.edges() {
+                if target != header {
+                    continue;
+                }
+                matched_edge = true;
+                let Some(&arg) = args.get(param_pos) else {
+                    return false;
+                };
+                if is_back {
+                    if !self.doms.dominates(guard_blk, pred) {
+                        return false;
+                    }
+                    let is_p_plus_one = match self.def_kind(func, self.canon(arg)) {
+                        Some(OpKind::Binary {
+                            op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                            l,
+                            r,
+                            ..
+                        }) => {
+                            (self.canon(*l) == p && const_val(*r) == Some(1))
+                                || (self.canon(*r) == p && const_val(*l) == Some(1))
+                        }
+                        _ => false,
+                    };
+                    if !is_p_plus_one {
+                        return false;
+                    }
+                    saw_back = true;
+                } else {
+                    if const_val(arg) != Some(0) {
+                        return false;
+                    }
+                    saw_entry = true;
+                }
+            }
+            if !matched_edge {
+                return false;
+            }
+        }
+        saw_entry && saw_back
+    }
+
     pub(super) fn recompute_facts_without(
         &mut self,
         ctx: RangeInputs<'_>,
@@ -779,6 +866,14 @@ impl Analysis {
                         ne_facts.push(NeFact { v: *l, c, site });
                     } else if let Some(c) = const_val(*l) {
                         ne_facts.push(NeFact { v: *r, c, site });
+                    } else if self.mode == RangeMode::SmiEstimate {
+                        if self.is_unit_stepped_zero_loop_bound(func, *l, *r, site, &const_val) {
+                            push(*l, Rel::Lt, *r);
+                        } else if self
+                            .is_unit_stepped_zero_loop_bound(func, *r, *l, site, &const_val)
+                        {
+                            push(*r, Rel::Lt, *l);
+                        }
                     }
                 }
                 _ => {}
@@ -896,6 +991,14 @@ impl Analysis {
                 Some(1) => true,
                 // The default edge, with 0 the only case value: not zero, so true.
                 None if cases.iter().all(|case| case.value == 0) => true,
+                // For `bool` scrutinees in SmiEstimate, `cases: [1]` with `default` implies false.
+                None if self.mode == RangeMode::SmiEstimate
+                    && !cases.is_empty()
+                    && cases.iter().all(|case| case.value == 1)
+                    && matches!(table.get(*scrut_ty).map(|d| &d.kind), Some(TypeKind::Bool)) =>
+                {
+                    false
+                }
                 _ => continue,
             };
             normalize(*scrut, positive, site, &mut facts, &mut ne_facts);

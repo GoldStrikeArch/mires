@@ -479,6 +479,9 @@ fn build_js_cx<'a>(
             items: input.items,
             drop_glue: input.drop_glue,
             vtables: input.vtables,
+            vtable_pics: pass_plans
+                .vtable_pics
+                .unwrap_or(&super::unsize::EMPTY_VTABLE_PICS),
             active_abi,
             call_retargets: input.call_retargets,
             hoists_bigints: input.phase.bigints().is_some(),
@@ -1077,8 +1080,23 @@ fn try_lower_slice_sort_verified(
     use mires_object::jir::semantic::{CallSemantic, StandardOperation};
     use mires_object::jir::types::TypeKind;
 
-    if physical.is_some()
-        || func.params().len() < 2
+    let is_flat_single_lane_sig = |sig: &crate::plan::abi_flat::FlatSig| {
+        sig.result.is_none()
+            && sig.spill == 0
+            && !sig.returns_out_field
+            && sig.slice_jir_positions().is_empty()
+            && sig.off_zero_slice_jir_positions().is_empty()
+            && sig.byte_str_jir_positions().is_empty()
+            && sig.tagged_jir_positions().is_empty()
+            && sig.recursive_jir_positions().is_empty()
+            && sig.i64_pair_jir_positions().is_empty()
+    };
+    let physical_ok = match physical {
+        None => true,
+        Some(sig) => is_flat_single_lane_sig(sig) && sig.params.first().is_none_or(Option::is_none),
+    };
+    if !physical_ok
+        || func.params().is_empty()
         || func.sig.abi.caller_location
         || func.sig.abi.spread.is_some()
     {
@@ -1148,12 +1166,27 @@ fn try_lower_slice_sort_verified(
         return Ok(None);
     };
     // Verify `SliceSortCmp` expects the exact 1:1 capture parameters from `SliceSort` followed by
-    // `(a, b)` so flattened comparator signatures never mismatch arity or argument order.
+    // `(a, b)` and has no Phase-C JS parameter lane splits so flattened comparator signatures
+    // never mismatch arity or argument order.
+    let cmp_physical_ok = input
+        .phase
+        .abi()
+        .and_then(|abi| abi.plan.call_signature(cmp_item))
+        .is_none_or(|sig| {
+            is_flat_single_lane_sig(sig)
+                && sig.params.len() >= 2
+                && sig.params[sig.params.len() - 2..]
+                    .iter()
+                    .all(Option::is_none)
+        });
+    if !cmp_physical_ok {
+        return Ok(None);
+    }
     let cmp_args_ok = if capture_count == 1 && cmp_args.is_empty() {
         true
     } else {
         cmp_args.len() == capture_count + 2
-            && slice_sort_capture_args_match_params(func, &cmp_args[..capture_count])
+            && slice_sort_capture_args_match_params(func, input.table, &cmp_args[..capture_count])
     };
     if !cmp_args_ok {
         return Ok(None);
@@ -1302,6 +1335,7 @@ fn try_lower_slice_sort_verified(
 /// `abi_flat` `Aggregate`+`BorrowView`+`Deref`+`Field` / `CellAlloc`+`CellStore`+`Deref` chains).
 fn slice_sort_capture_args_match_params(
     func: &Func,
+    table: &mires_object::jir::types::TypeTable,
     cmp_args: &[mires_jir_ssa::repr::ValueId],
 ) -> bool {
     use mires_jir_ssa::repr::{CellId, OpKind, Proj, Root, ValueId};
@@ -1402,7 +1436,13 @@ fn slice_sort_capture_args_match_params(
     cmp_args
         .iter()
         .zip(expected_params.iter())
-        .all(|(&arg, &expected)| trace_to_param(arg) == Some(expected))
+        .all(|(&arg, &expected)| {
+            trace_to_param(arg) == Some(expected)
+                || func
+                    .ty(arg)
+                    .zip(func.ty(expected))
+                    .is_some_and(|(a_ty, e_ty)| a_ty == e_ty && table.is_zst(a_ty))
+        })
 }
 
 #[expect(

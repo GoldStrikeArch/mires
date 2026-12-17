@@ -13,6 +13,11 @@ globalThis.__rt._w2_enable = (() => {
   const W2_MAX_BYTES = 1073741824; // 1 GiB linear cap (fits safely below 2 GiB)
   const STACK_TOP = 65536; // 64 KiB shadow stack at [64, 65536)
   const STACK_MIN = 64;
+  const HDR_MAGIC = 0x57320000 | 0; // "W2" tag in high 16 bits; low 16 bits hold backPad (0 or 8)
+  const HDR_MASK = -65536; // 0xFFFF0000 | 0
+  const CLASS_SIZES = new Int32Array([
+    16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096,
+  ]);
 
   let ab = null;
   let u8 = null;
@@ -26,9 +31,10 @@ globalThis.__rt._w2_enable = (() => {
   let dv = null;
 
   let top = STACK_TOP;
+  let dirtyTop = STACK_TOP;
   let sp = STACK_TOP;
-  const live = new Map(); // off -> size
-  const free = []; // sorted disjoint [off, size]
+  // 15 segregated O(1) bins (16..4096B) + bin 15 (>4096B); intrusive `next`/`size` in `i32`.
+  const bins = new Int32Array(16);
   const handles = [undefined];
   const hfree = [];
 
@@ -44,8 +50,12 @@ globalThis.__rt._w2_enable = (() => {
     f64 = new Float64Array(nextAb);
     dv = new DataView(nextAb);
     w2.u8 = u8;
+    w2.i8 = i8;
+    w2.i16 = i16;
+    w2.u16 = u16;
     w2.i32 = i32;
     w2.u32 = u32;
+    w2.f32 = f32;
     w2.f64 = f64;
     w2.dv = dv;
   };
@@ -78,126 +88,239 @@ globalThis.__rt._w2_enable = (() => {
     bindBuffer(nextAb);
   };
 
-  const insertFree = (off, size) => {
-    if (size <= 0) return;
-    let lo = 0;
-    let hi = free.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (free[mid][0] < off) lo = mid + 1;
-      else hi = mid;
+  const allocClass = (total) => {
+    if (total <= 64) {
+      if (total <= 24) return total <= 16 ? 0 : 1;
+      if (total <= 32) return 2;
+      return total <= 48 ? 3 : 4;
     }
-    if (lo > 0 && free[lo - 1][0] + free[lo - 1][1] === off) {
-      free[lo - 1][1] += size;
-      if (lo < free.length && free[lo - 1][0] + free[lo - 1][1] === free[lo][0]) {
-        free[lo - 1][1] += free[lo][1];
-        free.splice(lo, 1);
+    if (total <= 512) {
+      if (total <= 128) return total <= 96 ? 5 : 6;
+      if (total <= 256) return total <= 192 ? 7 : 8;
+      return total <= 384 ? 9 : 10;
+    }
+    if (total <= 1024) return total <= 768 ? 11 : 12;
+    if (total <= 4096) return total <= 2048 ? 13 : 14;
+    return 15;
+  };
+
+  const freeClass = (total) => {
+    if (total > 4096) return 15;
+    if (total < 64) {
+      if (total < 32) return total < 24 ? 0 : 1;
+      return total < 48 ? 2 : 3;
+    }
+    if (total < 512) {
+      if (total < 128) return total < 96 ? 4 : 5;
+      if (total < 256) return total < 192 ? 6 : 7;
+      return total < 384 ? 8 : 9;
+    }
+    if (total < 1024) return total < 768 ? 10 : 11;
+    if (total < 2048) return 12;
+    return total < 4096 ? 13 : 14;
+  };
+
+  const pushFree = (blk, size) => {
+    while (size >= 16) {
+      if (blk + size === top) {
+        top = blk;
+        return;
       }
-      if (free[free.length - 1][0] + free[free.length - 1][1] === top) {
-        top = free.pop()[0];
+      const cls = freeClass(size);
+      if (cls < 15) {
+        const clsSz = CLASS_SIZES[cls];
+        const rem = size - clsSz;
+        if (rem >= 16) {
+          i32[blk >>> 2] = bins[cls];
+          i32[(blk + 4) >>> 2] = clsSz;
+          bins[cls] = blk;
+          blk += clsSz;
+          size = rem;
+          continue;
+        }
       }
+      i32[blk >>> 2] = bins[cls];
+      i32[(blk + 4) >>> 2] = size;
+      bins[cls] = blk;
       return;
     }
-    if (lo < free.length && off + size === free[lo][0]) {
-      free[lo][0] = off;
-      free[lo][1] += size;
-      if (free[free.length - 1][0] + free[free.length - 1][1] === top) {
-        top = free.pop()[0];
-      }
-      return;
-    }
-    if (off + size === top) {
-      top = off;
-      return;
-    }
-    free.splice(lo, 0, [off, size]);
   };
 
   const allocRaw = (size, align, zeroed) => {
     ensureInit();
-    const a = align > 1 ? align : 1;
+    const a = align > 8 ? align : 8;
     if ((a & (a - 1)) !== 0 || a > 268435456) {
       throw globalThis.__rt.abort_error(
         new Error("mires: World-2 allocation alignment must be a power of two <= 256 MiB"),
       );
     }
     const sz = size > 0 ? size : 1;
-    const mask = a - 1;
-    for (let idx = 0; idx < free.length; idx++) {
-      const ext = free[idx];
-      const extStart = ext[0];
-      const extEnd = extStart + ext[1];
-      const aligned = (extStart + mask) & ~mask;
-      if (aligned >= extStart && aligned + sz <= extEnd) {
-        const lead = aligned - extStart;
-        const trail = extEnd - (aligned + sz);
-        if (lead > 0 && trail > 0) {
-          ext[1] = lead;
-          free.splice(idx + 1, 0, [aligned + sz, trail]);
-        } else if (lead > 0) {
-          ext[1] = lead;
-        } else if (trail > 0) {
-          ext[0] = aligned + sz;
-          ext[1] = trail;
-        } else {
-          free.splice(idx, 1);
+    const pay = (sz + 7) & ~7;
+    const minTotal = pay + 8;
+
+    // Fast path: align <= 8 and small/medium size class (O(1) segregated LIFO bin pop).
+    if (a === 8) {
+      const cls = allocClass(minTotal);
+      if (cls < 15) {
+        const blk = bins[cls];
+        if (blk !== 0) {
+          bins[cls] = i32[blk >>> 2];
+          const blkSz = i32[(blk + 4) >>> 2];
+          i32[blk >>> 2] = blkSz | 1;
+          i32[(blk + 4) >>> 2] = HDR_MAGIC;
+          const aligned = blk + 8;
+          if (zeroed) u8.fill(0, aligned, aligned + pay);
+          return (W2_BASE + aligned) >>> 0;
         }
-        if (zeroed) u8.fill(0, aligned, aligned + sz);
-        live.set(aligned, sz);
+        const clsSz = CLASS_SIZES[cls];
+        const blkOff = top;
+        const end = blkOff + clsSz;
+        grow(end);
+        top = end;
+        const aligned = blkOff + 8;
+        if (zeroed && aligned < dirtyTop) {
+          u8.fill(0, aligned, end < dirtyTop ? end : dirtyTop);
+        }
+        if (end > dirtyTop) dirtyTop = end;
+        i32[blkOff >>> 2] = clsSz | 1;
+        i32[(blkOff + 4) >>> 2] = HDR_MAGIC;
         return (W2_BASE + aligned) >>> 0;
       }
     }
-    const aligned = (top + mask) & ~mask;
-    const lead = aligned - top;
-    const end = aligned + sz;
+
+    // Large or over-aligned allocation: search bin 15 first for first-fit with alignment.
+    const mask = a - 1;
+    let prev = 0;
+    let cur = bins[15];
+    while (cur !== 0) {
+      const next = i32[cur >>> 2];
+      const curSz = i32[(cur + 4) >>> 2];
+      const curEnd = cur + curSz;
+      const aligned = (cur + 8 + mask) & ~mask;
+      if (aligned >= cur + 8 && aligned + pay <= curEnd) {
+        if (prev === 0) bins[15] = next;
+        else i32[prev >>> 2] = next;
+        let lead = (aligned - 8) - cur;
+        let blk = cur;
+        let backPad = 0;
+        if (lead >= 16) {
+          pushFree(cur, lead);
+          blk = aligned - 8;
+        } else if (lead === 8) {
+          backPad = 8;
+        }
+        const usedEnd = aligned + pay;
+        const trail = curEnd - usedEnd;
+        let total = usedEnd - blk;
+        if (trail >= 16) {
+          pushFree(usedEnd, trail);
+        } else if (trail > 0) {
+          total += trail;
+        }
+        i32[(aligned - 8) >>> 2] = total | 1;
+        i32[(aligned - 4) >>> 2] = HDR_MAGIC | backPad;
+        if (zeroed) u8.fill(0, aligned, aligned + pay);
+        return (W2_BASE + aligned) >>> 0;
+      }
+      prev = cur;
+      cur = next;
+    }
+
+    // Bump allocation from `top`.
+    const aligned = (top + 8 + mask) & ~mask;
+    const lead = (aligned - 8) - top;
+    const cls = a === 8 ? 15 : allocClass(minTotal);
+    const totalPay = a === 8 && cls < 15 ? CLASS_SIZES[cls] - 8 : pay;
+    const end = aligned + totalPay;
     grow(end);
-    if (lead > 0) insertFree(top, lead);
+    let blk = top;
+    let backPad = 0;
+    if (lead >= 16) {
+      pushFree(top, lead);
+      blk = aligned - 8;
+    } else if (lead === 8) {
+      backPad = 8;
+    }
     top = end;
-    // Virgin high-water bytes in a fresh fixed ArrayBuffer are already 0-filled.
-    live.set(aligned, sz);
+    if (zeroed && aligned < dirtyTop) {
+      u8.fill(0, aligned, end < dirtyTop ? end : dirtyTop);
+    }
+    if (end > dirtyTop) dirtyTop = end;
+    const total = end - blk;
+    i32[(aligned - 8) >>> 2] = total | 1;
+    i32[(aligned - 4) >>> 2] = HDR_MAGIC | backPad;
     return (W2_BASE + aligned) >>> 0;
   };
 
   const deallocRaw = (addr, _size, _align) => {
     const off = addr & W2_MASK;
-    const recSize = live.get(off);
-    if (recSize === undefined) {
+    if (ab === null || off < STACK_TOP + 8 || off >= top || (off & 7) !== 0) {
       throw globalThis.__rt.abort_error(
         new Error("mires: World-2 dealloc of a pointer that does not name a live allocation"),
       );
     }
-    live.delete(off);
-    insertFree(off, recSize);
+    const hdrIdx = (off - 8) >>> 2;
+    const hdr0 = i32[hdrIdx];
+    const hdr1 = i32[hdrIdx + 1];
+    if ((hdr0 & 1) === 0 || (hdr1 & HDR_MASK) !== HDR_MAGIC) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 dealloc of a pointer that does not name a live allocation"),
+      );
+    }
+    const total = hdr0 & ~1;
+    const backPad = hdr1 & 0xffff;
+    const blk = off - 8 - backPad;
+    i32[hdrIdx] = 0;
+    i32[hdrIdx + 1] = 0;
+    pushFree(blk, total);
   };
 
   const reallocRaw = (addr, oldSize, align, newSize) => {
     const off = addr & W2_MASK;
-    const recSize = live.get(off);
-    if (recSize === undefined) {
+    if (ab === null || off < STACK_TOP + 8 || off >= top || (off & 7) !== 0) {
       throw globalThis.__rt.abort_error(
         new Error("mires: World-2 realloc of a pointer that does not name a live allocation"),
       );
     }
+    const hdrIdx = (off - 8) >>> 2;
+    const hdr0 = i32[hdrIdx];
+    const hdr1 = i32[hdrIdx + 1];
+    if ((hdr0 & 1) === 0 || (hdr1 & HDR_MASK) !== HDR_MAGIC) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 realloc of a pointer that does not name a live allocation"),
+      );
+    }
+    const total = hdr0 & ~1;
+    const backPad = hdr1 & 0xffff;
+    const blk = off - 8 - backPad;
+    const avail = total - 8 - backPad;
     const req = newSize > 0 ? newSize : 1;
-    if (req <= recSize) {
-      live.set(off, req);
-      if (recSize > req) insertFree(off + req, recSize - req);
+    const reqPay = (req + 7) & ~7;
+    if (reqPay <= avail) {
+      if (blk + total === top && avail - reqPay >= 64) {
+        const newTotal = backPad + 8 + reqPay;
+        top = blk + newTotal;
+        i32[hdrIdx] = newTotal | 1;
+      }
       return addr >>> 0;
     }
-    if (off + recSize === top) {
-      const nextEnd = off + req;
+    if (blk + total === top) {
+      const newTotal = backPad + 8 + reqPay;
+      const nextEnd = blk + newTotal;
       grow(nextEnd);
       top = nextEnd;
-      live.set(off, req);
+      if (nextEnd > dirtyTop) dirtyTop = nextEnd;
+      i32[hdrIdx] = newTotal | 1;
       return addr >>> 0;
     }
     const nextAddr = allocRaw(req, align, false);
     const nextOff = nextAddr & W2_MASK;
     const copyLen = oldSize < req ? oldSize : req;
-    const bounded = copyLen < recSize ? copyLen : recSize;
+    const bounded = copyLen < avail ? copyLen : avail;
     if (bounded > 0) u8.copyWithin(nextOff, off, off + bounded);
-    live.delete(off);
-    insertFree(off, recSize);
+    i32[hdrIdx] = 0;
+    i32[hdrIdx + 1] = 0;
+    pushFree(blk, total);
     return nextAddr;
   };
 
@@ -304,8 +427,12 @@ globalThis.__rt._w2_enable = (() => {
     active: false,
     all_raw: false,
     u8: null,
+    i8: null,
+    i16: null,
+    u16: null,
     i32: null,
     u32: null,
+    f32: null,
     f64: null,
     dv: null,
     alloc: (size, align) => allocRaw(size, align, false),

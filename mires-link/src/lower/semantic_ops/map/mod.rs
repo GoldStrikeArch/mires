@@ -80,6 +80,9 @@ pub(crate) enum NativeCollectionKind {
 pub(crate) enum MapOp {
     New,
     WithCapacity,
+    WithHasher,
+    WithCapacityAndHasher,
+    Clone,
     Len,
     IsEmpty,
     Clear,

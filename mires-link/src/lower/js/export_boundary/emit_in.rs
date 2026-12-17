@@ -1202,16 +1202,56 @@ impl MarshalEmitter<'_, '_> {
         mires_jsast::ptr::fat_slice(buf, jsast::num(0), len)
     }
 
+    fn exact_primitive_ta_kind(table: &TypeTable, elem_ty: TypeId) -> Option<TypedArrayKind> {
+        use mires_object::jir::types::{FloatWidth, IntWidth};
+        match value::kind(table, table.peeled(elem_ty))? {
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            } => Some(TypedArrayKind::U8),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            } => Some(TypedArrayKind::I8),
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            } => Some(TypedArrayKind::U16),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W16,
+            } => Some(TypedArrayKind::I16),
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            } => Some(TypedArrayKind::U32),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            } => Some(TypedArrayKind::I32),
+            TypeKind::Float(FloatWidth::F32) => Some(TypedArrayKind::F32),
+            TypeKind::Float(FloatWidth::F64) => Some(TypedArrayKind::F64),
+            _ => None,
+        }
+    }
+
     fn slice_js_to_rust(&mut self, expr: Expr, elem_ty: TypeId) -> Expr {
         let is_zst = self.cx.table.is_zst(elem_ty);
         let elem_needs = !is_zst && self.needs_js_to_rust_value(elem_ty);
+        let ta_kind = (!is_zst)
+            .then(|| Self::exact_primitive_ta_kind(self.cx.table, elem_ty))
+            .flatten();
         if self.is_export_checked() {
-            let allow_u8 = is_u8_ty(self.cx.table, elem_ty);
             return self.iife_block("a", expr, |this, a_id| {
                 let mut stmts = Vec::new();
-                if allow_u8 {
+                if let Some(kind) = ta_kind {
+                    let is_ta = if matches!(kind, TypedArrayKind::U8) {
+                        is_uint8_array_expr(a_id.clone())
+                    } else {
+                        jsast::binary(BinOp::Instanceof, a_id.clone(), jsast::id(kind.ctor_name()))
+                    };
                     stmts.push(jsast::if_(
-                        is_uint8_array_expr(a_id.clone()),
+                        is_ta,
                         vec![jsast::ret(mires_jsast::ptr::fat_slice(
                             a_id.clone(),
                             jsast::num(0),
@@ -1220,7 +1260,7 @@ impl MarshalEmitter<'_, '_> {
                     ));
                     stmts.push(guard_type_error(
                         jsast::not(is_array_expr(a_id.clone())),
-                        "expected array or Uint8Array",
+                        format!("expected array or {}", kind.ctor_name()),
                     ));
                 } else {
                     stmts.push(guard_type_error(

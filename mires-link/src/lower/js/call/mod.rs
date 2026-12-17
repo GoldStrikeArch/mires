@@ -218,8 +218,8 @@ impl JsCx<'_> {
                 self.expr_of(*function)?,
                 arguments,
             ))),
-            RCallee::Virtual { slot, .. } => {
-                self.emit_virtual_call(*slot, arguments, owned_virtual_receiver)
+            RCallee::Virtual { slot, receiver } => {
+                self.emit_virtual_call(*slot, *receiver, arguments, owned_virtual_receiver)
             }
             RCallee::Nop => unreachable!("handled above"),
         }
@@ -936,9 +936,15 @@ impl JsCx<'_> {
 
     /// `slot` is absolute: `first_method_vtable_slot` counts the three header entries, so it
     /// indexes the array `vtable.rs` builds directly.
+    ///
+    /// Under `ReleaseSpeed`, when `self.vtable_pics` records `1..=4` live vtables for the
+    /// receiver's `dyn` principal trait with concrete direct targets at `slot`, emits a guarded
+    /// polymorphic inline cache (`m === vt0 ? fn0(d, ...) : ... : m[slot](d, ...)`) so V8/JSC can
+    /// inline each monomorphic target while keeping the fallback 100% sound in open worlds.
     fn emit_virtual_call(
         &mut self,
         slot: u32,
+        receiver_ty: crate::jir::types::TypeId,
         arguments: Vec<Expr>,
         owned_virtual_receiver: bool,
     ) -> Res<Lowered> {
@@ -955,11 +961,115 @@ impl JsCx<'_> {
         } else {
             data
         };
+        let mut prelude: Vec<Stmt> = setup.map(jsast::expr_stmt).into_iter().collect();
+
+        if matches!(
+            self.opts.profile,
+            Some(mires_object::opts::Profile::ReleaseSpeed)
+        ) && slot >= 3
+            && !self.vtable_pics.is_empty()
+        {
+            if let Some(principal) = self.dyn_principal_of(receiver_ty) {
+                if let Some(entries) = self.vtable_pics.get(&principal) {
+                    // Group vtables sharing the exact same method function in deterministic order.
+                    let mut grouped: Vec<(Vec<&str>, &str)> = Vec::new();
+                    for entry in entries {
+                        let Some(method_name) = entry.methods.get(&slot) else {
+                            continue;
+                        };
+                        if let Some((vts, _)) =
+                            grouped.iter_mut().find(|(_, m)| *m == method_name.as_str())
+                        {
+                            vts.push(entry.vtable.as_str());
+                        } else {
+                            grouped.push((vec![entry.vtable.as_str()], method_name.as_str()));
+                        }
+                    }
+                    if !grouped.is_empty() {
+                        let vt_tmp = self.alloc_temp();
+                        prelude.push(jsast::expr_stmt(jsast::assign(
+                            jsast::AssignTarget::ident(vt_tmp.clone()),
+                            jsast::member(receiver, ptr::META),
+                        )));
+                        let vt_id = jsast::id(vt_tmp);
+
+                        let mut call_args = Vec::with_capacity(1 + rest.len());
+                        let data_arg = if is_trivial_pic_arg(&data) {
+                            data
+                        } else {
+                            let tmp = self.alloc_temp();
+                            prelude.push(jsast::expr_stmt(jsast::assign(
+                                jsast::AssignTarget::ident(tmp.clone()),
+                                data,
+                            )));
+                            jsast::id(tmp)
+                        };
+                        call_args.push(data_arg);
+                        for arg in rest {
+                            if is_trivial_pic_arg(arg) {
+                                call_args.push(arg.clone());
+                            } else {
+                                let tmp = self.alloc_temp();
+                                prelude.push(jsast::expr_stmt(jsast::assign(
+                                    jsast::AssignTarget::ident(tmp.clone()),
+                                    arg.clone(),
+                                )));
+                                call_args.push(jsast::id(tmp));
+                            }
+                        }
+
+                        // Build the guarded PIC ternary right-to-left ending in the exact fallback
+                        // `vt[slot](d, ...args)`.
+                        let mut expr = jsast::call(
+                            jsast::index(vt_id.clone(), jsast::num(f64::from(slot))),
+                            call_args.clone(),
+                        );
+                        for (vts, method_name) in grouped.into_iter().rev() {
+                            let mut test = jsast::binary(
+                                jsast::BinOp::StrictEq,
+                                vt_id.clone(),
+                                jsast::id(vts[0]),
+                            );
+                            for &vt_name in &vts[1..] {
+                                let eq = jsast::binary(
+                                    jsast::BinOp::StrictEq,
+                                    vt_id.clone(),
+                                    jsast::id(vt_name),
+                                );
+                                test = jsast::binary(jsast::BinOp::Or, test, eq);
+                            }
+                            let direct_call =
+                                jsast::call(jsast::id(method_name), call_args.clone());
+                            expr = jsast::cond(test, direct_call, expr);
+                        }
+                        return Ok(Lowered::Value(prelude, expr));
+                    }
+                }
+            }
+        }
+
         let mut call_args = vec![data];
         call_args.extend(rest.iter().cloned());
         let call = jsast::call(vtable_slot(receiver, f64::from(slot)), call_args);
-        let prelude = setup.map(jsast::expr_stmt).into_iter().collect();
         Ok(Lowered::Value(prelude, call))
+    }
+
+    fn dyn_principal_of(
+        &self,
+        ty: crate::jir::types::TypeId,
+    ) -> Option<mires_object::jir::semantic::DefinitionId> {
+        let mut cur = self.table.peeled(ty);
+        for _ in 0..4 {
+            match &self.table.get(cur)?.kind {
+                mires_object::jir::types::TypeKind::Dynamic { principal, .. } => return *principal,
+                mires_object::jir::types::TypeKind::Reference { pointee, .. }
+                | mires_object::jir::types::TypeKind::RawPointer { pointee, .. } => {
+                    cur = self.table.peeled(*pointee);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The fat pointer a virtual call dispatches through.
@@ -1208,6 +1318,13 @@ impl JsCx<'_> {
 }
 
 /// `receiver.meta[slot]`: one entry of the vtable a fat pointer carries.
-pub fn vtable_slot(receiver: Expr, slot: f64) -> Expr {
+pub fn is_trivial_pic_arg(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
+    )
+}
+
+fn vtable_slot(receiver: Expr, slot: f64) -> Expr {
     jsast::index(super::ptr::meta(receiver), jsast::num(slot))
 }

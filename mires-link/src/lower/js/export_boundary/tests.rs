@@ -889,111 +889,61 @@ impl TestTypes {
         &mut self,
         key_ty: TypeId,
         val_ty: TypeId,
-        u64_ty: TypeId,
+        u8_ty: TypeId,
+        u32_ty: TypeId,
         usize_ty: TypeId,
         unit_ty: TypeId,
-        slot_repr: EnumRepr,
     ) -> TypeId {
-        let slot_id = self.id();
-        let slot_def = self.def();
-        let s_empty = self.interns.intern_str("Empty");
-        let s_tomb = self.interns.intern_str("Tombstone");
-        let s_occ = self.interns.intern_str("Occupied");
-        let s_hash = self.interns.intern_str("hash");
-        let s_key = self.interns.intern_str("key");
-        let s_val = self.interns.intern_str("value");
-        self.insert(TypeDescriptor {
-            id: slot_id,
-            name: None,
-            kind: TypeKind::Adt {
-                def: slot_def,
-                args: vec![key_ty, val_ty],
-                kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
-                        VariantDescriptor {
-                            name: s_empty,
-                            fields: Vec::new(),
-                            logical_discr: 0,
-                        },
-                        VariantDescriptor {
-                            name: s_tomb,
-                            fields: Vec::new(),
-                            logical_discr: 1,
-                        },
-                        VariantDescriptor {
-                            name: s_occ,
-                            fields: vec![
-                                FieldDescriptor {
-                                    key: FieldKey::Name(s_hash),
-                                    ty: u64_ty,
-                                    offset: 0,
-                                },
-                                FieldDescriptor {
-                                    key: FieldKey::Name(s_key),
-                                    ty: key_ty,
-                                    offset: 8,
-                                },
-                                FieldDescriptor {
-                                    key: FieldKey::Name(s_val),
-                                    ty: val_ty,
-                                    offset: 16,
-                                },
-                            ],
-                            logical_discr: 2,
-                        },
-                    ],
-                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
-                    result_ok_variant: None,
-                    tag_key: None,
-                },
-                meta: mires_object::jir::types::AdtMeta::default(),
-            },
-            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: true,
-                needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: slot_id,
-                unsized_tail: None,
-                enum_repr: Some(Self::split_enum_repr(slot_repr).0),
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
-        });
-        if let Some(spec) = Self::split_enum_repr(slot_repr).1 {
-            self.interns.types.set_specialized_enum_repr(slot_id, spec);
-        }
-        let slots_vec = self.vec(slot_id, usize_ty, unit_ty);
+        let ctrl_vec = self.vec(u8_ty, usize_ty, unit_ty);
+        let slots_vec = self.vec(u32_ty, usize_ty, unit_ty);
+        let hashes_vec = self.vec(u32_ty, usize_ty, unit_ty);
+        let keys_vec = self.vec(key_ty, usize_ty, unit_ty);
+        let vals_vec = self.vec(val_ty, usize_ty, unit_ty);
         let id = self.id();
         let def = self.def();
         let s_hm = self.interns.intern_str("HashMap");
+        let s_ctrl = self.interns.intern_str("ctrl");
         let s_slots = self.interns.intern_str("slots");
-        let s_len = self.interns.intern_str("len");
+        let s_hashes = self.interns.intern_str("hashes");
+        let s_keys = self.interns.intern_str("keys");
+        let s_vals = self.interns.intern_str("vals");
         let s_tombs = self.interns.intern_str("tombstones");
         let s_hb = self.interns.intern_str("hash_builder");
         let fields = vec![
             FieldDescriptor {
-                key: FieldKey::Name(s_slots),
-                ty: slots_vec,
+                key: FieldKey::Name(s_ctrl),
+                ty: ctrl_vec,
                 offset: 0,
             },
             FieldDescriptor {
-                key: FieldKey::Name(s_len),
-                ty: usize_ty,
+                key: FieldKey::Name(s_slots),
+                ty: slots_vec,
                 offset: 12,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_hashes),
+                ty: hashes_vec,
+                offset: 24,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_keys),
+                ty: keys_vec,
+                offset: 36,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_vals),
+                ty: vals_vec,
+                offset: 48,
             },
             FieldDescriptor {
                 key: FieldKey::Name(s_tombs),
                 ty: usize_ty,
-                offset: 16,
+                offset: 60,
             },
             FieldDescriptor {
                 key: FieldKey::Name(s_hb),
                 ty: unit_ty,
-                offset: 20,
+                offset: 64,
             },
         ];
         self.insert(TypeDescriptor {
@@ -1011,7 +961,7 @@ impl TestTypes {
                     ..Default::default()
                 },
             },
-            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap())
+            layout: LayoutFacts::sized(64, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
@@ -1186,12 +1136,12 @@ impl TestTypes {
     fn std_hash_set(
         &mut self,
         elem_ty: TypeId,
-        u64_ty: TypeId,
+        u8_ty: TypeId,
+        u32_ty: TypeId,
         usize_ty: TypeId,
         unit_ty: TypeId,
-        slot_repr: EnumRepr,
     ) -> TypeId {
-        let map_ty = self.std_hash_map(elem_ty, unit_ty, u64_ty, usize_ty, unit_ty, slot_repr);
+        let map_ty = self.std_hash_map(elem_ty, unit_ty, u8_ty, u32_ty, usize_ty, unit_ty);
         let id = self.id();
         let def = self.def();
         let s_hs = self.interns.intern_str("HashSet");
@@ -2118,29 +2068,14 @@ fn map_entries_and_hashmap_marshaling_in_node() {
     let u8_ty = tt.int(false, 8);
     let i32_ty = tt.int(true, 32);
     let u32_ty = tt.int(false, 32);
-    let u64_ty = tt.int(false, 64);
     let usize_ty = tt.int(false, 32);
     let unit = tt.unit();
     let str_ty = tt.string(u8_ty, usize_ty, unit);
 
     let entries_str_i32 = tt.map_entries("JsMapEntries", str_ty, i32_ty, usize_ty, unit);
     let entries_i32_str = tt.map_entries("JsBTreeMapEntries", i32_ty, str_ty, usize_ty, unit);
-    let hm_str_u32_tag = tt.std_hash_map(
-        str_ty,
-        u32_ty,
-        u64_ty,
-        usize_ty,
-        unit,
-        EnumRepr::Tag { fieldless: false },
-    );
-    let hm_i32_str_int = tt.std_hash_map(
-        i32_ty,
-        str_ty,
-        u64_ty,
-        usize_ty,
-        unit,
-        EnumRepr::IntTag { fieldless: false },
-    );
+    let hm_str_u32_tag = tt.std_hash_map(str_ty, u32_ty, u8_ty, u32_ty, usize_ty, unit);
+    let hm_i32_str_int = tt.std_hash_map(i32_ty, str_ty, u8_ty, u32_ty, usize_ty, unit);
     let report_struct = tt.plain_struct("Report", &[("counts", hm_str_u32_tag), ("total", u32_ty)]);
     let host_hm_str = tt.mires_js_hash_map(str_ty, str_ty, u32_ty);
     let host_hm_i32 = tt.mires_js_hash_map(i32_ty, i32_ty, u32_ty);
@@ -2247,43 +2182,47 @@ fn map_entries_and_hashmap_marshaling_in_node() {
          const bArr = in_i32_map([[3, 'three']]);\n\
          assert.strictEqual(bArr.len, 1);\n\
          assert.strictEqual(bArr.buf[0][0], 3);\n\
-         // Report {{ counts: HashMap<String, u32>, total: u32 }} (native Vec + Tag)\n\
+         // Report {{ counts: HashMap<String, u32>, total: u32 }} (native Vec dense SoA)\n\
          const rep = out_report_native({{\n\
            counts: {{\n\
-             slots: {{ buf: [\n\
-               {{ TAG: 'Empty' }},\n\
-               {{ TAG: 'Occupied', hash: 1n, key: mkNStr('rust'), value: 3 }},\n\
-               {{ TAG: 'Tombstone' }},\n\
-               {{ TAG: 'Occupied', hash: 2n, key: mkNStr('js'), value: 5 }},\n\
-             ], len: 4 }},\n\
-             len: 2, tombstones: 1, hash_builder: undefined\n\
+             ctrl: {{ buf: new Uint8Array(0), len: 0 }},\n\
+             slots: {{ buf: new Uint32Array(0), len: 0 }},\n\
+             hashes: {{ buf: new Uint32Array(0), len: 0 }},\n\
+             keys: {{ buf: [mkNStr('rust'), mkNStr('js')], len: 2 }},\n\
+             vals: {{ buf: new Uint32Array([3, 5]), len: 2 }},\n\
+             tombstones: 1, hash_builder: undefined\n\
            }},\n\
            total: 8\n\
          }});\n\
          assert.deepStrictEqual(rep, {{ counts: {{ rust: 3, js: 5 }}, total: 8 }});\n\
          // Empty HashMap\n\
          assert.deepStrictEqual(out_report_native({{\n\
-           counts: {{ slots: {{ buf: [], len: 0 }}, len: 0, tombstones: 0, hash_builder: undefined }},\n\
+           counts: {{\n\
+             ctrl: {{ buf: new Uint8Array(0), len: 0 }},\n\
+             slots: {{ buf: new Uint32Array(0), len: 0 }},\n\
+             hashes: {{ buf: new Uint32Array(0), len: 0 }},\n\
+             keys: {{ buf: [], len: 0 }},\n\
+             vals: {{ buf: new Uint32Array(0), len: 0 }},\n\
+             tombstones: 0, hash_builder: undefined\n\
+           }},\n\
            total: 0\n\
          }}), {{ counts: {{}}, total: 0 }});\n\
-         // mires-std HashMap<i32, String> (RawVec + IntTag where Empty=0, Tombstone=1, Occupied=2)\n\
-         const rawSlots = [\n\
-           {{ TAG: 0 }},\n\
-           {{ TAG: 2, hash: 1n, key: 7, value: mkRawStr('seven') }},\n\
-           {{ TAG: 1 }},\n\
-           {{ TAG: 2, hash: 2n, key: 9, value: mkRawStr('nine') }},\n\
-         ];\n\
+         // mires-std HashMap<i32, String> (RawVec dense SoA)\n\
+         const rawKeys = [7, 9];\n\
+         const rawVals = [mkRawStr('seven'), mkRawStr('nine')];\n\
          const outMap = out_hm_i32_raw({{\n\
-           slots: {{ buf: {{ inner: {{ ptr: {{ $b: rawSlots, $o: 0 }}, cap: 4, alloc: undefined }}, _marker: undefined }}, len: 4 }},\n\
-           len: 2, tombstones: 1, hash_builder: undefined\n\
+           keys: {{ buf: {{ inner: {{ ptr: {{ $b: rawKeys, $o: 0 }}, cap: 2, alloc: undefined }}, _marker: undefined }}, len: 2 }},\n\
+           vals: {{ buf: {{ inner: {{ ptr: {{ $b: rawVals, $o: 0 }}, cap: 2, alloc: undefined }}, _marker: undefined }}, len: 2 }},\n\
+           tombstones: 1, hash_builder: undefined\n\
          }});\n\
          assert.ok(outMap instanceof Map);\n\
          assert.strictEqual(outMap.size, 2);\n\
          assert.strictEqual(outMap.get(7), 'seven');\n\
          assert.strictEqual(outMap.get(9), 'nine');\n\
          const emptyRawMap = out_hm_i32_raw({{\n\
-           slots: {{ buf: {{ inner: {{ ptr: 8, cap: 0, alloc: undefined }}, _marker: undefined }}, len: 0 }},\n\
-           len: 0, tombstones: 0, hash_builder: undefined\n\
+           keys: {{ buf: {{ inner: {{ ptr: 8, cap: 0, alloc: undefined }}, _marker: undefined }}, len: 0 }},\n\
+           vals: {{ buf: {{ inner: {{ ptr: 8, cap: 0, alloc: undefined }}, _marker: undefined }}, len: 0 }},\n\
+           tombstones: 0, hash_builder: undefined\n\
          }});\n\
          assert.ok(emptyRawMap instanceof Map && emptyRawMap.size === 0);\n\
          // mires_js::collections::HashMap<String, String> (with Option<String> Tag in TypeTable)\n\
@@ -2783,20 +2722,13 @@ fn set_entries_std_hashset_and_host_hashset_roundtrip_in_node() {
     let u8_ty = tt.int(false, 8);
     let u32_ty = tt.int(false, 32);
     let i32_ty = tt.int(true, 32);
-    let u64_ty = tt.int(false, 64);
     let usize_ty = tt.int(false, 32);
     let unit = tt.unit();
     let str_ty = tt.string(u8_ty, usize_ty, unit);
 
     let js_set_str = tt.set_entries("JsSetEntries", str_ty, usize_ty, unit);
     let js_bset_i32 = tt.set_entries("JsBTreeSetEntries", i32_ty, usize_ty, unit);
-    let std_hs_str = tt.std_hash_set(
-        str_ty,
-        u64_ty,
-        usize_ty,
-        unit,
-        EnumRepr::Tag { fieldless: false },
-    );
+    let std_hs_str = tt.std_hash_set(str_ty, u8_ty, u32_ty, usize_ty, unit);
     let tag_bag = tt.plain_struct("TagBag", &[("owner", str_ty), ("tags", std_hs_str)]);
     let host_hs_str = tt.mires_js_hash_set(str_ty, u32_ty);
 
@@ -2856,16 +2788,15 @@ fn set_entries_std_hashset_and_host_hashset_roundtrip_in_node() {
              owner: {{ s: __rt.bstr_in('alice'), cap: 5 }},\n\
              tags: {{\n\
                map: {{\n\
-                 slots: {{\n\
+                 keys: {{\n\
                    buf: [\n\
-                     {{ TAG: 'Empty' }},\n\
-                     {{ TAG: 'Occupied', hash: 1n, key: {{ s: __rt.bstr_in('__proto__'), cap: 9 }}, value: undefined }},\n\
-                     {{ TAG: 'Tombstone' }},\n\
-                     {{ TAG: 'Occupied', hash: 2n, key: {{ s: __rt.bstr_in('rust🦀'), cap: 8 }}, value: undefined }}\n\
+                     {{ s: __rt.bstr_in('__proto__'), cap: 9 }},\n\
+                     {{ s: __rt.bstr_in('rust🦀'), cap: 8 }}\n\
                    ],\n\
-                   len: 4\n\
+                   len: 2\n\
                  }},\n\
-                 len: 2, tombstones: 1, hash_builder: undefined\n\
+                 vals: {{ buf: [], len: 2 }},\n\
+                 tombstones: 1, hash_builder: undefined\n\
                }}\n\
              }}\n\
            }};\n\
@@ -3003,7 +2934,6 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
     let u8_ty = tt.int(false, 8);
     let i32_ty = tt.int(true, 32);
     let u32_ty = tt.int(false, 32);
-    let u64_ty = tt.int(false, 64);
     let usize_ty = tt.int(false, 32);
     let str_ref = tt.str_ref();
     let str_ty = tt.string(u8_ty, usize_ty, unit);
@@ -3013,21 +2943,8 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
     let opt_i32 = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
     let map_entries = tt.map_entries("JsMapEntries", str_ty, i32_ty, usize_ty, unit);
     let set_entries = tt.set_entries("JsSetEntries", str_ty, usize_ty, unit);
-    let std_hm = tt.std_hash_map(
-        str_ty,
-        u32_ty,
-        u64_ty,
-        usize_ty,
-        unit,
-        EnumRepr::Tag { fieldless: false },
-    );
-    let std_hs = tt.std_hash_set(
-        str_ty,
-        u64_ty,
-        usize_ty,
-        unit,
-        EnumRepr::Tag { fieldless: false },
-    );
+    let std_hm = tt.std_hash_map(str_ty, u32_ty, u8_ty, u32_ty, usize_ty, unit);
+    let std_hs = tt.std_hash_set(str_ty, u8_ty, u32_ty, usize_ty, unit);
     let host_hm = tt.mires_js_hash_map(str_ty, i32_ty, u32_ty);
     let host_hm_zst = tt.mires_js_hash_map(str_ty, unit, u32_ty);
     let host_hs = tt.mires_js_hash_set(str_ty, u32_ty);

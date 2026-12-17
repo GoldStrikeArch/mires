@@ -1,0 +1,56 @@
+rustc_codegen_js: avoid raw byte-slice pointer casts in core::hash::Hash::hash_slice for wide integers.
+
+Casting `&[u16]` / `&[u32]` / `&[u64]` to `&[u8]` inside `Hash::hash_slice` triggers
+`__rt.scale_scalar` -> `_byte_view`, poisoning `_has_views = true` and allocating
+byte-view wrappers on every slice hash. Hashing elements via `state.write_<ty>`
+writes the exact same little-endian bytes without raw byte reinterpretation.
+
+--- a/library/core/src/hash/mod.rs
++++ b/library/core/src/hash/mod.rs
+@@ -805,7 +805,7 @@
+     use super::*;
+     use crate::slice;
+ 
+-    macro_rules! impl_write {
++    macro_rules! impl_write_byte {
+         ($(($ty:ident, $meth:ident),)*) => {$(
+             #[stable(feature = "rust1", since = "1.0.0")]
+             impl Hash for $ty {
+@@ -828,13 +828,35 @@
+         )*}
+     }
+ 
+-    impl_write! {
++    macro_rules! impl_write_wide {
++        ($(($ty:ident, $meth:ident),)*) => {$(
++            #[stable(feature = "rust1", since = "1.0.0")]
++            impl Hash for $ty {
++                #[inline]
++                fn hash<H: Hasher>(&self, state: &mut H) {
++                    state.$meth(*self)
++                }
++
++                #[inline]
++                fn hash_slice<H: Hasher>(data: &[$ty], state: &mut H) {
++                    for &elem in data {
++                        state.$meth(elem);
++                    }
++                }
++            }
++        )*}
++    }
++
++    impl_write_byte! {
+         (u8, write_u8),
++        (i8, write_i8),
++    }
++
++    impl_write_wide! {
+         (u16, write_u16),
+         (u32, write_u32),
+         (u64, write_u64),
+         (usize, write_usize),
+-        (i8, write_i8),
+         (i16, write_i16),
+         (i32, write_i32),
+         (i64, write_i64),

@@ -229,6 +229,38 @@ impl BaselineStringLayout {
         })
     }
 
+    pub(super) fn of_vec(
+        table: &TypeTable,
+        interns: &Interns,
+        ty: TypeId,
+        elem_ok: impl Fn(&TypeTable, TypeId) -> bool,
+    ) -> Option<Self> {
+        let vector = table.get(ty)?;
+        let element_ok = match &vector.kind {
+            TypeKind::Adt { args, .. } => args.first().is_some_and(|e| elem_ok(table, *e)),
+            _ => false,
+        };
+        if vector.candidate() != RepresentationCandidate::Vec
+            || vector.allocator() != AllocatorIdentity::Global
+            || !element_ok
+        {
+            return None;
+        }
+        let mut len = None;
+        let mut ptr = None;
+        walk_string_leaves(table, interns, ty, &[], &mut |path, is_ptr| {
+            if is_ptr {
+                ptr = Some(path.to_vec());
+            } else if path.len() == 1 {
+                len = Some(path.to_vec());
+            }
+        })?;
+        Some(Self {
+            ptr: ptr?,
+            len: len?,
+        })
+    }
+
     pub(super) fn member(&self, base: Expr, path: &[String]) -> Expr {
         path.iter()
             .fold(base, |expr, key| jsast::member(expr, key.clone()))
@@ -300,6 +332,14 @@ pub(super) enum KeyKind {
     StrRef,
     /// Canonical global `String` key (`{ s, cap }` when `native_string_enabled`, else baseline).
     OwnedString,
+    /// `&[u16]` slice key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
+    U16SliceRef,
+    /// Canonical global `Vec<u16>` key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
+    OwnedU16Vec,
+    /// `&[u8]` slice key bijected losslessly to a Latin-1 byte string via `__rt.bstr_of`.
+    U8SliceRef,
+    /// Canonical global `Vec<u8>` key bijected losslessly to a Latin-1 byte string via `__rt.bstr_of`.
+    OwnedU8Vec,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -341,6 +381,22 @@ pub(super) enum KeyLowering {
     NativeVecString(String),
     /// Argument is a baseline `Vec<u8>` `String` or `&String`.
     BaselineString(BaselineStringLayout),
+    /// Argument is `&[u16]` (`{ $b, $o, $l }`) encoded via `__rt.u16_key`.
+    U16SliceRef,
+    /// Argument is `&&[u16]` slot holding `{ $b, $o, $l }` encoded via `__rt.u16_key`.
+    U16SliceSlotDeref,
+    /// Argument is native `Vec<u16>` / `&Vec<u16>` (`{ buf, len }`) encoded via `__rt.u16_key`.
+    NativeVecU16,
+    /// Argument is baseline `Vec<u16>` / `&Vec<u16>` encoded via `__rt.u16_key`.
+    BaselineVecU16(BaselineStringLayout),
+    /// Argument is `&[u8]` (`{ $b, $o, $l }`) encoded via `__rt.bstr_of`.
+    U8SliceRef,
+    /// Argument is `&&[u8]` slot holding `{ $b, $o, $l }` encoded via `__rt.bstr_of`.
+    U8SliceSlotDeref,
+    /// Argument is native `Vec<u8>` / `&Vec<u8>` (`{ buf, len }`) encoded via `__rt.bstr_of`.
+    NativeVecU8,
+    /// Argument is baseline `Vec<u8>` / `&Vec<u8>` encoded via `__rt.bstr_of`.
+    BaselineVecU8(BaselineStringLayout),
 }
 
 pub(super) fn native_vec_string_field(
@@ -370,6 +426,26 @@ pub(super) fn native_vec_string_field(
     }
 }
 
+pub(super) fn is_u16_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Integer {
+            signed: false,
+            width: crate::jir::types::IntWidth::W16,
+        })
+    )
+}
+
+pub(super) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Integer {
+            signed: false,
+            width: crate::jir::types::IntWidth::W8,
+        })
+    )
+}
+
 pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
     if !desc.layout.is_sized() || desc.layout.is_zst() {
         return None;
@@ -391,6 +467,49 @@ pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<K
             && !desc.layout.has_own_drop() =>
         {
             Some(KeyKind::OwnedString)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn classify_key_for(
+    table: &TypeTable,
+    kind: NativeCollectionKind,
+    desc: &TypeDescriptor,
+) -> Option<KeyKind> {
+    if let Some(base) = classify_key(table, desc) {
+        return Some(base);
+    }
+    if !matches!(
+        kind,
+        NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+    ) {
+        return None;
+    }
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
+        return None;
+    }
+    match &desc.kind {
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } => match table.get(table.peeled(*pointee)).map(|p| &p.kind) {
+            Some(TypeKind::Slice(elem)) if is_u16_ty(table, *elem) => Some(KeyKind::U16SliceRef),
+            Some(TypeKind::Slice(elem)) if is_u8_ty(table, *elem) => Some(KeyKind::U8SliceRef),
+            _ => None,
+        },
+        TypeKind::Adt { args, .. }
+            if desc.candidate() == RepresentationCandidate::Vec
+                && desc.allocator() == AllocatorIdentity::Global =>
+        {
+            let elem = *args.first()?;
+            if is_u16_ty(table, elem) {
+                Some(KeyKind::OwnedU16Vec)
+            } else if is_u8_ty(table, elem) {
+                Some(KeyKind::OwnedU8Vec)
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -455,7 +574,7 @@ pub(super) fn validate_collection_desc<'a>(
         return Err(SemanticDecline::UnknownElementLayout);
     };
     let k_desc = type_get(cx.table, cx.table.peeled(k_ty))?;
-    let Some(k_kind) = classify_key(cx.table, k_desc) else {
+    let Some(k_kind) = classify_key_for(cx.table, kind, k_desc) else {
         return Err(SemanticDecline::WrongArgumentType(1));
     };
     if kind == NativeCollectionKind::StdHashSet {
@@ -490,7 +609,9 @@ pub(super) fn collection_ty_from_sig(
     op: MapOp,
 ) -> Result<(TypeId, Option<bool>), SemanticDecline> {
     let raw = match op {
-        MapOp::New | MapOp::WithCapacity => cx.sig.result,
+        MapOp::New | MapOp::WithCapacity | MapOp::WithHasher | MapOp::WithCapacityAndHasher => {
+            cx.sig.result
+        }
         MapOp::Drop => {
             if let BodySemantic::DropGlue { ty: dropped, .. } = cx.semantic {
                 dropped
@@ -498,7 +619,8 @@ pub(super) fn collection_ty_from_sig(
                 slot_type(cx.sig, SignatureSlot::Argument(0))?
             }
         }
-        MapOp::Len
+        MapOp::Clone
+        | MapOp::Len
         | MapOp::IsEmpty
         | MapOp::Clear
         | MapOp::ContainsKey

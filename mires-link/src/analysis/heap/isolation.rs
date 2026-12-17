@@ -851,7 +851,7 @@ impl FnProvInfo {
                                 }
                             }
                         } else {
-                            if *mutable {
+                            if *mutable && !path.iter().any(|p| matches!(p, Proj::Deref)) {
                                 if let Root::Cell(c) = root {
                                     tracked_mut_cell[r] = Some((*c, false));
                                 }
@@ -880,8 +880,10 @@ impl FnProvInfo {
                                 }
                             }
                         } else {
-                            if let Root::Cell(c) = root {
-                                tracked_mut_cell[r] = Some((*c, false));
+                            if !path.iter().any(|p| matches!(p, Proj::Deref)) {
+                                if let Root::Cell(c) = root {
+                                    tracked_mut_cell[r] = Some((*c, false));
+                                }
                             }
                             if let Some(af) = view_adt_field_origin(func, table, root, path) {
                                 field_state[r] = AliasState::Exact(af);
@@ -1643,6 +1645,7 @@ fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
     interns: &Interns,
     start: ValueId,
     depth: u8,
+    allow_expose: bool,
 ) -> NonMutatingCastFlow {
     if depth > MAX_DEALLOC_FLOW_DEPTH {
         return NonMutatingCastFlow::Escapes;
@@ -1760,16 +1763,83 @@ fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
                         }
                         true
                     }
-                    OpKind::Aggregate { ty, .. }
-                        if struct_def_and_single_field(table, *ty)
-                            .is_some_and(|(_, single)| single) =>
-                    {
-                        if let Some(res) = op.result {
-                            if tracked.insert(res) {
-                                queue.push_back(res);
+                    OpKind::Aggregate { ty, fields, .. } => {
+                        if struct_def_and_single_field(table, *ty).is_some_and(|(_, single)| single)
+                        {
+                            if let Some(res) = op.result {
+                                if tracked.insert(res) {
+                                    queue.push_back(res);
+                                }
                             }
+                            true
+                        } else if let Some(agg) = op.result {
+                            // Allow packing into a local tuple/struct (e.g. `Weak::into_raw_with_allocator`'s
+                            // `(ptr, alloc)`) when the aggregate itself never escapes and is only projected
+                            // via `Field` or trivially dropped; propagate tracking only to fields holding `cur`.
+                            let mut agg_ok = true;
+                            let mut projected_uses: Vec<ValueId> = Vec::new();
+                            for &ab_id in reached {
+                                let Some(ablock) = func.blocks.get(ab_id) else {
+                                    continue;
+                                };
+                                match &ablock.term {
+                                    RTerm::Return(Some(v))
+                                    | RTerm::Throw(Some(v))
+                                    | RTerm::Switch { scrut: v, .. }
+                                        if *v == agg =>
+                                    {
+                                        agg_ok = false;
+                                        break;
+                                    }
+                                    _ => {
+                                        if ablock
+                                            .term
+                                            .edges()
+                                            .into_iter()
+                                            .any(|(_, eargs)| eargs.contains(&agg))
+                                        {
+                                            agg_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                for aop in ablock.all_ops() {
+                                    if !aop.kind.uses().contains(&agg) {
+                                        continue;
+                                    }
+                                    match &aop.kind {
+                                        OpKind::Drop {
+                                            glue: DropGlue::None,
+                                            ..
+                                        } => {}
+                                        OpKind::Field { base, field, .. } if *base == agg => {
+                                            if fields.get(*field as usize) == Some(&cur) {
+                                                if let Some(fres) = aop.result {
+                                                    projected_uses.push(fres);
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            agg_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !agg_ok {
+                                    break;
+                                }
+                            }
+                            if agg_ok {
+                                for fres in projected_uses {
+                                    if tracked.insert(fres) {
+                                        queue.push_back(fres);
+                                    }
+                                }
+                            }
+                            agg_ok
+                        } else {
+                            true
                         }
-                        true
                     }
                     OpKind::Field { base, .. }
                         if *base == cur
@@ -1786,6 +1856,10 @@ fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
                         true
                     }
                     OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        ..
+                    } if allow_expose => true,
+                    OpKind::Cast {
                         kind:
                             CastKind::PtrToPtr
                             | CastKind::PointerCoercion
@@ -1795,7 +1869,8 @@ fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
                         to,
                         ..
                     } if peel_ptr_pointee(table, *from)
-                        .is_some_and(|fp| Some(fp) == peel_ptr_pointee(table, *to)) =>
+                        .is_some_and(|fp| Some(fp) == peel_ptr_pointee(table, *to))
+                        || (allow_expose && value::pointee_of(table, *to).is_some()) =>
                     {
                         if let Some(res) = op.result {
                             if tracked.insert(res) {
@@ -1887,6 +1962,7 @@ fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
                                     callee_interns,
                                     param,
                                     depth + 1,
+                                    allow_expose,
                                 ) {
                                     NonMutatingCastFlow::SinkOnly => {}
                                     NonMutatingCastFlow::MayReturn => flows_to_ret = true,
@@ -1930,7 +2006,18 @@ fn cast_result_only_non_mutating_dealloc<F: std::borrow::Borrow<Func>>(
     interns: &Interns,
     start: ValueId,
 ) -> bool {
-    classify_non_mutating_dealloc_flow(cx, func, reached, interns, start, 0)
+    classify_non_mutating_dealloc_flow(cx, func, reached, interns, start, 0, false)
+        == NonMutatingCastFlow::SinkOnly
+}
+
+fn cast_result_only_non_mutating_dealloc_or_expose<F: std::borrow::Borrow<Func>>(
+    cx: &DeallocFlowCx<'_, F>,
+    func: &Func,
+    reached: &[RBlockId],
+    interns: &Interns,
+    start: ValueId,
+) -> bool {
+    classify_non_mutating_dealloc_flow(cx, func, reached, interns, start, 0, true)
         == NonMutatingCastFlow::SinkOnly
 }
 
@@ -2117,19 +2204,60 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                             }
                                     });
                                     if by_value || ptr_pun {
-                                        let fnm = types
-                                            .get(types.peeled(*from))
-                                            .and_then(|d| d.name)
-                                            .and_then(|id| interns.str(id))
-                                            .unwrap_or("?");
-                                        let tnm = types
-                                            .get(types.peeled(*to))
-                                            .and_then(|d| d.name)
-                                            .and_then(|id| interns.str(id))
-                                            .unwrap_or("?");
-                                        return Err(format!(
-                                            "{name}: transmute into isolated ADT ({fnm} -> {tnm})"
-                                        ));
+                                        if !by_value
+                                            && op.result.is_some_and(|res| {
+                                                let dealloc_cx = DeallocFlowCx {
+                                                    link_table: table,
+                                                    funcs,
+                                                    prov_info_map,
+                                                    policy,
+                                                };
+                                                cast_result_only_non_mutating_dealloc_or_expose(
+                                                    &dealloc_cx,
+                                                    func,
+                                                    reached,
+                                                    interns,
+                                                    res,
+                                                )
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        return Err(format!("{name}: transmute into isolated ADT"));
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PointerWithExposedProvenance,
+                            v,
+                            to,
+                            ..
+                        } => {
+                            if !val_prov[v.0 as usize].is_pure_const() {
+                                if let Some(pt_to) = peel_ptr_pointee(types, *to) {
+                                    for &def in &required_defs {
+                                        if ty_contains_adt_by_value(types, pt_to, def)
+                                            && !op.result.is_some_and(|res| {
+                                                let dealloc_cx = DeallocFlowCx {
+                                                    link_table: table,
+                                                    funcs,
+                                                    prov_info_map,
+                                                    policy,
+                                                };
+                                                cast_result_only_non_mutating_dealloc_or_expose(
+                                                    &dealloc_cx,
+                                                    func,
+                                                    reached,
+                                                    interns,
+                                                    res,
+                                                )
+                                            })
+                                        {
+                                            return Err(format!(
+                                                "{name}: int-to-ptr into isolated ADT"
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -2151,7 +2279,22 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                         ) {
                                             continue;
                                         }
-                                        let to_hits = ty_contains_adt_by_value(types, to_pt, def);
+                                        let to_hits = ty_contains_adt_by_value(types, to_pt, def)
+                                            && !op.result.is_some_and(|res| {
+                                                let dealloc_cx = DeallocFlowCx {
+                                                    link_table: table,
+                                                    funcs,
+                                                    prov_info_map,
+                                                    policy,
+                                                };
+                                                cast_result_only_non_mutating_dealloc_or_expose(
+                                                    &dealloc_cx,
+                                                    func,
+                                                    reached,
+                                                    interns,
+                                                    res,
+                                                )
+                                            });
                                         let is_core_same_type_swap =
                                             table.get(name).is_some_and(|item| {
                                                 let is_std_def = item.crate_name == "core"
@@ -2254,6 +2397,23 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                                     }
                                             });
                                             if by_value || ptr_pun {
+                                                if !by_value && op.result.is_some_and(|res| {
+                                                    let dealloc_cx = DeallocFlowCx {
+                                                        link_table: table,
+                                                        funcs,
+                                                        prov_info_map,
+                                                        policy,
+                                                    };
+                                                    cast_result_only_non_mutating_dealloc_or_expose(
+                                                        &dealloc_cx,
+                                                        func,
+                                                        reached,
+                                                        interns,
+                                                        res,
+                                                    )
+                                                }) {
+                                                    continue;
+                                                }
                                                 return Err(format!(
                                                     "{name}: intrinsic transmute into isolated ADT"
                                                 ));
@@ -2614,9 +2774,6 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         } else if reach.has_fallback_fn || reach.has_non_rc_fallback_raw_alloc {
             eff_non_rc_raw_alloc = true;
             debug_reason = Some("fallback_fn_with_non_rc_raw_alloc".to_owned());
-        } else if reach.native_vec_from_raw_parts_reachable {
-            eff_non_rc_raw_alloc = true;
-            debug_reason = Some("vec_from_raw_parts_with_non_rc_raw_alloc".to_owned());
         }
     }
 
@@ -2947,11 +3104,535 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         }
     }
 
+    if reach.raw_alloc_reach.non_rc()
+        && !eff_non_rc_raw_alloc
+        && reach.native_vec_from_raw_parts_reachable
+    {
+        if let Err(err) = verify_vec_from_raw_parts_tier_a_only(
+            table,
+            funcs,
+            policy,
+            reach,
+            &prov_info_map,
+            &is_external,
+        ) {
+            eff_non_rc_raw_alloc = true;
+            debug_reason = Some(format!("vec_from_raw_parts tier-a audit failed: {err}"));
+        }
+    }
+
     TierAIsolation {
         non_rc_raw_alloc_reachable: eff_non_rc_raw_alloc,
         byte_buf_retyped_on_tier_a: byte_buf_retyped,
         debug_reason,
     }
+}
+
+fn is_tier_a_ptr_producer(op: StandardOperation, policy: InterceptedOpPolicy) -> bool {
+    match op {
+        StandardOperation::TypedAlloc
+        | StandardOperation::TypedRealloc
+        | StandardOperation::BoxNew => policy.typed_heap,
+        StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice => policy.rc_alloc_slice,
+        StandardOperation::NativeVecNew
+        | StandardOperation::NativeVecWithCapacity
+        | StandardOperation::NativeVecFromElemZeroed
+        | StandardOperation::NativeVecFromArray
+        | StandardOperation::NativeVecFromRawParts
+        | StandardOperation::NativeVecAsPtr
+        | StandardOperation::NativeVecAsMutPtr
+        | StandardOperation::NativeVecAsSlice
+        | StandardOperation::NativeVecAsMutSlice
+        | StandardOperation::NativeVecIntoBoxedSlice => policy.native_vec,
+        StandardOperation::NativeStrNew
+        | StandardOperation::NativeStrWithCapacity
+        | StandardOperation::NativeStrFromStr
+        | StandardOperation::NativeStrAsStr
+        | StandardOperation::NativeStrFromVec
+        | StandardOperation::NativeStrIntoBytes
+        | StandardOperation::NativeStrToAsciiLowercase
+        | StandardOperation::NativeStrToAsciiUppercase
+        | StandardOperation::NativeStrRepeat => policy.native_string,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ValDefSite {
+    Param(usize),
+    BlockParam(RBlockId, usize),
+    Op(RBlockId, usize),
+}
+
+struct FnBackwardIndex {
+    defs: Vec<Option<ValDefSite>>,
+    cell_writes: Vec<Vec<ValueId>>,
+    cell_swapped: Vec<bool>,
+}
+
+impl FnBackwardIndex {
+    fn build(func: &Func, info: &FnProvInfo, interns: &Interns) -> Self {
+        let mut defs = vec![None; func.values.len()];
+        for (idx, &p) in func.params().iter().enumerate() {
+            defs[p.0 as usize] = Some(ValDefSite::Param(idx));
+        }
+        let mut cell_writes = vec![Vec::new(); func.cells.len()];
+        let mut cell_swapped = vec![false; func.cells.len()];
+        for &b_id in &info.rpo_blocks {
+            let Some(block) = func.blocks.get(b_id) else {
+                continue;
+            };
+            for (p_idx, &bp) in block.params.iter().enumerate() {
+                if defs[bp.0 as usize].is_none() {
+                    defs[bp.0 as usize] = Some(ValDefSite::BlockParam(b_id, p_idx));
+                }
+            }
+            for (op_idx, op) in block.all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    defs[res.0 as usize] = Some(ValDefSite::Op(b_id, op_idx));
+                }
+                match &op.kind {
+                    OpKind::CellStore { cell, v } => {
+                        cell_writes[cell.0 as usize].push(*v);
+                    }
+                    OpKind::StoreThrough { ptr, v } => {
+                        if let Some(c) = info.cell_alias[ptr.0 as usize] {
+                            cell_writes[c.0 as usize].push(*v);
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if interns.str(*name) == Some("typed_swap_nonoverlapping")
+                            && args.len() >= 2 =>
+                    {
+                        if let Some(c) = info.cell_alias[args[0].0 as usize] {
+                            cell_swapped[c.0 as usize] = true;
+                        }
+                        if let Some(c) = info.cell_alias[args[1].0 as usize] {
+                            cell_swapped[c.0 as usize] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            defs,
+            cell_writes,
+            cell_swapped,
+        }
+    }
+}
+
+/// Fail-closed backward origin verifier proving that every reachable `Vec::from_raw_parts`
+/// (`StandardOperation::NativeVecFromRawParts`) receives a pointer originating strictly from
+/// Tier-A heap allocations (`BoxNew` / `TypedAlloc` / `TypedRealloc` / `NativeVec*` / `NativeStr*`)
+/// or compile-time `Const`/dangling pointers — never from raw `__rust_alloc` / World-2 blocks.
+#[expect(
+    clippy::too_many_lines,
+    reason = "fail-closed inter-procedural backward worklist verifier over all pointer-producing ops"
+)]
+fn verify_vec_from_raw_parts_tier_a_only<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    policy: InterceptedOpPolicy,
+    reach: &ReachOutcome,
+    prov_info_map: &BTreeMap<JsName, FnProvInfo>,
+    is_external: &impl Fn(&JsName) -> bool,
+) -> Result<(), String> {
+    const MAX_FIELD_DEPTH: usize = 4;
+    const MAX_WORKLIST_STATES: usize = 4096;
+
+    // 1. Collect all reachable `NativeVecFromRawParts` pointer arguments AND build direct-caller map.
+    let mut seeds: Vec<(JsName, ValueId)> = Vec::new();
+    let mut direct_callers: BTreeMap<JsName, Vec<(JsName, Vec<ValueId>)>> = BTreeMap::new();
+
+    for name in &reach.reachable_non_rc_jir {
+        let (Some(info), Some(Ok(func)), Some(interns)) = (
+            prov_info_map.get(name),
+            funcs.get(name),
+            table.get(name).and_then(|i| i.jir.interns()),
+        ) else {
+            continue;
+        };
+        let func: &Func = func.borrow();
+        for &b_id in &info.rpo_blocks {
+            let Some(block) = func.blocks.get(b_id) else {
+                continue;
+            };
+            for op in block.all_ops() {
+                let OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                let std_op = match semantic {
+                    CallSemantic::Standard(sop) => Some(*sop),
+                    _ => match callee {
+                        RCallee::Direct { link_name, .. } => {
+                            item_std_op(interns.str(*link_name).and_then(|s| table.get(s)))
+                        }
+                        _ => None,
+                    },
+                };
+                if std_op == Some(StandardOperation::NativeVecFromRawParts) {
+                    let Some(&ptr_arg) = args.first() else {
+                        return Err(format!("{name}: NativeVecFromRawParts missing ptr arg"));
+                    };
+                    seeds.push((name.clone(), ptr_arg));
+                    continue;
+                }
+                if is_intercepted_tier_a_call(semantic, callee, interns, table, policy) {
+                    continue;
+                }
+                if let RCallee::Direct { link_name, .. } = callee {
+                    if let Some(cname) = interns.str(*link_name) {
+                        direct_callers
+                            .entry(JsName::new(cname.to_owned()))
+                            .or_default()
+                            .push((name.clone(), args.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if seeds.is_empty() {
+        return Err("native_vec_from_raw_parts_reachable set without JIR call site".to_owned());
+    }
+
+    let mut fn_indices: BTreeMap<JsName, FnBackwardIndex> = BTreeMap::new();
+    let mut visited: BTreeSet<(JsName, ValueId, Vec<u32>)> = BTreeSet::new();
+    let mut queue: VecDeque<(JsName, ValueId, Vec<u32>)> = VecDeque::new();
+    for (fname, ptr_v) in seeds {
+        let key = (fname, ptr_v, Vec::new());
+        if visited.insert(key.clone()) {
+            queue.push_back(key);
+        }
+    }
+
+    let mut steps = 0usize;
+    while let Some((fname, val, mut fpath)) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_WORKLIST_STATES {
+            return Err(format!("{fname}: backward audit exceeded state limit"));
+        }
+        let (Some(info), Some(Ok(func)), Some(interns)) = (
+            prov_info_map.get(&fname),
+            funcs.get(&fname),
+            table.get(&fname).and_then(|i| i.jir.interns()),
+        ) else {
+            return Err(format!("{fname}: missing JIR body during backward audit"));
+        };
+        let func: &Func = func.borrow();
+        let types = &interns.types;
+
+        if fpath.is_empty() && func.ty(val).is_some_and(|t| types.is_zst(t)) {
+            continue;
+        }
+
+        let idx_entry = fn_indices
+            .entry(fname.clone())
+            .or_insert_with(|| FnBackwardIndex::build(func, info, interns));
+
+        let Some(def_site) = idx_entry.defs.get(val.0 as usize).copied().flatten() else {
+            return Err(format!("{fname}: undefined value v{}", val.0));
+        };
+
+        let mut push_state = |next_fn: JsName, next_val: ValueId, next_path: Vec<u32>| {
+            let key = (next_fn, next_val, next_path);
+            if visited.insert(key.clone()) {
+                queue.push_back(key);
+            }
+        };
+
+        match def_site {
+            ValDefSite::Param(p_idx) => {
+                if is_external(&fname) {
+                    return Err(format!("{fname}: param {p_idx} on external/addr-taken fn"));
+                }
+                let Some(callers) = direct_callers.get(&fname) else {
+                    return Err(format!("{fname}: param {p_idx} has no direct callers"));
+                };
+                for (caller_name, caller_args) in callers {
+                    let Some(&arg) = caller_args.get(p_idx) else {
+                        return Err(format!(
+                            "{caller_name}: missing arg {p_idx} calling `{fname}`"
+                        ));
+                    };
+                    push_state(caller_name.clone(), arg, fpath.clone());
+                }
+            }
+            ValDefSite::BlockParam(target_b, p_idx) => {
+                let mut found_pred = false;
+                for &pred_b in &info.rpo_blocks {
+                    let Some(pblock) = func.blocks.get(pred_b) else {
+                        continue;
+                    };
+                    for (edge_target, edge_args) in pblock.term.edges() {
+                        if edge_target == target_b {
+                            found_pred = true;
+                            let Some(&arg) = edge_args.get(p_idx) else {
+                                return Err(format!("{fname}: missing block param arg {p_idx}"));
+                            };
+                            push_state(fname.clone(), arg, fpath.clone());
+                        }
+                    }
+                }
+                if !found_pred {
+                    return Err(format!(
+                        "{fname}: block param with no reachable predecessor"
+                    ));
+                }
+            }
+            ValDefSite::Op(b_id, op_idx) => {
+                let Some(op) = func.blocks.get(b_id).and_then(|b| b.op(op_idx)) else {
+                    return Err(format!("{fname}: missing op {op_idx}"));
+                };
+                match &op.kind {
+                    OpKind::Const(_) => {}
+                    OpKind::Copy(v) | OpKind::Move(v) => {
+                        push_state(fname, *v, fpath);
+                    }
+                    OpKind::Cast {
+                        kind:
+                            CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Transmute
+                            | CastKind::Subtype,
+                        v,
+                        from,
+                        to,
+                    } => {
+                        if fpath.is_empty()
+                            || types.peeled(*from) == types.peeled(*to)
+                            || (struct_def_and_single_field(types, *from).is_some_and(|(_, s)| s)
+                                && struct_def_and_single_field(types, *to).is_some_and(|(_, s)| s))
+                        {
+                            push_state(fname, *v, fpath);
+                        } else {
+                            return Err(format!(
+                                "{fname}: cast with non-empty field path ({:?})",
+                                op.kind
+                            ));
+                        }
+                    }
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l,
+                        ..
+                    } if fpath.is_empty() => {
+                        push_state(fname, *l, fpath);
+                    }
+                    OpKind::SliceView { ptr, .. } if fpath.is_empty() => {
+                        push_state(fname, *ptr, fpath);
+                    }
+                    OpKind::Intrinsic { name, args, .. } if fpath.is_empty() => {
+                        match interns.str(*name) {
+                            Some("offset" | "arith_offset" | "ptr_mask") => {
+                                let Some(&p) = args.first() else {
+                                    return Err(format!("{fname}: pointer intrinsic missing arg"));
+                                };
+                                push_state(fname, p, fpath);
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{fname}: unsupported intrinsic `{}`",
+                                    interns.str(*name).unwrap_or("?")
+                                ));
+                            }
+                        }
+                    }
+                    OpKind::Field { base, field, .. } => {
+                        if fpath.len() >= MAX_FIELD_DEPTH {
+                            return Err(format!("{fname}: field path depth limit exceeded"));
+                        }
+                        fpath.push(*field);
+                        push_state(fname, *base, fpath);
+                    }
+                    OpKind::Aggregate { ty, fields, .. } => {
+                        if let Some(f_idx) = fpath.pop() {
+                            let Some(&fv) = fields.get(f_idx as usize) else {
+                                return Err(format!("{fname}: aggregate missing field {f_idx}"));
+                            };
+                            push_state(fname, fv, fpath);
+                        } else if struct_def_and_single_field(types, *ty)
+                            .is_some_and(|(_, single)| single)
+                        {
+                            let mut non_zst = fields
+                                .iter()
+                                .copied()
+                                .filter(|f| func.ty(*f).is_none_or(|t| !types.is_zst(t)));
+                            let Some(only) = non_zst.next() else {
+                                continue;
+                            };
+                            if non_zst.next().is_some() {
+                                return Err(format!(
+                                    "{fname}: multi-non-zst aggregate with empty field path"
+                                ));
+                            }
+                            push_state(fname, only, fpath);
+                        } else {
+                            return Err(format!("{fname}: aggregate with empty field path"));
+                        }
+                    }
+                    OpKind::SetField { base, field, v, .. } => {
+                        if fpath.last() == Some(field) {
+                            fpath.pop();
+                            push_state(fname, *v, fpath);
+                        } else if !fpath.is_empty() {
+                            push_state(fname, *base, fpath);
+                        } else if func.ty(*base).is_some_and(|bt| {
+                            struct_def_and_single_field(types, bt).is_some_and(|(_, s)| s)
+                        }) {
+                            push_state(fname, *v, fpath);
+                        } else {
+                            return Err(format!("{fname}: SetField with empty field path"));
+                        }
+                    }
+                    OpKind::CellLoad(c) => {
+                        let ci = c.0 as usize;
+                        if info.cell_addr_escaped[ci] || idx_entry.cell_swapped[ci] {
+                            return Err(format!("{fname}: load from escaped/swapped cell c{ci}"));
+                        }
+                        if idx_entry.cell_writes[ci].is_empty() {
+                            return Err(format!("{fname}: load from unwritten cell c{ci}"));
+                        }
+                        for &wv in &idx_entry.cell_writes[ci] {
+                            push_state(fname.clone(), wv, fpath.clone());
+                        }
+                    }
+                    OpKind::Deref(ptr) => {
+                        if let Some(c) = info.cell_alias[ptr.0 as usize] {
+                            let ci = c.0 as usize;
+                            if info.cell_addr_escaped[ci] || idx_entry.cell_swapped[ci] {
+                                return Err(format!(
+                                    "{fname}: deref of escaped/swapped cell c{ci}"
+                                ));
+                            }
+                            if idx_entry.cell_writes[ci].is_empty() {
+                                return Err(format!("{fname}: deref of unwritten cell c{ci}"));
+                            }
+                            for &wv in &idx_entry.cell_writes[ci] {
+                                push_state(fname.clone(), wv, fpath.clone());
+                            }
+                        } else if let Some(v) = info.val_alias[ptr.0 as usize] {
+                            if info.val_addr_escaped[v.0 as usize] {
+                                return Err(format!("{fname}: deref of escaped value v{}", v.0));
+                            }
+                            push_state(fname, v, fpath);
+                        } else {
+                            return Err(format!("{fname}: deref of non-local pointer"));
+                        }
+                    }
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                        if fpath.is_empty() =>
+                    {
+                        // Handle `&raw mut **box_val` / `&(*ptr)[..]` where `path` has a single
+                        // `Proj::Deref`, preceded only by `Proj::Field` projections (e.g.
+                        // `ManuallyDrop<Box<[T]>>`), and followed only by slice/index projections.
+                        let Some(deref_pos) = path.iter().position(|p| matches!(p, Proj::Deref))
+                        else {
+                            return Err(format!("{fname}: local stack view without Deref"));
+                        };
+                        let before_ok = path[..deref_pos]
+                            .iter()
+                            .all(|p| matches!(p, Proj::Field { .. }));
+                        let after_ok = path[deref_pos + 1..].iter().all(|p| {
+                            matches!(
+                                p,
+                                Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. }
+                            )
+                        });
+                        if !before_ok || !after_ok || deref_pos > MAX_FIELD_DEPTH {
+                            return Err(format!("{fname}: complex view projection path"));
+                        }
+                        let mut next_path: Vec<u32> = Vec::with_capacity(deref_pos);
+                        for p in path[..deref_pos].iter().rev() {
+                            if let Proj::Field { field, .. } = p {
+                                next_path.push(*field);
+                            }
+                        }
+                        match root {
+                            Root::Value(rv) => {
+                                if info.val_addr_escaped[rv.0 as usize] {
+                                    return Err(format!(
+                                        "{fname}: view deref of escaped value v{}",
+                                        rv.0
+                                    ));
+                                }
+                                push_state(fname, *rv, next_path);
+                            }
+                            Root::Cell(c) => {
+                                let ci = c.0 as usize;
+                                if info.cell_addr_escaped[ci] || idx_entry.cell_swapped[ci] {
+                                    return Err(format!(
+                                        "{fname}: view deref of escaped/swapped cell c{ci}"
+                                    ));
+                                }
+                                if idx_entry.cell_writes[ci].is_empty() {
+                                    return Err(format!(
+                                        "{fname}: view deref of unwritten cell c{ci}"
+                                    ));
+                                }
+                                for &wv in &idx_entry.cell_writes[ci] {
+                                    push_state(fname.clone(), wv, next_path.clone());
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Call {
+                        callee, semantic, ..
+                    } => {
+                        let std_op = match semantic {
+                            CallSemantic::Standard(sop) => Some(*sop),
+                            _ => match callee {
+                                RCallee::Direct { link_name, .. } => {
+                                    item_std_op(interns.str(*link_name).and_then(|s| table.get(s)))
+                                }
+                                _ => None,
+                            },
+                        };
+                        if std_op.is_some_and(|sop| is_tier_a_ptr_producer(sop, policy)) {
+                            continue;
+                        }
+                        let RCallee::Direct { link_name, .. } = callee else {
+                            return Err(format!("{fname}: non-direct call produces ptr"));
+                        };
+                        let Some(cname) = interns.str(*link_name) else {
+                            return Err(format!("{fname}: missing callee link name"));
+                        };
+                        if is_raw_alloc_producer_shim(cname) {
+                            return Err(format!("{fname}: reaches raw alloc `{cname}`"));
+                        }
+                        let cjs = JsName::new(cname.to_owned());
+                        let (Some(cinfo), Some(Ok(cfunc))) =
+                            (prov_info_map.get(&cjs), funcs.get(&cjs))
+                        else {
+                            return Err(format!("{fname}: opaque callee `{cname}`"));
+                        };
+                        let cfunc: &Func = cfunc.borrow();
+                        for &cb_id in &cinfo.rpo_blocks {
+                            let Some(cblock) = cfunc.blocks.get(cb_id) else {
+                                continue;
+                            };
+                            if let RTerm::Return(Some(ret_v)) = &cblock.term {
+                                push_state(cjs.clone(), *ret_v, fpath.clone());
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(format!("{fname}: unsupported op producing ptr"));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3587,5 +4268,513 @@ mod tests {
             TypedHeapMode::Unregistered,
             "*mut u8 -> *mut bool with Top provenance must NOT stay Unregistered"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "four-case Tier-A isolation fixture test constructing full JIR tables inline"
+    )]
+    fn vec_from_raw_parts_and_non_mutating_expose_transmute_preserve_tier_a_and_fail_closed() {
+        use crate::analysis::heap::HeapPlan;
+        use mires_object::jir::semantic::ConstTree;
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            TierABoxNew,
+            RawAlloc,
+            NonMutatingExposeTransmute,
+            DerefedTransmute,
+        }
+
+        let run_case = |case: Case| {
+            let mut interns = Interns::new();
+            let s_raw_tbl = interns.intern_str("RawTbl");
+            let s_ptr_fld = interns.intern_str("ptr");
+            let s_cap_fld = interns.intern_str("cap");
+            let s_arc_inner = interns.intern_str("ArcInner");
+            let s_strong = interns.intern_str("strong");
+            let s_data = interns.intern_str("data");
+            let s_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+            let s_dealloc = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+            let s_box_new = interns.intern_str("alloc$alloc$mires_box_new$h1");
+            let s_from_raw = interns.intern_str("alloc$vec$mires_vec_from_raw_parts$h1");
+
+            let unit_ty = TypeId(1);
+            let u8_ty = TypeId(2);
+            let u32_ty = TypeId(3);
+            let ptr_u8 = TypeId(4);
+            let raw_tbl_ty = TypeId(5);
+            let ptr_raw_tbl = TypeId(6);
+            let arc_inner_ty = TypeId(7);
+            let ptr_arc_inner = TypeId(8);
+            let raw_tbl_def = DefinitionId {
+                crate_id: 50,
+                local_hash: 100,
+            };
+            let arc_inner_def = DefinitionId {
+                crate_id: 50,
+                local_hash: 101,
+            };
+
+            let mut raw_tbl_desc = make_desc(
+                raw_tbl_ty.0,
+                TypeKind::Adt {
+                    def: raw_tbl_def,
+                    args: Vec::new(),
+                    meta: AdtMeta::default(),
+                    kind: AdtKind::Struct {
+                        name: s_raw_tbl,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_ptr_fld),
+                                ty: ptr_u8,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_cap_fld),
+                                ty: u32_ty,
+                                offset: 4,
+                            },
+                        ],
+                    },
+                },
+                8,
+                true,
+            );
+            raw_tbl_desc.name = Some(s_raw_tbl);
+
+            let mut arc_inner_desc = make_desc(
+                arc_inner_ty.0,
+                TypeKind::Adt {
+                    def: arc_inner_def,
+                    args: Vec::new(),
+                    meta: AdtMeta::default(),
+                    kind: AdtKind::Struct {
+                        name: s_arc_inner,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_strong),
+                                ty: u32_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_data),
+                                ty: raw_tbl_ty,
+                                offset: 4,
+                            },
+                        ],
+                    },
+                },
+                8,
+                true,
+            );
+            arc_inner_desc.name = Some(s_arc_inner);
+
+            let mut ptr_u8_desc = make_desc(
+                ptr_u8.0,
+                TypeKind::RawPointer {
+                    pointee: u8_ty,
+                    mutable: true,
+                },
+                4,
+                false,
+            );
+            ptr_u8_desc.js.pointer_form = Some(PointerForm::Slot);
+
+            let mut ptr_raw_tbl_desc = make_desc(
+                ptr_raw_tbl.0,
+                TypeKind::RawPointer {
+                    pointee: raw_tbl_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            );
+            ptr_raw_tbl_desc.js.pointer_form = Some(PointerForm::Slot);
+
+            let mut ptr_arc_inner_desc = make_desc(
+                ptr_arc_inner.0,
+                TypeKind::RawPointer {
+                    pointee: arc_inner_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            );
+            ptr_arc_inner_desc.js.pointer_form = Some(PointerForm::Slot);
+
+            let types = TypeTable::from_vec(vec![
+                make_desc(unit_ty.0, TypeKind::Tuple(Vec::new()), 0, false),
+                make_desc(
+                    u8_ty.0,
+                    TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W8,
+                    },
+                    1,
+                    false,
+                ),
+                make_desc(
+                    u32_ty.0,
+                    TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    },
+                    4,
+                    false,
+                ),
+                ptr_u8_desc,
+                raw_tbl_desc,
+                ptr_raw_tbl_desc,
+                arc_inner_desc,
+                ptr_arc_inner_desc,
+            ]);
+            interns.types = types;
+
+            let vdef = |ty: TypeId| ValueDef {
+                ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            };
+
+            let mut ops = vec![
+                // v0 = const 16u32, v1 = const 8u32
+                Op {
+                    result: Some(ValueId(0)),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                },
+                Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                },
+                // v2 = __rust_alloc(16, 8) -> *mut u8
+                Op {
+                    result: Some(ValueId(2)),
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 1,
+                            },
+                            symbol: s_alloc,
+                        },
+                        args: vec![ValueId(0), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                },
+                // v3 = RawTbl { ptr: v2, cap: v0 }
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::Aggregate {
+                        ty: raw_tbl_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(2), ValueId(0)],
+                    },
+                },
+                // v4 = v3.ptr
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::Field {
+                        base: ValueId(3),
+                        variant: None,
+                        field: 0,
+                    },
+                },
+                // __rust_dealloc(v4, 16, 8)
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 2,
+                            },
+                            symbol: s_dealloc,
+                        },
+                        args: vec![ValueId(4), ValueId(0), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                },
+            ];
+            let mut values = vec![
+                vdef(u32_ty),
+                vdef(u32_ty),
+                vdef(ptr_u8),
+                vdef(raw_tbl_ty),
+                vdef(ptr_u8),
+            ];
+
+            match case {
+                Case::TierABoxNew => {
+                    // v5 = BoxNew(v0) -> *mut u8, then NativeVecFromRawParts(v5, v0, v0)
+                    ops.push(Op {
+                        result: Some(ValueId(5)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 10,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_box_new,
+                            },
+                            args: vec![ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                        },
+                    });
+                    ops.push(Op {
+                        result: Some(ValueId(6)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 11,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_from_raw,
+                            },
+                            args: vec![ValueId(5), ValueId(0), ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(
+                                StandardOperation::NativeVecFromRawParts,
+                            ),
+                        },
+                    });
+                    values.push(vdef(ptr_u8));
+                    values.push(vdef(unit_ty));
+                }
+                Case::RawAlloc => {
+                    // NativeVecFromRawParts(v2 [from __rust_alloc], v0, v0) => MUST fail closed
+                    ops.push(Op {
+                        result: Some(ValueId(5)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 11,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_from_raw,
+                            },
+                            args: vec![ValueId(2), ValueId(0), ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(
+                                StandardOperation::NativeVecFromRawParts,
+                            ),
+                        },
+                    });
+                    values.push(vdef(unit_ty));
+                }
+                Case::NonMutatingExposeTransmute | Case::DerefedTransmute => {
+                    // v5 = ArcInner { strong: v0, data: v3 }, v6 = &raw const v5,
+                    // v7 = Transmute(*const ArcInner -> *const RawTbl)
+                    ops.push(Op {
+                        result: Some(ValueId(5)),
+                        origin: OriginId(0),
+                        kind: OpKind::Aggregate {
+                            ty: arc_inner_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(0), ValueId(3)],
+                        },
+                    });
+                    ops.push(Op {
+                        result: Some(ValueId(6)),
+                        origin: OriginId(0),
+                        kind: OpKind::RawView {
+                            root: Root::Value(ValueId(5)),
+                            path: Vec::new(),
+                            mutable: false,
+                        },
+                    });
+                    ops.push(Op {
+                        result: Some(ValueId(7)),
+                        origin: OriginId(0),
+                        kind: OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(6),
+                            from: ptr_arc_inner,
+                            to: ptr_raw_tbl,
+                        },
+                    });
+                    values.push(vdef(arc_inner_ty));
+                    values.push(vdef(ptr_arc_inner));
+                    values.push(vdef(ptr_raw_tbl));
+                    if matches!(case, Case::NonMutatingExposeTransmute) {
+                        // v8 = v7 as usize (pure PointerExposeProvenance)
+                        ops.push(Op {
+                            result: Some(ValueId(8)),
+                            origin: OriginId(0),
+                            kind: OpKind::Cast {
+                                kind: CastKind::PointerExposeProvenance,
+                                v: ValueId(7),
+                                from: ptr_raw_tbl,
+                                to: u32_ty,
+                            },
+                        });
+                        values.push(vdef(u32_ty));
+                    } else {
+                        // v8 = *v7 (dereference of punned *const RawTbl => MUST fail closed)
+                        ops.push(Op {
+                            result: Some(ValueId(8)),
+                            origin: OriginId(0),
+                            kind: OpKind::Deref(ValueId(7)),
+                        });
+                        values.push(vdef(raw_tbl_ty));
+                    }
+                }
+            }
+
+            let entry_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 50,
+                    local_hash: 200,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                arguments: Vec::new(),
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            };
+            let func = Func {
+                item: entry_item,
+                sig: sig.clone(),
+                cells: IndexVec::new(),
+                values: IndexVec::from(values),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: Vec::new(),
+                    plain_ops: ops,
+                    term: RTerm::Return(None),
+                }]),
+            };
+
+            let name = JsName::new("entry".to_owned());
+            let body = Body::Function(FnBody {
+                item: entry_item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: sig,
+            });
+            let linkage = Linkage::rooted(name.clone());
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                name.clone(),
+                Some(entry_item),
+            )
+            .with_kind(ItemKind::Fn)
+            .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::StrId(0)),
+                std::sync::Arc::new(interns.clone()),
+            );
+            let mut table = BTreeMap::new();
+            table.insert(
+                name.clone(),
+                LinkItem {
+                    name: name.clone(),
+                    kind: ItemKind::Fn,
+                    crate_name: "app".to_owned(),
+                    debug_path: "app::entry".to_owned(),
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage,
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: AllocatorProvider::Default,
+                    jir,
+                },
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(name.clone(), Ok(func));
+            let native_bodies = BTreeMap::new();
+            let mut opts = Opts::default();
+            opts.optimizer = opts.optimizer.enabled();
+            opts.roots.push(name.as_str().to_owned());
+            let analysis = analyze_reachable_with_str_prov_and_pod_flat_ex(
+                &table,
+                &funcs,
+                &native_bodies,
+                &opts,
+                ByteViewPlan::RawByteDerefs,
+                false,
+                false,
+                None,
+            );
+            (
+                analysis,
+                interns,
+                raw_tbl_def,
+                arc_inner_def,
+                raw_tbl_ty,
+                arc_inner_ty,
+                u32_ty,
+            )
+        };
+
+        let (tier_a, interns, raw_tbl_def, _arc_def, raw_tbl_ty, arc_inner_ty, u32_ty) =
+            run_case(Case::TierABoxNew);
+        assert!(
+            tier_a.plan.typed_heap_enabled && tier_a.plan.native_vec_enabled,
+            "Vec::from_raw_parts receiving BoxNew alongside isolated RawTbl must preserve Tier-A"
+        );
+        let (raw_fail, ..) = run_case(Case::RawAlloc);
+        assert!(
+            !raw_fail.plan.typed_heap_enabled && !raw_fail.plan.native_vec_enabled,
+            "Vec::from_raw_parts receiving __rust_alloc must fail closed"
+        );
+        let (expose_ok, ..) = run_case(Case::NonMutatingExposeTransmute);
+        assert!(
+            expose_ok.plan.typed_heap_enabled,
+            "non-mutating Transmute + PointerExposeProvenance must preserve Tier-A"
+        );
+        let (deref_fail, ..) = run_case(Case::DerefedTransmute);
+        assert!(
+            !deref_fail.plan.typed_heap_enabled,
+            "dereferenced Transmute into isolated ADT must fail closed"
+        );
+
+        // Verify `ty_needs_field_box_tracking` distinguishes boxed, nested-boxed, and unboxed ADTs.
+        let mut plan = HeapPlan {
+            any_boxed: true,
+            all_adts_boxed: false,
+            all_non_adt_boxed: false,
+            boxed_defs: BTreeSet::from([raw_tbl_def]),
+            ..HeapPlan::default()
+        };
+        assert!(plan.ty_needs_field_box_tracking(&interns.types, raw_tbl_ty));
+        assert!(
+            plan.ty_needs_field_box_tracking(&interns.types, arc_inner_ty),
+            "parent containing boxed ADT by value must retain field tracking"
+        );
+        assert!(!plan.ty_needs_field_box_tracking(&interns.types, u32_ty));
+        plan.boxed_defs.clear();
+        assert!(!plan.ty_needs_field_box_tracking(&interns.types, raw_tbl_ty));
+        assert!(!plan.ty_needs_field_box_tracking(&interns.types, arc_inner_ty));
     }
 }

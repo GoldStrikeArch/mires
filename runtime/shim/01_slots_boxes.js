@@ -56,7 +56,10 @@ globalThis.__rt._boxes = {
     return v !== undefined && v.$b !== undefined && v.$b[v.$o] === k;
   },
   set(k, v) {
-    if (k !== null && (typeof k === "object" || typeof k === "function")) _box_set_obj(k, v);
+    if (k !== null && (typeof k === "object" || typeof k === "function")) {
+      if (_box_fb === null && k[_box_sym] === v) return this;
+      _box_set_obj(k, v);
+    }
     return this;
   },
   delete: (k) => {
@@ -163,8 +166,22 @@ globalThis.__rt._track_elem = (buf, idx, es) => {
 };
 
 globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
-  const v = typeof key === "string" && !_box_has.call(obj, key) ? undefined : obj[key];
-  if (obj !== null && typeof obj === "object" && globalThis.__rt._boxes !== null) {
+  if (obj === null || typeof obj !== "object") return obj[key];
+  const v = obj[key];
+  if (
+    parent === undefined &&
+    _box_fb === null &&
+    v !== null && typeof v === "object"
+  ) {
+    const cur = v[_box_sym];
+    if (cur !== undefined && cur.$b === obj && cur.$o === key && cur.$bo !== undefined) {
+      return v;
+    }
+  }
+  if (v !== undefined && typeof key === "string" && !_box_has.call(obj, key)) {
+    return undefined;
+  }
+  if (globalThis.__rt._boxes !== null) {
     if (parent !== undefined && parent !== null && typeof parent === "object" && parent.$b !== undefined) {
       const pcur = _box_fb === null ? obj[_box_sym] : _box_get_fb(obj);
       if (pcur === undefined || pcur.$b === undefined || pcur.$b[pcur.$o] !== obj) {
@@ -337,11 +354,9 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   if (p !== null && typeof p === "object") {
     const b = p.$b;
     if (b !== null && typeof b === "object" && typeof p.$o === "number" && p.$s === undefined) {
-      if (_has_exotic_blocks) return _slice_from_parts_slow(p, len, byte);
       if (
-        globalThis.__rt._bv !== null &&
-        byte !== undefined &&
-        (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))
+        (_has_views && b[globalThis.__rt._view_sym] !== undefined) ||
+        (byte !== undefined && (_has_exotic_blocks || (globalThis.__rt._bv !== null && p.$es !== undefined)))
       ) {
         return _slice_from_parts_slow(p, len, byte);
       }
@@ -434,7 +449,7 @@ function _slice_from_parts_slow(p, len, byte) {
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
 globalThis.__rt.sfp = (p, len) =>
   p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number" &&
-    !(_has_exotic_blocks)
+    (!_has_views || p.$b[globalThis.__rt._view_sym] === undefined)
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);
 

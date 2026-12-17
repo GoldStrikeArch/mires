@@ -235,7 +235,10 @@ globalThis.__rt._boxes = {
     return v !== undefined && v.$b !== undefined && v.$b[v.$o] === k;
   },
   set(k, v) {
-    if (k !== null && (typeof k === "object" || typeof k === "function")) _box_set_obj(k, v);
+    if (k !== null && (typeof k === "object" || typeof k === "function")) {
+      if (_box_fb === null && k[_box_sym] === v) return this;
+      _box_set_obj(k, v);
+    }
     return this;
   },
   delete: (k) => {
@@ -342,8 +345,22 @@ globalThis.__rt._track_elem = (buf, idx, es) => {
 };
 
 globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
-  const v = typeof key === "string" && !_box_has.call(obj, key) ? undefined : obj[key];
-  if (obj !== null && typeof obj === "object" && globalThis.__rt._boxes !== null) {
+  if (obj === null || typeof obj !== "object") return obj[key];
+  const v = obj[key];
+  if (
+    parent === undefined &&
+    _box_fb === null &&
+    v !== null && typeof v === "object"
+  ) {
+    const cur = v[_box_sym];
+    if (cur !== undefined && cur.$b === obj && cur.$o === key && cur.$bo !== undefined) {
+      return v;
+    }
+  }
+  if (v !== undefined && typeof key === "string" && !_box_has.call(obj, key)) {
+    return undefined;
+  }
+  if (globalThis.__rt._boxes !== null) {
     if (parent !== undefined && parent !== null && typeof parent === "object" && parent.$b !== undefined) {
       const pcur = _box_fb === null ? obj[_box_sym] : _box_get_fb(obj);
       if (pcur === undefined || pcur.$b === undefined || pcur.$b[pcur.$o] !== obj) {
@@ -516,11 +533,9 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   if (p !== null && typeof p === "object") {
     const b = p.$b;
     if (b !== null && typeof b === "object" && typeof p.$o === "number" && p.$s === undefined) {
-      if (_has_exotic_blocks) return _slice_from_parts_slow(p, len, byte);
       if (
-        globalThis.__rt._bv !== null &&
-        byte !== undefined &&
-        (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))
+        (_has_views && b[globalThis.__rt._view_sym] !== undefined) ||
+        (byte !== undefined && (_has_exotic_blocks || (globalThis.__rt._bv !== null && p.$es !== undefined)))
       ) {
         return _slice_from_parts_slow(p, len, byte);
       }
@@ -613,7 +628,7 @@ function _slice_from_parts_slow(p, len, byte) {
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
 globalThis.__rt.sfp = (p, len) =>
   p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number" &&
-    !(_has_exotic_blocks)
+    (!_has_views || p.$b[globalThis.__rt._view_sym] === undefined)
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);
 
@@ -1138,25 +1153,59 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
 // synthetic address or touching `_addrs`/`_live_addrs`/`FinalizationRegistry`.
 globalThis.__rt.ptr_align_mask = (p, size, mask) => {
   if (typeof p === "number") return p & mask;
-  if (
-    typeof p === "object" && p !== null &&
-    p.$pr === undefined && p.$f === undefined &&
-    p.$bo === undefined && p.$ps === undefined &&
-    p.$s === undefined && p.$es === undefined && p.$w === undefined
-  ) {
-    const buf = p.$b, off = p.$o;
+  if (typeof p === "object" && p !== null) {
     if (
-      typeof off === "number" &&
-      typeof buf === "object" && buf !== null &&
-      (!_has_views || buf[globalThis.__rt._view_sym] === undefined) &&
-      (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined) &&
-      (!Array.isArray(buf) ||
-        (!(_has_dangling && buf.length === 0) &&
-          !(_has_boxed && buf.length === 1 && globalThis.__rt._boxed.has(buf))))
+      p.$pr === undefined && p.$f === undefined &&
+      p.$bo === undefined && p.$ps === undefined &&
+      p.$s === undefined && p.$es === undefined && p.$w === undefined
     ) {
-      const blk = globalThis.__rt._blk_get(buf);
-      if (blk === undefined || blk.typed === undefined || buf === blk.typed || blk.hdr !== undefined) {
-        return (off * size) & mask;
+      const buf = p.$b, off = p.$o;
+      if (
+        typeof off === "number" &&
+        typeof buf === "object" && buf !== null &&
+        (!_has_views || buf[globalThis.__rt._view_sym] === undefined) &&
+        (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined) &&
+        (!Array.isArray(buf) ||
+          (!(_has_dangling && buf.length === 0) &&
+            !(_has_boxed && buf.length === 1 && globalThis.__rt._boxed.has(buf))))
+      ) {
+        const blk = globalThis.__rt._blk_get(buf);
+        if (blk === undefined || blk.typed === undefined || buf === blk.typed || blk.hdr !== undefined) {
+          return (off * size) & mask;
+        }
+      } else if (
+        buf === undefined && off === undefined &&
+        (!_has_views || p[globalThis.__rt._view_sym] === undefined) &&
+        (globalThis.__rt._element_view_of === null || !globalThis.__rt._element_view_of.has(p)) &&
+        (!_has_dangling || !Array.isArray(p) || p.length !== 0) &&
+        globalThis.__rt._boxes !== null
+      ) {
+        // Live bare JS object (e.g. `ArcInner` in `Weak::is_dangling`): resolve its single
+        // enclosing slot directly instead of recursing through `_addr_resolve`.
+        const slot = globalThis.__rt._boxes.get(p);
+        if (
+          slot !== undefined &&
+          slot.$pr === undefined && slot.$f === undefined &&
+          slot.$bo === undefined && slot.$ps === undefined &&
+          slot.$s === undefined && slot.$es === undefined && slot.$w === undefined &&
+          typeof slot.$o === "number" &&
+          typeof slot.$b === "object" && slot.$b !== null &&
+          (!_has_views || slot.$b[globalThis.__rt._view_sym] === undefined) &&
+          (!_has_dangling || !Array.isArray(slot.$b) || slot.$b.length !== 0)
+        ) {
+          const sbuf = slot.$b;
+          const isBoxed = _has_boxed && Array.isArray(sbuf) && sbuf.length === 1 && globalThis.__rt._boxed.has(sbuf);
+          if (isBoxed && slot.$o === 0) {
+            return 0;
+          }
+          if (!isBoxed && globalThis.__rt._boxes.get(sbuf) === undefined) {
+            const blk = globalThis.__rt._blk_get(sbuf);
+            if (blk === undefined || blk.typed === undefined || sbuf === blk.typed || blk.hdr !== undefined) {
+              const step = blk !== undefined ? blk.es : size;
+              return (slot.$o * step) & mask;
+            }
+          }
+        }
       }
     }
   }
@@ -4797,7 +4846,38 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
 // Aliasing byte views over wider scalar buffers (`u16/i16/u32/i32/u64/i64/u128/i128/f32/f64/char`).
 globalThis.__rt._byte_views = new WeakMap();
 globalThis.__rt._prefix_byte_views = new WeakMap();
-globalThis.__rt._byte_view_of = new WeakMap();
+// Symbol-backed metadata for byte views avoids a mutual WeakMap ephemeron cycle
+// between `_byte_views` (`buf -> Map -> view`) and `_byte_view_of` (`view -> { buf }`).
+const _bv_info_sym = Symbol("mires.bv_info");
+let _bv_info_fb = null;
+globalThis.__rt._byte_view_of = {
+  get: (k) => {
+    if (k === null || typeof k !== "object") return undefined;
+    const v = k[_bv_info_sym];
+    if (v !== undefined) return v;
+    return _bv_info_fb !== null ? _bv_info_fb.get(k) : undefined;
+  },
+  has: (k) => {
+    if (k === null || typeof k !== "object") return false;
+    if (k[_bv_info_sym] !== undefined) return true;
+    return _bv_info_fb !== null && _bv_info_fb.has(k);
+  },
+  set(k, v) {
+    if (k !== null && typeof k === "object") {
+      try {
+        Object.defineProperty(k, _bv_info_sym, {
+          value: v,
+          writable: true,
+          configurable: true,
+        });
+      } catch (_) {
+        if (_bv_info_fb === null) _bv_info_fb = new WeakMap();
+        _bv_info_fb.set(k, v);
+      }
+    }
+    return this;
+  },
+};
 let _has_byte_views = false;
 globalThis.__rt._cl_of = new WeakMap();
 globalThis.__rt._prefix_of = new WeakMap();
@@ -4929,6 +5009,7 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps, bo) => {
   view = new Proxy([], {
     get(target, prop, receiver) {
       if (prop === vs) return 1;
+      if (prop === _bv_info_sym) return target[_bv_info_sym];
       if (typeof prop === "string") {
         if (prop === "length") return single ? size : buf.length * size;
         const idx = parseIdx(prop);
@@ -9832,15 +9913,15 @@ const _bstr_utf8_to_latin1 =
     ? (s) => Buffer.from(s, "utf8").toString("latin1")
     : null;
 
-// _bstr_is_ascii(s): fast ASCII predicate. Strings <= 128 code units run a
+// _bstr_is_ascii(s): fast ASCII predicate. Short strings <= 16 code units run a
 // branchless 4-way unrolled bitwise-OR loop over `charCodeAt` (every UTF-16
 // code unit lies in 0..=0xFFFF, so bit 31 is never set and `o < 128` iff every
-// unit is <= 0x7F), avoiding JIT->RegExp C++ transitions; longer strings use
+// unit is <= 0x7F), avoiding JIT->C++ call overhead; longer strings use
 // `Buffer.byteLength(s, "utf8") === s.length` when `Buffer` is available
 // (exact for all UTF-16 including lone surrogates) or the engine's regexp scan.
 globalThis.__rt._bstr_is_ascii = (s) => {
   const n = s.length;
-  if (n <= 128) {
+  if (n <= 16) {
     let o = 0;
     let i = 0;
     const n4 = n & ~3;
@@ -10156,11 +10237,11 @@ function _bsub_set(k, v, child) {
   _bsub_i = (_bsub_i + 1) & 3;
 }
 function _bsub_put(k, v, child) {
-  if (k === _bsub_k0) { _bsub_v0 = v; return; }
-  if (k === _bsub_k1) { _bsub_v1 = v; return; }
-  if (k === _bsub_k2) { _bsub_v2 = v; return; }
-  if (k === _bsub_k3) { _bsub_v3 = v; return; }
-  if (k === _bsub_k4) { _bsub_v4 = v; return; }
+  if (k === _bsub_k0) { _bsub_k0 = k; _bsub_v0 = v; return; }
+  if (k === _bsub_k1) { _bsub_k1 = k; _bsub_v1 = v; return; }
+  if (k === _bsub_k2) { _bsub_k2 = k; _bsub_v2 = v; return; }
+  if (k === _bsub_k3) { _bsub_k3 = k; _bsub_v3 = v; return; }
+  if (k === _bsub_k4) { _bsub_k4 = k; _bsub_v4 = v; return; }
   _bsub_set(k, v, child);
 }
 
@@ -10176,7 +10257,7 @@ globalThis.__rt.bstr_bytes = (s) => {
   if (n === 0) return _bstr_empty;
   if (n > 64) return _bstr_bytes_long(s, n);
   const h = (n ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(n >> 1) * 17) ^ (s.charCodeAt(n - 1) * 7)) & 255;
-  if (_bshort_k[h] === s) return _bshort_v[h];
+  if (_bshort_k[h] === s) { _bshort_k[h] = s; return _bshort_v[h]; }
   const memo = globalThis.__rt._bstr_memo;
   let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
   if (record !== undefined) {
@@ -10219,11 +10300,11 @@ globalThis.__rt.bstr_bytes = (s) => {
 };
 function _bstr_bytes_long(s, n) {
   if (_bsub_k0 !== "") {
-    if (s === _bsub_k0) return _bsub_v0;
-    if (s === _bsub_k1) return _bsub_v1;
-    if (s === _bsub_k2) return _bsub_v2;
-    if (s === _bsub_k3) return _bsub_v3;
-    if (s === _bsub_k4) return _bsub_v4;
+    if (s === _bsub_k0) { _bsub_k0 = s; return _bsub_v0; }
+    if (s === _bsub_k1) { _bsub_k1 = s; return _bsub_v1; }
+    if (s === _bsub_k2) { _bsub_k2 = s; return _bsub_v2; }
+    if (s === _bsub_k3) { _bsub_k3 = s; return _bsub_v3; }
+    if (s === _bsub_k4) { _bsub_k4 = s; return _bsub_v4; }
   }
   const memo = globalThis.__rt._bstr_memo;
   let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
@@ -10279,14 +10360,15 @@ function _bstr_sub_propagate(s, start, sub, buf) {
       if (sn === 0 || !_bshort_dirty) return;
       const h = (sn ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(sn >> 1) * 17) ^ (s.charCodeAt(sn - 1) * 7)) & 255;
       if (_bshort_k[h] !== s) return;
+      _bshort_k[h] = s;
       parent = _bshort_v[h];
     } else {
       if (_bsub_k0 !== "") {
-        if (s === _bsub_k0) parent = _bsub_v0;
-        else if (s === _bsub_k1) parent = _bsub_v1;
-        else if (s === _bsub_k2) parent = _bsub_v2;
-        else if (s === _bsub_k3) parent = _bsub_v3;
-        else if (s === _bsub_k4) parent = _bsub_v4;
+        if (s === _bsub_k0) { _bsub_k0 = s; parent = _bsub_v0; }
+        else if (s === _bsub_k1) { _bsub_k1 = s; parent = _bsub_v1; }
+        else if (s === _bsub_k2) { _bsub_k2 = s; parent = _bsub_v2; }
+        else if (s === _bsub_k3) { _bsub_k3 = s; parent = _bsub_v3; }
+        else if (s === _bsub_k4) { _bsub_k4 = s; parent = _bsub_v4; }
       }
       if (parent === undefined) {
         const map = globalThis.__rt._bstr_memo.map;
@@ -14723,6 +14805,40 @@ globalThis.__rt.nv_reserve_f64 = (v, used, add, minCap, exact, maxElems) => {
   if (old > 0) nb.set(v.buf);
   v.buf = nb;
 };
+// Bijective lossless UTF-16 key encoder for native JS Map/Set over `&[u16]` / `Vec<u16>`.
+globalThis.__rt.u16_key = (buf, off, len) => {
+  if (len <= 0) return "";
+  if (len <= 8) {
+    switch (len) {
+      case 1: return String.fromCharCode(buf[off]);
+      case 2: return String.fromCharCode(buf[off], buf[off + 1]);
+      case 3: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2]);
+      case 4: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
+      case 5: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4]);
+      case 6: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5]);
+      case 7: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5], buf[off + 6]);
+      default: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+    }
+  }
+  if (buf instanceof Uint16Array) {
+    if (len <= 4096) return String.fromCharCode.apply(null, buf.subarray(off, off + len));
+    let out = "";
+    for (let at = 0; at < len; at += 4096) {
+      const end = at + 4096 < len ? at + 4096 : len;
+      out += String.fromCharCode.apply(null, buf.subarray(off + at, off + end));
+    }
+    return out;
+  }
+  let out = "";
+  for (let at = 0; at < len; at += 1024) {
+    const end = at + 1024 < len ? at + 1024 : len;
+    const chunk = new Array(end - at);
+    for (let i = 0; i < chunk.length; i++) chunk[i] = buf[off + at + i];
+    out += String.fromCharCode.apply(null, chunk);
+  }
+  return out;
+};
+
 
 // Std-support helpers. Append below, do not reorder.
 globalThis.__rt._unwind_panic = true;
@@ -15495,6 +15611,11 @@ globalThis.__rt._w2_enable = (() => {
   const W2_MAX_BYTES = 1073741824; // 1 GiB linear cap (fits safely below 2 GiB)
   const STACK_TOP = 65536; // 64 KiB shadow stack at [64, 65536)
   const STACK_MIN = 64;
+  const HDR_MAGIC = 0x57320000 | 0; // "W2" tag in high 16 bits; low 16 bits hold backPad (0 or 8)
+  const HDR_MASK = -65536; // 0xFFFF0000 | 0
+  const CLASS_SIZES = new Int32Array([
+    16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096,
+  ]);
 
   let ab = null;
   let u8 = null;
@@ -15508,9 +15629,10 @@ globalThis.__rt._w2_enable = (() => {
   let dv = null;
 
   let top = STACK_TOP;
+  let dirtyTop = STACK_TOP;
   let sp = STACK_TOP;
-  const live = new Map(); // off -> size
-  const free = []; // sorted disjoint [off, size]
+  // 15 segregated O(1) bins (16..4096B) + bin 15 (>4096B); intrusive `next`/`size` in `i32`.
+  const bins = new Int32Array(16);
   const handles = [undefined];
   const hfree = [];
 
@@ -15526,8 +15648,12 @@ globalThis.__rt._w2_enable = (() => {
     f64 = new Float64Array(nextAb);
     dv = new DataView(nextAb);
     w2.u8 = u8;
+    w2.i8 = i8;
+    w2.i16 = i16;
+    w2.u16 = u16;
     w2.i32 = i32;
     w2.u32 = u32;
+    w2.f32 = f32;
     w2.f64 = f64;
     w2.dv = dv;
   };
@@ -15560,126 +15686,239 @@ globalThis.__rt._w2_enable = (() => {
     bindBuffer(nextAb);
   };
 
-  const insertFree = (off, size) => {
-    if (size <= 0) return;
-    let lo = 0;
-    let hi = free.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (free[mid][0] < off) lo = mid + 1;
-      else hi = mid;
+  const allocClass = (total) => {
+    if (total <= 64) {
+      if (total <= 24) return total <= 16 ? 0 : 1;
+      if (total <= 32) return 2;
+      return total <= 48 ? 3 : 4;
     }
-    if (lo > 0 && free[lo - 1][0] + free[lo - 1][1] === off) {
-      free[lo - 1][1] += size;
-      if (lo < free.length && free[lo - 1][0] + free[lo - 1][1] === free[lo][0]) {
-        free[lo - 1][1] += free[lo][1];
-        free.splice(lo, 1);
+    if (total <= 512) {
+      if (total <= 128) return total <= 96 ? 5 : 6;
+      if (total <= 256) return total <= 192 ? 7 : 8;
+      return total <= 384 ? 9 : 10;
+    }
+    if (total <= 1024) return total <= 768 ? 11 : 12;
+    if (total <= 4096) return total <= 2048 ? 13 : 14;
+    return 15;
+  };
+
+  const freeClass = (total) => {
+    if (total > 4096) return 15;
+    if (total < 64) {
+      if (total < 32) return total < 24 ? 0 : 1;
+      return total < 48 ? 2 : 3;
+    }
+    if (total < 512) {
+      if (total < 128) return total < 96 ? 4 : 5;
+      if (total < 256) return total < 192 ? 6 : 7;
+      return total < 384 ? 8 : 9;
+    }
+    if (total < 1024) return total < 768 ? 10 : 11;
+    if (total < 2048) return 12;
+    return total < 4096 ? 13 : 14;
+  };
+
+  const pushFree = (blk, size) => {
+    while (size >= 16) {
+      if (blk + size === top) {
+        top = blk;
+        return;
       }
-      if (free[free.length - 1][0] + free[free.length - 1][1] === top) {
-        top = free.pop()[0];
+      const cls = freeClass(size);
+      if (cls < 15) {
+        const clsSz = CLASS_SIZES[cls];
+        const rem = size - clsSz;
+        if (rem >= 16) {
+          i32[blk >>> 2] = bins[cls];
+          i32[(blk + 4) >>> 2] = clsSz;
+          bins[cls] = blk;
+          blk += clsSz;
+          size = rem;
+          continue;
+        }
       }
+      i32[blk >>> 2] = bins[cls];
+      i32[(blk + 4) >>> 2] = size;
+      bins[cls] = blk;
       return;
     }
-    if (lo < free.length && off + size === free[lo][0]) {
-      free[lo][0] = off;
-      free[lo][1] += size;
-      if (free[free.length - 1][0] + free[free.length - 1][1] === top) {
-        top = free.pop()[0];
-      }
-      return;
-    }
-    if (off + size === top) {
-      top = off;
-      return;
-    }
-    free.splice(lo, 0, [off, size]);
   };
 
   const allocRaw = (size, align, zeroed) => {
     ensureInit();
-    const a = align > 1 ? align : 1;
+    const a = align > 8 ? align : 8;
     if ((a & (a - 1)) !== 0 || a > 268435456) {
       throw globalThis.__rt.abort_error(
         new Error("mires: World-2 allocation alignment must be a power of two <= 256 MiB"),
       );
     }
     const sz = size > 0 ? size : 1;
-    const mask = a - 1;
-    for (let idx = 0; idx < free.length; idx++) {
-      const ext = free[idx];
-      const extStart = ext[0];
-      const extEnd = extStart + ext[1];
-      const aligned = (extStart + mask) & ~mask;
-      if (aligned >= extStart && aligned + sz <= extEnd) {
-        const lead = aligned - extStart;
-        const trail = extEnd - (aligned + sz);
-        if (lead > 0 && trail > 0) {
-          ext[1] = lead;
-          free.splice(idx + 1, 0, [aligned + sz, trail]);
-        } else if (lead > 0) {
-          ext[1] = lead;
-        } else if (trail > 0) {
-          ext[0] = aligned + sz;
-          ext[1] = trail;
-        } else {
-          free.splice(idx, 1);
+    const pay = (sz + 7) & ~7;
+    const minTotal = pay + 8;
+
+    // Fast path: align <= 8 and small/medium size class (O(1) segregated LIFO bin pop).
+    if (a === 8) {
+      const cls = allocClass(minTotal);
+      if (cls < 15) {
+        const blk = bins[cls];
+        if (blk !== 0) {
+          bins[cls] = i32[blk >>> 2];
+          const blkSz = i32[(blk + 4) >>> 2];
+          i32[blk >>> 2] = blkSz | 1;
+          i32[(blk + 4) >>> 2] = HDR_MAGIC;
+          const aligned = blk + 8;
+          if (zeroed) u8.fill(0, aligned, aligned + pay);
+          return (W2_BASE + aligned) >>> 0;
         }
-        if (zeroed) u8.fill(0, aligned, aligned + sz);
-        live.set(aligned, sz);
+        const clsSz = CLASS_SIZES[cls];
+        const blkOff = top;
+        const end = blkOff + clsSz;
+        grow(end);
+        top = end;
+        const aligned = blkOff + 8;
+        if (zeroed && aligned < dirtyTop) {
+          u8.fill(0, aligned, end < dirtyTop ? end : dirtyTop);
+        }
+        if (end > dirtyTop) dirtyTop = end;
+        i32[blkOff >>> 2] = clsSz | 1;
+        i32[(blkOff + 4) >>> 2] = HDR_MAGIC;
         return (W2_BASE + aligned) >>> 0;
       }
     }
-    const aligned = (top + mask) & ~mask;
-    const lead = aligned - top;
-    const end = aligned + sz;
+
+    // Large or over-aligned allocation: search bin 15 first for first-fit with alignment.
+    const mask = a - 1;
+    let prev = 0;
+    let cur = bins[15];
+    while (cur !== 0) {
+      const next = i32[cur >>> 2];
+      const curSz = i32[(cur + 4) >>> 2];
+      const curEnd = cur + curSz;
+      const aligned = (cur + 8 + mask) & ~mask;
+      if (aligned >= cur + 8 && aligned + pay <= curEnd) {
+        if (prev === 0) bins[15] = next;
+        else i32[prev >>> 2] = next;
+        let lead = (aligned - 8) - cur;
+        let blk = cur;
+        let backPad = 0;
+        if (lead >= 16) {
+          pushFree(cur, lead);
+          blk = aligned - 8;
+        } else if (lead === 8) {
+          backPad = 8;
+        }
+        const usedEnd = aligned + pay;
+        const trail = curEnd - usedEnd;
+        let total = usedEnd - blk;
+        if (trail >= 16) {
+          pushFree(usedEnd, trail);
+        } else if (trail > 0) {
+          total += trail;
+        }
+        i32[(aligned - 8) >>> 2] = total | 1;
+        i32[(aligned - 4) >>> 2] = HDR_MAGIC | backPad;
+        if (zeroed) u8.fill(0, aligned, aligned + pay);
+        return (W2_BASE + aligned) >>> 0;
+      }
+      prev = cur;
+      cur = next;
+    }
+
+    // Bump allocation from `top`.
+    const aligned = (top + 8 + mask) & ~mask;
+    const lead = (aligned - 8) - top;
+    const cls = a === 8 ? 15 : allocClass(minTotal);
+    const totalPay = a === 8 && cls < 15 ? CLASS_SIZES[cls] - 8 : pay;
+    const end = aligned + totalPay;
     grow(end);
-    if (lead > 0) insertFree(top, lead);
+    let blk = top;
+    let backPad = 0;
+    if (lead >= 16) {
+      pushFree(top, lead);
+      blk = aligned - 8;
+    } else if (lead === 8) {
+      backPad = 8;
+    }
     top = end;
-    // Virgin high-water bytes in a fresh fixed ArrayBuffer are already 0-filled.
-    live.set(aligned, sz);
+    if (zeroed && aligned < dirtyTop) {
+      u8.fill(0, aligned, end < dirtyTop ? end : dirtyTop);
+    }
+    if (end > dirtyTop) dirtyTop = end;
+    const total = end - blk;
+    i32[(aligned - 8) >>> 2] = total | 1;
+    i32[(aligned - 4) >>> 2] = HDR_MAGIC | backPad;
     return (W2_BASE + aligned) >>> 0;
   };
 
   const deallocRaw = (addr, _size, _align) => {
     const off = addr & W2_MASK;
-    const recSize = live.get(off);
-    if (recSize === undefined) {
+    if (ab === null || off < STACK_TOP + 8 || off >= top || (off & 7) !== 0) {
       throw globalThis.__rt.abort_error(
         new Error("mires: World-2 dealloc of a pointer that does not name a live allocation"),
       );
     }
-    live.delete(off);
-    insertFree(off, recSize);
+    const hdrIdx = (off - 8) >>> 2;
+    const hdr0 = i32[hdrIdx];
+    const hdr1 = i32[hdrIdx + 1];
+    if ((hdr0 & 1) === 0 || (hdr1 & HDR_MASK) !== HDR_MAGIC) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 dealloc of a pointer that does not name a live allocation"),
+      );
+    }
+    const total = hdr0 & ~1;
+    const backPad = hdr1 & 0xffff;
+    const blk = off - 8 - backPad;
+    i32[hdrIdx] = 0;
+    i32[hdrIdx + 1] = 0;
+    pushFree(blk, total);
   };
 
   const reallocRaw = (addr, oldSize, align, newSize) => {
     const off = addr & W2_MASK;
-    const recSize = live.get(off);
-    if (recSize === undefined) {
+    if (ab === null || off < STACK_TOP + 8 || off >= top || (off & 7) !== 0) {
       throw globalThis.__rt.abort_error(
         new Error("mires: World-2 realloc of a pointer that does not name a live allocation"),
       );
     }
+    const hdrIdx = (off - 8) >>> 2;
+    const hdr0 = i32[hdrIdx];
+    const hdr1 = i32[hdrIdx + 1];
+    if ((hdr0 & 1) === 0 || (hdr1 & HDR_MASK) !== HDR_MAGIC) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 realloc of a pointer that does not name a live allocation"),
+      );
+    }
+    const total = hdr0 & ~1;
+    const backPad = hdr1 & 0xffff;
+    const blk = off - 8 - backPad;
+    const avail = total - 8 - backPad;
     const req = newSize > 0 ? newSize : 1;
-    if (req <= recSize) {
-      live.set(off, req);
-      if (recSize > req) insertFree(off + req, recSize - req);
+    const reqPay = (req + 7) & ~7;
+    if (reqPay <= avail) {
+      if (blk + total === top && avail - reqPay >= 64) {
+        const newTotal = backPad + 8 + reqPay;
+        top = blk + newTotal;
+        i32[hdrIdx] = newTotal | 1;
+      }
       return addr >>> 0;
     }
-    if (off + recSize === top) {
-      const nextEnd = off + req;
+    if (blk + total === top) {
+      const newTotal = backPad + 8 + reqPay;
+      const nextEnd = blk + newTotal;
       grow(nextEnd);
       top = nextEnd;
-      live.set(off, req);
+      if (nextEnd > dirtyTop) dirtyTop = nextEnd;
+      i32[hdrIdx] = newTotal | 1;
       return addr >>> 0;
     }
     const nextAddr = allocRaw(req, align, false);
     const nextOff = nextAddr & W2_MASK;
     const copyLen = oldSize < req ? oldSize : req;
-    const bounded = copyLen < recSize ? copyLen : recSize;
+    const bounded = copyLen < avail ? copyLen : avail;
     if (bounded > 0) u8.copyWithin(nextOff, off, off + bounded);
-    live.delete(off);
-    insertFree(off, recSize);
+    i32[hdrIdx] = 0;
+    i32[hdrIdx + 1] = 0;
+    pushFree(blk, total);
     return nextAddr;
   };
 
@@ -15786,8 +16025,12 @@ globalThis.__rt._w2_enable = (() => {
     active: false,
     all_raw: false,
     u8: null,
+    i8: null,
+    i16: null,
+    u16: null,
     i32: null,
     u32: null,
+    f32: null,
     f64: null,
     dv: null,
     alloc: (size, align) => allocRaw(size, align, false),

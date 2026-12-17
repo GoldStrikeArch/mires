@@ -14,6 +14,8 @@ members = [
     "bench_rustfft",
     "bench_sqlparser",
     "bench_chacha20poly1305",
+    "bench_dioxus",
+    "bench_leptos",
     "bench_native",
 ]
 

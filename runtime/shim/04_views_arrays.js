@@ -920,7 +920,38 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
 // Aliasing byte views over wider scalar buffers (`u16/i16/u32/i32/u64/i64/u128/i128/f32/f64/char`).
 globalThis.__rt._byte_views = new WeakMap();
 globalThis.__rt._prefix_byte_views = new WeakMap();
-globalThis.__rt._byte_view_of = new WeakMap();
+// Symbol-backed metadata for byte views avoids a mutual WeakMap ephemeron cycle
+// between `_byte_views` (`buf -> Map -> view`) and `_byte_view_of` (`view -> { buf }`).
+const _bv_info_sym = Symbol("mires.bv_info");
+let _bv_info_fb = null;
+globalThis.__rt._byte_view_of = {
+  get: (k) => {
+    if (k === null || typeof k !== "object") return undefined;
+    const v = k[_bv_info_sym];
+    if (v !== undefined) return v;
+    return _bv_info_fb !== null ? _bv_info_fb.get(k) : undefined;
+  },
+  has: (k) => {
+    if (k === null || typeof k !== "object") return false;
+    if (k[_bv_info_sym] !== undefined) return true;
+    return _bv_info_fb !== null && _bv_info_fb.has(k);
+  },
+  set(k, v) {
+    if (k !== null && typeof k === "object") {
+      try {
+        Object.defineProperty(k, _bv_info_sym, {
+          value: v,
+          writable: true,
+          configurable: true,
+        });
+      } catch (_) {
+        if (_bv_info_fb === null) _bv_info_fb = new WeakMap();
+        _bv_info_fb.set(k, v);
+      }
+    }
+    return this;
+  },
+};
 let _has_byte_views = false;
 globalThis.__rt._cl_of = new WeakMap();
 globalThis.__rt._prefix_of = new WeakMap();
@@ -1052,6 +1083,7 @@ globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps, bo) => {
   view = new Proxy([], {
     get(target, prop, receiver) {
       if (prop === vs) return 1;
+      if (prop === _bv_info_sym) return target[_bv_info_sym];
       if (typeof prop === "string") {
         if (prop === "length") return single ? size : buf.length * size;
         const idx = parseIdx(prop);

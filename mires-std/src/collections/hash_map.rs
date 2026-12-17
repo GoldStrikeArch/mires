@@ -1,8 +1,10 @@
-//! Pure-Rust open-addressing `HashMap<K, V, S = RandomState>`, `RandomState`,
-//! `DefaultHasher` (SipHash-1-3), and the full `Entry` / iterator API.
+//! Pure-Rust dense SoA open-addressing `HashMap<K, V, S = RandomState>`, `RandomState`,
+//! `DefaultHasher`, and the full `Entry` / iterator API.
 //!
-//! Implemented entirely in safe Rust without raw-pointer byte punning or SIMD
-//! control-byte tricks so it lowers cleanly through `mires`'s JIR value model.
+//! Stores probe control bytes (`Vec<u8>`), slot-to-entry indices (`Vec<u32>`), cached 32-bit
+//! hashes (`Vec<u32>`), dense keys (`Vec<K>`), and dense values (`Vec<V>`) in parallel arrays
+//! without `unsafe` or boxed `Slot<K, V>` enum objects, so `mires` lowers the table to flat
+//! `TypedArray` / SoA columns with O(len) dense iteration and zero key/value movement on rehash.
 
 use crate::borrow::Borrow;
 use crate::cell::Cell;
@@ -14,30 +16,14 @@ use crate::ops::Index;
 use crate::vec::Vec;
 
 const MIN_CAPACITY: usize = 8;
-
-type Lane = (u32, u32);
-
-#[inline(always)]
-fn add64((al, ah): Lane, (bl, bh): Lane) -> Lane {
-    let lo = al.wrapping_add(bl);
-    let hi = ah.wrapping_add(bh).wrapping_add(u32::from(lo < al));
-    (lo, hi)
-}
+const MAX_TABLE_CAP: usize = 1 << 30;
+const CTRL_EMPTY: u8 = 0;
+const CTRL_TOMBSTONE: u8 = 1;
+const CTRL_OCCUPIED_BIT: u8 = 0x80;
 
 #[inline(always)]
-fn xor64((al, ah): Lane, (bl, bh): Lane) -> Lane {
-    (al ^ bl, ah ^ bh)
-}
-
-#[inline(always)]
-fn rotl64((lo, hi): Lane, n: u32) -> Lane {
-    let inv = 32 - n;
-    ((lo << n) | (hi >> inv), (hi << n) | (lo >> inv))
-}
-
-#[inline(always)]
-fn rotl32((lo, hi): Lane) -> Lane {
-    (hi, lo)
+const fn ctrl_tag(hash: u32) -> u8 {
+    CTRL_OCCUPIED_BIT | ((hash >> 25) as u8)
 }
 
 #[inline(always)]
@@ -49,36 +35,18 @@ fn read_le_u32(bytes: &[u8], i: usize) -> u32 {
 }
 
 #[inline(always)]
-fn sip_round(mut v0: Lane, mut v1: Lane, mut v2: Lane, mut v3: Lane) -> (Lane, Lane, Lane, Lane) {
-    v0 = add64(v0, v1);
-    v1 = xor64(rotl64(v1, 13), v0);
-    v0 = rotl32(v0);
-    v2 = add64(v2, v3);
-    v3 = xor64(rotl64(v3, 16), v2);
-    v0 = add64(v0, v3);
-    v3 = xor64(rotl64(v3, 21), v0);
-    v2 = add64(v2, v1);
-    v1 = xor64(rotl64(v1, 17), v2);
-    v2 = rotl32(v2);
-    (v0, v1, v2, v3)
+const fn mix32(mut x: u32) -> u32 {
+    x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+    x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
+    x ^ (x >> 16)
 }
 
-/// SipHash-1-3 hasher — pure safe Rust `Hasher` implementation backed by
-/// `(u32, u32)` lanes to avoid `BigInt` allocations on JS targets.
+/// Fast 32-bit Smi-native keyed hasher backed by two `u32` accumulators so
+/// `mires` scalarizes it into two JS locals with zero `BigInt` or heap allocations.
 #[derive(Clone, Debug)]
 pub struct DefaultHasher {
-    v0_lo: u32,
-    v0_hi: u32,
-    v1_lo: u32,
-    v1_hi: u32,
-    v2_lo: u32,
-    v2_hi: u32,
-    v3_lo: u32,
-    v3_hi: u32,
-    tail_lo: u32,
-    tail_hi: u32,
-    ntail: usize,
-    length: usize,
+    h0: u32,
+    h1: u32,
 }
 
 impl DefaultHasher {
@@ -86,96 +54,38 @@ impl DefaultHasher {
     #[must_use]
     #[inline]
     pub fn new() -> DefaultHasher {
-        Self::new_with_key_halves(0, 0, 0, 0)
+        Self::new_with_key_words(0, 0)
     }
 
     #[must_use]
     #[inline]
     pub(crate) fn new_with_keys(k0: u64, k1: u64) -> DefaultHasher {
-        Self::new_with_key_halves(k0 as u32, (k0 >> 32) as u32, k1 as u32, (k1 >> 32) as u32)
+        let w0 = (k0 as u32) ^ ((k0 >> 32) as u32).rotate_left(13);
+        let w1 = (k1 as u32) ^ ((k1 >> 32) as u32).rotate_left(17);
+        Self::new_with_key_words(w0, w1)
     }
 
     #[must_use]
     #[inline(always)]
-    fn new_with_key_halves(k0_lo: u32, k0_hi: u32, k1_lo: u32, k1_hi: u32) -> DefaultHasher {
+    fn new_with_key_words(k0: u32, k1: u32) -> DefaultHasher {
         DefaultHasher {
-            v0_lo: 0x7073_6575 ^ k0_lo,
-            v0_hi: 0x736f_6d65 ^ k0_hi,
-            v1_lo: 0x6e64_6f6d ^ k1_lo,
-            v1_hi: 0x646f_7261 ^ k1_hi,
-            v2_lo: 0x6e65_7261 ^ k0_lo,
-            v2_hi: 0x6c79_6765 ^ k0_hi,
-            v3_lo: 0x7974_6573 ^ k1_lo,
-            v3_hi: 0x7465_6462 ^ k1_hi,
-            tail_lo: 0,
-            tail_hi: 0,
-            ntail: 0,
-            length: 0,
+            h0: k0 ^ 0x9e37_79b9,
+            h1: k1 ^ 0x85eb_ca6b,
         }
     }
 
-    #[inline]
-    fn compress(&mut self, m_lo: u32, m_hi: u32) {
-        let (v0, v1, v2, v3) = sip_round(
-            (self.v0_lo, self.v0_hi),
-            (self.v1_lo, self.v1_hi),
-            (self.v2_lo, self.v2_hi),
-            (self.v3_lo ^ m_lo, self.v3_hi ^ m_hi),
-        );
-        self.v0_lo = v0.0 ^ m_lo;
-        self.v0_hi = v0.1 ^ m_hi;
-        self.v1_lo = v1.0;
-        self.v1_hi = v1.1;
-        self.v2_lo = v2.0;
-        self.v2_hi = v2.1;
-        self.v3_lo = v3.0;
-        self.v3_hi = v3.1;
+    #[inline(always)]
+    fn mix_word(&mut self, word: u32) {
+        let x = (self.h0 ^ word).wrapping_mul(0x9e37_79b1);
+        self.h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
+        let y = (self.h1.rotate_left(11) ^ word).wrapping_mul(0xc2b2_ae35);
+        self.h1 = y ^ (y >> 15);
     }
 
-    #[inline]
-    fn write_u32_le(&mut self, v: u32) {
-        self.length = self.length.wrapping_add(4);
-        let n = self.ntail;
-        if n == 0 {
-            self.tail_lo = v;
-            self.ntail = 4;
-        } else if n == 4 {
-            let m_lo = self.tail_lo;
-            self.tail_lo = 0;
-            self.ntail = 0;
-            self.compress(m_lo, v);
-        } else if n < 4 {
-            let s = (n * 8) as u32;
-            self.tail_lo |= v << s;
-            self.tail_hi = v >> (32 - s);
-            self.ntail = n + 4;
-        } else {
-            let s = ((n & 3) * 8) as u32;
-            let m_lo = self.tail_lo;
-            let m_hi = self.tail_hi | (v << s);
-            self.tail_lo = v >> (32 - s);
-            self.tail_hi = 0;
-            self.ntail = n & 3;
-            self.compress(m_lo, m_hi);
-        }
-    }
-
-    #[inline]
+    #[inline(always)]
     fn finish_pair(&self) -> (u32, u32) {
-        let b_lo = self.tail_lo;
-        let b_hi = self.tail_hi | (((self.length as u32) & 0xff) << 24);
-        let mut v0 = (self.v0_lo, self.v0_hi);
-        let mut v1 = (self.v1_lo, self.v1_hi);
-        let mut v2 = (self.v2_lo, self.v2_hi);
-        let mut v3 = (self.v3_lo ^ b_lo, self.v3_hi ^ b_hi);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        v0 = (v0.0 ^ b_lo, v0.1 ^ b_hi);
-        v2 = (v2.0 ^ 0xff, v2.1);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        let lo = v0.0 ^ v1.0 ^ v2.0 ^ v3.0;
-        let hi = v0.1 ^ v1.1 ^ v2.1 ^ v3.1;
+        let lo = mix32(self.h0 ^ self.h1.rotate_left(17));
+        let hi = mix32(self.h1 ^ lo.rotate_left(11));
         (lo, hi)
     }
 }
@@ -188,158 +98,68 @@ impl Default for DefaultHasher {
 }
 
 impl Hasher for DefaultHasher {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let len = bytes.len();
-        self.length = self.length.wrapping_add(len);
-        let mut i = 0;
-
-        let mut ntail = self.ntail;
-        if ntail > 0 {
-            let mut tail_lo = self.tail_lo;
-            let mut tail_hi = self.tail_hi;
-            while i < len && ntail < 4 {
-                tail_lo |= u32::from(bytes[i]) << ((ntail * 8) as u32);
-                ntail += 1;
-                i += 1;
-            }
-            while i < len && ntail < 8 {
-                tail_hi |= u32::from(bytes[i]) << (((ntail & 3) * 8) as u32);
-                ntail += 1;
-                i += 1;
-            }
-            if ntail == 8 {
-                self.tail_lo = 0;
-                self.tail_hi = 0;
-                self.ntail = 0;
-                self.compress(tail_lo, tail_hi);
-            } else {
-                self.tail_lo = tail_lo;
-                self.tail_hi = tail_hi;
-                self.ntail = ntail;
-                return;
-            }
+        let mut h0 = self.h0;
+        let mut h1 = self.h1;
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let word = read_le_u32(bytes, i);
+            let x = (h0 ^ word).wrapping_mul(0x9e37_79b1);
+            h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
+            let y = (h1.rotate_left(11) ^ word).wrapping_mul(0xc2b2_ae35);
+            h1 = y ^ (y >> 15);
+            i += 4;
         }
-
-        if i + 8 <= len {
-            let mut v0 = (self.v0_lo, self.v0_hi);
-            let mut v1 = (self.v1_lo, self.v1_hi);
-            let mut v2 = (self.v2_lo, self.v2_hi);
-            let mut v3 = (self.v3_lo, self.v3_hi);
-            while i + 8 <= len {
-                let m_lo = read_le_u32(bytes, i);
-                let m_hi = read_le_u32(bytes, i + 4);
-                v3 = (v3.0 ^ m_lo, v3.1 ^ m_hi);
-                (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-                v0 = (v0.0 ^ m_lo, v0.1 ^ m_hi);
-                i += 8;
+        let rem = len - i;
+        if rem > 0 {
+            let mut tail = u32::from(bytes[i]);
+            if rem > 1 {
+                tail |= u32::from(bytes[i + 1]) << 8;
             }
-            self.v0_lo = v0.0;
-            self.v0_hi = v0.1;
-            self.v1_lo = v1.0;
-            self.v1_hi = v1.1;
-            self.v2_lo = v2.0;
-            self.v2_hi = v2.1;
-            self.v3_lo = v3.0;
-            self.v3_hi = v3.1;
+            if rem > 2 {
+                tail |= u32::from(bytes[i + 2]) << 16;
+            }
+            tail |= (rem as u32) << 24;
+            let x = (h0 ^ tail).wrapping_mul(0x9e37_79b1);
+            h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
+            let y = (h1.rotate_left(11) ^ tail).wrapping_mul(0xc2b2_ae35);
+            h1 = y ^ (y >> 15);
         }
-
-        if i < len {
-            let mut tail_lo = 0u32;
-            let mut tail_hi = 0u32;
-            let mut n = 0usize;
-            while i < len && n < 4 {
-                tail_lo |= u32::from(bytes[i]) << ((n * 8) as u32);
-                n += 1;
-                i += 1;
-            }
-            while i < len {
-                tail_hi |= u32::from(bytes[i]) << (((n & 3) * 8) as u32);
-                n += 1;
-                i += 1;
-            }
-            self.tail_lo = tail_lo;
-            self.tail_hi = tail_hi;
-            self.ntail = n;
-        }
+        let len_word = (len as u32).wrapping_add(0x27d4_eb2d);
+        let x = (h0 ^ len_word).wrapping_mul(0x9e37_79b1);
+        self.h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
+        let y = (h1.rotate_left(11) ^ len_word).wrapping_mul(0xc2b2_ae35);
+        self.h1 = y ^ (y >> 15);
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_u8(&mut self, i: u8) {
-        self.length = self.length.wrapping_add(1);
-        let b = u32::from(i);
-        let n = self.ntail;
-        if n < 4 {
-            self.tail_lo |= b << ((n * 8) as u32);
-            self.ntail = n + 1;
-        } else if n < 7 {
-            self.tail_hi |= b << (((n & 3) * 8) as u32);
-            self.ntail = n + 1;
-        } else {
-            let m_lo = self.tail_lo;
-            let m_hi = self.tail_hi | (b << 24);
-            self.tail_lo = 0;
-            self.tail_hi = 0;
-            self.ntail = 0;
-            self.compress(m_lo, m_hi);
-        }
+        self.mix_word(u32::from(i).wrapping_add(0x100));
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_u16(&mut self, i: u16) {
-        let v = u32::from(i.to_le());
-        self.length = self.length.wrapping_add(2);
-        let n = self.ntail;
-        if n <= 2 {
-            self.tail_lo |= v << ((n * 8) as u32);
-            self.ntail = n + 2;
-        } else if n == 3 {
-            self.tail_lo |= v << 24;
-            self.tail_hi = v >> 8;
-            self.ntail = 5;
-        } else if n <= 5 {
-            self.tail_hi |= v << (((n & 3) * 8) as u32);
-            self.ntail = n + 2;
-        } else if n == 6 {
-            let m_lo = self.tail_lo;
-            let m_hi = self.tail_hi | (v << 16);
-            self.tail_lo = 0;
-            self.tail_hi = 0;
-            self.ntail = 0;
-            self.compress(m_lo, m_hi);
-        } else {
-            let m_lo = self.tail_lo;
-            let m_hi = self.tail_hi | (v << 24);
-            self.tail_lo = v >> 8;
-            self.tail_hi = 0;
-            self.ntail = 1;
-            self.compress(m_lo, m_hi);
-        }
+        self.mix_word(u32::from(i).wrapping_add(0x1_0000));
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_u32(&mut self, i: u32) {
-        self.write_u32_le(i.to_le());
+        self.mix_word(i);
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_u64(&mut self, i: u64) {
-        let v = i.to_le();
-        let lo = v as u32;
-        let hi = (v >> 32) as u32;
-        if self.ntail == 0 {
-            self.length = self.length.wrapping_add(8);
-            self.compress(lo, hi);
-        } else {
-            self.write_u32_le(lo);
-            self.write_u32_le(hi);
-        }
+        self.mix_word(i as u32);
+        self.mix_word((i >> 32) as u32);
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_usize(&mut self, i: usize) {
         #[cfg(target_pointer_width = "32")]
         {
-            self.write_u32(i as u32);
+            self.mix_word(i as u32);
         }
         #[cfg(target_pointer_width = "64")]
         {
@@ -373,21 +193,11 @@ static SEED_STATE: SeedState = SeedState {
     hi: Cell::new(0x9e37_79b1),
 };
 
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 /// The default [`BuildHasher`] used by [`HashMap`] and [`crate::collections::HashSet`].
 #[derive(Clone, Debug)]
 pub struct RandomState {
-    k0_lo: u32,
-    k0_hi: u32,
-    k1_lo: u32,
-    k1_hi: u32,
+    k0: u32,
+    k1: u32,
 }
 
 impl RandomState {
@@ -397,6 +207,7 @@ impl RandomState {
     /// (`__rt.js_getrandom_bytes`) and falls back cleanly to a deterministic
     /// counter when WebCrypto is unavailable, avoiding per-map CSPRNG overhead.
     #[must_use]
+    #[inline]
     pub fn new() -> RandomState {
         if !SEED_STATE.initialized.get() {
             SEED_STATE.initialized.set(true);
@@ -408,18 +219,12 @@ impl RandomState {
                 SEED_STATE.hi.set(hi);
             }
         }
-        let lo = SEED_STATE.lo.get();
-        SEED_STATE.lo.set(lo.wrapping_add(1));
+        let lo = SEED_STATE.lo.get().wrapping_add(0x9e37_79b9);
+        SEED_STATE.lo.set(lo);
         let hi = SEED_STATE.hi.get();
-        let seed = u64::from(lo) | (u64::from(hi.wrapping_add(lo.wrapping_mul(0x9e37_79b1))) << 32);
-        let k0 = splitmix64(seed);
-        let k1 = splitmix64(k0);
-        RandomState {
-            k0_lo: k0 as u32,
-            k0_hi: (k0 >> 32) as u32,
-            k1_lo: k1 as u32,
-            k1_hi: (k1 >> 32) as u32,
-        }
+        let k0 = mix32(lo ^ hi);
+        let k1 = mix32(hi.wrapping_add(lo.wrapping_mul(0x85eb_ca6b)));
+        RandomState { k0, k1 }
     }
 }
 
@@ -433,41 +238,32 @@ impl Default for RandomState {
 impl BuildHasher for RandomState {
     type Hasher = DefaultHasher;
 
-    #[inline]
+    #[inline(always)]
     fn build_hasher(&self) -> DefaultHasher {
-        DefaultHasher::new_with_key_halves(self.k0_lo, self.k0_hi, self.k1_lo, self.k1_hi)
+        DefaultHasher::new_with_key_words(self.k0, self.k1)
     }
 }
 
-#[derive(Clone)]
-enum Slot<K, V> {
-    Empty,
-    Tombstone,
-    Occupied {
-        hash_lo: u32,
-        hash_hi: u32,
-        key: K,
-        value: V,
-    },
-}
-
-/// A hash map implemented with safe open addressing and linear probing.
+/// A hash map implemented with safe dense-SoA open addressing and linear probing.
 pub struct HashMap<K, V, S = RandomState> {
-    slots: Vec<Slot<K, V>>,
-    len: usize,
+    ctrl: Vec<u8>,
+    slots: Vec<u32>,
+    hashes: Vec<u32>,
+    keys: Vec<K>,
+    vals: Vec<V>,
     tombstones: usize,
     hash_builder: S,
 }
 
-#[inline]
-fn make_hash_pair<Q: Hash + ?Sized, S: BuildHasher>(hash_builder: &S, val: &Q) -> (u32, u32) {
+#[inline(always)]
+fn make_hash<Q: Hash + ?Sized, S: BuildHasher>(hash_builder: &S, val: &Q) -> u32 {
     let mut state = hash_builder.build_hasher();
     val.hash(&mut state);
     let h = state.finish();
-    (h as u32, (h >> 32) as u32)
+    (h as u32) ^ ((h >> 32) as u32)
 }
 
-#[inline]
+#[inline(always)]
 const fn max_load(cap: usize) -> usize {
     cap - (cap >> 2)
 }
@@ -479,7 +275,8 @@ fn try_capacity_for_items(items: usize) -> Option<usize> {
     }
     let extra = (items / 3) + usize::from(items % 3 != 0);
     let needed = items.checked_add(extra)?;
-    needed.max(MIN_CAPACITY).checked_next_power_of_two()
+    let cap = needed.max(MIN_CAPACITY).checked_next_power_of_two()?;
+    (cap <= MAX_TABLE_CAP).then_some(cap)
 }
 
 #[inline]
@@ -487,120 +284,159 @@ fn capacity_for_items(items: usize) -> usize {
     try_capacity_for_items(items).expect("HashMap capacity overflow")
 }
 
-fn try_rehash_slots<K, V>(
-    slots: &mut Vec<Slot<K, V>>,
+fn try_rehash_table(
+    ctrl: &mut Vec<u8>,
+    slots: &mut Vec<u32>,
+    hashes: &[u32],
     tombstones: &mut usize,
     new_cap: usize,
 ) -> Result<(), crate::collections::TryReserveError> {
     if new_cap == 0 {
+        ctrl.clear();
+        ctrl.shrink_to_fit();
         slots.clear();
         slots.shrink_to_fit();
         *tombstones = 0;
         return Ok(());
     }
-    // Allocate `new_slots` before taking `slots` so allocation failure leaves `self` consistent.
+    let mut new_ctrl = Vec::new();
+    new_ctrl.try_reserve_exact(new_cap)?;
+    new_ctrl.resize(new_cap, CTRL_EMPTY);
     let mut new_slots = Vec::new();
     new_slots.try_reserve_exact(new_cap)?;
-    for _ in 0..new_cap {
-        new_slots.push(Slot::Empty);
-    }
-    let old_slots = mem::take(slots);
+    new_slots.resize(new_cap, 0u32);
+
     let mask = new_cap - 1;
-    for slot in old_slots {
-        if let Slot::Occupied {
-            hash_lo,
-            hash_hi,
-            key,
-            value,
-        } = slot
-        {
-            let mut idx = (hash_lo as usize) & mask;
-            while matches!(new_slots[idx], Slot::Occupied { .. }) {
-                idx = (idx + 1) & mask;
-            }
-            new_slots[idx] = Slot::Occupied {
-                hash_lo,
-                hash_hi,
-                key,
-                value,
-            };
+    for (entry_idx, &h) in hashes.iter().enumerate() {
+        let mut idx = (h as usize) & mask;
+        while new_ctrl[idx] != CTRL_EMPTY {
+            idx = (idx + 1) & mask;
         }
+        new_ctrl[idx] = ctrl_tag(h);
+        new_slots[idx] = entry_idx as u32;
     }
+    *ctrl = new_ctrl;
     *slots = new_slots;
     *tombstones = 0;
     Ok(())
 }
 
-fn rehash_slots<K, V>(slots: &mut Vec<Slot<K, V>>, tombstones: &mut usize, new_cap: usize) {
+fn rehash_table(
+    ctrl: &mut Vec<u8>,
+    slots: &mut Vec<u32>,
+    hashes: &[u32],
+    tombstones: &mut usize,
+    new_cap: usize,
+) {
     if new_cap == 0 {
+        ctrl.clear();
+        ctrl.shrink_to_fit();
         slots.clear();
         slots.shrink_to_fit();
         *tombstones = 0;
         return;
     }
-    // Allocate `new_slots` before taking `slots` so allocation panics leave `self` consistent.
-    let mut new_slots = Vec::with_capacity(new_cap);
-    for _ in 0..new_cap {
-        new_slots.push(Slot::Empty);
-    }
-    let old_slots = mem::take(slots);
+    let mut new_ctrl = alloc_crate::vec![CTRL_EMPTY; new_cap];
+    let mut new_slots = alloc_crate::vec![0u32; new_cap];
     let mask = new_cap - 1;
-    for slot in old_slots {
-        if let Slot::Occupied {
-            hash_lo,
-            hash_hi,
-            key,
-            value,
-        } = slot
-        {
-            let mut idx = (hash_lo as usize) & mask;
-            while matches!(new_slots[idx], Slot::Occupied { .. }) {
-                idx = (idx + 1) & mask;
-            }
-            new_slots[idx] = Slot::Occupied {
-                hash_lo,
-                hash_hi,
-                key,
-                value,
-            };
+    for (entry_idx, &h) in hashes.iter().enumerate() {
+        let mut idx = (h as usize) & mask;
+        while new_ctrl[idx] != CTRL_EMPTY {
+            idx = (idx + 1) & mask;
         }
+        new_ctrl[idx] = ctrl_tag(h);
+        new_slots[idx] = entry_idx as u32;
     }
+    *ctrl = new_ctrl;
     *slots = new_slots;
     *tombstones = 0;
 }
 
-fn ensure_capacity_for_one_parts<K, V>(
-    slots: &mut Vec<Slot<K, V>>,
-    len: usize,
+#[inline]
+fn ensure_capacity_for_one_parts(
+    ctrl: &mut Vec<u8>,
+    slots: &mut Vec<u32>,
+    hashes: &[u32],
     tombstones: &mut usize,
 ) {
-    let cap = slots.len();
+    let cap = ctrl.len();
     if cap == 0 {
-        rehash_slots(slots, tombstones, MIN_CAPACITY);
+        rehash_table(ctrl, slots, hashes, tombstones, MIN_CAPACITY);
         return;
     }
+    let len = hashes.len();
     let used = len.saturating_add(*tombstones);
     if used >= max_load(cap) {
         let new_cap = if len < (cap >> 1) {
             cap
         } else {
-            cap.checked_mul(2).expect("HashMap capacity overflow")
+            let next = cap.checked_mul(2).expect("HashMap capacity overflow");
+            if next > MAX_TABLE_CAP {
+                panic!("HashMap capacity overflow");
+            }
+            next
         };
-        rehash_slots(slots, tombstones, new_cap);
+        rehash_table(ctrl, slots, hashes, tombstones, new_cap);
     }
 }
 
-fn find_vacant_slot<K, V>(slots: &[Slot<K, V>], hash_lo: u32) -> usize {
-    let cap = slots.len();
+#[inline]
+fn find_vacant_slot(ctrl: &[u8], hash: u32) -> usize {
+    let cap = ctrl.len();
     let mask = cap - 1;
-    let mut idx = (hash_lo as usize) & mask;
+    let mut idx = (hash as usize) & mask;
     for _ in 0..cap {
-        if !matches!(slots[idx], Slot::Occupied { .. }) {
+        if ctrl[idx] < CTRL_OCCUPIED_BIT {
             return idx;
         }
         idx = (idx + 1) & mask;
     }
     unreachable!("rehash guarantees at least one non-occupied slot")
+}
+
+#[inline]
+fn find_slot_for_entry(ctrl: &[u8], slots: &[u32], hash: u32, entry_idx: usize) -> usize {
+    let cap = ctrl.len();
+    let mask = cap - 1;
+    let tag = ctrl_tag(hash);
+    let target = entry_idx as u32;
+    let mut idx = (hash as usize) & mask;
+    for _ in 0..cap {
+        if ctrl[idx] == tag && slots[idx] == target {
+            return idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+    unreachable!("every dense entry has a matching occupied slot")
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split-borrow dense SoA removal keeps Entry and ExtractIfRaw 100% safe without unsafe"
+)]
+#[inline]
+fn remove_at<K, V>(
+    ctrl: &mut [u8],
+    slots: &mut [u32],
+    hashes: &mut Vec<u32>,
+    keys: &mut Vec<K>,
+    vals: &mut Vec<V>,
+    tombstones: &mut usize,
+    slot_idx: usize,
+    entry_idx: usize,
+) -> (K, V) {
+    ctrl[slot_idx] = CTRL_TOMBSTONE;
+    *tombstones += 1;
+    let last = keys.len() - 1;
+    let _ = hashes.swap_remove(entry_idx);
+    let old_k = keys.swap_remove(entry_idx);
+    let old_v = vals.swap_remove(entry_idx);
+    if entry_idx != last {
+        let moved_hash = hashes[entry_idx];
+        let moved_slot = find_slot_for_entry(ctrl, slots, moved_hash, last);
+        slots[moved_slot] = entry_idx as u32;
+    }
+    (old_k, old_v)
 }
 
 impl<K, V> HashMap<K, V, RandomState> {
@@ -625,8 +461,11 @@ impl<K, V, S> HashMap<K, V, S> {
     #[inline]
     pub const fn with_hasher(hash_builder: S) -> HashMap<K, V, S> {
         HashMap {
+            ctrl: Vec::new(),
             slots: Vec::new(),
-            len: 0,
+            hashes: Vec::new(),
+            keys: Vec::new(),
+            vals: Vec::new(),
             tombstones: 0,
             hash_builder,
         }
@@ -636,13 +475,15 @@ impl<K, V, S> HashMap<K, V, S> {
     #[must_use]
     pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> HashMap<K, V, S> {
         let cap = capacity_for_items(capacity);
-        let mut slots = Vec::with_capacity(cap);
-        for _ in 0..cap {
-            slots.push(Slot::Empty);
+        if cap == 0 {
+            return HashMap::with_hasher(hash_builder);
         }
         HashMap {
-            slots,
-            len: 0,
+            ctrl: alloc_crate::vec![CTRL_EMPTY; cap],
+            slots: alloc_crate::vec![0u32; cap],
+            hashes: Vec::with_capacity(capacity),
+            keys: Vec::with_capacity(capacity),
+            vals: Vec::with_capacity(capacity),
             tombstones: 0,
             hash_builder,
         }
@@ -652,21 +493,21 @@ impl<K, V, S> HashMap<K, V, S> {
     #[must_use]
     #[inline]
     pub fn capacity(&self) -> usize {
-        max_load(self.slots.len())
+        max_load(self.ctrl.len())
     }
 
     /// Returns the number of elements in the map.
     #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.keys.len()
     }
 
     /// Returns `true` if the map contains no elements.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.keys.is_empty()
     }
 
     /// Returns a reference to the map's [`BuildHasher`].
@@ -678,13 +519,13 @@ impl<K, V, S> HashMap<K, V, S> {
 
     /// Clears the map, removing all key-value pairs while keeping allocated storage.
     pub fn clear(&mut self) {
-        if self.len == 0 && self.tombstones == 0 {
+        if self.keys.is_empty() && self.tombstones == 0 {
             return;
         }
-        for slot in &mut self.slots {
-            *slot = Slot::Empty;
-        }
-        self.len = 0;
+        self.ctrl.fill(CTRL_EMPTY);
+        self.hashes.clear();
+        self.keys.clear();
+        self.vals.clear();
         self.tombstones = 0;
     }
 
@@ -692,8 +533,8 @@ impl<K, V, S> HashMap<K, V, S> {
     #[inline]
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter {
-            inner: self.slots.iter(),
-            remaining: self.len,
+            keys: self.keys.iter(),
+            vals: self.vals.iter(),
         }
     }
 
@@ -701,8 +542,8 @@ impl<K, V, S> HashMap<K, V, S> {
     #[inline]
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
         IterMut {
-            inner: self.slots.iter_mut(),
-            remaining: self.len,
+            keys: self.keys.iter(),
+            vals: self.vals.iter_mut(),
         }
     }
 
@@ -746,26 +587,16 @@ impl<K, V, S> HashMap<K, V, S> {
     /// backing storage for reuse.
     #[inline]
     pub fn drain(&mut self) -> Drain<'_, K, V> {
-        let remaining = self.len;
-        let old_slots = if remaining == 0 {
-            if self.tombstones > 0 {
-                for slot in &mut self.slots {
-                    *slot = Slot::Empty;
-                }
-                self.tombstones = 0;
-            }
-            Vec::new()
-        } else {
-            let cap = self.slots.len();
-            let mut empty = Vec::with_capacity(cap);
-            empty.resize_with(cap, || Slot::Empty);
-            self.len = 0;
+        if !self.keys.is_empty() || self.tombstones > 0 {
+            self.ctrl.fill(CTRL_EMPTY);
             self.tombstones = 0;
-            mem::replace(&mut self.slots, empty)
-        };
+            self.hashes.clear();
+        }
+        let keys = mem::take(&mut self.keys);
+        let vals = mem::take(&mut self.vals);
         Drain {
-            inner: old_slots.into_iter(),
-            remaining,
+            keys: keys.into_iter(),
+            vals: vals.into_iter(),
             _marker: core_crate::marker::PhantomData,
         }
     }
@@ -775,15 +606,22 @@ impl<K, V, S> HashMap<K, V, S> {
     where
         F: FnMut(&K, &mut V) -> bool,
     {
-        for slot in &mut self.slots {
-            let keep = match slot {
-                Slot::Occupied { key, value, .. } => f(key, value),
-                _ => true,
-            };
-            if !keep {
-                *slot = Slot::Tombstone;
-                self.len -= 1;
-                self.tombstones += 1;
+        let mut i = 0;
+        while i < self.keys.len() {
+            if f(&self.keys[i], &mut self.vals[i]) {
+                i += 1;
+            } else {
+                let slot_idx = find_slot_for_entry(&self.ctrl, &self.slots, self.hashes[i], i);
+                let _ = remove_at(
+                    &mut self.ctrl,
+                    &mut self.slots,
+                    &mut self.hashes,
+                    &mut self.keys,
+                    &mut self.vals,
+                    &mut self.tombstones,
+                    slot_idx,
+                    i,
+                );
             }
         }
     }
@@ -791,8 +629,11 @@ impl<K, V, S> HashMap<K, V, S> {
     #[inline]
     pub(crate) fn extract_if_raw(&mut self) -> ExtractIfRaw<'_, K, V> {
         ExtractIfRaw {
+            ctrl: self.ctrl.as_mut_slice(),
             slots: self.slots.as_mut_slice(),
-            len: &mut self.len,
+            hashes: &mut self.hashes,
+            keys: &mut self.keys,
+            vals: &mut self.vals,
             tombstones: &mut self.tombstones,
             index: 0,
         }
@@ -816,41 +657,52 @@ where
     K: Eq + Hash,
     S: BuildHasher,
 {
-    #[inline]
-    fn hash_pair<Q: Hash + ?Sized>(&self, key: &Q) -> (u32, u32) {
-        make_hash_pair(&self.hash_builder, key)
+    #[inline(always)]
+    fn hash_key<Q: Hash + ?Sized>(&self, key: &Q) -> u32 {
+        make_hash(&self.hash_builder, key)
     }
 
     fn rehash(&mut self, new_cap: usize) {
-        rehash_slots(&mut self.slots, &mut self.tombstones, new_cap);
-        if new_cap == 0 {
-            self.len = 0;
-        }
+        rehash_table(
+            &mut self.ctrl,
+            &mut self.slots,
+            &self.hashes,
+            &mut self.tombstones,
+            new_cap,
+        );
     }
 
+    #[inline]
     fn ensure_capacity_for_one(&mut self) {
-        ensure_capacity_for_one_parts(&mut self.slots, self.len, &mut self.tombstones);
+        ensure_capacity_for_one_parts(
+            &mut self.ctrl,
+            &mut self.slots,
+            &self.hashes,
+            &mut self.tombstones,
+        );
     }
 
     /// Reserves capacity for at least `additional` more elements.
     pub fn reserve(&mut self, additional: usize) {
-        let total = self
-            .len
+        let len = self.keys.len();
+        let total = len
             .checked_add(additional)
             .expect("HashMap capacity overflow");
         let needed_cap = capacity_for_items(total);
-        let cap = self.slots.len();
+        let cap = self.ctrl.len();
         if needed_cap > cap {
             self.rehash(needed_cap);
         } else if self.tombstones > 0
-            && self
-                .len
+            && len
                 .saturating_add(self.tombstones)
                 .saturating_add(additional)
                 > max_load(cap)
         {
             self.rehash(cap);
         }
+        self.hashes.reserve(additional);
+        self.keys.reserve(additional);
+        self.vals.reserve(additional);
     }
 
     /// Tries to reserve capacity for at least `additional` more elements.
@@ -863,20 +715,35 @@ where
                 crate::collections::TryReserveErrorKind::CapacityOverflow,
             )
         };
-        let total = self.len.checked_add(additional).ok_or_else(overflow)?;
+        let len = self.keys.len();
+        let total = len.checked_add(additional).ok_or_else(overflow)?;
         let needed_cap = try_capacity_for_items(total).ok_or_else(overflow)?;
-        let cap = self.slots.len();
+        let cap = self.ctrl.len();
         if needed_cap > cap {
-            try_rehash_slots(&mut self.slots, &mut self.tombstones, needed_cap)?;
+            try_rehash_table(
+                &mut self.ctrl,
+                &mut self.slots,
+                &self.hashes,
+                &mut self.tombstones,
+                needed_cap,
+            )?;
         } else if self.tombstones > 0
-            && self
-                .len
+            && len
                 .saturating_add(self.tombstones)
                 .saturating_add(additional)
                 > max_load(cap)
         {
-            try_rehash_slots(&mut self.slots, &mut self.tombstones, cap)?;
+            try_rehash_table(
+                &mut self.ctrl,
+                &mut self.slots,
+                &self.hashes,
+                &mut self.tombstones,
+                cap,
+            )?;
         }
+        self.hashes.try_reserve(additional)?;
+        self.keys.try_reserve(additional)?;
+        self.vals.try_reserve(additional)?;
         Ok(())
     }
 
@@ -887,37 +754,39 @@ where
 
     /// Shrinks the capacity of the map with a lower limit.
     pub fn shrink_to(&mut self, min_capacity: usize) {
-        let target = capacity_for_items(self.len.max(min_capacity));
-        if target < self.slots.len() {
+        let min_items = self.keys.len().max(min_capacity);
+        let target = capacity_for_items(min_items);
+        if target < self.ctrl.len() {
             self.rehash(target);
         }
+        self.hashes.shrink_to(min_items);
+        self.keys.shrink_to(min_items);
+        self.vals.shrink_to(min_items);
     }
 
-    fn find_slot<Q>(&self, key: &Q) -> Option<usize>
+    #[inline]
+    fn find_slot_and_entry<Q>(&self, key: &Q) -> Option<(usize, usize)>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let cap = self.slots.len();
+        let cap = self.ctrl.len();
         if cap == 0 {
             return None;
         }
-        let (hash_lo, hash_hi) = self.hash_pair(key);
+        let hash = self.hash_key(key);
+        let tag = ctrl_tag(hash);
         let mask = cap - 1;
-        let mut idx = (hash_lo as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         for _ in 0..cap {
-            match &self.slots[idx] {
-                Slot::Empty => return None,
-                Slot::Tombstone => {}
-                Slot::Occupied {
-                    hash_lo: slot_lo,
-                    hash_hi: slot_hi,
-                    key: slot_key,
-                    ..
-                } => {
-                    if *slot_lo == hash_lo && *slot_hi == hash_hi && slot_key.borrow() == key {
-                        return Some(idx);
-                    }
+            let c = self.ctrl[idx];
+            if c == CTRL_EMPTY {
+                return None;
+            }
+            if c == tag {
+                let entry_idx = self.slots[idx] as usize;
+                if self.hashes[entry_idx] == hash && self.keys[entry_idx].borrow() == key {
+                    return Some((idx, entry_idx));
                 }
             }
             idx = (idx + 1) & mask;
@@ -925,28 +794,26 @@ where
         None
     }
 
-    fn find_or_insert_slot(&self, hash_lo: u32, hash_hi: u32, key: &K) -> Result<usize, usize> {
-        let cap = self.slots.len();
+    #[inline]
+    fn find_or_insert_slot(&self, hash: u32, key: &K) -> Result<(usize, usize), usize> {
+        let cap = self.ctrl.len();
+        let tag = ctrl_tag(hash);
         let mask = cap - 1;
-        let mut idx = (hash_lo as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         let mut first_tombstone: Option<usize> = None;
         for _ in 0..cap {
-            match &self.slots[idx] {
-                Slot::Empty => return Err(first_tombstone.unwrap_or(idx)),
-                Slot::Tombstone => {
-                    if first_tombstone.is_none() {
-                        first_tombstone = Some(idx);
-                    }
+            let c = self.ctrl[idx];
+            if c == CTRL_EMPTY {
+                return Err(first_tombstone.unwrap_or(idx));
+            }
+            if c == CTRL_TOMBSTONE {
+                if first_tombstone.is_none() {
+                    first_tombstone = Some(idx);
                 }
-                Slot::Occupied {
-                    hash_lo: slot_lo,
-                    hash_hi: slot_hi,
-                    key: slot_key,
-                    ..
-                } => {
-                    if *slot_lo == hash_lo && *slot_hi == hash_hi && slot_key == key {
-                        return Ok(idx);
-                    }
+            } else if c == tag {
+                let entry_idx = self.slots[idx] as usize;
+                if self.hashes[entry_idx] == hash && &self.keys[entry_idx] == key {
+                    return Ok((idx, entry_idx));
                 }
             }
             idx = (idx + 1) & mask;
@@ -961,11 +828,8 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let idx = self.find_slot(k)?;
-        match &self.slots[idx] {
-            Slot::Occupied { value, .. } => Some(value),
-            _ => None,
-        }
+        let (_, entry_idx) = self.find_slot_and_entry(k)?;
+        Some(&self.vals[entry_idx])
     }
 
     /// Returns the key-value pair corresponding to the supplied key.
@@ -975,11 +839,8 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let idx = self.find_slot(k)?;
-        match &self.slots[idx] {
-            Slot::Occupied { key, value, .. } => Some((key, value)),
-            _ => None,
-        }
+        let (_, entry_idx) = self.find_slot_and_entry(k)?;
+        Some((&self.keys[entry_idx], &self.vals[entry_idx]))
     }
 
     /// Returns `true` if the map contains a value for the specified key.
@@ -989,7 +850,7 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.find_slot(k).is_some()
+        self.find_slot_and_entry(k).is_some()
     }
 
     /// Returns a mutable reference to the value corresponding to the key.
@@ -999,33 +860,26 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let idx = self.find_slot(k)?;
-        match &mut self.slots[idx] {
-            Slot::Occupied { value, .. } => Some(value),
-            _ => None,
-        }
+        let (_, entry_idx) = self.find_slot_and_entry(k)?;
+        Some(&mut self.vals[entry_idx])
     }
 
     /// Inserts a key-value pair into the map, returning the previous value if present.
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
         self.ensure_capacity_for_one();
-        let (hash_lo, hash_hi) = self.hash_pair(&k);
-        match self.find_or_insert_slot(hash_lo, hash_hi, &k) {
-            Ok(idx) => match &mut self.slots[idx] {
-                Slot::Occupied { value, .. } => Some(mem::replace(value, v)),
-                _ => unreachable!(),
-            },
-            Err(idx) => {
-                if matches!(self.slots[idx], Slot::Tombstone) {
+        let hash = self.hash_key(&k);
+        match self.find_or_insert_slot(hash, &k) {
+            Ok((_, entry_idx)) => Some(mem::replace(&mut self.vals[entry_idx], v)),
+            Err(slot_idx) => {
+                if self.ctrl[slot_idx] == CTRL_TOMBSTONE {
                     self.tombstones -= 1;
                 }
-                self.slots[idx] = Slot::Occupied {
-                    hash_lo,
-                    hash_hi,
-                    key: k,
-                    value: v,
-                };
-                self.len += 1;
+                let entry_idx = self.keys.len();
+                self.hashes.push(hash);
+                self.keys.push(k);
+                self.vals.push(v);
+                self.ctrl[slot_idx] = ctrl_tag(hash);
+                self.slots[slot_idx] = entry_idx as u32;
                 None
             }
         }
@@ -1047,14 +901,17 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let idx = self.find_slot(k)?;
-        let prev = mem::replace(&mut self.slots[idx], Slot::Tombstone);
-        self.len -= 1;
-        self.tombstones += 1;
-        match prev {
-            Slot::Occupied { key, value, .. } => Some((key, value)),
-            _ => unreachable!(),
-        }
+        let (slot_idx, entry_idx) = self.find_slot_and_entry(k)?;
+        Some(remove_at(
+            &mut self.ctrl,
+            &mut self.slots,
+            &mut self.hashes,
+            &mut self.keys,
+            &mut self.vals,
+            &mut self.tombstones,
+            slot_idx,
+            entry_idx,
+        ))
     }
 
     /// Gets the given key's corresponding entry in the map for in-place manipulation.
@@ -1062,35 +919,43 @@ where
     /// Does not eagerly allocate storage for an empty or full map until a value
     /// is actually inserted through the returned [`VacantEntry`].
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        let (hash_lo, hash_hi) = self.hash_pair(&key);
-        let cap = self.slots.len();
+        let hash = self.hash_key(&key);
+        let cap = self.ctrl.len();
         if cap == 0 {
             return Entry::Vacant(VacantEntry {
+                ctrl: &mut self.ctrl,
                 slots: &mut self.slots,
-                len: &mut self.len,
+                hashes: &mut self.hashes,
+                keys: &mut self.keys,
+                vals: &mut self.vals,
                 tombstones: &mut self.tombstones,
-                index: None,
-                hash_lo,
-                hash_hi,
+                slot_idx: None,
+                hash,
                 key,
             });
         }
-        match self.find_or_insert_slot(hash_lo, hash_hi, &key) {
-            Ok(index) => Entry::Occupied(OccupiedEntry {
+        match self.find_or_insert_slot(hash, &key) {
+            Ok((slot_idx, entry_idx)) => Entry::Occupied(OccupiedEntry {
+                ctrl: &mut self.ctrl,
                 slots: &mut self.slots,
-                len: &mut self.len,
+                hashes: &mut self.hashes,
+                keys: &mut self.keys,
+                vals: &mut self.vals,
                 tombstones: &mut self.tombstones,
-                index,
+                slot_idx,
+                entry_idx,
             }),
-            Err(idx) => {
-                let has_room = self.len.saturating_add(self.tombstones) < max_load(cap);
+            Err(slot_idx) => {
+                let has_room = self.keys.len().saturating_add(self.tombstones) < max_load(cap);
                 Entry::Vacant(VacantEntry {
+                    ctrl: &mut self.ctrl,
                     slots: &mut self.slots,
-                    len: &mut self.len,
+                    hashes: &mut self.hashes,
+                    keys: &mut self.keys,
+                    vals: &mut self.vals,
                     tombstones: &mut self.tombstones,
-                    index: if has_room { Some(idx) } else { None },
-                    hash_lo,
-                    hash_hi,
+                    slot_idx: if has_room { Some(slot_idx) } else { None },
+                    hash,
                     key,
                 })
             }
@@ -1108,20 +973,26 @@ pub enum Entry<'a, K: 'a, V: 'a> {
 
 /// A view into an occupied entry in a [`HashMap`].
 pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
-    slots: &'a mut [Slot<K, V>],
-    len: &'a mut usize,
+    ctrl: &'a mut [u8],
+    slots: &'a mut [u32],
+    hashes: &'a mut Vec<u32>,
+    keys: &'a mut Vec<K>,
+    vals: &'a mut Vec<V>,
     tombstones: &'a mut usize,
-    index: usize,
+    slot_idx: usize,
+    entry_idx: usize,
 }
 
 /// A view into a vacant entry in a [`HashMap`].
 pub struct VacantEntry<'a, K: 'a, V: 'a> {
-    slots: &'a mut Vec<Slot<K, V>>,
-    len: &'a mut usize,
+    ctrl: &'a mut Vec<u8>,
+    slots: &'a mut Vec<u32>,
+    hashes: &'a mut Vec<u32>,
+    keys: &'a mut Vec<K>,
+    vals: &'a mut Vec<V>,
     tombstones: &'a mut usize,
-    index: Option<usize>,
-    hash_lo: u32,
-    hash_hi: u32,
+    slot_idx: Option<usize>,
+    hash: u32,
     key: K,
 }
 
@@ -1214,55 +1085,46 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     /// Gets a reference to the key in the entry.
     #[inline]
     pub fn key(&self) -> &K {
-        match &self.slots[self.index] {
-            Slot::Occupied { key, .. } => key,
-            _ => unreachable!(),
-        }
+        &self.keys[self.entry_idx]
     }
 
     /// Gets a reference to the value in the entry.
     #[inline]
     pub fn get(&self) -> &V {
-        match &self.slots[self.index] {
-            Slot::Occupied { value, .. } => value,
-            _ => unreachable!(),
-        }
+        &self.vals[self.entry_idx]
     }
 
     /// Gets a mutable reference to the value in the entry.
     #[inline]
     pub fn get_mut(&mut self) -> &mut V {
-        match &mut self.slots[self.index] {
-            Slot::Occupied { value, .. } => value,
-            _ => unreachable!(),
-        }
+        &mut self.vals[self.entry_idx]
     }
 
     /// Converts the `OccupiedEntry` into a mutable reference to the value in the entry.
     #[inline]
     pub fn into_mut(self) -> &'a mut V {
-        match &mut self.slots[self.index] {
-            Slot::Occupied { value, .. } => value,
-            _ => unreachable!(),
-        }
+        &mut self.vals[self.entry_idx]
     }
 
     /// Sets the value of the entry and returns the entry's old value.
     #[inline]
     pub fn insert(&mut self, value: V) -> V {
-        mem::replace(self.get_mut(), value)
+        mem::replace(&mut self.vals[self.entry_idx], value)
     }
 
     /// Removes the key-value pair from the map and returns it.
     #[inline]
     pub fn remove_entry(self) -> (K, V) {
-        let prev = mem::replace(&mut self.slots[self.index], Slot::Tombstone);
-        *self.len -= 1;
-        *self.tombstones += 1;
-        match prev {
-            Slot::Occupied { key, value, .. } => (key, value),
-            _ => unreachable!(),
-        }
+        remove_at(
+            self.ctrl,
+            self.slots,
+            self.hashes,
+            self.keys,
+            self.vals,
+            self.tombstones,
+            self.slot_idx,
+            self.entry_idx,
+        )
     }
 
     /// Takes the value out of the entry and returns it.
@@ -1303,28 +1165,31 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
     /// Sets the value of the entry with the `VacantEntry`'s key, returning an [`OccupiedEntry`].
     #[inline]
     pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
-        let index = match self.index {
+        let slot_idx = match self.slot_idx {
             Some(idx) => idx,
             None => {
-                ensure_capacity_for_one_parts(self.slots, *self.len, self.tombstones);
-                find_vacant_slot(self.slots, self.hash_lo)
+                ensure_capacity_for_one_parts(self.ctrl, self.slots, self.hashes, self.tombstones);
+                find_vacant_slot(self.ctrl, self.hash)
             }
         };
-        if matches!(self.slots[index], Slot::Tombstone) {
+        if self.ctrl[slot_idx] == CTRL_TOMBSTONE {
             *self.tombstones -= 1;
         }
-        self.slots[index] = Slot::Occupied {
-            hash_lo: self.hash_lo,
-            hash_hi: self.hash_hi,
-            key: self.key,
-            value,
-        };
-        *self.len += 1;
+        let entry_idx = self.keys.len();
+        self.hashes.push(self.hash);
+        self.keys.push(self.key);
+        self.vals.push(value);
+        self.ctrl[slot_idx] = ctrl_tag(self.hash);
+        self.slots[slot_idx] = entry_idx as u32;
         OccupiedEntry {
+            ctrl: self.ctrl.as_mut_slice(),
             slots: self.slots.as_mut_slice(),
-            len: self.len,
+            hashes: self.hashes,
+            keys: self.keys,
+            vals: self.vals,
             tombstones: self.tombstones,
-            index,
+            slot_idx,
+            entry_idx,
         }
     }
 }
@@ -1337,16 +1202,16 @@ impl<K: fmt::Debug, V> fmt::Debug for VacantEntry<'_, K, V> {
 
 /// An iterator over the entries of a [`HashMap`].
 pub struct Iter<'a, K: 'a, V: 'a> {
-    inner: crate::slice::Iter<'a, Slot<K, V>>,
-    remaining: usize,
+    keys: crate::slice::Iter<'a, K>,
+    vals: crate::slice::Iter<'a, V>,
 }
 
 impl<K, V> Clone for Iter<'_, K, V> {
     #[inline]
     fn clone(&self) -> Self {
         Iter {
-            inner: self.inner.clone(),
-            remaining: self.remaining,
+            keys: self.keys.clone(),
+            vals: self.vals.clone(),
         }
     }
 }
@@ -1356,25 +1221,21 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a V)> {
-        for slot in self.inner.by_ref() {
-            if let Slot::Occupied { key, value, .. } = slot {
-                self.remaining -= 1;
-                return Some((key, value));
-            }
-        }
-        None
+        let k = self.keys.next()?;
+        let v = self.vals.next()?;
+        Some((k, v))
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.keys.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.remaining
+        self.keys.len()
     }
 }
 
@@ -1384,8 +1245,8 @@ impl<K, V> Default for Iter<'_, K, V> {
     #[inline]
     fn default() -> Self {
         Iter {
-            inner: [].iter(),
-            remaining: 0,
+            keys: [].iter(),
+            vals: [].iter(),
         }
     }
 }
@@ -1398,8 +1259,8 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'_, K, V> {
 
 /// A mutable iterator over the entries of a [`HashMap`].
 pub struct IterMut<'a, K: 'a, V: 'a> {
-    inner: crate::slice::IterMut<'a, Slot<K, V>>,
-    remaining: usize,
+    keys: crate::slice::Iter<'a, K>,
+    vals: crate::slice::IterMut<'a, V>,
 }
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
@@ -1407,25 +1268,21 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
-        for slot in self.inner.by_ref() {
-            if let Slot::Occupied { key, value, .. } = slot {
-                self.remaining -= 1;
-                return Some((key, value));
-            }
-        }
-        None
+        let k = self.keys.next()?;
+        let v = self.vals.next()?;
+        Some((k, v))
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.keys.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.remaining
+        self.keys.len()
     }
 }
 
@@ -1435,8 +1292,8 @@ impl<K, V> Default for IterMut<'_, K, V> {
     #[inline]
     fn default() -> Self {
         IterMut {
-            inner: [].iter_mut(),
-            remaining: 0,
+            keys: [].iter(),
+            vals: [].iter_mut(),
         }
     }
 }
@@ -1444,18 +1301,15 @@ impl<K, V> Default for IterMut<'_, K, V> {
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.inner.as_slice().iter().filter_map(|slot| match slot {
-                Slot::Occupied { key, value, .. } => Some((key, value)),
-                _ => None,
-            }))
+            .entries(self.keys.as_slice().iter().zip(self.vals.as_slice().iter()))
             .finish()
     }
 }
 
 /// An owning iterator over the entries of a [`HashMap`].
 pub struct IntoIter<K, V> {
-    inner: crate::vec::IntoIter<Slot<K, V>>,
-    remaining: usize,
+    keys: crate::vec::IntoIter<K>,
+    vals: crate::vec::IntoIter<V>,
 }
 
 impl<K, V> Iterator for IntoIter<K, V> {
@@ -1463,25 +1317,21 @@ impl<K, V> Iterator for IntoIter<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<(K, V)> {
-        for slot in self.inner.by_ref() {
-            if let Slot::Occupied { key, value, .. } = slot {
-                self.remaining -= 1;
-                return Some((key, value));
-            }
-        }
-        None
+        let k = self.keys.next()?;
+        let v = self.vals.next()?;
+        Some((k, v))
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.keys.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for IntoIter<K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.remaining
+        self.keys.len()
     }
 }
 
@@ -1491,8 +1341,8 @@ impl<K, V> Default for IntoIter<K, V> {
     #[inline]
     fn default() -> Self {
         IntoIter {
-            inner: Vec::new().into_iter(),
-            remaining: 0,
+            keys: Vec::new().into_iter(),
+            vals: Vec::new().into_iter(),
         }
     }
 }
@@ -1500,10 +1350,7 @@ impl<K, V> Default for IntoIter<K, V> {
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IntoIter<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.inner.as_slice().iter().filter_map(|slot| match slot {
-                Slot::Occupied { key, value, .. } => Some((key, value)),
-                _ => None,
-            }))
+            .entries(self.keys.as_slice().iter().zip(self.vals.as_slice().iter()))
             .finish()
     }
 }
@@ -1599,18 +1446,7 @@ impl<K, V> Default for IntoKeys<K, V> {
 
 impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(
-                self.inner
-                    .inner
-                    .as_slice()
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        Slot::Occupied { key, .. } => Some(key),
-                        _ => None,
-                    }),
-            )
-            .finish()
+        f.debug_list().entries(self.inner.keys.as_slice()).finish()
     }
 }
 
@@ -1705,18 +1541,7 @@ impl<K, V> Default for ValuesMut<'_, K, V> {
 
 impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(
-                self.inner
-                    .inner
-                    .as_slice()
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        Slot::Occupied { value, .. } => Some(value),
-                        _ => None,
-                    }),
-            )
-            .finish()
+        f.debug_list().entries(self.inner.vals.as_slice()).finish()
     }
 }
 
@@ -1759,38 +1584,24 @@ impl<K, V> Default for IntoValues<K, V> {
 
 impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(
-                self.inner
-                    .inner
-                    .as_slice()
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        Slot::Occupied { value, .. } => Some(value),
-                        _ => None,
-                    }),
-            )
-            .finish()
+        f.debug_list().entries(self.inner.vals.as_slice()).finish()
     }
 }
 
 /// A draining iterator over the entries of a [`HashMap`].
 ///
-/// Swaps the map's backing slots with a same-capacity empty slot table up front so the map is
+/// Clears the probe table and moves the dense entry vectors out up front so the map is
 /// immediately empty (safe even if `Drain` is leaked via `mem::forget` or a destructor panics)
-/// while preserving its allocated capacity.
+/// while preserving its probe-table capacity.
 pub struct Drain<'a, K: 'a, V: 'a> {
-    inner: alloc_crate::vec::IntoIter<Slot<K, V>>,
-    remaining: usize,
-    _marker: core_crate::marker::PhantomData<&'a mut Slot<K, V>>,
+    keys: alloc_crate::vec::IntoIter<K>,
+    vals: alloc_crate::vec::IntoIter<V>,
+    _marker: core_crate::marker::PhantomData<&'a mut (K, V)>,
 }
 
 impl<K, V> Drain<'_, K, V> {
     pub(crate) fn keys_iter(&self) -> impl Iterator<Item = &K> {
-        self.inner.as_slice().iter().filter_map(|slot| match slot {
-            Slot::Occupied { key, .. } => Some(key),
-            _ => None,
-        })
+        self.keys.as_slice().iter()
     }
 }
 
@@ -1799,28 +1610,21 @@ impl<K, V> Iterator for Drain<'_, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<(K, V)> {
-        if self.remaining == 0 {
-            return None;
-        }
-        for slot in self.inner.by_ref() {
-            if let Slot::Occupied { key, value, .. } = slot {
-                self.remaining -= 1;
-                return Some((key, value));
-            }
-        }
-        None
+        let k = self.keys.next()?;
+        let v = self.vals.next()?;
+        Some((k, v))
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.keys.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for Drain<'_, K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.remaining
+        self.keys.len()
     }
 }
 
@@ -1829,17 +1633,17 @@ impl<K, V> FusedIterator for Drain<'_, K, V> {}
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Drain<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.inner.as_slice().iter().filter_map(|slot| match slot {
-                Slot::Occupied { key, value, .. } => Some((key, value)),
-                _ => None,
-            }))
+            .entries(self.keys.as_slice().iter().zip(self.vals.as_slice().iter()))
             .finish()
     }
 }
 
 pub(crate) struct ExtractIfRaw<'a, K, V> {
-    slots: &'a mut [Slot<K, V>],
-    len: &'a mut usize,
+    ctrl: &'a mut [u8],
+    slots: &'a mut [u32],
+    hashes: &'a mut Vec<u32>,
+    keys: &'a mut Vec<K>,
+    vals: &'a mut Vec<V>,
     tombstones: &'a mut usize,
     index: usize,
 }
@@ -1850,28 +1654,29 @@ impl<K, V> ExtractIfRaw<'_, K, V> {
     where
         F: FnMut(&K, &mut V) -> bool,
     {
-        while self.index < self.slots.len() {
+        while self.index < self.keys.len() {
             let i = self.index;
-            self.index += 1;
-            let should_extract = match &mut self.slots[i] {
-                Slot::Occupied { key, value, .. } => pred(key, value),
-                Slot::Empty | Slot::Tombstone => false,
-            };
-            if should_extract {
-                let prev = mem::replace(&mut self.slots[i], Slot::Tombstone);
-                *self.len -= 1;
-                *self.tombstones += 1;
-                if let Slot::Occupied { key, value, .. } = prev {
-                    return Some((key, value));
-                }
+            if pred(&self.keys[i], &mut self.vals[i]) {
+                let slot_idx = find_slot_for_entry(self.ctrl, self.slots, self.hashes[i], i);
+                return Some(remove_at(
+                    self.ctrl,
+                    self.slots,
+                    self.hashes,
+                    self.keys,
+                    self.vals,
+                    self.tombstones,
+                    slot_idx,
+                    i,
+                ));
             }
+            self.index += 1;
         }
         None
     }
 
     #[inline]
     pub(crate) fn remaining(&self) -> usize {
-        *self.len
+        self.keys.len().saturating_sub(self.index)
     }
 }
 
@@ -1910,8 +1715,11 @@ impl<K, V, F> fmt::Debug for ExtractIf<'_, K, V, F> {
 impl<K: Clone, V: Clone, S: Clone> Clone for HashMap<K, V, S> {
     fn clone(&self) -> HashMap<K, V, S> {
         HashMap {
+            ctrl: self.ctrl.clone(),
             slots: self.slots.clone(),
-            len: self.len,
+            hashes: self.hashes.clone(),
+            keys: self.keys.clone(),
+            vals: self.vals.clone(),
             tombstones: self.tombstones,
             hash_builder: self.hash_builder.clone(),
         }
@@ -1942,7 +1750,7 @@ where
     S: BuildHasher,
 {
     fn eq(&self, other: &HashMap<K, V, S>) -> bool {
-        if self.len != other.len {
+        if self.len() != other.len() {
             return false;
         }
         self.iter()
@@ -1979,8 +1787,8 @@ impl<K, V, S> IntoIterator for HashMap<K, V, S> {
     #[inline]
     fn into_iter(self) -> IntoIter<K, V> {
         IntoIter {
-            inner: self.slots.into_iter(),
-            remaining: self.len,
+            keys: self.keys.into_iter(),
+            vals: self.vals.into_iter(),
         }
     }
 }

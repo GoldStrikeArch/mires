@@ -1352,11 +1352,25 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
         passed.push(jsast::spread(spread_target));
     }
 
-    js_extern_value(cx, op, &descriptor, &arguments, passed).and_then(|value| {
+    js_extern_value(cx, op, &descriptor, &arguments, passed, &mut setup).and_then(|value| {
         super::call::Lowered::Value(setup, value)
             .into_expr()
             .ok_or_else(|| decline(OpClass::Host, "host argument capture is not an expression"))
     })
+}
+
+fn is_safe_ascii_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || name == "__proto__" {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 fn js_extern_value(
@@ -1365,6 +1379,7 @@ fn js_extern_value(
     descriptor: &Descriptor,
     acted_on: &[Expr],
     passed: Vec<jsast::ArgOrElem>,
+    setup: &mut Vec<jsast::Stmt>,
 ) -> Res<Expr> {
     let mut operands = acted_on.iter();
     let root = match descriptor.acts_on_argument() {
@@ -1378,12 +1393,75 @@ fn js_extern_value(
     };
 
     let value = match &descriptor.op {
+        JsOp::Call { .. }
+            if cx.opts.is_optimized()
+                && !descriptor.acts_on_argument()
+                && matches!(&root, Expr::Ident(name) if name == "Reflect")
+                && steps == ["get"]
+                && passed.len() == 2
+                && passed
+                    .iter()
+                    .all(|arg| matches!(arg, jsast::ArgOrElem::Value(_))) =>
+        {
+            let mut it = passed.into_iter().map(jsast::ArgOrElem::into_expr);
+            let target_raw = it.next().expect("checked len == 2");
+            let key_raw = it.next().expect("checked len == 2");
+            let target = cx.bind_temp_if_needed(target_raw, setup);
+            let is_obj = jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::type_of(target.clone()),
+                    jsast::string("object"),
+                ),
+                jsast::binary(jsast::BinOp::StrictNe, target.clone(), jsast::null()),
+            );
+            match key_raw {
+                Expr::Str(ref s) if is_safe_ascii_ident(s) => {
+                    let fast = jsast::member(target.clone(), s.clone());
+                    let fallback =
+                        jsast::method_call(jsast::id("Reflect"), "get", vec![target, key_raw]);
+                    jsast::cond(is_obj, fast, fallback)
+                }
+                Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Ident(_) => {
+                    let fast = jsast::index(target.clone(), key_raw.clone());
+                    let fallback =
+                        jsast::method_call(jsast::id("Reflect"), "get", vec![target, key_raw]);
+                    jsast::cond(is_obj, fast, fallback)
+                }
+                other => {
+                    let key = cx.bind_temp_if_needed(other, setup);
+                    let fast = jsast::index(target.clone(), key.clone());
+                    let fallback =
+                        jsast::method_call(jsast::id("Reflect"), "get", vec![target, key]);
+                    jsast::cond(is_obj, fast, fallback)
+                }
+            }
+        }
         JsOp::Call { .. } | JsOp::Method { .. } => match steps.split_last() {
             Some((last, before)) => {
                 jsast::method_call_with_args(walk(root, before), (*last).to_owned(), passed)
             }
             None => jsast::call_with_args(root, passed),
         },
+        JsOp::New { .. }
+            if cx.opts.is_optimized()
+                && !descriptor.acts_on_argument()
+                && steps.is_empty()
+                && passed.is_empty()
+                && matches!(&root, Expr::Ident(name) if name == "Object") =>
+        {
+            Expr::Object(Vec::new())
+        }
+        JsOp::New { .. }
+            if cx.opts.is_optimized()
+                && !descriptor.acts_on_argument()
+                && steps.is_empty()
+                && passed.is_empty()
+                && matches!(&root, Expr::Ident(name) if name == "Array") =>
+        {
+            Expr::Array(Vec::new())
+        }
         JsOp::New { .. } => jsast::new_with_args(walk(root, steps), passed),
         JsOp::Get { .. } => walk(root, steps),
         JsOp::Set { .. } => match steps.split_last() {

@@ -2145,3 +2145,203 @@ fn dynamic_encode_utf8_and_bstr_char_affix_fast_paths() {
     );
     let _ = unit_ty;
 }
+
+#[test]
+fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() {
+    use std::collections::BTreeMap;
+
+    use super::super::unsize::{VtablePicEntry, VtablePicIndex};
+    use super::Lowered;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+    };
+
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+
+    let mut interns = Interns::new();
+    let t_u32 = TypeId(1);
+    let t_dyn = TypeId(2);
+    let t_ref_dyn = TypeId(3);
+    let principal = DefinitionId {
+        crate_id: 7,
+        local_hash: 42,
+    };
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..base_js(t_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_dyn,
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal: Some(principal),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unknown(false),
+        js: base_js(t_dyn),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_dyn,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_dyn,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::FatDyn),
+            ..base_js(t_ref_dyn)
+        },
+    });
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        },
+        sig: Signature {
+            arguments: vec![t_ref_dyn, t_u32],
+            result: t_u32,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: t_ref_dyn,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: t_u32,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: t_u32,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![Op {
+                result: Some(ValueId(2)),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: t_dyn,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![ValueId(0), ValueId(1)],
+                    track_caller: CallerLocation::None,
+                },
+            }],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let mut pics = VtablePicIndex::new();
+    pics.insert(
+        principal,
+        vec![
+            VtablePicEntry {
+                vtable: "vt_a".to_owned(),
+                methods: BTreeMap::from([(3, "fn_a".to_owned())]),
+            },
+            VtablePicEntry {
+                vtable: "vt_b".to_owned(),
+                methods: BTreeMap::from([(3, "fn_b".to_owned())]),
+            },
+            VtablePicEntry {
+                vtable: "vt_c".to_owned(),
+                methods: BTreeMap::from([(3, "fn_a".to_owned())]),
+            },
+        ],
+    );
+
+    let summary = ItemSummary::synthetic_available(JsName::from("dispatch"), None);
+    let run_profile = |profile: Profile| {
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(profile),
+            ..crate::opts::Opts::default()
+        };
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            super::super::ProgramPlans {
+                vtable_pics: &pics,
+                ..super::super::ProgramPlans::default()
+            },
+        );
+        let Lowered::Value(prelude, expr) = cx
+            .emit_virtual_call(3, t_dyn, vec![jsast::id("r"), jsast::id("x")], false)
+            .unwrap()
+        else {
+            panic!("expected value lowering");
+        };
+        let mut out = String::new();
+        for s in &prelude {
+            out.push_str(&jsast::stmt_to_string(s));
+        }
+        out.push_str(&jsast::expr_to_string(&expr));
+        out
+    };
+
+    let speed_js = run_profile(Profile::ReleaseSpeed);
+    assert!(
+        speed_js.contains("vt_a")
+            && speed_js.contains("vt_c")
+            && speed_js.contains("fn_a(")
+            && speed_js.contains("vt_b")
+            && speed_js.contains("fn_b(")
+            && speed_js.contains("[3]("),
+        "ReleaseSpeed should emit guarded grouped PIC with fallback: {speed_js}"
+    );
+    assert_eq!(
+        speed_js.matches("fn_a(").count(),
+        1,
+        "vt_a and vt_c sharing fn_a must coalesce into one direct call arm: {speed_js}"
+    );
+
+    let size_js = run_profile(Profile::ReleaseSize);
+    assert!(
+        !size_js.contains("vt_a") && size_js.contains(".$m[3]("),
+        "ReleaseSize must keep compact plain virtual dispatch: {size_js}"
+    );
+}

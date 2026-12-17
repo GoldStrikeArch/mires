@@ -183,6 +183,8 @@ fn run_workload_once(name: &str) -> u32 {
         "rustfft" => bench_rustfft::run_once(),
         "sqlparser" => bench_sqlparser::run_once(),
         "chacha20poly1305" => bench_chacha20poly1305::run_once(),
+        "dioxus" => bench_dioxus::run_once(),
+        "leptos" => bench_leptos::run_once(),
         "ffi-core" => ffi_core_once(),
         other => panic!("unknown workload: {other}"),
     }
@@ -203,6 +205,8 @@ fn run_workload_iters(name: &str, iters: u32) -> u32 {
         "rustfft" => bench_rustfft::run_iters(iters),
         "sqlparser" => bench_sqlparser::run_iters(iters),
         "chacha20poly1305" => bench_chacha20poly1305::run_iters(iters),
+        "dioxus" => bench_dioxus::run_iters(iters),
+        "leptos" => bench_leptos::run_iters(iters),
         "ffi-core" => ffi_core_iters(iters),
         other => panic!("unknown workload: {other}"),
     }

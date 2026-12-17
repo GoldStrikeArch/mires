@@ -781,7 +781,8 @@ impl<'a> JsCx<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "projection step threads walk cursor and address-tracking flag"
+        clippy::too_many_lines,
+        reason = "projection step threads walk cursor and address-tracking flag across place forms"
     )]
     fn step_field(
         &mut self,
@@ -1016,6 +1017,8 @@ impl<'a> JsCx<'a> {
                 && has_more
                 && table.is_indirect(field_ty)
                 && self.flat_i64_array_info(field_ty).is_none()
+                && (slot_parent.is_some()
+                    || self.heap().ty_needs_field_box_tracking(table, field_ty))
             {
                 let key_expr = field_key_expr(self.interns, key);
                 let mut args = vec![
@@ -2905,6 +2908,11 @@ impl<'a> JsCx<'a> {
         }
         match meta {
             PlaceMeta::Field(f) => {
+                if f.parent_slot.is_none()
+                    && !self.heap().ty_needs_field_box_tracking(self.table, ty)
+                {
+                    return self.read_place(&place);
+                }
                 let (base, key) = match place {
                     JsPlace::Var(Expr::Member(base, name)) => (*base, jsast::string(name)),
                     JsPlace::Var(Expr::Index(base, key)) => (*base, *key),
@@ -2924,34 +2932,39 @@ impl<'a> JsCx<'a> {
                 }
                 shim_call(ShimHelper::TrackField, args)
             }
-            PlaceMeta::Plain => match place {
-                JsPlace::Var(Expr::Index(base, idx)) => {
-                    let elem_size = value::size_of(self.table, ty).unwrap_or(1);
-                    shim_call(
-                        ShimHelper::TrackElem,
-                        vec![*base, *idx, jsast::num(elem_size as f64)],
-                    )
+            PlaceMeta::Plain => {
+                if !self.heap().ty_needs_field_box_tracking(self.table, ty) {
+                    return self.read_place(&place);
                 }
-                JsPlace::Slot {
-                    pointer,
-                    access: SlotAccess::IndirectAggregate,
-                } => {
-                    let elem_size = value::size_of(self.table, ty).unwrap_or(1);
-                    let (setup, slot) = self.reread(pointer, &[BUF, OFF]);
-                    super::ptr::sequenced(
-                        setup,
+                match place {
+                    JsPlace::Var(Expr::Index(base, idx)) => {
+                        let elem_size = value::size_of(self.table, ty).unwrap_or(1);
                         shim_call(
                             ShimHelper::TrackElem,
-                            vec![
-                                ptr::slot_buf(slot.clone()),
-                                ptr::slot_off(slot),
-                                jsast::num(elem_size as f64),
-                            ],
-                        ),
-                    )
+                            vec![*base, *idx, jsast::num(elem_size as f64)],
+                        )
+                    }
+                    JsPlace::Slot {
+                        pointer,
+                        access: SlotAccess::IndirectAggregate,
+                    } => {
+                        let elem_size = value::size_of(self.table, ty).unwrap_or(1);
+                        let (setup, slot) = self.reread(pointer, &[BUF, OFF]);
+                        super::ptr::sequenced(
+                            setup,
+                            shim_call(
+                                ShimHelper::TrackElem,
+                                vec![
+                                    ptr::slot_buf(slot.clone()),
+                                    ptr::slot_off(slot),
+                                    jsast::num(elem_size as f64),
+                                ],
+                            ),
+                        )
+                    }
+                    other => self.read_place(&other),
                 }
-                other => self.read_place(&other),
-            },
+            }
             _ => self.read_place(&place),
         }
     }

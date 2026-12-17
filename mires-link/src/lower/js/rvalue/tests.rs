@@ -1828,3 +1828,199 @@ fn pod_flat_aggregate_respects_offsets_and_field_order() {
     assert!(outer_js.contains(".set(tl, 2)"), "{outer_js}");
     assert!(!outer_js.contains("head:"), "{outer_js}");
 }
+
+#[test]
+fn int32_only_allows_store_through_into_local_u32_typed_array_and_rejects_short_plain_array() {
+    use std::collections::BTreeMap;
+
+    use mires_jir_ssa::repr::{
+        Carrier, Func, Op, OpKind, Proj, RBlock, RTerm, Root, ValueDef, ValueId,
+    };
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, BinaryOp, ConstTree, ItemId, Signature};
+    use mires_object::jir::types::{IntFacts, IntWidth, LayoutFacts, PointerForm};
+
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+
+    let mut table = TypeTable::new();
+    let t_u32 = TypeId(1);
+    let t_arr16 = TypeId(2);
+    let t_arr4 = TypeId(3);
+    let t_ref_u32 = TypeId(4);
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    table.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..base_js(t_u32)
+        },
+    });
+    for (id, len) in [(t_arr16, 16u64), (t_arr4, 4u64)] {
+        table.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u32,
+                length: len,
+            },
+            layout: LayoutFacts::sized(len * 4, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..base_js(id)
+            },
+        });
+    }
+    table.insert(TypeDescriptor {
+        id: t_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_u32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..base_js(t_ref_u32)
+        },
+    });
+
+    let build = |arr_ty: TypeId| Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 500,
+            },
+            instantiation: 0,
+        },
+        sig: Signature {
+            arguments: vec![t_u32, t_u32],
+            result: t_u32,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: t_u32,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            }, // v0: a
+            ValueDef {
+                ty: t_u32,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            }, // v1: b
+            ValueDef {
+                ty: t_u32,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            }, // v2: 0
+            ValueDef {
+                ty: arr_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            }, // v3: [0u32; N]
+            ValueDef {
+                ty: t_u32,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            }, // v4: a + b
+            ValueDef {
+                ty: t_ref_u32,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            }, // v5: &mut arr[0]
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                Op {
+                    result: Some(ValueId(2)),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                },
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::Repeat {
+                        v: ValueId(2),
+                        count: if arr_ty == t_arr16 { 16 } else { 4 },
+                    },
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: ValueId(0),
+                        r: ValueId(1),
+                        ty: t_u32,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(5)),
+                    origin: OriginId(0),
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(ValueId(3)),
+                        path: vec![Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 1,
+                            from_end: false,
+                        }],
+                        mutable: true,
+                    },
+                },
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::StoreThrough {
+                        ptr: ValueId(5),
+                        v: ValueId(4),
+                    },
+                },
+            ],
+            term: RTerm::Return(Some(ValueId(0))),
+        }]),
+    };
+
+    let interns = Interns::new();
+    let empty_pairs = BTreeMap::new();
+    let f16 = build(t_arr16);
+    let i32_opt = super::int32_only_values(&f16, &table, &interns, &empty_pairs, true);
+    assert!(
+        i32_opt[ValueId(4)],
+        "Add stored exclusively into local Uint32Array([u32; 16]) should stay int32_only"
+    );
+    let i32_unopt = super::int32_only_values(&f16, &table, &interns, &empty_pairs, false);
+    assert!(
+        !i32_unopt[ValueId(4)],
+        "unoptimized mode must not assume Uint32Array backing"
+    );
+    let f4 = build(t_arr4);
+    let i32_short = super::int32_only_values(&f4, &table, &interns, &empty_pairs, true);
+    assert!(
+        !i32_short[ValueId(4)],
+        "short [u32; 4] plain JS Array must NOT elide >>> 0"
+    );
+}

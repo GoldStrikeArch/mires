@@ -180,11 +180,16 @@ pub(in super::super) fn carried_overflow_pairs(
 
 /// Unsigned 32-bit (`u32`/`usize`) SSA values whose consumers all depend only on their low 32
 /// bits, so they may stay in signed `Int32` instead of emitting a trailing `>>> 0`.
+///
+/// When `optimized` is true, also recognizes `StoreThrough` writes into proven local `Uint32Array`
+/// (`[u32; N]` with `N >= 8` zero-/uniform-initialized) elements, because TypedArray `[[Set]]`
+/// performs `ToUint32` identically on signed `Int32` and unsigned `Uint32`.
 pub(in super::super) fn int32_only_values(
     func: &Func,
     table: &TypeTable,
     interns: &mires_object::jir::interns::Interns,
     carried_pairs: &BTreeMap<ValueId, CarriedPair>,
+    optimized: bool,
 ) -> IndexVec<ValueId, bool> {
     let n = func.values.len();
     if n == 0 {
@@ -196,6 +201,11 @@ pub(in super::super) fn int32_only_values(
     let is_32_num = |ty: TypeId| {
         table.int_repr(ty) == IntRepr::Number
             && table.int_info(ty).is_some_and(|(_, bits)| bits == 32)
+    };
+    let ta_u32_ptrs = if optimized {
+        collect_local_u32_typed_array_ptrs(func, table)
+    } else {
+        IndexVec::new()
     };
 
     let mut set = IndexVec::from_elem(false, n);
@@ -387,6 +397,9 @@ pub(in super::super) fn int32_only_values(
                                 }
                             })
                         }
+                        OpKind::StoreThrough { ptr, v } => {
+                            u == *v && u != *ptr && ta_u32_ptrs.get(*ptr).copied().unwrap_or(false)
+                        }
                         _ => false,
                     };
                     if !ok {
@@ -402,6 +415,261 @@ pub(in super::super) fn int32_only_values(
     }
     nonneg_i31_elidable_values(func, table, interns, carried_pairs, &mut set);
     set
+}
+
+/// Identifies element pointers (`&mut u32`) provably indexing a local `[u32; N]` (`N >= 8`)
+/// allocated as a JS `Uint32Array` (`OpKind::Repeat` or all-zero `OpKind::Aggregate`, never
+/// overwritten by a non-TypedArray store). Writing a signed `Int32` into such a pointer invokes
+/// `Uint32Array[[Set]]` (`ToUint32`), which is bit-identical to writing `v >>> 0`.
+fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVec<ValueId, bool> {
+    use mires_jir_ssa::repr::{Proj, Root};
+    use mires_object::jir::types::TypeKind;
+
+    let n_vals = func.values.len();
+    let n_cells = func.cells.len();
+    let is_ta_u32_array = |ty: TypeId| -> bool {
+        let peeled = table.peeled(ty);
+        let Some(desc) = table.get(peeled) else {
+            return false;
+        };
+        let TypeKind::Array { element, length } = desc.kind else {
+            return false;
+        };
+        (8..=0x7fff_ffff).contains(&length)
+            && !table.needs_clone(element)
+            && super::typed_array_ctor(table, element) == Some(("Uint32Array", false))
+    };
+
+    let mut const_zero = IndexVec::from_elem(false, n_vals);
+    let mut ta_val = IndexVec::from_elem(false, n_vals);
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            if matches!(
+                op.kind,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits: 0, .. })
+            ) {
+                const_zero[res] = true;
+            }
+        }
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            let res_ty = func.values[res].ty;
+            if !is_ta_u32_array(res_ty) {
+                continue;
+            }
+            let is_ta = match &op.kind {
+                OpKind::Repeat { .. } => true,
+                OpKind::Aggregate { fields, .. } => {
+                    !fields.is_empty() && fields.iter().all(|&f| const_zero[f])
+                }
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Aggregate(fields)) => {
+                    !fields.is_empty()
+                        && (fields
+                            .iter()
+                            .all(|t| matches!(t, mires_object::jir::semantic::ConstTree::Unit))
+                            && table
+                                .get(table.peeled(res_ty))
+                                .is_some_and(|d| match d.kind {
+                                    TypeKind::Array { element, .. } => {
+                                        table.crosses_transparent_union(element)
+                                    }
+                                    _ => false,
+                                }))
+                }
+                _ => false,
+            };
+            if is_ta {
+                ta_val[res] = true;
+            }
+        }
+    }
+    // Track local cells exclusively stored with proven `ta_val` values and never whole-cell
+    // overwritten through an escaping `&mut [u32; N]` reference.
+    let mut cell_has_ta_store = IndexVec::from_elem(false, n_cells);
+    let mut cell_tainted = IndexVec::from_elem(false, n_cells);
+    // Collect candidate whole-array borrows `&mut [u32; N]` rooted at a cell so we can verify
+    // whether any such reference is ever overwritten (`StoreThrough`) or escapes to a call.
+    let mut whole_cell_borrows: Vec<(ValueId, mires_jir_ssa::repr::CellId)> = Vec::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::CellStore { cell, v } => {
+                    if ta_val.get(*v).copied().unwrap_or(false) {
+                        cell_has_ta_store[*cell] = true;
+                    } else {
+                        cell_tainted[*cell] = true;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: true,
+                } if path.is_empty() => {
+                    if let Some(res) = op.result {
+                        whole_cell_borrows.push((res, *cell));
+                    } else {
+                        cell_tainted[*cell] = true;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    cell_tainted[*cell] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Check whether any whole-cell borrow `&mut [u32; N]` escapes outside element-indexing
+    // `BorrowView([Deref, Index|ConstantIndex])`, `Copy`/`Move`, or `Deref` reads.
+    let mut ta_arr_ref = IndexVec::from_elem(false, n_vals);
+    if !whole_cell_borrows.is_empty() {
+        let mut ref_owner: IndexVec<ValueId, Option<mires_jir_ssa::repr::CellId>> =
+            IndexVec::from_elem(None, n_vals);
+        for &(v, c) in &whole_cell_borrows {
+            if cell_has_ta_store[c] && !cell_tainted[c] {
+                ref_owner[v] = Some(c);
+            }
+        }
+        loop {
+            let mut grew = false;
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let (Some(res), OpKind::Copy(src) | OpKind::Move(src)) =
+                        (op.result, &op.kind)
+                    {
+                        if ref_owner[res].is_none() {
+                            if let Some(c) = ref_owner[*src] {
+                                ref_owner[res] = Some(c);
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for block in &func.blocks {
+            block.term.for_each_use(|u| {
+                if let Some(c) = ref_owner[u] {
+                    cell_tainted[c] = true;
+                }
+            });
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) | OpKind::Deref(_) => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    } if ref_owner[*v].is_some()
+                        && matches!(
+                            path.as_slice(),
+                            [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                        ) => {}
+                    other => {
+                        other.for_each_use(|u| {
+                            if let Some(c) = ref_owner[u] {
+                                cell_tainted[c] = true;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        for (v, owner) in ref_owner.iter_enumerated() {
+            if let Some(c) = *owner {
+                if cell_has_ta_store[c] && !cell_tainted[c] {
+                    ta_arr_ref[v] = true;
+                }
+            }
+        }
+    }
+    // Propagate through `Copy`/`Move`/`CellLoad` of proven-TypedArray values.
+    loop {
+        let mut grew = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if ta_val[res] {
+                    continue;
+                }
+                let src_ta = match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        ta_val.get(*src).copied().unwrap_or(false)
+                    }
+                    OpKind::CellLoad(cell) => cell_has_ta_store[*cell] && !cell_tainted[*cell],
+                    _ => false,
+                };
+                if src_ta {
+                    ta_val[res] = true;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let mut ptrs = IndexVec::from_elem(false, n_vals);
+    let mut has_any = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            if let OpKind::BorrowView {
+                root,
+                path,
+                mutable: true,
+            } = &op.kind
+            {
+                let direct_elem = matches!(
+                    path.as_slice(),
+                    [Proj::Index(_) | Proj::ConstantIndex { .. }]
+                ) && match *root {
+                    Root::Value(v) => ta_val.get(v).copied().unwrap_or(false),
+                    Root::Cell(c) => cell_has_ta_store[c] && !cell_tainted[c],
+                };
+                let through_ref_elem = matches!(
+                    path.as_slice(),
+                    [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                ) && matches!(*root, Root::Value(v) if ta_arr_ref.get(v).copied().unwrap_or(false));
+                if direct_elem || through_ref_elem {
+                    ptrs[res] = true;
+                    has_any = true;
+                }
+            }
+        }
+    }
+    if has_any {
+        loop {
+            let mut grew = false;
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    if ptrs[res] {
+                        continue;
+                    }
+                    if let OpKind::Copy(src) | OpKind::Move(src) = &op.kind {
+                        if ptrs.get(*src).copied().unwrap_or(false) {
+                            ptrs[res] = true;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+    ptrs
 }
 
 /// Unsigned 32-bit (`u32`/`usize`) SSA values provably in `[0, 0x7fff_ffff]` (bit 31 cleared),

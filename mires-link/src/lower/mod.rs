@@ -430,6 +430,7 @@ pub struct LowerPassPlans<'a> {
     pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
     pub has_int_to_ptr: bool,
     pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
+    pub vtable_pics: Option<&'a js::unsize::VtablePicIndex>,
     /// Backing object carrying compressed S5 `OriginTable` bytes for on-demand cold lookups
     /// (zombies, `core::slice::align_to` casts, untracked `caller_location`) when `OriginPolicy::None`
     /// skipped eager S5 decoding.
@@ -446,6 +447,7 @@ impl Default for LowerPassPlans<'_> {
             windowed_chunk_slice_params: None,
             has_int_to_ptr: true,
             readonly_callees: None,
+            vtable_pics: None,
             origin_object: None,
         }
     }

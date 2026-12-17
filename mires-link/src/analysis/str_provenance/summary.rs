@@ -377,6 +377,12 @@ pub(super) struct FuncSummary {
     pub(super) param_ret_str_raw: u64,
     /// Bit `i`: parameter `i` yields a `StrBytes` slice in the return value (e.g. `str::as_bytes`).
     pub(super) param_ret_str_bytes: u64,
+    /// Bit `i`: parameter `i` reaches a `&str -> &[u8]` conversion (inline or via transitive
+    /// callee) inside this non-stdlib function.
+    pub(super) param_uses_str_bytes: u64,
+    /// Non-stdlib function (or a transitive non-stdlib callee) slices `&str` with an unbounded
+    /// one-sided range (`&s[ix..]` / `&s[..ix]`) and converts that subslice to `&[u8]`.
+    pub(super) has_unbounded_subslice_as_bytes: bool,
     /// Bit `i`: parameter `i`'s existing provenance taint passes through to the return value.
     pub(super) param_ret_passthrough: u64,
     /// Bit `i`: function returns the exposed integer address (`PointerExposeProvenance`) of
@@ -437,6 +443,15 @@ impl FuncSummary {
             if self.param_pair_obs.insert(*pair) {
                 changed = true;
             }
+        }
+        let uses_bytes = self.param_uses_str_bytes | other.param_uses_str_bytes;
+        if uses_bytes != self.param_uses_str_bytes {
+            self.param_uses_str_bytes = uses_bytes;
+            changed = true;
+        }
+        if other.has_unbounded_subslice_as_bytes && !self.has_unbounded_subslice_as_bytes {
+            self.has_unbounded_subslice_as_bytes = true;
+            changed = true;
         }
         changed
     }

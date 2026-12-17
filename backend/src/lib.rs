@@ -118,7 +118,10 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                 method,
                 "new"
                     | "with_capacity"
+                    | "with_hasher"
+                    | "with_capacity_and_hasher"
                     | "default"
+                    | "clone"
                     | "len"
                     | "is_empty"
                     | "clear"
@@ -136,7 +139,10 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                 method,
                 "new"
                     | "with_capacity"
+                    | "with_hasher"
+                    | "with_capacity_and_hasher"
                     | "default"
+                    | "clone"
                     | "len"
                     | "is_empty"
                     | "clear"

@@ -1160,6 +1160,25 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         BTreeSet::new()
     };
 
+    if std::env::var_os("MIRES_EXPLAIN_REPR").is_some() {
+        eprintln!(
+            "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_unique={}",
+            globals.heap.typed_heap_mode(),
+            globals.heap.native_vec_enabled,
+            globals.heap.native_string_enabled,
+            globals.heap.world2_mode,
+            globals.heap.boxed_defs.len(),
+            globals.heap.packed_arr_vec_types.len(),
+            globals.heap.smi_u32_fields.len(),
+            globals.heap.split_i64_fields.len(),
+            globals.fat_str,
+            !pod_flat.is_empty(),
+            may_run_native_types,
+            may_run_soa,
+            globals.cha_unique_vtables.len(),
+        );
+    }
+
     ThinLtoPlan {
         partitions,
         slices,

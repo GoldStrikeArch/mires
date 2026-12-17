@@ -561,6 +561,58 @@ impl HeapPlan {
         }
     }
 
+    /// Whether projecting an indirect field/element of type `ty` must record parent-slot metadata
+    /// in `_boxes` (`__rt._track_field` / `__rt._track_elem`). Returns `false` only when neither
+    /// `ty` nor any by-value sub-object inside `ty` can ever have its `_boxes` entry consulted.
+    pub fn ty_needs_field_box_tracking(&self, table: &TypeTable, ty: TypeId) -> bool {
+        if !self.any_boxed {
+            return false;
+        }
+        if self.all_adts_boxed || self.all_non_adt_boxed {
+            return true;
+        }
+        let mut needed = false;
+        table.visit_types(
+            ty,
+            mires_object::jir::types::TypeWalk::ByValue,
+            &mut |cur| {
+                if needed {
+                    return;
+                }
+                let peeled = table.peeled(cur);
+                if table.unsized_tail(peeled).is_some() {
+                    needed = true;
+                    return;
+                }
+                match table.get(peeled).map(|d| &d.kind) {
+                    Some(TypeKind::Adt { def, .. }) => {
+                        if self.boxed_defs.contains(def)
+                            || self.raw_field_projected_defs.contains(def)
+                        {
+                            needed = true;
+                        }
+                    }
+                    Some(TypeKind::Array { element, .. }) => {
+                        if !table.is_zst(*element) {
+                            needed = true;
+                        }
+                    }
+                    Some(
+                        TypeKind::Tuple(_) | TypeKind::Closure { .. } | TypeKind::Coroutine(_),
+                    ) if non_adt_box_key(table, peeled).is_none_or(|key| {
+                        self.boxed_non_adt_keys.contains(&key)
+                            || self.raw_field_projected_non_adt_keys.contains(&key)
+                    }) =>
+                    {
+                        needed = true;
+                    }
+                    _ => {}
+                }
+            },
+        );
+        needed
+    }
+
     /// Whether whole-element slot writes to `ty` must overwrite the existing JS object in place
     /// via `_put` because a raw pointer to one of its non-transparent fields/elements was taken.
     pub fn needs_in_place_overwrite(&self, table: &TypeTable, ty: TypeId) -> bool {
@@ -1587,6 +1639,10 @@ impl<'a, F> HeapReachState<'a, F> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass reachability walk combining alloc/string/vec/ref-escape facts"
+)]
 fn run_reachability<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1778,7 +1834,17 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                         interns,
                     ));
                 }
-                if skip_native_string {
+                if skip_native_string
+                    && !matches!(
+                        item_std_op(Some(item)),
+                        Some(
+                            StandardOperation::BoxNew
+                                | StandardOperation::TypedAlloc
+                                | StandardOperation::TypedRealloc
+                                | StandardOperation::TypedDealloc
+                        )
+                    )
+                {
                     if debug_verbose() {
                         if let Some(reason) =
                             containers::describe_string_internals_use(func, &interns.types, interns)

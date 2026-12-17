@@ -189,7 +189,6 @@ fn could_be_pea_desc(table: &TypeTable, ty: TypeId, desc: &TypeDescriptor) -> bo
         || desc.js.unsized_tail.is_some()
         || !layout.is_sized()
         || layout.is_zst()
-        || layout.needs_drop()
         || desc.abi() == NominalAbi::C
         || desc.boundary() != PinnedBoundary::None
         || desc.candidate().is_special_repr()
@@ -2743,6 +2742,9 @@ impl Analysis {
             return false;
         };
         info.shape.carrier == Carrier::Baseline
+            && !table
+                .get(info.shape.ty)
+                .is_some_and(|d| d.layout.needs_drop())
             && !fields.is_empty()
             && fields
                 .iter()
@@ -2801,7 +2803,7 @@ impl Analysis {
                     if !is_pea {
                         continue;
                     }
-                    if let Some(shape) = candidates::scalar_shape(table, ty) {
+                    if let Some(shape) = candidates::scalar_shape_allow_drop(table, ty) {
                         self.add_node(*param, block_id, ty, 0, shape.fields, NodeOrigin::Direct);
                         continue;
                     }
@@ -2834,7 +2836,7 @@ impl Analysis {
                     let (true, Some(variant)) = (all_known, agreed) else {
                         continue;
                     };
-                    if let Some(fields) = candidates::variant_shape(table, ty, variant) {
+                    if let Some(fields) = candidates::variant_shape_allow_drop(table, ty, variant) {
                         self.add_node(*param, block_id, ty, variant, fields, NodeOrigin::Direct);
                     }
                 }
@@ -2933,7 +2935,9 @@ impl Analysis {
                     self.add_enum_node(result, block, *aggregate_ty, info, NodeOrigin::Direct);
                     return true;
                 }
-                let Some(shape) = candidates::variant_shape(table, *aggregate_ty, *variant) else {
+                let Some(shape) =
+                    candidates::variant_shape_allow_drop(table, *aggregate_ty, *variant)
+                else {
                     return false;
                 };
                 if shape.len() != fields.len()
@@ -2976,7 +2980,7 @@ impl Analysis {
                         return true;
                     }
                 }
-                let Some(shape) = candidates::variant_shape(table, ty, variant) else {
+                let Some(shape) = candidates::variant_shape_allow_drop(table, ty, variant) else {
                     return false;
                 };
                 if shape.len() != arity {
@@ -3378,6 +3382,9 @@ impl Analysis {
             return false;
         };
         target.shape == Shape::of(func, v)
+            && !table
+                .get(target.shape.ty)
+                .is_some_and(|d| d.layout.needs_drop())
             && table.variant_count(target.shape.ty) <= 1
             && !fields.iter().any(|f| table.needs_clone(f.ty))
             && candidates::field_reads_resolve(table, target.shape.ty, *variant, fields.len())
@@ -3660,7 +3667,11 @@ impl Analysis {
                     let Some(from) = self.node_of(source) else {
                         continue;
                     };
-                    if node.slots().iter().any(|field| table.needs_clone(field.ty)) {
+                    if table
+                        .get(node.shape.ty)
+                        .is_some_and(|d| d.layout.needs_drop())
+                        || node.slots().iter().any(|field| table.needs_clone(field.ty))
+                    {
                         constraints.seed_node(id);
                         constraints.seed_node(from);
                         continue;
@@ -3990,6 +4001,11 @@ impl Analysis {
                             .is_some()
                 }),
             ),
+            OpKind::Drop {
+                root: Root::Value(v),
+                path,
+                glue: DropGlue::None,
+            } if path.is_empty() && self.node_of(*v).is_some() => AllowedUses::One(*v),
             _ => AllowedUses::None,
         }
     }
@@ -4970,6 +4986,11 @@ impl Rewriter<'_> {
                 let new_tag = self.emit_const(id, tag_tree, info.discr_ty, op.origin);
                 *state.get_mut(self.virt_idx[node])?.get_mut(0)? = FieldVal::Value(new_tag);
             }
+            OpKind::Drop {
+                root: Root::Value(v),
+                path,
+                glue: DropGlue::None,
+            } if path.is_empty() && analysis.live_node(*v).is_some() => {}
             OpKind::Cast {
                 kind: CastKind::Transmute,
                 v,
@@ -5638,6 +5659,117 @@ mod guard_tests {
                 .iter()
                 .any(|op| matches!(op.kind, OpKind::StoreThrough { .. })),
             "depth-2 StoreThrough on shared child must keep parent1/child escaped"
+        );
+    }
+
+    #[test]
+    fn needs_drop_aggregate_scalarizes_on_none_drop_and_escapes_on_direct_drop() {
+        const DROPPED: TypeId = TypeId(10);
+        let mut table = make_table();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let fields = vec![FieldDescriptor {
+            key: FieldKey::Name(StrId(0)),
+            ty: U32,
+            offset: 0,
+        }];
+        let mut js = base_js(DROPPED);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.fields = fields.clone();
+        let layout =
+            LayoutFacts::sized(4, align4).with_drop(crate::jir::types::DropKind::Structural);
+        table.insert(TypeDescriptor {
+            id: DROPPED,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: StrId(4),
+                    fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout,
+            js,
+        });
+
+        let build = |glue: DropGlue| {
+            let mut b = make_builder(vec![U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(U32, O);
+            let agg = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: DROPPED,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p],
+                },
+                DROPPED,
+                O,
+            );
+            let f = b.op(
+                entry,
+                OpKind::Field {
+                    base: agg,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                entry,
+                OpKind::Drop {
+                    root: Root::Value(agg),
+                    path: Vec::new(),
+                    glue,
+                },
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(f)));
+            b.finish()
+        };
+
+        // 1. `DropGlue::None`: effective no-op drop lets PEA eliminate the `needs_drop` wrapper.
+        let mut f_none = build(DropGlue::None);
+        f_none.verify(&table).expect("pre-PEA DropGlue::None");
+        let stats_none = run(&mut f_none, &table);
+        f_none.verify(&table).expect("post-PEA DropGlue::None");
+        assert_eq!(stats_none.scalarized, 1);
+        assert!(
+            !f_none.blocks[FuncBuilder::ENTRY]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Aggregate { .. } | OpKind::Drop { .. })),
+            "DropGlue::None aggregate and its no-op drop should both disappear"
+        );
+
+        // 2. Live `DropGlue::Direct`: must escape and preserve both `Aggregate` and `Drop`.
+        let mut f_live = build(DropGlue::Direct(crate::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 777,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(5),
+        }));
+        f_live.verify(&table).expect("pre-PEA DropGlue::Direct");
+        let stats_live = run(&mut f_live, &table);
+        f_live.verify(&table).expect("post-PEA DropGlue::Direct");
+        assert_eq!(stats_live.scalarized, 0);
+        assert!(
+            f_live.blocks[FuncBuilder::ENTRY]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Drop { .. })),
+            "live DropGlue::Direct must escape and remain intact"
         );
     }
 }

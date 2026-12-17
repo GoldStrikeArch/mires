@@ -6,12 +6,12 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use mires::{JsValue, await_promise, callback, invoke};
+use mires::{await_promise, callback, invoke, JsValue};
 
 use crate::host::{
-    self, AbortController, AbortSignal, Headers, Request, Response, TextDecoder, has_property,
-    is_array, is_integer, json_parse, json_stringify, keys, math_min, new_error, new_range_error,
-    new_type_error, text,
+    self, has_property, is_array, is_integer, json_parse, json_stringify, keys, math_min,
+    new_error, new_range_error, new_type_error, text, AbortController, AbortSignal, Headers,
+    Request, Response, TextDecoder,
 };
 use crate::retry_timing::{calculate_retry_timing_delay, get_retry_timing_header};
 
@@ -21,9 +21,18 @@ use crate::retry_timing::{calculate_retry_timing_delay, get_retry_timing_header}
 /// cause, as Ky's do; the adapter reads only the name, the status and the data.
 #[allow(dead_code)]
 pub enum Failure {
-    Http { response: Response, request: Request, data: Option<JsValue> },
-    Network { request: Request, cause: JsValue },
-    Timeout { request: Request },
+    Http {
+        response: Response,
+        request: Request,
+        data: Option<JsValue>,
+    },
+    Network {
+        request: Request,
+        cause: JsValue,
+    },
+    Timeout {
+        request: Request,
+    },
     Thrown(JsValue),
 }
 
@@ -92,8 +101,9 @@ struct Retry {
 }
 
 const REQUEST_METHODS: [&str; 7] = ["get", "post", "put", "patch", "head", "delete", "query"];
-const CASE_INSENSITIVE_METHODS: [&str; 9] =
-    ["get", "post", "put", "patch", "head", "delete", "query", "options", "trace"];
+const CASE_INSENSITIVE_METHODS: [&str; 9] = [
+    "get", "post", "put", "patch", "head", "delete", "query", "options", "trace",
+];
 const RETRY_METHODS: [&str; 7] = ["get", "put", "head", "delete", "options", "trace", "query"];
 const RETRY_STATUS_CODES: [f64; 7] = [408.0, 413.0, 429.0, 500.0, 502.0, 503.0, 504.0];
 const RETRY_AFTER_STATUS_CODES: [f64; 3] = [413.0, 429.0, 503.0];
@@ -138,9 +148,11 @@ fn non_negative(value: JsValue) -> Option<f64> {
 fn array_option(value: Option<JsValue>, message: &str) -> Result<Option<Vec<JsValue>>, Failure> {
     match value {
         None => Ok(None),
-        Some(value) if is_array(value) => {
-            Ok(Some((0..host::length(value)).map(|index| host::at(value, index)).collect()))
-        }
+        Some(value) if is_array(value) => Ok(Some(
+            (0..host::length(value))
+                .map(|index| host::at(value, index))
+                .collect(),
+        )),
         Some(_) => Err(Failure::Thrown(new_error(message))),
     }
 }
@@ -167,7 +179,10 @@ fn normalize_retry_options(retry: &RetryOptions) -> Result<Retry, Failure> {
     let status_codes = array_option(retry.status_codes, "retry.statusCodes must be an array")?;
     // A mistyped entry only ever fails to match, so it is reported instead.
     let methods = match methods {
-        None => RETRY_METHODS.iter().map(|method| String::from(*method)).collect(),
+        None => RETRY_METHODS
+            .iter()
+            .map(|method| String::from(*method))
+            .collect(),
         Some(values) => {
             let mut methods = Vec::with_capacity(values.len());
             for value in values {
@@ -208,7 +223,9 @@ fn normalize_retry_options(retry: &RetryOptions) -> Result<Retry, Failure> {
         None => false,
         Some(value) if value.is_boolean() => value.read::<bool>(),
         Some(_) => {
-            return Err(Failure::Thrown(new_type_error("`retry.retryOnTimeout` must be a boolean")));
+            return Err(Failure::Thrown(new_type_error(
+                "`retry.retryOnTimeout` must be a boolean",
+            )));
         }
     };
     Ok(Retry {
@@ -308,8 +325,14 @@ fn js_trim(text: &str) -> &str {
 fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -343,14 +366,18 @@ fn charset(content_type: &str) -> Option<&str> {
             continue;
         }
         let after = after[7..].trim_start_matches(is_js_space);
-        let Some(after) = after.strip_prefix('=') else { continue };
+        let Some(after) = after.strip_prefix('=') else {
+            continue;
+        };
         let value = after.trim_start_matches(is_js_space);
         if let Some(quoted) = value.strip_prefix('"') {
             if let Some(end) = quoted.find('"').filter(|end| *end > 0) {
                 return Some(&quoted[..end]);
             }
         }
-        let end = value.find(|c| c == ';' || c == ',' || is_js_space(c)).unwrap_or(value.len());
+        let end = value
+            .find(|c| c == ';' || c == ',' || is_js_space(c))
+            .unwrap_or(value.len());
         if end > 0 {
             return Some(&value[..end]);
         }
@@ -385,7 +412,9 @@ async fn read_response_text(response: Response) -> Option<&'static str> {
 /// `#getResponseData`: the parsed JSON or the text of an error body, or `None` when it is empty,
 /// unreadable or unparsable.
 async fn get_response_data(response: Response) -> Option<JsValue> {
-    let text = read_response_text(response).await.filter(|text| !text.is_empty())?;
+    let text = read_response_text(response)
+        .await
+        .filter(|text| !text.is_empty())?;
     if !is_json_content_type(response.headers().get("content-type").unwrap_or("")) {
         return Some(host::s(text));
     }
@@ -406,18 +435,20 @@ fn timeout<C: Callbacks>(
     let timer = Rc::new(Cell::new(JsValue::undefined()));
     let race = {
         let (settle, timer, timed_out) = (settle.clone(), timer.clone(), timed_out.clone());
-        host::promise(callback(move |resolve: mires::JsValue, reject: mires::JsValue| {
-            settle.set((resolve, reject));
-            let timed_out = timed_out.clone();
-            let expire = callback(move || {
-                timed_out.set(true);
-                controller.abort();
-                let _ = invoke(reject, JsValue::undefined(), &[JsValue::undefined()]);
+        host::promise(callback(
+            move |resolve: mires::JsValue, reject: mires::JsValue| {
+                settle.set((resolve, reject));
+                let timed_out = timed_out.clone();
+                let expire = callback(move || {
+                    timed_out.set(true);
+                    controller.abort();
+                    let _ = invoke(reject, JsValue::undefined(), &[JsValue::undefined()]);
+                    JsValue::undefined()
+                });
+                timer.set(host::set_timeout(expire, milliseconds));
                 JsValue::undefined()
-            });
-            timer.set(host::set_timeout(expire, milliseconds));
-            JsValue::undefined()
-        }))
+            },
+        ))
     };
     let (resolve, reject) = settle.get();
     let fulfilled = callback(move |response: mires::JsValue| {
@@ -426,7 +457,8 @@ fn timeout<C: Callbacks>(
         }
         JsValue::undefined()
     });
-    let rejected = callback(move |error: mires::JsValue| invoke(reject, JsValue::undefined(), &[error]));
+    let rejected =
+        callback(move |error: mires::JsValue| invoke(reject, JsValue::undefined(), &[error]));
     host::then(callbacks.fetch(request), fulfilled, rejected);
     let clear = callback(move || {
         host::clear_timeout(timer.get());
@@ -563,12 +595,17 @@ impl<C: Callbacks> Ky<C> {
         let mut response = self.retry(None).await?;
         loop {
             self.throw_if_aborted_by_user()?;
-            self.callbacks.after_response(self.request, response, self.retry_count);
+            self.callbacks
+                .after_response(self.request, response, self.retry_count);
             if response.ok() || !self.throw_http_errors {
                 return Ok(response);
             }
             let data = get_response_data(response).await;
-            let error = Failure::Http { response, request: self.sent_request(), data };
+            let error = Failure::Http {
+                response,
+                request: self.sent_request(),
+                data,
+            };
             self.throw_if_aborted_by_user()?;
             response = self.retry(Some(error)).await?;
         }
@@ -599,11 +636,13 @@ impl<C: Callbacks> Ky<C> {
         // retried request get a fresh signal.
         if self.abort_controller.signal().aborted() {
             self.abort_controller = AbortController::new();
-            self.signal = create_managed_signal(self.user_provided_abort_signal, self.abort_controller);
+            self.signal =
+                create_managed_signal(self.user_provided_abort_signal, self.abort_controller);
             self.request = self.request.with_signal(self.signal)?;
         }
         self.throw_if_aborted_by_user()?;
-        self.callbacks.before_retry(self.request, &error, self.retry_count + 1);
+        self.callbacks
+            .before_retry(self.request, &error, self.retry_count + 1);
         self.retry_count += 1;
         Ok(())
     }
@@ -624,9 +663,13 @@ impl<C: Callbacks> Ky<C> {
         let timed_out = Rc::new(Cell::new(false));
         let sent = match self.timeout {
             None => self.callbacks.fetch(request),
-            Some(milliseconds) => {
-                timeout(&self.callbacks, request, self.abort_controller, milliseconds, timed_out.clone())
-            }
+            Some(milliseconds) => timeout(
+                &self.callbacks,
+                request,
+                self.abort_controller,
+                milliseconds,
+                timed_out.clone(),
+            ),
         };
         match await_promise(sent).await {
             Ok(response) => Ok(Response::from_value(response)),
@@ -635,7 +678,10 @@ impl<C: Callbacks> Ky<C> {
                 if timed_out.get() {
                     Err(Failure::Timeout { request })
                 } else if is_raw_network_error(error) {
-                    Err(Failure::Network { request, cause: error })
+                    Err(Failure::Network {
+                        request,
+                        cause: error,
+                    })
                 } else {
                     Err(Failure::Thrown(error))
                 }
@@ -665,7 +711,9 @@ impl<C: Callbacks> Ky<C> {
             return Ok(None);
         }
         match error {
-            Failure::Timeout { .. } if self.retry.retry_on_timeout => self.calculate_delay().map(Some),
+            Failure::Timeout { .. } if self.retry.retry_on_timeout => {
+                self.calculate_delay().map(Some)
+            }
             Failure::Http { response, .. } => {
                 let status = f64::from(response.status());
                 if !self.retry.status_codes.contains(&status) {
@@ -693,7 +741,8 @@ impl<C: Callbacks> Ky<C> {
 
     /// `#throwProcessedError()`: the beforeError hooks see the error, which then fails the call.
     fn throw_processed_error(&self, error: Failure) -> Failure {
-        self.callbacks.before_error(self.sent_request(), &error, self.retry_count);
+        self.callbacks
+            .before_error(self.sent_request(), &error, self.retry_count);
         error
     }
 }

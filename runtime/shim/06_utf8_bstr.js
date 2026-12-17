@@ -253,15 +253,15 @@ const _bstr_utf8_to_latin1 =
     ? (s) => Buffer.from(s, "utf8").toString("latin1")
     : null;
 
-// _bstr_is_ascii(s): fast ASCII predicate. Strings <= 128 code units run a
+// _bstr_is_ascii(s): fast ASCII predicate. Short strings <= 16 code units run a
 // branchless 4-way unrolled bitwise-OR loop over `charCodeAt` (every UTF-16
 // code unit lies in 0..=0xFFFF, so bit 31 is never set and `o < 128` iff every
-// unit is <= 0x7F), avoiding JIT->RegExp C++ transitions; longer strings use
+// unit is <= 0x7F), avoiding JIT->C++ call overhead; longer strings use
 // `Buffer.byteLength(s, "utf8") === s.length` when `Buffer` is available
 // (exact for all UTF-16 including lone surrogates) or the engine's regexp scan.
 globalThis.__rt._bstr_is_ascii = (s) => {
   const n = s.length;
-  if (n <= 128) {
+  if (n <= 16) {
     let o = 0;
     let i = 0;
     const n4 = n & ~3;
@@ -577,11 +577,11 @@ function _bsub_set(k, v, child) {
   _bsub_i = (_bsub_i + 1) & 3;
 }
 function _bsub_put(k, v, child) {
-  if (k === _bsub_k0) { _bsub_v0 = v; return; }
-  if (k === _bsub_k1) { _bsub_v1 = v; return; }
-  if (k === _bsub_k2) { _bsub_v2 = v; return; }
-  if (k === _bsub_k3) { _bsub_v3 = v; return; }
-  if (k === _bsub_k4) { _bsub_v4 = v; return; }
+  if (k === _bsub_k0) { _bsub_k0 = k; _bsub_v0 = v; return; }
+  if (k === _bsub_k1) { _bsub_k1 = k; _bsub_v1 = v; return; }
+  if (k === _bsub_k2) { _bsub_k2 = k; _bsub_v2 = v; return; }
+  if (k === _bsub_k3) { _bsub_k3 = k; _bsub_v3 = v; return; }
+  if (k === _bsub_k4) { _bsub_k4 = k; _bsub_v4 = v; return; }
   _bsub_set(k, v, child);
 }
 
@@ -597,7 +597,7 @@ globalThis.__rt.bstr_bytes = (s) => {
   if (n === 0) return _bstr_empty;
   if (n > 64) return _bstr_bytes_long(s, n);
   const h = (n ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(n >> 1) * 17) ^ (s.charCodeAt(n - 1) * 7)) & 255;
-  if (_bshort_k[h] === s) return _bshort_v[h];
+  if (_bshort_k[h] === s) { _bshort_k[h] = s; return _bshort_v[h]; }
   const memo = globalThis.__rt._bstr_memo;
   let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
   if (record !== undefined) {
@@ -640,11 +640,11 @@ globalThis.__rt.bstr_bytes = (s) => {
 };
 function _bstr_bytes_long(s, n) {
   if (_bsub_k0 !== "") {
-    if (s === _bsub_k0) return _bsub_v0;
-    if (s === _bsub_k1) return _bsub_v1;
-    if (s === _bsub_k2) return _bsub_v2;
-    if (s === _bsub_k3) return _bsub_v3;
-    if (s === _bsub_k4) return _bsub_v4;
+    if (s === _bsub_k0) { _bsub_k0 = s; return _bsub_v0; }
+    if (s === _bsub_k1) { _bsub_k1 = s; return _bsub_v1; }
+    if (s === _bsub_k2) { _bsub_k2 = s; return _bsub_v2; }
+    if (s === _bsub_k3) { _bsub_k3 = s; return _bsub_v3; }
+    if (s === _bsub_k4) { _bsub_k4 = s; return _bsub_v4; }
   }
   const memo = globalThis.__rt._bstr_memo;
   let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
@@ -700,14 +700,15 @@ function _bstr_sub_propagate(s, start, sub, buf) {
       if (sn === 0 || !_bshort_dirty) return;
       const h = (sn ^ (s.charCodeAt(0) * 31) ^ (s.charCodeAt(sn >> 1) * 17) ^ (s.charCodeAt(sn - 1) * 7)) & 255;
       if (_bshort_k[h] !== s) return;
+      _bshort_k[h] = s;
       parent = _bshort_v[h];
     } else {
       if (_bsub_k0 !== "") {
-        if (s === _bsub_k0) parent = _bsub_v0;
-        else if (s === _bsub_k1) parent = _bsub_v1;
-        else if (s === _bsub_k2) parent = _bsub_v2;
-        else if (s === _bsub_k3) parent = _bsub_v3;
-        else if (s === _bsub_k4) parent = _bsub_v4;
+        if (s === _bsub_k0) { _bsub_k0 = s; parent = _bsub_v0; }
+        else if (s === _bsub_k1) { _bsub_k1 = s; parent = _bsub_v1; }
+        else if (s === _bsub_k2) { _bsub_k2 = s; parent = _bsub_v2; }
+        else if (s === _bsub_k3) { _bsub_k3 = s; parent = _bsub_v3; }
+        else if (s === _bsub_k4) { _bsub_k4 = s; parent = _bsub_v4; }
       }
       if (parent === undefined) {
         const map = globalThis.__rt._bstr_memo.map;

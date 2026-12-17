@@ -2,7 +2,7 @@
 //! delay. Ky matches the three HTTP-date forms with anchored regular expressions made of ASCII
 //! literals and `\d`; [`Scanner`] matches the same strings, piece by piece.
 
-use crate::host::{Headers, math_max, now, s, to_number};
+use crate::host::{math_max, now, s, to_number, Headers};
 
 /// A reset value is only read as an epoch from this second onwards (2001-09-09).
 const TIMESTAMP_THRESHOLD_SECONDS: f64 = 1_000_000_000.0;
@@ -12,7 +12,13 @@ const MONTHS: [&str; 12] = [
 ];
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const WEEKDAY_NAMES: [&str; 7] = [
-    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
 ];
 
 pub struct TimingHeader {
@@ -21,7 +27,10 @@ pub struct TimingHeader {
 }
 
 pub fn get_retry_timing_header(headers: Headers) -> Option<TimingHeader> {
-    let header = |value, allow_timestamp| TimingHeader { value, allow_timestamp };
+    let header = |value, allow_timestamp| TimingHeader {
+        value,
+        allow_timestamp,
+    };
     // Retry-After is authoritative when present. Only missing Retry-After falls through to
     // rate-limit headers.
     if let Some(value) = headers.get("Retry-After") {
@@ -114,7 +123,11 @@ fn civil_from_days(days: i32) -> (i32, usize, i32) {
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let shifted_month = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 { shifted_month + 2 } else { shifted_month - 10 };
+    let month = if shifted_month < 10 {
+        shifted_month + 2
+    } else {
+        shifted_month - 10
+    };
     let year = year_of_era + era * 400 + if month <= 1 { 1 } else { 0 };
     (year, month as usize, day)
 }
@@ -134,14 +147,22 @@ fn create_timestamp(
         return None;
     }
     let normalized_seconds = seconds.min(59);
-    let utc_year = if (0..=99).contains(&year) { year + 1900 } else { year };
+    let utc_year = if (0..=99).contains(&year) {
+        year + 1900
+    } else {
+        year
+    };
     if day < 1 || day > days_in_month(utc_year, month) || day > days_in_month(year, month) {
         return None;
     }
     let timestamp = f64::from(days_from_civil(year, month, day)) * MS_PER_DAY
         + f64::from(hours * 3_600_000 + minutes * 60_000 + normalized_seconds * 1000);
     // A leap second is represented by parsing 60 as 59 and adding one second.
-    Some(if seconds == 60 { timestamp + 1000.0 } else { timestamp })
+    Some(if seconds == 60 {
+        timestamp + 1000.0
+    } else {
+        timestamp
+    })
 }
 
 /// IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`.
@@ -190,11 +211,18 @@ fn rfc850_date(value: &str) -> Option<Option<f64>> {
     let today = (now / MS_PER_DAY) as i32;
     let (current_year, current_month, current_day) = civil_from_days(today);
     let current_century_year = current_year.div_euclid(100) * 100 + two_digit_year;
-    let fifty_years_from_now = f64::from(days_from_civil(current_year + 50, current_month, current_day))
-        * MS_PER_DAY
+    let fifty_years_from_now = f64::from(days_from_civil(
+        current_year + 50,
+        current_month,
+        current_day,
+    )) * MS_PER_DAY
         + (now - f64::from(today) * MS_PER_DAY);
     let mut timestamp = None;
-    for year in [current_century_year - 100, current_century_year, current_century_year + 100] {
+    for year in [
+        current_century_year - 100,
+        current_century_year,
+        current_century_year + 100,
+    ] {
         if let Some(candidate) = create_timestamp(year, month, day, hours, minutes, seconds) {
             if candidate <= fifty_years_from_now {
                 timestamp = Some(candidate);

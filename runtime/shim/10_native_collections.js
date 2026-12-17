@@ -676,4 +676,38 @@ globalThis.__rt.nv_reserve_f64 = (v, used, add, minCap, exact, maxElems) => {
   if (old > 0) nb.set(v.buf);
   v.buf = nb;
 };
+// Bijective lossless UTF-16 key encoder for native JS Map/Set over `&[u16]` / `Vec<u16>`.
+globalThis.__rt.u16_key = (buf, off, len) => {
+  if (len <= 0) return "";
+  if (len <= 8) {
+    switch (len) {
+      case 1: return String.fromCharCode(buf[off]);
+      case 2: return String.fromCharCode(buf[off], buf[off + 1]);
+      case 3: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2]);
+      case 4: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
+      case 5: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4]);
+      case 6: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5]);
+      case 7: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5], buf[off + 6]);
+      default: return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+    }
+  }
+  if (buf instanceof Uint16Array) {
+    if (len <= 4096) return String.fromCharCode.apply(null, buf.subarray(off, off + len));
+    let out = "";
+    for (let at = 0; at < len; at += 4096) {
+      const end = at + 4096 < len ? at + 4096 : len;
+      out += String.fromCharCode.apply(null, buf.subarray(off + at, off + end));
+    }
+    return out;
+  }
+  let out = "";
+  for (let at = 0; at < len; at += 1024) {
+    const end = at + 1024 < len ? at + 1024 : len;
+    const chunk = new Array(end - at);
+    for (let i = 0; i < chunk.length; i++) chunk[i] = buf[off + at + i];
+    out += String.fromCharCode.apply(null, chunk);
+  }
+  return out;
+};
+
 

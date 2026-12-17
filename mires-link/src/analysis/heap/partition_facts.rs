@@ -2154,6 +2154,10 @@ fn world2_func_flags_bits(
 
 /// Scans ONLY `partition_items` (never requiring sibling partitions' bodies or `Func`s to be
 /// decoded) into a compact, deterministic [`PartitionHeapFacts`] summary.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass partition scanner accumulating alloc, string, vec, and escape facts"
+)]
 pub fn scan_partition_heap_facts<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -2300,7 +2304,16 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 flags |= FLAG_HAS_INT_TO_PTR;
             }
             flags |= world2_func_flags_bits(func, ty_table, interns);
-            if func_uses_string_internals(func, ty_table, interns) {
+            let is_typed_heap_alloc_hook = matches!(
+                item_std_op(Some(item)),
+                Some(
+                    StandardOperation::BoxNew
+                        | StandardOperation::TypedAlloc
+                        | StandardOperation::TypedRealloc
+                        | StandardOperation::TypedDealloc
+                )
+            );
+            if !is_typed_heap_alloc_hook && func_uses_string_internals(func, ty_table, interns) {
                 flags |= FLAG_USES_STRING_INTERNALS;
             }
             if !global_vec_drop && func_uses_vec_internals(func, ty_table, interns) {
@@ -3684,14 +3697,12 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                 Some((iso_non_rc, iso_retype)) => (iso_non_rc, iso_retype),
                 None => {
                     // Exact `verify_tier_a_isolation` short-circuits `eff_non_rc_raw_alloc = true`
-                    // whenever `!byte_views.raw_byte_derefs() || has_fallback_fn ||
-                    // native_vec_from_raw_parts_reachable`, and `byte_buf_retyped_on_tier_a = true`
-                    // whenever `has_fallback_byte_retype`. Only request exact isolation when it
-                    // can actually refine the conservative outcome.
+                    // whenever `!byte_views.raw_byte_derefs() || has_fallback_fn`, and
+                    // `byte_buf_retyped_on_tier_a = true` whenever `has_fallback_byte_retype`.
+                    // Only request exact isolation when it can actually refine the conservative outcome.
                     let raw_alloc_isolatable = reach.raw_alloc_reach.non_rc()
                         && byte_views.raw_byte_derefs()
-                        && !reach.has_fallback_fn
-                        && !reach.native_vec_from_raw_parts_reachable;
+                        && !reach.has_fallback_fn;
                     let retype_isolatable =
                         reach.any_byte_retype_candidate && !reach.has_fallback_byte_retype;
                     if default_opt && (raw_alloc_isolatable || retype_isolatable) {

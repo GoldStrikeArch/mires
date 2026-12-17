@@ -555,6 +555,7 @@ define_runtime_registry! {
         BstrBytesConst => ("bstr_bytes_const", READ_WRITE_ALLOC, true, arity!(1)),
         BstrBytesMut => ("bstr_bytes_mut", READ_WRITE_ALLOC, true, arity!(1)),
         BstrOf => ("bstr_of", READ_ALLOC, true, arity!(3)),
+        U16Key => ("u16_key", READ_ALLOC, true, arity!(3)),
         BstrBoundary => ("bstr_boundary", READ, false, arity!(2)),
         BstrGet => ("bstr_get", READ_ALLOC, true, arity!(3)),
         BstrGetFrom => ("bstr_get_from", READ_ALLOC, true, arity!(2)),

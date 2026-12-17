@@ -12,12 +12,12 @@ use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, 
 use crate::ptr;
 
 use super::classify::{
-    collection_ty_from_sig, validate_collection_desc, value_is_provably_non_undefined, KeyKind,
-    ValidatedCollection,
+    collection_ty_from_sig, validate_collection_desc, value_is_provably_non_undefined,
+    CloneValKind, KeyKind, ValidatedCollection,
 };
 use super::key_layout::{
-    bind_receiver, check_usize_ty, emit_key, lookup_key_lowering, none_expr, option_layout,
-    owned_key_lowering, some_expr, ExpectedOptionPayload,
+    bind_receiver, check_usize_ty, classify_clone_val, emit_key, lookup_key_lowering_for,
+    none_expr, option_layout, owned_key_lowering_for, some_expr, ExpectedOptionPayload,
 };
 use super::{
     emit_rt_call, receiver_access, CollectionRewrite, MapLowerConfig, MapOp, MapRewriteOpts,
@@ -113,12 +113,15 @@ pub(super) fn expected_param_count(kind: NativeCollectionKind, op: MapOp) -> u16
     match op {
         MapOp::New => 0,
         MapOp::WithCapacity
+        | MapOp::WithHasher
+        | MapOp::Clone
         | MapOp::Len
         | MapOp::IsEmpty
         | MapOp::Clear
         | MapOp::ShrinkToFit
         | MapOp::Drop => 1,
-        MapOp::ContainsKey
+        MapOp::WithCapacityAndHasher
+        | MapOp::ContainsKey
         | MapOp::Get
         | MapOp::GetMut
         | MapOp::Remove
@@ -194,12 +197,12 @@ fn rewrite_collection_with_config(
     }
     // Verify receiver reference mutability matches the operation contract.
     match op {
-        MapOp::New | MapOp::WithCapacity => {
+        MapOp::New | MapOp::WithCapacity | MapOp::WithHasher | MapOp::WithCapacityAndHasher => {
             if recv_mut.is_some() {
                 return Err(SemanticDecline::WrongReferenceKind(SignatureSlot::Result));
             }
         }
-        MapOp::Len | MapOp::IsEmpty | MapOp::ContainsKey | MapOp::Get => {
+        MapOp::Clone | MapOp::Len | MapOp::IsEmpty | MapOp::ContainsKey | MapOp::Get => {
             if recv_mut != Some(false) {
                 return Err(SemanticDecline::WrongReferenceKind(
                     SignatureSlot::Argument(0),
@@ -286,8 +289,10 @@ pub(super) fn emit_collection_op(
     }
 
     match op {
-        MapOp::New => Ok(vec![jsast::ret(jsast::new(jsast::id(ctor_name), vec![]))]),
-        MapOp::WithCapacity => {
+        MapOp::New | MapOp::WithHasher => {
+            Ok(vec![jsast::ret(jsast::new(jsast::id(ctor_name), vec![]))])
+        }
+        MapOp::WithCapacity | MapOp::WithCapacityAndHasher => {
             check_usize_ty(cx.table, slot_type(cx.sig, SignatureSlot::Argument(0))?)?;
             Ok(vec![
                 jsast::if_(
@@ -303,6 +308,51 @@ pub(super) fn emit_collection_op(
                     ))],
                 ),
                 jsast::ret(jsast::new(jsast::id(ctor_name), vec![])),
+            ])
+        }
+        MapOp::Clone => {
+            let (recv, _) = receiver_access(cx)?;
+            let (map_ty, _) = collection_ty_from_sig(cx, op)?;
+            if cx.table.peeled(cx.sig.result) != cx.table.peeled(map_ty) {
+                return Err(SemanticDecline::WrongReturnType);
+            }
+            if is_set {
+                return Ok(vec![jsast::ret(jsast::new(jsast::id("Set"), vec![recv]))]);
+            }
+            let Some((_, v_desc)) = validated.val else {
+                return Err(SemanticDecline::UnknownElementLayout);
+            };
+            let clone_cfg = MapLowerConfig {
+                bstr: cfg.bstr || cx.native_string_enabled,
+                preserve_key: false,
+            };
+            let val_kind = classify_clone_val(cx, v_desc, clone_cfg)
+                .ok_or(SemanticDecline::WrongArgumentType(0))?;
+            let entry_clone = match val_kind {
+                CloneValKind::DirectCopy if opts.unboxed_values => jsast::id("$nv"),
+                CloneValKind::DirectCopy => {
+                    jsast::array(vec![jsast::index(jsast::id("$nv"), jsast::num(0))])
+                }
+                CloneValKind::NativeString => jsast::object_of(vec![
+                    ("s", jsast::member(jsast::id("$nv"), "s")),
+                    (
+                        "cap",
+                        jsast::member(jsast::member(jsast::id("$nv"), "s"), "length"),
+                    ),
+                ]),
+            };
+            let copy_fn = jsast::arrow_block(
+                vec!["$nv".to_owned(), "$nk".to_owned()],
+                vec![jsast::expr_stmt(jsast::method_call(
+                    jsast::id("$nm"),
+                    "set",
+                    vec![jsast::id("$nk"), entry_clone],
+                ))],
+            );
+            Ok(vec![
+                jsast::const_("$nm", jsast::new(jsast::id("Map"), vec![])),
+                jsast::expr_stmt(jsast::method_call(recv, "forEach", vec![copy_fn])),
+                jsast::ret(jsast::id("$nm")),
             ])
         }
         MapOp::Len => {
@@ -408,7 +458,10 @@ pub(super) fn emit_collection_op(
             if type_get(cx.table, cx.sig.result)?.kind != TypeKind::Bool {
                 return Err(SemanticDecline::WrongReturnType);
             }
-            let (setup, key) = emit_key(&lookup_key_lowering(cx, validated.k_desc)?, helpers);
+            let (setup, key) = emit_key(
+                &lookup_key_lowering_for(cx, validated.k_desc, validated.k_kind)?,
+                helpers,
+            );
             let (recv, _) = receiver_access(cx)?;
             let mut stmts = Vec::new();
             if let Some(s) = setup {
@@ -429,7 +482,10 @@ pub(super) fn emit_collection_op(
                     mutable,
                 },
             )?;
-            let (setup, key) = emit_key(&lookup_key_lowering(cx, validated.k_desc)?, helpers);
+            let (setup, key) = emit_key(
+                &lookup_key_lowering_for(cx, validated.k_desc, validated.k_kind)?,
+                helpers,
+            );
             let (recv, _) = receiver_access(cx)?;
             let payload = if v_desc.js.is_indirect {
                 if cfg.preserve_key {
@@ -461,24 +517,30 @@ pub(super) fn emit_collection_op(
             if type_get(cx.table, cx.sig.result)?.kind != TypeKind::Bool {
                 return Err(SemanticDecline::WrongReturnType);
             }
-            let (setup, key) = emit_key(&owned_key_lowering(cx, validated.k_desc)?, helpers);
+            let (setup, key) = emit_key(
+                &owned_key_lowering_for(cx, validated.k_desc, validated.k_kind)?,
+                helpers,
+            );
             let (recv, recv_is_ident) = receiver_access(cx)?;
             let mut stmts = Vec::new();
             let set_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
             if let Some(s) = setup {
                 stmts.push(s);
             }
-            stmts.push(jsast::const_("$nmk", key));
-            stmts.push(jsast::if_(
-                jsast::method_call(set_expr.clone(), "has", vec![jsast::id("$nmk")]),
-                vec![jsast::ret(jsast::boolean(false))],
+            stmts.push(jsast::const_(
+                "$nms",
+                jsast::member(set_expr.clone(), "size"),
             ));
             stmts.push(jsast::expr_stmt(jsast::method_call(
-                set_expr,
+                set_expr.clone(),
                 "add",
-                vec![jsast::id("$nmk")],
+                vec![key],
             )));
-            stmts.push(jsast::ret(jsast::boolean(true)));
+            stmts.push(jsast::ret(jsast::binary(
+                BinOp::StrictNe,
+                jsast::member(set_expr, "size"),
+                jsast::id("$nms"),
+            )));
             Ok(stmts)
         }
         MapOp::Insert => {
@@ -493,7 +555,10 @@ pub(super) fn emit_collection_op(
             }
             let (none_idx, some_idx, some_field) =
                 option_layout(cx, ExpectedOptionPayload::Value(v_desc.id))?;
-            let (setup, key) = emit_key(&owned_key_lowering(cx, validated.k_desc)?, helpers);
+            let (setup, key) = emit_key(
+                &owned_key_lowering_for(cx, validated.k_desc, validated.k_kind)?,
+                helpers,
+            );
             let (recv, recv_is_ident) = receiver_access(cx)?;
             let mut stmts = Vec::new();
             let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
@@ -628,7 +693,10 @@ pub(super) fn emit_collection_op(
             if type_get(cx.table, cx.sig.result)?.kind != TypeKind::Bool {
                 return Err(SemanticDecline::WrongReturnType);
             }
-            let (setup, key) = emit_key(&lookup_key_lowering(cx, validated.k_desc)?, helpers);
+            let (setup, key) = emit_key(
+                &lookup_key_lowering_for(cx, validated.k_desc, validated.k_kind)?,
+                helpers,
+            );
             let (recv, _) = receiver_access(cx)?;
             let mut stmts = Vec::new();
             if let Some(s) = setup {
@@ -643,7 +711,10 @@ pub(super) fn emit_collection_op(
             };
             let (none_idx, some_idx, some_field) =
                 option_layout(cx, ExpectedOptionPayload::Value(v_desc.id))?;
-            let (setup, key) = emit_key(&lookup_key_lowering(cx, validated.k_desc)?, helpers);
+            let (setup, key) = emit_key(
+                &lookup_key_lowering_for(cx, validated.k_desc, validated.k_kind)?,
+                helpers,
+            );
             let (recv, recv_is_ident) = receiver_access(cx)?;
             let store_direct = !cfg.preserve_key && (v_desc.js.is_indirect || opts.unboxed_values);
             let payload = if store_direct {

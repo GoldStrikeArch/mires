@@ -120,7 +120,6 @@ impl Error for RecvTimeoutError {}
 /// The sending-half of Rust's asynchronous [`channel`] type.
 pub struct Sender<T> {
     inner: Arc<Mutex<Inner<T>>>,
-    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl<T> Sender<T> {
@@ -141,7 +140,6 @@ impl<T> Clone for Sender<T> {
         drop(inner);
         Sender {
             inner: Arc::clone(&self.inner),
-            _not_sync: PhantomData,
         }
     }
 }
@@ -355,7 +353,6 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
     (
         Sender {
             inner: Arc::clone(&inner),
-            _not_sync: PhantomData,
         },
         Receiver {
             inner,

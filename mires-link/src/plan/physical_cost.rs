@@ -12,6 +12,7 @@ use crate::jir::semantic::ItemId;
 use crate::plan::abi_flat::{AbiPlan, AbiReason};
 
 const SPEED_SMALL_PROGRAM_SLACK_BYTES: u64 = 4_096;
+const RELEASE_SPEED_ALLOC_WIN_SLACK_BYTES: u64 = 32_768;
 /// Matches `LocalAbiScreener::screen_local`'s inner `par::map` threshold (`trial_funcs.len() >= 64`):
 /// groups reaching this size run sequentially at the outer level so inner `screen_local` uses all
 /// worker threads cleanly without nested `N × N` thread oversubscription.
@@ -52,18 +53,30 @@ fn estimated_trial_funcs_len(plan: &AbiPlan) -> usize {
 
 fn eval_one_group(
     plan: &AbiPlan,
+    is_release_speed: bool,
     screen: &(impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync),
 ) -> GroupVerdict {
     match screen(plan) {
         None => GroupVerdict::Drop(AbiReason::PhysicalMeasurement),
-        Some(delta) => decide_local(plan, delta),
+        Some(delta) => decide_local(plan, delta, is_release_speed),
     }
 }
 
 /// Evaluates each ABI-connected economic group in `candidate` using `screen` and returns the
 /// selected union with terminal rejection reasons recorded for dropped groups.
+#[cfg(test)]
 pub(crate) fn evaluate_groups_local(
     candidate: &AbiPlan,
+    screen: impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync,
+) -> AbiPlan {
+    evaluate_groups_local_for_profile(candidate, false, screen)
+}
+
+/// Profile-aware [`evaluate_groups_local`]: under `ReleaseSpeed`, groups delivering allocation
+/// or speed-exempt ABI wins are not rejected by the tight `ReleaseSize` size-growth cap.
+pub(crate) fn evaluate_groups_local_for_profile(
+    candidate: &AbiPlan,
+    is_release_speed: bool,
     screen: impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync,
 ) -> AbiPlan {
     let groups = candidate.economic_groups();
@@ -71,7 +84,7 @@ pub(crate) fn evaluate_groups_local(
     if groups.len() <= 1 {
         for (idx, group) in groups.iter().enumerate() {
             let plan = candidate.subset(group);
-            verdicts[idx] = Some(eval_one_group(&plan, &screen));
+            verdicts[idx] = Some(eval_one_group(&plan, is_release_speed, &screen));
         }
     } else {
         // Schedule larger groups first (LPT by item count) and build + screen small group subsets
@@ -86,7 +99,7 @@ pub(crate) fn evaluate_groups_local(
                 drop(plan);
                 GroupEval::DeferredLarge(idx)
             } else {
-                let verdict = eval_one_group(&plan, &screen);
+                let verdict = eval_one_group(&plan, is_release_speed, &screen);
                 drop(plan);
                 GroupEval::Verdict(idx, verdict)
             }
@@ -105,7 +118,7 @@ pub(crate) fn evaluate_groups_local(
         deferred_large.sort_unstable();
         for idx in deferred_large {
             let plan = candidate.subset(&groups[idx]);
-            verdicts[idx] = Some(eval_one_group(&plan, &screen));
+            verdicts[idx] = Some(eval_one_group(&plan, is_release_speed, &screen));
         }
     }
 
@@ -138,7 +151,7 @@ fn has_phase_c_tagged_or_recursive_param(plan: &AbiPlan) -> bool {
     })
 }
 
-fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> GroupVerdict {
+fn decide_local(plan: &AbiPlan, delta: LocalDelta, is_release_speed: bool) -> GroupVerdict {
     let speed_exempt = plan.has_slice_param()
         || plan.has_off_zero_slice()
         || plan.has_i64_pair_abi()
@@ -152,8 +165,15 @@ fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> GroupVerdict {
     let size_win = delta.delta_min < 0 && delta.delta_alloc <= 0 && delta.delta_loop_alloc <= 0;
     let exempt_ok = speed_exempt
         && (plan.has_byte_str_abi() || (delta.delta_alloc <= 0 && delta.delta_loop_alloc <= 0));
-    let within_size_cap = delta.delta_min <= 0
-        || (delta.delta_min as u64) <= (delta.before_min / 2).max(SPEED_SMALL_PROGRAM_SLACK_BYTES);
+    let growth_cap = if is_release_speed && (alloc_win || exempt_ok) {
+        delta
+            .before_min
+            .saturating_mul(4)
+            .max(RELEASE_SPEED_ALLOC_WIN_SLACK_BYTES)
+    } else {
+        (delta.before_min / 2).max(SPEED_SMALL_PROGRAM_SLACK_BYTES)
+    };
+    let within_size_cap = delta.delta_min <= 0 || (delta.delta_min as u64) <= growth_cap;
 
     if !(alloc_win || exempt_ok || size_win || delta.call_graph_changed) {
         return GroupVerdict::Drop(AbiReason::HotnessEvidenceMissing);
@@ -597,6 +617,49 @@ mod tests {
         assert_eq!(
             decision_reason(&selected, "tagged_result_regresses_alloc"),
             Some("cost.hotness-evidence-missing")
+        );
+    }
+
+    #[test]
+    fn release_speed_lifts_growth_cap_for_alloc_wins_while_release_size_keeps_cap() {
+        let candidate = plan_with(vec![
+            (1, "alloc_win_moderate_growth", FlatSig::default()),
+            (2, "alloc_win_extreme_growth", FlatSig::default()),
+        ]);
+        let screen = |sub: &AbiPlan| {
+            let (&id, _) = sub.flat_map().iter().next()?;
+            Some(match id.definition.local_hash {
+                1 => LocalDelta {
+                    before_min: 4_000,
+                    delta_min: 12_000,
+                    delta_alloc: -2,
+                    ..LocalDelta::default()
+                },
+                _ => LocalDelta {
+                    before_min: 4_000,
+                    delta_min: 40_000,
+                    delta_alloc: -2,
+                    ..LocalDelta::default()
+                },
+            })
+        };
+
+        let size_selected = evaluate_groups_local_for_profile(&candidate, false, screen);
+        assert!(!size_selected.flat_map().contains_key(&item(1)));
+        assert_eq!(
+            decision_reason(&size_selected, "alloc_win_moderate_growth"),
+            Some("cost.speed-growth-budget")
+        );
+
+        let speed_selected = evaluate_groups_local_for_profile(&candidate, true, screen);
+        assert!(
+            speed_selected.flat_map().contains_key(&item(1)),
+            "ReleaseSpeed should accept alloc wins inside its 4x / 32 KiB growth cap"
+        );
+        assert!(!speed_selected.flat_map().contains_key(&item(2)));
+        assert_eq!(
+            decision_reason(&speed_selected, "alloc_win_extreme_growth"),
+            Some("cost.speed-growth-budget")
         );
     }
 }
