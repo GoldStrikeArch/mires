@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "language": "jsoo",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "5ff0a7be84664b63a9959dac3af9b840ad4ddb7c8e9dfb70c881cdf1c1362e91",
+    "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
+  },
+  "sources": {
+    "idb": "fc6f9b2540a5110e1bfe9ebd6301346872a242e652ff776d82183289da160e78",
+    "minisearch": "2ea6d20fd641bb205a0abc6bda2c3db5d0d60e55c9015968a032fa52e2f718d1",
+    "marked": "210596687a178736778c5c857be58f93dd6182d295ffd9dd2120af09e51cd286",
+    "fflate": "889d4ac5f8213b2fb192e268f3e68f15bccca68c9d428c61613e85dfe626da4e",
+    "uplot": "1124a66b5e45501fbb05e107ba03af4e8ffa69a5db3c23e6e605a8dbed664d3a"
+  },
+  "toolchain": {
+    "jsOfOcaml": "6.4.1+6.4.1",
+    "ocaml": "5.3.0",
+    "dune": "3.24.2",
+    "opamSwitch": "mires-comparators",
+    "terser": "5.31.6"
+  },
+  "artifacts": {
+    "idb": {
+      "readable": "af92531bf35f69a221776ddb3aaf5d71e47544b74888f5df82aa94e1277a3924",
+      "production": "492d81d723284156602d8bd1d938e027e77d84d35cd0bbc7c002e591bc07ebc3"
+    },
+    "minisearch": {
+      "readable": "e7b83ed51e185d59bc019d7d7235d8e5b0d9af5d29ba4abd8dd89960fa738800",
+      "production": "cfefe17e08421a615dec2aff33594cfd32f899188586467f1ab5f852931fd7cb"
+    },
+    "marked": {
+      "readable": "a065e3778ee813bcc1c304ce8a2060add4f97635da6c21134c635a8e3fa67b9f",
+      "production": "af6fe3ee0d41e4daadeca6c91a9f62ffdb905f6939c4c6ebb47f02dce110607e"
+    },
+    "fflate": {
+      "readable": "d484abc917280acd26b7e9f98cbdd7c7e916910a036450f4da7368cda9056953",
+      "production": "0b5ef081b03b593ba12bad2b4ddfbac09be155b560bfc91aa01d3b9b6a683cf8"
+    },
+    "uplot": {
+      "readable": "7ae44e1e85f8df61fa693a53fdd33486d389c44f88a40e968b387ffcbccaf95d",
+      "production": "4b5d9e80bcdd6c8527695f61a030d9b8c0c2df045ca70fa8d46fee2779511fb4"
+    }
+  }
+}

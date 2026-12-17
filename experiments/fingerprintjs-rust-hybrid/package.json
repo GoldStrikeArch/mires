@@ -1,0 +1,26 @@
+{
+  "name": "fingerprintjs-rust-hybrid-experiment",
+  "version": "0.0.0-experiment",
+  "private": true,
+  "description": "Unpublished Rust+JS hybrid parity experiment for FingerprintJS 5.2.0",
+  "license": "MIT",
+  "scripts": {
+    "check:kernels": "node tools/check-kernels.mjs",
+    "check:package": "node tools/check-package.mjs --allow-size-failure",
+    "check:ssr": "node tools/check-ssr.mjs",
+    "check:types": "node tools/check-types.mjs",
+    "test:differential": "node tests/differential.mjs",
+    "bench": "node ../fingerprintjs-compare/tools/run-bench.mjs --port rust-hybrid --minified false",
+    "bench:minified": "node ../fingerprintjs-compare/tools/run-bench.mjs --port rust-hybrid --minified true",
+    "measure:bundles": "node tools/measure-bundles.mjs",
+    "measure:esm": "node tools/measure-esm.mjs",
+    "build": "node tools/build.mjs"
+  },
+  "main": "dist/fp.cjs.js",
+  "module": "dist/fp.esm.js",
+  "types": "dist/fp.d.ts",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ]
+}

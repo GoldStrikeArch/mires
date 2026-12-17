@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "language": "gopherjs",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "5ff0a7be84664b63a9959dac3af9b840ad4ddb7c8e9dfb70c881cdf1c1362e91",
+    "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
+  },
+  "sources": {
+    "idb": "fe4f770d94b279c363f8cfacfaa906a1c4dcaca63ec1ac74d17b1d51f13e80cc",
+    "minisearch": "9805df4457252fdc2a8bcf37e33d07175b30b5313acffcb520e11fc8c78a1495",
+    "marked": "97e4451d20d710ac59181df485712b17646d5f0144f49af7a92b296cb2dfc151",
+    "fflate": "bbf7ffc7cd3a80fa9ed01847ac756e0069b7a55496d09026fec9e3f7ccad4270",
+    "uplot": "5a7c0d8a81fa77c9f462ea67fbffa482150671d97f8b10f10181e2799b1d59c3"
+  },
+  "toolchain": {
+    "gopherjs": "GopherJS 1.21.0+go1.21.13",
+    "terser": "5.31.6"
+  },
+  "artifacts": {
+    "idb": {
+      "readable": "d19cf6df8fff3fbbb485aafdadc1dbdc4cd5f1aff9c4f811ed6495a67fc58c15",
+      "production": "fd950df8f9967ee803bce40e99b8e6dd8ea55278ea71af38915a48b159aa93f6"
+    },
+    "minisearch": {
+      "readable": "07785ad5c20fe7952b557b71f2ac24fed87541c22904fd31ecaeafb6ebc6fc01",
+      "production": "cc0a2856df78eb1a6fee9ebd4c556c23c512f88941551492edde4782f9c57256"
+    },
+    "marked": {
+      "readable": "492f685eeb9a426a5ab2cd3fee5694e6a41609e4775387e3f7a29399fc78d3ef",
+      "production": "ad7b278938bf6b88095273494730beb52dabdcba4c3c359269bb96531d4f79b8"
+    },
+    "fflate": {
+      "readable": "96b5749f302734620cc7c32c47918fcd2ccbe2a2907d147f11102ac5cd80e6ce",
+      "production": "736f00d23487eba4515e319e0955dc29b45db778516ecc06554d32472d3729c0"
+    },
+    "uplot": {
+      "readable": "5201348b8be876d9988281a13bbab4a0b00d2f72cc7d024335771267fc3dc632",
+      "production": "72850189e912afeb7456880dff5a3d23a0f45ee653d7078eb10dbd3ccf859e7c"
+    }
+  }
+}

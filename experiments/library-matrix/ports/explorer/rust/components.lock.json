@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "language": "rust",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "5ff0a7be84664b63a9959dac3af9b840ad4ddb7c8e9dfb70c881cdf1c1362e91",
+    "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
+  },
+  "sources": {
+    "idb": "5f35ef2f44f2637fa46f106b3676f7c45065f215245ce383d754584743bbd070",
+    "minisearch": "4bea27b4a2ed55d60aece892c6dcba370002f5cc3794209289b6a0df03f6250d",
+    "marked": "6310c020a633ac89f2e0c66182e9b9e8a4dda352017a79ee98b31e9579e9ee48",
+    "fflate": "6f32c779bc526ee73d9b4ce855f79c3ba2157c24e562c47172544b8e42af0d00",
+    "uplot": "f0a09e5168062e25a681493701f30137ec2ff9629e4feb195f8d99fa2f18be5c"
+  },
+  "toolchain": {
+    "compiler": "cargo-mires",
+    "backend": "ed8273c8f9f13936dcd92d2721a0d5ada9692003d2cd9a71a8e609500a2410d1",
+    "linker": "d7df01c32a1d8a64869d2817335ce975ea711c8f41115abd3534f55da00b9b36",
+    "cli": "96e49958d56fa35a664cdaf0d3db3187105de66b5993c8fe167f86f268f5f826",
+    "rustc": "rustc 1.102.0-nightly (a27f10be2 2026-12-13)",
+    "rollup": "3.30.0",
+    "terser": "5.31.6"
+  },
+  "artifacts": {
+    "idb": {
+      "readable": "ab2eb607aa625a90f0932e8d7e73c62ff578252e2f80b47bf8eddd476c66893b",
+      "production": "1743247206b62ea18d51f7ab5336ae2cbd54905019b264aa2d40c80e04f028d2"
+    },
+    "minisearch": {
+      "readable": "e7bc1bf84038f60447400b21cd3ab2057192e4c44ee7f72c0a78ee05871fe057",
+      "production": "4d9881e052f51fec92dc6913be24707c3e69c24ae48deebe4dd0245035d3963e"
+    },
+    "marked": {
+      "readable": "8be0b585e4528ed53c98711129eebdd44a9ba529021dcf42e2c4b3f883c696af",
+      "production": "e0321ca6bdb54fa518a2b068c5594c3f69ad588042d8d77cae6ffa2e09f1b502"
+    },
+    "fflate": {
+      "readable": "da31b14552d30bb78d0773dc32c44284c06a676d9a4a9efa4251823519c370c7",
+      "production": "7cd4839d9182e25156f6aa77fa035e9d58cde7120d51125f9908b4f8b9737cf1"
+    },
+    "uplot": {
+      "readable": "d0fe052088a59e1164384960108fdd0d91d322c2ececfaf2cf0549e213787338",
+      "production": "64432b1b017ec89d553df52f26d600a965bcaa03376cd32c7eeee61f655e6c24"
+    }
+  }
+}

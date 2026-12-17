@@ -1,0 +1,41 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../../../../', import.meta.url))
+const bin = name => resolve(root, 'target/release', name)
+const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
+
+export function buildMires({ dir, entry, name, dependency, cfg = [], profile = 'release-speed' }) {
+  if (!['release-size', 'release-speed'].includes(profile)) throw Error('Expected release-size or release-speed')
+  const manifest = resolve(dir, 'Cargo.toml')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(manifest, `[package]
+name = "${name}"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[workspace]
+[lib]
+path = ${JSON.stringify(entry)}
+[dependencies]
+mires = { path = ${JSON.stringify(resolve(root, 'mires'))} }
+${dependency ? `${dependency.name} = { path = ${JSON.stringify(dependency.path)} }` : ''}
+`)
+  const compiler = () => ({
+    backend: hash(bin(process.platform === 'darwin' ? 'librustc_codegen_mires.dylib' : 'librustc_codegen_mires.so')),
+    linker: hash(bin('mires-link')),
+    cli: hash(bin('cargo-mires')),
+  })
+  const before = compiler()
+  const args = ['build', '--manifest-path', manifest, '--mires-root', root, '--profile', profile,
+    '--out-dir', dir, '--no-dts', '--no-source-map',
+    '--target-dir', resolve(root, 'build/experiment-target'), ...cfg.flatMap(c => ['--cfg', c])]
+  const env = { ...process.env }
+  delete env.CARGO_INCREMENTAL
+  execFileSync(bin('cargo-mires'), args, { env, cwd: root, stdio: 'inherit' })
+  if (JSON.stringify(before) !== JSON.stringify(compiler())) throw Error('Mires binaries changed during compilation')
+  return { program: resolve(dir, name + '.mjs'), compiler: before, args }
+}

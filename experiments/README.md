@@ -1,0 +1,83 @@
+# Public comparisons
+
+The [library matrix](library-matrix/README.md) covers 15 npm libraries, an offline application
+(Explorer), a pilot and a runtime floor. [FingerprintJS](fingerprintjs-compare/README.md)
+has separate browser, package and kernel checks. Both use Rust through Mires, ReScript,
+Melange, js_of_ocaml, Scala.js, Dart, Kotlin/JS, Elm and GopherJS.
+
+## Large workloads
+
+For application-sized inputs, use [the stress suite](library-matrix/README.md#large-workloads).
+It compares Mires with stock and bundled npm over pinned Zed revisions, checks the other
+ports on the same data, and measures MiniSearch indexing independently of retained-index
+search. Run the diff diagnostic before attributing an advantage to compiler output.
+
+## Try three Rust ports
+
+From the repository root, with the pinned Rust toolchain and Node installed, run
+
+```sh
+unset CARGO_INCREMENTAL
+npm ci
+bash scripts/build.sh --locked
+npm ci --prefix experiments/library-matrix
+cd experiments/library-matrix
+libs=minisearch,diff,lz-string
+node tools/build.mjs --library "$libs" --language rust
+node tools/qualify.mjs check --library "$libs" --language rust --environments node
+node tools/qualify.mjs bench --library "$libs" --language rust --environments node
+node tools/sizes.mjs --library "$libs" --language rust
+npm run matrix
+```
+
+Read the generated `build/library-matrix/report/MATRIX.md` at the repository root.
+The checked-in reports are historical snapshots. Keep the raw receipts, including failed
+runs, when comparing revisions. Use an idle machine and repeat with different seeds.
+
+## Full matrix
+
+Set up the [other toolchains](COMPARATORS.md), build the [FingerprintJS ports](fingerprintjs-compare/README.md)
+first to prepare the shared tools, and install the matrix dependencies as above. In
+`experiments/library-matrix` run
+
+```sh
+npm run build
+npm run node:check
+node tools/qualify.mjs check --library idb,ky,uplot,workbox,explorer --environments chrome
+npm run audit
+npm run selftest
+npm run node:bench -- --language rust
+npm run sizes
+npm run matrix
+```
+
+Explorer pins its five component ports. If their inputs have changed, inspect the differences
+and verify the standalone builds before refreshing the affected lock with
+`node tools/lock-components.mjs --library explorer --language rust` and rebuilding
+`node tools/build.mjs --library explorer --language rust`. Substitute the affected language.
+The audit checks build and parity receipts, artifact hashes and seven supplemental suites
+per language. Drop the language filter on `node:bench` to time all nine.
+
+## Interpreting a result
+
+* Keep the upstream algorithm, data structures, setup, observable behavior and error paths
+  where the language permits. Use ordinary language collections and idioms. Put specialized
+  alternatives in separately named variants. For example, the default Rust LZ-String port
+  uses a dictionary keyed by UTF-16 sequences. Its hand-built prefix table is preserved under
+  [variants](library-matrix/variants/lz-string/rust-prefix) outside the matrix.
+* Read each library's `CONTRACT.md` before comparing. MiniSearch includes indexing 400
+  documents in the timed search task. Diff cost depends on edit count. uPlot exercises a
+  subset of chart operations. The npm long build can use embedded Wasm. Elm ports include
+  handwritten JavaScript, including operations in JMESPath. Count this code and review
+  where the work happens.
+* Compare each task against both the installed npm package and the bundled, minified Node
+  control. A ratio below one means lower median elapsed time. Check the duplicate-port
+  A/A measurement and sample spread before interpreting a small difference. Cases and
+  sampled output checks can expose shortcuts but cannot prove general equivalence or
+  that every implementation is equally idiomatic.
+
+## Other workloads
+
+`npm run build:corpus` and `npm run test:corpus` exercise the [browser workloads](browser-workloads/README.md).
+The [React experiment](react-compiler-bench) uses server rendering and happy-dom. Its
+results do not measure real-browser rendering.
